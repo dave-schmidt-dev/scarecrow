@@ -1,6 +1,5 @@
 import AppKit
 import AVFAudio
-import CloudKit
 import CryptoKit
 import Darwin
 import Foundation
@@ -200,7 +199,7 @@ public struct ScarecrowMacRecordingMetadataStore: Sendable {
     }
 
     public func update(sessionID: String, displayTitle: String?, details: String?) throws {
-        guard ScarecrowMacCoordinator.isValidSessionID(sessionID) else {
+        guard ScarecrowMacSessionIDValidator.isValidSessionID(sessionID) else {
             throw ScarecrowMacError.invalidSessionID
         }
         try FileManager.default.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)

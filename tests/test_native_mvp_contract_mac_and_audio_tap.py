@@ -3,6 +3,9 @@ Mac recording library/location picker, live-session tap handoff and realtime tap
 and Mac summary/decision/transcript/capture-ring rendering.
 """
 
+import hashlib
+import json
+
 from tests._native_mvp_contract_support import (
     IOS_AUDIO_WORKER,
     IOS_SPEECH_ENGINE,
@@ -15,6 +18,24 @@ MAC_SHARE_EXPORTER = ROOT / "native" / "ScarecrowMac" / "ScarecrowShareExporter.
 
 
 SHARED_AUDIO_DIAGNOSTICS = SHARED_DIR / "ScarecrowAudioDiagnostics.swift"
+
+
+CONTRACT_DOC = ROOT / "docs" / "native" / "mvp-cloudkit-contract.md"
+INVARIANTS_DOC = ROOT / "INVARIANTS.md"
+README_DOC = ROOT / "README.md"
+
+MAC_APP = ROOT / "native" / "ScarecrowMac" / "App" / "ScarecrowMacApp.swift"
+MAC_CONTENT_VIEW = (
+    ROOT / "native" / "ScarecrowMac" / "Views" / "ScarecrowMacContentView.swift"
+)
+MAC_NEARBY_VIEW_MODEL = (
+    ROOT
+    / "native"
+    / "ScarecrowMac"
+    / "ViewModels"
+    / "ScarecrowMacNearbyViewModel.swift"
+)
+MAC_NEARBY_RECEIVER = ROOT / "native" / "ScarecrowMac" / "ScarecrowNearbyReceiver.swift"
 
 
 def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
@@ -327,3 +348,88 @@ def test_mac_capture_ring_is_pause_primary_with_no_standalone_stop() -> None:
     assert "case .pause: model.pause()" in ring
     assert "case .resume: model.resume()" in ring
     assert "model.stop()" not in ring
+
+
+def test_inv10_invariants_and_documentation() -> None:
+    invariants = INVARIANTS_DOC.read_text()
+    contract_doc = CONTRACT_DOC.read_text()
+    readme = README_DOC.read_text()
+
+    # INV-10 in INVARIANTS.md
+    assert "### INV-10" in invariants
+    assert "durably closed before publishing a manifest" in invariants
+    assert "deterministic order" in invariants
+    assert "surfaces every bounded wait" in invariants
+    assert "legacy package compatibility" in invariants
+    assert "tests/test_native_mvp_contract_cloudkit_gate.py" in invariants
+
+    # The retirement boundary is truthful: an existing retention gap, no
+    # replacement cloud consumer, and the exact receipt still required to purge.
+    # Line wrapping is normalized before matching the longer phrases.
+    flat_invariants = " ".join(invariants.split())
+    flat_contract = " ".join(contract_doc.split())
+    assert "no-consumer retention gap" in flat_invariants
+    assert "no replacement consumer is promised" in flat_invariants
+    assert "exact receipt is still required before purge" in flat_invariants
+
+    # mvp-cloudkit-contract.md documentation
+    assert "ScarecrowZone" in contract_doc
+    assert "SessionManifest" in contract_doc
+    assert "SessionChunk" in contract_doc
+    assert "SessionEvents" in contract_doc
+    assert "SessionAck" in contract_doc
+    assert "phone_import.json" in contract_doc
+    assert "canonical JSON Lines" in contract_doc or "JSONL" in contract_doc
+    assert "INV-10" in contract_doc
+
+    # The retention gap is stated once up top; later sections reference that
+    # boundary and do not promise a replacement consumer.
+    assert "no-consumer retention gap" in flat_contract
+    assert "No replacement cloud receiver is implied or promised" in flat_contract
+    assert (
+        "exact `phone_import.json` receipt required before any purge" in flat_contract
+    )
+    assert "no Mac process polls the zone" in flat_contract
+    assert "advances a cursor, or writes an acknowledgement" in flat_contract
+    assert "does not mean the phone actively polls a cursor" in flat_contract
+    assert "ScarecrowMacCanonicalCommitter.commitStaged" in contract_doc
+
+    # The surviving production nearby path stays wired end to end:
+    # app -> content view -> nearby view model -> receiver -> commitStaged.
+    app = MAC_APP.read_text()
+    content_view = MAC_CONTENT_VIEW.read_text()
+    nearby_view_model = MAC_NEARBY_VIEW_MODEL.read_text()
+    receiver = MAC_NEARBY_RECEIVER.read_text()
+    assert "ScarecrowMacContentView(model: recorder)" in app
+    assert "ScarecrowMacNearbyViewModel(" in content_view
+    assert "recordingsDirectory: directory," in content_view
+    assert "onRecordingCommitted" in content_view
+    assert "ScarecrowNearbyReceiver(" in nearby_view_model
+    assert (
+        "ScarecrowMacCanonicalCommitter(recordingsDirectory: recordingsDirectory)"
+        in nearby_view_model
+    )
+    assert "committer.commitStaged(" in receiver
+    assert "committed.disposition != .quarantined" in receiver
+    assert "receipt.canonicalData()" in receiver
+
+    # README.md documentation
+    assert "ScarecrowZone" in readme
+    assert "phone_import.json" in readme
+
+    # Legacy package compatibility fixture check (v1 manifest with no events asset)
+    legacy_manifest_identity = {
+        "channel_count": 1,
+        "chunk_bytes": 512,
+        "chunk_sha256": "a" * 64,
+        "created_at": "1970-01-01T00:00:00Z",
+        "pcm_encoding": "wav-lpcm-16000-mono-int16-le",
+        "sample_rate": 16000,
+        "session_id": "legacy-session-fixture",
+        "v": 1,
+    }
+    canonical_legacy_json = json.dumps(
+        legacy_manifest_identity, sort_keys=True, separators=(",", ":")
+    )
+    legacy_digest = hashlib.sha256(canonical_legacy_json.encode("utf-8")).hexdigest()
+    assert len(legacy_digest) == 64

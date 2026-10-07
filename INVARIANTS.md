@@ -70,11 +70,11 @@ gate_test: tests/test_inv9_single_tap.py
 threshold: 3
 rationale: Two independent taps on the global system-audio source are the precondition for the tap-wedging failure behind INV-6's repeated recoveries. The aggregate is created before live streams open, and its far frames feed the single system-audio writer. The invariant is unconditional: no focus or fallback path may create a second tap. Added 2026-08-07 (unified aggregate capture plan).
 
-### INV-10 — Native CloudKit upload starts only after local audio and event assets are durably closed before publishing a manifest, saves records in deterministic order (events and audio chunks before manifest, acknowledgements after import), and surfaces every bounded wait while preserving legacy package compatibility.
+### INV-10 — Upload starts only after local audio and event assets are durably closed before publishing a manifest, saves records in deterministic order (events and audio chunks before manifest), surfaces every bounded wait, and preserves legacy package compatibility.
 area: ["native/ScarecrowShared/**", "native/ScarecrowiOS/**", "native/ScarecrowMac/**", "scripts/native_mvp_gate.py"]
-gate_test: tests/test_native_mvp_contract_*.py
+gate_test: tests/test_native_mvp_contract_cloudkit_gate.py; tests/test_native_mvp_contract_*.py
 threshold: 3
-rationale: Preserves recording integrity, exact phone-event identity through retry and legacy projection, the custom-zone CloudKit transport contract, visible progress, and signing-neutral local validation without claiming Apple-side execution.
+rationale: Preserves recording integrity, exact phone-event identity through retry and legacy projection, the preserved CloudKit record schema contract, visible progress, and signing-neutral local validation without claiming Apple-side execution. With the legacy Mac CloudKit consumer retired, phone fallback uploads already had no wired production Mac cloud consumer and no replacement consumer is promised (the existing no-consumer retention gap); uploads remain retained, the exact receipt is still required before purge, and retirement neither qualifies fallback nor authorizes deleting uploads.
 
 ### INV-11 — Raw original recording artifacts (audio, transcript.jsonl, summaries) remain byte-for-byte immutable; user corrections and notes are persisted exclusively via an atomically replaced versioned sidecar document anchored by canonical content digest and source SHA-256.
 area: ["scarecrow/recording_document.py", "scarecrow/recording_document_store.py", "scarecrow/native_runtime/recording_documents.py"]

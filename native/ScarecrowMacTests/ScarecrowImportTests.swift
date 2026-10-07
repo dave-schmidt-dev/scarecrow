@@ -1,4 +1,3 @@
-import CloudKit
 import CryptoKit
 import Foundation
 import XCTest
@@ -6,275 +5,10 @@ import XCTest
 import ScarecrowShared
 
 final class ScarecrowImportTests: XCTestCase {
-    func testZoneClassificationDoesNotLoopMacAcknowledgement() throws {
-        let zone = ScarecrowZoneConfig.defaultZoneID
-        let manifest = CKRecord(
-            recordType: ScarecrowRecordType.sessionManifest.rawValue,
-            recordID: .init(recordName: "manifest-a", zoneID: zone)
-        )
-        let ack = CKRecord(
-            recordType: ScarecrowRecordType.sessionAck.rawValue,
-            recordID: .init(recordName: "ack-a", zoneID: zone)
-        )
-        let future = CKRecord(
-            recordType: "FutureRecord",
-            recordID: .init(recordName: "future-a", zoneID: zone)
-        )
-        let deleted = CKRecord.ID(recordName: "deleted-a", zoneID: zone)
-
-        if case .package = ScarecrowMacZoneChange.classify(record: manifest) {} else {
-            XCTFail("manifest must be a package")
-        }
-        if case .acknowledgement = ScarecrowMacZoneChange.classify(record: ack) {} else {
-            XCTFail("Mac receipt must be ignored, never imported")
-        }
-        if case .unknown = ScarecrowMacZoneChange.classify(record: future) {} else {
-            XCTFail("future record must be classified unknown")
-        }
-        XCTAssertEqual(ScarecrowMacZoneChange.deletion(deleted).recordName, "deleted-a")
-    }
-
-    func testCursorAdvancesOnlyAfterEveryTerminalDisposition() async throws {
-        let fixture = try ImportFixture(testCase: self)
-        let token = ScarecrowServerChangeToken(tokenString: "token-1")
-        let transport = ImportTransport(
-            results: [.init(
-                changedRecords: fixture.packageRecords + [fixture.ackRecord, fixture.unknownRecord],
-                deletedRecordIDs: [fixture.deletedID],
-                serverChangeToken: token
-            )]
-        )
-        let cursor = ImportCursor()
-        let receiver = ImportReceiver(outcomes: fixture.packageRecords.reduce(into: [:]) {
-            $0[$1.recordID.recordName] = .imported
-        })
-        let dispositions = ImportDispositions()
-        let sync = ScarecrowMacZoneSync(
-            transport: transport,
-            cursorStore: cursor,
-            receiver: receiver,
-            dispositions: dispositions
-        )
-
-        let result = try await sync.consumeUnseenChanges(onProgress: { _ in })
-
-        let savedTokens = await cursor.savedTokens
-        let receivedNames = await receiver.receivedNames.sorted()
-        XCTAssertEqual(savedTokens, [token])
-        XCTAssertEqual(receivedNames, fixture.packageRecords.map(\.recordID.recordName).sorted())
-        XCTAssertEqual(result[fixture.ackRecord.recordID.recordName], .ignoredAcknowledgement)
-        XCTAssertEqual(result[fixture.unknownRecord.recordID.recordName], .ignoredUnknown)
-        XCTAssertEqual(result[fixture.deletedID.recordName], .notedDeletion)
-    }
-
-    func testReceiverFailureLeavesCursorUnchanged() async throws {
-        let fixture = try ImportFixture(testCase: self)
-        let token = ScarecrowServerChangeToken(tokenString: "token-fail")
-        let transport = ImportTransport(results: [.init(
-            changedRecords: fixture.packageRecords,
-            serverChangeToken: token
-        )])
-        let cursor = ImportCursor()
-        let receiver = ImportReceiver(outcomes: [:])
-        let sync = ScarecrowMacZoneSync(
-            transport: transport,
-            cursorStore: cursor,
-            receiver: receiver,
-            dispositions: ImportDispositions()
-        )
-
-        do {
-            _ = try await sync.consumeUnseenChanges(onProgress: { _ in })
-            XCTFail("missing terminal disposition must fail closed")
-        } catch {}
-        let savedTokens = await cursor.savedTokens
-        XCTAssertTrue(savedTokens.isEmpty)
-    }
-
-    func testProductionReceiverCommitsReceiptIndexClearsMarkerThenAckAndReplays() async throws {
-        let fixture = try ImportFixture(testCase: self)
-        let destination = try temporaryImportDirectory(for: self)
-        let transport = ImportTransport(results: [])
-        let receiver = ScarecrowMacCanonicalPackageReceiver(
-            transport: transport,
-            recordingsDirectory: destination
-        )
-
-        let first = try await receiver.receive(
-            packageRecords: fixture.packageRecords,
-            onProgress: { _ in }
-        )
-        XCTAssertTrue(first.values.allSatisfy { $0 == .imported })
-        let visible = try FileManager.default.contentsOfDirectory(
-            at: destination,
-            includingPropertiesForKeys: nil
-        ).first { $0.lastPathComponent.hasSuffix("_phone") }
-        let session = try XCTUnwrap(visible)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: session.appendingPathComponent("audio.wav").path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: session.appendingPathComponent("iphone_events.jsonl").path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: session.appendingPathComponent("transcript.jsonl").path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: session.appendingPathComponent("phone_import.json").path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: session.appendingPathComponent(".active").path))
-        let index = try Data(contentsOf: destination.appendingPathComponent(".native-import-index.json"))
-        XCTAssertTrue(String(decoding: index, as: UTF8.self).contains(fixture.sessionID))
-        let firstSavedTypes = await transport.savedTypes
-        XCTAssertEqual(firstSavedTypes, [ScarecrowRecordType.sessionAck.rawValue])
-
-        let replay = try await receiver.receive(
-            packageRecords: fixture.packageRecords,
-            onProgress: { _ in }
-        )
-        XCTAssertTrue(replay.values.allSatisfy { $0 == .duplicate })
-        let savedTypeCount = await transport.savedTypes.count
-        XCTAssertEqual(savedTypeCount, 2)
-
-        try Data("corrupt".utf8).write(to: session.appendingPathComponent("audio.wav"))
-        let corruptReplay = try await receiver.receive(
-            packageRecords: fixture.packageRecords,
-            onProgress: { _ in }
-        )
-        XCTAssertTrue(corruptReplay.values.allSatisfy { $0 == .quarantined })
-        let finalSavedTypeCount = await transport.savedTypes.count
-        XCTAssertEqual(finalSavedTypeCount, 2, "corrupt canonical bytes must not be acked")
-    }
-
-    func testForeignOrUnreadableMarkerDoesNotBlockAckOrDelete() async throws {
-        let fixture = try ImportFixture(testCase: self)
-        let destination = try temporaryImportDirectory(for: self)
-        let transport = ImportTransport(results: [])
-        let receiver = ScarecrowMacCanonicalPackageReceiver(
-            transport: transport,
-            recordingsDirectory: destination
-        )
-        _ = try await receiver.receive(packageRecords: fixture.packageRecords, onProgress: { _ in })
-        let session = try XCTUnwrap(
-            try FileManager.default.contentsOfDirectory(at: destination, includingPropertiesForKeys: nil)
-                .first { $0.lastPathComponent.hasSuffix("_phone") }
-        )
-        let indexURL = destination.appendingPathComponent(".native-import-index.json")
-        let markerURL = session.appendingPathComponent(".active")
-
-        try FileManager.default.removeItem(at: indexURL)
-        try JSONSerialization.data(withJSONObject: [
-            "owner": "native-import-supervisor",
-            "phase": "native-import-processing",
-            "token": "another-import-attempt"
-        ]).write(to: markerURL, options: .atomic)
-        let foreignReplay = try await receiver.receive(
-            packageRecords: fixture.packageRecords,
-            onProgress: { _ in }
-        )
-        XCTAssertTrue(foreignReplay.values.allSatisfy { $0 == .duplicate })
-        XCTAssertTrue(FileManager.default.fileExists(atPath: markerURL.path))
-
-        try FileManager.default.removeItem(at: indexURL)
-        try Data("not-json".utf8).write(to: markerURL, options: .atomic)
-        let unreadableReplay = try await receiver.receive(
-            packageRecords: fixture.packageRecords,
-            onProgress: { _ in }
-        )
-        XCTAssertTrue(unreadableReplay.values.allSatisfy { $0 == .duplicate })
-        XCTAssertEqual(try Data(contentsOf: markerURL), Data("not-json".utf8))
-        let savedTypes = await transport.savedTypes
-        XCTAssertEqual(savedTypes.count, 3)
-    }
-
-    func testDestinationIndexRepairRejectsCorruptOptionalEvents() async throws {
-        let fixture = try ImportFixture(testCase: self)
-        let destination = try temporaryImportDirectory(for: self)
-        let transport = ImportTransport(results: [])
-        let receiver = ScarecrowMacCanonicalPackageReceiver(
-            transport: transport,
-            recordingsDirectory: destination
-        )
-        _ = try await receiver.receive(packageRecords: fixture.packageRecords, onProgress: { _ in })
-        let session = try XCTUnwrap(
-            try FileManager.default.contentsOfDirectory(
-                at: destination,
-                includingPropertiesForKeys: nil
-            ).first { $0.lastPathComponent.hasSuffix("_phone") }
-        )
-        try FileManager.default.removeItem(
-            at: destination.appendingPathComponent(".native-import-index.json")
-        )
-        try Data("torn-events".utf8).write(
-            to: session.appendingPathComponent("iphone_events.jsonl")
-        )
-
-        let replay = try await receiver.receive(
-            packageRecords: fixture.packageRecords,
-            onProgress: { _ in }
-        )
-
-        XCTAssertTrue(replay.values.allSatisfy { $0 == .quarantined })
-        let savedCount = await transport.savedTypes.count
-        XCTAssertEqual(savedCount, 1, "torn events must not be acknowledged")
-        XCTAssertFalse(
-            FileManager.default.fileExists(
-                atPath: destination.appendingPathComponent(".native-import-index.json").path
-            )
-        )
-    }
-
-    func testDurabilityFailureBeforeIndexCommitNeverAcknowledges() async throws {
-        let fixture = try ImportFixture(testCase: self)
-        let destination = try temporaryImportDirectory(for: self)
-        let transport = ImportTransport(results: [])
-        let durability = FailingImportDurability(failingFile: ".native-import-index.json")
-        let receiver = ScarecrowMacCanonicalPackageReceiver(
-            transport: transport,
-            recordingsDirectory: destination,
-            durability: durability
-        )
-
-        do {
-            _ = try await receiver.receive(
-                packageRecords: fixture.packageRecords,
-                onProgress: { _ in }
-            )
-            XCTFail("failed durable index flush must abort before acknowledgement")
-        } catch {}
-
-        XCTAssertTrue(durability.synchronizedFiles.contains(".native-import-index.json"))
-        let savedTypes = await transport.savedTypes
-        XCTAssertTrue(savedTypes.isEmpty, "ACK must follow a fully durable commit")
-    }
-
-    func testRestartRepairsPublishedDirectoryMissingIndexAndReturnsExactReceipt() async throws {
-        let fixture = try ImportFixture(testCase: self)
-        let destination = try temporaryImportDirectory(for: self)
-        let firstTransport = ImportTransport(results: [])
-        let failing = ScarecrowMacCanonicalPackageReceiver(
-            transport: firstTransport,
-            recordingsDirectory: destination,
-            durability: FailingImportDurability(failingFile: ".native-import-index.json"))
-        do {
-            _ = try await failing.receive(packageRecords: fixture.packageRecords, onProgress: { _ in })
-            XCTFail("fault injection must stop before durable index publication")
-        } catch {}
-        let directory = try XCTUnwrap(
-            try FileManager.default.contentsOfDirectory(at: destination, includingPropertiesForKeys: nil)
-                .first { $0.lastPathComponent.hasSuffix("_phone") })
-        let receiptURL = directory.appendingPathComponent("phone_import.json")
-        let originalReceipt = try Data(contentsOf: receiptURL)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path))
-        try? FileManager.default.removeItem(at: destination.appendingPathComponent(".native-import-index.json"))
-
-        let restartTransport = ImportTransport(results: [])
-        let restarted = ScarecrowMacCanonicalPackageReceiver(
-            transport: restartTransport,
-            recordingsDirectory: destination)
-        let replay = try await restarted.receive(packageRecords: fixture.packageRecords, onProgress: { _ in })
-
-        XCTAssertTrue(replay.values.allSatisfy { $0 == .duplicate })
-        XCTAssertEqual(try Data(contentsOf: receiptURL), originalReceipt)
-        // Restart cannot prove ownership of a marker created by the failed
-        // process, so it preserves that marker while still repairing/acking.
-        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path))
-        let repairedIndex = try Data(contentsOf: destination.appendingPathComponent(".native-import-index.json"))
-        XCTAssertTrue(String(decoding: repairedIndex, as: UTF8.self).contains(fixture.sessionID))
-        let savedTypes = await restartTransport.savedTypes
-        XCTAssertEqual(savedTypes, [ScarecrowRecordType.sessionAck.rawValue])
+    func testSessionIDValidation() {
+        XCTAssertTrue(ScarecrowMacSessionIDValidator.isValidSessionID("2026-08-23_01.test"))
+        XCTAssertFalse(ScarecrowMacSessionIDValidator.isValidSessionID("../../private"))
+        XCTAssertFalse(ScarecrowMacSessionIDValidator.isValidSessionID(""))
     }
 
     func testCommitRejectsSourceMutationBetweenValidationAndCanonicalCopy() async throws {
@@ -511,118 +245,196 @@ final class ScarecrowImportTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(at: quarantine, includingPropertiesForKeys: nil).count, 1)
     }
 
-    func testIndexRepairRejectsSymlinkedCanonicalAsset() async throws {
-        let fixture = try ImportFixture(testCase: self)
+    // MARK: - Canonical committer safety (retained from the retired cloud receiver)
+
+    func testCanonicalCommitPublishesReceiptClearsOwnedMarkerThenReplaysAndQuarantinesCorruptBytes() async throws {
         let destination = try temporaryImportDirectory(for: self)
-        let receiver = ScarecrowMacCanonicalPackageReceiver(
-            transport: ImportTransport(results: []),
-            recordingsDirectory: destination)
-        _ = try await receiver.receive(packageRecords: fixture.packageRecords, onProgress: { _ in })
+        let package = try canonicalPackage(
+            sessionID: "10000000-0000-4000-8000-000000000001",
+            audio: Data("closed-audio".utf8),
+            events: try canonicalEventsData(text: "hello"),
+            createdAt: 1_777_000_000)
+        let committer = ScarecrowMacCanonicalCommitter(recordingsDirectory: destination)
+
+        let first = try await committer.commit(package, onProgress: { _ in })
+        XCTAssertEqual(first.disposition, .imported)
+        let receiptURL = try XCTUnwrap(first.receiptURL)
+        let directory = receiptURL.deletingLastPathComponent()
+        XCTAssertTrue(directory.lastPathComponent.hasSuffix("_phone"))
+        for name in ["audio.wav", "iphone_events.jsonl", "transcript.jsonl", "phone_import.json"] {
+            XCTAssertTrue(
+                FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path))
+        }
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path))
+        let index = try Data(contentsOf: destination.appendingPathComponent(".native-import-index.json"))
+        XCTAssertTrue(String(decoding: index, as: UTF8.self).contains(package.document.sessionID))
+        let originalReceipt = try Data(contentsOf: receiptURL)
+
+        let replay = try await committer.commit(package, onProgress: { _ in })
+        XCTAssertEqual(replay.disposition, .duplicate)
+        XCTAssertEqual(try Data(contentsOf: receiptURL), originalReceipt)
+
+        try Data("corrupt".utf8).write(to: directory.appendingPathComponent("audio.wav"))
+        let corruptReplay = try await committer.commit(package, onProgress: { _ in })
+        XCTAssertEqual(corruptReplay.disposition, .quarantined)
+        XCTAssertNil(corruptReplay.receipt)
+    }
+
+    func testForeignOrUnreadableMarkerSurvivesDuplicateReplay() async throws {
+        let destination = try temporaryImportDirectory(for: self)
+        let package = try canonicalPackage(
+            sessionID: "10000000-0000-4000-8000-000000000002",
+            audio: Data("marker-audio".utf8),
+            createdAt: 1_777_000_010)
+        let committer = ScarecrowMacCanonicalCommitter(recordingsDirectory: destination)
+        let imported = try await committer.commit(package, onProgress: { _ in })
+        let directory = try XCTUnwrap(imported.receiptURL).deletingLastPathComponent()
+        let indexURL = destination.appendingPathComponent(".native-import-index.json")
+        let markerURL = directory.appendingPathComponent(".active")
+
+        try FileManager.default.removeItem(at: indexURL)
+        let foreign = try JSONSerialization.data(withJSONObject: [
+            "owner": "native-import-supervisor",
+            "phase": "native-import-processing",
+            "token": "another-import-attempt",
+        ])
+        try foreign.write(to: markerURL, options: .atomic)
+        let foreignReplay = try await committer.commit(package, onProgress: { _ in })
+        XCTAssertEqual(foreignReplay.disposition, .duplicate)
+        XCTAssertEqual(try Data(contentsOf: markerURL), foreign)
+
+        try FileManager.default.removeItem(at: indexURL)
+        try Data("not-json".utf8).write(to: markerURL, options: .atomic)
+        let unreadableReplay = try await committer.commit(package, onProgress: { _ in })
+        XCTAssertEqual(unreadableReplay.disposition, .duplicate)
+        XCTAssertEqual(try Data(contentsOf: markerURL), Data("not-json".utf8))
+    }
+
+    func testIndexRepairRejectsCorruptOptionalEvents() async throws {
+        let destination = try temporaryImportDirectory(for: self)
+        let package = try canonicalPackage(
+            sessionID: "10000000-0000-4000-8000-000000000003",
+            audio: Data("closed-audio".utf8),
+            events: try canonicalEventsData(text: "hello"),
+            createdAt: 1_777_000_020)
+        let committer = ScarecrowMacCanonicalCommitter(recordingsDirectory: destination)
+        let imported = try await committer.commit(package, onProgress: { _ in })
+        let directory = try XCTUnwrap(imported.receiptURL).deletingLastPathComponent()
+        let indexURL = destination.appendingPathComponent(".native-import-index.json")
+        try FileManager.default.removeItem(at: indexURL)
+        try Data("torn-events".utf8).write(to: directory.appendingPathComponent("iphone_events.jsonl"))
+
+        let replay = try await committer.commit(package, onProgress: { _ in })
+        XCTAssertEqual(replay.disposition, .quarantined)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: indexURL.path))
+    }
+
+    func testDurabilityFailureBeforeIndexCommitNeverReportsSuccess() async throws {
+        let destination = try temporaryImportDirectory(for: self)
+        let package = try canonicalPackage(
+            sessionID: "10000000-0000-4000-8000-000000000004",
+            audio: Data("durable-audio".utf8),
+            createdAt: 1_777_000_030)
+        let durability = FailingImportDurability(failingFile: ".native-import-index.json")
+        let committer = ScarecrowMacCanonicalCommitter(
+            recordingsDirectory: destination,
+            durability: durability)
+
+        do {
+            _ = try await committer.commit(package, onProgress: { _ in })
+            XCTFail("failed durable index flush must abort before reporting success")
+        } catch {}
+        XCTAssertTrue(durability.synchronizedFiles.contains(".native-import-index.json"))
+    }
+
+    func testRestartAfterFaultInjectionReturnsExactReceiptAndPreservesMarker() async throws {
+        let destination = try temporaryImportDirectory(for: self)
+        let package = try canonicalPackage(
+            sessionID: "10000000-0000-4000-8000-000000000005",
+            audio: Data("restart-audio".utf8),
+            createdAt: 1_777_000_040)
+        let failing = ScarecrowMacCanonicalCommitter(
+            recordingsDirectory: destination,
+            durability: FailingImportDurability(failingFile: ".native-import-index.json"))
+        do {
+            _ = try await failing.commit(package, onProgress: { _ in })
+            XCTFail("fault injection must stop before durable index publication")
+        } catch {}
         let directory = try XCTUnwrap(
             try FileManager.default.contentsOfDirectory(at: destination, includingPropertiesForKeys: nil)
                 .first { $0.lastPathComponent.hasSuffix("_phone") })
+        let receiptURL = directory.appendingPathComponent("phone_import.json")
+        let originalReceipt = try Data(contentsOf: receiptURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path))
+        let indexURL = destination.appendingPathComponent(".native-import-index.json")
+        try? FileManager.default.removeItem(at: indexURL)
+
+        let restarted = ScarecrowMacCanonicalCommitter(recordingsDirectory: destination)
+        let replay = try await restarted.commit(package, onProgress: { _ in })
+
+        XCTAssertEqual(replay.disposition, .duplicate)
+        XCTAssertEqual(try Data(contentsOf: receiptURL), originalReceipt)
+        // Restart cannot prove ownership of a marker created by the failed
+        // process, so it preserves that marker while still repairing the index.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent(".active").path))
+        let repairedIndex = try Data(contentsOf: indexURL)
+        XCTAssertTrue(String(decoding: repairedIndex, as: UTF8.self).contains(package.document.sessionID))
+    }
+
+    func testIndexRepairRejectsSymlinkedCanonicalAsset() async throws {
+        let destination = try temporaryImportDirectory(for: self)
+        let package = try canonicalPackage(
+            sessionID: "10000000-0000-4000-8000-000000000006",
+            audio: Data("closed-audio".utf8),
+            createdAt: 1_777_000_050)
+        let committer = ScarecrowMacCanonicalCommitter(recordingsDirectory: destination)
+        let imported = try await committer.commit(package, onProgress: { _ in })
+        let directory = try XCTUnwrap(imported.receiptURL).deletingLastPathComponent()
         let audio = directory.appendingPathComponent("audio.wav")
         let external = destination.appendingPathComponent("external.wav")
         try Data("closed-audio".utf8).write(to: external)
         try FileManager.default.removeItem(at: audio)
         try FileManager.default.createSymbolicLink(at: audio, withDestinationURL: external)
-        try FileManager.default.removeItem(at: destination.appendingPathComponent(".native-import-index.json"))
+        let indexURL = destination.appendingPathComponent(".native-import-index.json")
+        try FileManager.default.removeItem(at: indexURL)
 
-        let replay = try await receiver.receive(packageRecords: fixture.packageRecords, onProgress: { _ in })
-        XCTAssertTrue(replay.values.allSatisfy { $0 == .quarantined })
-        XCTAssertFalse(FileManager.default.fileExists(
-            atPath: destination.appendingPathComponent(".native-import-index.json").path))
+        let replay = try await committer.commit(package, onProgress: { _ in })
+        XCTAssertEqual(replay.disposition, .quarantined)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: indexURL.path))
     }
 
-    func testLaunchNotificationAndBoundedForegroundRefreshNeedNoSessionID() async throws {
-        let transport = ImportTransport(results: Array(repeating: .init(
-            changedRecords: [],
-            serverChangeToken: ScarecrowServerChangeToken(tokenString: "next")
-        ), count: 3))
-        let sync = ScarecrowMacZoneSync(
-            transport: transport,
-            cursorStore: ImportCursor(),
-            receiver: ImportReceiver(outcomes: [:]),
-            dispositions: ImportDispositions()
-        )
-        final class Clock: @unchecked Sendable {
-            var date = Date(timeIntervalSince1970: 0)
+    private func canonicalPackage(
+        sessionID: String,
+        audio: Data,
+        events: Data? = nil,
+        createdAt: TimeInterval
+    ) throws -> ScarecrowMacCanonicalPackage {
+        let audioDigest = SHA256.hash(data: audio).map { String(format: "%02x", $0) }.joined()
+        let eventsDigest: String? = events.map { data in
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         }
-        let clock = Clock()
-        let scheduler = ScarecrowMacImportScheduler(
-            sync: sync,
-            foregroundInterval: 30,
-            now: { clock.date }
-        )
-
-        try await scheduler.launch(onProgress: { _ in })
-        try await scheduler.cloudKitNotification(onProgress: { _ in })
-        try await scheduler.foregroundRefresh(onProgress: { _ in })
-        try await scheduler.foregroundRefresh(onProgress: { _ in })
-        clock.date = clock.date.addingTimeInterval(31)
-        try await scheduler.foregroundRefresh(onProgress: { _ in })
-
-        let fetchCount = await transport.fetchCount
-        XCTAssertEqual(fetchCount, 4)
+        let made = try SessionManifestDocument.make(
+            sessionID: sessionID,
+            chunkSHA256: audioDigest,
+            chunkBytes: Int64(audio.count),
+            eventsSHA256: eventsDigest,
+            eventsBytes: events.map { Int64($0.count) },
+            createdAt: Date(timeIntervalSince1970: createdAt))
+        return .init(
+            document: made.document,
+            manifestDigest: made.manifestDigest,
+            audioData: audio,
+            eventsData: events)
     }
-}
 
-private actor ImportCursor: ScarecrowCursorStore {
-    var token: ScarecrowServerChangeToken?
-    var savedTokens: [ScarecrowServerChangeToken?] = []
-
-    func loadToken(for zoneID: CKRecordZone.ID) async throws -> ScarecrowServerChangeToken? { token }
-    func saveToken(_ token: ScarecrowServerChangeToken?, for zoneID: CKRecordZone.ID) async throws {
-        self.token = token
-        savedTokens.append(token)
-    }
-    func resetToken(for zoneID: CKRecordZone.ID) async throws { token = nil }
-}
-
-private actor ImportDispositions: ScarecrowMacDispositionStoring {
-    var values: [String: ScarecrowMacImportDisposition] = [:]
-    func save(_ disposition: ScarecrowMacImportDisposition, recordName: String) async throws {
-        values[recordName] = disposition
-    }
-}
-
-private actor ImportReceiver: ScarecrowMacImportReceiving {
-    let outcomes: [String: ScarecrowMacImportDisposition]
-    var receivedNames: [String] = []
-    init(outcomes: [String: ScarecrowMacImportDisposition]) { self.outcomes = outcomes }
-    func receive(
-        packageRecords: [CKRecord],
-        onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
-    ) async throws -> [String: ScarecrowMacImportDisposition] {
-        receivedNames.append(contentsOf: packageRecords.map(\.recordID.recordName))
-        return outcomes
-    }
-}
-
-private actor ImportTransport: ScarecrowCloudTransport {
-    var results: [ScarecrowZoneChangesResult]
-    var savedTypes: [String] = []
-    var fetchCount = 0
-
-    init(results: [ScarecrowZoneChangesResult]) { self.results = results }
-    func save(_ record: CKRecord) async throws -> CKRecord {
-        savedTypes.append(record.recordType)
-        return record
-    }
-    func record(for recordID: CKRecord.ID) async throws -> CKRecord {
-        throw ScarecrowCloudError.recordNotFound(recordID.recordName)
-    }
-    func createCustomZoneIfNeeded(zoneID: CKRecordZone.ID) async throws {}
-    func save(records: [CKRecord], recordIDsToDelete: [CKRecord.ID]) async throws -> [CKRecord] { records }
-    func fetchZoneChanges(
-        zoneID: CKRecordZone.ID,
-        since token: ScarecrowServerChangeToken?
-    ) async throws -> ScarecrowZoneChangesResult {
-        fetchCount += 1
-        if results.isEmpty {
-            return .init(changedRecords: [], serverChangeToken: token)
-        }
-        return results.removeFirst()
+    private func canonicalEventsData(text: String) throws -> Data {
+        try ScarecrowEventsAsset(events: [
+            ScarecrowSessionEvent(
+                kind: .note,
+                timestamp: Date(timeIntervalSince1970: 0),
+                text: text),
+        ]).canonicalJSONLData()
     }
 }
 
@@ -649,79 +461,6 @@ private final class FailingImportDurability: ScarecrowMacImportDurability, @unch
     }
 
     func synchronizeDirectory(at url: URL) throws {}
-}
-
-private struct ImportFixture {
-    let sessionID = "10000000-0000-4000-8000-000000000001"
-    let packageRecords: [CKRecord]
-    let ackRecord: CKRecord
-    let unknownRecord: CKRecord
-    let deletedID: CKRecord.ID
-
-    init(testCase: XCTestCase) throws {
-        let directory = try temporaryImportDirectory(for: testCase)
-        let audio = Data("closed-audio".utf8)
-        let audioURL = directory.appendingPathComponent("audio.wav")
-        try audio.write(to: audioURL)
-        let audioDigest = SHA256.hash(data: audio).map { String(format: "%02x", $0) }.joined()
-        let events = ScarecrowEventsAsset(events: [
-            ScarecrowSessionEvent(
-                kind: .note,
-                timestamp: Date(timeIntervalSince1970: 0),
-                text: "hello"
-            ),
-        ])
-        let eventsData = try events.canonicalJSONLData()
-        let eventsURL = directory.appendingPathComponent("iphone_events.jsonl")
-        try eventsData.write(to: eventsURL)
-        let eventsDigest = SHA256.hash(data: eventsData).map { String(format: "%02x", $0) }.joined()
-        let made = try SessionManifestDocument.make(
-            sessionID: sessionID,
-            chunkSHA256: audioDigest,
-            chunkBytes: Int64(audio.count),
-            eventsSHA256: eventsDigest,
-            eventsBytes: Int64(eventsData.count),
-            createdAt: Date(timeIntervalSince1970: 1_777_000_000)
-        )
-        let manifestURL = directory.appendingPathComponent("manifest.json")
-        try made.document.canonicalData().write(to: manifestURL)
-        let manifest = try SessionManifestRecord(
-            sessionID: sessionID,
-            manifestDigest: made.manifestDigest,
-            manifest: CKAsset(fileURL: manifestURL),
-            totalBytes: Int64(audio.count),
-            version: 2,
-            eventsAsset: CKAsset(fileURL: eventsURL),
-            eventsBytes: Int64(eventsData.count),
-            eventsSHA256: eventsDigest
-        ).record()
-        let chunk = try SessionChunkRecord(
-            sessionID: sessionID,
-            sha256: audioDigest,
-            manifestDigest: made.manifestDigest,
-            bytes: CKAsset(fileURL: audioURL)
-        ).record()
-        let eventRecord = try SessionEventsRecord(
-            sessionID: sessionID,
-            sha256: eventsDigest,
-            manifestDigest: made.manifestDigest,
-            events: CKAsset(fileURL: eventsURL),
-            totalBytes: Int64(eventsData.count)
-        ).record()
-        packageRecords = [manifest, chunk, eventRecord]
-        let receiptURL = directory.appendingPathComponent("receipt.json")
-        try Data("receipt".utf8).write(to: receiptURL)
-        ackRecord = try SessionAckRecord(
-            sessionID: sessionID,
-            receiptDigest: String(repeating: "a", count: 64),
-            receipt: CKAsset(fileURL: receiptURL)
-        ).record()
-        unknownRecord = CKRecord(
-            recordType: "FutureRecord",
-            recordID: .init(recordName: "future", zoneID: ScarecrowZoneConfig.defaultZoneID)
-        )
-        deletedID = .init(recordName: "deleted", zoneID: ScarecrowZoneConfig.defaultZoneID)
-    }
 }
 
 private func temporaryImportDirectory(for testCase: XCTestCase) throws -> URL {

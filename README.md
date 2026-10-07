@@ -535,6 +535,9 @@ Phone-originated event bytes are retained verbatim as `iphone_events.jsonl`.
 Mac consumers receive a deterministic, one-way `transcript.jsonl` compatibility
 projection; that view never becomes receipt or replay identity. A terminal Mac
 content rejection retains phone bytes and never falls through to CloudKit retry.
+With the legacy Mac CloudKit consumer retired, phone fallback uploads have no active
+production Mac cloud consumer (the no-consumer retention gap); exact receipts remain
+required before purge, and retirement does not qualify fallback or authorize deleting uploads.
 The project predeclares synchronized Shared, iOS, Mac, and matching test folders
 so app lanes do not edit the project file. The shared contract performs no Apple-side
 writes without entitlements.
@@ -542,8 +545,8 @@ The Mac app code is split by role under `native/ScarecrowMac/` (`App/`, `Models/
 `Services/`, `ViewModels/`, `Views/`). Contract tests scan it through `mac_source()` in
 `tests/mac_source.py`, which joins those files in their original order. The microphone
 permission protocol/state/provider live in `Services/ScarecrowMicrophonePermission.swift`,
-and the legacy CloudKit coordinator/speech-daemon XCTest cases and their fixtures live in
-`native/ScarecrowMacTests/ScarecrowMacLegacySTTTests.swift`.
+and the session-ID validator lives in `Models/ScarecrowMacCoreTypes.swift`. Legacy Mac CloudKit
+coordinator, STT daemon, and associated test fixtures are retired.
 
 Use the bounded native gate for the shared foundation:
 

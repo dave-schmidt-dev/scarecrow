@@ -25,11 +25,22 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Mac Models readiness uses recorder status observations, keeps configured, asset, and runtime
   evidence distinct, and orders status commands with GGUF selection commands.
 - The Mac microphone permission protocol, state and live provider move unchanged to
-  `native/ScarecrowMac/Services/ScarecrowMicrophonePermission.swift`; the legacy
-  CloudKit coordinator and speech-daemon XCTest cases (with their fixtures) move to
-  `native/ScarecrowMacTests/ScarecrowMacLegacySTTTests.swift`. This is
-  behavior-preserving decomposition: the legacy path stays available and no owner,
-  bytes or permissions change.
+  `native/ScarecrowMac/Services/ScarecrowMicrophonePermission.swift`; no owner, bytes
+  or permissions change.
+
+### Removed
+- Retired the legacy Mac CloudKit polling consumer and STT speech-daemon stack
+  (`ScarecrowMacCoordinator.swift`, `ScarecrowSpeechStack.swift`,
+  `ScarecrowMacViewModel.swift`, the legacy STT test suite
+  `ScarecrowMacLegacySTTTests.swift`, and the CloudKit sync/scheduler/receiver
+  components in `ScarecrowImport.swift`). The surviving Mac receive path is the
+  authenticated phone-to-Mac local nearby transfer, which commits through the
+  canonical local committer with durable `phone_import.json` receipts and
+  quarantine handling. This retirement did not break an active receiver and
+  neither qualifies nor deletes existing fallback uploads: uploaded phone
+  packages already had no production Mac cloud consumer or acknowledgement (an
+  existing no-consumer retention gap) and remain retained; the exact receipt is
+  still required before purge.
 
 ### Fixed
 - A failed or stale input-device switch restarts the previous echo-cancellation capture (or shows a visible raw-mic warning) instead of leaving AEC stopped; two AEC aggregates are never live at once.

@@ -27,10 +27,8 @@ DOMAIN = SHARED_DIR / "ScarecrowDomain.swift"
 
 GATE = ROOT / "scripts" / "native_mvp_gate.py"
 
-CONTRACT_DOC = ROOT / "docs" / "native" / "mvp-cloudkit-contract.md"
 CAPTURE_LIFECYCLE_CONTRACT = ROOT / "docs" / "capture-lifecycle-owner-contract.md"
 INVARIANTS_DOC = ROOT / "INVARIANTS.md"
-README_DOC = ROOT / "README.md"
 SHARED_TEST_SCHEME = (
     ROOT
     / "native"
@@ -41,7 +39,6 @@ SHARED_TEST_SCHEME = (
 )
 IOS_TEST_SCHEME = SHARED_TEST_SCHEME.with_name("ScarecrowiOSTests.xcscheme")
 MAC_TEST_SCHEME = SHARED_TEST_SCHEME.with_name("ScarecrowMacTests.xcscheme")
-
 
 IOS_SPEECH_ENGINE_TESTS = (
     ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowSpeechEngineTests.swift"
@@ -238,50 +235,6 @@ def test_custom_zone_pagination_cursor_and_acks() -> None:
     # Acknowledgement writes and partial failures
     assert "SessionAckRecord" in shared_source
     assert "partialFailure" in shared_source
-
-
-def test_inv10_invariants_and_documentation() -> None:
-    invariants = INVARIANTS_DOC.read_text()
-    contract_doc = CONTRACT_DOC.read_text()
-    readme = README_DOC.read_text()
-
-    # INV-10 in INVARIANTS.md
-    assert "### INV-10" in invariants
-    assert "durably closed before publishing a manifest" in invariants
-    assert "deterministic order" in invariants
-    assert "surfaces every bounded wait" in invariants
-    assert "legacy package compatibility" in invariants
-
-    # mvp-cloudkit-contract.md documentation
-    assert "ScarecrowZone" in contract_doc
-    assert "SessionManifest" in contract_doc
-    assert "SessionChunk" in contract_doc
-    assert "SessionEvents" in contract_doc
-    assert "SessionAck" in contract_doc
-    assert "phone_import.json" in contract_doc
-    assert "canonical JSON Lines" in contract_doc or "JSONL" in contract_doc
-    assert "INV-10" in contract_doc
-
-    # README.md documentation
-    assert "ScarecrowZone" in readme
-    assert "phone_import.json" in readme
-
-    # Legacy package compatibility fixture check (v1 manifest with no events asset)
-    legacy_manifest_identity = {
-        "channel_count": 1,
-        "chunk_bytes": 512,
-        "chunk_sha256": "a" * 64,
-        "created_at": "1970-01-01T00:00:00Z",
-        "pcm_encoding": "wav-lpcm-16000-mono-int16-le",
-        "sample_rate": 16000,
-        "session_id": "legacy-session-fixture",
-        "v": 1,
-    }
-    canonical_legacy_json = json.dumps(
-        legacy_manifest_identity, sort_keys=True, separators=(",", ":")
-    )
-    legacy_digest = hashlib.sha256(canonical_legacy_json.encode("utf-8")).hexdigest()
-    assert len(legacy_digest) == 64
 
 
 def test_native_capture_owner_boundary_points_to_future_contract() -> None:

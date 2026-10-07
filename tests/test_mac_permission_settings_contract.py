@@ -6,19 +6,12 @@ from tests.mac_source import MAC_DIR, mac_source, mac_source_files
 ROOT = Path(__file__).resolve().parents[1]
 MAC_TESTS_DIR = ROOT / "native" / "ScarecrowMacTests"
 PERMISSION_SEAM = MAC_DIR / "Services" / "ScarecrowMicrophonePermission.swift"
+COORDINATOR = MAC_DIR / "Services" / "ScarecrowMacCoordinator.swift"
+SPEECH_STACK = MAC_DIR / "Services" / "ScarecrowSpeechStack.swift"
+CORE_TYPES = MAC_DIR / "Models" / "ScarecrowMacCoreTypes.swift"
 VIEW_MODEL = MAC_DIR / "ViewModels" / "ScarecrowMacViewModel.swift"
 LEGACY_STT_TESTS = MAC_TESTS_DIR / "ScarecrowMacLegacySTTTests.swift"
 LEGACY_STT_HOST = MAC_TESTS_DIR / "ScarecrowMacTests.swift"
-
-LEGACY_STT_CASES = (
-    "testExactManifestThenChunkFetchAndTranscript",
-    "testAssetsAreCopiedBeforeRead",
-    "testSizeDigestWAVAndVADFailures",
-    "testBusyTimeoutAndAccountErrors",
-    "testSessionIDValidation",
-    "testSpeechStackEndpointPrefersRuntimeOverrideAndRejectsBlankValues",
-    "testSpeechDaemonProtocolMatchesVersionTwoFraming",
-)
 
 
 def test_mac_settings_exposes_truthful_recording_permission_actions() -> None:
@@ -72,7 +65,6 @@ def test_start_requests_microphone_before_bridge_start_command() -> None:
 
 def test_microphone_permission_types_are_preserved_in_the_services_seam() -> None:
     service = PERMISSION_SEAM.read_text(encoding="utf-8")
-    view_model = VIEW_MODEL.read_text(encoding="utf-8")
 
     assert (
         "public protocol ScarecrowMacMicrophonePermissionProviding: AnyObject"
@@ -80,12 +72,6 @@ def test_microphone_permission_types_are_preserved_in_the_services_seam() -> Non
     )
     assert "public enum ScarecrowMacMicrophonePermissionState: Equatable" in service
     assert "public final class LiveScarecrowMacMicrophonePermissionProvider" in service
-    for declaration in (
-        "ScarecrowMacMicrophonePermissionProviding",
-        "ScarecrowMacMicrophonePermissionState",
-        "LiveScarecrowMacMicrophonePermissionProvider",
-    ):
-        assert declaration not in view_model
     for behavior in (
         "AVAudioApplication.shared.recordPermission",
         "AVAudioApplication.requestRecordPermission()",
@@ -97,29 +83,41 @@ def test_microphone_permission_types_are_preserved_in_the_services_seam() -> Non
         assert behavior in mac_source()
 
 
-def test_mac_source_orders_the_permission_seam_after_the_view_model() -> None:
+def test_mac_source_orders_the_permission_seam_after_core_types() -> None:
     names = [path.relative_to(MAC_DIR).as_posix() for path in mac_source_files()]
     assert names.index("Services/ScarecrowMicrophonePermission.swift") == (
-        names.index("ViewModels/ScarecrowMacViewModel.swift") + 1
+        names.index("Models/ScarecrowMacCoreTypes.swift") + 1
     )
 
 
-def test_legacy_stt_cases_and_helpers_are_extracted_into_the_named_seam() -> None:
-    legacy = LEGACY_STT_TESTS.read_text(encoding="utf-8")
+def test_session_id_validator_is_preserved_in_core_types() -> None:
+    core_types = CORE_TYPES.read_text(encoding="utf-8")
+    assert "public enum ScarecrowMacSessionIDValidator" in core_types
+    assert "public static func isValidSessionID(_ value: String) -> Bool" in core_types
+    assert "public static func isValid(" not in core_types
+    loader = (MAC_DIR / "Services" / "ScarecrowMacArtifactLoader.swift").read_text(
+        encoding="utf-8"
+    )
+    assert "ScarecrowMacSessionIDValidator.isValidSessionID(sessionID)" in loader
+
+
+def test_legacy_stt_and_cloud_components_are_retired() -> None:
+    assert not COORDINATOR.exists()
+    assert not SPEECH_STACK.exists()
+    assert not VIEW_MODEL.exists()
+    assert not LEGACY_STT_TESTS.exists()
+    app = mac_source()
+    assert "ScarecrowMacViewModel" not in app
+    assert "ScarecrowMacCoordinator" not in app
+    assert "ScarecrowSpeechStack" not in app
     remaining = LEGACY_STT_HOST.read_text(encoding="utf-8")
-
-    for case in LEGACY_STT_CASES:
-        assert f"func {case}(" in legacy
-        assert case not in remaining
-    for helper in ("class FakeDatabase", "class FakeSpeech", "struct Fixture"):
-        assert helper in legacy
-        assert helper not in remaining
     assert "func temporaryDirectory(for testCase: XCTestCase)" in remaining
-    assert "func temporaryDirectory" not in legacy
-
-
-def test_legacy_stt_seam_uses_the_shared_temporary_directory_helper() -> None:
-    legacy = LEGACY_STT_TESTS.read_text(encoding="utf-8")
-    assert "try temporaryDirectory(for: testCase)" in legacy
-    assert "String(repeating: self, count: count)" in legacy
-    assert ".repeated(" not in LEGACY_STT_HOST.read_text(encoding="utf-8")
+    for case in (
+        "testExactManifestThenChunkFetchAndTranscript",
+        "testAssetsAreCopiedBeforeRead",
+        "testSizeDigestWAVAndVADFailures",
+        "testBusyTimeoutAndAccountErrors",
+        "testSpeechStackEndpointPrefersRuntimeOverrideAndRejectsBlankValues",
+        "testSpeechDaemonProtocolMatchesVersionTwoFraming",
+    ):
+        assert case not in remaining

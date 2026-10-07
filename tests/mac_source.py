@@ -18,9 +18,6 @@ MAC_DIR = Path(__file__).resolve().parents[1] / "native" / "ScarecrowMac"
 FOLDERS = ("App", "Models", "Services", "ViewModels", "Views")
 ORDER = (
     "Models/ScarecrowMacCoreTypes.swift",
-    "Services/ScarecrowMacCoordinator.swift",
-    "Services/ScarecrowSpeechStack.swift",
-    "ViewModels/ScarecrowMacViewModel.swift",
     "Services/ScarecrowMicrophonePermission.swift",
     "Models/ScarecrowTranscriptTypes.swift",
     "ViewModels/ScarecrowLocalRecorderViewModel.swift",

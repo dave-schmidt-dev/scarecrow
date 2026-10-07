@@ -1,11 +1,5 @@
-import AppKit
-import AVFAudio
-import CloudKit
-import CryptoKit
-import Darwin
 import Foundation
 import SwiftUI
-import ScarecrowShared
 
 public enum ScarecrowMacTextSize: String, CaseIterable, Identifiable, Sendable {
     case standard
@@ -34,47 +28,14 @@ public enum ScarecrowMacTextSize: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public enum ScarecrowMacAccountState: Equatable, Sendable {
-    case checking
-    case available
-    case unavailable
-}
-
-@MainActor
-public protocol ScarecrowMacAccountProviding {
-    func accountState() async -> ScarecrowMacAccountState
-}
-
 public enum ScarecrowMacError: Error, Equatable, LocalizedError, Sendable {
     case invalidSessionID
-    case accountUnavailable
-    case permissionDenied
-    case recordNotFound(String)
-    case invalidRecord(String)
     case stagingFailed(String)
-    case invalidWAV(String)
-    case sizeMismatch(expected: Int64, actual: Int64)
-    case digestMismatch(expected: String, actual: String)
-    case vadRejected(String)
-    case busy
-    case timeout(String)
-    case speechStack(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidSessionID: return "Enter a session ID using letters, numbers, ., _, or - only."
-        case .accountUnavailable: return "iCloud is unavailable for this Mac."
-        case .permissionDenied: return "CloudKit permission was denied."
-        case .recordNotFound(let name): return "CloudKit record was not found: \(name)"
-        case .invalidRecord(let message): return "Invalid CloudKit record: \(message)"
-        case .stagingFailed(let message): return "Could not stage CloudKit asset: \(message)"
-        case .invalidWAV(let message): return "The staged audio is not a supported WAV: \(message)"
-        case .sizeMismatch(let expected, let actual): return "Audio size mismatch (expected \(expected), got \(actual) bytes)."
-        case .digestMismatch(let expected, let actual): return "Audio digest mismatch (expected \(expected), got \(actual))."
-        case .vadRejected(let message): return "Audio was not admitted by the voice-activity check: \(message)"
-        case .busy: return "The speech stack is busy; try again when it is ready."
-        case .timeout(let operation): return "\(operation) timed out."
-        case .speechStack(let message): return "Speech stack failed: \(message)"
+        case .stagingFailed(let message): return "Could not stage local recording metadata: \(message)"
         }
     }
 }
@@ -136,83 +97,11 @@ public enum ScarecrowMacLibraryLocation {
     }
 }
 
-public struct ScarecrowMacProgress: Equatable, Sendable {
-    public enum Phase: String, Sendable {
-        case validating
-        case fetchingManifest
-        case stagingManifest
-        case fetchingChunk
-        case stagingChunk
-        case admittingAudio
-        case requestingSpeech
-        case complete
+public enum ScarecrowMacSessionIDValidator {
+    public static func isValidSessionID(_ value: String) -> Bool {
+        !value.isEmpty && value.count <= 128 && value.unicodeScalars.allSatisfy {
+            ($0.value >= 48 && $0.value <= 57) || ($0.value >= 65 && $0.value <= 90) ||
+            ($0.value >= 97 && $0.value <= 122) || $0 == "." || $0 == "_" || $0 == "-"
+        }
     }
-
-    public let phase: Phase
-    public let message: String
-    public let fraction: Double
-
-    public init(phase: Phase, message: String, fraction: Double) {
-        self.phase = phase
-        self.message = message
-        self.fraction = min(max(fraction, 0), 1)
-    }
-}
-
-public struct ScarecrowWAVInfo: Equatable, Sendable {
-    public let dataOffset: Int
-    public let dataLength: Int
-    public let sampleRate: Int
-    public let channelCount: Int
-    public let bitsPerSample: Int
-
-    public var durationSeconds: Double {
-        Double(dataLength) / Double(sampleRate * channelCount * bitsPerSample / 8)
-    }
-}
-
-public struct ScarecrowVADPolicy: Equatable, Sendable {
-    public var maximumDurationSeconds: Double
-    public var minimumRMS: Double
-    public var maximumWAVBytes: Int
-
-    public init(maximumDurationSeconds: Double = 30, minimumRMS: Double = 0.005, maximumWAVBytes: Int = 1_000_000) {
-        self.maximumDurationSeconds = maximumDurationSeconds
-        self.minimumRMS = minimumRMS
-        self.maximumWAVBytes = maximumWAVBytes
-    }
-}
-
-public protocol ScarecrowSpeechStack: Sendable {
-    func transcribe(wavURL: URL, timeout: TimeInterval) async throws -> String
-}
-
-public struct ScarecrowMacRunResult: Equatable, Sendable {
-    public let sessionID: String
-    public let transcript: String
-    public let manifestRecordName: String
-    public let chunkRecordName: String
-}
-
-struct ManifestRecordValues {
-    let record: CKRecord
-    let asset: CKAsset
-    let digest: String
-    let totalBytes: Int64
-}
-
-struct ChunkRecordValues {
-    let record: CKRecord
-    let asset: CKAsset
-    let digest: String
-}
-
-/// The Mac lane consumes one immutable CloudKit manifest and its one chunk.
-/// It deliberately has no capture, polling, background, or account-discovery API.
-public protocol ScarecrowMacTranscribing: Sendable {
-    func run(
-        sessionID: String,
-        onProgress: @Sendable @escaping (ScarecrowMacProgress) -> Void,
-        onTranscript: @Sendable @escaping (String) -> Void
-    ) async throws -> ScarecrowMacRunResult
 }

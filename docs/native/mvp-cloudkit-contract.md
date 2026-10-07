@@ -22,6 +22,12 @@ reviewed native navigation and status design in
 `reports/2026-08-25-native-alpha-ux-mockups.html`. Production CloudKit and
 TestFlight remain out of scope.
 
+## Cloud Consumer Scope and Retention Gap (2026-10-07)
+
+On macOS, the legacy CloudKit coordinator and its background zone-change polling consumer have been retired. The surviving Mac transfer path is local peer transfer: the authenticated Bonjour/TCP transport (`_scarecrow-pair._tcp` / `_scarecrow-xfer._tcp` over Network.framework with the pinned TLS profile) plus the local bridge client. The iOS phone fallback upload pipeline and the CloudKit record schemas (`SessionManifest`, `SessionChunk`, `SessionEvents`, `SessionAck`) remain defined, unchanged, and preserved in shared/iOS code; CloudKit account, container, schema, and entitlements are untouched.
+
+Because the production Mac CloudKit consumer is retired, uploaded packages are retained in CloudKit with no wired consumer to drain or acknowledge them (the no-consumer retention gap). The phone upload contract remains fallback-only; retirement of Mac CloudKit polling does not qualify fallback, does not authorize deleting uploads from the device or cloud, and does not stand in for the exact `phone_import.json` receipt required before any purge. No replacement cloud receiver is implied or promised by this contract.
+
 ## Custom Record Zone
 
 All Scarecrow sync records live in a dedicated custom record zone in the user's
@@ -122,18 +128,29 @@ When a package is imported on macOS, a deterministic receipt is created containi
 - `event_counts`: Map of event counts by kind (`note`, `context`, `task`, `speaker_hint`, `lifecycle`)
 - `status`: Import status string (`"imported"`)
 
-## Synchronization and Transport Architecture
+## Retired Mac Synchronization and Shared Primitives
 
-1. **Zone Change Pagination**: Changes are fetched using `CKFetchRecordZoneChangesOperation` / `database.recordZoneChanges` with `CKServerChangeToken` / `ScarecrowServerChangeToken`. Paginated batches are drained until `moreComing == false`.
-2. **Expired Token Recovery**: If CloudKit returns `CKError.changeTokenExpired` / `.changeTokenExpired`, the sync cursor is wiped in `ScarecrowCursorStore` and the fetch restarts from the beginning.
-3. **Durable Cursor Persistence**: `ScarecrowCursorStore` (`ScarecrowFileCursorStore`, `ScarecrowInMemoryCursorStore`) persists change tokens across process restarts.
-4. **Acknowledgement Writes**: After package validation and receipt creation, a `SessionAck` record is written to the custom zone.
-5. **Partial Failures**: Batch errors returning `CKError.partialFailure` map to `ScarecrowCloudError.partialFailure` with itemized error descriptions.
-6. **No Manual Session ID or Pointer**: Packages are self-contained and discovered automatically via zone changes. Multiple pending packages can be transferred and imported in a single sync pass.
+Historically the Mac consumer drained uploaded packages by polling the custom zone:
+paginated `CKFetchRecordZoneChangesOperation` / `database.recordZoneChanges` batches
+keyed by `CKServerChangeToken` / `ScarecrowServerChangeToken`, expired-token resets
+(`CKError.changeTokenExpired`), durable cursors in `ScarecrowCursorStore`, and
+`SessionAck` writes after import. That Mac-side consumption is retired: no Mac
+process polls the zone, advances a cursor, or writes an acknowledgement. The shared
+primitives remain in shared/iOS code for the phone upload side; their presence does
+not mean the phone actively polls a cursor today.
+
+Shared error mapping remains accurate: `CKError.partialFailure` maps to
+`ScarecrowCloudError.partialFailure` with itemized error descriptions. Packages
+remain self-contained: the phone still delivers without manual session ID or pointer
+coordination, and Mac discovery now happens through the authenticated local peer
+transfer session rather than zone polling. The surviving Mac receive path commits
+canonical packages through the local canonical committer and returns the exact
+`phone_import.json` receipt (see the retention boundary above).
 
 ## INV-10 Invariant Guarantees
 
 - **Durable Close**: Audio WAV and events assets must be durably closed and flushed before hashing, byte counting, or staging.
-- **Deterministic Record Order**: `SessionChunk` and `SessionEvents` records are saved to CloudKit *before* `SessionManifest`. `SessionAck` is saved *after* import receipt creation.
-- **Surfaced Bounded Waits**: All operations report fine-grained progress across every phase (`.validating`, `.stagingEvents`, `.stagingManifest`, `.savingChunk`, `.savingEvents`, `.savingManifest`, `.fetchingChanges`, `.importingPackage`, `.acknowledging`, `.complete`) and place finite timeouts around potentially blocking operations.
-- **Legacy Package Compatibility**: Receivers cleanly decode and import legacy v1 manifests (audio-only without events assets).
+- **Deterministic Record Order**: `SessionChunk` and `SessionEvents` records are saved to CloudKit *before* `SessionManifest`; `SessionAck` remains defined for the phone upload side, and no Mac production acknowledgement is written (retention boundary above).
+- **Surfaced Bounded Waits**: All shared operations report fine-grained progress across every phase (`.validating`, `.stagingEvents`, `.stagingManifest`, `.savingChunk`, `.savingEvents`, `.savingManifest`, `.fetchingChanges`, `.importingPackage`, `.acknowledging`, `.complete`) and place finite timeouts around potentially blocking operations.
+- **Legacy Package Compatibility**: The local canonical importer cleanly decodes and imports legacy v1 manifests (audio-only without events assets).
+- **Local Canonical Receipt Path**: The surviving Mac nearby receiver stages and validates the phone's byte-identical package, then commits it through `ScarecrowMacCanonicalCommitter.commitStaged`, which writes the canonical `phone_import.json` receipt and quarantines invalid or colliding packages.
