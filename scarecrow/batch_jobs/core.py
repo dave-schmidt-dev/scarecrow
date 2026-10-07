@@ -27,6 +27,7 @@ from .models import (
 )
 from .properties import _CoordinatorPropertiesMixin
 from .shutdown import _ShutdownMixin
+from .span_ledger import SpanLedger
 from .state import (
     _SLOW_CAPTURE_SUBMIT,
     _SLOW_STT_QUEUE,
@@ -97,6 +98,8 @@ class _BatchCoordinatorCore(
         # cleared VAD_LOW_FLOOR_STREAK consecutive drains is accumulated
         # here rather than discarded or submitted early — otherwise the
         # leading edge of a genuine quiet utterance would be silently lost.
+        # Frozen span maps for drained buffers, resolved at submit (span_ledger).
+        self._spans = SpanLedger()
         self._low_floor_pending_audio: list[np.ndarray] = []
         self._low_floor_pending_elapsed: int | None = None
         self._low_floor_streak: int = 0
@@ -247,6 +250,8 @@ class _BatchCoordinatorCore(
             # reference; leave a still-running job tracked in the shared set.
             self._reap_source_future(source)
 
+        if span_map is None:
+            span_map = self._spans.take(audio)
         frozen_spans = freeze_job_spans(span_map, len(audio), self._sample_rate())
         self._observe_submission(source, audio, elapsed)
 

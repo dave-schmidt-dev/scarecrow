@@ -7,10 +7,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import numpy as np
-
 from .boundary import _BoundaryDrainMixin
 from .mic_low_floor import _MicLowFloorMixin
+from .span_drain import flush_drain
 from .sys_and_gates import _SysDrainGatesMixin
 
 if TYPE_CHECKING:
@@ -147,7 +146,7 @@ class BatchDrainPolicyMixin(
 
         # Stage 2: force-flush. Sys before mic.
         if sys_cap is not None:
-            sys_result = sys_cap.drain_buffer_with_energies()
+            sys_result = flush_drain(self._spans, sys_cap)
             if sys_result is not None:
                 sys_audio, sys_chunk_energies = sys_result
                 sys_audio = self._sys_gate_helper(
@@ -165,7 +164,7 @@ class BatchDrainPolicyMixin(
             # suppression; a pending streak, if any, is untouched and
             # still submits via the merge branches below (see
             # _mic_abs_floor_gate_helper's docstring).
-            mic_result = mic.drain_buffer_with_energies()
+            mic_result = flush_drain(self._spans, mic)
             fresh_mic_drained = mic_result is not None
             if mic_result is not None:
                 audio, chunk_energies = mic_result
@@ -188,7 +187,7 @@ class BatchDrainPolicyMixin(
             if pending is not None:
                 pending_audio, pending_elapsed = pending
                 audio = (
-                    np.concatenate([pending_audio, audio])
+                    self._spans.concat([pending_audio, audio], self._sample_rate())
                     if audio is not None and len(audio) > 0
                     else pending_audio
                 )

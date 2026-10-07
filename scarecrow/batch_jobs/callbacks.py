@@ -154,12 +154,17 @@ class _CallbacksMixin:
                 )
         self._publish_turn("sys", text, elapsed)
 
-    def _publish_turn(self, source: str, text: str, elapsed: int) -> None:
-        """Hand the completed turn and its frozen span map to the live sink."""
+    def _publish_turn(self, source: str, text: str, elapsed: int, spans=None) -> None:
+        """Hand the completed turn and its frozen span map to the live sink.
+
+        ``spans`` is passed explicitly by the shutdown flush (which runs on the
+        caller's thread); worker results read the span map frozen with the job.
+        """
         sink = self._bindings.on_turn
         if sink is None or not text:
             return
-        spans = getattr(self._result_token, "spans", None)
+        if spans is None:
+            spans = getattr(self._result_token, "spans", None)
         try:
             sink(BatchTurn(source, text, elapsed, spans))
         except Exception:

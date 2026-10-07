@@ -36,6 +36,7 @@ from scarecrow.runtime_protocol import (
     COMPONENT_COMMANDS,
     DEFAULT_EVENT_CAPACITY,
     VOICE_CLIP_COMMANDS,
+    VOICE_INFERENCE_COMMANDS,
     EventName,
     RuntimeCommand,
     RuntimeErrorCode,
@@ -61,12 +62,14 @@ from .primitives import (
 )
 from .recording_documents import RecordingDocumentsMixin
 from .summary_versions import SummaryVersionsMixin
+from .voice_inference import RuntimeVoiceInferenceMixin
 from .voices import RuntimeVoicesMixin
 
 
 class RuntimeCoordinator(
     SummaryVersionsMixin,
     RuntimeVoicesMixin,
+    RuntimeVoiceInferenceMixin,
     RuntimeComponentsMixin,
     RuntimeCaptureControlsMixin,
     CommandRouterMixin,
@@ -93,6 +96,9 @@ class RuntimeCoordinator(
         archive_workers: int = 2,
         voice_clip_test_provider=None,
         voice_clip_clock=time.monotonic,
+        voice_inference_pin=None,
+        voice_inference_kwargs=None,
+        voice_reference_path=None,
         readiness_service: ReadinessService | None = None,
         component_settings_store=None,
         component_processing_owner=None,
@@ -125,6 +131,9 @@ class RuntimeCoordinator(
             recordings_root=recordings_root, max_workers=archive_workers
         )
         self._init_voice_clips(voice_clip_test_provider, voice_clip_clock)
+        self._init_voice_inference(
+            voice_inference_pin, voice_inference_kwargs, voice_reference_path
+        )
         configure_components(
             self,
             readiness_service,
@@ -267,6 +276,10 @@ class RuntimeCoordinator(
                 deadline=deadline,
                 on_complete=on_complete,
             )
+        if parsed.name in VOICE_INFERENCE_COMMANDS:
+            return self.dispatch_voice_inference_operation(
+                parsed, deadline=deadline, on_complete=on_complete
+            )
         if parsed.name in COMPONENT_COMMANDS:
             return self.dispatch_component_operation(
                 parsed,
@@ -382,6 +395,7 @@ class RuntimeCoordinator(
 
     def shutdown(self) -> None:
         self.shutdown_voice_clips()
+        self.shutdown_voice_inference()
         self.shutdown_components()
         self.fence_recording_documents()
         active_operation = self.lifecycle.active

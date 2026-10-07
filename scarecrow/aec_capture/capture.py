@@ -393,6 +393,27 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin):
         """
         return self._buffer.drain_buffer_with_energies()
 
+    def drain_buffer_with_spans(self):
+        """Flush-all drain paired atomically with its frozen source span map."""
+        return self._buffer.drain_buffer_with_spans()
+
+    def drain_to_silence_with_spans(
+        self,
+        silence_threshold: float | None = None,
+        min_silence_ms: int | None = None,
+        max_buffer_seconds: float | None = None,
+    ):
+        """``drain_to_silence`` returning a ``SourceDrain`` (audio + span map)."""
+        if silence_threshold is None:
+            silence_threshold = self._cfg.VAD_SILENCE_THRESHOLD
+        if min_silence_ms is None:
+            min_silence_ms = self._cfg.VAD_MIN_SILENCE_MS
+        if max_buffer_seconds is None:
+            max_buffer_seconds = self._cfg.VAD_MAX_BUFFER_SECONDS
+        return self._buffer.drain_to_silence_with_spans(
+            silence_threshold, min_silence_ms, max_buffer_seconds
+        )
+
     def drain_to_silence(
         self,
         silence_threshold: float | None = None,

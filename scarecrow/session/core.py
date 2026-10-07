@@ -96,6 +96,7 @@ class Session(SessionMarkerMixin, RenameMixin, AudioCompressionMixin):
         self._mutation_lock = threading.RLock()
         self._finalized = False
         self._write_failed: bool = False
+        self._event_observer = None
         self._pending_name: str | None = None
         self._pending_slug: str | None = None
         self.append_event(
@@ -126,6 +127,7 @@ class Session(SessionMarkerMixin, RenameMixin, AudioCompressionMixin):
         instance._mutation_lock = threading.RLock()
         instance._finalized = True
         instance._write_failed = False
+        instance._event_observer = None
         instance._pending_name = None
         instance._pending_slug = None
         return instance
@@ -172,21 +174,52 @@ class Session(SessionMarkerMixin, RenameMixin, AudioCompressionMixin):
         """True if a transcript write has failed (e.g. disk full)."""
         return self._write_failed
 
-    def append_event(self, event: dict) -> None:
-        """Appends a JSON event to transcript.jsonl, flushes immediately."""
+    def append_event(self, event: dict) -> bool:
+        """Append a JSON event to transcript.jsonl and flush immediately.
+
+        Returns True only when the line was durably handed to the file; the
+        event observer (if any) sees exactly the lines that were written.
+        """
         with self._mutation_lock:
             if self._finalized or self._write_failed:
-                return
+                return False
+            line = json.dumps(event) + "\n"
             try:
                 if self._transcript_file is None:
                     self._transcript_file = self.transcript_path.open(
                         "a", encoding="utf-8"
                     )
-                self._transcript_file.write(json.dumps(event) + "\n")
+                self._transcript_file.write(line)
                 self._transcript_file.flush()
             except (OSError, ValueError):
                 log.exception("Failed to write to transcript file")
                 self._write_failed = True
+                return False
+            observer = self._event_observer
+            if observer is not None:
+                try:
+                    observer(event, line.encode("utf-8"))
+                except Exception:
+                    log.exception("Transcript event observer failed")
+            return True
+
+    def observe_events(self, observer) -> None:
+        """Replay the durable lines to ``observer(event, raw_line)``, then follow.
+
+        Replay and registration share the write lock, so the observer sees
+        every line of ``transcript.jsonl`` exactly once and in file order.
+        Passing ``None`` stops observing.
+        """
+        with self._mutation_lock:
+            self._event_observer = None
+            if observer is None:
+                return
+            if self._transcript_file is not None:
+                self._transcript_file.flush()
+            if self.transcript_path.exists():
+                for raw in self.transcript_path.read_bytes().splitlines(keepends=True):
+                    observer(json.loads(raw), raw)
+            self._event_observer = observer
 
     def force_flush(self) -> None:
         """Durably flush the current JSONL handle without finalizing it."""

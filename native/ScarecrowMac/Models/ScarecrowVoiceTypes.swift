@@ -8,6 +8,17 @@ public enum ScarecrowVoiceWire {
     public static let cancelCommand = "voice_clip_cancel"
     public static let commands: Set<String> = [openCommand, pageCommand, cancelCommand]
 
+    // Isolated excerpt-embedding jobs and pending references (hello_ack capability voice_inference_v1).
+    public static let inferenceCapability = "voice_inference_v1"
+    public static let submitCommand = "voice_inference_submit"
+    public static let statusCommand = "voice_inference_status"
+    public static let inferenceCancelCommand = "voice_inference_cancel"
+    public static let stopCommand = "voice_inference_stop"
+    public static let referenceCommand = "recording_voice_reference"
+    public static let inferenceCommands: Set<String> = [
+        submitCommand, statusCommand, inferenceCancelCommand, stopCommand, referenceCommand,
+    ]
+
     public static let transportSpec = "scarecrow.pcm_pages.v1"
     public static let pcmSpec = "scarecrow.canonical_pcm.v1"
     public static let pcmFormat = "f32le_interleaved"
@@ -120,9 +131,134 @@ public struct ScarecrowVoiceCancelPayload: Codable, Equatable, Sendable {
 
 public enum ScarecrowVoiceClipError: Error, Equatable, Sendable {
     case remote(String)
+    /// Source artifact, worker or reference service is not available; never a success.
+    case unavailable(String)
     case invalidManifest(String)
     case pageRejected(String)
     case digestMismatch(String)
     case timeout
     case cancelled
+}
+
+// MARK: - Voice inference jobs
+
+/// Response of `voice_inference_submit`.
+public struct ScarecrowVoiceSubmitPayload: Codable, Equatable, Sendable {
+    public let jobID: String
+    public let artifactSHA256: String
+
+    enum CodingKeys: String, CodingKey { case jobID = "job_id", artifactSHA256 = "artifact_sha256" }
+}
+
+/// One job in `voice_inference_status`.
+public struct ScarecrowVoiceJobStatus: Codable, Equatable, Sendable {
+    public let state: String
+    public let progress: Double
+    public let attempts: Int
+    public let error: String?
+
+    public var isTerminal: Bool { ["done", "failed", "cancelled"].contains(state) }
+}
+
+/// Response of `voice_inference_status`; read-only, never waits on inference.
+public struct ScarecrowVoiceInferenceStatus: Codable, Equatable, Sendable {
+    public let started: Bool
+    public let stopped: Bool
+    public let jobs: [String: ScarecrowVoiceJobStatus]
+}
+
+/// Response of `voice_inference_cancel`.
+public struct ScarecrowVoiceInferenceCancelPayload: Codable, Equatable, Sendable {
+    public let jobID: String
+    public let cancelled: Bool
+
+    enum CodingKeys: String, CodingKey { case jobID = "job_id", cancelled }
+}
+
+/// Response of `voice_inference_stop`.
+public struct ScarecrowVoiceInferenceStopPayload: Codable, Equatable, Sendable {
+    public let stopped: Bool
+}
+
+// MARK: - Pending references
+
+/// Subset of the frozen compatibility record that the UI may show; unknown keys are ignored.
+public struct ScarecrowVoiceReferenceProvenance: Codable, Equatable, Sendable {
+    public let modelID: String?
+    public let extractionKind: String?
+    public let calibrationReceipt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case modelID = "model_id", extractionKind = "extraction_kind", calibrationReceipt = "calibration_receipt"
+    }
+}
+
+/// One stored reference without its vector.
+public struct ScarecrowVoiceReference: Codable, Equatable, Sendable {
+    public let name: String
+    public let state: String
+    public let provenance: ScarecrowVoiceReferenceProvenance?
+
+    /// Only `active` (exact calibration receipt) may ever match; everything else is not used.
+    public var isUsedForMatching: Bool { state == "active" }
+    public var isPending: Bool { state == "pending" }
+}
+
+/// Response of `recording_voice_reference` with `action: read`.
+public struct ScarecrowVoiceReferenceSnapshot: Codable, Equatable, Sendable {
+    public let schema: String
+    public let names: [String: String]
+    public let references: [String: ScarecrowVoiceReference]
+}
+
+/// Response of `recording_voice_reference` with `action: confirm`.
+public struct ScarecrowVoiceConfirmPayload: Codable, Equatable, Sendable {
+    public let schema: String
+    public let label: String
+    public let status: String
+    public let reason: String
+    public let namePersisted: Bool
+    public let referenceCreated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case schema, label, status, reason
+        case namePersisted = "name_persisted", referenceCreated = "reference_created"
+    }
+}
+
+/// Outcome of a confirm call. Only `.pending` means a reference exists; the name persists in all cases.
+public enum ScarecrowVoiceAdmission: Equatable, Sendable {
+    case pending(alreadyPending: Bool)
+    case namesOnly
+    case unavailable(String)
+    case rejected(String)
+
+    public static func from(_ payload: ScarecrowVoiceConfirmPayload) -> ScarecrowVoiceAdmission {
+        switch payload.status {
+        case "pending": return .pending(alreadyPending: !payload.referenceCreated)
+        case "names_only": return .namesOnly
+        case "unavailable": return .unavailable(payload.reason)
+        default: return .rejected(payload.reason)
+        }
+    }
+}
+
+public extension ScarecrowVoiceWire {
+    static func submitPayload(recordingID: String, entryID: String, expectedRevision: Int,
+                              expectedSourceSHA256: String, snapshotDigest: String) -> [String: Any] {
+        openPayload(recordingID: recordingID, entryID: entryID, expectedRevision: expectedRevision,
+                    expectedSourceSHA256: expectedSourceSHA256, snapshotDigest: snapshotDigest)
+    }
+
+    static func inferenceCancelPayload(jobID: String) -> [String: Any] { ["job_id": jobID] }
+
+    static func referenceReadPayload() -> [String: Any] { ["action": "read"] }
+
+    static func referenceConfirmPayload(label: String, name: String, rememberOn: Bool, confirmed: Bool,
+                                        jobID: String?) -> [String: Any] {
+        var payload: [String: Any] = ["action": "confirm", "label": label, "name": name,
+                                      "remember_on": rememberOn, "confirmed": confirmed]
+        if let jobID { payload["job_id"] = jobID }
+        return payload
+    }
 }

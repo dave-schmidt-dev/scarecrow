@@ -421,6 +421,25 @@ class SystemAudioCapture:
         """
         return self._transcription_buffer.drain_buffer_with_energies()
 
+    def drain_buffer_with_spans(self):
+        """Flush-all drain paired atomically with its frozen source span map."""
+        return self._transcription_buffer.drain_buffer_with_spans()
+
+    def drain_to_silence_with_spans(
+        self,
+        silence_threshold: float = 0.01,
+        min_silence_ms: int = 750,
+        max_buffer_seconds: float = 30,
+        min_buffer_seconds: float = 0.5,
+    ):
+        """``drain_to_silence`` returning a ``SourceDrain`` (audio + span map)."""
+        return self._transcription_buffer.drain_to_silence_with_spans(
+            silence_threshold,
+            min_silence_ms,
+            max_buffer_seconds,
+            min_buffer_seconds,
+        )
+
     def drain_to_silence(
         self,
         silence_threshold: float = 0.01,

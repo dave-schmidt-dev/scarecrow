@@ -248,6 +248,8 @@ class RecordingDocumentsMixin:
                 cursor = int(payload.get("cursor", 0))
                 byte_budget = int(payload.get("byte_budget", DEFAULT_PAGE_BYTES))
                 doc = self.document_store.load_document(session_id)
+                if cursor == 0:
+                    self.live_publisher.resync_for_read(session_id)
                 if cursor > 0 and (
                     payload.get("expected_revision") != doc.revision
                     or payload.get("expected_source_sha256") != doc.source_sha256

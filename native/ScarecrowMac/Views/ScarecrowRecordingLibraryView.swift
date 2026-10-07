@@ -7,6 +7,8 @@ struct ScarecrowRecordingLibraryView: View {
     let runtimeState: ScarecrowBridgeRuntimeState
     let autoRefresh: Bool
     let client: ScarecrowRecordingDocumentClient
+    let capabilities: Set<String>
+    @StateObject private var voiceCache = ScarecrowVoiceReviewCache()
     let rename: (ScarecrowMacRecordingRow) -> Void
     let editDetails: (ScarecrowMacRecordingRow) -> Void
     let share: (ScarecrowMacRecordingRow) -> Void
@@ -15,12 +17,12 @@ struct ScarecrowRecordingLibraryView: View {
     @State private var searchText = ""
 
     init(library: ScarecrowMacRecordingsViewModel, client: ScarecrowRecordingDocumentClient,
-         autoRefresh: Bool = true, runtimeState: ScarecrowBridgeRuntimeState = .idle,
+         autoRefresh: Bool = true, capabilities: Set<String> = [], runtimeState: ScarecrowBridgeRuntimeState = .idle,
          rename: @escaping (ScarecrowMacRecordingRow) -> Void,
          editDetails: @escaping (ScarecrowMacRecordingRow) -> Void,
          share: @escaping (ScarecrowMacRecordingRow) -> Void,
          recover: @escaping (ScarecrowMacRecordingRow) -> Void) {
-        self.library = library; self.client = client; self.autoRefresh = autoRefresh; self.runtimeState = runtimeState
+        self.library = library; self.client = client; self.capabilities = capabilities; self.autoRefresh = autoRefresh; self.runtimeState = runtimeState
         self.rename = rename; self.editDetails = editDetails; self.share = share; self.recover = recover
         _detail = StateObject(wrappedValue: ScarecrowRecordingDetailViewModel(client: client))
     }
@@ -30,7 +32,10 @@ struct ScarecrowRecordingLibraryView: View {
             if selectedID != nil {
                 ScarecrowRecordingDetailView(detail: detail, back: {
                     selectedID = nil; Task { await detail.select(nil) }
-                }, recover: recover, runtimeState: runtimeState)
+                }, recover: recover, runtimeState: runtimeState, voiceReview: { label in
+                    voiceCache.viewModel(capabilities: capabilities, bridge: client.bridge,
+                                         recordingID: selectedID ?? "", label: label)
+                })
             } else {
                 HStack {
                     Text("Library").font(.title2)

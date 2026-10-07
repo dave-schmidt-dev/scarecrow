@@ -74,6 +74,10 @@ class LiveTurn:
     event: dict
     clock: dict | None = None
     span_map: dict | None = None
+    # Exact bytes written to transcript.jsonl for this event. When supplied the
+    # live prefix is byte-identical to the file, so ids and digests match a
+    # re-read; otherwise the canonical compact form is used.
+    raw: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,7 +145,11 @@ class LiveRecording:
             raise DocumentReadOnlyError(self.read_only_reason)
         if generation != self.generation:
             raise StaleGenerationError("stale capture generation")
-        data = _line(turn.event) if isinstance(turn.event, dict) else b""
+        data = b""
+        if isinstance(turn.event, dict):
+            data = turn.raw if turn.raw is not None else _line(turn.event)
+        if not data.endswith(b"\n") or data.count(b"\n") != 1:
+            data = b""
         if not turn.turn_id or not data or len(data) > MAX_ENTRY_TEXT_BYTES * 2:
             raise DocumentValidationError("invalid live turn")
         if turn.turn_id in self._line_digests:

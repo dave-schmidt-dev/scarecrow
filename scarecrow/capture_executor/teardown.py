@@ -103,6 +103,14 @@ class TeardownMixin:
         ):
             return
         book.register(Path(directory).name, Path(directory).name)
+        binder = getattr(self, "live_turn_sink", None)
+        rid = book.resolve(Path(directory).name).recording_id
+        if (
+            binder is not None
+            and rid is not None
+            and hasattr(session, "observe_events")
+        ):
+            binder.begin(rid, Path(directory).name, session)
 
     def _finalize_session_rename(self, session) -> None:
         """Run the fenced rename handoff when one is injected, else rename inline."""
@@ -156,6 +164,9 @@ class TeardownMixin:
                 session.finalize()
             with contextlib.suppress(Exception):
                 self._finalize_session_rename(session)
+            binder = getattr(self, "live_turn_sink", None)
+            if binder is not None:
+                binder.end()
             # Keep the liveness marker until the owner of post-processing
             # explicitly closes it.  This prevents cleanup/report tools from
             # touching a session between phase 1 and summary/diarization.

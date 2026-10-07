@@ -23,6 +23,7 @@ from scarecrow.runtime_protocol import (
     ARCHIVE_COMMANDS,
     COMPONENT_COMMANDS,
     VOICE_CLIP_COMMANDS,
+    VOICE_INFERENCE_COMMANDS,
     CommandName,
     EventName,
     RuntimeCommand,
@@ -123,6 +124,13 @@ class CommandRouterMixin:
         payload = command.payload
         if name in VOICE_CLIP_COMMANDS:
             outcome = self.dispatch_voice_clip_operation(command).future.result()
+            if not outcome.response.ok:
+                raise RuntimeCommandError(
+                    outcome.response.error_code, outcome.response.error
+                )
+            return outcome.response.payload
+        if name in VOICE_INFERENCE_COMMANDS:
+            outcome = self.dispatch_voice_inference_operation(command).future.result()
             if not outcome.response.ok:
                 raise RuntimeCommandError(
                     outcome.response.error_code, outcome.response.error

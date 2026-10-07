@@ -1053,6 +1053,20 @@ legacy runs and elapsed-only membership remain unknown. Remember defaults ON in
 the assignment/review APIs; global or explicit per-confirmation OFF prevents
 enrollment. Full Voices native playback, inference and calibration remain pending;
 these source APIs do not establish their UI or real-model qualification.
+
+#### Isolated voice inference (Task 3.2, headless)
+
+`scarecrow/voice_inference_{protocol,worker,supervisor}.py` run excerpt embedding
+in a local child process that loads a pinned adapter cached-only (offline env is
+set in the child; the serving process never loads a model, infers or waits).
+`scarecrow/diarizer/excerpt_embeddings.py` embeds the exact 3.1 canonical PCM
+(same buffer and digest as playback), never a cluster centroid.
+`scarecrow/voice_reference_store.py` keeps names always and at most one pending
+reference per name; pending, cross-kind or uncalibrated vectors never match
+without an exact 32.1 calibration receipt. Runtime commands
+`voice_inference_{submit,status,cancel,stop}` and `recording_voice_reference`
+live in `native_runtime/voice_inference.py`; status/cancel/stop stay responsive
+during slow inference. Tests use a synthetic adapter only.
 ### Pinned native summary jobs
 
 The launcher injects `SCARECROW_COMPONENT_PROJECT_ROOT` and project-contained

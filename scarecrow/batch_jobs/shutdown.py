@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .state import log
+from .turn_clock import freeze_job_spans
 
 if TYPE_CHECKING:
     from scarecrow.recorder import AudioRecorder
@@ -125,6 +126,12 @@ class _ShutdownMixin:
                     self._bindings.on_transcript(
                         text, batch_elapsed, include_ui=include_ui
                     )
+                    self._publish_turn(
+                        "mic",
+                        text,
+                        batch_elapsed,
+                        freeze_job_spans(None, len(audio), self._sample_rate()),
+                    )
 
         # Flush sys audio.
         #
@@ -169,6 +176,12 @@ class _ShutdownMixin:
                 if text:
                     self._bindings.on_transcript(
                         text, sys_elapsed, include_ui=include_ui, source="sys"
+                    )
+                    self._publish_turn(
+                        "sys",
+                        text,
+                        sys_elapsed,
+                        freeze_job_spans(None, len(sys_audio), self._sample_rate()),
                     )
 
     def _wait_for_workers(self) -> tuple[bool, list[tuple[str, str, int]]]:

@@ -85,6 +85,11 @@ class CommandName(StrEnum):
     VOICE_CLIP_OPEN = "voice_clip_open"
     VOICE_CLIP_PAGE = "voice_clip_page"
     VOICE_CLIP_CANCEL = "voice_clip_cancel"
+    VOICE_INFERENCE_SUBMIT = "voice_inference_submit"
+    VOICE_INFERENCE_STATUS = "voice_inference_status"
+    VOICE_INFERENCE_CANCEL = "voice_inference_cancel"
+    VOICE_INFERENCE_STOP = "voice_inference_stop"
+    RECORDING_VOICE_REFERENCE = "recording_voice_reference"
     HEARTBEAT = "heartbeat"
     RECOVER = "recover"
 
@@ -94,6 +99,16 @@ VOICE_CLIP_COMMANDS = frozenset(
         CommandName.VOICE_CLIP_OPEN,
         CommandName.VOICE_CLIP_PAGE,
         CommandName.VOICE_CLIP_CANCEL,
+    }
+)
+
+VOICE_INFERENCE_COMMANDS = frozenset(
+    {
+        CommandName.VOICE_INFERENCE_SUBMIT,
+        CommandName.VOICE_INFERENCE_STATUS,
+        CommandName.VOICE_INFERENCE_CANCEL,
+        CommandName.VOICE_INFERENCE_STOP,
+        CommandName.RECORDING_VOICE_REFERENCE,
     }
 )
 
@@ -141,6 +156,9 @@ COMPONENT_COMMANDS = frozenset(
         CommandName.COMPONENT_CLEAR,
     }
 )
+
+# Strict-envelope commands: integer version and object payload are mandatory.
+_STRICT_COMMANDS = COMPONENT_COMMANDS | VOICE_CLIP_COMMANDS | VOICE_INFERENCE_COMMANDS
 
 
 class DecisionKind(StrEnum):
@@ -211,14 +229,11 @@ class RuntimeCommand:
             name = CommandName(str(raw_name))
         except (ValueError, TypeError) as exc:
             raise ValueError(f"unknown command: {raw_name!r}") from exc
-        if (
-            name in COMPONENT_COMMANDS | VOICE_CLIP_COMMANDS
-            and type(raw_version) is not int
-        ):
+        if name in _STRICT_COMMANDS and type(raw_version) is not int:
             raise ValueError("component/clip version must be an integer")
         raw_payload = message.get("payload", message.get("data", {}))
         if raw_payload is None:
-            if name in COMPONENT_COMMANDS | VOICE_CLIP_COMMANDS:
+            if name in _STRICT_COMMANDS:
                 raise ValueError("component/clip payload must be an object")
             raw_payload = {}
         if not isinstance(raw_payload, Mapping):
@@ -226,7 +241,7 @@ class RuntimeCommand:
         payload = dict(raw_payload)
         for key, value in message.items():
             # A bridge envelope is transport metadata, not a probe argument.
-            if name in COMPONENT_COMMANDS | VOICE_CLIP_COMMANDS and key == "protocol":
+            if name in _STRICT_COMMANDS and key == "protocol":
                 continue
             if key not in {
                 "version",

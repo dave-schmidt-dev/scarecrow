@@ -13,6 +13,7 @@ extension ScarecrowMacContentView {
             ScarecrowRecordingLibraryView(
                 library: recordings,
                 client: ScarecrowRecordingDocumentClient(bridge: model.bridge, recordingsDirectory: recordingsDirectory),
+                capabilities: model.capabilities,
                 runtimeState: model.runtimeState,
                 rename: { row in editDraft = row.displayTitle ?? ""; renameTarget = row },
                 editDetails: { row in editDraft = row.details ?? ""; detailsTarget = row },

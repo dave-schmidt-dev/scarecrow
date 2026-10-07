@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .policies import log
+from .span_drain import silence_drain
 
 if TYPE_CHECKING:
     from scarecrow.recorder import AudioRecorder
@@ -39,7 +40,7 @@ class _MicLowFloorMixin:
             return False
 
         max_buf = self._bindings.cfg.VAD_MAX_BUFFER_SECONDS
-        result = mic.drain_to_silence(max_buffer_seconds=max_buf)
+        result = silence_drain(self._spans, mic, max_buffer_seconds=max_buf)
         if result is None:
             return False
         audio, chunk_energies = result
@@ -187,7 +188,7 @@ class _MicLowFloorMixin:
             )
             pending_audio, pending_elapsed = pending
             audio = (
-                np.concatenate([pending_audio, audio])
+                self._spans.concat([pending_audio, audio], self._sample_rate())
                 if audio is not None and len(audio) > 0
                 else pending_audio
             )
@@ -283,7 +284,9 @@ class _MicLowFloorMixin:
         """
         if self._low_floor_streak == 0:
             return None
-        pending_audio = np.concatenate(self._low_floor_pending_audio)
+        pending_audio = self._spans.concat(
+            self._low_floor_pending_audio, self._sample_rate()
+        )
         pending_elapsed = self._low_floor_pending_elapsed
         self._clear_low_floor_accumulator()
         assert pending_elapsed is not None  # streak > 0 guarantees this
@@ -352,7 +355,7 @@ class _MicLowFloorMixin:
             return audio, self._batch_window_start
         pending_audio, pending_elapsed = pending
         merged = (
-            np.concatenate([pending_audio, audio])
+            self._spans.concat([pending_audio, audio], self._sample_rate())
             if audio is not None and len(audio) > 0
             else pending_audio
         )

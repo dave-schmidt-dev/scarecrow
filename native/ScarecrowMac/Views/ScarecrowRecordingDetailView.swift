@@ -7,13 +7,17 @@ struct ScarecrowRecordingDetailView: View {
     let back: () -> Void
     let runtimeState: ScarecrowBridgeRuntimeState
     let recover: (ScarecrowMacRecordingRow) -> Void
+    /// Returns a review model for a speaker label, or nil when voice review is not offered.
+    var voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)?
     @State private var editing = false
     @State private var showsHistory = false
     @State private var exportError: String?
 
 
     init(detail: ScarecrowRecordingDetailViewModel, back: @escaping () -> Void,
-         recover: @escaping (ScarecrowMacRecordingRow) -> Void, editing: Bool = false, runtimeState: ScarecrowBridgeRuntimeState = .idle) {
+         recover: @escaping (ScarecrowMacRecordingRow) -> Void, editing: Bool = false, runtimeState: ScarecrowBridgeRuntimeState = .idle,
+         voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)? = nil) {
+        self.voiceReview = voiceReview
         self.detail = detail; self.back = back; self.recover = recover; self.runtimeState = runtimeState
         _editing = State(initialValue: editing)
     }
@@ -73,6 +77,16 @@ struct ScarecrowRecordingDetailView: View {
                     summaryVersionsBrowser
                 } else {
                     transcript
+                    if let voiceReview {
+                        ForEach(speakerLabels(document), id: \.self) { label in
+                            if let model = voiceReview(label) {
+                                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                                    Text(label).font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                                    ScarecrowVoiceReviewView(model: model)
+                                }
+                            }
+                        }
+                    }
                 }
                 if showsHistory {
                     VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
@@ -119,6 +133,11 @@ struct ScarecrowRecordingDetailView: View {
         }
         .textSelection(.enabled)
         .accessibilityIdentifier("scarecrow.recording.detail")
+    }
+
+    private func speakerLabels(_ document: ScarecrowRecordingDocument) -> [String] {
+        var seen = Set<String>()
+        return document.entries.compactMap(\.speaker).filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
     private var navigation: some View {

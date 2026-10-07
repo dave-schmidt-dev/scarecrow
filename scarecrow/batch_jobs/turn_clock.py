@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any
 
-from scarecrow.source_sample_clock import ClockContext, ClockEnvelope
+from scarecrow.source_sample_clock import ClockContext, ClockEnvelope, canonical_digest
 from scarecrow.source_span_buffer import FrozenSpanMap
 
 ELAPSED_ONLY_REASON = "submission carried no source span map"
@@ -103,3 +103,27 @@ def freeze_job_spans(
     if isinstance(span_map, (list, tuple)) and span_map:
         return merge_span_maps(*span_map)
     raise TypeError("span_map must be a FrozenSpanMap, a sequence of them, or None")
+
+
+UNKNOWN_RECORDING = "unknown"
+
+
+def span_map_for_recording(
+    span_map: FrozenSpanMap | None, recording_id: str
+) -> dict | None:
+    """Wire form of ``span_map`` with placeholder identity bound to ``recording_id``.
+
+    Legacy/elapsed-only spans carry the placeholder recording id ``unknown``
+    and null positions; naming the recording they belong to adds no position.
+    Spans from a real clock keep their own id, so a mismatch is still rejected
+    by the live document rather than silently relabelled.
+    """
+    if span_map is None:
+        return None
+    spans = [
+        {**s, "recording_id": recording_id}
+        if s["recording_id"] == UNKNOWN_RECORDING
+        else s
+        for s in (e.to_dict() for e in span_map.spans)
+    ]
+    return {"frozen": True, "spans": spans, "digest": canonical_digest(spans)}

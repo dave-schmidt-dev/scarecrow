@@ -16,6 +16,7 @@ import numpy as np
 from scarecrow import config
 from scarecrow.audio_util import ChunkBuffer
 from scarecrow.config import Config
+from scarecrow.source_clock_feed import PassiveSourceClock
 
 if TYPE_CHECKING:
     import sounddevice as sd
@@ -116,6 +117,9 @@ class AudioRecorder:
         # an intentional off-default selection isn't mistaken for device loss.
         self._opened_device_id: int | None = None
         self._default_at_open: int | None = None
+        # Passive source clock (None => legacy explicit-unknown spans).
+        self._clock_context = None
+        self._clock = None
 
     # -- backward-compat accessors ---------------------------------------
     # tests/test_recorder.py, tests/test_app_vad_events.py reach into these
@@ -174,8 +178,13 @@ class AudioRecorder:
                 return
             if self._paused:
                 silence = np.zeros_like(indata)
-                with contextlib.suppress(queue.Full):
+                queued = True
+                try:
                     self._write_queue.put_nowait(("silence", silence))
+                except queue.Full:
+                    queued = False
+                if self._clock is not None:
+                    self._clock.callback(len(silence), queued=queued, audible=False)
                 self._peak_level = 0.0
             else:
                 # raw: pre-gain copy of the PortAudio buffer view — written to
@@ -189,9 +198,11 @@ class AudioRecorder:
                     ).astype(np.int16)
                 else:
                     data_copy = raw
+                queued = True
                 try:
                     self._write_queue.put_nowait(("audio", raw))
                 except queue.Full:
+                    queued = False
                     if not self._disk_write_failed:
                         self._disk_write_failed = True
                         self._last_warning = (
@@ -209,7 +220,7 @@ class AudioRecorder:
                 # Compute RMS for VAD (pre-gain, matches FLAC replay level)
                 rms = float(np.sqrt(np.mean((raw.astype(np.float32) / 32768.0) ** 2)))
                 # Buffer for batch transcription (post-gain, as Parakeet hears)
-                self._buffer.append(data_copy, rms)
+                self._buffer_chunk(data_copy, rms, len(raw), queued)
 
     def _writer_loop(self) -> None:
         """Dedicated thread: pulls audio from queue, writes to SoundFile."""
@@ -268,13 +279,42 @@ class AudioRecorder:
                 with self._progress_lock:
                     self._write_count += 1
                     self._last_write_at = time.monotonic()
+                self._ack_write(len(data), True)
+            else:
+                self._ack_write(0, False)
         except Exception as exc:
             if not _is_soundfile_write_error(exc):
                 raise
+            self._ack_write(0, False)
             if not self._disk_write_failed:
                 self._disk_write_failed = True
                 self._last_warning = "Audio file write failed — disk may be full"
                 log.exception("Failed to write audio to file")
+
+    def _buffer_chunk(self, data, rms, frames: int, queued: bool) -> None:
+        """Buffer one chunk with its clock span; any clock fault keeps the chunk
+        as legacy explicit-unknown rather than losing transcription audio."""
+        clock = self._clock
+        if clock is not None:
+            try:
+                span = clock.callback(frames, queued=queued, audible=True)
+                if span is not None:
+                    self._buffer.append_with_spans(data, rms, span)
+                    return
+            except ValueError:
+                logging.getLogger(__name__).warning(
+                    "Source clock rejected a chunk; recording it as unknown"
+                )
+        self._buffer.append(data, rms)
+
+    def bind_source_clock(self, context) -> None:
+        """Supply the owner's clock identity; spans stay unknown until bound."""
+        self._clock_context = context
+
+    def _ack_write(self, frames: int, ok: bool) -> None:
+        clock = self._clock
+        if clock is not None:
+            clock.written(frames, ok)
 
     def start(self) -> None:
         """Opens sounddevice InputStream with callback, opens SoundFile for writing."""
@@ -329,6 +369,11 @@ class AudioRecorder:
             except queue.Empty:
                 break
         self._shutdown_requested.clear()
+        self._clock = (
+            PassiveSourceClock(self._clock_context)
+            if self._clock_context is not None
+            else None
+        )
 
         self._writer_thread = threading.Thread(
             target=self._writer_loop,
@@ -416,6 +461,33 @@ class AudioRecorder:
         (pause_drain Stage 2 / boundary_drain's two variants).
         """
         return self._buffer.drain_buffer_with_energies()
+
+    def drain_buffer_with_spans(self):
+        """Flush-all drain paired atomically with its frozen source span map."""
+        return self._resolve_clock(self._buffer.drain_buffer_with_spans())
+
+    def _resolve_clock(self, drain):
+        clock = self._clock
+        return drain if clock is None else clock.resolve(drain)
+
+    def drain_to_silence_with_spans(
+        self,
+        silence_threshold: float | None = None,
+        min_silence_ms: int | None = None,
+        max_buffer_seconds: float | None = None,
+    ):
+        """``drain_to_silence`` returning a ``SourceDrain`` (audio + span map)."""
+        if silence_threshold is None:
+            silence_threshold = self._cfg.VAD_SILENCE_THRESHOLD
+        if min_silence_ms is None:
+            min_silence_ms = self._cfg.VAD_MIN_SILENCE_MS
+        if max_buffer_seconds is None:
+            max_buffer_seconds = self._cfg.VAD_MAX_BUFFER_SECONDS
+        return self._resolve_clock(
+            self._buffer.drain_to_silence_with_spans(
+                silence_threshold, min_silence_ms, max_buffer_seconds
+            )
+        )
 
     def drain_to_silence(
         self,

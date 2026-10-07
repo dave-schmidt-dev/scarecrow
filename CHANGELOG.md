@@ -6,6 +6,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- Isolated voice inference worker (supervised local child, cached-only pinned adapter, bounded queue/deadline/cancel/crash retry) with runtime commands that stay responsive during slow inference.
+- Excerpt embeddings computed from the exact canonical PCM artifact used for playback, with span/preprocessing provenance.
+- Pending voice references (at most one per name) that never match, and are rejected on any compatibility mismatch, without an exact 32.1 calibration receipt.
 - Native Mac detail browses and previews immutable summary versions, selects current-input versions, and retries uncertain selections with the same receipt-bound mutation ID; stale-input versions remain preview-only.
 - The default native bridge composes passive dependency readiness with an explicit selected-GGUF owner; package availability does not imply a loaded runtime, and pinned summaries retain their admitted asset and generation.
 - Speaker library schema 2 with explicit `migrate_library`/`rollback_library`; migrated and unprovenanced references are `legacy_ineligible`, and schema-2 libraries suggest nothing until calibrated thresholds exist.

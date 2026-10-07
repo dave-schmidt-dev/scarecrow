@@ -7,12 +7,12 @@ import pytest
 
 from benchmarks._pipeline_qualification.manifest import validate_span_map
 from scarecrow.batch_jobs import BatchCoordinatorBindings, _BatchCoordinatorCore
-from scarecrow.batch_jobs.live_sink import LiveTurnSink
+from scarecrow.batch_jobs.live_sink import LiveTurnSink, PersistedEvents
 from scarecrow.batch_jobs.turn_clock import ELAPSED_ONLY_EVIDENCE, BatchTurn
 from scarecrow.config import Config
 from scarecrow.native_runtime.live_publication import LivePublisher
 from scarecrow.recording_document_history import history_bytes
-from scarecrow.recording_document_live import LiveRecording
+from scarecrow.recording_document_live import LiveRecording, LiveTurn
 from scarecrow.recording_document_projection import project_recording_document
 from scarecrow.recording_document_store import RecordingDocumentStore
 from scarecrow.recording_machine_projection import MachineStream
@@ -140,8 +140,24 @@ def test_real_producer_churn_roundtrips_history_validator(tmp_path):
     events = []
     publisher = LivePublisher(lambda **e: events.append(e))
     publisher.attach(live, RID)
-    sink = LiveTurnSink(publisher, live)
+    persisted = PersistedEvents()
+    sink = LiveTurnSink(publisher, live, persisted)
     for i in range(600):
+        event = {
+            "type": "transcript",
+            "elapsed": i,
+            "timestamp": "2026-10-02T00:00:00",
+            "text": f"words {i}",
+            "source": "mic",
+        }
+        publisher.append(
+            RID,
+            LiveTurn(f"t{i}", event),
+            generation=0,
+            expected_count=live.count,
+            expected_prefix_digest=live.prefix_digest,
+        )
+        persisted.record(event, f"t{i}")
         result = sink(BatchTurn("mic", f"words {i}", i, span_map(i)))
         assert result["kind"] == "delta", result
     assert live.count == 600 and live.machine.revision >= 600

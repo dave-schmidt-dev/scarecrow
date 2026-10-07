@@ -275,10 +275,50 @@ class MonitoringMixin:
 
     def _make_recorder(self, session):
         cfg = self._default_cfg()
-        return self._recorder_factory(
+        recorder = self._recorder_factory(
             output_path=session.audio_path,
             sample_rate=cfg.RECORDING_SAMPLE_RATE,
             cfg=cfg,
+        )
+        self._bind_mic_clock(recorder, session, cfg)
+        return recorder
+
+    def _bind_mic_clock(self, recorder, session, cfg) -> None:
+        """Give the raw mic recorder its source-clock identity (native path only).
+
+        Only the first segment's raw mic recorder is bound. The system capture
+        (placeholder frames share its archive queue) and the AEC-cleaned
+        capture (cleaned/resampled audio, no proven archive alignment) have no
+        trustworthy callback-to-archive mapping and stay explicit-unknown, as
+        do recorders rebuilt by rotation or a device switch.
+        """
+        binder = getattr(self, "live_turn_sink", None)
+        live = binder.live_recording_id if binder is not None else None
+        bind = getattr(recorder, "bind_source_clock", None)
+        if live is None or not callable(bind):
+            return
+        import uuid
+
+        from scarecrow.source_sample_clock import ClockContext, canonical_digest
+
+        channels = getattr(recorder, "_channels", 1)
+        bind(
+            ClockContext(
+                recording_id=live,
+                capture_generation=self._capture_generation + 1,
+                source="mic",
+                segment_id="1",
+                audio_asset_id=Path(session.audio_path).name,
+                clock_epoch_id=uuid.uuid4().hex,
+                sample_rate=int(cfg.RECORDING_SAMPLE_RATE),
+                channel_layout=tuple(f"ch{i}" for i in range(channels)),
+                config_digest=canonical_digest(
+                    {"rate": cfg.RECORDING_SAMPLE_RATE, "channels": channels}
+                ),
+                routing_revision=None,
+                aec_revision=None,
+                resource_incarnation=f"mic-{uuid.uuid4().hex}",
+            )
         )
 
     def _prepare_tap(self):
@@ -341,15 +381,14 @@ class MonitoringMixin:
             log.info("Dropping transcript from a superseded session")
             return
         if session is not None:
-            session.append_event(
-                {
-                    "type": "transcript",
-                    "elapsed": elapsed,
-                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "text": text,
-                    "source": source,
-                }
-            )
+            event = {
+                "type": "transcript",
+                "elapsed": elapsed,
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "text": text,
+                "source": source,
+            }
+            session.append_event(event)
         self._runtime_transcript(
             text, source=source, elapsed=elapsed, final=not include_ui
         )

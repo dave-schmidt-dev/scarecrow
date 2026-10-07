@@ -1,0 +1,157 @@
+"""Pending-reference policy: persistence, single pending, frozen compatibility."""
+
+from dataclasses import replace
+
+import pytest
+
+from scarecrow.diarizer.excerpt_embeddings import ExcerptEmbedding, ExcerptProvenance
+from scarecrow.voice_reference_store import ReferenceError, VoiceReferenceStore
+
+RECEIPT = "receipt-32.1-route-a"
+
+
+def prov(**kw) -> ExcerptProvenance:
+    base = dict(
+        artifact_sha256="a" * 64,
+        source_digest="b" * 64,
+        source_start_frame=100,
+        frame_count=1600,
+        sample_rate=16000,
+        channels=1,
+        overlap_policy="no_overlap",
+        model_id="m",
+        model_revision="r1",
+        config_digest="c1",
+        extraction_kind="excerpt",
+        preprocessing_rev="pre1",
+        scoring_rev="cos1",
+        pcm_spec="scarecrow.canonical_pcm.v1",
+    )
+    base.update(kw)
+    return ExcerptProvenance(**base)
+
+
+def emb(vec=(1.0, 0.0), **kw) -> ExcerptEmbedding:
+    return ExcerptEmbedding(tuple(vec), prov(**kw))
+
+
+@pytest.fixture
+def store(tmp_path):
+    return VoiceReferenceStore(tmp_path / "refs" / "store.json")
+
+
+def test_names_persist_when_artifact_missing_and_admission_unavailable(store):
+    result = store.remember(
+        "S1", "Ada", remember_on=True, confirmed=True, embedding=None
+    )
+    assert (result.status, result.reason) == ("unavailable", "missing_artifact")
+    assert result.name_persisted and not result.reference_created
+    assert VoiceReferenceStore(store.path).names() == {"S1": "Ada"}
+    assert store.pending_count() == 0
+
+
+def test_remember_off_or_unconfirmed_persists_name_only(store):
+    for on, ok in ((False, True), (True, False), (False, False)):
+        r = store.remember("S1", "Ada", remember_on=on, confirmed=ok, embedding=emb())
+        assert r.status == "names_only" and not r.reference_created
+    assert store.pending_count() == 0 and store.names() == {"S1": "Ada"}
+
+
+def test_at_most_one_pending_across_retry_and_reload(store):
+    first = store.remember(
+        "S1", "Ada", remember_on=True, confirmed=True, embedding=emb()
+    )
+    assert first.reference_created
+    for _ in range(3):  # retries after failure/crash
+        again = VoiceReferenceStore(store.path).remember(
+            "S1", "Ada", remember_on=True, confirmed=True, embedding=emb()
+        )
+        assert again.status == "pending" and not again.reference_created
+    assert VoiceReferenceStore(store.path).pending_count("S1") == 1
+    with pytest.raises(ReferenceError):  # different artifact must not add a second
+        store.remember(
+            "S1",
+            "Ada",
+            remember_on=True,
+            confirmed=True,
+            embedding=emb(artifact_sha256="d" * 64),
+        )
+    assert store.pending_count() == 1
+
+
+def test_pending_and_unqualified_never_match(store):
+    store.remember("S1", "Ada", remember_on=True, confirmed=True, embedding=emb())
+    query = emb(artifact_sha256="e" * 64, source_start_frame=5)
+    assert store.suggest(query) == []  # pending
+    assert store.matchable(replace(query.provenance, calibration_receipt=RECEIPT)) == {}
+    store.activate("S1", prov(calibration_receipt=RECEIPT))
+    assert store.suggest(query) == []  # active but query has no receipt
+
+
+def test_activation_enables_exact_route_only(store):
+    store.remember("S1", "Ada", remember_on=True, confirmed=True, embedding=emb())
+    store.activate("S1", prov(calibration_receipt=RECEIPT))
+    ok = ExcerptEmbedding(
+        (1.0, 0.0), prov(artifact_sha256="e" * 64, calibration_receipt=RECEIPT)
+    )
+    assert store.suggest(ok)[0][0] == "S1"
+    wrong_receipt = replace(ok.provenance, calibration_receipt="other")
+    assert store.matchable(wrong_receipt) == {}
+    for field, value in (
+        ("extraction_kind", "centroid"),  # cross-kind
+        ("model_revision", "r2"),
+        ("config_digest", "c2"),
+        ("preprocessing_rev", "pre2"),
+        ("scoring_rev", "cos2"),
+        ("sample_rate", 48000),
+        ("overlap_policy", "overlap"),
+    ):
+        assert store.matchable(replace(ok.provenance, **{field: value})) == {}, field
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("source_start_frame", 101),
+        ("frame_count", 1601),
+        ("artifact_sha256", "f" * 64),
+        ("source_digest", "f" * 64),
+        ("overlap_policy", "overlap"),
+        ("sample_rate", 48000),
+        ("channels", 2),
+        ("model_id", "other"),
+        ("model_revision", "r2"),
+        ("config_digest", "c2"),
+        ("extraction_kind", "centroid"),
+        ("preprocessing_rev", "pre2"),
+        ("scoring_rev", "cos2"),
+    ],
+)
+def test_any_frozen_mismatch_rejects_activation(store, field, value):
+    store.remember("S1", "Ada", remember_on=True, confirmed=True, embedding=emb())
+    with pytest.raises(ReferenceError) as err:
+        store.activate("S1", prov(calibration_receipt=RECEIPT, **{field: value}))
+    assert field in err.value.mismatches
+    assert store.reference("S1")["state"] == "pending"
+
+
+def test_missing_calibration_receipt_rejects_activation(store):
+    store.remember("S1", "Ada", remember_on=True, confirmed=True, embedding=emb())
+    with pytest.raises(ReferenceError) as err:
+        store.activate("S1", prov())
+    assert "calibration_receipt" in err.value.mismatches
+    store.activate("S1", prov(calibration_receipt=RECEIPT))
+    with pytest.raises(ReferenceError):  # no re-activation from a different receipt
+        store.activate("S1", prov(calibration_receipt="other"))
+
+
+def test_centroid_extraction_never_admitted(store):
+    with pytest.raises(ReferenceError):
+        store.remember(
+            "S1",
+            "Ada",
+            remember_on=True,
+            confirmed=True,
+            embedding=emb(extraction_kind="centroid"),
+        )
+    assert store.pending_count() == 0 and store.names() == {"S1": "Ada"}

@@ -148,6 +148,28 @@ class LivePublisher:
                 projection_digest=projection["projection_digest"],
             )
 
+    def resync_for_read(self, ref: str, reason: str = "document_read") -> dict | None:
+        """Resync the live stream whose id or address is ``ref``; None if none."""
+        with self._lock:
+            rid = next(
+                (r for r, s in self._streams.items() if ref == r or ref == s.address),
+                None,
+            )
+        return None if rid is None else self._resync_if_attached(rid, reason)
+
+    def resync_all(self, reason: str = "reconnect") -> list[dict]:
+        """Resync every live stream (a consumer reconnected and lost its state)."""
+        with self._lock:
+            rids = list(self._streams)
+        out = [self._resync_if_attached(r, reason) for r in rids]
+        return [p for p in out if p is not None]
+
+    def _resync_if_attached(self, rid: str, reason: str) -> dict | None:
+        try:
+            return self.resync(rid, reason)
+        except KeyError:  # detached between lookup and resync
+            return None
+
     def rebind(self, recording_id: str, address: str) -> dict | None:
         """Announce the stable recording's new address after a rename handoff."""
         with self._lock:

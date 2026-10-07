@@ -52,6 +52,7 @@ public final class ScarecrowVoiceClient {
     private let transport: any ScarecrowBridgeServing
     private let deadline: TimeInterval
     private let makeRequestID: () -> String
+    private var confirmsInFlight: [String: Task<ScarecrowVoiceAdmission, Error>] = [:]
 
     public init(transport: any ScarecrowBridgeServing, requestDeadline: TimeInterval = 10,
                 makeRequestID: @escaping () -> String = { UUID().uuidString }) {
@@ -94,6 +95,58 @@ public final class ScarecrowVoiceClient {
         confirmAvailable = false
         verifiedClip = nil
         await sendCancel(id)
+    }
+
+    // MARK: - Isolated inference jobs and pending references
+
+    /// Enqueues one exact-excerpt job. `.unavailable` means no trusted source artifact exists yet.
+    public func submitInference(recordingID: String, entryID: String, expectedRevision: Int,
+                                expectedSourceSHA256: String,
+                                snapshotDigest: String) async throws -> ScarecrowVoiceSubmitPayload {
+        try await request(ScarecrowVoiceWire.submitCommand, id: makeRequestID(),
+                          payload: ScarecrowVoiceWire.submitPayload(
+                            recordingID: recordingID, entryID: entryID, expectedRevision: expectedRevision,
+                            expectedSourceSHA256: expectedSourceSHA256, snapshotDigest: snapshotDigest))
+    }
+
+    public func inferenceStatus() async throws -> ScarecrowVoiceInferenceStatus {
+        try await request(ScarecrowVoiceWire.statusCommand, id: makeRequestID(), payload: [:])
+    }
+
+    public func cancelInference(jobID: String) async throws -> ScarecrowVoiceInferenceCancelPayload {
+        try await request(ScarecrowVoiceWire.inferenceCancelCommand, id: makeRequestID(),
+                          payload: ScarecrowVoiceWire.inferenceCancelPayload(jobID: jobID))
+    }
+
+    public func stopInference() async throws -> ScarecrowVoiceInferenceStopPayload {
+        try await request(ScarecrowVoiceWire.stopCommand, id: makeRequestID(), payload: [:])
+    }
+
+    public func readReferences() async throws -> ScarecrowVoiceReferenceSnapshot {
+        try await request(ScarecrowVoiceWire.referenceCommand, id: makeRequestID(),
+                          payload: ScarecrowVoiceWire.referenceReadPayload())
+    }
+
+    /// Explicit confirmation only. Concurrent identical confirms share one request, and the service
+    /// creates at most one pending reference per label, so a repeat reports `alreadyPending`.
+    /// The result is `.pending` only when a reference exists; `.unavailable` keeps just the name.
+    public func confirmReference(label: String, name: String, rememberOn: Bool, confirmed: Bool,
+                                 jobID: String?) async throws -> ScarecrowVoiceAdmission {
+        let key = "\(label)\u{0}\(name)\u{0}\(rememberOn)\u{0}\(confirmed)\u{0}\(jobID ?? "")"
+        if let running = confirmsInFlight[key] { return try await running.value }
+        let task = Task { @MainActor [self] () throws -> ScarecrowVoiceAdmission in
+            let payload: ScarecrowVoiceConfirmPayload = try await request(
+                ScarecrowVoiceWire.referenceCommand, id: makeRequestID(),
+                payload: ScarecrowVoiceWire.referenceConfirmPayload(
+                    label: label, name: name, rememberOn: rememberOn, confirmed: confirmed, jobID: jobID))
+            guard payload.label == label, payload.schema == "voice_reference_confirm_v1" else {
+                throw ScarecrowVoiceClipError.pageRejected("confirm response does not match request")
+            }
+            return ScarecrowVoiceAdmission.from(payload)
+        }
+        confirmsInFlight[key] = task
+        defer { confirmsInFlight[key] = nil }
+        return try await task.value
     }
 
     private func sendCancel(_ clipID: String) async {
@@ -193,6 +246,9 @@ public final class ScarecrowVoiceClient {
             throw ScarecrowVoiceClipError.pageRejected("response does not match request")
         }
         guard response.ok else {
+            if response.errorCode == "unavailable" {
+                throw ScarecrowVoiceClipError.unavailable(response.error ?? "voice service unavailable")
+            }
             throw ScarecrowVoiceClipError.remote(response.error ?? response.errorCode ?? "voice clip request failed")
         }
         do { return try JSONDecoder().decode(T.self, from: response.payloadData) }

@@ -189,6 +189,11 @@ TEST_FILES=(
   tests/test_native_bridge_capability_contract.py
   tests/test_voice_clip_transport.py
   tests/test_voice_excerpt_audio.py
+  tests/test_voice_inference_worker.py
+  tests/test_voice_inference_worker_protocol.py
+  tests/test_voice_inference_command_liveness.py
+  tests/test_voice_excerpt_embeddings.py
+  tests/test_voice_reference_store.py
   tests/test_native_bridge_stop_ordering_heartbeat.py
   tests/test_native_bridge_meter_backlog_postprocessing.py
   tests/test_native_bridge_relaunch_handshake.py
@@ -310,6 +315,8 @@ TEST_FILES=(
   tests/test_source_span_buffer.py
   tests/test_turn_sample_clock.py
   tests/test_batch_turn_clock.py
+  tests/test_live_producer_wiring.py
+  tests/test_source_clock_feed.py
   tests/test_aec_capture_lifecycle.py
   tests/test_aec_capture_stream.py
   tests/test_aec_capture_corpus_hook.py

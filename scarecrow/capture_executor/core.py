@@ -128,6 +128,9 @@ class HeadlessCaptureExecutor(
 
         self._runtime: RuntimeCoordinator | None = None
         self._address_book = None  # injected by bind_runtime (native path only)
+        # LiveSessionBinder (on_turn target), injected by bind_runtime with the
+        # runtime's LivePublisher; None means no live publication.
+        self.live_turn_sink = None
         self._session = None
         self._audio_recorder = None
         self._sys_capture = None
@@ -215,6 +218,11 @@ class HeadlessCaptureExecutor(
         build = getattr(runtime, "build_address_book", None)
         if callable(build):
             self._address_book = build()
+        publisher = getattr(runtime, "live_publisher", None)
+        if publisher is not None:
+            from scarecrow.batch_jobs.live_sink import LiveSessionBinder
+
+            self.live_turn_sink = LiveSessionBinder(publisher)
 
     @property
     def session(self):
@@ -318,6 +326,8 @@ class HeadlessCaptureExecutor(
                 self._batch = self._build_batch()
             except Exception:
                 self._teardown_sources()
+                if self.live_turn_sink is not None:
+                    self.live_turn_sink.end()
                 if self._session is not None:
                     with contextlib.suppress(Exception):
                         self._session.finalize()

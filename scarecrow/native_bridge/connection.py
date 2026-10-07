@@ -119,12 +119,19 @@ class ConnectionMixin:
                     "recording_voices_v1",
                     "recording_snapshot_v1",
                     "voice_clip_transport_v1",
+                    "voice_inference_v1",
                     "recording_search",
                 ],
             }
             if self.owner_token is not None:
                 acknowledgement["owner_token"] = self.owner_token
             writer.send(acknowledgement)
+            # A reconnecting client lost its live-stream state: have it re-read.
+            resync = getattr(
+                getattr(self.runtime, "live_publisher", None), "resync_all", None
+            )
+            if callable(resync):
+                resync("reconnect")
             buffered_decisions = self._send_pending_events()
             self.runtime.replay_pending_decisions(skip_ids=buffered_decisions)
             self.runtime.start_pending_postprocessing()

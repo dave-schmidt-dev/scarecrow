@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .policies import log
+from .span_drain import silence_drain
 
 if TYPE_CHECKING:
     from scarecrow.sys_audio import SystemAudioCapture
@@ -53,7 +54,9 @@ class _SysDrainGatesMixin:
         ``_reap_source_future("sys")``) — this method does not check it.
         """
         cfg = self._bindings.cfg
-        result = sys_cap.drain_to_silence(
+        result = silence_drain(
+            self._spans,
+            sys_cap,
             silence_threshold=cfg.SYS_VAD_SILENCE_THRESHOLD,
             min_silence_ms=cfg.SYS_VAD_MIN_SILENCE_MS,
             max_buffer_seconds=cfg.SYS_VAD_MAX_BUFFER_SECONDS,
