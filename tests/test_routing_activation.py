@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import replace
 
 import numpy as np
@@ -29,11 +30,13 @@ CTX = ClockContext(
     ("mono",), "0" * 64, "1", None, "res-1",
 )  # fmt: skip
 BIND = BindingReceipt("cand-1", 7, "uuid-7", 9, 1, 3, 4, 1, True)
+OWNER = SourceClockLedger(CTX)  # stands in for the owner-held producer ledger
+_IDS = itertools.count()
 
 
-def acked(context=CTX, start=0, count=160, tag="a"):
+def acked(start=0, count=160, tag="a", ledger=OWNER):
     """Mint a producer receipt through the real ledger path."""
-    ledger = SourceClockLedger(context)
+    context, tag = ledger.context, f"{tag}-{next(_IDS)}"
     cb = CallbackExtent(context, f"cb-{tag}", count, monotonic_start_ns=0,
                         monotonic_end_ns=count * 1_000_000_000 // 16000)  # fmt: skip
     ledger.receive(cb)
@@ -53,7 +56,7 @@ def _nopos(env):
 
 def decide(binding=BIND, clocks=None, **kw):
     clocks = [acked()] if clocks is None else clocks
-    return decide_activation(binding, clocks, expected_binding=BIND, context=CTX, **kw)
+    return decide_activation(binding, clocks, expected_binding=BIND, ledger=OWNER, **kw)
 
 
 def test_valid_receipts_are_only_eligible_until_host_gate_opens():
@@ -62,10 +65,35 @@ def test_valid_receipts_are_only_eligible_until_host_gate_opens():
     assert decide(host_gate_open="yes")["active"] is False
 
 
-def test_producer_receipt_round_trips_wire_validation():
+def test_wire_decoded_receipt_is_equal_but_never_owner_minted():
     env = acked()
     back = ClockEnvelope.from_dict(env.to_dict(), resource_incarnation="res-1")
-    assert back == env and decide(clocks=[back])["state"] == "eligible"
+    assert back == env and decide(clocks=[env])["state"] == "eligible"
+    out = decide(clocks=[back], host_gate_open=True)
+    assert out["state"] == "disabled" and "provenance" in out["reason"]
+
+
+def test_forged_or_foreign_archive_ack_never_activates():
+    real = acked()
+    forged = ClockEnvelope(
+        CTX, 160, archive_sample_start=0, monotonic_start_ns=0,
+        monotonic_end_ns=10_000_000, availability="available",
+        unknown_reason="native monotonic bounds unavailable",
+        evidence_kind="archive_write_ack",
+    )  # fmt: skip
+    foreign = acked(ledger=SourceClockLedger(CTX))  # caller-built, same context
+    for env in (forged, foreign, replace(real, sample_count=160)):
+        out = decide(clocks=[env], host_gate_open=True)
+        assert out == {
+            "state": "disabled",
+            "active": False,
+            "reason": "source-clock receipt provenance unproven",
+        }
+        assert decide(clocks=[real, env], host_gate_open=True)["active"] is False
+        prov = ReceiptProvenance(
+            OWNER, segment=1, capture_generation=1, routing_revision=1
+        )
+        assert not prov.offer(env)
 
 
 @pytest.mark.parametrize(
@@ -124,7 +152,7 @@ def capture(tmp_path):
 
 
 def test_receipt_provenance_round_trips_through_capture_boundary(capture):
-    prov = ReceiptProvenance(CTX, segment=1, capture_generation=1, routing_revision=1)
+    prov = ReceiptProvenance(OWNER, segment=1, capture_generation=1, routing_revision=1)
     assert not prov.offer(replace(acked(), evidence_kind="injected_clock"))
     assert prov.offer(acked(start=500))
     boundary = SystemRoutingBoundary(provenance=prov)
@@ -139,7 +167,7 @@ def test_receipt_provenance_round_trips_through_capture_boundary(capture):
 
 
 def test_absent_or_wrong_count_receipt_closes_boundary_never_guesses(capture):
-    prov = ReceiptProvenance(CTX, segment=1, capture_generation=1, routing_revision=1)
+    prov = ReceiptProvenance(OWNER, segment=1, capture_generation=1, routing_revision=1)
     boundary = SystemRoutingBoundary(provenance=prov)
     boundary.bind(capture, generation=1, segment=1, revision=1)
     assert boundary.fresh_proof() is None
@@ -159,7 +187,7 @@ def _caps(binding=BIND, clocks=None, gate=False):
         binding,
         [acked()] if clocks is None else clocks,
         expected_binding=BIND,
-        context=CTX,
+        ledger=OWNER,
         host_gate_open=gate,
     )
 
@@ -190,18 +218,69 @@ def test_owner_activation_gate_comes_only_from_config_and_sys_receipts_absent():
 
     assert Config().ROUTING_HOST_GATE_OPEN is False
 
-    def owner(open_):
+    def owner(open_, held=True):
         cfg = Config()
         cfg.ROUTING_HOST_GATE_OPEN = open_
-        return SimpleNamespace(_default_cfg=lambda: cfg)
+        routing = OwnerTapRouting(
+            SimpleNamespace(_default_cfg=lambda: cfg, _capture_generation=1)
+        )
+        if held:  # owner's own readback receipt, verified context and ledger
+            routing._binding_receipt = BIND
+            routing._binding = SimpleNamespace(
+                tap_id=7, tap_uuid="uuid-7", aggregate_id=9
+            )
+            routing._verified_context = (None, 1, 3, 4, 1)
+            routing._clock_ledger = OWNER
+        return routing
 
-    kw = {"expected_binding": BIND, "context": CTX}
-    closed, opened = OwnerTapRouting(owner(False)), OwnerTapRouting(owner(True))
-    assert opened.activation(BIND, [acked()], **kw)["availability"] == "active"
-    assert closed.activation(BIND, [acked()], **kw)["availability"] == "unsupported"
-    # Production passes no system receipts (no sys PassiveSourceClock): disabled.
-    assert opened.activation()["availability"] == "unsupported"
-    assert "absent" in opened.activation(BIND, None, **kw)["unknown_reason"]
+    closed, opened = owner(False), owner(True)
+    assert opened.activation([acked()])["availability"] == "active"
+    assert closed.activation([acked()])["availability"] == "unsupported"
+    assert "absent" in opened.activation(None)["unknown_reason"]
+    # Production holds no receipt or system ledger (no sys PassiveSourceClock).
+    assert owner(True, held=False).activation([acked()])["availability"] == (
+        "unsupported"
+    )
+
+
+def test_owner_activation_ignores_caller_fabricated_binding_and_context():
+    from types import SimpleNamespace
+
+    from scarecrow.config import Config
+    from scarecrow.tap_routing import OwnerTapRouting
+
+    cfg = Config()
+    cfg.ROUTING_HOST_GATE_OPEN = True
+    routing = OwnerTapRouting(
+        SimpleNamespace(_default_cfg=lambda: cfg, _capture_generation=1)
+    )
+    forged_ctx = replace(CTX, resource_incarnation="forged")
+    for kw in (
+        {"expected_binding": BIND, "context": CTX},
+        {"expected_binding": BIND, "ledger": SourceClockLedger(forged_ctx)},
+    ):
+        with pytest.raises(TypeError):
+            routing.activation([acked()], **kw)
+    # Caller-built binding plus a receipt from the caller's own ledger: disabled.
+    caller_ledger = SourceClockLedger(CTX)
+    out = routing.activation([acked(ledger=caller_ledger)])
+    assert out["availability"] == "unsupported" and out["applied"] is None
+    routing._binding_receipt = BIND
+    routing._clock_ledger = OWNER
+    routing._verified_context = (None, 1, 3, 4, 1)
+    assert routing.activation([acked()])["applied"] is None  # no owner tap bound
+    routing._binding = SimpleNamespace(tap_id=8, tap_uuid="uuid-7", aggregate_id=9)
+    assert routing.activation([acked()])["applied"] is None  # other tap
+    routing._binding = SimpleNamespace(tap_id=7, tap_uuid="uuid-7", aggregate_id=9)
+    assert routing.activation([acked(ledger=caller_ledger)])["applied"] is None
+    # A held receipt that no longer matches the owner's verified readback.
+    routing._verified_context = (None, 2, 3, 4, 1)
+    assert routing.activation([acked()])["applied"] is None
+    routing._verified_context = (None, 1, 3, 4, 1)
+    routing.owner._capture_generation = 2
+    assert routing.activation([acked()])["applied"] is None
+    routing.owner._capture_generation = 1
+    assert routing.activation([acked()])["applied"] is True
 
 
 def test_routing_and_aec_observations_reach_session_events_unmodified(tmp_path):

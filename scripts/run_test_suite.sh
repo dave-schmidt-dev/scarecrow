@@ -319,6 +319,10 @@ TEST_FILES=(
   tests/test_turn_sample_clock.py
   tests/test_batch_turn_clock.py
   tests/test_live_producer_wiring.py
+  tests/test_live_diarization_ipc.py
+  tests/test_live_diarization_worker.py
+  tests/test_live_speaker_reconciliation.py
+  tests/test_transcript_echo_review.py
   tests/test_source_clock_feed.py
   tests/test_aec_capture_lifecycle.py
   tests/test_aec_capture_stream.py
@@ -382,7 +386,13 @@ TEST_FILES=(
   tests/test_summary_pipeline_consumers.py
   tests/test_summary_projection.py
   tests/test_native_summary_versions.py
+  tests/test_summary_templates.py
+  tests/test_summary_context_plan.py
+  tests/test_summary_snapshot_paging.py
   tests/test_release_blockers.py
+  tests/test_local_model_connections.py
+  tests/test_service_summarizer.py
+  tests/test_service_job_snapshots.py
 )
 
 if [ -n "${SCARECROW_TEST_FILES+x}" ]; then

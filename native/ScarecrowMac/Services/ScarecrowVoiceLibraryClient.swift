@@ -36,17 +36,26 @@ extension ScarecrowVoiceClient {
     }
 
     public func previewImport(_ entries: [ScarecrowVoiceImportEntry]) async throws -> ScarecrowVoiceImportPlan {
-        try await request(ScarecrowVoiceWire.referenceCommand, id: makeRequestID(),
-                          payload: ScarecrowVoiceWire.libraryPayload(
-                            action: "import_preview", ["entries": Self.entryDicts(entries)]))
+        let plan: ScarecrowVoiceImportPlan = try await request(
+            ScarecrowVoiceWire.referenceCommand, id: makeRequestID(),
+            payload: ScarecrowVoiceWire.libraryPayload(action: "import_preview", ["entries": Self.entryDicts(entries)]))
+        guard plan.schema == "voice_import_preview_v1" else {
+            throw ScarecrowVoiceClipError.pageRejected("import preview schema mismatch")
+        }
+        return plan
     }
 
     public func confirmImport(_ entries: [ScarecrowVoiceImportEntry], digest: String,
                               confirmed: Bool) async throws -> ScarecrowVoiceImportResult {
-        try await request(ScarecrowVoiceWire.referenceCommand, id: makeRequestID(),
-                          payload: ScarecrowVoiceWire.libraryPayload(
-                            action: "import_confirm",
-                            ["entries": Self.entryDicts(entries), "preview_digest": digest, "confirmed": confirmed]))
+        let result: ScarecrowVoiceImportResult = try await request(
+            ScarecrowVoiceWire.referenceCommand, id: makeRequestID(),
+            payload: ScarecrowVoiceWire.libraryPayload(
+                action: "import_confirm",
+                ["entries": Self.entryDicts(entries), "preview_digest": digest, "confirmed": confirmed]))
+        guard result.schema == "voice_import_confirm_v1" else {
+            throw ScarecrowVoiceClipError.pageRejected("import confirm schema mismatch")
+        }
+        return result
     }
 
     private static func entryDicts(_ entries: [ScarecrowVoiceImportEntry]) -> [[String: String]] {

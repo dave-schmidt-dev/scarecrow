@@ -32,6 +32,9 @@ from scarecrow.runtime_protocol import (
     _request_id,
 )
 
+from .components_connections import connection_request_fields, service_connection_work
+from .components_templates import summary_template_work, template_request_fields
+
 
 class RuntimeComponentsMixin:
     """Use the injected Task 11.1 service without discovering or loading models."""
@@ -56,6 +59,11 @@ class RuntimeComponentsMixin:
         """Read the cached immutable reference with no file I/O at admission."""
         with self._components_lock:
             return self._component_selection
+
+    def component_template_snapshot(self) -> str | None:
+        """Return the saved summary template, or ``None`` for the built-in default."""
+        store = self.component_settings_store
+        return None if store is None else store.template_snapshot()[1]
 
     def _component_settings_work(self, command, token, job) -> dict[str, object] | None:
         """Run named-asset inspection on command I/O work, never the loop/capture."""
@@ -88,6 +96,15 @@ class RuntimeComponentsMixin:
                 job["published"] = selection
                 self._component_selection = selection
 
+        if (
+            command.name is CommandName.COMPONENT_SETTINGS
+            and "template_action" in command.payload
+        ):
+            return summary_template_work(self, command, store)
+        if command.name is CommandName.COMPONENT_SETTINGS and (
+            "connection_action" in command.payload
+        ):
+            return service_connection_work(self, command, store, token)
         if command.name is CommandName.COMPONENT_INSPECT:
             asset = inspect_asset(command.payload["path"], progress=progress)
             progress("Component asset inspected")
@@ -265,6 +282,8 @@ class RuntimeComponentsMixin:
                     )
                 ):
                     raise ValueError("invalid selection")
+            allowed |= template_request_fields(command)
+            allowed |= connection_request_fields(command)
             if command.name is CommandName.COMPONENT_CLEAR:
                 allowed.add("expected_revision")
                 revision = payload.get("expected_revision")

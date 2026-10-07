@@ -157,7 +157,7 @@ class TapRoutingFixture:
         clock_evidence: object = None,
         *,
         expected_binding: object = None,
-        context: object = None,
+        ledger: object = None,
         host_gate_open: bool = False,
     ) -> dict:
         """Derive activation from receipts; anything short of ``active`` denies."""
@@ -168,10 +168,10 @@ class TapRoutingFixture:
                 binding,
                 clock_evidence,
                 expected_binding=expected_binding,
-                context=context,
+                ledger=ledger,
                 host_gate_open=host_gate_open,
             )
-            if expected_binding is not None and context is not None
+            if expected_binding is not None and ledger is not None
             else {
                 "state": "disabled",
                 "active": False,
@@ -353,6 +353,10 @@ class OwnerTapRouting:
         self._pending = None
         self._diagnostic = {"state": "unavailable"}
         self._verified_context = None
+        # Owner-held activation evidence: this owner's own CATap readback receipt
+        # and its system-source clock ledger. Neither exists in production yet.
+        self._binding_receipt = None
+        self._clock_ledger = None
 
     def bind_existing(self, handle, resource_current) -> None:
         """Borrow identity without taking the AEC's destruction ownership."""
@@ -482,24 +486,48 @@ class OwnerTapRouting:
             with self._lock:
                 self._busy = False
 
-    def activation(
-        self, binding=None, clocks=None, *, expected_binding=None, context=None
-    ) -> dict:
+    def activation(self, clocks=None) -> dict:
         """Active-routing decision; the host gate comes only from the owner config.
 
-        No system-source ``PassiveSourceClock`` exists yet, so production callers
-        pass no receipts and the decision stays disabled.
+        The binding receipt, its expectation and the clock ledger are owner-held;
+        callers supply only clock receipts, which must be minted by that ledger.
+        No system-source ``PassiveSourceClock`` exists yet, so production holds
+        no receipt or ledger and the decision stays disabled.
         """
         gate = False
         try:
             gate = self.owner._default_cfg().ROUTING_HOST_GATE_OPEN is True
         except Exception:
             gate = False
+        with self._lock:
+            receipt, ledger = self._binding_receipt, self._clock_ledger
+            verified = self._verified_context
+            if self._closed or receipt is None or verified is None:
+                receipt = ledger = None
+            else:
+                try:
+                    current = (
+                        getattr(self.owner, "_capture_generation", None),
+                        receipt.inventory_revision,
+                        receipt.inventory_generation,
+                        receipt.preferences_revision,
+                    )
+                    binding = self._binding
+                    if (
+                        tuple(verified[1:]) != current
+                        or receipt.capture_generation != current[0]
+                        or binding is None
+                        or (receipt.tap_id, receipt.tap_uuid, receipt.aggregate_id)
+                        != (binding.tap_id, binding.tap_uuid, binding.aggregate_id)
+                    ):
+                        receipt = ledger = None
+                except Exception:
+                    receipt = ledger = None
         return TapRoutingFixture.runtime_capability(
-            binding,
+            receipt,
             clocks,
-            expected_binding=expected_binding,
-            context=context,
+            expected_binding=receipt,
+            ledger=ledger,
             host_gate_open=gate,
         )
 

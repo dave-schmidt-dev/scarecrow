@@ -21,6 +21,8 @@ final class VoicesBridge: ScarecrowBridgeServing {
     var failOpen = false
     /// Serve a page shorter than the manifest says, so the clip can never verify.
     var truncatePages = false
+    /// Answer import actions with a foreign schema to prove the client checks it.
+    var importSchemaOverride: String?
     let pcm = Data((0..<160).flatMap { i in withUnsafeBytes(of: Float(i) / 160) { Array($0) } })
     func connect() async {}
     func disconnect() {}
@@ -65,7 +67,8 @@ final class VoicesBridge: ScarecrowBridgeServing {
             let plan = importPlan(payload["entries"] as! [[String: String]])
             let add = plan["add"] as! [[String: String]]
             for entry in add { names[entry["label"]!] = entry["name"]! }
-            return ok(name, requestID, ["schema": "voice_import_confirm_v1", "applied": add.count])
+            return ok(name, requestID, ["schema": importSchemaOverride ?? "voice_import_confirm_v1",
+                                        "applied": add.count])
         case "library": break
         default: return fail("document_validation", "unknown action")
         }
@@ -102,7 +105,7 @@ final class VoicesBridge: ScarecrowBridgeServing {
                 if have == entry["name"] { same.append(entry) } else { conflicts.append(entry) }
             } else { add.append(entry) }
         }
-        return ["schema": "voice_import_preview_v1", "add": add, "unchanged": same, "conflicts": conflicts,
+        return ["schema": importSchemaOverride ?? "voice_import_preview_v1", "add": add, "unchanged": same, "conflicts": conflicts,
                 "digest": String(repeating: "e", count: 64)]
     }
 
@@ -250,5 +253,25 @@ final class ScarecrowVoicesTests: XCTestCase {
         XCTAssertEqual(bridge.names["H1"], "Dee")
         XCTAssertEqual(bridge.names["S2"], "Bo")
         XCTAssertNil(model.importPlan)
+    }
+
+    func testImportResponsesWithForeignSchemaAreRejected() async {
+        let bridge = VoicesBridge()
+        let client = ScarecrowVoiceClient(transport: bridge, requestDeadline: 5)
+        let entries: [ScarecrowVoiceImportEntry] = [.init(label: "H1", name: "Dee")]
+        for schema in ["voice_library_v1", "voice_import_preview_v2", ""] {
+            bridge.importSchemaOverride = schema
+            do {
+                _ = try await client.previewImport(entries)
+                XCTFail("preview accepted schema \(schema)")
+            } catch {}
+            do {
+                _ = try await client.confirmImport(entries, digest: String(repeating: "e", count: 64), confirmed: true)
+                XCTFail("confirm accepted schema \(schema)")
+            } catch {}
+        }
+        bridge.importSchemaOverride = nil
+        let plan = try? await client.previewImport([.init(label: "H2", name: "Eve")])
+        XCTAssertEqual(plan?.add.map(\.label), ["H2"])
     }
 }

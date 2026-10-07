@@ -10,6 +10,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     typealias SummaryList = (String, Int, String) async throws -> ScarecrowSummaryVersionList
     typealias SummaryRead = (ScarecrowSummaryVersionList, String) async throws -> ScarecrowSummaryVersionPreview
     typealias SummarySelect = (String, String, Int, String) async throws -> ScarecrowRecordingMutationReceipt
+    typealias SummaryRequests = (ScarecrowSummaryVersionList, String) async throws -> ScarecrowSummaryRequestInspection
     struct Draft {
         var texts: [String: String] = [:]
         var note = ""
@@ -41,6 +42,8 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     @Published private(set) var draft = Draft()
     @Published private(set) var summaryVersionList: ScarecrowSummaryVersionList?
     @Published private(set) var summaryPreview: ScarecrowSummaryVersionPreview?
+    @Published private(set) var summaryRequestInspection: ScarecrowSummaryRequestInspection?
+    @Published private(set) var isLoadingSummaryRequests = false
     @Published private(set) var isLoadingSummaryVersions = false
     @Published private(set) var isLoadingSummaryPreview = false
     @Published private(set) var isSelectingSummaryVersion = false
@@ -62,6 +65,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     private var summaryListOperation: SummaryList?
     private var summaryReadOperation: SummaryRead?
     private var summarySelectOperation: SummarySelect?
+    private var summaryRequestsOperation: SummaryRequests?
 
     init(client: ScarecrowRecordingDocumentClient) {
         namespace = client.recordingsDirectory.standardizedFileURL.path
@@ -82,14 +86,15 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         summaryReadOperation = { try await client.readSummaryVersion(from: $0, versionID: $1) }
         summarySelectOperation = { try await client.selectSummaryVersion(sessionID: $0,
             versionID: $1, expectedRevision: $2, mutationID: $3) }
+        summaryRequestsOperation = { try await client.inspectSummaryRequests(from: $0, versionID: $1) }
     }
 
     init(load: @escaping Load, edit: @escaping Edit, undo: @escaping Undo,
          summaryList: SummaryList? = nil, summaryRead: SummaryRead? = nil,
-         summarySelect: SummarySelect? = nil) {
+         summarySelect: SummarySelect? = nil, summaryRequests: SummaryRequests? = nil) {
         self.load = load; self.edit = edit; undoOperation = undo
         summaryListOperation = summaryList; summaryReadOperation = summaryRead
-        summarySelectOperation = summarySelect
+        summarySelectOperation = summarySelect; summaryRequestsOperation = summaryRequests
     }
 
     var canEdit: Bool {
@@ -139,6 +144,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         nonundoableExplanation = nil; acknowledgesNonundoable = false
         row = nil; document = nil; sourceSummary = nil; draft = Draft(); errorMessage = nil; isLoading = false; isSaving = false
         summaryVersionList = nil; summaryPreview = nil; summaryVersionError = nil
+        summaryRequestInspection = nil; isLoadingSummaryRequests = false
         summarySelectionNeedsReload = false
         namespace = client.recordingsDirectory.standardizedFileURL.path
         let loader = ScarecrowMacArtifactLoader(recordingsDirectory: client.recordingsDirectory)
@@ -157,6 +163,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         summaryReadOperation = { try await client.readSummaryVersion(from: $0, versionID: $1) }
         summarySelectOperation = { try await client.selectSummaryVersion(sessionID: $0,
             versionID: $1, expectedRevision: $2, mutationID: $3) }
+        summaryRequestsOperation = { try await client.inspectSummaryRequests(from: $0, versionID: $1) }
     }
 
     func updateRow(_ row: ScarecrowMacRecordingRow) {
@@ -172,6 +179,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         let token = generation
         self.row = row; document = nil; sourceSummary = nil; errorMessage = nil; isSaving = false
         summaryVersionList = nil; summaryPreview = nil; summaryVersionError = nil
+        summaryRequestInspection = nil; isLoadingSummaryRequests = false
         summarySelectionNeedsReload = false
         draft = row.flatMap { drafts[draftKey($0.canonicalDirectoryName)] } ?? Draft()
         guard let row else { isLoading = false; return }
@@ -263,6 +271,26 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         summaryActionTask = task
         await task.value
         if summaryActionGeneration == actionToken { summaryActionTask = nil }
+    }
+
+    /// Loads exact stored requests for a retained version, including old ones.
+    /// Ignored if the recording or list changed while the pages were in flight.
+    func inspectSummaryRequests(_ versionID: String) async {
+        guard let list = summaryVersionList, !isLoadingSummaryRequests,
+              list.versions.contains(where: { $0.versionID == versionID }),
+              let operation = summaryRequestsOperation else { return }
+        let token = generation
+        isLoadingSummaryRequests = true; summaryVersionError = nil
+        defer { if generation == token { isLoadingSummaryRequests = false } }
+        do {
+            let inspection = try await operation(list, versionID)
+            guard generation == token, summaryVersionList == list else { return }
+            summaryRequestInspection = inspection
+        } catch {
+            guard generation == token else { return }
+            summaryRequestInspection = nil
+            summaryVersionError = "Exact requests could not be verified. \(error.localizedDescription)"
+        }
     }
 
     func previewSummaryVersion(_ versionID: String) async {

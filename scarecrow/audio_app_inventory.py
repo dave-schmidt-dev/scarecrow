@@ -224,6 +224,11 @@ class AudioAppInventory:
                     for row in self._rows
                     if row.bundle_id == identity and row.running
                 ]
+                if not activities:  # nothing running: unknown unless seen idle
+                    app["output_active"] = (
+                        None if app["output_active"] is None else False
+                    )
+                    continue
                 app["output_active"] = (
                     True
                     if True in activities

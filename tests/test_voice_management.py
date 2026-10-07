@@ -171,3 +171,20 @@ def test_unknown_or_extra_fields_are_rejected(runtime):
     rt, _ = runtime
     assert not send(rt, action="rename", label="S1", name="X", extra=1).ok
     assert not send(rt, action="library", label="S1").ok
+
+
+@pytest.mark.parametrize(
+    "action", [None, "bogus", ["library"], {}, 1, pytest.param("x" * 4096, id="long")]
+)
+@pytest.mark.parametrize("enabled", [True, False])
+def test_unknown_or_unhashable_action_is_a_bounded_refusal(runtime, action, enabled):
+    from scarecrow.native_runtime.voice_management import manage_reference
+    from scarecrow.voice_reference_store import ReferenceError
+
+    _, store = runtime
+    before = sha(store.path)
+    for payload in ({"action": action}, {"action": action, "label": "S1"}, {}):
+        with pytest.raises(ReferenceError) as caught:
+            manage_reference(store, payload, enabled=enabled)
+        assert str(caught.value) == "unknown voice management action"
+    assert sha(store.path) == before

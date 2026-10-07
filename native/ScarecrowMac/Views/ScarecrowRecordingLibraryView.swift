@@ -13,16 +13,20 @@ struct ScarecrowRecordingLibraryView: View {
     let editDetails: (ScarecrowMacRecordingRow) -> Void
     let share: (ScarecrowMacRecordingRow) -> Void
     let recover: (ScarecrowMacRecordingRow) -> Void
+    /// Read-only shadow candidates by recording address and entry id.
+    let shadowSuggestions: ((String, String) -> [ScarecrowShadowSuggestion])?
     @State private var selectedID: String?
     @State private var searchText = ""
 
     init(library: ScarecrowMacRecordingsViewModel, client: ScarecrowRecordingDocumentClient,
          autoRefresh: Bool = true, capabilities: Set<String> = [], runtimeState: ScarecrowBridgeRuntimeState = .idle,
+         shadowSuggestions: ((String, String) -> [ScarecrowShadowSuggestion])? = nil,
          rename: @escaping (ScarecrowMacRecordingRow) -> Void,
          editDetails: @escaping (ScarecrowMacRecordingRow) -> Void,
          share: @escaping (ScarecrowMacRecordingRow) -> Void,
          recover: @escaping (ScarecrowMacRecordingRow) -> Void) {
         self.library = library; self.client = client; self.capabilities = capabilities; self.autoRefresh = autoRefresh; self.runtimeState = runtimeState
+        self.shadowSuggestions = shadowSuggestions
         self.rename = rename; self.editDetails = editDetails; self.share = share; self.recover = recover
         _detail = StateObject(wrappedValue: ScarecrowRecordingDetailViewModel(client: client))
     }
@@ -35,6 +39,8 @@ struct ScarecrowRecordingLibraryView: View {
                 }, recover: recover, runtimeState: runtimeState, voiceReview: { label in
                     voiceCache.viewModel(capabilities: capabilities, bridge: client.bridge,
                                          recordingID: selectedID ?? "", label: label)
+                }, shadowSuggestions: shadowSuggestions.map { lookup in
+                    { entryID in lookup(selectedID ?? "", entryID) }
                 })
             } else {
                 HStack {

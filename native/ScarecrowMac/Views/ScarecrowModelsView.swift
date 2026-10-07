@@ -26,6 +26,8 @@ struct ScarecrowModelsView: View {
                     .fixedSize(horizontal: true, vertical: false)
             }
             ggufSelection
+            if let template = model.summaryTemplate { ScarecrowSummarySettingsView(model: template) }
+            if let connection = model.connection { ScarecrowModelConnectionView(model: connection) }
             ScrollView {
                 VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                     ForEach(model.rows) { row in

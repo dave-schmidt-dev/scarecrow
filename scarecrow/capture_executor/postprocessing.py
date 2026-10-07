@@ -89,6 +89,9 @@ class PostprocessingMixin:
                         skip_summary=skip_summary,
                         n_segments=n_segments,
                         sys_audio_enabled=sys_audio,
+                        template=getattr(
+                            runtime, "component_template_snapshot", lambda: None
+                        )(),
                     )
                 except Exception:
                     admission_error = (

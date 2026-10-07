@@ -11,6 +11,7 @@ from scarecrow.annotations import project_annotations
 from scarecrow.task_review import load_task_review
 
 from .events import _IGNORED_EVENT_TYPES
+from .templates import render_template
 
 _SYSTEM_PROMPT_TEMPLATE = (
     "Summarize the transcript below. Use ONLY information explicitly stated "
@@ -109,8 +110,12 @@ _SYNTHESIS_PROMPT = (
 )
 
 
-def _scale_prompt(transcript_words: int) -> str:
-    """Return the system prompt with detail guidance scaled to transcript length."""
+def _scale_prompt(transcript_words: int, template: str | None = None) -> str:
+    """Return the system prompt with detail guidance scaled to transcript length.
+
+    *template* is an admitted one-pass allowlisted template; ``None`` selects the
+    built-in default.
+    """
     if transcript_words < 500:
         summary_guidance = (
             "1-2 short paragraphs: what was discussed, decided, or accomplished."
@@ -137,9 +142,12 @@ def _scale_prompt(transcript_words: int) -> str:
             "12-18 bullets. Use **bold labels** for each point. "
             "Cover every significant topic."
         )
-    return _SYSTEM_PROMPT_TEMPLATE.format(
-        summary_guidance=summary_guidance,
-        key_points_guidance=key_points_guidance,
+    return render_template(
+        _SYSTEM_PROMPT_TEMPLATE if template is None else template,
+        {
+            "summary_guidance": summary_guidance,
+            "key_points_guidance": key_points_guidance,
+        },
     )
 
 
@@ -152,7 +160,11 @@ def _fmt_duration(seconds: int) -> str:
 
 
 def _build_prompt(
-    events: list[dict], *, frozen_context: str | None = None, task_guidance: str = ""
+    events: list[dict],
+    *,
+    frozen_context: str | None = None,
+    task_guidance: str = "",
+    template: str | None = None,
 ) -> tuple[str, str, int]:
     """Build a summary prompt from active transcript semantics only."""
     events = project_annotations(events)
@@ -235,7 +247,7 @@ def _build_prompt(
     # Exclude [Speaker]: prefixes from word count for scaling
     transcript_words = len(_strip_speaker_prefixes(user_content).split())
 
-    system_prompt = _scale_prompt(transcript_words)
+    system_prompt = _scale_prompt(transcript_words, template)
 
     if has_speaker_labels:
         system_prompt += (

@@ -54,6 +54,7 @@ class _PreparedInputSwitch:
     mic_recorder: object
     aec_capture: object | None
     actual_device_id: int
+    retired_aec: object | None = None  # stopped old AEC, restarted on rollback
 
 
 ANNOTATION_TAGS: dict[str, str] = {

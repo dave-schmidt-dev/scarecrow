@@ -25,6 +25,9 @@ from scarecrow.voice_inference_protocol import (
     ERR_INFERENCE,
     ERR_LOAD_FAILED,
     ERR_PIN_MISMATCH,
+    JOB_EXCERPT,
+    JOB_KINDS,
+    JOB_LIVE,
     MAX_VECTOR_DIMS,
     AdapterPin,
     ProtocolError,
@@ -157,6 +160,9 @@ class Worker:
                 self.send({"type": "error", "code": ERR_DIGEST_MISMATCH, "job_id": job})
                 return
             samples = np.frombuffer(data, dtype="<f4")
+            kind = msg.get("job_kind", JOB_EXCERPT)
+            if kind not in JOB_KINDS:
+                raise ValueError("undeclared job kind")
             if self.adapter is None or channels not in (1, 2) or rate <= 0:
                 raise ValueError("not ready")
         except (KeyError, OSError, ValueError, TypeError):
@@ -170,7 +176,12 @@ class Worker:
                     raise JobCancelledError
 
         try:
-            vector = self.adapter.embed(samples, rate, channels, checkpoint)
+            if kind == JOB_LIVE:  # adapted onto this same child and adapter
+                from scarecrow.live_diarization_worker import embed_live
+
+                vector = embed_live(self.adapter, samples, rate, channels, checkpoint)
+            else:
+                vector = self.adapter.embed(samples, rate, channels, checkpoint)
             if (
                 not vector
                 or len(vector) > MAX_VECTOR_DIMS

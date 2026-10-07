@@ -6,6 +6,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- Optional loopback Ollama and LM Studio summarizer adapters bound to a pinned compatibility contract (fail closed if it is missing): literal-loopback endpoint policy, GET-only transcript-free discovery, per-attempt immutable request snapshots, bounded timeout/cancel/malformed handling, and a Models "Local model service" section. The embedded backend remains the default.
+- Shadow-only live speaker and echo suggestions on the shared isolated voice inference child: bounded live scheduler with visible backlog/device/failure state, read-only never-applied candidates with history, activation gate and rollback digests, and "Suggestion — not applied" markers in the Mac views.
 - Mac-only Voices Settings card: identity rename/color, reference playback, confirmed reassignment/removal, tentative review, Remember preference (default ON) and preview-then-confirm historical import over the canonical reference store.
 - Isolated voice inference worker (supervised local child, cached-only pinned adapter, bounded queue/deadline/cancel/crash retry) with runtime commands that stay responsive during slow inference.
 - Excerpt embeddings computed from the exact canonical PCM artifact used for playback, with span/preprocessing provenance.
@@ -13,6 +15,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Native Mac detail browses and previews immutable summary versions, selects current-input versions, and retries uncertain selections with the same receipt-bound mutation ID; stale-input versions remain preview-only.
 - The default native bridge composes passive dependency readiness with an explicit selected-GGUF owner; package availability does not imply a loaded runtime, and pinned summaries retain their admitted asset and generation.
 - Speaker library schema 2 with explicit `migrate_library`/`rollback_library`; migrated and unprovenanced references are `legacy_ineligible`, and schema-2 libraries suggest nothing until calibrated thresholds exist.
+- One-pass allowlisted summary templates, exact stored-request inspection (paged, digest-bound cursors) and a context plan that rejects overflow, chunks oversized input losslessly and synthesizes hierarchically without truncation; the Mac detail version list shows exact requests.
 
 ### Changed
 - Prerelease Mac UI journeys locate the fixture window as Window or Dialog,

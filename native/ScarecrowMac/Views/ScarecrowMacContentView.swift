@@ -137,7 +137,9 @@ public struct ScarecrowMacContentView: View {
     public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
         self.init(model: model, recordingsDirectory: recordingsDirectory,
                   componentClient: ScarecrowBridgeComponentObservationClient(bridge: model.bridge),
-                  selectionClient: ScarecrowBridgeGGUFSelectionClient(bridge: model.bridge))
+                  selectionClient: ScarecrowBridgeGGUFSelectionClient(bridge: model.bridge),
+                  summaryTemplateClient: ScarecrowBridgeSummaryTemplateClient(bridge: model.bridge),
+                  connectionClient: ScarecrowBridgeModelConnectionClient(bridge: model.bridge))
     }
 
     /// The standalone observation client is independent of capture and device routing.
@@ -145,6 +147,8 @@ public struct ScarecrowMacContentView: View {
          componentClient: any ScarecrowComponentServing,
          configuredComponents: [ScarecrowComponentRole: ScarecrowComponentIdentity] = [:],
          selectionClient: (any ScarecrowGGUFSelectionServing)? = nil,
+         summaryTemplateClient: (any ScarecrowSummaryTemplateServing)? = nil,
+         connectionClient: (any ScarecrowModelConnectionServing)? = nil,
          componentDraftStorage: UserDefaults? = .standard,
          nearbyModel: ScarecrowMacNearbyViewModel? = nil,
          initialDestination: ScarecrowDesign.Destination = .capture) {
@@ -152,6 +156,7 @@ public struct ScarecrowMacContentView: View {
         _selection = State(initialValue: initialDestination)
         _componentsModel = StateObject(wrappedValue: ScarecrowModelsViewModel(
             client: componentClient, configured: configuredComponents, selectionClient: selectionClient,
+            summaryTemplateClient: summaryTemplateClient, connectionClient: connectionClient,
             selectionDeadline: 30, draftStorage: componentDraftStorage))
         let directory = (recordingsDirectory ?? ScarecrowMacLibraryLocation.resolve()).standardizedFileURL
         _recordingsDirectory = State(initialValue: directory)

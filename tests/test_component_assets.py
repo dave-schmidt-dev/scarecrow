@@ -178,6 +178,10 @@ def test_native_selection_regressions_execute(tmp_path):
         "native/ScarecrowMac/Services/ScarecrowBridgeDocumentTransport.swift",
         "native/ScarecrowMac/Services/ScarecrowBridgeGGUFSelectionClient.swift",
         "native/ScarecrowMac/Services/ScarecrowComponentClient.swift",
+        "native/ScarecrowMac/Services/ScarecrowBridgeSummaryTemplateClient.swift",
+        "native/ScarecrowMac/Services/ScarecrowBridgeConnectionClient.swift",
+        "native/ScarecrowMac/ViewModels/ScarecrowSummaryTemplateViewModel.swift",
+        "native/ScarecrowMac/ViewModels/ScarecrowModelConnectionViewModel.swift",
         "native/ScarecrowMac/ViewModels/ScarecrowModelsViewModel.swift",
         "native/ScarecrowMacTests/ScarecrowComponentSelectionTests.swift",
     ]

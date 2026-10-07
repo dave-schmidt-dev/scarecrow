@@ -285,3 +285,47 @@ def test_synthetic_owner_evidence_does_not_claim_gguf_completion(tmp_path):
     records = RequestJournal(session / "summary_requests/synthetic-owner.jsonl").read()
     assert not any(r["kind"] == "request" for r in records)
     assert len([r for r in records if r["kind"] == "owner_request"]) == 1
+
+
+def test_oversize_bundle_rejects_before_reading_artifact_bytes(tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    from scarecrow.summarizer import versions
+
+    session = tmp_path / "synthetic"
+    bundle = session / "summary_versions" / "big"
+    bundle.mkdir(parents=True)
+    size = versions.MAX_VALUE_BYTES  # each artifact is individually admissible
+    zero = hashlib.sha256(bytes(size)).hexdigest()
+    names = ["summary.md", *(f"part{i}.bin" for i in range(8))]
+    for name in names:
+        with (bundle / name).open("wb") as handle:
+            handle.truncate(size)  # sparse: 9 x 8 MiB > 64 MiB total
+    manifest = {
+        "schema_version": 1,
+        "recording_id": "synthetic",
+        "version_id": "big",
+        "artifacts": dict.fromkeys(names, zero),
+    }
+    (bundle / "manifest.json").write_text(json.dumps(manifest))
+    reads = []
+    real = versions._read_regular
+    monkeypatch.setattr(
+        versions, "_read_regular", lambda p: reads.append(p.name) or real(p)
+    )
+    for call in (
+        lambda: versions.read_summary_version(session, "big"),
+        lambda: versions.list_summary_versions(session),
+    ):
+        reads.clear()
+        with pytest.raises(ValueError, match="bundle_capacity"):
+            call()
+        assert reads == ["manifest.json"]
+    payload = {name: bytes(size) for name in names}
+    with pytest.raises(ValueError, match="bundle_capacity"):
+        publish_summary_version(
+            session, version_id="big2", recording_id="synthetic", input_digest="0",
+            binding_digest="0", artifacts=payload, provenance={},
+        )  # fmt: skip
+    assert not (session / "summary_versions" / "big2").exists()

@@ -63,6 +63,9 @@ def manage_reference(
 ) -> dict:
     """Run one management action; raises on any refusal, never partly applies."""
     action = payload.get("action")
+    # Type first: membership on an unhashable value would itself raise TypeError.
+    if not isinstance(action, str) or action not in _KEYS:
+        raise ReferenceError("unknown voice management action")
     if set(payload) - {"action"} != _KEYS[action]:
         raise ReferenceError(f"{action} takes exactly {sorted(_KEYS[action])}")
     if action == "library":

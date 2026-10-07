@@ -11,7 +11,6 @@ from pathlib import Path
 from scarecrow.summarizer.backends import (
     GenerationSettings,
     SummaryJob,
-    bind_summary_job,
 )
 from scarecrow.summarizer.generation import (
     GenerationAdmission,
@@ -120,6 +119,7 @@ def prepare_pipeline_admission(
     context_budget=None,
     n_segments=None,
     sys_audio_enabled=False,
+    template=None,
 ):
     """Persist frozen snapshot/job/context before the existing worker is launched."""
     from scarecrow.pipeline import NativePipelineIncompleteError
@@ -158,20 +158,11 @@ def prepare_pipeline_admission(
         revision,
         job,
         admission_id="summary-" + uuid.uuid4().hex,
-        context_budget=4096 if context_budget is None else context_budget,
+        context_budget=context_budget,
         context=context,
         task_guidance=task_guidance,
+        template=template,
     )
-    if context_budget is None:
-        from scarecrow.summarizer.events import _compute_ctx_size, _estimate_tokens
-
-        value = admission.to_dict()
-        with bind_summary_job(job):
-            size = max(
-                _estimate_tokens(p["system"] + p["user"]) for p in value["prompts"]
-            )
-            value["context_budget"] = _compute_ctx_size(size)
-        admission = GenerationAdmission(canonical(value))
     reference = persist_admission(store, admission)
     atomic_json(
         checkpoint,

@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import deque
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from scarecrow.recording_document_live import LiveRecording, LiveTurn
@@ -62,9 +63,14 @@ class LiveTurnSink:
     """Publishes a completed turn's span map on its already-mirrored line."""
 
     def __init__(
-        self, publisher: LivePublisher, live: LiveRecording, persisted: PersistedEvents
+        self,
+        publisher: LivePublisher,
+        live: LiveRecording,
+        persisted: PersistedEvents,
+        observer: Callable[[BatchTurn, str], object] | None = None,
     ) -> None:
         self._publisher, self._live, self._persisted = publisher, live, persisted
+        self._observer = observer
         self._lock = threading.Lock()
 
     def __call__(self, turn: BatchTurn) -> dict:
@@ -76,13 +82,20 @@ class LiveTurnSink:
                 return {"kind": "unpersisted", "recording_id": live.recording_id}
             span_map = span_map_for_recording(turn.span_map, live.recording_id)
             if span_map is None:
-                return {"kind": "no_span_map", "recording_id": live.recording_id}
-            return self._publisher.update(
-                live.recording_id,
-                turn_id,
-                {"span_map": span_map},
-                generation=live.generation,
-            )
+                result = {"kind": "no_span_map", "recording_id": live.recording_id}
+            else:
+                result = self._publisher.update(
+                    live.recording_id,
+                    turn_id,
+                    {"span_map": span_map},
+                    generation=live.generation,
+                )
+            if self._observer is not None:  # shadow suggestions: enqueue only
+                try:
+                    self._observer(turn, turn_id)
+                except Exception:
+                    log.exception("live turn observer failed")
+            return result
 
 
 class LiveSessionBinder:
@@ -92,8 +105,13 @@ class LiveSessionBinder:
     that stable callable, and ``begin``/``end`` swap the per-recording state.
     """
 
-    def __init__(self, publisher: LivePublisher) -> None:
+    def __init__(
+        self,
+        publisher: LivePublisher,
+        observer_factory: Callable[[LiveRecording], Callable | None] | None = None,
+    ) -> None:
         self._publisher = publisher
+        self._observer_factory = observer_factory
         self._persisted = PersistedEvents()
         self._sink: LiveTurnSink | None = None
         self._live: LiveRecording | None = None
@@ -106,7 +124,8 @@ class LiveSessionBinder:
         live = LiveRecording(recording_id, generation)
         self._publisher.attach(live, address)
         self._live, self._session, self._diverged = live, session, False
-        self._sink = LiveTurnSink(self._publisher, live, self._persisted)
+        observer = self._observer_factory(live) if self._observer_factory else None
+        self._sink = LiveTurnSink(self._publisher, live, self._persisted, observer)
         session.observe_events(self._mirror)
 
     @property

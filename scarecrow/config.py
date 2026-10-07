@@ -60,6 +60,21 @@ def _parse_summarizer_backend(value: str) -> str:
     return normalized
 
 
+def _parse_service_endpoint(value: str | None) -> str | None:
+    """Validate an optional literal-loopback service origin (unset: adapter default)."""
+    if not value:
+        return None
+    from scarecrow.components.endpoint_policy import ServiceError, parse_endpoint
+
+    try:
+        parse_endpoint(value, default_port=1)
+    except ServiceError as exc:
+        raise ValueError(
+            f"SCARECROW_SUMMARIZER_SERVICE_ENDPOINT: {exc.detail}"
+        ) from exc
+    return value
+
+
 def _parse_pdf_report_enabled(value: str) -> bool:
     normalized = value.strip().lower()
     if normalized in ("1", "true", "yes", "on"):
@@ -328,6 +343,18 @@ class Config:
             os.environ.get("SCARECROW_SUMMARIZER_BACKEND", "gguf")
         )
     )  # "gguf" (supported) | "mlx" (deprecated/unsupported)
+    # Optional loopback service adapters ("ollama" | "lmstudio") are selected only
+    # by an explicit _create_backend(adapter) call; these never change the default.
+    SUMMARIZER_SERVICE_ENDPOINT: str | None = field(
+        default_factory=lambda: _parse_service_endpoint(
+            os.environ.get("SCARECROW_SUMMARIZER_SERVICE_ENDPOINT")
+        )
+    )
+    SUMMARIZER_SERVICE_MODEL: str = field(
+        default_factory=lambda: os.environ.get(
+            "SCARECROW_SUMMARIZER_SERVICE_MODEL", ""
+        ).strip()
+    )
     # Primary GGUF: resolved directly from the HF cache by repo + filename via
     # huggingface_hub (no snapshot-hash hardcoding). Google's QAT Q4_0 build.
     SUMMARIZER_GGUF_REPO_ID: str = field(

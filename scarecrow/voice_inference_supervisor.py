@@ -27,6 +27,8 @@ from scarecrow.voice_inference_protocol import (
     ERR_LOAD_FAILED,
     ERR_QUEUE_FULL,
     ERR_STOPPED,
+    JOB_EXCERPT,
+    JOB_KINDS,
     AdapterPin,
     ProtocolError,
     decode,
@@ -71,6 +73,7 @@ class JobRecord:
     state: str = "queued"
     progress: float = 0.0
     attempts: int = 0
+    kind: str = JOB_EXCERPT
     vector: list[float] | None = None
     error: str | None = None
     done: threading.Event = field(default_factory=threading.Event)
@@ -110,8 +113,10 @@ class VoiceInferenceSupervisor:
         self._thread.start()
 
     # -- serving-side API: never blocks on inference -----------------------
-    def submit(self, pcm: CanonicalPCM) -> str:
+    def submit(self, pcm: CanonicalPCM, *, kind: str = JOB_EXCERPT) -> str:
         """Enqueue a job or raise ``QueueFullError``/``RuntimeError`` immediately."""
+        if kind not in JOB_KINDS:
+            raise ValueError("undeclared job kind")
         with self._lock:
             if self._stopped:
                 raise RuntimeError(ERR_STOPPED)
@@ -119,7 +124,7 @@ class VoiceInferenceSupervisor:
             if active >= self.max_queue:
                 raise QueueFullError(ERR_QUEUE_FULL)
             self._seq += 1
-            job = JobRecord(f"job-{self._seq}", pcm)
+            job = JobRecord(f"job-{self._seq}", pcm, kind=kind)
             self._jobs[job.job_id] = job
         self._queue.put(job)
         return job.job_id
@@ -134,6 +139,7 @@ class VoiceInferenceSupervisor:
                         "state": j.state,
                         "progress": j.progress,
                         "attempts": j.attempts,
+                        "kind": j.kind,
                         "error": j.error,
                     }
                     for j in self._jobs.values()
@@ -293,6 +299,7 @@ class VoiceInferenceSupervisor:
                     {
                         "type": "infer",
                         "job_id": job.job_id,
+                        "job_kind": job.kind,
                         "pcm_path": str(path),
                         "pcm_sha256": meta.sha256,
                         "sample_rate": meta.sample_rate,

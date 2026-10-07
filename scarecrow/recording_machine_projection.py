@@ -9,6 +9,7 @@ checkpoint. The serialized form fits ``validate_machine`` in the history module.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 
 from .recording_document import (
@@ -20,8 +21,105 @@ from .source_sample_clock import ClockEnvelope, canonical_digest
 
 SCHEMA = "machine_projection_v1"
 MACHINE_FIELDS = frozenset(
-    {"text", "speaker", "visible", "clock", "span_map", "status"}
+    {
+        "text",
+        "speaker",
+        "visible",
+        "clock",
+        "span_map",
+        "status",
+        "suggestion",
+        "echo_suggestion",
+    }
 )
+SUGGESTION_SCHEMA = "live_suggestion_v1"
+SUGGESTION_FIELDS = {"suggestion": "speaker", "echo_suggestion": "echo"}
+SUGGESTION_KEYS = frozenset(
+    {
+        "schema",
+        "kind",
+        "run_id",
+        "config_digest",
+        "status",
+        "reason",
+        "label",
+        "score",
+        "applied",
+        "visibility",
+        "visibility_pinned",
+        "field_precedence",
+        "evidence",
+        "history",
+        "folded",
+        "digest",
+    }
+)
+SUGGESTION_STATUSES = frozenset({"suggested", "withheld", "unavailable", "superseded"})
+MAX_SUGGESTION_BYTES = 3072
+MAX_SUGGESTION_HISTORY = 8
+
+
+def suggestion_digest(value: dict) -> str:
+    """Canonical digest of a candidate body (every key except ``digest``).
+
+    The one encoding shared by the producer (``merge``) and this validator.
+    """
+    body = {k: v for k, v in value.items() if k != "digest"}
+    data = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def validate_suggestion(value: object, kind: str | None = None) -> None:
+    """A shadow candidate is read-only evidence: never applied, always visible.
+
+    It lives beside the machine fields that materialization reads and can never
+    set ``speaker``/``visible``/``text``; the bounded history tail records every
+    status, reason and visibility the candidate had. Its ``digest`` must be
+    the canonical digest of the body, so stale or missing digests reject.
+    """
+    bad = DocumentValidationError("invalid suggestion")
+    kinds = (kind,) if kind else ("speaker", "echo")
+    if (
+        not isinstance(value, dict)
+        or not value.keys() <= SUGGESTION_KEYS
+        or not {"schema", "kind", "status", "reason", "applied", "history", "digest"}
+        <= value.keys()
+        or value["schema"] != SUGGESTION_SCHEMA
+        or value["kind"] not in kinds
+        or value["status"] not in SUGGESTION_STATUSES
+        or value["applied"] is not False
+        or value.get("visibility", "visible") != "visible"
+        or type(value.get("visibility_pinned", False)) is not bool
+        or not isinstance(value["reason"], str)
+        or not 0 < len(value["reason"]) <= 96
+        or not isinstance(value["history"], list)
+        or len(value["history"]) > MAX_SUGGESTION_HISTORY
+        or type(value.get("folded", 0)) is not int
+        or value.get("folded", 0) < 0
+        or not isinstance(value.get("evidence", []), list)
+        or len(value.get("evidence", [])) > 4
+        or _size(value) > MAX_SUGGESTION_BYTES
+    ):
+        raise bad
+    score = value.get("score")
+    if score is not None and (
+        type(score) not in (int, float) or score != score or abs(score) > 1.0001
+    ):
+        raise bad
+    for row in value["history"]:
+        if not isinstance(row, dict) or row.keys() != {
+            "seq",
+            "status",
+            "reason",
+            "visibility",
+        }:
+            raise bad
+    if not isinstance(value["digest"], str) or value["digest"] != suggestion_digest(
+        value
+    ):
+        raise bad
+
+
 DEFAULT_DELTA_BYTES = 64 * 1024
 DEFAULT_MAX_BYTES = 512 * 1024
 
@@ -73,6 +171,8 @@ def validate_machine_fields(fields: object, recording_id: str | None = None) -> 
                 raise DocumentValidationError("clock recording mismatch")
         elif key == "span_map":
             _validate_span_map(value, recording_id)
+        elif key in SUGGESTION_FIELDS:
+            validate_suggestion(value, SUGGESTION_FIELDS[key])
         elif not checks[key](value):
             raise DocumentValidationError(f"invalid machine field {key}")
     return copy.deepcopy(fields)

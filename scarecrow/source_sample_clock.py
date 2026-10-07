@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import weakref
 from dataclasses import dataclass, replace
 
 SCHEMA_VERSION = 1
@@ -330,11 +331,22 @@ class SourceClockLedger:
         self._callbacks: dict[str, CallbackExtent] = {}
         self._reservations: dict[str, ArchiveReservation] = {}
         self._used: set[str] = set()
+        # Identity (never value equality) of acknowledgements this ledger minted.
+        self._minted: dict[int, weakref.ref] = {}
 
     @property
     def context(self) -> ClockContext:
         """The immutable admission context; rebinding a ledger is unsupported."""
         return self._context
+
+    def minted(self, envelope: object) -> bool:
+        """True only for the exact acknowledgement object this ledger returned.
+
+        Equal-valued copies (``replace``, wire decoding, hand construction) and
+        envelopes from any other ledger are not minted here.
+        """
+        ref = self._minted.get(id(envelope))
+        return ref is not None and ref() is envelope
 
     def _match(self, context: ClockContext) -> None:
         if context != self.context:
@@ -416,7 +428,7 @@ class SourceClockLedger:
             extent.monotonic_start_ns is not None
             and extent.monotonic_end_ns is not None
         )
-        return ClockEnvelope(
+        envelope = ClockEnvelope(
             self.context,
             extent.frame_count,
             archive_sample_start=ack.archive_sample_start,
@@ -426,6 +438,11 @@ class SourceClockLedger:
             unknown_reason="native monotonic bounds unavailable",
             evidence_kind="archive_write_ack",
         )
+        key = id(envelope)
+        self._minted[key] = weakref.ref(
+            envelope, lambda _ref, minted=self._minted: minted.pop(key, None)
+        )
+        return envelope
 
     def drop(self, receipt_id: str, reason: str) -> ClockEnvelope:
         """Consume a failed/overflow callback as an explicit unavailable gap."""

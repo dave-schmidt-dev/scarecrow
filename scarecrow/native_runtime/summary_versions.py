@@ -22,7 +22,7 @@ from scarecrow.summarizer.generation import (
     admit_generation,
     generate_summary_version,
 )
-from scarecrow.summarizer.requests import canonical, digest, safe_id
+from scarecrow.summarizer.requests import safe_id
 from scarecrow.summarizer.versions import (
     _read_regular,
     read_summary_version,
@@ -52,6 +52,7 @@ from .summary_admission import (
 from .summary_admission import (
     version_reference as version_reference,
 )
+from .summary_pages import summary_list_page, summary_request_page
 
 SUMMARY_COMMANDS = frozenset(
     {
@@ -94,6 +95,9 @@ class SummaryVersionsMixin:
                     "list_digest": str,
                     "cursor": int,
                     "byte_budget": int,
+                    "view": str,
+                    "request_index": int,
+                    "request_digest": str,
                 },
             )
             recording_id = payload["recording_id"]
@@ -129,9 +133,10 @@ class SummaryVersionsMixin:
                     payload["expected_revision"],
                     job,
                     admission_id=safe_id(payload["admission_id"]),
-                    context_budget=payload.get("context_budget", 4096),
+                    context_budget=payload.get("context_budget"),
                     context=payload.get("context", ""),
                     task_guidance=payload.get("task_guidance", ""),
+                    template=self.component_template_snapshot(),
                 )
                 result = {
                     **persist_admission(self.document_store, admission),
@@ -191,6 +196,12 @@ class SummaryVersionsMixin:
             for key in ("manifest_digest", "summary_digest"):
                 if key not in p or p[key] != reference[key]:
                     raise DocumentConflictError("summary_read_identity_changed")
+            if p.get("view", "summary") == "request":
+                return summary_request_page(
+                    p, base, version, reference, snapshot, session, cursor
+                )
+            if p.get("view", "summary") != "summary":
+                raise ValueError("invalid_summary_view")
             text = version.summary
             end = min(len(text), cursor + 8192)
             if cursor > len(text):
@@ -204,54 +215,7 @@ class SummaryVersionsMixin:
                 "version_input_digest": version.manifest["input_digest"],
                 "stale": version.manifest["input_digest"] != snapshot.input_digest,
             }
-        directory = session / "summary_versions"
-        if directory.is_symlink():
-            raise ValueError("summary_namespace_symlink")
-        names = (
-            sorted(p.name for p in directory.iterdir() if not p.name.startswith("."))
-            if directory.exists()
-            else []
-        )
-        if len(names) > 100 or cursor > len(names):
-            raise DocumentCapacityError("summary_version_capacity")
-        rows = []
-        for name in names:
-            version = read_summary_version(session, name)
-            manifest = version.manifest
-            frozen_input = json.loads(_read_regular(directory / name / "input.json"))
-            job = frozen_input.get("job")
-            receipt = job.get("selection", {}).get("receipt") if job else None
-            rows.append(
-                {
-                    **version_reference(session, name),
-                    "origin": manifest.get("origin", "unknown"),
-                    "parent": manifest.get("parent"),
-                    "input_digest": manifest["input_digest"],
-                    "selected": snapshot.selected_summary_version_id == name,
-                    "stale": manifest["input_digest"] != snapshot.input_digest,
-                    "derivatives": manifest.get("derivatives", {}),
-                    "qualification": {
-                        "synthetic": receipt.get("synthetic") if receipt else None,
-                        "loaded": bool(receipt),
-                    },
-                }
-            )
-        identity = digest(canonical(rows))
-        if cursor and p.get("list_digest") != identity:
-            raise DocumentConflictError("summary_list_identity_changed")
-        if p.get("list_digest", identity) != identity:
-            raise DocumentConflictError("summary_list_identity_changed")
-        end = min(len(rows), cursor + 5)
-        return {
-            **base,
-            "versions": rows[cursor:end],
-            "list_digest": identity,
-            "next_cursor": end,
-            "has_more": end < len(rows),
-            "legacy_provenance": "unknown"
-            if (session / "summary.md").exists()
-            else None,
-        }
+        return summary_list_page(p, base, session, snapshot, cursor)
 
 
 def run_native_pipeline(

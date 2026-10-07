@@ -15,6 +15,9 @@ extension ScarecrowMacContentView {
                 client: ScarecrowRecordingDocumentClient(bridge: model.bridge, recordingsDirectory: recordingsDirectory),
                 capabilities: model.capabilities,
                 runtimeState: model.runtimeState,
+                shadowSuggestions: { address, entryID in
+                    model.shadowSuggestions(recordingAddress: address, entryID: entryID)
+                },
                 rename: { row in editDraft = row.displayTitle ?? ""; renameTarget = row },
                 editDetails: { row in editDraft = row.details ?? ""; detailsTarget = row },
                 share: share,

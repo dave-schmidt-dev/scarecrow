@@ -25,6 +25,10 @@ final class ScarecrowModelsViewModel: ObservableObject {
     @Published private(set) var selectionProgress = "Selection service unavailable"
     @Published private(set) var selectionBusy = false
     private let selectionClient: (any ScarecrowGGUFSelectionServing)?
+    /// Summary template editing; `nil` when the recorder has no template service.
+    let summaryTemplate: ScarecrowSummaryTemplateViewModel?
+    /// Optional local model service; `nil` when the recorder has no connection service.
+    let connection: ScarecrowModelConnectionViewModel?
     private var selectionTicket: UUID?
     private var selectionCancel: Cancel?
     private var selectionTimer: Cancel?
@@ -47,6 +51,8 @@ final class ScarecrowModelsViewModel: ObservableObject {
     init(client: any ScarecrowComponentServing,
          configured: [ScarecrowComponentRole: ScarecrowComponentIdentity] = [:],
          selectionClient: (any ScarecrowGGUFSelectionServing)? = nil,
+         summaryTemplateClient: (any ScarecrowSummaryTemplateServing)? = nil,
+         connectionClient: (any ScarecrowModelConnectionServing)? = nil,
          deadline: TimeInterval = 1, maxAge: TimeInterval = 30, selectionDeadline: TimeInterval? = nil,
          clock: @escaping () -> Date = Date.init, schedule: Schedule? = nil,
          draftStorage: UserDefaults? = .standard) {
@@ -58,6 +64,8 @@ final class ScarecrowModelsViewModel: ObservableObject {
         self.visibleRole = draftStorage?.string(forKey: "models.visibleRole").flatMap(ScarecrowComponentRole.init(rawValue:))
         self.client = client
         self.selectionClient = selectionClient
+        self.summaryTemplate = summaryTemplateClient.map(ScarecrowSummaryTemplateViewModel.init(client:))
+        self.connection = connectionClient.map(ScarecrowModelConnectionViewModel.init(client:))
         self.configured = configured
         self.deadline = deadline
         self.selectionDeadline = selectionDeadline ?? deadline

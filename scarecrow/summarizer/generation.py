@@ -22,6 +22,7 @@ from .backends import (
     _strip_reasoning,
     bind_summary_job,
 )
+from .context_plan import SYNTHESIS_SEPARATOR, group_outputs, plan_prompts
 from .footer import log
 from .postprocess import render_version_exports
 from .prompts import _SYNTHESIS_PROMPT, _build_prompt
@@ -35,6 +36,7 @@ from .requests import (
     validate_call_evidence,
 )
 from .segments import _extract_segment_events
+from .templates import validate_template
 from .versions import SummaryVersion, publish_summary_version, read_summary_version
 
 
@@ -78,13 +80,23 @@ def admit_generation(
     job: SummaryJob,
     *,
     admission_id: str,
-    context_budget: int,
+    context_budget: int | None,
     context: str = "",
     task_guidance: str = "",
+    template: str | None = None,
 ) -> GenerationAdmission:
-    """Freeze the actual guarded projection, raw source and explicit guidance."""
+    """Freeze the actual guarded projection, raw source and explicit guidance.
+
+    An invalid template or a context overflow is rejected here, before any
+    admission is persisted or backend is created. ``context_budget=None``
+    derives the window from the admitted job's own token heuristics.
+    """
     safe_id(admission_id)
-    if type(context_budget) is not int or not 0 < context_budget <= 524288:
+    if template is not None:
+        validate_template(template)
+    if context_budget is not None and (
+        type(context_budget) is not int or not 0 < context_budget <= 524288
+    ):
         raise ValueError("invalid_context_budget")
     snapshot = store.snapshot_for_job(recording_id, expected_revision)
     projection = snapshot.to_dict()
@@ -103,7 +115,7 @@ def admit_generation(
     prompts = []
     for part in parts:
         system, user, _ = _build_prompt(
-            part, frozen_context=context, task_guidance=task_guidance
+            part, frozen_context=context, task_guidance=task_guidance, template=template
         )
         if user.strip():
             prompts.append({"system": system, "user": user})
@@ -112,6 +124,25 @@ def admit_generation(
     frozen_job = SummaryJob.from_payload(job.to_payload())
     if not frozen_job.selection.load_verified:
         raise ValueError("qualified_selection_required")
+    if context_budget is None:
+        from .events import _compute_ctx_size, _estimate_tokens
+
+        with bind_summary_job(frozen_job):
+            context_budget = _compute_ctx_size(
+                max(_estimate_tokens(p["system"] + p["user"]) for p in prompts)
+            )
+    synthesis_prompt = (
+        _SYNTHESIS_PROMPT
+        + ("\n\nPermanent context:\n" + context if context else "")
+        + ("\n\nTask guidance:\n" + task_guidance if task_guidance else "")
+    )
+    prompts, context_plan = plan_prompts(
+        prompts,
+        synthesis_prompt,
+        context_budget=context_budget,
+        output_budget=frozen_job.generation.output_budget,
+        chars_per_token=frozen_job.generation.chars_per_token,
+    )
     return GenerationAdmission(
         canonical(
             {
@@ -124,10 +155,10 @@ def admit_generation(
                 "context_budget": context_budget,
                 "context": context,
                 "task_guidance": task_guidance,
+                "template": template,
                 "prompts": prompts,
-                "synthesis_prompt": _SYNTHESIS_PROMPT
-                + ("\n\nPermanent context:\n" + context if context else "")
-                + ("\n\nTask guidance:\n" + task_guidance if task_guidance else ""),
+                "context_plan": context_plan,
+                "synthesis_prompt": synthesis_prompt,
             }
         )
     )
@@ -257,20 +288,39 @@ def generate_summary_version(
                     raise ValueError("empty_generation")
                 outputs.append(output)
             summary = outputs[0]
-            if len(outputs) > 1:
-                with bind_request_journal(journal, identity, "synthesis"):
-                    summary, _ = invoke_admitted_backend(
-                        backend,
-                        journal,
-                        identity,
-                        "synthesis",
-                        value["synthesis_prompt"],
-                        "\n\n".join(outputs),
-                        value["context_budget"],
+            level = 0
+            while len(outputs) > 1:
+                groups = group_outputs(
+                    outputs,
+                    value["synthesis_prompt"],
+                    context_budget=value["context_budget"],
+                    output_budget=job.generation.output_budget,
+                    chars_per_token=job.generation.chars_per_token,
+                )
+                merged = []
+                for number, group in enumerate(groups):
+                    phase = (
+                        "synthesis"
+                        if len(groups) == 1 and level == 0
+                        else f"synthesis-{level}-{number}"
                     )
-                summary = _strip_reasoning(summary)
-                if not summary or summary == _REASONING_ONLY_PLACEHOLDER.strip():
-                    raise ValueError("empty_generation")
+                    with bind_request_journal(journal, identity, phase):
+                        text, _ = invoke_admitted_backend(
+                            backend,
+                            journal,
+                            identity,
+                            phase,
+                            value["synthesis_prompt"],
+                            SYNTHESIS_SEPARATOR.join(group),
+                            value["context_budget"],
+                        )
+                    text = _strip_reasoning(text)
+                    if not text or text == _REASONING_ONLY_PLACEHOLDER.strip():
+                        raise ValueError("empty_generation")
+                    merged.append(text)
+                outputs = merged
+                level += 1
+                summary = outputs[0]
         records = journal.read()
         requests_digest = validate_call_evidence(
             records, job=value["job"], context_budget=value["context_budget"]

@@ -20,6 +20,7 @@ from .events import _estimate_tokens, bind_token_heuristics
 from .footer import log
 from .gguf_discovery import _MODEL_PATTERNS, _model_name_from_gguf
 from .requests import journaled_completion
+from .service_backends import ServiceBackend, create_service_backend
 
 
 @dataclass(frozen=True)
@@ -512,7 +513,7 @@ def _create_backend(
     job: SummaryJob | None = None,
     progress: Callable = lambda _: None,
     owner=None,
-) -> _GgufBackend | _MlxBackend:
+) -> _GgufBackend | _MlxBackend | ServiceBackend:
     """Create a summarizer backend.
 
     Args:
@@ -543,6 +544,11 @@ def _create_backend(
             return factory(job, ctx_size)
         return _GgufBackend(Path(asset.path), ctx_size, job.generation)
     backend_name = backend_name or config.SUMMARIZER_BACKEND
+    if backend_name in ("ollama", "lmstudio"):
+        # Explicit opt-in only; the configured default never selects a service.
+        if model is not None:
+            raise ValueError("Service backends use the configured service model")
+        return create_service_backend(backend_name, ctx_size=ctx_size)
 
     if backend_name == "mlx":
         log.warning(

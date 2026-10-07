@@ -428,3 +428,22 @@ def test_oversized_intent_preserves_owner_desired_and_applied_state(tmp_path):
         assert owner.capture_controls_snapshot() == before
     finally:
         runtime.shutdown()
+
+
+def test_inventory_non_running_bundle_activity_is_never_invented():
+    from scarecrow.audio_app_inventory import AppObservation, AudioAppInventory
+
+    rows = [AppObservation("app.gone", 41, running=False, output_active=None)]
+    inventory = AudioAppInventory(lambda: rows)
+    inventory.refresh()
+    app = inventory.snapshot()["apps"][0]
+    assert app["running"] is False and app["output_active"] is None
+    rows[:] = [AppObservation("app.gone", 41, running=False, output_active=False)]
+    inventory.refresh()
+    assert inventory.snapshot()["apps"][0]["output_active"] is False
+    rows[:] = [
+        AppObservation("app.mix", 1, running=False, output_active=None),
+        AppObservation("app.mix", 2, output_active=False),
+    ]
+    inventory.refresh()
+    assert inventory.snapshot()["apps"][0]["output_active"] is False

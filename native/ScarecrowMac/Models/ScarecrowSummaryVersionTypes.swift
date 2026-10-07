@@ -148,3 +148,21 @@ func isSafeSummaryVersionID(_ value: String) -> Bool {
             scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || scalar == "_" || scalar == "-")
         }
 }
+
+/// One stored model request, exactly as the owner received it (paged text).
+public struct ScarecrowSummaryRequestEntry: Identifiable, Equatable, Sendable {
+    public let index: Int
+    public let phase: String
+    public let requestDigest: String
+    public let text: String
+
+    public var id: Int { index }
+}
+
+/// Exact request inspection for one retained version; empty for versions with
+/// no model call evidence (for example human revisions).
+public struct ScarecrowSummaryRequestInspection: Equatable, Sendable {
+    public let recordingID: String
+    public let versionID: String
+    public let entries: [ScarecrowSummaryRequestEntry]
+}

@@ -9,6 +9,8 @@ struct ScarecrowRecordingDetailView: View {
     let recover: (ScarecrowMacRecordingRow) -> Void
     /// Returns a review model for a speaker label, or nil when voice review is not offered.
     var voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)?
+    /// Read-only shadow candidates for an entry id; nil when none are offered.
+    var shadowSuggestions: ((String) -> [ScarecrowShadowSuggestion])?
     @State private var editing = false
     @State private var showsHistory = false
     @State private var exportError: String?
@@ -16,8 +18,10 @@ struct ScarecrowRecordingDetailView: View {
 
     init(detail: ScarecrowRecordingDetailViewModel, back: @escaping () -> Void,
          recover: @escaping (ScarecrowMacRecordingRow) -> Void, editing: Bool = false, runtimeState: ScarecrowBridgeRuntimeState = .idle,
-         voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)? = nil) {
+         voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)? = nil,
+         shadowSuggestions: ((String) -> [ScarecrowShadowSuggestion])? = nil) {
         self.voiceReview = voiceReview
+        self.shadowSuggestions = shadowSuggestions
         self.detail = detail; self.back = back; self.recover = recover; self.runtimeState = runtimeState
         _editing = State(initialValue: editing)
     }
@@ -82,7 +86,7 @@ struct ScarecrowRecordingDetailView: View {
                             if let model = voiceReview(label) {
                                 VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                                     Text(label).font(.caption).foregroundStyle(Color.scarecrowTextMuted)
-                                    ScarecrowVoiceReviewView(model: model)
+                                    ScarecrowVoiceReviewView(model: model, suggestions: labelSuggestions(document, label))
                                 }
                             }
                         }
@@ -133,6 +137,15 @@ struct ScarecrowRecordingDetailView: View {
         }
         .textSelection(.enabled)
         .accessibilityIdentifier("scarecrow.recording.detail")
+    }
+
+    /// Distinct read-only speaker suggestions across the entries spoken as `label`.
+    private func labelSuggestions(_ document: ScarecrowRecordingDocument, _ label: String) -> [ScarecrowShadowSuggestion] {
+        guard let shadowSuggestions else { return [] }
+        var seen = Set<String>()
+        return document.entries.filter { $0.speaker == label }
+            .flatMap { shadowSuggestions($0.id) }
+            .filter { $0.kind == .speaker && $0.status == .suggested && seen.insert($0.headline).inserted }
     }
 
     private func speakerLabels(_ document: ScarecrowRecordingDocument) -> [String] {
@@ -260,6 +273,7 @@ struct ScarecrowRecordingDetailView: View {
                     .accessibilityIdentifier("scarecrow.summaryVersion.select.\(version.versionID)")
                 }
                 .buttonStyle(ScarecrowMacActionButtonStyle())
+                ScarecrowSummaryRequestView(detail: detail, version: version)
             }
         }
     }
@@ -302,6 +316,9 @@ struct ScarecrowRecordingDetailView: View {
                                 set: { detail.setText($0, entry: entry) }))
                                 .frame(minHeight: 72).accessibilityLabel("Edit transcript wording")
                         } else { Text(entry.text).frame(maxWidth: .infinity, alignment: .leading) }
+                        if let shadowSuggestions {
+                            ScarecrowShadowSuggestionList(suggestions: shadowSuggestions(entry.id))
+                        }
                     }
                 }
             }

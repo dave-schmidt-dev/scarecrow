@@ -132,3 +132,22 @@ Gate: tests/test_summary_pipeline_consumers.py, tests/test_summary_projection.py
 tests/test_native_summary_versions.py, tests/test_recording_projection_parity.py,
 plus the runner-registered tests/test_release_blockers.py and executed native
 ScarecrowShipmentBlockerTests class after the exact remediation is integrated.
+
+## Summary templates, request inspection and context planning (Task 14)
+
+- Templates are one-pass and allowlisted (`summary_guidance`, `key_points_guidance`); `{{`/`}}` are literal. Unknown variables, stray braces, blank or oversized templates fail before admission. Substituted values are never rescanned, and transcript text only ever appears in the user message, so it cannot execute or expand placeholders.
+- The admitted template, plan and prompts are frozen in the admission; later template or setting changes affect only future admissions.
+- Context overflow is rejected first (fixed system prompt plus output budget must fit). An oversized user payload is chunked losslessly in order and synthesized deterministically (grouped, multi-level); an output that cannot fit fails explicitly. Nothing is silently truncated.
+- Request inspection returns the stored call evidence verbatim, which equals what the owner received. Old versions remain inspectable; versions without model evidence report no requests.
+- Request paging binds each cursor to version, manifest and request digest; identity drift is a stale error. Pages are codepoint-based and bounded. INV-11 remains in force.
+
+Gate: tests/test_summary_templates.py, tests/test_summary_context_plan.py, tests/test_summary_snapshot_paging.py, native ScarecrowSummaryRequestTests.
+
+## Optional loopback model services (Task 15)
+
+- The embedded backend is the default; a service backend exists only by explicit adapter selection and never as a fallback for another backend's failure.
+- Admission binds the pinned compatibility-contract digest; a missing or different contract makes the adapters unavailable. Undocumented behavior is unsupported, never guessed.
+- Endpoints are literal loopback (`127.0.0.1`, `::1`) only: credentials, names, redirects and proxies are rejected. Every request has a finite deadline, bounded response, and cancellation; failures surface as stable codes.
+- Model-list probes carry no transcript. Every generation attempt freezes an immutable request snapshot (adapter, origin, model, context, body digest, unsupported settings) before sending. No file is imported into a server store.
+
+Gate: tests/test_local_model_connections.py, tests/test_service_summarizer.py, tests/test_service_job_snapshots.py, native ScarecrowModelConnectionTests.

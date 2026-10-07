@@ -1079,6 +1079,24 @@ suggestions only; names and a removal revision tombstone stay), and historical-n
 import as preview then confirm. Playback needs the 32.0 real-wire receipt and
 Confirm needs complete verified PCM; unmet gates stay visible. With Voices
 disabled every mutation is refused and the library file is left byte-identical.
+#### Live speaker and echo suggestions (Task 6.1, shadow only, headless)
+
+`live_diarization_{ipc,worker,supervisor}.py` adapt `live_speaker_embed` jobs
+inside the shared 3.2 inference child (one inference owner; the scheduler only
+owns the bounded backlog, an offer-counted deadline, cancel, crash-recovery
+count and visible device/failure status). Capture callbacks only enqueue; load,
+wait and environment/network changes are rejected from them. `live_speaker_reconciliation.py`,
+`transcript_echo_review.py` and `live_speaker_shadow.py`
+turn results into read-only `suggestion` / `echo_suggestion` machine fields that
+are never applied: no automatic naming, hiding or enrollment, protected human
+fields win, echo candidates stay visible and restore pins visibility. Runtime
+failure becomes an `unavailable` suggestion. `live_speaker_activation.py` rejects
+activation without candidate, configuration, held-out, live and authority
+receipts; `LiveSpeakerShadow.rollback()` stops owned live jobs and proves the
+candidate/evidence/visibility digests unchanged. The shadow observer is not
+wired by default and real source spans stay unavailable until a trusted provider
+exists. The Mac views show "Suggestion — not applied" read-only.
+
 ### Pinned native summary jobs
 
 The launcher injects `SCARECROW_COMPONENT_PROJECT_ROOT` and project-contained
@@ -1131,3 +1149,43 @@ an unsupported branch reports unavailable without claiming success. Exact export
 return type and output containment are defined by the accepted compatibility
 implementation. Swift version selection transport, real-model qualification and
 future features remain separate acceptance work.
+
+### Summary templates, request inspection and context planning
+
+Summary system prompts render from an allowlisted one-pass template
+(`scarecrow/summarizer/templates.py`): only `{summary_guidance}` and
+`{key_points_guidance}` are accepted, `{{`/`}}` are literal braces, and values are
+inserted verbatim without rescanning. Unknown variables, blank templates and stray
+braces are rejected before admission. `SettingsStore.save_template` persists one
+template (revision-guarded, `summary-template.json` under the component state
+root); `None` restores the built-in default, and the saved template is frozen
+into each admission. `scarecrow/summarizer/context_plan.py` rejects overflow
+first, then chunks oversized input losslessly and synthesizes in deterministic
+levels; it never truncates. `recording_summary_read` with `view: "request"`
+pages the exact stored request text (4096 codepoints per page) for any retained
+version, bound by version, manifest and `request_digest`; drift is a stale error.
+The Mac detail version list shows these under "Exact requests". Models shows a template editor over
+`component_settings` (`template_action` read/save, revision-guarded); the recorder
+validates with `templates.py` and reports `saved`/`stale`/`rejected` inline.
+
+Gate: tests/test_summary_templates.py, tests/test_summary_context_plan.py,
+tests/test_summary_snapshot_paging.py.
+
+### Optional loopback model services (Ollama, LM Studio)
+
+The embedded GGUF backend stays the default; `_create_backend("ollama" | "lmstudio")`
+is explicit opt-in (`SCARECROW_SUMMARIZER_SERVICE_ENDPOINT` / `_MODEL`, or a saved
+connection). Adapters bind only the native APIs in the pinned compatibility contract
+`docs/local-model-service-contract.md` (content digest in
+`scarecrow/components/connections.py`); a missing or changed contract makes every
+adapter unavailable. `components/endpoint_policy.py` accepts only literal
+`http://127.0.0.1[:port]` or `http://[::1][:port]` (no names, credentials, paths,
+redirects, or proxies) and bounds time, size and cancellation. Discovery is GET-only
+with no transcript; `summarizer/service_backends.py` generates non-streaming, freezes a
+request snapshot per attempt, and refuses unsupported context/output/tool responses
+rather than falling back. Models shows a "Local model service" section over
+`component_settings` (`connection_action` read/save/probe, revision-guarded). Nothing is
+imported into server stores.
+
+Gate: tests/test_local_model_connections.py, tests/test_service_summarizer.py,
+tests/test_service_job_snapshots.py, native ScarecrowModelConnectionTests.

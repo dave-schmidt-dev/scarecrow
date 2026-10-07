@@ -21,22 +21,12 @@ def configure_components(runtime, service, settings, owner, project_root, state_
 def production_component_configuration(project_root=None, state_root=None):
     """Build the native bridge's passive readiness and selected-GGUF services."""
     from scarecrow.components import ComponentInventory, ReadinessService
-    from scarecrow.components.settings_store import SettingsStore
+    from scarecrow.components.settings_store import default_settings_store
     from scarecrow.native_runtime.production_components import (
         InstalledDependencyProbe,
         NativeSummarizerProcessingOwner,
     )
 
-    project = Path(
-        project_root
-        or os.environ.get("SCARECROW_COMPONENT_PROJECT_ROOT")
-        or Path(__file__).resolve().parents[2]
-    )
-    state = Path(
-        state_root
-        or os.environ.get("SCARECROW_COMPONENT_STATE_ROOT")
-        or project / ".state" / "components"
-    )
-    settings = SettingsStore(project_root=project, state_root=state)
+    settings = default_settings_store(project_root, state_root)
     readiness = ReadinessService(ComponentInventory(), InstalledDependencyProbe())
     return readiness, settings, NativeSummarizerProcessingOwner()

@@ -13,7 +13,7 @@ import threading
 from collections import deque
 from dataclasses import dataclass
 
-from scarecrow.source_sample_clock import ClockContext, ClockEnvelope
+from scarecrow.source_sample_clock import ClockEnvelope, SourceClockLedger
 from scarecrow.system_routing_boundary import SourceSpan
 
 PRODUCER_EVIDENCE = "archive_write_ack"
@@ -60,18 +60,27 @@ def binding_reason(receipt: object, expected: BindingReceipt) -> str | None:
     return None
 
 
-def clock_reason(envelope: object, context: ClockContext) -> str | None:
-    """Return why a source-clock receipt is unusable, or None when it matches."""
+def clock_reason(envelope: object, ledger: SourceClockLedger) -> str | None:
+    """Return why a source-clock receipt is unusable, or None when it matches.
+
+    The context comes from the owner-held ``ledger``, and the receipt must be
+    the exact acknowledgement object that ledger minted: field values alone
+    (hand-built, decoded or copied envelopes) are never producer evidence.
+    """
+    if not isinstance(ledger, SourceClockLedger):
+        return "source-clock ledger absent"
     if envelope is None:
         return "source-clock receipt absent"
     if not isinstance(envelope, ClockEnvelope):
         return "source-clock receipt invalid"
-    if envelope.context != context:
+    if envelope.context != ledger.context:
         return "source-clock receipt mismatch: context"
     if envelope.evidence_kind != PRODUCER_EVIDENCE:
         return "source-clock evidence is not an actual producer acknowledgement"
     if envelope.archive_sample_start is None or envelope.availability == "unavailable":
         return "source-clock position unavailable"
+    if not ledger.minted(envelope):
+        return "source-clock receipt provenance unproven"
     return None
 
 
@@ -80,16 +89,20 @@ def decide_activation(
     clocks: object,
     *,
     expected_binding: BindingReceipt,
-    context: ClockContext,
+    ledger: SourceClockLedger,
     host_gate_open: bool = False,
 ) -> dict:
-    """Fail closed: ``active`` only with both receipts valid and the host gate open."""
+    """Fail closed: ``active`` only with both receipts valid and the host gate open.
+
+    ``expected_binding`` and ``ledger`` must be owner-held state, never values
+    supplied by whoever asks for activation.
+    """
     reason = binding_reason(binding, expected_binding)
     if reason is None:
         items = tuple(clocks) if isinstance(clocks, (list, tuple)) else (clocks,)
         if not items:
             items = (None,)
-        reason = next((r for r in (clock_reason(e, context) for e in items) if r), None)
+        reason = next((r for r in (clock_reason(e, ledger) for e in items) if r), None)
     if reason is not None:
         return {"state": "disabled", "active": False, "reason": reason}
     if host_gate_open is not True:
@@ -111,13 +124,13 @@ class ReceiptProvenance:
 
     def __init__(
         self,
-        context: ClockContext,
+        ledger: SourceClockLedger,
         *,
         segment: int,
         capture_generation: int,
         routing_revision: int,
     ) -> None:
-        self._context = context
+        self._ledger = ledger
         self._segment = segment
         self._generation = capture_generation
         self._revision = routing_revision
@@ -126,7 +139,7 @@ class ReceiptProvenance:
 
     def offer(self, envelope: object) -> bool:
         """Accept one producer receipt; reject anything not strictly valid."""
-        if clock_reason(envelope, self._context) is not None:
+        if clock_reason(envelope, self._ledger) is not None:
             return False
         with self._lock:
             self._queue.append(envelope)

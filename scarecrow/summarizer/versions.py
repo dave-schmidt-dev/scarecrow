@@ -15,6 +15,12 @@ from pathlib import Path
 
 from .requests import MAX_VALUE_BYTES, canonical, digest, safe_id, sync_directory
 
+# Whole-bundle bound: 8 x the per-artifact limit, far below 64 x 8 MiB.
+MAX_BUNDLE_BYTES = 64 * 1024 * 1024
+# Only these artifacts are inspected after digest verification; others are
+# hashed one at a time and dropped, never held for the whole bundle.
+_RETAINED = frozenset({"summary.md", "input.json", "requests.json"})
+
 
 @dataclass(frozen=True, slots=True)
 class SummaryVersion:
@@ -69,6 +75,21 @@ def _read_regular(path: Path) -> bytes:
         os.close(fd)
 
 
+def _check_bundle_size(bundle: Path, names) -> None:
+    """Reject invalid names and oversized bundles from metadata, before any read."""
+    total = 0
+    for name in names:
+        # Stage A publishes flat bundles only. No path traversal or nested links.
+        if Path(name).name != name or name in (".", "..", "manifest.json"):
+            raise ValueError("invalid_artifact_path")
+        info = os.lstat(bundle / name)
+        # Links and non-regular entries are refused by ``_read_regular``.
+        if stat.S_ISREG(info.st_mode):
+            total += info.st_size
+        if total > MAX_BUNDLE_BYTES:
+            raise ValueError("bundle_capacity")
+
+
 def evidence_kind(records: list[dict]) -> str:
     """Distinguish exact model calls, owner invocations and nonmodel revisions."""
     if any(r["kind"] == "request" for r in records):
@@ -97,15 +118,18 @@ def read_summary_version(session: Path, version_id: str) -> SummaryVersion:
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, dict) or not 1 <= len(artifacts) <= 64:
         raise ValueError("invalid_artifacts")
+    _check_bundle_size(bundle, artifacts)
     contents = {}
+    total = 0
     for name, sha256 in artifacts.items():
-        # Stage A publishes flat bundles only. No path traversal or nested links.
-        if Path(name).name != name or name in (".", "..", "manifest.json"):
-            raise ValueError("invalid_artifact_path")
         content = _read_regular(bundle / name)
+        total += len(content)  # a file may grow after the metadata check
+        if total > MAX_BUNDLE_BYTES:
+            raise ValueError("bundle_capacity")
         if digest(content) != sha256:
             raise ValueError("artifact_drift")
-        contents[name] = content
+        if name in _RETAINED:
+            contents[name] = content
     if "summary.md" not in contents:
         raise ValueError("missing_summary")
     provenance = manifest.get("provenance", {})
@@ -275,6 +299,8 @@ def publish_summary_version(
         raise ValueError("artifact_capacity")
     if any(type(raw) is not bytes for raw in artifacts.values()):
         raise ValueError("immutable_artifact_bytes_required")
+    if sum(len(raw) for raw in artifacts.values()) > MAX_BUNDLE_BYTES:
+        raise ValueError("bundle_capacity")
     for name in artifacts:
         if Path(name).name != name or name in (".", "..", "manifest.json"):
             raise ValueError("invalid_artifact_path")

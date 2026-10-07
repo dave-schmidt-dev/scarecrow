@@ -241,6 +241,57 @@ final class ScarecrowLiveCorrectionTests: XCTestCase {
                                            baseProjection: nil, projection: "d1", changed: [bad]))
         }
     }
+
+    // MARK: read-only shadow suggestions
+
+    private func suggestion(kind: String = "speaker", status: String = "suggested", reason: String = "reference_match",
+                            applied: Any = false, visibility: String = "visible") -> [String: Any] {
+        ["schema": "live_suggestion_v1", "kind": kind, "status": status, "reason": reason, "label": "Pat",
+         "score": 0.93, "applied": applied, "visibility": visibility, "history": []]
+    }
+
+    func testShadowSuggestionsDecodeReadOnlyAndNeverChangeTheEntry() throws {
+        var value = entry("t0", "hello", speaker: "Human")
+        value["suggestion"] = suggestion()
+        value["echo_suggestion"] = suggestion(kind: "echo", status: "suggested", reason: "possible_echo_duplicate")
+        let live = try ScarecrowLiveUpdate.decodeEntry(value)
+        XCTAssertEqual(live.speaker, "Human")
+        XCTAssertFalse(live.isDeleted)
+        let found = live.shadowSuggestions
+        XCTAssertEqual(found.map(\.kind), [.speaker, .echo])
+        XCTAssertEqual(found[0].headline, "Suggestion: Pat")
+        XCTAssertEqual(found[1].headline, "Suggestion: possible echo")
+        XCTAssertEqual(ScarecrowShadowSuggestion.notApplied, "not applied")
+    }
+
+    func testShadowSuggestionClaimingAppliedHiddenOrWrongKindIsIgnored() throws {
+        for bad in [suggestion(applied: true), suggestion(applied: "false"), suggestion(visibility: "hidden"),
+                    suggestion(status: "applied"), suggestion(kind: "echo")] {
+            var value = entry("t0", "hello")
+            value["suggestion"] = bad
+            XCTAssertEqual(try ScarecrowLiveUpdate.decodeEntry(value).shadowSuggestions, [])
+        }
+        XCTAssertEqual(try ScarecrowLiveUpdate.decodeEntry(entry("t0", "hello")).shadowSuggestions, [])
+    }
+
+    func testViewModelExposesLiveSuggestionsByAddressWithoutTouchingTheTranscript() throws {
+        let model = CaptureFakeBridge.model(CaptureFakeBridge())
+        var value = entry("t0", "hello")
+        value["suggestion"] = suggestion(status: "withheld", reason: "overlap")
+        let update = try delta(seq: 1, count: 1, prefix: "p1", baseCount: 0, basePrefix: "p0", baseProjection: nil,
+                               projection: "d1", changed: [value])
+        model.apply(event: .init(name: "recording_live", state: nil, text: nil, source: nil, micLevel: nil,
+                                 systemLevel: nil, elapsed: nil, decision: nil, liveUpdate: update))
+        XCTAssertEqual(model.liveEntries(for: rid).map(\.text), ["hello"])
+        XCTAssertEqual(model.liveSuggestionCount, 1)
+        for address in ["a1", rid] {
+            let found = model.shadowSuggestions(recordingAddress: address, entryID: "t0")
+            XCTAssertEqual(found.map(\.status), [.withheld])
+            XCTAssertEqual(found.first?.reasonText, "People spoke at the same time, so nothing is suggested.")
+        }
+        XCTAssertEqual(model.shadowSuggestions(recordingAddress: "other", entryID: "t0"), [])
+        XCTAssertEqual(model.shadowSuggestions(recordingAddress: "a1", entryID: "missing"), [])
+    }
 }
 
 @MainActor

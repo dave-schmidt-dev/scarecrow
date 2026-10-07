@@ -54,6 +54,8 @@ _OVERRIDE_ENV_VARS = (
     "SCARECROW_DEFAULT_RECORDINGS_DIR",
     "SCARECROW_OBSIDIAN_VAULT_DIR",
     "SCARECROW_SUMMARIZER_BACKEND",
+    "SCARECROW_SUMMARIZER_SERVICE_ENDPOINT",
+    "SCARECROW_SUMMARIZER_SERVICE_MODEL",
     "SCARECROW_PDF_REPORT_ENABLED",
     "SCARECROW_SEGMENT_DURATION_SECONDS",
     "SCARECROW_SUMMARIZER_GGUF_REPO_ID",
@@ -434,3 +436,22 @@ def test_aec_residual_tail_ms_rejects_bad_values(
     monkeypatch.setenv("SCARECROW_AEC_RESIDUAL_TAIL_MS", value)
     with pytest.raises(ValueError, match="SCARECROW_AEC_RESIDUAL_TAIL_MS must be"):
         Config()
+
+
+def test_service_settings_default_off_and_loopback_validated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Optional loopback service settings never alter the embedded default."""
+    cfg = Config()
+    assert cfg.SUMMARIZER_BACKEND == "gguf"
+    assert cfg.SUMMARIZER_SERVICE_ENDPOINT is None
+    assert cfg.SUMMARIZER_SERVICE_MODEL == ""
+    monkeypatch.setenv("SCARECROW_SUMMARIZER_SERVICE_ENDPOINT", "http://127.0.0.1:1")
+    monkeypatch.setenv("SCARECROW_SUMMARIZER_SERVICE_MODEL", " m ")
+    cfg = Config()
+    assert cfg.SUMMARIZER_SERVICE_ENDPOINT == "http://127.0.0.1:1"
+    assert cfg.SUMMARIZER_SERVICE_MODEL == "m"
+    for bad in ("http://localhost:1", "http://u:p@127.0.0.1:1", "https://[::1]:1"):
+        monkeypatch.setenv("SCARECROW_SUMMARIZER_SERVICE_ENDPOINT", bad)
+        with pytest.raises(ValueError, match="SERVICE_ENDPOINT"):
+            Config()

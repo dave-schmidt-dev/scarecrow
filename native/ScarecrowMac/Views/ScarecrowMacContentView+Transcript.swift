@@ -19,12 +19,23 @@ extension ScarecrowMacContentView {
         }
     }
 
+    /// Read-only note that voice suggestions exist; nothing is named or hidden.
+    @ViewBuilder var liveSuggestionNoticeView: some View {
+        if model.liveSuggestionCount > 0 {
+            Text("\(model.liveSuggestionCount) voice suggestions — \(ScarecrowShadowSuggestion.notApplied)")
+                .font(ScarecrowDesign.Typography.label)
+                .foregroundStyle(Color.scarecrowTextMuted)
+                .accessibilityIdentifier("scarecrow.mac.liveTranscript.suggestionNotice")
+        }
+    }
+
     var transcript: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             Text("LIVE TRANSCRIPT")
                 .font(ScarecrowDesign.Typography.label)
                 .foregroundStyle(Color.scarecrowTextPrimary)
             liveSyncNoticeView
+            liveSuggestionNoticeView
             if !model.transcriptLines.isEmpty || !model.savedAnnotations.isEmpty {
                 transcriptColumnHeader
             }

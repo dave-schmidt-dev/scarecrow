@@ -24,6 +24,11 @@ ERR_CRASH = "worker_crashed"
 ERR_QUEUE_FULL = "queue_full"
 ERR_STOPPED = "stopped"
 
+# Declared job kinds. Both run inside the one shared inference child.
+JOB_EXCERPT = "excerpt_embed"
+JOB_LIVE = "live_speaker_embed"
+JOB_KINDS = frozenset({JOB_EXCERPT, JOB_LIVE})
+
 
 class ProtocolError(ValueError):
     """A frame is malformed or exceeds the bounded line size."""
