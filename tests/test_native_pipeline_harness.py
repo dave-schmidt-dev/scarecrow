@@ -1,0 +1,162 @@
+"""Causal qualification of the actual native pipeline and archive closure."""
+
+from __future__ import annotations
+
+import threading
+import wave
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from tests._native_runtime_support import (
+    _MIC_AMPLITUDE,
+    _MIC_TEXT,
+    _SYS_AMPLITUDE,
+    _SYS_TEXT,
+)
+from tests.native_pipeline_harness import (
+    inject_mic_burst,
+    inject_sys_burst,
+    is_transcript,
+    native_pipeline,
+    wait_for_event,
+)
+
+
+def assert_source_pair(mic, system):
+    """Same content/source oracle used to reject deliberately swapped routing."""
+    assert mic is not None and system is not None
+    assert (mic["source"], mic["text"]) == ("mic", _MIC_TEXT)
+    assert (system["source"], system["text"]) == ("sys", _SYS_TEXT)
+
+
+async def test_actual_pipeline_persists_pcm_and_closes_writers():
+    async with native_pipeline(sys_audio=True) as owner:
+        mic, system, aec = owner.audio_recorder, owner.sys_capture, owner.aec_capture
+        writer_threads = [
+            mic._writer_thread,
+            system._writer_thread,
+            aec._processing_thread,
+        ]
+        poll_thread = owner._poll_thread
+        inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
+        inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+        mic_event = await wait_for_event(owner, is_transcript("mic"))
+        sys_event = await wait_for_event(owner, is_transcript("sys"))
+        assert_source_pair(mic_event, sys_event)
+        owner.stop()
+        assert mic.is_durably_closed and system.is_durably_closed
+        assert all(not thread.is_alive() for thread in [*writer_threads, poll_thread])
+        for path, amplitude in [
+            (mic._output_path, _MIC_AMPLITUDE),
+            (system._output_path, _SYS_AMPLITUDE),
+        ]:
+            assert not path.with_name(path.name + ".incomplete").exists()
+            with wave.open(str(path)) as wav:
+                pcm = np.frombuffer(wav.readframes(wav.getnframes()), np.int16)
+            assert len(pcm) > 0 and int(pcm.max()) == amplitude
+
+
+async def test_wrong_source_routing_is_rejected_by_content_oracle():
+    async with native_pipeline(sys_audio=True) as owner:
+        batch = owner._batch
+        original_submit = batch._impl._submit
+
+        def swap_source(source, audio, elapsed, span_map=None):
+            return original_submit(
+                "sys" if source == "mic" else "mic", audio, elapsed, span_map
+            )
+
+        with patch.object(batch._impl, "_submit", side_effect=swap_source):
+            inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
+            inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+            mic = await wait_for_event(owner, is_transcript("mic"))
+            system = await wait_for_event(owner, is_transcript("sys"))
+            assert mic is not None and system is not None
+            assert mic["text"] == _SYS_TEXT and system["text"] == _MIC_TEXT
+            with pytest.raises(AssertionError):
+                assert_source_pair(mic, system)
+
+
+@pytest.mark.parametrize("source", ["mic", "sys"])
+async def test_actual_writer_close_failure_retains_incomplete_evidence(source):
+    async with native_pipeline(sys_audio=True) as owner:
+        resource = owner.audio_recorder if source == "mic" else owner.sys_capture
+        inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+        inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
+        sound_file = resource._sound_file
+        close = sound_file.close
+        writer_thread = resource._writer_thread
+        closers = []
+
+        def fail_after_close():
+            closers.append(threading.current_thread())
+            close()
+            raise OSError("synthetic writer close failure")
+
+        with patch.object(sound_file, "close", side_effect=fail_after_close):
+            owner.stop()
+        assert closers == [writer_thread]
+        assert not resource.is_durably_closed
+        assert resource.disk_write_failed
+        assert resource._output_path.with_name(
+            resource._output_path.name + ".incomplete"
+        ).exists()
+        assert resource._writer_thread is None
+
+
+@pytest.mark.parametrize("failure_in", ["body", "stop"])
+async def test_primary_failure_survives_cleanup_diagnostic(failure_in):
+    primary = RuntimeError(f"synthetic {failure_in} failure")
+    with pytest.raises(RuntimeError) as caught:
+        async with native_pipeline() as owner:
+            stream = owner.audio_recorder._stream
+            close = stream.close
+
+            def close_with_residual_diagnostic():
+                close()
+                # Hardware has closed; expose a synthetic leak diagnostic without
+                # leaving a real file/thread alive in this failure-path regression.
+                stream.closed = False
+
+            stream.close = close_with_residual_diagnostic
+            if failure_in == "body":
+                raise primary
+            stop = owner.stop
+
+            def stop_then_fail():
+                stop()
+                raise primary
+
+            owner.stop = stop_then_fail
+    assert caught.value is primary
+    assert any("InputStream leaked" in note for note in primary.__notes__)
+    assert not owner.audio_recorder and not owner._poll_thread
+
+
+async def test_cleanup_excludes_unrelated_live_thread():
+    release = threading.Event()
+    unrelated = threading.Thread(
+        target=lambda: release.wait(timeout=5.0), name="batch-transcribe-plugin"
+    )
+    try:
+        async with native_pipeline() as owner:
+            unrelated.start()
+            inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+            assert await wait_for_event(owner, is_transcript("mic")) is not None
+        assert unrelated.is_alive(), "Harness must not claim unrelated worker ownership"
+    finally:
+        release.set()
+        unrelated.join(timeout=2.0)
+        assert not unrelated.is_alive()
+
+
+async def test_native_pause_keeps_aggregate_active_but_rejects_pcm():
+    async with native_pipeline(sys_audio=True) as owner:
+        owner.pause()
+        assert owner.aec_capture._stream.active
+        assert not owner.audio_recorder._stream.active
+        inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+        inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
+        assert await wait_for_event(owner, is_transcript(), timeout=0.1) is None

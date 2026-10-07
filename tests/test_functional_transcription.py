@@ -1,23 +1,15 @@
-"""Phase 1 hermetic functional-transcription suite (Tier 1).
+"""Hermetic native functional-transcription suite.
 
-Drives the REAL audio -> transcript pipeline headlessly: synthetic PCM is
-injected through the actual PortAudio callback
-(``AudioRecorder._callback`` / ``SystemAudioCapture._callback``), so the
-real VAD/``ChunkBuffer``/hallucination-filter/source-routing logic all run
-unmodified. The ONLY thing stubbed is the neural RPC seam,
-``speech_stack.client.stt_pcm`` (``scarecrow/transcriber.py:16,106``) --
-everything upstream and downstream of that one call is production code.
+Synthetic PCM traverses the actual raw-recorder callback and aggregate
+far-channel ingestion. The native owner, recorder/system writer lifecycle,
+AEC routing, batching, VAD/ChunkBuffer and transcript persistence are production
+code. Only hardware InputStreams/aggregate handles, APM DSP and the neural RPC
+(`speech_stack.client.stt_pcm`) are synthetic.
 
-See ``~/Documents/Projects/.plans/scarecrow/functional-test-suite-2026-07-25.md``
-for the full seam table and rationale.
-
-Honest limit: these tests inject frames WE provide, so they validate the
-SOFTWARE pipeline only (VAD, batching, hallucination filter, source
-routing, mute/pause, transcript schema) -- never hardware failure modes
-(bug #25 raw-recorder starvation, Bluetooth-switch AEC flaps). Those live
-below this suite's injection seam; a green run here must never be read as
-"the AEC/BT hardware bugs are covered." Tier 2 (a separate, hardware-gated,
-owner-verified file, NOT part of this suite) targets those.
+These eight cases qualify software text/source routing, mute/pause admission,
+hallucination filtering, near-silence submission gating and raw-mic fallback.
+They do not qualify physical audio hardware, Bluetooth/AEC behavior or real
+model accuracy. The separate opt-in accuracy test remains unchanged.
 """
 
 from __future__ import annotations
@@ -28,38 +20,39 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from scarecrow.app import AppState
-from tests.functional_harness import (
+from tests._native_runtime_support import (
     _HALLUCINATION_AMPLITUDE,
     _MIC_AMPLITUDE,
     _MIC_TEXT,
-    _NEGATIVE_TIMEOUT,
-    _POSITIVE_TIMEOUT,
     _SYS_AMPLITUDE,
     _SYS_TEXT,
-    _functional_app,
-    _inject_mic_burst,
-    _inject_sys_burst,
-    _is_transcript,
-    _wait_for_event,
+)
+from tests.native_pipeline_harness import (
+    inject_mic_burst,
+    inject_sys_burst,
+    is_transcript,
+    native_pipeline,
+    wait_for_event,
 )
 
+_POSITIVE_TIMEOUT = 2.0
+_NEGATIVE_TIMEOUT = 1.0
+
 # ---------------------------------------------------------------------------
-# The 8 hermetic tests (Task 1.2) -- all driven via app._on_vad_poll()
+# The 8 hermetic tests (Task 1.2) -- all driven via HeadlessCaptureExecutor.poll()
 # ---------------------------------------------------------------------------
 
 
 async def test_mic_audio_produces_mic_transcript() -> None:
     """Loud-then-silent mic PCM through the real VAD produces a mic transcript."""
-    async with _functional_app() as (app, pilot):
-        assert app.state is AppState.RECORDING
-        _inject_mic_burst(app, amplitude=_MIC_AMPLITUDE)
-        app._on_vad_poll()
+    async with native_pipeline() as owner:
+        assert owner.resource_view.mic is not None
+        inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+        owner.poll()
 
-        event = await _wait_for_event(
-            pilot,
-            app._runtime_capture.resource_view.session.transcript_path,
-            _is_transcript("mic"),
+        event = await wait_for_event(
+            owner,
+            is_transcript("mic"),
             timeout=_POSITIVE_TIMEOUT,
         )
 
@@ -70,15 +63,14 @@ async def test_mic_audio_produces_mic_transcript() -> None:
 
 async def test_sys_audio_produces_sys_transcript() -> None:
     """A sys-audio-only burst produces a sys transcript, correctly labeled."""
-    async with _functional_app(sys_audio=True) as (app, pilot):
-        assert app._runtime_capture.resource_view.system is not None
-        _inject_sys_burst(app, amplitude=_SYS_AMPLITUDE)
-        app._on_vad_poll()
+    async with native_pipeline(sys_audio=True) as owner:
+        assert owner.resource_view.system is not None
+        inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
+        owner.poll()
 
-        event = await _wait_for_event(
-            pilot,
-            app._runtime_capture.resource_view.session.transcript_path,
-            _is_transcript("sys"),
+        event = await wait_for_event(
+            owner,
+            is_transcript("sys"),
             timeout=_POSITIVE_TIMEOUT,
         )
 
@@ -97,21 +89,19 @@ async def test_mic_and_sys_labeled_independently() -> None:
     pairing here rather than a coincidentally-correct guess (see
     ``_fake_stt``'s docstring).
     """
-    async with _functional_app(sys_audio=True) as (app, pilot):
-        _inject_sys_burst(app, amplitude=_SYS_AMPLITUDE)
-        _inject_mic_burst(app, amplitude=_MIC_AMPLITUDE)
-        app._on_vad_poll()
+    async with native_pipeline(sys_audio=True) as owner:
+        inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
+        inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+        owner.poll()
 
-        mic_event = await _wait_for_event(
-            pilot,
-            app._runtime_capture.resource_view.session.transcript_path,
-            _is_transcript("mic"),
+        mic_event = await wait_for_event(
+            owner,
+            is_transcript("mic"),
             timeout=_POSITIVE_TIMEOUT,
         )
-        sys_event = await _wait_for_event(
-            pilot,
-            app._runtime_capture.resource_view.session.transcript_path,
-            _is_transcript("sys"),
+        sys_event = await wait_for_event(
+            owner,
+            is_transcript("sys"),
             timeout=_POSITIVE_TIMEOUT,
         )
 
@@ -122,21 +112,15 @@ async def test_mic_and_sys_labeled_independently() -> None:
 
 
 async def test_muted_mic_produces_no_transcript() -> None:
-    """A muted mic never reaches drain_to_silence -- no mic transcript at all.
+    """Native mute rejects in-flight raw PCM and excludes mic batch polling."""
+    async with native_pipeline() as owner:
+        owner.set_muted("mic", True)
+        inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+        owner.poll()
 
-    Mute gate: ``batching.py`` ``poll_drain``'s ``if not
-    self._bindings.mic_muted(): self._soft_drain_mic(...)`` (~168-171),
-    reached only via ``_on_vad_poll``.
-    """
-    async with _functional_app() as (app, pilot):
-        app._mic_muted = True
-        _inject_mic_burst(app, amplitude=_MIC_AMPLITUDE)
-        app._on_vad_poll()
-
-        event = await _wait_for_event(
-            pilot,
-            app._runtime_capture.resource_view.session.transcript_path,
-            _is_transcript("mic"),
+        event = await wait_for_event(
+            owner,
+            is_transcript("mic"),
             timeout=_NEGATIVE_TIMEOUT,
         )
 
@@ -144,17 +128,15 @@ async def test_muted_mic_produces_no_transcript() -> None:
 
 
 async def test_paused_recording_produces_no_transcript() -> None:
-    """AppState.PAUSED short-circuits _on_vad_poll before any drain runs
-    (``app.py:2319``)."""
-    async with _functional_app() as (app, pilot):
-        app.state = AppState.PAUSED
-        _inject_mic_burst(app, amplitude=_MIC_AMPLITUDE)
-        app._on_vad_poll()
+    """Native pause fences polling and stops admission of new mic PCM."""
+    async with native_pipeline() as owner:
+        owner.pause()
+        inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+        owner.poll()
 
-        event = await _wait_for_event(
-            pilot,
-            app._runtime_capture.resource_view.session.transcript_path,
-            _is_transcript("mic"),
+        event = await wait_for_event(
+            owner,
+            is_transcript("mic"),
             timeout=_NEGATIVE_TIMEOUT,
         )
 
@@ -162,17 +144,14 @@ async def test_paused_recording_produces_no_transcript() -> None:
 
 
 async def test_hallucination_fragment_filtered() -> None:
-    """A daemon response of 'you' is dropped by the real hallucination filter
-    (``transcriber.py`` ``_is_hallucination`` / ``_HALLUCINATION_BLACKLIST``,
-    ~118-127), never reaching a transcript event."""
-    async with _functional_app() as (app, pilot):
-        _inject_mic_burst(app, amplitude=_HALLUCINATION_AMPLITUDE)
-        app._on_vad_poll()
+    """The production transcriber blacklist drops 'you' before persistence."""
+    async with native_pipeline() as owner:
+        inject_mic_burst(owner, amplitude=_HALLUCINATION_AMPLITUDE)
+        owner.poll()
 
-        event = await _wait_for_event(
-            pilot,
-            app._runtime_capture.resource_view.session.transcript_path,
-            _is_transcript(),
+        event = await wait_for_event(
+            owner,
+            is_transcript(),
             timeout=_NEGATIVE_TIMEOUT,
         )
 
@@ -181,40 +160,39 @@ async def test_hallucination_fragment_filtered() -> None:
 
 async def test_near_silent_mic_skipped() -> None:
     """Sub-floor-energy mic audio never clears the speech-ratio gate
-    (``batching.py`` ``_soft_drain_mic``'s primary/low-floor ratio checks;
+    (``batch_policy`` primary/low-floor ratio checks;
     ref ``test_app_vad_events.py::test_vad_skips_near_silent_mic_audio``).
 
-    Asserts on ``app._batch.submit`` call count directly, not just
+    Asserts on the batch core submission seam call count directly, not just
     transcript-absence: zero-amplitude audio's ``_fake_stt`` response is
     already empty text on its own (it matches no bucket), so a
     transcript-absence-only check would still pass even if the speech-ratio
     gate were deleted and the audio were submitted anyway. Spying on
-    ``submit`` is what actually discriminates "gate skipped it" from "STT
+    the core ``_submit`` is what actually discriminates "gate skipped it" from "STT
     returned nothing" (mirrors ``test_app_vad_events.py``'s
     ``len(submit_calls) == 0`` reference assertion).
     """
-    async with _functional_app() as (app, pilot):
+    async with native_pipeline() as owner:
         submit_calls: list[str] = []
-        original_submit = app._batch.submit
+        original_submit = owner._batch._impl._submit
 
-        def _spy_submit(source, audio, elapsed):
+        def _spy_submit(source, audio, elapsed, span_map=None):
             submit_calls.append(source)
-            return original_submit(source, audio, elapsed)
+            return original_submit(source, audio, elapsed, span_map)
 
-        app._batch.submit = _spy_submit  # type: ignore[method-assign]
+        owner._batch._impl._submit = _spy_submit  # type: ignore[method-assign]
 
-        _inject_mic_burst(app, amplitude=0, loud_chunks=0, silent_chunks=20)
-        app._on_vad_poll()
+        inject_mic_burst(owner, amplitude=0, loud_chunks=0, silent_chunks=20)
+        owner.poll()
 
         assert submit_calls == [], (
             "Near-silent audio must not be submitted for STT "
             f"(speech-ratio gate did not fire; submit() called with {submit_calls!r})"
         )
 
-        event = await _wait_for_event(
-            pilot,
-            app._runtime_capture.resource_view.session.transcript_path,
-            _is_transcript(),
+        event = await wait_for_event(
+            owner,
+            is_transcript(),
             timeout=_NEGATIVE_TIMEOUT,
         )
 
@@ -222,20 +200,19 @@ async def test_near_silent_mic_skipped() -> None:
 
 
 async def test_aec_dead_routes_to_raw_and_transcribes() -> None:
-    """With AEC inert (autouse ``_neutralize_aec``), ``_stt_mic_source()``
-    resolves to the raw recorder -- and mic audio drained through THAT
+    """With the aggregate unavailable, actual AEC start leaves the owner
+    routing to the raw recorder -- and mic audio drained through THAT
     routing still transcribes. Tests routing (CR-3), not bug #25's
     raw-recorder starvation."""
-    async with _functional_app() as (app, pilot):
-        assert app._stt_mic_source() is app._runtime_capture.resource_view.mic
+    async with native_pipeline() as owner:
+        assert owner._stt_source() is owner.resource_view.mic
 
-        _inject_mic_burst(app, amplitude=_MIC_AMPLITUDE)
-        app._on_vad_poll()
+        inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+        owner.poll()
 
-        event = await _wait_for_event(
-            pilot,
-            app._runtime_capture.resource_view.session.transcript_path,
-            _is_transcript("mic"),
+        event = await wait_for_event(
+            owner,
+            is_transcript("mic"),
             timeout=_POSITIVE_TIMEOUT,
         )
 

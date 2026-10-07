@@ -374,6 +374,7 @@ TEST_FILES=(
   tests/test_cleanup.py
   tests/test_tcc_spike_harness.py
   tests/test_functional_transcription.py
+  tests/test_native_pipeline_harness.py
   tests/test_speech_stack_smoke.py
   tests/test_efficacy_corpus_schema.py
   tests/test_corpus_replay_seam.py

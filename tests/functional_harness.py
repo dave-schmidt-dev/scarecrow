@@ -48,50 +48,15 @@ class _LogCapture(logging.Handler):
 # on the mic/sys mislabel hazard this must catch)
 # ---------------------------------------------------------------------------
 
-# Each bucket's amplitude is an int16 PLATEAU (constant value across many
-# samples), which survives the real pipeline's int16 -> float32 /32768
-# normalize and 48kHz -> 16kHz linear-interpolation resample essentially
-# exactly for any interior sample away from a transition edge -- so peak
-# magnitude is a robust, source-independent signature to bucket on. The mean
-# is NOT used: the trailing silence every burst injects to trip the VAD
-# silence boundary dilutes it.
-_MIC_AMPLITUDE = 8000  # int16 -> peak ~0.244
-_SYS_AMPLITUDE = 16000  # int16 -> peak ~0.488
-_HALLUCINATION_AMPLITUDE = 24000  # int16 -> peak ~0.732
-_PEAK_TOLERANCE = 0.03  # buckets are ~0.24 apart -- generous margin
-
-_MIC_TEXT = "mike check one two"
-_SYS_TEXT = "system playback marker"
-_HALLUCINATION_TEXT = "you"  # real Transcriber._HALLUCINATION_BLACKLIST entry
-
-_STT_BUCKETS: list[tuple[int, str]] = [
-    (_MIC_AMPLITUDE, _MIC_TEXT),
-    (_SYS_AMPLITUDE, _SYS_TEXT),
-    (_HALLUCINATION_AMPLITUDE, _HALLUCINATION_TEXT),
-]
-
-
-def _fake_stt(audio, *, sample_rate=None, model=None, **_params):
-    """Fake ``speech_stack.client.stt_pcm`` -- content-keyed, NEVER raises.
-
-    Buckets the INJECTED AUDIO by its peak amplitude. The ``source`` label
-    ("mic" vs "sys") comes entirely from PRODUCTION routing in
-    ``batching.py``/``transcriber.py`` -- this function never sees a source
-    label and cannot manufacture one. That decoupling is exactly what lets
-    ``test_mic_and_sys_labeled_independently`` catch a real mislabel: a
-    call-counter-keyed fake would return text based on submission ORDER
-    (poll_drain always drains sys before mic), which happens to match the
-    real ordering and would false-green a swapped-label bug instead of
-    catching it.
-    """
-    if audio is None or len(audio) == 0:
-        return {"text": ""}
-    peak = float(np.max(np.abs(audio)))
-    for amplitude, text in _STT_BUCKETS:
-        if abs(peak - amplitude / 32768.0) < _PEAK_TOLERANCE:
-            return {"text": text}
-    return {"text": ""}
-
+from tests._native_runtime_support import (  # noqa: E402,F401
+    _HALLUCINATION_AMPLITUDE,
+    _HALLUCINATION_TEXT,
+    _MIC_AMPLITUDE,
+    _MIC_TEXT,
+    _SYS_AMPLITUDE,
+    _SYS_TEXT,
+    _fake_stt,
+)
 
 # ---------------------------------------------------------------------------
 # Real-but-neutered recorder/capture factories (Task 1.1)

@@ -26,7 +26,7 @@ rationale: Prevents the critical writer-close race — the tail of a recording b
 area: ["scarecrow/recorder.py", "scarecrow/sys_audio.py"]
 gate_test: tests/test_recorder_durable_close.py::test_soundfile_closed_once_by_writer
 threshold: 3
-rationale: Prevents concurrent access / double-close of the non-thread-safe libsndfile handle when the caller closes while the writer may still be writing (the root of the critical corruption finding).
+rationale: Prevents concurrent access / double-close of the non-thread-safe libsndfile handle when the caller closes while the writer may still be writing (the root of the critical corruption finding). Native qualification also exercises actual mic/system writer close errors in `tests/test_native_pipeline_harness.py::test_actual_writer_close_failure_retains_incomplete_evidence`, requiring writer-thread ownership, failed durable-close state and retained `.incomplete` markers.
 
 ### INV-3 — Recorder teardown, executor shutdown, and blocking waits (`.join`, `Future.result`, `done.wait`) never run on the Textual event-loop thread.
 area: ["scarecrow/app.py", "scarecrow/app/**", "scarecrow/recorder.py", "scarecrow/sys_audio.py", "scarecrow/batching.py", "scarecrow/devices.py", "scarecrow/devices/**", "scarecrow/capture.py", "scarecrow/capture_factories.py", "scarecrow/capture_lifecycle.py", "scarecrow/capture_executor.py", "scarecrow/capture_executor/**", "scarecrow/capture_resources.py", "scarecrow/shutdown.py"]

@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- Native functional pipeline qualification with synthetic hardware/model seams, real archive writers and VAD/source routing; regression controls reject swapped transcript labels and retain incomplete evidence on mic/system writer-close failure.
 - Optional loopback Ollama and LM Studio summarizer adapters bound to a pinned compatibility contract (fail closed if it is missing): literal-loopback endpoint policy, GET-only transcript-free discovery, per-attempt immutable request snapshots, bounded timeout/cancel/malformed handling, and a Models "Local model service" section. The embedded backend remains the default.
 - Shadow-only live speaker and echo suggestions on the shared isolated voice inference child: bounded live scheduler with visible backlog/device/failure state, read-only never-applied candidates with history, activation gate and rollback digests, and "Suggestion — not applied" markers in the Mac views.
 - Mac-only Voices Settings card: identity rename/color, reference playback, confirmed reassignment/removal, tentative review, Remember preference (default ON) and preview-then-confirm historical import over the canonical reference store.
