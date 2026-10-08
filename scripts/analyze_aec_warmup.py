@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Measure AEC warm-up time — how long an AEC instance takes to prove alive.
 
-This is the measurement `_WARMUP_GRACE` (``scarecrow/app.py``) has been waiting
-on. That constant is 10.0s and, per TASKS.md, is an *inherited* value that was
+This measures the shared ``scarecrow.aec_recovery.WARMUP_GRACE`` used by
+``HeadlessCaptureExecutor``. That constant is 10.0s and is an *inherited* value
 never chosen from data: the 2026-08-01 incident saw a cold start take ~10-11s to
 deliver its first callback and get declared dead just short of proving itself,
 but n=1 was not enough to retune a threshold on.
@@ -25,29 +25,36 @@ at least once, i.e. the slow tail, and a median taken over it is a median of
 the slow tail — not of cold starts. The fastest starts were being counted as
 the worst ones.
 
-``app.py`` now logs the ``None -> True`` edge too, so logs written after
+The historical TUI emitter added the ``None -> True`` edge too, so logs after
 2026-08-14 are self-describing. For archived logs this script falls back to a
 second, independent anchor: the DEBUG line
 
     STT mic source -> aec (aec: alive=True callback=True | ...)
 
-emitted from ``_on_vad_poll``, which runs on a 150 ms ``set_interval`` with the
+historically emitted from ``_on_vad_poll``, on a 150 ms ``set_interval`` with the
 resolving call OUTSIDE the ``state is RECORDING`` guard — so it is unconditional
 and speech-independent, and its resolution is better than the 1 Hz watchdog's.
 It carries the same compound predicate the watchdog uses
 (``is_alive and has_received_callback``).
 
-A ``start`` with neither anchor before the *next* ``start`` never proved alive —
-it was declared dead and replaced. Those are reported separately and are the
-failure this whole question is about, so they are never silently dropped from
-the denominator.
+A ``start`` with neither anchor before the next ``start`` or end of the log
+has no observed proof of life. That includes replaced instances and trailing
+starts; it does not establish that every instance was declared dead. These
+unproved starts are reported separately and never dropped from the denominator.
 
-RESOLUTION CAVEAT, and it matters for picking a threshold: ``alive_flip`` is
+HISTORICAL RESOLUTION CAVEAT: ``alive_flip`` was
 emitted by the 1 Hz watchdog tick, not by the callback itself, so a duration
 from that anchor is the true first-callback latency rounded UP to the next tick
 — an over-estimate of up to 1.0s. Durations from the STT anchor are quantized
 to 150 ms instead. Each observation records which anchor produced it; do not
-pool them without looking.
+pool them without looking. Native ``MonitoringMixin._stamp_aec_started`` and
+``AECRecoveryMixin._log_aec_outcome`` retain the same start/alive schema;
+the shared ``capture._resolve_stt_mic`` retains the STT schema. The parser is
+logger-independent, so both native and archived TUI lines use these anchors.
+Native observations run at the configured poll cadence (150 ms by default)
+while recording and eligible for monitoring, not the historical 1 Hz tick.
+The report retains its historical 1.0s resolution allowance; it is not a
+measurement of native callback latency or proof of a hardware threshold.
 
 Usage:
     python scripts/analyze_aec_warmup.py              # .logs/scarecrow.log*
@@ -89,11 +96,11 @@ _STT_AEC_RE = re.compile(
     r"^(?P<stamp>\S+ \S+) .*STT mic source -> aec \(aec: alive=True callback=True"
 )
 
-#: app.py's ScarecrowApp._WARMUP_GRACE at the time of writing. Only used to
+#: Shared aec_recovery.WARMUP_GRACE at the time of writing. Only used to
 #: label observations as inside/outside the current grace — the script reads
 #: nothing from the app, so it stays runnable against archived logs.
 CURRENT_GRACE = 10.0
-#: The watchdog tick that emits alive_flip; the quantization on every duration.
+#: Historical watchdog tick; retained report allowance, not native poll cadence.
 TICK_SECONDS = 1.0
 
 
@@ -239,8 +246,8 @@ def _summarize(label: str, observations: list[Warmup]) -> None:
         )
     if unproved:
         print(
-            f"  {len(unproved)} start(s) never proved alive — declared dead and "
-            f"replaced (these are the incident class, not warm-up samples)"
+            f"  {len(unproved)} start(s) never proved alive — no liveness anchor "
+            f"observed (these are not warm-up samples)"
         )
 
 

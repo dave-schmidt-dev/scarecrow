@@ -53,15 +53,9 @@ def _trim_seconds(
 
 def main() -> None:
     """Regenerate five synthetic enrichment clips idempotently."""
-    steady, sr_steady = _read_wav_int16(
-        _SRC_DIR / "synthetic-silence-steady.wav"
-    )
-    pulsed, sr_pulsed = _read_wav_int16(
-        _SRC_DIR / "synthetic-silence-pulsed.wav"
-    )
-    speech, sr_speech = _read_wav_int16(
-        _SRC_DIR / "synthetic-speech-neutral.wav"
-    )
+    steady, sr_steady = _read_wav_int16(_SRC_DIR / "synthetic-silence-steady.wav")
+    pulsed, sr_pulsed = _read_wav_int16(_SRC_DIR / "synthetic-silence-pulsed.wav")
+    speech, sr_speech = _read_wav_int16(_SRC_DIR / "synthetic-speech-neutral.wav")
     if {sr_steady, sr_pulsed, sr_speech} != {_EXPECTED_SAMPLE_RATE}:
         raise ValueError("all synthetic base fixtures must be 16 kHz mono PCM")
 

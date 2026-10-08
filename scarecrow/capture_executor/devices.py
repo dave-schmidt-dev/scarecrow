@@ -100,8 +100,8 @@ class DeviceControlMixin:
             self._session.append_event(
                 {
                     "type": "mute" if muted else "unmute",
-                    "source": source,
                     **self._event_provenance("native"),
+                    "source": source,
                 }
             )
         return {"source": source, "muted": bool(muted)}
@@ -136,10 +136,10 @@ class DeviceControlMixin:
             self._session.append_event(
                 {
                     "type": "input_gain",
+                    **self._event_provenance("native"),
                     "source": source,
                     "preset": preset,
                     "gain": presets[preset],
-                    **self._event_provenance("native"),
                 }
             )
         return {"source": source, "preset": preset, "gain": presets[preset]}
@@ -312,6 +312,13 @@ class DeviceControlMixin:
             session = self._session
             old_recorder = self._audio_recorder
             old_aec = self._aec_capture
+            requires_aec = (
+                old_aec is not None
+                or self._sys_audio
+                or self._sys_capture is not None
+                or self._mic_tap_handle is not None
+                or self._far_sink_holder is not None
+            )
             batch = self._batch
             next_segment = self._segment + 1
             mic_muted = self._mic_muted
@@ -368,11 +375,17 @@ class DeviceControlMixin:
             self._assert_hardware_open_admitted(resource=new_recorder)
             fresh_aec = self._make_aec(None)
             self._assert_hardware_open_admitted(resource=fresh_aec)
-            fresh_aec.start()
-            self._assert_hardware_open_admitted(resource=fresh_aec)
-            if mic_muted:
-                fresh_aec.pause(mic=True, far=False)
+            if fresh_aec is None:
+                if requires_aec:
+                    raise RuntimeError(
+                        "Replacement AEC is unavailable for the owned capture graph"
+                    )
+            else:
+                fresh_aec.start()
                 self._assert_hardware_open_admitted(resource=fresh_aec)
+                if mic_muted:
+                    fresh_aec.pause(mic=True, far=False)
+                    self._assert_hardware_open_admitted(resource=fresh_aec)
             actual_device_id = devices.start_input_device(
                 new_recorder,
                 mic_muted=mic_muted,

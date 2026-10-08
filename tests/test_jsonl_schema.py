@@ -1,7 +1,7 @@
 """JSONL schema contract tests for Scarecrow transcript format.
 
 Verifies that every event type emitted by the app conforms to the documented
-JSONL schema, with all required fields present and correctly typed.
+JSONL schema, with all required fields present.
 
 NOTE: These tests assume the standardized schema where all events have both
 ``timestamp`` (ISO 8601) and ``elapsed`` (int seconds).  The session_start
@@ -12,8 +12,11 @@ they record wall-clock instants rather than recording-relative positions.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
-from unittest.mock import MagicMock
+
+from scarecrow.native_runtime import CommandName, RuntimeCommand
+from tests.native_pipeline_harness import native_pipeline
 
 # ---------------------------------------------------------------------------
 # Schema definition
@@ -113,26 +116,17 @@ def test_session_end_schema(tmp_path: Path) -> None:
 
 
 async def test_transcript_event_schema(tmp_path: Path) -> None:
-    """transcript event emitted by _record_transcript must have all required fields."""
-    from scarecrow.app import ScarecrowApp
-    from scarecrow.session import Session
-
-    session = Session(base_dir=tmp_path)
-    app = ScarecrowApp()
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app._runtime_capture.update_resources(session=session)
-        app._elapsed = 42
-        app._record_transcript("hello world", batch_elapsed=42, include_ui=False)
-    session.finalize()
-
-    events = _read_jsonl(session.transcript_path)
-    transcripts = [e for e in events if e["type"] == "transcript"]
-    assert len(transcripts) >= 1
-    violations = _validate_event(transcripts[0])
-    assert violations == [], f"Schema violations: {violations}"
-    assert transcripts[0]["text"] == "hello world"
-    assert transcripts[0]["elapsed"] == 42
+    """Actual native batch callback persists the transcript schema."""
+    async with native_pipeline(with_runtime=True) as owner:
+        owner._on_batch_transcript("hello world", 42, source="mic")
+        owner.session.force_flush()
+        events = _read_jsonl(owner.session.transcript_path)
+        transcripts = [e for e in events if e["type"] == "transcript"]
+        assert len(transcripts) >= 1
+        violations = _validate_event(transcripts[0])
+        assert violations == [], f"Schema violations: {violations}"
+        assert transcripts[0]["text"] == "hello world"
+        assert transcripts[0]["elapsed"] == 42
 
 
 # ---------------------------------------------------------------------------
@@ -141,29 +135,19 @@ async def test_transcript_event_schema(tmp_path: Path) -> None:
 
 
 async def test_note_event_schema(tmp_path: Path) -> None:
-    """note event emitted by _submit_note must have all required fields."""
-    from textual.widgets import Input
-
-    from scarecrow.app import ScarecrowApp
-    from scarecrow.session import Session
-
-    session = Session(base_dir=tmp_path)
-    app = ScarecrowApp()
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app._runtime_capture.update_resources(session=session)
-        input_widget = app.query_one("#note-input", Input)
-        input_widget.value = "/task do something"
-        app._submit_note()
-    session.finalize()
-
-    events = _read_jsonl(session.transcript_path)
-    notes = [e for e in events if e["type"] == "note"]
-    assert len(notes) == 1
-    violations = _validate_event(notes[0])
-    assert violations == [], f"Schema violations: {violations}"
-    assert notes[0]["tag"] == "TASK"
-    assert notes[0]["text"] == "do something"
+    """Actual native TASK command persists the original note fields."""
+    async with native_pipeline(with_runtime=True) as owner:
+        assert owner._runtime.dispatch(
+            RuntimeCommand(CommandName.TASK, "schema-task", {"text": "do something"})
+        ).ok
+        owner.session.force_flush()
+        events = _read_jsonl(owner.session.transcript_path)
+        notes = [e for e in events if e["type"] == "note"]
+        assert len(notes) == 1
+        violations = _validate_event(notes[0])
+        assert violations == [], f"Schema violations: {violations}"
+        assert notes[0]["tag"] == "TASK"
+        assert notes[0]["text"] == "do something"
 
 
 # ---------------------------------------------------------------------------
@@ -172,24 +156,16 @@ async def test_note_event_schema(tmp_path: Path) -> None:
 
 
 async def test_warning_event_schema(tmp_path: Path) -> None:
-    """warning event emitted by _warn_transcript must have all required fields."""
-    from scarecrow.app import ScarecrowApp
-    from scarecrow.session import Session
-
-    session = Session(base_dir=tmp_path)
-    app = ScarecrowApp()
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app._runtime_capture.update_resources(session=session)
-        app._warn_transcript("Audio overflow detected")
-    session.finalize()
-
-    events = _read_jsonl(session.transcript_path)
-    warnings = [e for e in events if e["type"] == "warning"]
-    assert len(warnings) == 1
-    violations = _validate_event(warnings[0])
-    assert violations == [], f"Schema violations: {violations}"
-    assert warnings[0]["text"] == "Audio overflow detected"
+    """Actual native warning producer persists the schema and warning text."""
+    async with native_pipeline(with_runtime=True) as owner:
+        owner._runtime_status("Audio overflow detected", warning=True)
+        owner.session.force_flush()
+        events = _read_jsonl(owner.session.transcript_path)
+        warnings = [e for e in events if e["type"] == "warning"]
+        assert len(warnings) == 1
+        violations = _validate_event(warnings[0])
+        assert violations == [], f"Schema violations: {violations}"
+        assert warnings[0]["text"] == "Audio overflow detected"
 
 
 # ---------------------------------------------------------------------------
@@ -198,43 +174,20 @@ async def test_warning_event_schema(tmp_path: Path) -> None:
 
 
 async def test_pause_event_schema(tmp_path: Path) -> None:
-    """pause event emitted by action_pause must have all required fields."""
-    from scarecrow.app import AppState, ScarecrowApp
-    from scarecrow.runtime_protocol import CommandName, RuntimeCommand
-    from scarecrow.session import Session
-
-    session = Session(base_dir=tmp_path)
-    mock_rec = MagicMock()
-    # A1.3: pause_drain's Stage 2 force-flush now drains mic via
-    # drain_buffer_with_energies() — a bare MagicMock auto-attribute
-    # returns a truthy, non-unpackable Mock and crashes the gate's caller,
-    # so give it an explicit "no buffered audio" default (mirrors
-    # tests/helpers.py's _mock_recorder()).
-    mock_rec.drain_buffer_with_energies.return_value = None
-
-    app = ScarecrowApp()
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app._runtime_capture.update_resources(session=session)
-        app._runtime_capture.update_resources(mic=mock_rec)
-        app._elapsed = 75
-
-        def start_for_schema(_payload: object) -> None:
-            app.state = AppState.RECORDING
-
-        app._runtime_capture._operation_callbacks["start"] = start_for_schema
-        assert app._runtime_owner.dispatch(
-            RuntimeCommand(CommandName.START), inline=True
+    """Actual native PAUSE command persists recording-relative time."""
+    async with native_pipeline(with_runtime=True) as owner:
+        owner._started_at = time.monotonic() - 75
+        assert owner._runtime.dispatch(
+            RuntimeCommand(CommandName.PAUSE, "schema-pause")
         ).ok
-        app.action_pause()
-    session.finalize()
-
-    events = _read_jsonl(session.transcript_path)
-    pauses = [e for e in events if e["type"] == "pause"]
-    assert len(pauses) == 1
-    violations = _validate_event(pauses[0])
-    assert violations == [], f"Schema violations: {violations}"
-    assert pauses[0]["elapsed"] == 75
+        assert owner._paused
+        owner.session.force_flush()
+        events = _read_jsonl(owner.session.transcript_path)
+        pauses = [e for e in events if e["type"] == "pause"]
+        assert len(pauses) == 1
+        violations = _validate_event(pauses[0])
+        assert violations == [], f"Schema violations: {violations}"
+        assert pauses[0]["elapsed"] == 75
 
 
 # ---------------------------------------------------------------------------
@@ -243,41 +196,23 @@ async def test_pause_event_schema(tmp_path: Path) -> None:
 
 
 async def test_resume_event_schema(tmp_path: Path) -> None:
-    """resume event (PAUSED->RECORDING toggle) must have all required fields."""
-    from scarecrow.app import AppState, ScarecrowApp
-    from scarecrow.runtime_protocol import CommandName, RuntimeCommand
-    from scarecrow.session import Session
-
-    session = Session(base_dir=tmp_path)
-    mock_rec = MagicMock()
-    # A1.3: see test_pause_event_schema above — defensive default in case
-    # this toggle path ever reaches pause_drain's mic Stage 2.
-    mock_rec.drain_buffer_with_energies.return_value = None
-
-    app = ScarecrowApp()
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app._runtime_capture.update_resources(session=session)
-        app._runtime_capture.update_resources(mic=mock_rec)
-        app._elapsed = 80
-
-        def start_for_schema(_payload: object) -> None:
-            app.state = AppState.RECORDING
-
-        app._runtime_capture._operation_callbacks["start"] = start_for_schema
-        assert app._runtime_owner.dispatch(
-            RuntimeCommand(CommandName.START), inline=True
+    """Actual native RESUME command persists the paused recording position."""
+    async with native_pipeline(with_runtime=True) as owner:
+        owner._started_at = time.monotonic() - 80
+        assert owner._runtime.dispatch(
+            RuntimeCommand(CommandName.PAUSE, "schema-pause")
         ).ok
-        app.action_pause()  # RECORDING → PAUSED
-        app.action_pause()  # PAUSED → RECORDING, emits resume event
-    session.finalize()
-
-    events = _read_jsonl(session.transcript_path)
-    resumes = [e for e in events if e["type"] == "resume"]
-    assert len(resumes) == 1
-    violations = _validate_event(resumes[0])
-    assert violations == [], f"Schema violations: {violations}"
-    assert resumes[0]["elapsed"] == 80
+        assert owner._runtime.dispatch(
+            RuntimeCommand(CommandName.RESUME, "schema-resume")
+        ).ok
+        assert not owner._paused
+        owner.session.force_flush()
+        events = _read_jsonl(owner.session.transcript_path)
+        resumes = [e for e in events if e["type"] == "resume"]
+        assert len(resumes) == 1
+        violations = _validate_event(resumes[0])
+        assert violations == [], f"Schema violations: {violations}"
+        assert resumes[0]["elapsed"] == 80
 
 
 # ---------------------------------------------------------------------------

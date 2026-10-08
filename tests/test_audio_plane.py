@@ -1,53 +1,22 @@
-"""Tests for the audio-plane helpers extracted from ScarecrowApp (Phase 7.1).
-
-Focus: the aggregate-identity and device-topology functions, which had NO
-direct coverage while they were private ScarecrowApp methods — they were
-exercised only incidentally, through the device-refresh paths in
-``test_app_aec_routing.py``. They are the CR-1 guard: the app re-mints its
-mic+tap aggregate UID on every rebuild, so a staleness compare that fails to
-exclude Scarecrow's OWN virtual devices reads each self-rebuild as an external
-hot-plug and drives an infinite refresh loop. Pinning the exclusion directly is
-much cheaper than re-deriving it from a full refresh journey.
-
-The far-sink, gap-accounting, and diagnostic helpers on the same module keep
-their existing coverage in ``test_aec_far_tee.py``, ``test_app_sys_audio.py``,
-and ``test_restart_phase_hook.py``, which now drive them through
-``app._plane``.
-"""
+"""Canonical device identity helpers and actual native topology baseline."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from scarecrow.audio_plane import (
-    AudioPlane,
-    AudioPlaneBindings,
-    DeviceBaseline,
-    external_device_count,
-    self_excluded_uids,
-)
+from scarecrow.capture_executor import HeadlessCaptureExecutor
 from scarecrow.devices import DeviceTopology
+from scarecrow.devices.identity import external_device_count, self_excluded_uids
+from tests.native_pipeline_harness import native_pipeline
 
 
-def _plane(*, aec=None, mic_tap_handle=None, sys_audio_enabled=True) -> AudioPlane:
-    """Build a plane whose only live bindings are the two aggregate slots."""
-    return AudioPlane(
-        AudioPlaneBindings(
-            sys_audio_enabled=sys_audio_enabled,
-            far_sink_holder=SimpleNamespace(target=None),
-            session=lambda: None,
-            elapsed=lambda: 0,
-            aec_capture=lambda: aec,
-            sys_capture=lambda: None,
-            audio_recorder=lambda: None,
-            mic_tap_handle=lambda: mic_tap_handle,
-            on_warning=lambda *a, **k: None,
-            on_error=lambda *a, **k: None,
-            on_status=lambda *a, **k: None,
-            run_teardown_off_loop=lambda *a, **k: None,
-        )
-    )
+def _owner(*, aec=None, mic_tap_handle=None):
+    """Identity unit inputs include the original duck-typed partial handles."""
+    owner = HeadlessCaptureExecutor(sys_audio=False)
+    owner._aec_capture = aec
+    owner._mic_tap_handle = mic_tap_handle
+    return owner
 
 
 def _topo(*uids: str, count: int | None = None) -> DeviceTopology:
@@ -142,49 +111,49 @@ def test_external_count_never_goes_negative() -> None:
 
 def test_aggregate_uid_prefers_the_live_aec_over_the_one_shot_handle() -> None:
     """Sourcing live from the AEC covers rebuild paths the refresh never sees."""
-    plane = _plane(
+    owner = _owner(
         aec=SimpleNamespace(aggregate_uid="live-aggregate"),
         mic_tap_handle=SimpleNamespace(aggregate_uid="cold-start-handle"),
     )
 
-    assert plane.self_aggregate_uid() == "live-aggregate"
+    assert owner._topology_identity()[0] == "live-aggregate"
 
 
 def test_aggregate_uid_falls_back_to_the_handle_before_the_first_aec() -> None:
-    plane = _plane(mic_tap_handle=SimpleNamespace(aggregate_uid="cold-start-handle"))
+    owner = _owner(mic_tap_handle=SimpleNamespace(aggregate_uid="cold-start-handle"))
 
-    assert plane.self_aggregate_uid() == "cold-start-handle"
+    assert owner._topology_identity()[0] == "cold-start-handle"
 
 
 def test_aggregate_uid_tolerates_a_duck_typed_capture_without_the_attribute() -> None:
     """The AEC slot is duck-typed, so fakes and partials may omit the UID."""
-    plane = _plane(
+    owner = _owner(
         aec=SimpleNamespace(),
         mic_tap_handle=SimpleNamespace(aggregate_uid="cold-start-handle"),
     )
 
-    assert plane.self_aggregate_uid() == "cold-start-handle"
+    assert owner._topology_identity()[0] == "cold-start-handle"
 
 
 def test_aggregate_uid_is_none_when_nothing_is_live() -> None:
-    assert _plane().self_aggregate_uid() is None
+    assert _owner()._topology_identity()[0] is None
 
 
 def test_aggregate_device_id_reads_through_the_nested_handle() -> None:
     """The AEC wraps its handle; the ID lives one level down."""
-    plane = _plane(aec=SimpleNamespace(_handle=SimpleNamespace(aggregate_id=99)))
+    owner = _owner(aec=SimpleNamespace(_handle=SimpleNamespace(aggregate_id=99)))
 
-    assert plane.self_aggregate_device_id() == 99
+    assert owner._topology_identity()[1] == 99
 
 
 def test_aggregate_device_id_skips_a_non_integer_id() -> None:
     """A MagicMock-ish attribute must not be mistaken for a real device ID."""
-    plane = _plane(
+    owner = _owner(
         aec=SimpleNamespace(_handle=SimpleNamespace(aggregate_id="not-an-int")),
         mic_tap_handle=SimpleNamespace(aggregate_id=5),
     )
 
-    assert plane.self_aggregate_device_id() == 5
+    assert owner._topology_identity()[1] == 5
 
 
 # ---------------------------------------------------------------------------
@@ -192,30 +161,30 @@ def test_aggregate_device_id_skips_a_non_integer_id() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_snapshot_returns_a_self_excluded_baseline() -> None:
-    topo = _topo("com.scarecrow.mictap-AAAA", "BuiltInMicrophoneDevice")
-    plane = _plane(aec=SimpleNamespace(aggregate_uid="com.scarecrow.mictap-AAAA"))
-
-    with patch("scarecrow.devices.snapshot_device_topology", return_value=topo):
-        baseline = plane.snapshot_device_topology()
-
-    assert baseline == DeviceBaseline(
-        count=1, uids=frozenset({"BuiltInMicrophoneDevice"})
-    )
-
-
-def test_snapshot_returns_none_on_enumeration_failure() -> None:
-    """None (not a zeroed baseline) preserves the reset-BOTH-to-None contract.
-
-    An empty device list is a real topology; only an enumeration failure is
-    None, and the caller re-bootstraps on the next staleness tick.
-    """
-    with patch("scarecrow.devices.snapshot_device_topology", return_value=None):
-        assert _plane().snapshot_device_topology() is None
+async def test_snapshot_returns_a_self_excluded_baseline() -> None:
+    async with native_pipeline(
+        sys_audio=True,
+        with_runtime=True,
+        aggregate_uid_prefix="com.scarecrow.mictap-",
+    ) as owner:
+        topo = _topo(owner.aec_capture.aggregate_uid, "BuiltInMicrophoneDevice")
+        with patch("scarecrow.devices.snapshot_device_topology", return_value=topo):
+            assert not owner.sync_audio_devices_if_stale()
+        assert owner._ca_device_count == 1
+        assert owner._ca_device_uids == frozenset({"BuiltInMicrophoneDevice"})
+        assert owner._ca_baseline_session is owner.session
 
 
-def test_snapshot_of_an_empty_topology_is_a_real_baseline_not_none() -> None:
-    with patch("scarecrow.devices.snapshot_device_topology", return_value=_topo()):
-        assert _plane().snapshot_device_topology() == DeviceBaseline(
-            count=0, uids=frozenset()
-        )
+async def test_snapshot_returns_none_on_enumeration_failure() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        with patch("scarecrow.devices.snapshot_device_topology", return_value=None):
+            assert not owner.sync_audio_devices_if_stale()
+        assert owner._ca_device_count is owner._ca_device_uids is None
+
+
+async def test_snapshot_of_an_empty_topology_is_a_real_baseline_not_none() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        with patch("scarecrow.devices.snapshot_device_topology", return_value=_topo()):
+            assert not owner.sync_audio_devices_if_stale()
+        assert owner._ca_device_count == 0
+        assert owner._ca_device_uids == frozenset()

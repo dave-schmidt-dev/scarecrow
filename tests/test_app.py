@@ -1,293 +1,192 @@
-"""Tests for the Scarecrow Textual TUI."""
+"""Native command/state/persistence counterparts of the original app tests.
+
+InfoBar existence and transcript pane labels were Textual presentation only.
+Keyboard bindings retire; their recording operations retain the original names.
+"""
 
 from __future__ import annotations
 
-import threading
-from unittest.mock import MagicMock, patch
+import logging
+from unittest.mock import patch
 
-import pytest
+import numpy as np
 
-from scarecrow.app import AppState, InfoBar, ScarecrowApp
-from scarecrow.session import Session  # noqa: F401 — used in divider tests via @patch
-from tests.helpers import _mock_recorder, _mock_transcriber
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+from scarecrow.native_runtime import EventName, RuntimeState
+from tests.helpers import _read_jsonl
+from tests.native_pipeline_harness import _bounded_wait, native_pipeline
 
 
-def _app(with_transcriber: bool = False) -> ScarecrowApp:
-    if with_transcriber:
-        app = ScarecrowApp(
-            transcriber=_mock_transcriber(),
+def command(owner, name, **payload):
+    return owner._runtime.dispatch(
+        {"command": name, "request_id": name, "payload": payload}
+    )
+
+
+async def test_app_launches():
+    async with native_pipeline(with_runtime=True, start=False) as owner:
+        assert owner._runtime.accepting
+        assert owner.session is None
+
+
+async def test_initial_state_without_transcriber_is_idle():
+    async with native_pipeline(with_runtime=True, start=False) as owner:
+        assert owner._runtime.state is RuntimeState.IDLE
+        assert owner._transcriber is None and owner.session is None
+
+
+async def test_info_bar_shows_recording():
+    async with native_pipeline(with_runtime=True) as owner:
+        assert owner._runtime.state is RuntimeState.RECORDING
+        assert command(owner, "status").state is RuntimeState.RECORDING
+
+
+async def test_word_count_increments():
+    async with native_pipeline(with_runtime=True) as owner:
+        owner._on_batch_transcript("hello world test", source="mic", batch_elapsed=0)
+        owner.session.force_flush()
+        assert owner.word_count == 3
+        assert any(
+            e.get("text") == "hello world test"
+            for e in _read_jsonl(owner.session.transcript_path)
         )
-        app._preflight_check = lambda: True  # type: ignore[method-assign]
-        return app
-    return ScarecrowApp()
-
-
-# ---------------------------------------------------------------------------
-# Launch
-# ---------------------------------------------------------------------------
-
-
-async def test_app_launches() -> None:
-    async with _app().run_test() as pilot:
-        await pilot.pause()
-        assert pilot.app is not None
-
-
-# ---------------------------------------------------------------------------
-# Initial state (no transcriber = stays idle)
-# ---------------------------------------------------------------------------
-
-
-async def test_initial_state_without_transcriber_is_idle() -> None:
-    async with _app().run_test() as pilot:
-        await pilot.pause()
-        assert pilot.app.state is AppState.IDLE  # type: ignore[attr-defined]
-
-
-# ---------------------------------------------------------------------------
-# Info bar
-# ---------------------------------------------------------------------------
-
-
-async def test_info_bar_present() -> None:
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        bar = app.query_one(InfoBar)
-        assert bar is not None
-        assert bar.state is AppState.IDLE
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_info_bar_shows_recording(mock_session_cls, mock_recorder_cls) -> None:
-    mock_recorder_cls.return_value = _mock_recorder()
-    mock_session_cls.return_value = MagicMock()
-
-    async with _app(with_transcriber=True).run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        bar = app.query_one(InfoBar)
-        assert bar.state is AppState.RECORDING
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_word_count_increments(mock_session_cls, mock_recorder_cls) -> None:
-    """Word count should increase when transcript text is appended."""
-    mock_recorder_cls.return_value = _mock_recorder()
-    mock_session_cls.return_value = MagicMock()
-
-    async with _app(with_transcriber=True).run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app._append_transcript("hello world test")
-        await pilot.pause()
-        assert app._word_count == 3
-
-
-# ---------------------------------------------------------------------------
-# Auto-start recording (mocked hardware)
-# ---------------------------------------------------------------------------
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_enter_starts_recording(mock_session_cls, mock_recorder_cls) -> None:
-    mock_recorder_cls.return_value = _mock_recorder()
-    mock_session_cls.return_value = MagicMock()
-
-    async with _app(with_transcriber=True).run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        assert pilot.app.state is AppState.RECORDING  # type: ignore[attr-defined]
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_press_p_during_recording_pauses(
-    mock_session_cls, mock_recorder_cls
-) -> None:
-    mock_recorder_cls.return_value = _mock_recorder()
-    mock_session_cls.return_value = MagicMock()
-
-    async with _app(with_transcriber=True).run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        await pilot.press("ctrl+p")
-        await pilot.pause()
-        assert pilot.app.state is AppState.PAUSED  # type: ignore[attr-defined]
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_press_p_during_paused_resumes(
-    mock_session_cls, mock_recorder_cls
-) -> None:
-    mock_recorder_cls.return_value = _mock_recorder()
-    mock_session_cls.return_value = MagicMock()
-
-    async with _app(with_transcriber=True).run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        await pilot.press("ctrl+p")
-        await pilot.press("ctrl+p")
-        await pilot.pause()
-        assert pilot.app.state is AppState.RECORDING  # type: ignore[attr-defined]
-
-
-# ---------------------------------------------------------------------------
-# Elapsed timer (mocked hardware)
-# ---------------------------------------------------------------------------
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_timer_starts_on_auto_record(mock_session_cls, mock_recorder_cls) -> None:
-    mock_recorder_cls.return_value = _mock_recorder()
-    mock_session_cls.return_value = MagicMock()
-
-    async with _app(with_transcriber=True).run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.press("enter")
-        await pilot.pause(delay=2)
-        assert app._elapsed >= 1
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_timer_keeps_running_when_paused(
-    mock_session_cls, mock_recorder_cls
-) -> None:
-    """Elapsed timer tracks total session time, including paused periods."""
-    mock_recorder_cls.return_value = _mock_recorder()
-    mock_session_cls.return_value = MagicMock()
-
-    async with _app(with_transcriber=True).run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.press("enter")
-        await pilot.pause(delay=1)
-        await pilot.press("ctrl+p")
-        elapsed_at_pause = app._elapsed
-        await pilot.pause(delay=2)
-        assert app._elapsed > elapsed_at_pause
-
-
-# ---------------------------------------------------------------------------
-# Quit
-# ---------------------------------------------------------------------------
-
-
-async def test_press_q_exits() -> None:
-    app = _app()
-    async with app.run_test() as pilot:
-        await pilot.press("ctrl+q")
-    assert app.return_value is None
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_transcriber_error_surfaces_in_ui(
-    mock_session_cls, mock_recorder_cls
-) -> None:
-    mock_recorder_cls.return_value = _mock_recorder()
-    mock_session_cls.return_value = MagicMock()
-
-    async with _app(with_transcriber=True).run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause(delay=0.5)
-        app._set_status("")
-        # Clear overlay so we can detect the new error line
-        app._overlay_lines.clear()
-
-        thread = threading.Thread(
-            target=app._on_transcriber_error,
-            args=("batch", "Batch transcription failed."),
+        owner.poll()
+        assert any(
+            e.name is EventName.METER and e.payload["word_count"] == 3
+            for e in owner._runtime.drain_events()
         )
-        thread.start()
-        await pilot.pause(delay=0.1)
-        thread.join(timeout=1)
-
-        overlay_text = " ".join(str(line) for line in app._overlay_lines)
-        bar = app.query_one(InfoBar)
-        assert "Batch transcription failed." in overlay_text
-        assert bar.status_message == "batch: Batch transcription failed."
-        assert bar.status_is_error is True
 
 
-def test_tui_runtime_capture_adapter_wires_recording_time_controls() -> None:
-    app = _app()
-    session = MagicMock()
-    app._runtime_capture.update_resources(session=session)
-    app._elapsed = 7
-    capture_executor = app._runtime_capture
-
-    event = capture_executor.append_annotation("task", "Send recap", source="tui")
-    assert event["tag"] == "TASK" and event["source"] == "tui"
-    session.append_event.assert_called_once_with(event)
-    session.force_flush.assert_called_once()
-
-    app._handle_flush = MagicMock()
-    capture_executor.force_flush()
-    app._handle_flush.assert_called_once()
-
-    app.action_mute_mic = MagicMock()
-    app._mic_muted = False
-    app._reactive_state = AppState.RECORDING
-    capture_executor.set_muted("mic", True)
-    app.action_mute_mic.assert_called_once()
-
-    app._handle_context_menu = MagicMock()
-    capture_executor.set_gain("sys", "high")
-    app._handle_context_menu.assert_called_once_with("sys:vad_high")
-
-    with patch("scarecrow.devices._switch_input_device_for_app") as switch_input:
-        assert capture_executor.switch_input(4) == {
-            "device_id": 4,
-            "scheduled": True,
-        }
-    switch_input.assert_called_once_with(app, 4)
+async def test_enter_starts_recording():
+    async with native_pipeline(with_runtime=True, start=False) as owner:
+        assert command(owner, "start").ok
+        assert owner._runtime.state is RuntimeState.RECORDING
+        assert owner.session.active_marker_path.exists()
 
 
-@patch(
-    "sounddevice.query_devices",
-    return_value=[
-        {"name": "Output", "max_input_channels": 0},
-        {"name": "Mic", "max_input_channels": 1},
-    ],
-)
-def test_tui_runtime_input_inventory_uses_live_devices(_query_devices) -> None:
-    app = _app()
-    app._sys_device_id = None
-    assert app._runtime_capture.input_devices() == [{"id": 1, "name": "Mic"}]
+async def test_press_p_during_recording_pauses():
+    async with native_pipeline(with_runtime=True) as owner:
+        assert command(owner, "pause").ok
+        assert (
+            owner._runtime.state is RuntimeState.PAUSED
+            and owner.audio_recorder.is_paused
+        )
 
 
-def test_tui_runtime_mute_while_paused_updates_policy_without_action() -> None:
-    app = _app()
-    app._reactive_state = AppState.PAUSED
-    app._mic_muted = True
-    events: list[tuple[str, bool]] = []
-    app._write_mute_event = lambda source, muted: events.append((source, muted))
-    app._write_mute_status = lambda *_args: None
-    app._sync_info_bar = lambda: None
-    app.action_mute_mic = lambda: pytest.fail("paused mute must not resume hardware")
-
-    result = app._runtime_capture.set_muted("mic", False)
-
-    assert result == {"source": "mic", "muted": False}
-    assert app._mic_muted is False
-    assert events == [("mic", False)]
+async def test_press_p_during_paused_resumes():
+    async with native_pipeline(with_runtime=True) as owner:
+        assert command(owner, "pause").ok
+        assert command(owner, "resume").ok
+        assert (
+            owner._runtime.state is RuntimeState.RECORDING
+            and not owner.audio_recorder.is_paused
+        )
 
 
-async def test_pane_labels_show_model_names() -> None:
-    """Regression: transcript pane label must include model name."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        labels = [w.render() for w in app.query(".pane-label")]
-        label_text = " ".join(str(lbl) for lbl in labels)
-        assert "Transcript" in label_text
+async def test_timer_starts_on_auto_record():
+    async with native_pipeline(with_runtime=True) as owner:
+        owner._started_at -= 2
+        owner.poll()
+        assert owner.elapsed >= 1
+
+
+async def test_timer_keeps_running_when_paused():
+    """Former display-clock policy: native active elapsed freezes, wall anchor stays."""
+    async with native_pipeline(with_runtime=True) as owner:
+        owner._started_at -= 2
+        owner.poll()
+        anchor = command(owner, "status").payload["started_at"]
+        assert command(owner, "pause").ok
+        elapsed = owner.elapsed
+        with patch(
+            "scarecrow.capture_executor.core.time.monotonic",
+            return_value=owner._started_at + 20,
+        ):
+            assert owner.elapsed == elapsed
+            assert command(owner, "status").payload["started_at"] == anchor
+        assert command(owner, "resume").ok
+        assert command(owner, "status").payload["started_at"] == anchor
+
+
+async def test_press_q_exits():
+    async with native_pipeline(with_runtime=True) as owner:
+        recorder = owner.audio_recorder
+        owner._runtime.shutdown()
+        assert not owner._runtime.accepting
+        assert recorder.is_durably_closed and recorder._writer_thread is None
+
+
+async def test_transcriber_error_surfaces_in_ui(caplog):
+    """Actual neural failure logs ERROR and publishes native WARNING, with no text."""
+    async with native_pipeline(with_runtime=True, raw_only=True) as owner:
+        owner._runtime.drain_events()
+        with (
+            patch(
+                "scarecrow.transcriber.client.stt_pcm",
+                side_effect=RuntimeError("Batch transcription failed."),
+            ),
+            caplog.at_level(logging.ERROR),
+        ):
+            owner.audio_recorder._stream.feed(np.full((48000, 1), 5000, np.int16))
+            assert command(owner, "flush").ok
+            _bounded_wait(
+                lambda: all(f.done() for f in owner._batch.snapshot.pending_futures),
+                "failed neural job",
+            )
+            owner.poll()
+        events = owner._runtime.drain_events()
+        assert any(
+            e.name is EventName.WARNING
+            and "Batch transcription failed" in str(e.payload)
+            for e in events
+        )
+        assert any(
+            r.levelno >= logging.ERROR
+            and "Batch transcription failed" in r.getMessage()
+            for r in caplog.records
+        )
+        owner.session.force_flush()
+        assert not any(
+            e.get("type") == "transcript"
+            for e in _read_jsonl(owner.session.transcript_path)
+        )
+
+
+async def test_tui_runtime_capture_adapter_wires_recording_time_controls():
+    async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
+        assert command(owner, "task", text="Send recap", source="native").ok
+        assert command(owner, "flush").ok
+        assert command(owner, "mute", source="mic", muted=True).ok
+        assert command(owner, "gain", source="sys", preset="high").ok
+        owner.session.force_flush()
+        notes = [
+            e
+            for e in _read_jsonl(owner.session.transcript_path)
+            if e.get("type") == "note"
+        ]
+        assert notes[-1]["tag"] == "TASK" and notes[-1]["source"] == "native"
+        assert owner._mic_muted and owner._cfg.SYS_GAIN == 2.0
+        assert command(owner, "input_devices").ok
+        previous = owner.audio_recorder
+        switched = command(owner, "switch_input", device_id=0)
+        assert switched.ok and switched.payload["result"]["device_id"] == 0
+        assert owner.audio_recorder is not previous and previous.is_durably_closed
+
+
+async def test_tui_runtime_input_inventory_uses_live_devices():
+    async with native_pipeline(with_runtime=True) as owner:
+        response = command(owner, "input_devices")
+        assert response.ok
+        assert owner.input_devices()["devices"][0]["name"] == "Synthetic PCM"
+
+
+async def test_tui_runtime_mute_while_paused_updates_policy_without_action():
+    async with native_pipeline(with_runtime=True) as owner:
+        assert command(owner, "mute", source="mic", muted=True).ok
+        assert command(owner, "pause").ok
+        stream = owner.audio_recorder._stream
+        count = stream.start_count
+        assert command(owner, "mute", source="mic", muted=False).ok
+        assert not owner._mic_muted and owner.audio_recorder.is_paused
+        assert (
+            stream.start_count == count and owner._runtime.state is RuntimeState.PAUSED
+        )

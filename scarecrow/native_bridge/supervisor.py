@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import os
+import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -16,6 +18,81 @@ from typing import Any
 from .framing import DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_WINDOW, default_socket_path
 from .logging_setup import _configure_bridge_logging, _debug_requested, log
 from .server import NativeBridgeServer
+
+# Allow the existing capture terminal budget plus process-cleanup margin.
+_WORKER_STOP_GRACE = 32.0
+
+
+def _restrict_recording_permissions(recordings_dir: Path) -> None:
+    """Restrict existing root/library metadata without following final symlinks.
+
+    Schema-independent permission repair never reads or rewrites library bytes,
+    creates missing paths, or walks historical sessions. Failures are visible
+    while preserving the original best-effort startup behavior.
+    """
+    try:
+        root_fd = os.open(recordings_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    except OSError:
+        log.warning("Could not restrict recordings root permissions")
+        return
+    try:
+        try:
+            os.fchmod(root_fd, 0o700)
+        except OSError:
+            log.warning("Could not restrict recordings root permissions")
+        try:
+            library_fd = os.open(
+                "known_speakers.json",
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=root_fd,
+            )
+        except FileNotFoundError:
+            return
+        except OSError:
+            log.warning("Could not restrict speaker library permissions")
+            return
+        try:
+            if not stat.S_ISREG(os.fstat(library_fd).st_mode):
+                log.warning("Could not restrict nonregular speaker library permissions")
+                return
+            os.fchmod(library_fd, 0o600)
+        except OSError:
+            log.warning("Could not restrict speaker library permissions")
+        finally:
+            os.close(library_fd)
+    finally:
+        os.close(root_fd)
+
+
+@contextlib.contextmanager
+def _termination_signals():
+    """Route terminal signals through existing cleanup without interrupting it."""
+    requested = False
+
+    def cleaning_up():
+        nonlocal requested
+        requested = True
+
+    def terminate(_signum, _frame):
+        if not requested:
+            cleaning_up()
+            raise KeyboardInterrupt
+
+    previous = {}
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for name in ("SIGTERM", "SIGHUP"):
+                termination = getattr(signal, name, None)
+                if termination is not None:
+                    prior = signal.getsignal(termination)
+                    signal.signal(termination, terminate)
+                    previous[termination] = prior
+        yield cleaning_up
+    finally:
+        for termination, prior in previous.items():
+            signal.signal(termination, prior)
 
 
 class BridgeSupervisor:
@@ -49,8 +126,9 @@ class BridgeSupervisor:
         if process is not None and process.poll() is None:
             process.terminate()
             try:
-                process.wait(timeout=2.0)
+                process.wait(timeout=_WORKER_STOP_GRACE)
             except subprocess.TimeoutExpired:
+                log.warning("forcing worker termination after graceful-stop deadline")
                 process.kill()
                 process.wait(timeout=2.0)
 
@@ -140,17 +218,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         with contextlib.suppress(ValueError):
             owner_pids.append(int(os.environ.get("SCARECROW_BRIDGE_OWNER_PID", "")))
     if args.worker:
+        from scarecrow.config import config
+
+        _restrict_recording_permissions(config.DEFAULT_RECORDINGS_DIR)
         server = NativeBridgeServer(
             socket_path,
             owner_token=args.owner_token,
             owner_pids=owner_pids,
         )
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            return 0
-        finally:
-            server.close()
+        with _termination_signals() as cleaning_up:
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                return 0
+            finally:
+                cleaning_up()
+                server.close()
         return 0
     supervisor = BridgeSupervisor(
         _worker_command(
@@ -166,8 +249,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "PYTHONUNBUFFERED": "1",
         },
     )
-    try:
-        return supervisor.run()
-    except KeyboardInterrupt:
-        supervisor.stop()
-        return 0
+    with _termination_signals() as cleaning_up:
+        try:
+            return supervisor.run()
+        except KeyboardInterrupt:
+            cleaning_up()
+            supervisor.stop()
+            return 0

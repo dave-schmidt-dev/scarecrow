@@ -46,12 +46,12 @@ Mechanism, per run (one run == one Config field/value pair, e.g.
        ``scarecrow.batching.BatchCoordinator`` (see
        ``_build_gated_coordinator``) -- construction mirrors
        ``tests/test_batching.py``'s ``_bindings()``/``FakeTranscriber``
-       approach, simplified for this script's needs. ``coordinator.submit``
-       is REPLACED (not wrapped) with a synchronous, thread-free capture
-       function, so every "mic" submission's audio lands in a plain list
-       instead of going through the real ``ThreadPoolExecutor``/daemon
-       path -- this makes the whole replay deterministic and avoids the
-       Metal single-thread constraint ``_ensure_executor`` documents. A
+       approach, simplified for this script's needs. The bindings
+       ``on_submit`` observer copies admitted audio into a list while the
+       real coordinator's executor runs an inert transcriber. No production
+       submission method is replaced; daemon decoding happens separately
+       below. This measures shared gate admission, not native source
+       lifecycle or typed shutdown qualification. A
        fresh coordinator per clip (not reused across the corpus) is
        deliberate: corpus clips are independent recording sessions, and
        sharing one coordinator's low-floor-streak accumulator /
@@ -59,8 +59,8 @@ Mechanism, per run (one run == one Config field/value pair, e.g.
        clips' trailing/leading audio together.
     3. Drive a ``corpus_replay.CorpusReplayMic`` at the live poll cadence --
        ``feed_next_interval()`` then ``coordinator.poll_drain(mic, None,
-       elapsed)``, exactly the loop ``scarecrow.app.ScarecrowApp``'s VAD
-       poll timer runs -- until the clip is exhausted, then flush whatever
+       elapsed)``, matching ``HeadlessCaptureExecutor``'s configured poll
+       cadence -- until the clip is exhausted, then flush whatever
        never reached a silence boundary (see ``_replay_clip_through_gate``
        for why this can't just call ``BatchCoordinator.flush_final()``
        directly).

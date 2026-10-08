@@ -30,8 +30,9 @@ def test_scarecrow_transcriber_is_importable() -> None:
 
 
 def test_scarecrow_app_is_importable() -> None:
-    """scarecrow.app must be importable without launching any UI."""
-    import scarecrow.app  # noqa: F401
+    """Retired app import smoke now checks the actual native control plane."""
+    import scarecrow.capture_executor
+    import scarecrow.native_bridge  # noqa: F401
 
 
 def test_scarecrow_recorder_does_not_import_sounddevice() -> None:

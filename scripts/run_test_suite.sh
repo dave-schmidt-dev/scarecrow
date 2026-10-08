@@ -177,6 +177,7 @@ TEST_FILES=(
   tests/test_mac_permission_settings_contract.py
   tests/test_native_runtime_liveness.py
   tests/test_native_runtime_raw_recovery.py
+  tests/test_hw_mic_recovery_reliability.py
   tests/test_native_runtime_dead_aec.py
   tests/test_native_runtime_rotation_pause_commit.py
   tests/test_native_runtime_annotations.py
@@ -354,9 +355,6 @@ TEST_FILES=(
   tests/test_app_warmup_threshold.py
   tests/test_app_rebuild_generation.py
   tests/test_app_discard_teardown.py
-  tests/test_two_column_view.py
-  tests/test_app_two_column.py
-  tests/test_tui_snapshots.py
   tests/test_coreaudio_helpers.py
   tests/test_html_report_core.py
   tests/test_html_report_flags.py

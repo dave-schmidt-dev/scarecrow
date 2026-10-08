@@ -43,7 +43,7 @@ def test_executor_owns_capture_slot_projection() -> None:
     assert executor.resource_snapshot.system is system
 
 
-def test_app_cannot_declare_capture_handle_slots() -> None:
+def test_native_runtime_cannot_declare_capture_handle_slots() -> None:
     forbidden = {
         "_session",
         "_audio_recorder",
@@ -53,7 +53,9 @@ def test_app_cannot_declare_capture_handle_slots() -> None:
         "_mic_tap_handle",
     }
     violations: list[str] = []
-    for node in python_source.class_defs("scarecrow/app", "ScarecrowApp"):
+    classes = python_source.class_defs("scarecrow/native_runtime", "RuntimeCoordinator")
+    assert classes, "native coordinator AST is missing"
+    for node in classes:
         for child in ast.walk(node):
             if isinstance(child, ast.Assign | ast.AnnAssign | ast.AugAssign):
                 targets = (
@@ -62,19 +64,11 @@ def test_app_cannot_declare_capture_handle_slots() -> None:
                 for target in targets:
                     if isinstance(target, ast.Attribute) and target.attr in forbidden:
                         violations.append(target.attr)
-    assert not violations, "ScarecrowApp owns capture slots: " + ", ".join(violations)
+    assert not violations, "Native runtime owns capture slots: " + ", ".join(violations)
 
 
-def test_tui_capture_modules_use_executor_resource_api() -> None:
-    modules = (
-        "app.py",
-        "capture.py",
-        "capture_rotation.py",
-        "capture_devices.py",
-        "capture_aec.py",
-        "devices.py",
-        "shutdown.py",
-    )
+def test_native_runtime_modules_use_executor_resource_api() -> None:
+    modules = ("core", "command_router", "capture_controls", "events_state")
     forbidden = {
         "_session",
         "_audio_recorder",
@@ -85,14 +79,18 @@ def test_tui_capture_modules_use_executor_resource_api() -> None:
     }
     violations: list[str] = []
     for name in modules:
-        tree = python_source.module_tree(f"scarecrow/{name.removesuffix('.py')}")
+        tree = python_source.module_tree(f"scarecrow/native_runtime/{name}")
         for node in ast.walk(tree):
             if not isinstance(node, ast.Attribute) or node.attr not in forbidden:
                 continue
             owner = node.value
-            if isinstance(owner, ast.Name) and owner.id in {"app", "self"}:
-                violations.append(f"scarecrow/{name}:{node.lineno}: {node.attr}")
-    assert not violations, "legacy app capture slots remain: " + "; ".join(violations)
+            if isinstance(owner, ast.Name) and owner.id in {"self"}:
+                violations.append(
+                    f"scarecrow/native_runtime/{name}:{node.lineno}: {node.attr}"
+                )
+    assert not violations, "native runtime private capture slots remain: " + "; ".join(
+        violations
+    )
 
 
 def test_batch_facade_has_a_small_public_operation_surface() -> None:
@@ -110,12 +108,6 @@ def test_batch_facade_has_a_small_public_operation_surface() -> None:
 
 def test_structural_budgets_fail_closed() -> None:
     """Keep the extracted runtime and coordinator modules bounded."""
-    app_classes = python_source.class_defs("scarecrow/app", "ScarecrowApp")
-    app_methods = python_source.class_methods("scarecrow/app", "ScarecrowApp")
-    assert python_source.code_line_count("scarecrow/app") <= 2500
-    assert sum(node.end_lineno - node.lineno + 1 for node in app_classes) <= 2200
-    assert len(app_methods) <= 80
-
     # These explicitly independent capabilities are individually bounded;
     # capture initialization and all other runtime files remain in the aggregate.
     independent_lines = 0
@@ -230,7 +222,6 @@ def test_batch_generation_storage_does_not_shadow_facade_accessor() -> None:
 
 def test_production_runtime_does_not_reference_legacy_owner_names() -> None:
     for relative in (
-        "scarecrow/app.py",
         "scarecrow/native_runtime.py",
         "scarecrow/capture_executor.py",
         "scarecrow/native_bridge.py",

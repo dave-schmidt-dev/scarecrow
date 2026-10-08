@@ -1,627 +1,368 @@
-"""Context menu, click-to-mute, and mute transcript event tests."""
+"""Native actions retain persistence/device oracles; Textual menus retire.
+
+Click regions, None/Escape dismissal, Inputs chip, middle/right clicks and
+Ctrl+V label are presentation-only; no corresponding native menu is invented.
+"""
 
 from __future__ import annotations
 
 import threading
 from dataclasses import replace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-from textual.widgets import OptionList
+import pytest
 
-from scarecrow.app import AppState, ContextMenuScreen, InfoBar, ScarecrowApp
-from scarecrow.capture_devices import DeviceRebuildTransaction
-from scarecrow.capture_lifecycle import OperationKind, _dispatch_rebuild_operation
-from tests.helpers import _mock_recorder, _mock_sys_capture, _sys_app
-
-
-def _option_list_ids(option_list: OptionList) -> list[str]:
-    """Return the IDs of every option in an OptionList (skipping None ids).
-
-    Uses Textual's public ``get_option_at_index`` / ``option_count`` rather
-    than the private ``_options`` attribute, so this stays stable across
-    Textual upgrades.
-    """
-    return [
-        opt.id
-        for opt in (
-            option_list.get_option_at_index(i) for i in range(option_list.option_count)
-        )
-        if opt.id
-    ]
+from scarecrow.capture_lifecycle import OperationKind
+from scarecrow.native_runtime import EventName, RuntimeErrorCode, RuntimeState
+from scarecrow.session import Session
+from tests.helpers import _read_jsonl
+from tests.native_pipeline_harness import native_pipeline
+from tests.test_app import command
 
 
-# ---------------------------------------------------------------------------
-# InfoBar click-to-mute
-# ---------------------------------------------------------------------------
+def persisted(owner):
+    owner.session.force_flush()
+    return _read_jsonl(owner.session.transcript_path)
 
 
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_infobar_click_mic_region_toggles_mute(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """Clicking the mic region of the InfoBar toggles mic mute."""
-    mock_sys = _mock_sys_capture()
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        assert app._mic_muted is False
-        bar = app.query_one("#info-bar", InfoBar)
-        # Regions are set during render; mic region should be non-empty
-        mic_s, mic_e = bar._mic_region
-        assert mic_e > mic_s, "mic region should be non-empty after render"
-        # Simulate click in the mic region
-        bar.on_click(MagicMock(x=mic_s, y=0, button=1))
-        assert app._mic_muted is True
+async def test_infobar_click_mic_region_toggles_mute():
+    async with native_pipeline(with_runtime=True) as owner:
+        assert not owner._mic_muted
+        assert command(owner, "mute", source="mic", muted=True).ok
+        assert owner._mic_muted and owner.audio_recorder.is_paused
 
 
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_infobar_click_sys_region_toggles_mute(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """Clicking the sys region of the InfoBar toggles sys mute."""
-    mock_sys = _mock_sys_capture()
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test(size=(120, 24)) as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        assert app._sys_muted is False
-        bar = app.query_one("#info-bar", InfoBar)
-        sys_s, sys_e = bar._sys_region
-        assert sys_e > sys_s, "sys region should be non-empty with wide terminal"
-        bar.on_click(MagicMock(x=sys_s, y=0, button=1))
-        assert app._sys_muted is True
+async def test_infobar_click_sys_region_toggles_mute():
+    async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
+        assert not owner._sys_muted
+        assert command(owner, "mute", source="sys", muted=True).ok
+        assert owner._sys_muted and owner.sys_capture._paused
 
 
-# ---------------------------------------------------------------------------
-# Mute/unmute transcript events
-# ---------------------------------------------------------------------------
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_mute_mic_writes_transcript_event(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """action_mute_mic() writes a mute event to the session transcript."""
-    mock_sys = _mock_sys_capture()
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    session = MagicMock()
-    mock_session.return_value = session
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        session.append_event.reset_mock()
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app.action_mute_mic()
-        # Find the mute event among calls
-        mute_calls = [
-            c
-            for c in session.append_event.call_args_list
-            if c[0][0].get("type") == "mute" and c[0][0].get("source") == "mic"
+async def test_mute_mic_writes_transcript_event():
+    async with native_pipeline(with_runtime=True) as owner:
+        assert command(owner, "mute", source="mic", muted=True).ok
+        events = [
+            e
+            for e in persisted(owner)
+            if e.get("type") == "mute" and e.get("source") == "mic"
         ]
-        assert len(mute_calls) == 1
+        assert len(events) == 1
 
 
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_unmute_sys_writes_transcript_event(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """Unmuting sys writes an unmute event to the session transcript."""
-    mock_sys = _mock_sys_capture()
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    session = MagicMock()
-    mock_session.return_value = session
+async def test_unmute_sys_writes_transcript_event():
+    async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
+        assert command(owner, "mute", source="sys", muted=True).ok
+        assert command(owner, "mute", source="sys", muted=False).ok
+        assert (
+            len(
+                [
+                    e
+                    for e in persisted(owner)
+                    if e.get("type") == "unmute" and e.get("source") == "sys"
+                ]
+            )
+            == 1
+        )
 
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app.action_mute_sys()  # mute
-        session.append_event.reset_mock()
-        app.action_mute_sys()  # unmute
-        unmute_calls = [
-            c
-            for c in session.append_event.call_args_list
-            if c[0][0].get("type") == "unmute" and c[0][0].get("source") == "sys"
+
+async def test_launch_flag_mute_writes_transcript_event():
+    async with native_pipeline(with_runtime=True, mic_muted=True) as owner:
+        events = [
+            e
+            for e in persisted(owner)
+            if e.get("type") == "mute" and e.get("source") == "mic"
         ]
-        assert len(unmute_calls) == 1
+        assert len(events) == 1 and events[0]["elapsed"] == 0 and events[0]["timestamp"]
+        assert owner._mic_muted and owner.audio_recorder.is_paused
 
 
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_launch_flag_mute_writes_transcript_event(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """--sys-only flag writes initial mute event for mic at recording start."""
-    mock_sys = _mock_sys_capture()
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    session = MagicMock()
-    mock_session.return_value = session
-
-    async with _sys_app(mic_muted=True).run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        mute_calls = [
-            c
-            for c in session.append_event.call_args_list
-            if c[0][0].get("type") == "mute" and c[0][0].get("source") == "mic"
-        ]
-        assert len(mute_calls) == 1
+async def test_context_menu_toggle_mute_mic():
+    async with native_pipeline(with_runtime=True) as owner:
+        assert command(owner, "mute", source="mic", muted=not owner._mic_muted).ok
+        assert owner._mic_muted
 
 
-# ---------------------------------------------------------------------------
-# Context menu — _handle_context_menu unit tests
-# ---------------------------------------------------------------------------
+async def test_context_menu_toggle_mute_sys():
+    async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
+        assert command(owner, "mute", source="sys", muted=not owner._sys_muted).ok
+        assert owner._sys_muted
 
 
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_context_menu_toggle_mute_mic(mock_session, mock_rec, mock_sac) -> None:
-    """Context menu 'toggle_mute' for mic calls action_mute_mic."""
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        assert app._mic_muted is False
-        app._handle_context_menu("mic:toggle_mute")
-        assert app._mic_muted is True
+@pytest.mark.parametrize("source", ["mic", "sys"])
+async def test_input_gain_preserves_persisted_source(source):
+    async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
+        for preset, gain in {"low": 0.5, "normal": 1.0, "high": 2.0}.items():
+            assert command(owner, "gain", source=source, preset=preset).ok
+            assert getattr(owner._cfg, f"{source.upper()}_GAIN") == gain
+        events = [e for e in persisted(owner) if e.get("type") == "input_gain"]
+        assert [e["source"] for e in events] == [source] * 3
+        assert [e["gain"] for e in events] == [0.5, 1.0, 2.0]
 
 
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_context_menu_toggle_mute_sys(mock_session, mock_rec, mock_sac) -> None:
-    """Context menu 'toggle_mute' for sys calls action_mute_sys."""
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        assert app._sys_muted is False
-        app._handle_context_menu("sys:toggle_mute")
-        assert app._sys_muted is True
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_context_menu_vad_presets_mic(mock_session, mock_rec, mock_sac) -> None:
-    """Each VAD preset mutates the correct mic config fields."""
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-
-        for preset, gain in ScarecrowApp._MIC_PRESETS.items():
-            app._handle_context_menu(f"mic:vad_{preset}")
-            assert app._vad_sensitivity == preset
-            assert gain == app._cfg.MIC_GAIN
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_context_menu_vad_presets_sys(mock_session, mock_rec, mock_sac) -> None:
-    """Each VAD preset mutates the correct sys config fields."""
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-
-        for preset, gain in ScarecrowApp._SYS_PRESETS.items():
-            app._handle_context_menu(f"sys:vad_{preset}")
-            assert app._sys_vad_sensitivity == preset
-            assert gain == app._cfg.SYS_GAIN
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_context_menu_dismiss_no_action(mock_session, mock_rec, mock_sac) -> None:
-    """Dismissing the context menu (None result) does nothing."""
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        original_threshold = app._cfg.VAD_SILENCE_THRESHOLD
-        app._handle_context_menu(None)
-        assert original_threshold == app._cfg.VAD_SILENCE_THRESHOLD
-        assert app._mic_muted is False
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_context_menu_push_select_dismiss(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """Pushing the context menu, selecting an option, and dismissing does not crash."""
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        assert app._mic_muted is False
-
-        # Open the combined menu via action (same as Ctrl+V binding)
-        app.action_vad_menu()
-        await pilot.pause(delay=0.3)
-        assert any(isinstance(s, ContextMenuScreen) for s in app.screen_stack), (
-            "ContextMenuScreen should be on the stack"
-        )
-
-        # Move past the header and select Mute Mic
-        option_list = app.screen.query_one(OptionList)
-        option_list.action_cursor_down()
-        option_list.action_select()
-        await pilot.pause(delay=0.3)
-
-        # Screen should be dismissed without crash
-        assert not any(isinstance(s, ContextMenuScreen) for s in app.screen_stack), (
-            "ContextMenuScreen should be dismissed"
-        )
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_context_menu_escape_dismiss(mock_session, mock_rec, mock_sac) -> None:
-    """Pressing Escape dismisses the context menu without action."""
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-
-        app.action_vad_menu()
-        await pilot.pause(delay=0.3)
-        assert any(isinstance(s, ContextMenuScreen) for s in app.screen_stack)
-
-        await pilot.press("escape")
-        await pilot.pause(delay=0.3)
-        assert not any(isinstance(s, ContextMenuScreen) for s in app.screen_stack), (
-            "Escape should dismiss the menu"
-        )
-        assert app._mic_muted is False  # no action taken
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_click_inputs_chip_opens_menu(mock_session, mock_rec, mock_sac) -> None:
-    """Left-click on the `[⚙ Inputs]` chip opens the combined context menu.
-
-    This replaces the right-click affordance, which iTerm2 and other terminals
-    intercept before passing mouse-reporting events to the app. The chip is
-    the discoverable, terminal-portable way to reach the Input picker.
-    """
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        bar = app.query_one("#info-bar", InfoBar)
-        in_s, in_e = bar._inputs_region
-        assert in_e > in_s, "inputs region should be non-empty while recording"
-        bar.on_click(MagicMock(x=in_s, y=0, button=1))
-        await pilot.pause(delay=0.3)
-        assert app._mic_muted is False, "inputs click must not mute"
-        assert any(isinstance(s, ContextMenuScreen) for s in app.screen_stack), (
-            "click on Inputs chip should open ContextMenuScreen"
-        )
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_right_click_is_noop(mock_session, mock_rec, mock_sac) -> None:
-    """Right-click is a silent no-op; menu is reached via the Inputs chip or Ctrl+V.
-
-    iTerm2 intercepts right-click before mouse-reporting forwards it, so the
-    prior handler fired inconsistently. Regression-guards that we don't
-    accidentally resurrect a partially-working path.
-    """
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        bar = app.query_one("#info-bar", InfoBar)
-        mic_s, _mic_e = bar._mic_region
-        bar.on_click(MagicMock(x=mic_s, y=0, button=3))
-        await pilot.pause(delay=0.1)
-        assert app._mic_muted is False
-        assert not any(isinstance(s, ContextMenuScreen) for s in app.screen_stack), (
-            "right-click must not open the menu"
-        )
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_middle_click_mic_region_ignored(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """Middle-click (button=2) on the mic region is a no-op."""
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        bar = app.query_one("#info-bar", InfoBar)
-        mic_s, mic_e = bar._mic_region
-        assert mic_e > mic_s
-        bar.on_click(MagicMock(x=mic_s, y=0, button=2))
-        await pilot.pause(delay=0.1)
-        assert app._mic_muted is False
-        assert not any(isinstance(s, ContextMenuScreen) for s in app.screen_stack), (
-            "middle-click should not open the menu"
-        )
-
-
-def test_ctrl_v_binding_label_advertises_menu() -> None:
-    """The Ctrl+V binding label must signal that it opens a menu, not only mute/gain.
-
-    Regression: users searching the footer for an input-device picker found only
-    'Mute/Gain' and assumed no such feature existed (HISTORY 2026-05-13).
-    """
-    bindings = {b.key: b for b in ScarecrowApp.BINDINGS}
-    assert "ctrl+v" in bindings, "ctrl+v binding must exist"
-    label = bindings["ctrl+v"].description
-    assert label == "Audio menu", (
-        f"Expected ctrl+v footer label to be 'Audio menu', got {label!r}"
+def inventory(*args, **kwargs):
+    item = {
+        "name": "Test microphone",
+        "max_input_channels": 1,
+        "default_samplerate": 48000,
+    }
+    return (
+        item
+        if args or kwargs
+        else [{**item, "name": f"Other microphone {i}"} for i in range(7)] + [item]
     )
 
 
-# ---------------------------------------------------------------------------
-# Context menu — sys-source section (Task 2.2)
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Context menu — sys_focus dispatch
-# ---------------------------------------------------------------------------
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_handle_context_menu_dispatches_input_device(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """Selecting 'input_device:7' routes through the supported device helper."""
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        assert app.state is AppState.RECORDING
-
-        with patch("scarecrow.devices._switch_input_device_for_app") as mock_switch:
-            app._handle_context_menu("input_device:7")
-            await pilot.pause()
-        mock_switch.assert_called_once_with(app, 7)
-
-
-def _input_device_query(index=None):
-    """Return a stable device table containing the requested test microphone."""
-    if index is not None:
-        return {"name": "Test microphone", "max_input_channels": 1}
-    return [
-        *[{"name": "Output only", "max_input_channels": 0} for _ in range(7)],
-        {"name": "Test microphone", "max_input_channels": 1},
-    ]
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_context_menu_switch_rebuilds_on_selected_input_device(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """The deferred rebuild opens the recorder on the selected device."""
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-    replacement = _mock_recorder()
-    replacement_devices: list[int] = []
-    # The healthy fresh AEC becomes the STT mic source after the switch, so
-    # it needs the same inert drain surface as the capture mocks.
-    fresh_aec = _mock_sys_capture()
-    fresh_aec._handle = None
-
-    def recorder_factory(**kwargs):
-        replacement_devices.append(kwargs["device"])
-        return replacement
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app._factories = replace(
-            app._factories,
-            recorder_factory=recorder_factory,
-            aec_factory=lambda **_kwargs: fresh_aec,
-        )
-        app.notify = MagicMock()
-
-        with patch("sounddevice.query_devices", side_effect=_input_device_query):
-            app._handle_context_menu("input_device:7")
-            await pilot.pause(delay=0.3)
-
-        assert replacement_devices == [7]
-        assert app._capture_busy is False
-        app.notify.assert_called_once_with("Input switched: Test microphone", timeout=4)
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_context_menu_switch_failure_clears_busy_without_native_success_event(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """A failed deferred rebuild reaches the TUI error callback exactly once."""
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-    requested_devices: list[int] = []
-
-    def failing_recorder_factory(**kwargs):
-        requested_devices.append(kwargs["device"])
-        raise RuntimeError("new recorder failed")
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app._factories = replace(
-            app._factories,
-            recorder_factory=failing_recorder_factory,
-        )
-        app._runtime_owner.drain_events()
-
-        with patch("sounddevice.query_devices", side_effect=_input_device_query):
-            app._handle_context_menu("input_device:7")
-            await pilot.pause(delay=0.3)
-
-        assert requested_devices == [7]
-        assert app._capture_busy is False
-        assert app._status_is_error is True
-        assert "Failed to switch to Test microphone" in app._status_message
-        assert all(
-            event.payload.get("text") != "Input device switched"
-            for event in app._runtime_owner.drain_events()
-        )
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_context_menu_switch_aborts_if_recording_stops_before_rebuild_admission(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """A deferred switch must not admit a rebuild after recording has stopped."""
-    mock_sac.return_value = _mock_sys_capture()
-    mock_rec.return_value = _mock_recorder()
-    session = MagicMock()
-    mock_session.return_value = session
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-
-        with patch("sounddevice.query_devices", side_effect=_input_device_query):
-            app._handle_context_menu("input_device:7")
-            admitted_generation = app._runtime_owner.lifecycle.generation
-            app.state = AppState.IDLE
-            await pilot.pause()
-
-        assert app._capture_busy is False
-        assert app._runtime_owner.lifecycle.generation == admitted_generation
+async def test_handle_context_menu_dispatches_input_device():
+    async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
+        with patch("sounddevice.query_devices", side_effect=inventory):
+            response = command(owner, "switch_input", device_id=7)
+        assert response.ok and response.payload["result"]["device_id"] == 7
+        assert owner.audio_recorder._opened_device_id == 7
         assert any(
-            call.args[0].get("type") == "device_switch_gap"
-            and call.args[0].get("phase") == "end"
-            and call.args[0].get("outcome") == "aborted"
-            for call in session.append_event.call_args_list
+            e.get("type") == "input_device_changed" and e["device_id"] == 7
+            for e in persisted(owner)
         )
 
 
-async def test_rebuild_busy_rejection_on_loop_delivers_error_once() -> None:
-    """Busy admission reports through the loop without call_from_thread."""
-    from tests.helpers import _app
+async def test_context_menu_switch_rebuilds_on_selected_input_device():
+    async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
+        original = owner.audio_recorder
+        with patch("sounddevice.query_devices", side_effect=inventory):
+            assert command(owner, "switch_input", device_id=7).ok
+        assert owner.audio_recorder is not original
+        assert (
+            owner.audio_recorder._opened_device_id == 7 and original.is_durably_closed
+        )
+        successes = [
+            e
+            for e in owner._runtime.drain_events()
+            if e.name is EventName.TRANSCRIPT
+            and e.payload.get("source") == "event"
+            and e.payload.get("text") == "Input device switched"
+        ]
+        assert len(successes) == 1
 
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        blocker = threading.Event()
-        started = threading.Event()
 
-        def hold_lease(_token) -> None:
+async def test_context_menu_switch_failure_clears_busy_without_native_success_event():
+    async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
+        original = owner.audio_recorder
+        primary = RuntimeError("new recorder failed")
+        requested = []
+        factory = owner._factories.recorder_factory
+
+        def fail(**kwargs):
+            requested.append(kwargs["device"])
+            raise primary
+
+        owner._factories = replace(owner._factories, recorder_factory=fail)
+        owner._runtime.drain_events()
+        try:
+            with patch("sounddevice.query_devices", side_effect=inventory):
+                response = command(owner, "switch_input", device_id=7)
+            assert not response.ok and requested == [7]
+            assert owner._runtime.lifecycle.active is None
+            assert owner.audio_recorder is original
+            assert not any(
+                e.get("type") == "input_device_changed" for e in persisted(owner)
+            )
+            events = owner._runtime.drain_events()
+            assert response.error_code is RuntimeErrorCode.CAPTURE_FAILURE
+            assert response.error == str(primary)
+            assert all(e.payload.get("text") != "Input device switched" for e in events)
+        finally:
+            owner._factories = replace(owner._factories, recorder_factory=factory)
+
+
+async def test_context_menu_switch_aborts_if_recording_stops_before_rebuild_admission():
+    async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
+        recorder = owner.audio_recorder
+        assert command(owner, "stop").ok
+        with patch.object(
+            owner, "_input_switcher", wraps=owner._input_switcher
+        ) as prepare:
+            response = command(owner, "switch_input", device_id=7)
+            assert not response.ok
+            prepare.assert_not_called()
+        assert owner._runtime.lifecycle.active is None
+        assert recorder.is_durably_closed
+        assert not any(
+            e.get("type") == "input_device_changed" for e in persisted(owner)
+        )
+
+
+async def test_rebuild_busy_rejection_on_loop_delivers_error_once():
+    async with native_pipeline(with_runtime=True) as owner:
+        started, release = threading.Event(), threading.Event()
+
+        def hold(_token):
             started.set()
-            blocker.wait(timeout=1)
+            assert release.wait(2)
 
-        app._runtime_owner.dispatch_capture_operation(
-            OperationKind.COMMAND,
-            hold_lease,
-            operation_id="context-menu-busy-holder",
+        holder = owner._runtime.dispatch_capture_operation(
+            OperationKind.COMMAND, hold, operation_id="busy-holder"
         )
-        await pilot.pause(delay=0.1)
-        assert started.is_set()
+        assert started.wait(1)
+        outcomes = []
+        try:
+            rejected = owner._runtime.dispatch_capture_operation(
+                OperationKind.DEVICE_SWITCH,
+                lambda _token: pytest.fail("busy rebuild admitted"),
+                operation_id="busy-rebuild",
+                on_complete=outcomes.append,
+            )
+            assert not rejected.wait(1).ok
+            assert len(outcomes) == 1
+        finally:
+            release.set()
+            holder.wait(2)
+        assert len(outcomes) == 1
 
-        errors: list[Exception] = []
-        transaction = DeviceRebuildTransaction(
-            prepare=lambda: object(), label="context menu busy rejection"
-        )
-        _dispatch_rebuild_operation(
-            app,
-            OperationKind.DEVICE_SWITCH,
-            transaction,
-            lambda _prepared: None,
-            errors.append,
-            operation_id="context-menu-busy-rebuild",
-            label="context menu busy rejection",
-        )
-        assert len(errors) == 1
 
-        blocker.set()
-        await pilot.pause(delay=0.1)
-        assert len(errors) == 1
+@pytest.mark.parametrize("failure", ["false", "exception"])
+async def test_initial_mute_persistence_failure_prevents_recording_and_closes_sources(
+    failure,
+):
+    async with native_pipeline(
+        with_runtime=True, mic_muted=True, raw_only=True, start=False
+    ) as owner:
+        append = Session.append_event
+        primary = OSError("initial policy write failed")
+        seen = []
+
+        def failed(session, event):
+            if event.get("type") == "mute":
+                seen.append(
+                    (
+                        session,
+                        owner.audio_recorder,
+                        owner.audio_recorder._stream,
+                        owner.audio_recorder._stream.stop_count,
+                    )
+                )
+                if failure == "exception":
+                    raise primary
+                return False
+            return append(session, event)
+
+        with patch.object(Session, "append_event", failed):
+            response = command(owner, "start")
+        assert not response.ok and owner._runtime.state is not RuntimeState.RECORDING
+        assert len(seen) == 1
+        session, recorder, stream, stopped_before = seen[0]
+        assert recorder.is_durably_closed and recorder._writer_thread is None
+        assert stream.stop_count == stopped_before + 1 and stream.close_count == 1
+        assert not any(
+            e.name is EventName.STATUS and e.payload.get("message") == "Recording"
+            for e in owner._runtime.drain_events()
+        )
+        assert not session.active_marker_path.exists()
+        assert owner.session is None
+
+
+async def test_raw_only_input_switch_commits_real_recorder_and_persisted_identity():
+    async with native_pipeline(with_runtime=True, raw_only=True) as owner:
+        original = owner.audio_recorder
+        assert owner.aec_capture is None and owner.sys_capture is None
+        with patch("sounddevice.query_devices", side_effect=inventory):
+            response = command(owner, "switch_input", device_id=7)
+        assert response.ok and response.payload["result"]["device_id"] == 7
+        assert (
+            owner.audio_recorder is not original
+            and owner.audio_recorder._opened_device_id == 7
+        )
+        assert original.is_durably_closed and original._writer_thread is None
+        assert owner.aec_capture is None and owner.sys_capture is None
+        events = [
+            e for e in persisted(owner) if e.get("type") == "input_device_changed"
+        ]
+        assert len(events) == 1 and events[0]["device_id"] == 7
+
+
+async def test_full_graph_input_switch_refuses_missing_fresh_aec():
+    async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
+        original, old_aec, system = (
+            owner.audio_recorder,
+            owner.aec_capture,
+            owner.sys_capture,
+        )
+        constructor = owner._factories.recorder_factory
+        built = []
+
+        def track(**kwargs):
+            recorder = constructor(**kwargs)
+            built.append(recorder)
+            return recorder
+
+        owner._factories = replace(owner._factories, recorder_factory=track)
+        aec_factory = owner._aec_factory
+        owner._aec_factory = lambda **_kwargs: None
+        try:
+            with patch("sounddevice.query_devices", side_effect=inventory):
+                response = command(owner, "switch_input", device_id=7)
+            assert (
+                not response.ok and "Replacement AEC is unavailable" in response.error
+            )
+            assert owner.audio_recorder is original and owner.aec_capture is old_aec
+            assert owner.sys_capture is system
+            assert (
+                len(built) == 1
+                and built[0]._stream is None
+                and built[0]._sound_file is None
+                and built[0]._writer_thread is None
+                and not built[0]._output_path.exists()
+            )
+            assert not any(
+                e.get("type") == "input_device_changed" for e in persisted(owner)
+            )
+        finally:
+            owner._aec_factory = aec_factory
+            owner._factories = replace(owner._factories, recorder_factory=constructor)
+
+
+async def test_initial_mute_write_primary_survives_independent_source_close_failure():
+    async with native_pipeline(
+        with_runtime=True, mic_muted=True, raw_only=True, start=False
+    ) as owner:
+        append = Session.append_event
+        primary = OSError("initial mute write primary")
+        cleanup_error = OSError("hardware stop secondary")
+        retained = []
+
+        def fail(session, event):
+            if event.get("type") == "mute":
+                stream = owner.audio_recorder._stream
+                stop = stream.stop
+
+                def failed_stop():
+                    stop()
+                    raise cleanup_error
+
+                stream.stop = failed_stop
+                retained.append((session, owner.audio_recorder, stream))
+                raise primary
+            return append(session, event)
+
+        with patch.object(Session, "append_event", fail):
+            response = command(owner, "start")
+        session, recorder, stream = retained[0]
+        try:
+            assert not response.ok and owner._runtime.state is RuntimeState.ERROR
+            assert owner._terminal_error is primary
+            assert owner.session is session and owner.audio_recorder is recorder
+            assert owner._resource_graph.quarantined()
+            assert session.active_marker_path.exists()
+            assert recorder.is_durably_closed and recorder._writer_thread is None
+            assert stream.closed and stream.close_count == 1
+            assert any("hardware stop secondary" in note for note in primary.__notes__)
+            with pytest.raises(OSError) as replay:
+                owner.stop()
+            assert replay.value is primary and stream.close_count == 1
+            assert not any(
+                e.name is EventName.STATUS and e.payload.get("message") == "Recording"
+                for e in owner._runtime.drain_events()
+            )
+        finally:
+            # Dispose synthetic retained fixture bytes only after fail-closed proof;
+            # this does not retire/retry the failed native terminal owner.
+            session.finalize()

@@ -35,10 +35,10 @@ ONE buffer. Measured directly against ``.logs/aec-corpus``'s run-1
 contradicts the live pipeline's actual behavior and the whole reason mode
 (a) exists — Parakeet only hallucinates filler tokens on SHORT near-silence
 windows, and the live app never lets a backlog grow to 62s in the first
-place, because ``scarecrow.app.ScarecrowApp`` polls
+place, because ``HeadlessCaptureExecutor`` polls
 ``BatchCoordinator.poll_drain`` -> ``_soft_drain_mic`` every
-``Config.VAD_POLL_INTERVAL_MS`` (150ms default; see ``app.py``'s VAD poll
-timer and ``config.py:159``). Each live poll tick only ever sees whatever
+``Config.VAD_POLL_INTERVAL_MS`` (150ms default; see
+``scarecrow/capture_executor/rotation.py``'s poll worker). Each poll sees whatever
 accumulated since the last tick, so a quiet session gets drained in a
 stream of short (~1.3-1.5s) buffers, not one giant one.
 

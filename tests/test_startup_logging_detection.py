@@ -50,34 +50,29 @@ def test_detect_sys_audio_no_sys_files(tmp_path: Path) -> None:
 
 
 def _run_main_isolated(tmp_path: Path, argv: list[str]) -> None:
-    """Run scarecrow.__main__.main() with argv, HOME, and recordings root all
-    pointed at *tmp_path* so it never touches the real user environment.
+    """Run actual worker startup with test-owned paths and a synthetic server."""
+    from scarecrow.config import config
+    from scarecrow.native_bridge import supervisor
 
-    Everything downstream of the CLI/model layer is mocked; main() runs
-    until ``app.run()`` raises ``KeyboardInterrupt`` (simulating Ctrl+C),
-    then proceeds through its (also-mocked) cleanup path.
-    """
-    from scarecrow import __main__
-
-    fake_transcriber = MagicMock()
-    fake_transcriber.prepare.return_value = None
-    fake_transcriber.preload_batch_model.return_value = None
-    fake_app = MagicMock()
-    fake_app.run.side_effect = KeyboardInterrupt()
-    fake_app._discard_mode = False
-    fake_app._shutdown_summary = ""
-
+    fake_server = MagicMock()
+    fake_server.serve_forever.side_effect = KeyboardInterrupt()
     with (
-        patch("sys.argv", argv),
-        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
-        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
-        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
-        patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
-        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
+        patch.object(config, "DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
+        patch(
+            "scarecrow.native_bridge.logging_setup._bridge_log_path",
+            return_value=tmp_path / ".logs" / "scarecrow.log",
+        ),
+        patch.object(supervisor, "NativeBridgeServer", return_value=fake_server),
     ):
-        __main__.main()
+        supervisor.main(
+            [
+                "--worker",
+                "--socket",
+                str(tmp_path / "bridge.sock"),
+                *(["--debug"] if "--debug" in argv else []),
+            ]
+        )
+    fake_server.close.assert_called_once()
 
 
 def test_main_default_log_level_is_warning(tmp_path: Path) -> None:
@@ -92,7 +87,8 @@ def test_main_debug_flag_raises_log_level_to_debug(tmp_path: Path) -> None:
     argv = ["scarecrow", "--debug"]
     _run_main_isolated(tmp_path, argv)
     assert logging.getLogger().level == logging.DEBUG
-    assert "--debug" not in argv
+    # Native argparse consumes its input without mutating the caller list.
+    assert argv == ["scarecrow", "--debug"]
 
 
 def test_main_uses_rotating_file_handler_with_expected_config(tmp_path: Path) -> None:
@@ -137,7 +133,13 @@ def test_main_copies_legacy_debug_log_without_deleting_or_renaming_source(
     rotation = legacy.with_name("debug.log.1")
     rotation.write_text("older\n", encoding="utf-8")
 
-    _run_main_isolated(tmp_path, ["scarecrow"])
+    from scarecrow import __main__
+
+    with (
+        patch.object(__main__, "_project_root", return_value=tmp_path),
+        patch.object(__main__.Path, "home", return_value=tmp_path),
+    ):
+        assert __main__._prepare_debug_log() == tmp_path / ".logs" / "scarecrow.log"
 
     copied = tmp_path / ".logs" / "scarecrow.log"
     assert copied.exists()
@@ -164,7 +166,13 @@ def test_main_does_not_overwrite_existing_project_log_from_legacy(
     legacy.parent.mkdir(parents=True)
     legacy.write_text("should-not-replace\n", encoding="utf-8")
 
-    _run_main_isolated(tmp_path, ["scarecrow"])
+    from scarecrow import __main__
+
+    with (
+        patch.object(__main__, "_project_root", return_value=tmp_path),
+        patch.object(__main__.Path, "home", return_value=tmp_path),
+    ):
+        assert __main__._prepare_debug_log() == tmp_path / ".logs" / "scarecrow.log"
 
     contents = project_log.read_text(encoding="utf-8")
     assert "already-project-local" in contents
@@ -172,8 +180,18 @@ def test_main_does_not_overwrite_existing_project_log_from_legacy(
     assert legacy.read_text(encoding="utf-8") == "should-not-replace\n"
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"{}",
+        b'{"version":1,"embedding_model":"synthetic","thresholds":'
+        b'{"T_high":0.7,"T_low":0.55},"speakers":{}}',
+        b'{"version":99,"unsupported":"retained"}',
+    ],
+)
 def test_main_startup_chmods_recordings_root_and_library_file_only(
     tmp_path: Path,
+    raw: bytes,
 ) -> None:
     """The idempotent startup chmod must restrict the recordings root and
     the library file, WITHOUT recursing into historical per-session dirs —
@@ -187,7 +205,7 @@ def test_main_startup_chmods_recordings_root_and_library_file_only(
     recordings_dir.mkdir()
     os.chmod(recordings_dir, 0o755)
     library_path = recordings_dir / "known_speakers.json"
-    library_path.write_text("{}", encoding="utf-8")
+    library_path.write_bytes(raw)
     os.chmod(library_path, 0o644)
 
     # A historical session dir with loose permissions — proves the startup
@@ -196,22 +214,142 @@ def test_main_startup_chmods_recordings_root_and_library_file_only(
     old_session_dir.mkdir()
     os.chmod(old_session_dir, 0o755)
 
-    _run_main_isolated(tmp_path, ["scarecrow"])
+    from scarecrow.speaker_library import SpeakerLibrary
 
-    assert stat.S_IMODE(recordings_dir.stat().st_mode) == 0o700
+    before = library_path.stat()
+    _run_main_isolated(tmp_path, ["scarecrow"])
+    _run_main_isolated(tmp_path, ["scarecrow"])
+    assert library_path.read_bytes() == raw
+    after = library_path.stat()
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+    )
     assert stat.S_IMODE(library_path.stat().st_mode) == 0o600
-    # Untouched — no recursive walk over historical session directories.
+    assert stat.S_IMODE(recordings_dir.stat().st_mode) == 0o700
     assert stat.S_IMODE(old_session_dir.stat().st_mode) == 0o755
+    fresh = recordings_dir / "synthetic-library.json"
+    library = SpeakerLibrary.load(fresh)
+    library.save()
+    assert stat.S_IMODE(fresh.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("existing_root", [False, True])
+def test_native_startup_permissions_missing_paths_do_not_create(
+    tmp_path: Path, existing_root: bool
+):
+    root = tmp_path / "recordings"
+    if existing_root:
+        root.mkdir()
+    _run_main_isolated(tmp_path, ["scarecrow"])
+    assert root.exists() is existing_root
+    assert not (root / "known_speakers.json").exists()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "directory", "fifo"])
+def test_native_startup_refuses_nonregular_library_without_following(
+    tmp_path: Path, kind: str
+):
+    root = tmp_path / "recordings"
+    root.mkdir()
+    path = root / "known_speakers.json"
+    outside = tmp_path / "outside-library.json"
+    if kind == "symlink":
+        outside.write_bytes(b"retained synthetic outside bytes")
+        outside.chmod(0o644)
+        path.symlink_to(outside)
+    elif kind == "dangling":
+        path.symlink_to(outside)
+    elif kind == "directory":
+        path.mkdir()
+        path.chmod(0o755)
+        (path / "historical.json").write_bytes(b"unchanged")
+    else:
+        os.mkfifo(path, 0o644)
+        path.chmod(0o644)
+    before = path.lstat()
+    _run_main_isolated(tmp_path, ["scarecrow"])
+    after = path.lstat()
+    assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    if kind == "symlink":
+        assert outside.read_bytes() == b"retained synthetic outside bytes"
+        assert stat.S_IMODE(outside.stat().st_mode) == 0o644
+    elif kind == "dangling":
+        assert not outside.exists() and path.is_symlink()
+    elif kind == "directory":
+        assert (path / "historical.json").read_bytes() == b"unchanged"
+    assert (
+        "speaker library permissions"
+        in (tmp_path / ".logs" / "scarecrow.log").read_text()
+    )
+
+
+def test_native_startup_refuses_symlink_recordings_root(tmp_path: Path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.chmod(0o755)
+    library = outside / "known_speakers.json"
+    library.write_bytes(b"unsupported but retained")
+    library.chmod(0o644)
+    (tmp_path / "recordings").symlink_to(outside, target_is_directory=True)
+    _run_main_isolated(tmp_path, ["scarecrow"])
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o755
+    assert stat.S_IMODE(library.stat().st_mode) == 0o644
+    assert library.read_bytes() == b"unsupported but retained"
+    assert (
+        "recordings root permissions"
+        in (tmp_path / ".logs" / "scarecrow.log").read_text()
+    )
+
+
+@pytest.mark.parametrize("failure_target", ["root", "library"])
+def test_native_startup_permission_failure_visible_and_descriptors_closed(
+    tmp_path: Path, monkeypatch, failure_target: str
+):
+    from scarecrow.native_bridge import supervisor
+
+    root = tmp_path / "recordings"
+    root.mkdir()
+    root.chmod(0o755)
+    library = root / "known_speakers.json"
+    library.write_bytes(b"unsupported bytes retained through permission failure")
+    library.chmod(0o644)
+    descriptors = []
+    fchmod = os.fchmod
+
+    def restrict(fd, mode):
+        descriptors.append(fd)
+        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if directory == (failure_target == "root"):
+            raise PermissionError("synthetic permission failure")
+        fchmod(fd, mode)
+
+    monkeypatch.setattr(supervisor.os, "fchmod", restrict)
+    _run_main_isolated(tmp_path, ["scarecrow"])
+    assert (
+        library.read_bytes() == b"unsupported bytes retained through permission failure"
+    )
+    assert stat.S_IMODE(root.stat().st_mode) == (
+        0o755 if failure_target == "root" else 0o700
+    )
+    assert stat.S_IMODE(library.stat().st_mode) == (
+        0o644 if failure_target == "library" else 0o600
+    )
+    assert len(descriptors) == 2
+    for descriptor in descriptors:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+    assert "Could not restrict" in (tmp_path / ".logs" / "scarecrow.log").read_text()
 
 
 @pytest.mark.integration
 def test_transcriber_prepare_with_real_daemon() -> None:
-    """Preparation and preload must succeed against the real speech daemon.
+    """Legacy name: actual prepare/preload with a synthetic external daemon RPC.
 
-    This is the most realistic startup smoke test — it exercises the actual
-    daemon-client startup path that runs when the user launches `scarecrow`.
-    Daemon availability is a mandatory standing-gate requirement, so this
-    integration test intentionally has no local-model or hermetic fallback.
+    The shared client method sends the real warm-ping buffer and records its
+    completion. The RPC is synthetic; this does not qualify a live daemon.
     """
 
     from scarecrow.transcriber import Transcriber
@@ -219,7 +357,9 @@ def test_transcriber_prepare_with_real_daemon() -> None:
     t = Transcriber()
     t.prepare()
     assert t.is_ready
-
-    # The warm ping must reach the real daemon and preload its resident model.
-    t.preload_batch_model()
+    with patch("scarecrow.transcriber.client.stt_pcm", return_value="") as rpc:
+        t.preload_batch_model()
+    rpc.assert_called_once()
+    assert len(rpc.call_args.args[0]) == t._cfg.SAMPLE_RATE
+    assert t._warmed
     t.shutdown()

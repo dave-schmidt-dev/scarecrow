@@ -1,282 +1,374 @@
-"""
-main()'s startup orchestration: app cleanup hook, SIGTERM handler, mic-tap/AEC aggregate
-prebuild ordering and its failure warnings, preload_batch_model call.
-"""
+"""Native entrypoint termination and actual synthetic capture startup causality."""
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
+import select
+import signal
+import subprocess
+import sys
+import threading
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
-
-def test_main_finally_uses_app_cleanup_hook(tmp_path: Path) -> None:
-    """The entrypoint finally block must delegate shutdown to the app cleanup hook."""
-    from scarecrow import __main__
-
-    fake_transcriber = MagicMock()
-    fake_transcriber.prepare.return_value = None
-    fake_app = MagicMock()
-    fake_app.run.side_effect = KeyboardInterrupt()
-    fake_app._discard_mode = False
-    fake_app._shutdown_summary = ""
-
-    with (
-        # main() now chmods the recordings root/library + debug.log (Task
-        # 5.2) — isolate to tmp_path so this doesn't touch the real
-        # ~/recordings or <repo>/.logs on the machine running tests.
-        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
-        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
-        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
-        patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
-        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
-    ):
-        __main__.main()
-
-    fake_app.cleanup_after_exit.assert_called_once_with()
-    fake_app.post_exit_cleanup.assert_called_once_with()
+from tests import native_pipeline_harness as native
 
 
-def test_main_registers_sigterm_handler_that_triggers_cleanup(tmp_path: Path) -> None:
-    """SIGTERM (a plain `kill`, or a terminal window closing) must trigger the
-    same clean-shutdown path as Ctrl+C, not Python's default immediate-kill
-    disposition, which skips the `finally` block entirely.
+@pytest.fixture(autouse=True)
+def _owned_startup_recordings_root(tmp_path, monkeypatch):
+    """Every direct main call is restricted to test-owned recordings."""
+    from scarecrow.config import config
 
-    2026-08-02 incident: a live `scarecrow` process survived its terminal
-    window closing, got silently re-parented to launchd, and kept recording
-    for ~50 minutes with the WAV files never finalized -- root cause was
-    SIGTERM having no handler at all.
-    """
-    import signal
-
-    from scarecrow import __main__
-
-    fake_transcriber = MagicMock()
-    fake_transcriber.prepare.return_value = None
-    fake_app = MagicMock()
-    fake_app._discard_mode = False
-    fake_app._shutdown_summary = ""
-
-    captured_handlers = {}
-
-    def fake_signal(sig, handler):
-        captured_handlers[sig] = handler
-
-    def fake_run():
-        # Simulate an external `kill`/window-close arriving mid-run.
-        captured_handlers[signal.SIGTERM](signal.SIGTERM, None)
-
-    fake_app.run.side_effect = fake_run
-
-    with (
-        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
-        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
-        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
-        patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
-        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
-        patch(
-            "scarecrow.__main__.signal.signal", side_effect=fake_signal
-        ) as mock_signal,
-    ):
-        __main__.main()  # must not raise -- the handler's KeyboardInterrupt is caught
-
-    registered_signals = {call.args[0] for call in mock_signal.call_args_list}
-    assert signal.SIGTERM in registered_signals
-    if hasattr(signal, "SIGHUP"):
-        assert signal.SIGHUP in registered_signals
-
-    # The SIGTERM-triggered exit must go through the exact same cleanup path
-    # as a normal quit (same assertions as the KeyboardInterrupt test above).
-    fake_app.cleanup_after_exit.assert_called_once_with()
-    fake_app.post_exit_cleanup.assert_called_once_with()
+    monkeypatch.setattr(config, "DEFAULT_RECORDINGS_DIR", tmp_path / "recordings")
 
 
-def test_main_builds_mic_tap_aggregate_before_scarecrow_app(tmp_path: Path) -> None:
-    """The mic+tap aggregate (signal-level AEC) must be built and its
-    sounddevice index resolved BEFORE ScarecrowApp is constructed — i.e.
-    before any sounddevice stream can be opened.
+# This subprocess uses actual native source/owner/runtime/server. Only hardware
+# and neural RPC are synthetic through the already-qualified shared harness.
+_CHILD = r"""
+import asyncio, json, os, signal, sys, time
+from pathlib import Path
+from scarecrow.native_bridge import supervisor
+from scarecrow.native_bridge.server import NativeBridgeServer
+from tests.native_pipeline_harness import native_pipeline
+root = Path(sys.argv[2])
+from scarecrow.config import config
+config.DEFAULT_RECORDINGS_DIR = root
+signal.signal(signal.SIGINT, signal.default_int_handler)
+mode = sys.argv[3]
+supervisor._configure_bridge_logging = lambda **kwargs: None
+if sys.argv[1] == "parent":
+    supervisor._worker_command = lambda *args, **kwargs: [
+        sys.executable, __file__, "worker", str(root), mode]
+    if mode == "forced":
+        supervisor._WORKER_STOP_GRACE = 0.15
+    result = supervisor.main(["--socket", str(root / "bridge.sock")])
+    (root / "parent.json").write_text(json.dumps({"result": result}))
+    raise SystemExit(result)
+async def run():
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        raw, system, aec, session = (
+            owner.audio_recorder, owner.sys_capture, owner.aec_capture, owner.session)
+        close = system._sound_file.close
+        close_calls = 0
+        def closing():
+            nonlocal close_calls
+            close_calls += 1
+            (root / "closing").write_text("entered")
+            if mode == "delayed":
+                time.sleep(2.25)
+            if mode == "failed":
+                close()
+                raise OSError("synthetic close failure")
+            close()
+        system._sound_file.close = closing
+        if mode == "forced":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            print("READY", flush=True)
+            while True:
+                time.sleep(0.1)
+        runtime_shutdown = owner._runtime.shutdown
+        runtime_shutdown_calls = 0
+        def shutdown():
+            nonlocal runtime_shutdown_calls
+            runtime_shutdown_calls += 1
+            runtime_shutdown()
+        owner._runtime.shutdown = shutdown
+        server = NativeBridgeServer(root / "bridge.sock", runtime=owner._runtime)
+        supervisor.NativeBridgeServer = lambda *args, **kwargs: server
+        server_close = server.close
+        server_close_calls = 0
+        def closed():
+            nonlocal server_close_calls
+            server_close_calls += 1
+            server_close()
+        server.close = closed
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        start = server.start
+        ready = False
+        def started():
+            nonlocal ready
+            start()
+            if not ready:
+                ready = True
+                print("READY", flush=True)
+        server.start = started
+        result = supervisor.main(["--worker", "--socket", str(root / "bridge.sock")])
+        failure = owner._terminal_error
+        receipt = {
+            "result": result, "server_stopped": server.stopped,
+            "close_calls": close_calls, "server_close_calls": server_close_calls,
+            "runtime_shutdown_calls": runtime_shutdown_calls,
+            "socket_exists": server.socket_path.exists(),
+            "source_closed": bool(aec._terminal_outcome and aec._terminal_outcome.ok),
+            "system_closed": system.is_durably_closed,
+            "raw_closed": raw.is_durably_closed,
+            "retained": owner.sys_capture is system,
+            "failed": failure is not None,
+            "incomplete": system._incomplete_marker_path.exists(),
+            "active": (session.session_dir / ".active").exists(),
+            "postprocessing_pending": owner.post_processing_pending,
+        }
+        (root / "worker.json").write_text(json.dumps(receipt))
+asyncio.run(run())
+"""
 
-    Regression guard (2026-07-22 sys-audio-silence postmortem): building
-    this aggregate later, inside ScarecrowApp._start_recording (after the
-    raw mic + system-tap streams are already open), lets
-    create_mic_tap_aggregate's own PortAudio index-resolution reinit
-    silently kill those already-open streams with no error surfaced. This
-    asserts the ORDERING invariant via call-order tracking, not just that
-    the call happens somewhere.
-    """
-    from scarecrow import __main__
 
-    call_order: list[str] = []
-    sentinel_handle = object()
+@contextlib.contextmanager
+def _child(tmp_path, *, parent=False, mode="healthy"):
+    script = tmp_path / "driver.py"
+    script.write_text(_CHILD)
+    # The short Unix-socket path is needed on macOS; all bytes are synthetic.
+    import tempfile
 
-    def _fake_create_mic_tap(*args, **kwargs):
-        call_order.append("create_mic_tap_aggregate")
-        return sentinel_handle
+    with tempfile.TemporaryDirectory(prefix="sc-signal-") as directory:
+        root = Path(directory)
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                str(script),
+                "parent" if parent else "worker",
+                str(root),
+                mode,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            cwd=Path(__file__).resolve().parent.parent,
+            env={**os.environ, "PYTHONPATH": str(Path.cwd())},
+        )
+        try:
+            assert select.select([process.stdout], [], [], 8)[0], "no child readiness"
+            assert process.stdout.readline().strip() == "READY"
+            yield process, root
+        finally:
+            # Own the entire synthetic subprocess group, including a child
+            # left behind by a failing parent; never discover unrelated PIDs.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate(timeout=8)
 
-    fake_transcriber = MagicMock()
-    fake_transcriber.prepare.return_value = None
-    fake_transcriber.preload_batch_model.return_value = None
-    fake_app = MagicMock()
-    fake_app.run.side_effect = KeyboardInterrupt()
-    fake_app._discard_mode = False
-    fake_app._shutdown_summary = ""
 
-    def _fake_app_ctor(*args, **kwargs):
-        call_order.append("ScarecrowApp")
-        return fake_app
+def test_main_finally_uses_app_cleanup_hook(tmp_path):
+    """Legacy hook name: native main/server closes real sources on Ctrl+C."""
+    with _child(tmp_path) as (process, root):
+        process.send_signal(signal.SIGINT)
+        _, stderr = process.communicate(timeout=8)
+        assert process.returncode == 0, stderr
+        result = json.loads((root / "worker.json").read_text())
+        assert result["source_closed"] and result["system_closed"]
+        assert result["raw_closed"] and result["server_stopped"]
+        assert result["close_calls"] == result["runtime_shutdown_calls"] == 1
+        assert result["server_close_calls"] == 2  # Idempotent loop + main finally.
+        assert not result["socket_exists"]
+        assert result["active"] and result["postprocessing_pending"]
 
-    with (
-        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
-        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch(
-            "scarecrow.capture_factories.aggregate_factory",
-            side_effect=_fake_create_mic_tap,
-        ) as mock_create_tap,
-        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
-        patch("scarecrow.app.ScarecrowApp", side_effect=_fake_app_ctor) as mock_app_cls,
-        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
-    ):
-        __main__.main()
 
-    mock_create_tap.assert_called_once_with(mic_uid="BuiltInMicrophoneDevice")
-    assert call_order == ["create_mic_tap_aggregate", "ScarecrowApp"], (
-        "mic+tap aggregate must be fully built before ScarecrowApp is "
-        f"constructed, got order: {call_order}"
+@pytest.mark.parametrize("termination", [signal.SIGTERM, signal.SIGHUP])
+def test_main_registers_sigterm_handler_that_triggers_cleanup(tmp_path, termination):
+    with _child(tmp_path) as (process, root):
+        process.send_signal(termination)
+        _, stderr = process.communicate(timeout=8)
+        assert process.returncode == 0, stderr
+        result = json.loads((root / "worker.json").read_text())
+        assert result["source_closed"] and result["system_closed"]
+        assert result["raw_closed"] and not result["incomplete"]
+        assert result["close_calls"] == result["runtime_shutdown_calls"] == 1
+        assert result["server_close_calls"] == 2  # Idempotent loop + main finally.
+        assert not result["socket_exists"]
+        assert result["active"] and result["postprocessing_pending"]
+
+
+async def test_main_builds_mic_tap_aggregate_before_scarecrow_app(monkeypatch):
+    """Native ordering is allocation before InputStream construction, not app."""
+    order = []
+    replace, constructor = native.replace, native.SyntheticInputStream.__init__
+
+    def allocated(*args, **kwargs):
+        handle = replace(*args, **kwargs)
+        order.append(("aggregate", handle))
+        return handle
+
+    def opened(stream, **kwargs):
+        assert order and order[0][0] == "aggregate"
+        order.append(("input", stream))
+        constructor(stream, **kwargs)
+
+    monkeypatch.setattr(native, "replace", allocated)
+    monkeypatch.setattr(native.SyntheticInputStream, "__init__", opened)
+    async with native.native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        assert [name for name, _ in order] == ["aggregate", "input", "input"]
+        assert owner.aec_capture._handle is order[0][1]
+        assert owner.sys_capture._writer_thread.is_alive()
+
+
+async def test_main_warns_when_sys_audio_creation_fails():
+    from scarecrow.capture_lifecycle import OperationKind
+
+    async with native.native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        owner.stop()
+        owner.reset_terminal_latch_for_new_session()
+        events = []
+        owner._runtime.bind_event_sink(events.append)
+        with patch.object(owner, "_aggregate_factory", return_value=None):
+            outcome = owner._runtime.dispatch_capture_operation(
+                OperationKind.START, lambda token: owner.start({})
+            ).wait(3)
+        assert outcome.ok
+        assert owner.sys_capture is None and owner._far_sink_holder.target is None
+        assert any("System audio unavailable" in str(event.payload) for event in events)
+        assert owner.audio_recorder.is_recording
+
+
+async def test_main_no_sys_audio_still_prebuilds_aec_aggregate_without_sys_warning():
+    from scarecrow.audio_tap import MicTapHandle
+
+    handle = MicTapHandle(
+        1,
+        "synthetic",
+        2,
+        "synthetic-aggregate",
+        "synthetic",
+        3,
+        "synthetic-mic",
+        1,
+        1,
+        48000,
     )
-    _, kwargs = mock_app_cls.call_args
-    assert kwargs["mic_tap_handle"] is sentinel_handle
+    from scarecrow.capture_lifecycle import OperationKind
+
+    async with native.native_pipeline(
+        sys_audio=False, with_runtime=True, preset_handle=handle, start=False
+    ) as owner:
+        events = []
+        owner._runtime.bind_event_sink(events.append)
+        outcome = owner._runtime.dispatch_capture_operation(
+            OperationKind.START, lambda token: owner.start({})
+        ).wait(3)
+        assert outcome.ok
+        assert owner.aec_capture._handle is handle
+        assert owner.sys_capture is None
+        assert owner.audio_recorder.is_recording
+        assert not any(
+            "System audio unavailable" in str(event.payload) for event in events
+        )
 
 
-def test_main_warns_when_sys_audio_creation_fails(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """P2·2.3 / plan item 9: create_mic_tap_aggregate() returning None (e.g. because
-    _find_sounddevice_index() hit a PortAudio reinit failure) must now
-    surface a user-visible warning on the startup banner, not just a
-    file-only log.warning(). Regression guard for the silent-degradation
-    gap: before this fix, sys audio silently fell back to mic-only with no
-    signal on stdout/stderr at all — the "System audio: Process Tap" line
-    was simply omitted from the banner.
-    """
-    from scarecrow import __main__
-
-    fake_transcriber = MagicMock()
-    fake_transcriber.prepare.return_value = None
-    fake_transcriber.preload_batch_model.return_value = None
-    fake_app = MagicMock()
-    fake_app.run.side_effect = KeyboardInterrupt()
-    fake_app._discard_mode = False
-    fake_app._shutdown_summary = ""
-
-    with (
-        patch("sys.argv", ["scarecrow"]),
-        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
-        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
-        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
-        patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
-        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
-    ):
-        __main__.main()
-
-    captured = capsys.readouterr()
-    assert "System audio: unavailable" in captured.err
+async def test_native_missing_mic_tap_retains_unqualified_raw_capture():
+    """Retired banner disposition: prove unqualified raw-only missing-handle state."""
+    async with native.native_pipeline(
+        sys_audio=False, with_runtime=True, prepare_aggregate=False
+    ) as owner:
+        assert owner.audio_recorder.is_recording and owner.sys_capture is None
+        assert owner._system_capture_mode == "legacy_unqualified"
+        # No fabricated success: this hardware fixture has no aggregate.
+        assert owner.aec_capture._handle is None
+        assert owner.aec_capture._stream is None
+        assert owner._stt_source() is owner.audio_recorder
 
 
-def test_main_no_sys_audio_still_prebuilds_aec_aggregate_without_sys_warning(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """--no-sys-audio disables archival output, but AEC still uses the
-    pre-created mic+tap aggregate and must not emit a sys-output warning."""
-    from scarecrow import __main__
+def test_main_calls_preload_batch_model():
+    """Retired startup sequencing; retained shared method sends actual warm ping."""
+    from scarecrow.transcriber import Transcriber
 
-    fake_transcriber = MagicMock()
-    fake_transcriber.prepare.return_value = None
-    fake_transcriber.preload_batch_model.return_value = None
-    fake_app = MagicMock()
-    fake_app.run.side_effect = KeyboardInterrupt()
-    fake_app._discard_mode = False
-    fake_app._shutdown_summary = ""
-
-    with (
-        patch("sys.argv", ["scarecrow", "--no-sys-audio"]),
-        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
-        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.capture_factories.aggregate_factory") as mock_create_tap,
-        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
-        patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
-        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
-    ):
-        __main__.main()
-
-        mock_create_tap.assert_called_once_with(mic_uid="BuiltInMicrophoneDevice")
-    captured = capsys.readouterr()
-    assert "System audio: unavailable" not in captured.err
+    transcriber = Transcriber()
+    transcriber.prepare()
+    with patch("scarecrow.transcriber.client.stt_pcm", return_value="") as rpc:
+        transcriber.preload_batch_model()
+    rpc.assert_called_once()
+    assert len(rpc.call_args.args[0]) == transcriber._cfg.SAMPLE_RATE
+    assert transcriber._warmed
+    transcriber.shutdown()
 
 
-def test_main_warns_when_mic_tap_creation_fails(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """P2·2.3 / plan item 9: create_mic_tap_aggregate() returning None (the
-    same _find_sounddevice_index() failure mode as the sys-tap case above)
-    must also surface a user-visible startup warning, distinct from the sys
-    audio one, since AEC remains active and retries the aggregate build
-    mid-session, but loses the safer pre-build path.
-    """
-    from scarecrow import __main__
-
-    fake_transcriber = MagicMock()
-    fake_transcriber.prepare.return_value = None
-    fake_transcriber.preload_batch_model.return_value = None
-    fake_app = MagicMock()
-    fake_app.run.side_effect = KeyboardInterrupt()
-    fake_app._discard_mode = False
-    fake_app._shutdown_summary = ""
-
-    with (
-        patch("sys.argv", ["scarecrow"]),
-        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
-        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
-        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
-        patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
-        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
-    ):
-        __main__.main()
-
-    captured = capsys.readouterr()
-    assert "Signal-level AEC: mic+tap pre-build unavailable" in captured.err
+def test_supervisor_allows_actual_close_beyond_two_seconds(tmp_path):
+    with _child(tmp_path, parent=True, mode="delayed") as (process, root):
+        process.send_signal(signal.SIGINT)
+        _, stderr = process.communicate(timeout=8)
+        assert process.returncode == 0, stderr
+        assert (root / "closing").exists()
+        assert (root / "worker.json").exists(), "parent killed admitted source close"
+        result = json.loads((root / "worker.json").read_text())
+        assert result["source_closed"] and result["system_closed"]
+        assert result["raw_closed"] and not result["incomplete"]
+        assert not result["socket_exists"]
+        assert result["active"] and result["postprocessing_pending"]
+        assert json.loads((root / "parent.json").read_text())["result"] == 0
 
 
-def test_main_calls_preload_batch_model(tmp_path: Path) -> None:
-    """main() must call transcriber.preload_batch_model() during startup."""
-    from scarecrow import __main__
+def test_signal_failed_close_retains_evidence_without_zero_exit_durability(tmp_path):
+    with _child(tmp_path, mode="failed") as (process, root):
+        process.send_signal(signal.SIGTERM)
+        _, stderr = process.communicate(timeout=8)
+        result = json.loads((root / "worker.json").read_text())
+        # Runtime's existing contract logs capture failure and still shuts transport.
+        assert process.returncode == 0 and result["server_stopped"]
+        assert "capture teardown failed" in stderr
+        assert result["failed"] and result["retained"] and not result["system_closed"]
+        assert result["incomplete"] and result["active"]
+        assert result["source_closed"] and result["raw_closed"]
 
-    fake_transcriber = MagicMock()
-    fake_transcriber.prepare.return_value = None
-    fake_transcriber.preload_batch_model.return_value = None
-    fake_app = MagicMock()
-    fake_app.run.side_effect = KeyboardInterrupt()
-    fake_app._shutdown_summary = ""
 
-    with (
-        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
-        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
-        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
-        patch("scarecrow.app.ScarecrowApp", return_value=fake_app),
-        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
-    ):
-        __main__.main()
+def test_supervisor_forced_kill_is_bounded_and_visible(tmp_path):
+    with _child(tmp_path, parent=True, mode="forced") as (process, root):
+        process.send_signal(signal.SIGINT)
+        _, stderr = process.communicate(timeout=8)
+        assert process.returncode == 0
+        assert "forcing worker termination" in stderr
+        assert not (root / "worker.json").exists()
+        assert (root / "parent.json").exists()
 
-    fake_transcriber.preload_batch_model.assert_called_once()
+
+def test_main_restores_handlers_and_preserves_primary_cleanup_failure(monkeypatch):
+    from scarecrow.native_bridge import supervisor
+
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    error = RuntimeError("primary synthetic cleanup failure")
+
+    class Server:
+        def serve_forever(self):
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+        def close(self):
+            # Repeated terminal signal must not interrupt primary cleanup.
+            signal.getsignal(signal.SIGHUP)(signal.SIGHUP, None)
+            raise error
+
+    monkeypatch.setattr(supervisor, "NativeBridgeServer", lambda *a, **k: Server())
+    monkeypatch.setattr(supervisor, "_configure_bridge_logging", lambda **k: None)
+    with pytest.raises(RuntimeError) as caught:
+        supervisor.main(["--worker"])
+    assert caught.value is error
+    assert all(signal.getsignal(sig) is handler for sig, handler in before.items())
+
+
+def test_main_non_main_thread_does_not_change_handlers(monkeypatch):
+    from scarecrow.native_bridge import supervisor
+
+    class Server:
+        def serve_forever(self):
+            return
+
+        def close(self):
+            return
+
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    monkeypatch.setattr(supervisor, "NativeBridgeServer", lambda *a, **k: Server())
+    monkeypatch.setattr(supervisor, "_configure_bridge_logging", lambda **k: None)
+    results, errors = [], []
+
+    def run():
+        try:
+            results.append(supervisor.main(["--worker"]))
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(2)
+    assert not thread.is_alive() and not errors and results == [0]
+    assert all(signal.getsignal(sig) is handler for sig, handler in before.items())

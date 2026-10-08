@@ -106,16 +106,16 @@ def _replay_clip_through_gate(clip_path: Path, cfg, coordinator) -> None:
 
     ``feed_next_interval()`` then ``coordinator.poll_drain(mic, None,
     elapsed)`` per tick -- exactly the loop
-    ``scarecrow.app.ScarecrowApp``'s VAD poll timer runs against
-    ``BatchCoordinator.poll_drain`` in the live app -- until the clip is
+    ``scarecrow.capture_executor.HeadlessCaptureExecutor``'s poll worker runs
+    against ``BatchCoordinator.poll_drain`` -- until the clip is
     exhausted, plus one extra ``poll_drain`` after the last feed (catches a
     silence boundary that had just barely not qualified yet, mirroring
     ``CorpusReplayMic.iter_drained_buffers``'s own post-loop
     ``drain_to_silence()`` attempt).
 
-    The end-of-session tail uses the real ``BatchCoordinator.flush_final``
-    path. Its bindings observer records accepted work even though the worker
-    itself remains asynchronous.
+    The clip tail uses the shared maintenance ``BatchCoordinator.flush_final``
+    path, not native owner shutdown or its typed terminal proof. Its bindings
+    observer records accepted work even though the worker remains asynchronous.
     """
     mic = CorpusReplayMic(clip_path, cfg=cfg)
 
@@ -133,7 +133,7 @@ def _replay_clip_through_gate(clip_path: Path, cfg, coordinator) -> None:
 # ``_replay_clip_with_injected_drain`` can treat every tick uniformly). Each
 # entry is ``(coordinator, mic, sys_cap, elapsed) -> None``, calling only
 # PUBLIC ``BatchCoordinator`` methods -- ``boundary_drain(..., check_busy=...)``
-# is the real dispatcher ``scarecrow.app`` call sites use for both
+# is the shared dispatcher native capture call sites use for both
 # ``_boundary_drain_unconditional``/``_boundary_drain_checked``, so this table
 # goes through it rather than the private methods directly.
 _DRAIN_DISPATCH: dict[str, Callable[..., None]] = {

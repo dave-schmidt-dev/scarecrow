@@ -169,6 +169,8 @@ async def native_pipeline(
     recordings_dir=None,
     session_name="synthetic",
     start=True,
+    raw_only=False,
+    aggregate_uid_prefix="synthetic-aggregate-",
 ):
     """Start/stop real native resources and remove all synthetic session bytes."""
     streams = []
@@ -226,7 +228,7 @@ async def native_pipeline(
             tap_id=serial * 2 - 1,
             aggregate_id=serial * 2,
             tap_uuid=f"synthetic-tap-{serial}",
-            aggregate_uid=f"synthetic-aggregate-{serial}",
+            aggregate_uid=f"{aggregate_uid_prefix}{serial}",
         )
         allocations.append(allocated)
         return allocated
@@ -271,11 +273,21 @@ async def native_pipeline(
             patch("livekit.rtc.AudioProcessingModule", SyntheticAPM),
             patch("scarecrow.transcriber.client.stt_pcm", side_effect=neural_rpc),
         ):
+            factory_options = {}
+            if raw_only:
+                from scarecrow.capture_factories import CaptureFactories
+
+                factory_options["factories"] = replace(
+                    CaptureFactories.defaults(),
+                    aggregate_factory=lambda: None,
+                    aec_factory=lambda **_kwargs: None,
+                )
             owner = HeadlessCaptureExecutor(
                 cfg=cfg,
                 sys_audio=sys_audio,
                 mic_muted=mic_muted,
                 mic_tap_handle=preset_handle,
+                **factory_options,
             )
             primary_error = None
             try:

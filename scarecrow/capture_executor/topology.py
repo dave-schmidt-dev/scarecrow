@@ -163,6 +163,13 @@ class TopologyMixin:
                 self._aec_capture,
             )
             holder = self._far_sink_holder
+            raw_only = (
+                old_aec is None
+                and old_sys is None
+                and self._mic_tap_handle is None
+                and holder is None
+                and not self._sys_audio
+            )
             boundary = self._system_boundary
             cfg = self._default_cfg()
             batch = self._batch
@@ -253,17 +260,18 @@ class TopologyMixin:
                 boundary.quiesce("topology_refresh", deadline=token.deadline)
             inputs_closed = True
             self._assert_hardware_open_admitted(token)
-            try:
-                fresh["handle"] = self._aggregate_factory()
-            except PartialTapAllocationError as error:
-                self._topology_retain(
-                    token, error.allocation, "partial-allocation", error
-                )
-                self._topology_retain(token, error, "partial-error", error)
-                raise
-            self._assert_hardware_open_admitted(token, resource=fresh["handle"])
-            if fresh["handle"] is None:
-                raise RuntimeError("topology aggregate creation failed")
+            if not raw_only:
+                try:
+                    fresh["handle"] = self._aggregate_factory()
+                except PartialTapAllocationError as error:
+                    self._topology_retain(
+                        token, error.allocation, "partial-allocation", error
+                    )
+                    self._topology_retain(token, error, "partial-error", error)
+                    raise
+                self._assert_hardware_open_admitted(token, resource=fresh["handle"])
+                if fresh["handle"] is None:
+                    raise RuntimeError("topology aggregate creation failed")
             import sounddevice as sd
 
             device_id = (
@@ -308,13 +316,14 @@ class TopologyMixin:
                 self._start_controlled_source(fresh["sys"], "sys")
                 if holder is not None:
                     holder.target = fresh["sys"].ingest_frames
-            self._assert_hardware_open_admitted(token)
-            fresh["aec"] = self._make_aec(fresh["handle"])
-            handle_transferred = fresh["aec"] is not None
-            self._assert_hardware_open_admitted(token, resource=fresh["aec"])
-            if fresh["aec"] is None:
-                raise RuntimeError("topology AEC construction failed")
-            self._start_controlled_source(fresh["aec"], "aec")
+            if not raw_only:
+                self._assert_hardware_open_admitted(token)
+                fresh["aec"] = self._make_aec(fresh["handle"])
+                handle_transferred = fresh["aec"] is not None
+                self._assert_hardware_open_admitted(token, resource=fresh["aec"])
+                if fresh["aec"] is None:
+                    raise RuntimeError("topology AEC construction failed")
+                self._start_controlled_source(fresh["aec"], "aec")
             self._start_controlled_source(fresh["mic"], "mic")
             return PreparedDeviceResources(
                 fresh["mic"],
@@ -345,8 +354,9 @@ class TopologyMixin:
                 self._aggregate_sample_rate = result.topology
                 self._segment = next_segment
                 transaction.commit()
-                self._aec_policy.note_fresh_capture()
-                self._stamp_aec_started("topology_refresh")
+                if result.aec_capture is not None:
+                    self._aec_policy.note_fresh_capture()
+                    self._stamp_aec_started("topology_refresh")
                 self._reset_liveness()
                 self._sync_resource_projection(state=ResourceState.LIVE)
                 live = devices.snapshot_device_topology() or topology

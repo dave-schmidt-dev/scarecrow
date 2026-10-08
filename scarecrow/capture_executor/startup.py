@@ -76,10 +76,32 @@ class StartupMixin:
                 if transferred:
                     self._mic_tap_handle = None
                 self._assert_hardware_open_admitted(resource=self._aec_capture)
-                CaptureControlsMixin._start_controlled_source(
-                    self, self._aec_capture, "aec"
-                )
+                if self._aec_capture is not None:
+                    CaptureControlsMixin._start_controlled_source(
+                        self, self._aec_capture, "aec"
+                    )
                 self._batch = self._build_batch()
+                self._assert_hardware_open_admitted()
+                initial_mutes = [
+                    source
+                    for source in ("mic", "sys")
+                    if getattr(self, f"_{source}_muted")
+                ]
+                for source in initial_mutes:
+                    if (
+                        self._session.append_event(
+                            {
+                                "type": "mute",
+                                "source": source,
+                                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                "elapsed": 0,
+                            }
+                        )
+                        is not True
+                    ):
+                        raise RuntimeError("Initial mute policy could not be persisted")
+                if initial_mutes:
+                    self._session.force_flush()
                 self._assert_hardware_open_admitted()
             except Exception as error:
                 self._cleanup_failed_start(error, handle, transferred)

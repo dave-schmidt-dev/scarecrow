@@ -1,315 +1,175 @@
-"""InfoBar rendering and widget configuration tests."""
+"""Native state/status telemetry; Textual containers and status chips retire.
+
+Grid/palette, countdown chip/tick, glyphs and terminal widths have no native
+presentation counterpart. Busy warnings retain visibility without inventing a
+native daemon-busy counter. Session bytes and recording meters remain real.
+"""
 
 from __future__ import annotations
 
-import threading
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-import pytest
-from textual.containers import VerticalScroll
+import numpy as np
 
 from scarecrow import config
-from scarecrow.app import BATCH_INTERVAL_SECONDS, AppState, InfoBar, ScarecrowApp
-from scarecrow.config import Config
-from tests.helpers import _app, _mock_recorder
+from scarecrow.native_runtime import EventName, RuntimeState
+from scarecrow.shutdown import _format_elapsed
+from scarecrow.transcriber import client
+from tests.native_pipeline_harness import (
+    _bounded_wait,
+    inject_sys_burst,
+    native_pipeline,
+)
+from tests.test_app import command
 
-# ---------------------------------------------------------------------------
-# 1. Grid scroll and overlay are present in two-column layout
-# ---------------------------------------------------------------------------
+
+def meter(owner):
+    owner.poll()
+    events = [e for e in owner._runtime.drain_events() if e.name is EventName.METER]
+    assert events
+    return events[-1]
 
 
-@patch("scarecrow.capture_factories.app_recorder_factory")
-async def test_mounting_app_never_writes_to_real_recordings(mock_recorder) -> None:
-    """Regression: mounting the app must not create a session in ~/recordings.
+def busy_tick(owner):
+    owner.audio_recorder._stream.feed(np.full((48000, 1), 5000, np.int16))
+    assert command(owner, "flush").ok
+    _bounded_wait(
+        lambda: all(f.done() for f in owner._batch.snapshot.pending_futures),
+        "Busy tick completion",
+    )
+    owner.poll()
+    return owner._runtime.drain_events()
 
-    ``on_mount`` auto-starts recording once preflight passes, which builds a
-    real ``Session`` under ``config.config.DEFAULT_RECORDINGS_DIR``. Before the
-    conftest redirect fixture, that resolved to the user's real ~/recordings
-    under the ``env -i`` suite runner, leaking abandoned session dirs. The
-    recorder is mocked (no hardware) but ``Session`` stays real so this asserts
-    the session lands inside the throwaway temp root, never the user's home.
-    """
-    mock_recorder.return_value = _mock_recorder()
+
+async def test_mounting_app_never_writes_to_real_recordings(tmp_path):
+    from pathlib import Path
+
     real = (Path.home() / "recordings").resolve()
-
-    # The autouse guard must have steered the singleton away from ~/recordings.
     assert config.config.DEFAULT_RECORDINGS_DIR.resolve() != real
+    async with native_pipeline(with_runtime=True, recordings_dir=tmp_path) as owner:
+        directory = owner.session.session_dir.resolve()
+        assert real not in directory.parents
+        assert tmp_path.resolve() in directory.parents
+        assert owner.session.active_marker_path.exists()
 
-    async with _app(with_transcriber=True).run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause(delay=0.1)
-        assert app._runtime_capture.resource_view.session is not None, (
-            "on_mount auto-started a session"
+
+async def test_info_bar_renders_idle_state():
+    async with native_pipeline(with_runtime=True, start=False) as owner:
+        response = command(owner, "status")
+        assert response.ok and response.state is RuntimeState.IDLE
+        assert owner.elapsed == owner.word_count == 0
+        assert _format_elapsed(owner.elapsed) == "00:00:00"
+
+
+async def test_info_bar_renders_word_count():
+    async with native_pipeline(with_runtime=True, raw_only=True) as owner:
+        owner._on_batch_transcript(
+            " ".join(["word"] * 42), source="mic", batch_elapsed=0
         )
-        session_dir = app._runtime_capture.resource_view.session.session_dir.resolve()
-        assert real not in session_dir.parents
-        assert config.config.DEFAULT_RECORDINGS_DIR.resolve() in session_dir.parents
+        event = meter(owner)
+        assert owner.word_count == event.payload["word_count"] == 42
 
 
-async def test_grid_scroll_and_overlay_present() -> None:
-    """The two-column layout must yield #grid-scroll and #overlay containers."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        grid_scroll = app.query_one("#grid-scroll", VerticalScroll)
-        overlay = app.query_one("#overlay", VerticalScroll)
-        assert grid_scroll is not None
-        assert overlay is not None
+async def test_info_bar_renders_elapsed_time():
+    async with native_pipeline(with_runtime=True, raw_only=True) as owner:
+        owner._started_at -= 3661
+        event = meter(owner)
+        assert _format_elapsed(int(event.payload["elapsed"])) == "01:01:01"
 
 
-# ---------------------------------------------------------------------------
-# 4. Command palette is disabled
-# ---------------------------------------------------------------------------
+async def test_info_bar_renders_recording_state_label():
+    async with native_pipeline(with_runtime=True) as owner:
+        assert owner._runtime.state is RuntimeState.RECORDING
+        assert any(
+            e.name is EventName.STATE and e.state is RuntimeState.RECORDING
+            for e in owner._runtime.drain_events()
+        )
 
 
-def test_enable_command_palette_is_false() -> None:
-    """ENABLE_COMMAND_PALETTE must be False on ScarecrowApp."""
-    assert ScarecrowApp.ENABLE_COMMAND_PALETTE is False
+async def test_info_bar_renders_paused_state_label():
+    async with native_pipeline(with_runtime=True) as owner:
+        assert command(owner, "pause").ok
+        assert owner._runtime.state is RuntimeState.PAUSED
+        assert any(
+            e.name is EventName.STATE and e.state is RuntimeState.PAUSED
+            for e in owner._runtime.drain_events()
+        )
 
 
-# ---------------------------------------------------------------------------
-# 5. InfoBar shows word count, elapsed time, state, batch countdown
-# ---------------------------------------------------------------------------
+async def test_info_bar_peak_level_renders():
+    async with native_pipeline(with_runtime=True, raw_only=True) as owner:
+        owner.audio_recorder._stream.feed(np.full((4800, 1), 16384, np.int16))
+        event = meter(owner)
+        assert event.payload["mic"] == 0.5
+        assert owner.audio_recorder.has_received_callback
 
 
-def test_info_bar_renders_idle_state() -> None:
-    """InfoBar in IDLE renders the state label and time."""
-    bar = InfoBar()
-    bar._reactive_state = AppState.IDLE
-    bar._reactive_elapsed = 0
-    bar._reactive_word_count = 0
-    bar._reactive_batch_countdown = BATCH_INTERVAL_SECONDS
-
-    text = bar.render().plain
-    assert "IDLE" in text
-    assert "00:00:00" in text
-    assert "0" in text  # word count
-    assert "words" in text
+async def test_info_bar_hides_busy_indicator_by_default():
+    async with native_pipeline(with_runtime=True, raw_only=True) as owner:
+        assert not any(
+            e.name is EventName.WARNING
+            and ("busy" in str(e.payload).lower() or "queued" in str(e.payload).lower())
+            for e in owner._runtime.drain_events()
+        )
+        assert owner._transcriber.consecutive_failures == 0
 
 
-def test_info_bar_renders_word_count() -> None:
-    """InfoBar must display the current word count."""
-    bar = InfoBar()
-    bar._reactive_state = AppState.RECORDING
-    bar._reactive_elapsed = 0
-    bar._reactive_word_count = 42
-    bar._reactive_batch_countdown = BATCH_INTERVAL_SECONDS
-    bar._reactive_peak_level = 0.0
-
-    text = bar.render().plain
-    assert "42" in text
-    assert "words" in text
-
-
-def test_info_bar_renders_elapsed_time() -> None:
-    """InfoBar must format elapsed seconds as HH:MM:SS."""
-    bar = InfoBar()
-    bar._reactive_state = AppState.IDLE
-    bar._reactive_elapsed = 3661  # 1h 1m 1s
-    bar._reactive_word_count = 0
-    bar._reactive_batch_countdown = BATCH_INTERVAL_SECONDS
-
-    text = bar.render().plain
-    assert "01:01:01" in text
+async def test_info_bar_shows_busy_indicator_after_skip():
+    async with native_pipeline(with_runtime=True, raw_only=True) as owner:
+        owner._runtime.drain_events()
+        warnings = []
+        with patch(
+            "scarecrow.transcriber.client.stt_pcm",
+            side_effect=client.Busy("synthetic busy"),
+        ):
+            for _ in range(3):
+                warnings.extend(
+                    e
+                    for e in busy_tick(owner)
+                    if e.name is EventName.WARNING and "queued" in str(e.payload)
+                )
+        assert len(warnings) == 3
+        assert owner._transcriber.consecutive_failures == 0
 
 
-def test_info_bar_renders_batch_countdown_when_recording() -> None:
-    """InfoBar shows the batch countdown as a distinct status chip."""
-    bar = InfoBar()
-    bar._reactive_state = AppState.RECORDING
-    bar._reactive_elapsed = 0
-    bar._reactive_word_count = 0
-    bar._reactive_batch_countdown = 17
-    bar._reactive_peak_level = 0.0
-
-    text = bar.render().plain
-    assert "[buf 17s]" in text
-
-
-def test_info_bar_hides_batch_countdown_when_idle() -> None:
-    """InfoBar must NOT show batch countdown when not recording."""
-    bar = InfoBar()
-    bar._reactive_state = AppState.IDLE
-    bar._reactive_elapsed = 0
-    bar._reactive_word_count = 0
-    bar._reactive_batch_countdown = 17
-
-    text = bar.render().plain
-    assert "batch" not in text
+async def test_daemon_busy_tick_is_visible_in_info_bar():
+    async with native_pipeline(with_runtime=True, raw_only=True) as owner:
+        owner._runtime.drain_events()
+        with patch(
+            "scarecrow.transcriber.client.stt_pcm",
+            side_effect=client.Busy("synthetic busy"),
+        ):
+            events = busy_tick(owner)
+        assert any(
+            e.name is EventName.WARNING and "mic transcription queued" in str(e.payload)
+            for e in events
+        )
+        assert owner._transcriber.consecutive_failures == 0
 
 
-async def test_tick_does_not_decrement_batch_countdown() -> None:
-    """_tick must not decrement _batch_countdown — only the VAD poll sets it.
-
-    Regression: BUG-20260328-buffer-time-jitter. The 1-second tick was
-    decrementing the countdown independently, fighting the VAD poll and
-    causing visible jitter in the buffer time display.
-    """
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app._batch_countdown = 10
-        app._recording_start_time = None
-        app._runtime_capture.update_resources(mic=None)
-        app._tick()
-        assert app._batch_countdown == 10
-
-
-def test_info_bar_renders_recording_state_label() -> None:
-    """InfoBar in RECORDING state must show 'REC' label."""
-    bar = InfoBar()
-    bar._reactive_state = AppState.RECORDING
-    bar._reactive_elapsed = 0
-    bar._reactive_word_count = 0
-    bar._reactive_batch_countdown = BATCH_INTERVAL_SECONDS
-    bar._reactive_peak_level = 0.0
-
-    text = bar.render().plain
-    assert "REC" in text
-
-
-def test_info_bar_renders_paused_state_label() -> None:
-    """InfoBar in PAUSED state must show 'PAUSED' label."""
-    bar = InfoBar()
-    bar._reactive_state = AppState.PAUSED
-    bar._reactive_elapsed = 0
-    bar._reactive_word_count = 0
-    bar._reactive_batch_countdown = BATCH_INTERVAL_SECONDS
-
-    text = bar.render().plain
-    assert "PAUSED" in text
-
-
-def test_info_bar_peak_level_renders() -> None:
-    """InfoBar in RECORDING state must render an audio level bar character."""
-    bar = InfoBar()
-    bar._reactive_state = AppState.RECORDING
-    bar._reactive_elapsed = 0
-    bar._reactive_word_count = 0
-    bar._reactive_batch_countdown = BATCH_INTERVAL_SECONDS
-    bar._reactive_peak_level = 0.5
-
-    text = bar.render().plain
-    bars = "▁▂▃▄▅▆▇█"
-    assert any(ch in text for ch in bars)
-
-
-# ---------------------------------------------------------------------------
-# M1: daemon Busy skip counter (INV-6) — visible only once a skip has happened,
-# so the default (no backpressure) bar stays unchanged.
-# ---------------------------------------------------------------------------
-
-
-def test_info_bar_hides_busy_indicator_by_default() -> None:
-    """No daemon Busy skip has happened — the bar renders no busy marker."""
-    bar = InfoBar()
-    bar._reactive_state = AppState.IDLE
-    bar._reactive_elapsed = 0
-    bar._reactive_word_count = 0
-    bar._reactive_batch_countdown = BATCH_INTERVAL_SECONDS
-
-    text = bar.render().plain
-    assert "busy" not in text
-
-
-def test_info_bar_shows_busy_indicator_after_skip() -> None:
-    """A recorded daemon Busy skip renders a visible counter chip."""
-    bar = InfoBar()
-    bar._reactive_state = AppState.IDLE
-    bar._reactive_elapsed = 0
-    bar._reactive_word_count = 0
-    bar._reactive_batch_countdown = BATCH_INTERVAL_SECONDS
-    bar._reactive_daemon_busy_count = 3
-
-    text = bar.render().plain
-    assert "[daemon busy x3]" in text
-
-
-@pytest.mark.parametrize("terminal_width", (60, 120))
-async def test_info_bar_status_chips_render_at_narrow_and_wide_widths(
-    terminal_width: int,
-) -> None:
-    """Both transient recorder signals remain visible in responsive layouts."""
-    app = ScarecrowApp(cfg=Config())
-    async with app.run_test(size=(terminal_width, 24)) as pilot:
-        bar = app.query_one(InfoBar)
-        bar.state = AppState.RECORDING
-        bar.batch_countdown = 17
-        bar.daemon_busy_count = 3
-        await pilot.pause()
-
-        text = bar.render().plain
-        assert "[buf 17s]" in text
-        assert "[daemon busy x3]" in text
-
-
-async def test_daemon_busy_tick_is_visible_in_info_bar() -> None:
-    """A daemon Busy skip must reach the InfoBar as a visible counter (INV-6).
-
-    Busy is intentionally not a failure (PM-3 tick-skip), but it must not be
-    silently invisible either. This drives the skip through the same
-    call_from_thread marshaling as _on_batch_result/_on_transcriber_error
-    (INV-3) and asserts the render — not a grep.
-    """
-    async with _app(with_transcriber=True).run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause(delay=0.1)
-        bar = app.query_one(InfoBar)
-        assert bar.daemon_busy_count == 0
-        assert "busy" not in bar.render().plain
-
-        thread = threading.Thread(target=app._on_daemon_busy, args=("mic",))
-        thread.start()
-        await pilot.pause(delay=0.1)
-        thread.join(timeout=1)
-
-        assert bar.daemon_busy_count == 1
-        assert "busy" in bar.render().plain
-
-
-# ---------------------------------------------------------------------------
-# Task 1.3(d): _sync_info_bar wiring — drive app state THROUGH the method
-# ---------------------------------------------------------------------------
-
-
-async def test_sync_info_bar_wires_app_state_through_method() -> None:
-    """_sync_info_bar must be the wiring point from app state to InfoBar
-    reactives.
-
-    The render tests above set InfoBar reactives directly, bypassing
-    _sync_info_bar entirely. This test instead sets APP state and calls
-    _sync_info_bar() itself, then asserts the InfoBar reflects it — so a
-    regression that drops or misroutes a field inside _sync_info_bar fails
-    here even though the render-level tests above would still pass.
-    """
-    async with _app(with_transcriber=True).run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause(delay=0.1)
-
-        bar = app.query_one(InfoBar)
-
-        app._reactive_state = AppState.RECORDING
-        app._elapsed = 321
-        app._word_count = 55
-        app._batch_countdown = 9
-        app._status_message = "wired"
-        app._status_is_error = True
-        app._mic_muted = True
-        app._sys_muted = True
-        app._daemon_busy_count = 6
-        app._runtime_capture.update_resources(mic=MagicMock(peak_level=0.42))
-        app._runtime_capture.update_resources(system=MagicMock(rms_level=0.24))
-
-        app._sync_info_bar()
-
-        assert bar.state is AppState.RECORDING
-        assert bar.elapsed == 321
-        assert bar.word_count == 55
-        assert bar.batch_countdown == 9
-        assert bar.status_message == "wired"
-        assert bar.status_is_error is True
-        assert bar.peak_level == 0.42
-        assert bar.sys_peak_level == 0.24
-        assert bar.has_sys_audio is True
-        assert bar.mic_muted is True
-        assert bar.sys_muted is True
-        assert bar.daemon_busy_count == 6
+async def test_sync_info_bar_wires_app_state_through_method():
+    async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
+        owner._started_at -= 321
+        owner._on_batch_transcript(
+            " ".join(["word"] * 55), source="mic", batch_elapsed=0
+        )
+        owner.audio_recorder._stream.feed(np.full((4800, 1), 13763, np.int16))
+        inject_sys_burst(owner, amplitude=7864, loud_chunks=1, silent_chunks=0)
+        event = meter(owner)
+        assert event.state is RuntimeState.RECORDING
+        assert (
+            int(event.payload["elapsed"]) == 321 and event.payload["word_count"] == 55
+        )
+        assert (
+            0.41 < event.payload["mic"] < 0.43 and 0.23 < event.payload["system"] < 0.25
+        )
+        assert command(owner, "mute", source="mic", muted=True).ok
+        assert command(owner, "mute", source="sys", muted=True).ok
+        snapshot = owner.capture_controls_snapshot()
+        assert snapshot["mute"]["mic"]["applied"] is True
+        assert snapshot["mute"]["sys"]["applied"] is True
+        owner._runtime_status("wired", error=True)
+        assert any(
+            e.name is EventName.ERROR and e.payload["message"] == "wired"
+            for e in owner._runtime.drain_events()
+        )

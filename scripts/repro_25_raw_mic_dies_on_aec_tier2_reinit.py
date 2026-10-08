@@ -7,8 +7,8 @@ Opt-in, human-run, hardware-touching diagnostic. NOT part of the pytest gate
 
 Why this exists (#25)
 ---------------------
-``ScarecrowApp._stt_mic_source`` (app.py, NOTE ~2280) records the open #25
-mystery: after the AEC recovery gives up, STT correctly routes to the raw
+The historical #25 legacy-TUI incident recorded this mystery: after AEC
+recovery gives up, STT correctly routes to the raw
 ``AudioRecorder`` -- yet the mic produced ZERO frames for the REST of the
 session. Suspect: the raw recorder's own stream was already dead once "the
 shared VPIO aggregate failed."
@@ -18,7 +18,7 @@ low-level PRIMITIVE on bare ``sd.InputStream``s: a PortAudio
 ``sd._terminate()/_initialize()`` re-init silently kills every other open
 stream in the process (callback just stops; no exception, no status). This
 script builds on that with the #25-SPECIFIC picture: it stands up the REAL
-production capture objects the way ``__main__``/``_start_recording`` do -- a
+shared capture primitives in explicit coexistence order -- a
 real raw ``AudioRecorder`` bare-mic stream AND a real ``EchoCancelledCapture``
 mic+tap aggregate stream, coexisting -- then drives each AEC-recovery
 operation in turn and measures whether the RAW mic keeps delivering:
@@ -49,9 +49,10 @@ script proves a real latent hazard, but #25's real open question is whether it
 still occurs on current code AT ALL -- needs a FRESH ``--debug`` capture.
 
 Also still open: this forces the tier-2 reinit DIRECTLY and does NOT prove which
-production path would fire it in a field sequence. Leading unproven trigger
-hypothesis (for the hazard, not #25): a BT/topology switch ->
-``_sync_audio_devices_if_stale`` -> ``_build_fresh_aec`` -> tier-2 rebuild. The
+native production path would fire it in a field sequence. Native AEC recovery
+transfers the existing handle instead of creating an aggregate while raw capture
+is open. Topology refresh owns its admitted close/rebuild transaction; this
+diagnostic deliberately forces a fresh aggregate outside that transaction. The
 reinit is PortAudio-cache-state dependent (fires only on a cache-miss UID).
 
 Diagnostic, not a test: never asserts or raises on the outcome. A non-repro on
@@ -109,12 +110,12 @@ def main() -> None:
             f"mic_channels={handle.mic_channels} tap_channels={handle.tap_channels}"
         )
 
-        # --- production order: raw AudioRecorder stream first (app.py:2140).
+        # --- Explicit shared-primitive coexistence: raw InputStream first.
         print("\nstarting raw AudioRecorder (bare mic InputStream)...")
         rec = AudioRecorder(_SCRATCH / "repro_25_raw_mic.wav")
         rec.start()
 
-        # --- then the AEC aggregate stream (app.py:2196, preset handle path).
+        # --- Then the AEC aggregate stream, using its actual preset-handle path.
         print("starting EchoCancelledCapture (mic+tap aggregate stream)...")
         aec = EchoCancelledCapture(cfg=cfg, mic_tap_handle=handle)
         aec.start()

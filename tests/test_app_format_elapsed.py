@@ -9,7 +9,7 @@ tests/test_app_vad_events.py for coverage of the call sites themselves.
 
 from __future__ import annotations
 
-from scarecrow.app import _format_elapsed
+from scarecrow.shutdown import _format_elapsed
 
 
 def test_format_elapsed_zero() -> None:

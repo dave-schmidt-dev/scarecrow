@@ -65,8 +65,9 @@ class _HeadlessSession:
     def audio_sys_path_for_segment(self, segment) -> object:
         return self.session_dir / f"audio_sys_seg{segment}.wav"
 
-    def append_event(self, event) -> None:
+    def append_event(self, event) -> bool:
         self.events.append(event)
+        return True
 
     def set_pending_name(self, name) -> None:
         self.pending_name = name

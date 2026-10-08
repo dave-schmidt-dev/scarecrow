@@ -276,9 +276,35 @@ class HeadlessCaptureExecutor(
     def _runtime_status(
         self, message: str, *, warning: bool = False, error: bool = False
     ) -> None:
+        if warning:
+            self._append_timeline_event("warning", text=message)
         runtime = self._runtime
         if runtime is not None:
             runtime.emit_status(message, warning=warning, error=error)
+
+    def _append_timeline_event(self, kind: str, *, text: str | None = None) -> None:
+        """Persist recording timeline facts without changing physical outcomes."""
+        with self._lock:
+            session = self._session
+            if (
+                not self._recording
+                or session is None
+                or self._terminal_done
+                or self._terminal_error is not None
+            ):
+                return
+            event = {"type": kind, **self._event_provenance("native")}
+            if text is not None:
+                event["text"] = text
+        try:
+            if session.append_event(event) is False:
+                raise OSError(f"{kind} timeline persistence failed")
+        except Exception as error:
+            message = f"Could not persist {kind} timeline event: {error}"
+            log.error(message, exc_info=True)
+            if self._runtime is not None:
+                with contextlib.suppress(Exception):
+                    self._runtime.emit_status(message, error=True)
 
     def _default_cfg(self):
         if self._cfg is None:
@@ -386,6 +412,7 @@ class HeadlessCaptureExecutor(
                 )
                 self._pause_drain_thread = thread
                 thread.start()
+        self._append_timeline_event("pause")
         self._runtime_status("Paused")
         # Emit zero meters promptly for both sources: the recorders are now
         # paused and will not produce new audio, so any non-zero peak_level
@@ -440,6 +467,7 @@ class HeadlessCaptureExecutor(
                 self._assert_hardware_open_admitted(resource=resource)
         with self._lock:
             self._last_divider_elapsed = -self._default_cfg().DIVIDER_INTERVAL
+        self._append_timeline_event("resume")
         self._runtime_status("Recording")
         return None
 

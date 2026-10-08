@@ -225,24 +225,77 @@ def test_actual_cli_and_finalized_consumer_preserve_originals(producer):
     assert len(backend.calls) == 2
 
 
-def test_actual_tui_post_exit_consumer_preserves_originals(producer):
-    from scarecrow.app.exit_flow import ExitFlowMixin
+async def test_actual_tui_post_exit_consumer_preserves_originals(producer):
+    """Native post-session worker replaces the planned-retired TUI exit driver."""
+    from unittest.mock import patch
 
-    session, backend = producer
-    summarizer.summarize_session(session.session_dir)
-    before = original_hashes(session)
-    app = ExitFlowMixin()
-    app._completed_session = session
-    app._current_segment = 1
-    app._sys_audio_enabled = False
-    app._skip_summary = False
-    app._cfg = SimpleNamespace(OBSIDIAN_VAULT_DIR=None)
-    app.post_exit_cleanup()
-    assert (
-        app._summary_path.is_file() and app._summary_path.parent != session.session_dir
+    from scarecrow.native_runtime import CommandName, RuntimeCommand
+    from tests._native_runtime_support import _MIC_AMPLITUDE
+    from tests.native_pipeline_harness import (
+        inject_mic_burst,
+        is_transcript,
+        wait_for_event,
     )
-    assert original_hashes(session) == before and session.released == 1
-    assert len(backend.calls) == 2
+    from tests.native_pipeline_harness import (
+        native_pipeline as actual_pipeline,
+    )
+
+    _, backend = producer
+    async with actual_pipeline(with_runtime=True) as owner:
+        session, runtime = owner.session, owner._runtime
+        inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+        assert await wait_for_event(owner, is_transcript("mic")) is not None
+        assert runtime.dispatch(RuntimeCommand(CommandName.STOP, "stop")).ok
+        assert session._finalized and session.active_marker_path.exists()
+        summarizer.summarize_session(session.session_dir)
+        before = original_hashes(session)
+        assert deliberate_legacy_default(
+            session, selection=runtime.component_selection_snapshot()
+        )
+        completed, event, workers = [], threading.Event(), []
+        generate = backend.generate
+
+        def observed_generate(*args):
+            workers.append(threading.current_thread())
+            return generate(*args)
+
+        def finished(*args, **kwargs):
+            completed.append((args, kwargs))
+            event.set()
+
+        with (
+            patch.object(runtime, "request_decision", side_effect=decision),
+            patch.object(backend, "generate", side_effect=observed_generate),
+            patch.object(
+                session, "release_active_marker", wraps=session.release_active_marker
+            ) as release,
+        ):
+            try:
+                assert owner.begin_postprocessing(finished)
+                assert event.wait(5.0)
+                assert completed[0][0] == (True, None)
+                checkpoint = json.loads(
+                    (session.session_dir / ".native-pipeline.json").read_text()
+                )
+                summary_path = session.session_dir / checkpoint["summary_path"]
+                assert (
+                    summary_path.is_file()
+                    and summary_path.parent != session.session_dir
+                )
+                assert checkpoint["provenance"] == "unknown-legacy"
+                assert original_hashes(session) == before
+                release.assert_called_once_with()
+                assert not session.active_marker_path.exists()
+                assert not owner.post_processing_pending
+                assert len(backend.calls) == 2
+                assert any(
+                    str(summary_path) in str(e.payload) for e in runtime.drain_events()
+                )
+                assert not (session.session_dir / "summary_versions").exists()
+            finally:
+                for worker in set(workers):
+                    worker.join(timeout=2.0)
+                    assert not worker.is_alive()
 
 
 @pytest.mark.parametrize("selected", ["empty", "invalidated", "unqualified"])

@@ -7,7 +7,7 @@ accumulation).
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -30,26 +30,42 @@ def test_transcriber_can_be_instantiated() -> None:
     assert not t.is_ready
 
 
-def test_main_handles_preload_batch_model_failure(tmp_path: Path) -> None:
-    """main() must handle preload_batch_model() failures with a clean exit."""
-    from scarecrow import __main__
+def test_main_handles_preload_batch_model_failure() -> None:
+    """Shared warm-ping fails visibly; retired CLI exit sequencing is disposed."""
+    from scarecrow.transcriber import Transcriber, client
 
-    fake_transcriber = MagicMock()
-    fake_transcriber.prepare.return_value = None
-    fake_transcriber.preload_batch_model.side_effect = RuntimeError("MLX OOM")
-
+    transcriber = Transcriber()
+    transcriber.prepare()
+    error = client.DaemonUnavailable("synthetic unavailable daemon")
     with (
-        patch("scarecrow.config.DEFAULT_RECORDINGS_DIR", tmp_path / "recordings"),
-        patch("scarecrow.__main__.Path.home", return_value=tmp_path),
-        patch("scarecrow.__main__._project_root", return_value=tmp_path),
-        patch("scarecrow.capture_factories.aggregate_factory", return_value=None),
-        patch("scarecrow.transcriber.Transcriber", return_value=fake_transcriber),
-        patch("scarecrow.__main__._wait_for_enter_or_timeout"),
-        pytest.raises(SystemExit) as exc_info,
+        patch("scarecrow.transcriber.client.stt_pcm", side_effect=error) as rpc,
+        pytest.raises(RuntimeError, match="speech daemon is not running") as caught,
     ):
-        __main__.main()
+        transcriber.preload_batch_model()
+    rpc.assert_called_once()
+    assert caught.value.__cause__ is error
+    assert not transcriber._warmed
+    transcriber.shutdown()
+    assert not transcriber.is_ready
 
-    assert exc_info.value.code == 1
+
+async def test_native_ensure_transcriber_prepares_once_without_eager_warm_ping():
+    """Native admission uses shared prepare; passive startup adds no warm RPC."""
+    from scarecrow.transcriber import Transcriber
+    from tests.native_pipeline_harness import native_pipeline
+
+    async with native_pipeline() as owner:
+        transcriber = Transcriber()
+        owner._transcriber = transcriber
+        with (
+            patch.object(transcriber, "prepare", wraps=transcriber.prepare) as prepare,
+            patch("scarecrow.transcriber.client.stt_pcm") as rpc,
+        ):
+            assert owner._ensure_transcriber() is transcriber
+            assert owner._ensure_transcriber() is transcriber
+        prepare.assert_called_once()
+        rpc.assert_not_called()
+        assert transcriber.is_ready and not transcriber._warmed
 
 
 def test_reprocess_review_loop_accepts_immediately(tmp_path: Path) -> None:
