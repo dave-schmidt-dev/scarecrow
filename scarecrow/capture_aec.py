@@ -29,6 +29,14 @@ log = logging.getLogger(__name__)
 class AECReplacementError(RuntimeError):
     """A replacement could not become a live AEC capture."""
 
+    def __init__(self, message, *, mic_tap_handle=None, capture=None):
+        super().__init__(message)
+        self.mic_tap_handle = mic_tap_handle
+        self.capture = capture
+
+
+_UNSET_HANDLE = object()
+
 
 @dataclass(frozen=True, slots=True)
 class PreparedAECReplacement:
@@ -61,27 +69,45 @@ def prepare_aec_replacement(
     build: Callable[[object], object],
     *,
     mic_muted: bool = False,
+    mic_tap_handle: object = _UNSET_HANDLE,
+    deadline: float | None = None,
+    admission: Callable[[object | None], None] | None = None,
+    retain_on_failure: bool = False,
 ) -> PreparedAECReplacement | None:
     """Transfer the existing tap handle into one fresh, started AEC.
 
     ``None`` is a deliberate degraded result when no old capture or handle is
     available.  It never creates a second aggregate as a fallback.
     """
-    if old_aec is None:
+    if mic_tap_handle is _UNSET_HANDLE and old_aec is None:
         log.warning("AEC replacement has no old capture/aggregate")
         return None
-    try:
-        handle = old_aec.detach_mic_tap_handle()
-    except Exception:
-        with contextlib.suppress(Exception):
-            old_aec.stop()
-        raise
+    if mic_tap_handle is _UNSET_HANDLE:
+        try:
+            from scarecrow.aec_capture import EchoCancelledCapture
+
+            if isinstance(old_aec, EchoCancelledCapture):
+                handle = old_aec.detach_mic_tap_handle(deadline=deadline)
+            else:
+                handle = old_aec.detach_mic_tap_handle()
+        except Exception:
+            if not retain_on_failure:
+                with contextlib.suppress(Exception):
+                    old_aec.stop()
+            raise
+    else:
+        handle = mic_tap_handle
     if handle is None:
         log.warning("AEC replacement has no aggregate handle")
         return None
     try:
         fresh = build(handle)
-    except Exception:
+    except Exception as error:
+        if retain_on_failure:
+            raise AECReplacementError(
+                "AEC replacement build failed",
+                mic_tap_handle=handle,
+            ) from error
         # The handle has already left the old object.  Give the old adapter a
         # chance to close any remaining stream state before the failed handoff
         # is reported; never leave a detached aggregate owner behind.
@@ -89,12 +115,26 @@ def prepare_aec_replacement(
             old_aec.stop()
         raise
     try:
+        if admission is not None:
+            admission(fresh)
         fresh.start()
+        if admission is not None:
+            admission(fresh)
         if not bool(getattr(fresh, "is_alive", False)):
             raise AECReplacementError("AEC replacement did not open a live stream")
         if mic_muted:
+            if admission is not None:
+                admission(fresh)
             fresh.pause(mic=True, far=False)
-    except Exception:
+            if admission is not None:
+                admission(fresh)
+    except Exception as error:
+        if retain_on_failure:
+            raise AECReplacementError(
+                "AEC replacement start failed",
+                mic_tap_handle=handle,
+                capture=fresh,
+            ) from error
         with contextlib.suppress(Exception):
             fresh.stop()
         raise

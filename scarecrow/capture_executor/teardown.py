@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import threading
 import time
 from pathlib import Path
+
+from scarecrow.aec_capture import EchoCancelledCapture
+from scarecrow.aec_capture.components import AECTerminalError
+from scarecrow.sys_audio import SystemAudioCapture
+from scarecrow.system_audio_terminal import SystemAudioTerminalError
 
 from .primitives import log
 
@@ -42,27 +48,135 @@ class TeardownMixin:
         if error is not None and current:
             self._runtime_status(f"Pause transcript drain failed: {error}", error=True)
 
-    def _join_pause_drain_locked(self) -> None:
-        """Join the active pause boundary with capture-operation ownership held."""
+    def _terminal_deadline(self) -> float:
+        token = self.current_operation_token
+        if token is None:
+            return time.monotonic() + 4.0
+        deadline = float(token.deadline)
+        if not math.isfinite(deadline):
+            raise RuntimeError("capture terminal operation has no finite deadline")
+        return deadline
+
+    def _retain_terminal_failure(self, error: Exception, *, close_raw=False) -> None:
+        """Retain exact dependent resources with current operation provenance."""
+        raw = self._audio_recorder
+        if close_raw and raw is not None:
+            try:
+                raw.stop()
+                if getattr(raw, "is_durably_closed", None) is False:
+                    error.add_note("Independent raw archive remains incomplete")
+            except Exception as secondary:
+                error.add_note(f"Independent raw close failed: {secondary!r}")
+        token = self.current_operation_token
+        operation_id = getattr(token, "operation_id", "direct-terminal")
+        generation = getattr(token, "generation", self._capture_generation)
+        for name in (
+            "_aec_capture",
+            "_far_sink_holder",
+            "_system_boundary",
+            "_sys_capture",
+            "_audio_recorder",
+            "_poll_thread",
+            "_pause_drain_thread",
+            "_batch",
+            "_session",
+        ):
+            resource = getattr(self, name, None)
+            if resource is not None:
+                self.quarantine_resource(
+                    f"{operation_id}:{generation}:{name}",
+                    operation_id=operation_id,
+                    generation=generation,
+                    resource=resource,
+                    reason=str(error),
+                )
+        self._sync_resource_projection(state="quarantined")
+        self._runtime_status(f"Capture terminal close failed: {error}", error=True)
+
+    def _join_pause_drain_locked(self, deadline: float | None = None) -> None:
+        """Join within the owner budget, retaining a live boundary on timeout."""
+        deadline = self._terminal_deadline() if deadline is None else deadline
         with self._lock:
             thread = self._pause_drain_thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join()
+        if thread is not None:
+            if thread is not threading.current_thread():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                error = RuntimeError("pause transcript drain remains in flight")
+                self._retain_terminal_failure(error)
+                raise error
         with self._lock:
             if self._pause_drain_thread is thread:
                 self._pause_drain_thread = None
 
-    def _teardown_sources(self) -> None:
-        boundary = getattr(self, "_system_boundary", None)
-        if boundary is not None:
-            boundary.quiesce("terminal")
-        if self._far_sink_holder is not None:
-            self._far_sink_holder.target = None
-        for resource in (self._aec_capture, self._sys_capture, self._audio_recorder):
-            stop = getattr(resource, "stop", None)
-            if callable(stop):
-                with contextlib.suppress(Exception):
-                    stop()
+    def _join_terminal_workers(self, deadline: float) -> None:
+        thread = self._poll_thread
+        if thread is not None:
+            if thread is not threading.current_thread():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                error = RuntimeError("capture poll remains in flight")
+                self._retain_terminal_failure(error)
+                raise error
+        self._join_pause_drain_locked(deadline)
+
+    def _teardown_sources(self, deadline: float | None = None) -> None:
+        """Prove AEC termination before retiring its dependent far sink."""
+        deadline = self._terminal_deadline() if deadline is None else deadline
+        source = self._aec_capture
+        try:
+            if isinstance(source, EchoCancelledCapture):
+                outcome = source.stop(deadline=deadline)
+                if not outcome.ok:
+                    raise AECTerminalError(outcome)
+            elif source is not None:
+                # Explicit legacy injected-source seam; never retry TypeError.
+                source.stop()
+        except Exception as error:
+            self._retain_terminal_failure(error, close_raw=True)
+            raise
+        system = self._sys_capture
+        try:
+            if isinstance(system, SystemAudioCapture):
+                system.stop(deadline=deadline)
+                outcome = system.terminal_outcome
+                if outcome is None:
+                    raise RuntimeError(
+                        "system archive close is unproven: missing source proof"
+                    )
+                if (
+                    not outcome.ok
+                    or not outcome.file_closed
+                    or not outcome.archive_complete
+                ):
+                    raise SystemAudioTerminalError(outcome)
+            elif system is not None:
+                # Explicit legacy injected-source seam; never retry TypeError.
+                system.stop()
+                if getattr(system, "is_durably_closed", None) is False:
+                    raise RuntimeError("system archive close is unproven")
+        except Exception as error:
+            self._retain_terminal_failure(error, close_raw=True)
+            raise
+        raw = self._audio_recorder
+        stop = getattr(raw, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+                if getattr(raw, "is_durably_closed", None) is False:
+                    raise RuntimeError("raw archive close is unproven")
+            except Exception as error:
+                self._retain_terminal_failure(error)
+                raise
+        try:
+            boundary = getattr(self, "_system_boundary", None)
+            if boundary is not None:
+                boundary.quiesce("terminal", deadline=deadline)
+            if self._far_sink_holder is not None:
+                self._far_sink_holder.target = None
+        except Exception as error:
+            self._retain_terminal_failure(error)
+            raise
         self._aec_capture = None
         self._sys_capture = None
         self._audio_recorder = None
@@ -84,13 +198,9 @@ class TeardownMixin:
             self._paused = False
             self._elapsed = elapsed
             self._stop_event.set()
-        thread = self._poll_thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=2.0)
-        # The lifecycle coordinator admits terminal work.  This state lock
-        # only protects the executor's committed graph.
-        self._join_pause_drain_locked()
-        return self._stop_locked(session, batch, mic, system, elapsed)
+        deadline = self._terminal_deadline()
+        self._join_terminal_workers(deadline)
+        return self._stop_locked(session, batch, mic, system, elapsed, deadline)
 
     def _register_session_address(self, session) -> None:
         """Bind the session's stable recording id to its directory address."""
@@ -129,8 +239,11 @@ class TeardownMixin:
         if receipt.status not in ("renamed", "unchanged"):
             log.warning("Rename handoff %s: %s", receipt.status, receipt.detail)
 
-    def _stop_locked(self, session, batch, mic, system, elapsed: int) -> object:
+    def _stop_locked(
+        self, session, batch, mic, system, elapsed: int, deadline=None
+    ) -> object:
         """Finish stop() with the capture operation lock held."""
+        self._teardown_sources(deadline)
         flush_error: Exception | None = None
         if batch is not None:
             try:
@@ -143,7 +256,6 @@ class TeardownMixin:
                 )
             with contextlib.suppress(Exception):
                 batch.shutdown(wait=True)
-        self._teardown_sources()
         transcriber = self._transcriber
         if transcriber is not None:
             with contextlib.suppress(Exception):
@@ -192,11 +304,9 @@ class TeardownMixin:
             session = self._session
             self._recording = False
             self._stop_event.set()
-        thread = self._poll_thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=2.0)
-        # Terminal admission occurs before this durable close and rename.
-        self._join_pause_drain_locked()
+        deadline = self._terminal_deadline()
+        self._join_terminal_workers(deadline)
+        self._teardown_sources(deadline)
         with self._lock:
             self._discarded = True
             self._recording = False
@@ -210,7 +320,6 @@ class TeardownMixin:
                 batch.set_ignore_results(True)
             with contextlib.suppress(Exception):
                 batch.shutdown(wait=True)
-        self._teardown_sources()
         if session is None:
             return None
         source = session.session_dir

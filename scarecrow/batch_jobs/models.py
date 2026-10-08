@@ -152,3 +152,55 @@ class BatchSnapshot:
     low_floor_pending_count: int
     low_floor_pending_elapsed: int | None
     loss: BatchLossSnapshot
+
+
+@dataclass(frozen=True)
+class BatchTerminalResources:
+    """Exact admission-time ownership graph retained on uncertain closure."""
+
+    ledger: object
+    span_ledger: object
+    executor: object
+    futures: tuple[Future, ...]
+    meta: tuple
+    current: tuple
+    queues: tuple
+    spans: tuple
+    producers: tuple = ()
+
+
+@dataclass(frozen=True)
+class BatchTerminalOutcome:
+    """Batch closure proof; published text is never implicitly rolled back."""
+
+    jobs_completed: bool = False
+    final_tails_drained: bool = False
+    executor_terminated: bool = False
+    deliveries_terminated: bool = False
+    deadline_exceeded: bool = False
+    errors: tuple[BaseException, ...] = ()
+    already_published: tuple[BatchTurn, ...] = ()
+    resources: BatchTerminalResources | None = None
+    final_jobs: tuple = ()
+    shutdown_thread: object | None = None
+
+    @property
+    def ok(self) -> bool:
+        """True only after every admitted effect and executor is proven closed."""
+        return (
+            self.jobs_completed
+            and self.final_tails_drained
+            and self.executor_terminated
+            and self.deliveries_terminated
+            and not self.deadline_exceeded
+            and not self.errors
+        )
+
+
+class BatchTerminalError(RuntimeError):
+    """A terminal failure retaining original errors and owned resources."""
+
+    def __init__(self, outcome: BatchTerminalOutcome) -> None:
+        self.outcome = outcome
+        detail = "; ".join(str(error) for error in outcome.errors)
+        super().__init__(f"Batch terminal failure: {detail or 'deadline exceeded'}")

@@ -76,14 +76,17 @@ def _track(capture: SystemAudioCapture) -> _TrackedSoundFile:
 
 
 def _tee(holder: FarFrameSinkHolder) -> EchoCancelledCapture:
-    """A real AEC whose callback can be driven without any audio hardware.
+    """A real AEC with one explicitly admitted synthetic callback path.
 
-    ``start()`` is deliberately not called: the far-frame tee runs inline in
-    ``_callback_inner``, so driving ``_callback`` directly exercises the real
-    tee path with no aggregate, stream, or APM involved.
+    ``start()`` is deliberately not called: these hardware-free unit cases
+    exercise callback admission and the real far-frame tee without an
+    aggregate, stream, or APM. The fixture explicitly admits this synthetic
+    callback under the same condition used by ``start()`` after stream open.
     """
     aec = EchoCancelledCapture(cfg=Config(), far_sink_holder=holder)
     aec._mic_channels = 1
+    with aec._callback_condition:
+        aec._callback_admission = True
     return aec
 
 

@@ -104,7 +104,8 @@ def test_batch_facade_has_a_small_public_operation_surface() -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and not node.name.startswith("_")
     }
-    assert len(public) <= 15
+    # The accepted typed terminal operation adds one explicit facade API.
+    assert len(public) <= 16
 
 
 def test_structural_budgets_fail_closed() -> None:
@@ -154,7 +155,8 @@ def test_structural_budgets_fail_closed() -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and not node.name.startswith("_")
     ]
-    assert len(batch_public) <= 15
+    # Include terminate alongside legacy flush/shutdown until their retirement.
+    assert len(batch_public) <= 16
 
 
 def test_batch_facade_effective_api_is_explicit_and_composed() -> None:
@@ -175,6 +177,7 @@ def test_batch_facade_effective_api_is_explicit_and_composed() -> None:
         "reset_windows",
         "set_ignore_results",
         "shutdown",
+        "terminate",
     }
     effective = {
         name

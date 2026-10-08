@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import time
 
+from scarecrow.aec_capture import EchoCancelledCapture
 from scarecrow.aec_recovery import (
     AECObservation,
     AECRecoveryDecision,
@@ -118,6 +119,7 @@ class AecRecoveryMixin:
         token: OperationToken | None = None,
     ) -> bool:
         """Reopen the existing capture's stream; fall through to tier 2."""
+        self._assert_hardware_open_admitted(token)
         log.debug("watchdog tag=aec event=restart_call t=%.3f", obs.now)
         try:
             aec.restart_stream()
@@ -132,12 +134,13 @@ class AecRecoveryMixin:
             if outcome.decision is AECRecoveryDecision.TIER2_REPLACE:
                 return self._aec_tier2_replace(token=token)
             return False
+        self._assert_hardware_open_admitted(token, resource=aec)
         self._aec_policy.note_tier1_restarted()
         with self._lock:
             # The reopened stream is entitled to its own cold-start allowance;
             # without this re-stamp the next tick judges it against the dead
             # instance's age and restarts it again immediately.
-            self._aec_liveness_started_at = self._monotonic()
+            self._stamp_aec_started("tier1_restart", at=self._monotonic())
         return True
 
     def _aec_tier2_replace(self, *, token: OperationToken | None = None) -> bool:
@@ -154,43 +157,145 @@ class AecRecoveryMixin:
                 outcome = handle.wait(timeout=32.0)
                 return bool(outcome.ok and outcome.result)
             return False
-        boundary = getattr(self, "_system_boundary", None)
-        if boundary is not None:
-            boundary.quiesce("aec_tier2")
-            holder = getattr(self, "_far_sink_holder", None)
-            if holder is not None:
-                holder.target = None
-            batch = getattr(self, "_batch", None)
-            drain = getattr(batch, "boundary_drain", None)
-            try:
-                if callable(drain):
-                    drain(self._stt_source(), self._sys_capture, self.elapsed)
-            finally:
-                boundary.close_system()
-                self._sys_capture = None
+        self._assert_hardware_open_admitted(token)
+        deadline = token.deadline
         with self._lock:
             old_aec = self._aec_capture
             mic_muted = self._mic_muted
-            # Fall back to raw for the replacement window: _stt_source must
-            # never hand a half-torn-down capture to the batcher.
-            self._aec_capture = None
-            self._sync_resource_projection(state=ResourceState.LIVE)
+        typed_handoff = isinstance(old_aec, EchoCancelledCapture)
+        transferred_handle = None
+        gap_capture = None
+        gap_outcome = "unavailable"
+
+        if typed_handoff:
+            try:
+                self._assert_hardware_open_admitted(token)
+                transferred_handle = old_aec.detach_mic_tap_handle(deadline=deadline)
+            except Exception as error:
+                log.exception("AEC tier-2 source termination is unproven")
+                self._retain_aec_handoff_failure(
+                    error, token, old_aec=old_aec, handle=None
+                )
+                return False
+            if transferred_handle is None:
+                with self._lock:
+                    self._aec_capture = None
+                    self._sync_resource_projection(state=ResourceState.LIVE)
+                self._runtime_status(
+                    self._aec_policy.note_tier2_unavailable(), warning=True
+                )
+                return False
+            system = self._sys_capture
+            begin_gap = getattr(system, "begin_aec_gap", None)
+            if callable(begin_gap):
+                try:
+                    if begin_gap() is not None:
+                        gap_capture = system
+                        self._record_aec_gap_event(system, "start")
+                except Exception as error:
+                    try:
+                        self._finish_aec_gap(gap_capture, "error")
+                    except Exception as cleanup_error:
+                        error.add_note(
+                            f"AEC gap cleanup also failed: {cleanup_error!r}"
+                        )
+                    self._retain_aec_handoff_failure(
+                        error, token, old_aec=old_aec, handle=transferred_handle
+                    )
+                    return False
+            with self._lock:
+                # The old source is terminally stopped; route STT to raw while
+                # its exact aggregate handle is held for the replacement.
+                self._aec_capture = None
+                self._sync_resource_projection(state=ResourceState.LIVE)
+
+        boundary = getattr(self, "_system_boundary", None)
+        if boundary is not None:
+            try:
+                if typed_handoff:
+                    boundary.quiesce("aec_tier2", deadline=deadline)
+                else:
+                    boundary.quiesce("aec_tier2")
+                batch = getattr(self, "_batch", None)
+                drain = getattr(batch, "boundary_drain", None)
+                if callable(drain):
+                    drain(self._stt_source(), self._sys_capture, self.elapsed)
+                if typed_handoff:
+                    self._close_system_boundary(deadline=deadline)
+                else:
+                    # Legacy injected boundaries retain their pre-typed API.
+                    boundary.close_system()
+                    self._sys_capture = None
+            except Exception as error:
+                if not typed_handoff:
+                    raise
+                gap_outcome = "error"
+                self._retain_aec_handoff_failure(
+                    error,
+                    token,
+                    old_aec=old_aec,
+                    handle=transferred_handle,
+                )
+                self._finish_aec_gap(gap_capture, gap_outcome)
+                return False
+        if not typed_handoff:
+            with self._lock:
+                # Legacy injected captures keep their existing retry path.
+                self._aec_capture = None
+                self._sync_resource_projection(state=ResourceState.LIVE)
         transaction = AECReplacementTransaction(
-            prepare=lambda: self._build_fresh_aec(old_aec, mic_muted=mic_muted)
+            prepare=(
+                (
+                    lambda: self._build_fresh_aec(
+                        old_aec,
+                        mic_muted=mic_muted,
+                        transferred_handle=transferred_handle,
+                        deadline=deadline,
+                        token=token,
+                    )
+                )
+                if typed_handoff
+                else (lambda: self._build_fresh_aec(old_aec, mic_muted=mic_muted))
+            )
         )
         fresh = None
         retryable = False
         try:
             fresh = transaction.prepare()
             if fresh is not None:
+                self._assert_hardware_open_admitted(token, resource=fresh)
                 active = self._runtime.lifecycle.active if self._runtime else None
                 if active is None or active.token.operation_id != token.operation_id:
                     raise RuntimeError("stale AEC replacement result")
                 transaction.commit()
-        except Exception:
-            # Not abandonment: a later tick retries once the tier-2 backoff
-            # elapses, and the give-up counter already advanced at dispatch,
-            # so MAX_REBUILD_ATTEMPTS still bounds the retries.
+        except Exception as error:
+            if typed_handoff:
+                gap_outcome = "error"
+                failed_capture = getattr(error, "capture", None)
+                if failed_capture is None:
+                    failed_capture = transaction.prepared
+                if failed_capture is not None:
+                    try:
+                        if isinstance(failed_capture, EchoCancelledCapture):
+                            failed_capture.stop(deadline=deadline)
+                        else:
+                            failed_capture.stop()
+                    except Exception as cleanup_error:
+                        error.add_note(
+                            f"fresh AEC cleanup also failed: {cleanup_error!r}"
+                        )
+                log.exception("AEC tier-2 replacement failed closed")
+                self._retain_aec_handoff_failure(
+                    error,
+                    token,
+                    old_aec=old_aec,
+                    handle=transferred_handle,
+                    fresh=failed_capture,
+                )
+                fresh = None
+                self._finish_aec_gap(gap_capture, gap_outcome)
+                return False
+            # Legacy adapter failures retain the bounded retry behavior.
             retryable = True
             log.exception("AEC tier-2 replacement failed — remaining on raw mic")
             transaction.rollback()
@@ -199,25 +304,118 @@ class AecRecoveryMixin:
             with self._lock:
                 if fresh is not None:
                     self._aec_capture = fresh
-                    self._aec_liveness_started_at = self._monotonic()
+                    self._stamp_aec_started("recovery")
                     self._sync_resource_projection(state=ResourceState.LIVE)
         if boundary is not None:
             if fresh is not None:
-                self._resume_system_boundary()
-            boundary.flush_events()
+                try:
+                    self._resume_system_boundary()
+                except Exception as error:
+                    if not typed_handoff:
+                        raise
+                    gap_outcome = "error"
+                    self._retain_aec_handoff_failure(
+                        error,
+                        token,
+                        old_aec=old_aec,
+                        handle=transferred_handle,
+                        fresh=fresh,
+                        restore_old=False,
+                    )
+                    self._finish_aec_gap(gap_capture, gap_outcome)
+                    return False
+            try:
+                boundary.flush_events()
+            except Exception as error:
+                if not typed_handoff:
+                    raise
+                gap_outcome = "error"
+                self._retain_aec_handoff_failure(
+                    error,
+                    token,
+                    old_aec=old_aec,
+                    handle=transferred_handle,
+                    fresh=fresh,
+                    restore_old=False,
+                )
+                self._finish_aec_gap(gap_capture, gap_outcome)
+                return False
         if fresh is None:
             if not retryable:
                 # The aggregate is gone; no later attempt can rebuild on it.
                 self._runtime_status(
                     self._aec_policy.note_tier2_unavailable(), warning=True
                 )
+            self._finish_aec_gap(gap_capture, gap_outcome)
             return False
         # A fresh instance inherits no alive run, so it cannot clear the
         # give-up budget on its very first alive tick.
         self._aec_policy.note_fresh_capture()
+        gap_outcome = "completed"
+        self._finish_aec_gap(gap_capture, gap_outcome)
         return True
 
-    def _build_fresh_aec(self, old_aec: object, *, mic_muted: bool) -> object | None:
+    def _record_aec_gap_event(self, source: object, phase: str) -> None:
+        event = next(
+            (
+                item
+                for item in reversed(getattr(source, "aec_gap_events", ()))
+                if item.get("phase") == phase
+            ),
+            None,
+        )
+        if event is not None and self._session is not None:
+            self._session.append_event(
+                {
+                    **event,
+                    "elapsed": self.elapsed,
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
+            )
+
+    def _finish_aec_gap(self, source: object | None, outcome: str) -> None:
+        if source is None:
+            return
+        source.end_aec_gap(outcome)
+        self._record_aec_gap_event(source, "end")
+
+    def _retain_aec_handoff_failure(
+        self,
+        error: Exception,
+        token: OperationToken,
+        *,
+        old_aec: object | None,
+        handle: object | None,
+        fresh: object | None = None,
+        restore_old: bool = True,
+    ) -> None:
+        if restore_old:
+            with self._lock:
+                self._aec_capture = old_aec
+        self._retain_terminal_failure(error)
+        for label, resource in (
+            ("transferred-handle", handle),
+            ("old-aec", old_aec),
+            ("fresh-aec", fresh),
+        ):
+            if resource is not None:
+                self.quarantine_resource(
+                    f"{token.operation_id}:{token.generation}:aec-tier2:{label}",
+                    operation_id=token.operation_id,
+                    generation=token.generation,
+                    resource=resource,
+                    reason=str(error),
+                )
+
+    def _build_fresh_aec(
+        self,
+        old_aec: object,
+        *,
+        mic_muted: bool,
+        transferred_handle: object | None = None,
+        deadline: float | None = None,
+        token: OperationToken | None = None,
+    ) -> object | None:
         """Transfer the live aggregate handle into a brand-new AEC instance.
 
         A new object, not stop()/start(): the resampler carriers and AEC3
@@ -226,9 +424,30 @@ class AecRecoveryMixin:
         through ``_make_aec`` so an injected factory still applies. Returning
         None means stay degraded — never create a second aggregate here.
         """
-        prepared = prepare_aec_replacement(
-            old_aec,
-            self._make_aec,
-            mic_muted=mic_muted,
-        )
+        self._assert_hardware_open_admitted(token)
+
+        def admitted_factory(handle):
+            self._assert_hardware_open_admitted(token)
+            capture = self._make_aec(handle)
+            self._assert_hardware_open_admitted(token, resource=capture)
+            return capture
+
+        if transferred_handle is None:
+            prepared = prepare_aec_replacement(
+                old_aec,
+                admitted_factory,
+                mic_muted=mic_muted,
+            )
+        else:
+            prepared = prepare_aec_replacement(
+                None,
+                admitted_factory,
+                mic_muted=mic_muted,
+                mic_tap_handle=transferred_handle,
+                deadline=deadline,
+                admission=lambda resource: self._assert_hardware_open_admitted(
+                    token, resource=resource
+                ),
+                retain_on_failure=True,
+            )
         return None if prepared is None else prepared.capture

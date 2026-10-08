@@ -5,8 +5,6 @@ rotation-guard warning helper.
 
 from __future__ import annotations
 
-import functools
-
 from .state import _SLOW_RESULT_DELIVERY, log
 from .turn_clock import BatchTurn
 
@@ -107,59 +105,79 @@ class _CallbacksMixin:
     # ------------------------------------------------------------------
 
     def _on_batch_result(self, text: str, elapsed: int) -> None:
-        """app.py origin: ``_on_batch_result`` (1255-1266).
-
-        Mic bleed is cancelled upstream at the signal level (AEC3, see
-        ``scarecrow.aec_capture``), so there is no transcript-level echo
-        suppression here — the mic result is emitted as-is."""
-        if not self._accepts_result():
-            log.debug("Dropping late/stale mic batch result")
-            self._loss.record("stale_drops", sample_rate=self._sample_rate())
-            return
-        started = self._monotonic()
-        try:
-            self._bindings.post_to_ui(
-                functools.partial(self._bindings.on_transcript, source="mic"),
-                text,
-                elapsed,
-            )
-        finally:
-            delivery = max(0.0, self._monotonic() - started)
-            if delivery >= _SLOW_RESULT_DELIVERY:
-                log.warning(
-                    "Slow STT result delivery: source=mic duration=%.3fs",
-                    delivery,
-                )
-        self._publish_turn("mic", text, elapsed)
+        self._queue_result("mic", text, elapsed)
 
     def _on_sys_batch_result(self, text: str, elapsed: int) -> None:
-        """app.py origin: ``_on_sys_batch_result`` (1268-1280)."""
-        if not self._accepts_result():
-            log.debug("Dropping late/stale sys batch result")
-            self._loss.record("stale_drops", sample_rate=self._sample_rate())
-            return
+        self._queue_result("sys", text, elapsed)
+
+    def _queue_result(self, source, text, elapsed) -> None:
+        """Fence at actual delivery, including callbacks queued onto the UI."""
+        with self._delivery_condition:
+            if not self._accepts_result():
+                self._loss.record("stale_drops", sample_rate=self._sample_rate())
+                return
+            generation = self._generation_value
+            spans = getattr(self._result_token, "spans", None)
+            job_token = getattr(self._result_token, "job_token", None)
+
+        def deliver(text, elapsed):
+            with self._delivery_condition:
+                if (
+                    self._terminal_requested
+                    or self._ignore_batch_results
+                    or generation != self._generation_value
+                ):
+                    self._loss.record("stale_drops", sample_rate=self._sample_rate())
+                    return
+                self._deliveries_inflight += 1
+            try:
+                self._bindings.on_transcript(text, elapsed, source=source)
+                if job_token is not None:
+                    with self._jobs.lock:
+                        self._jobs.published[job_token] = BatchTurn(
+                            source, text, elapsed, spans
+                        )
+                self._publish_turn(source, text, elapsed, spans)
+            except BaseException as exc:
+                with self._delivery_condition:
+                    self._delivery_errors.append(exc)
+                raise
+            finally:
+                with self._delivery_condition:
+                    self._deliveries_inflight -= 1
+                    self._delivery_condition.notify_all()
+
         started = self._monotonic()
         try:
-            self._bindings.post_to_ui(
-                functools.partial(self._bindings.on_transcript, source="sys"),
-                text,
-                elapsed,
-            )
+            self._bindings.post_to_ui(deliver, text, elapsed)
+        except BaseException as exc:
+            with self._delivery_condition:
+                if not any(error is exc for error in self._delivery_errors):
+                    self._delivery_errors.append(exc)
+            raise
         finally:
             delivery = max(0.0, self._monotonic() - started)
             if delivery >= _SLOW_RESULT_DELIVERY:
                 log.warning(
-                    "Slow STT result delivery: source=sys duration=%.3fs",
+                    "Slow STT result delivery: source=%s duration=%.3fs",
+                    source,
                     delivery,
                 )
-        self._publish_turn("sys", text, elapsed)
 
-    def _publish_turn(self, source: str, text: str, elapsed: int, spans=None) -> None:
+    def _publish_turn(
+        self, source: str, text: str, elapsed: int, spans=None, *, strict=False
+    ) -> None:
         """Hand the completed turn and its frozen span map to the live sink.
 
         ``spans`` is passed explicitly by the shutdown flush (which runs on the
         caller's thread); worker results read the span map frozen with the job.
         """
+        if self._jobs.terminal_error is not None:
+            if strict:
+                raise self._jobs.terminal_error
+            return
+        if self._terminal_requested and not strict:
+            return
         sink = self._bindings.on_turn
         if sink is None or not text:
             return
@@ -167,7 +185,11 @@ class _CallbacksMixin:
             spans = getattr(self._result_token, "spans", None)
         try:
             sink(BatchTurn(source, text, elapsed, spans))
-        except Exception:
+        except Exception as exc:
+            if strict:
+                raise
+            with self._delivery_condition:
+                self._delivery_errors.append(exc)
             log.exception("Live turn sink failed for %s", source)
 
     def _warn_rotation_guard(self, site: str) -> None:

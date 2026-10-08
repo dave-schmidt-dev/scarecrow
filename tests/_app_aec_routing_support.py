@@ -75,3 +75,74 @@ def _prime_dead_aec_app(
     app._aec_started_at = 0.0
     app.state = AppState.RECORDING
     return dead_aec
+
+
+def _native_aec_observation(owner, *, callback=True, stale=True, age=20.0):
+    """Deliver actual aggregate PCM, then simulate only callback clock age."""
+    import time
+
+    import numpy as np
+
+    from tests.native_pipeline_harness import _settle_aec
+
+    aec = owner._aec_capture
+    assert aec is not None
+    if callback:
+        aec._stream.feed(np.zeros((480, 2), dtype=np.float32))
+        _settle_aec(owner)
+    assert aec.has_received_callback is callback
+    if stale and callback:
+        aec._last_callback_time = time.monotonic() - 20.0
+    owner._aec_liveness_started_at = owner._monotonic() - age
+    owner._aec_policy.last_recovery_time = 0.0
+    owner._raw_mic_healthy = True
+    return aec
+
+
+def _native_aec_open_failures(*, all_opens=False):
+    """Fail aggregate hardware open, leaving production recovery unmocked."""
+    from unittest.mock import patch
+
+    import sounddevice as sd
+
+    original = sd.InputStream
+    calls = []
+
+    def open_stream(**kwargs):
+        if kwargs["dtype"] == "float32":
+            calls.append(kwargs)
+            if all_opens or len(calls) % 2:
+                raise OSError("synthetic aggregate open failure")
+        return original(**kwargs)
+
+    return patch("sounddevice.InputStream", side_effect=open_stream), calls
+
+
+def _native_aec_handoff_failure():
+    """A failed hardware restart leaves a stream whose real close reports error."""
+    from unittest.mock import patch
+
+    import sounddevice as sd
+
+    original = sd.InputStream
+    streams = []
+    failure = OSError("synthetic handoff close failure")
+
+    def open_stream(**kwargs):
+        stream = original(**kwargs)
+        if kwargs["dtype"] == "float32":
+            streams.append(stream)
+            close = stream.close
+
+            def fail_start():
+                raise OSError("synthetic restarted stream start failure")
+
+            def fail_close():
+                close()
+                raise failure
+
+            stream.start = fail_start
+            stream.close = fail_close
+        return stream
+
+    return patch("sounddevice.InputStream", side_effect=open_stream), streams, failure

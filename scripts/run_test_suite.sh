@@ -160,6 +160,10 @@ TEST_FILES=(
   tests/test_shared_capture_aec.py
   tests/test_shared_capture_lifecycle.py
   tests/test_shared_capture_shutdown.py
+  tests/test_native_terminal_retention.py
+  tests/test_native_system_terminal_retention.py
+  tests/test_native_hardware_open_admission.py
+  tests/test_native_partial_startup.py
   tests/test_runtime_protocol.py
   tests/test_decision_runtime.py
   tests/test_runtime_module_boundaries.py
@@ -172,6 +176,7 @@ TEST_FILES=(
   tests/test_recording_library_ui_contract.py
   tests/test_mac_permission_settings_contract.py
   tests/test_native_runtime_liveness.py
+  tests/test_native_runtime_raw_recovery.py
   tests/test_native_runtime_dead_aec.py
   tests/test_native_runtime_rotation_pause_commit.py
   tests/test_native_runtime_annotations.py
@@ -254,6 +259,7 @@ TEST_FILES=(
   tests/test_legacy_summary_producers.py
   tests/test_task_review.py
   tests/test_sys_audio.py
+  tests/test_system_audio_terminal_integrity.py
   tests/test_system_routing_boundary.py
   tests/test_audio_tap.py
   tests/test_pipeline.py
@@ -265,6 +271,7 @@ TEST_FILES=(
   tests/test_batching.py
   tests/test_batch_policy.py
   tests/test_batch_jobs.py
+  tests/test_batch_terminal_integrity.py
   tests/test_devices.py
   tests/test_capture.py
   tests/test_audio_plane.py
@@ -326,6 +333,7 @@ TEST_FILES=(
   tests/test_transcript_echo_review.py
   tests/test_source_clock_feed.py
   tests/test_aec_capture_lifecycle.py
+  tests/test_aec_terminal_integrity.py
   tests/test_aec_capture_stream.py
   tests/test_aec_capture_corpus_hook.py
   tests/test_aec_capture_engine.py

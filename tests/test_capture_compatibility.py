@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import queue
+import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import soundfile as sf
 
 from scarecrow.aec_capture import EchoCancelledCapture, FarFrameSinkHolder
 from scarecrow.audio_plane import AudioPlane, AudioPlaneBindings
 from scarecrow.capture_executor import HeadlessCaptureExecutor
+from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.capture_preferences import CapturePreferencesStore
 from scarecrow.config import Config
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.sys_audio import SystemAudioCapture
+from tests._aec_capture_support import FakeInputStream, _fake_handle
 from tests._capture_control_provenance import CallbackProvenance
 from tests._native_runtime_support import (
     _HeadlessResource,
@@ -38,8 +43,22 @@ class SyntheticAPM:
         pass
 
 
+@pytest.fixture(autouse=True)
+def synthetic_aggregate_close(monkeypatch):
+    """No HAL device is allocated; observe closure of synthetic handle identities."""
+    destroyed = []
+    monkeypatch.setattr(
+        "scarecrow.aec_capture.capture.destroy_mic_tap_aggregate", destroyed.append
+    )
+    return destroyed
+
+
 def synthetic_aec(**kwargs):
-    """Replace device/library startup only; retain callback, DSP and STT paths."""
+    """Unit PCM fixture: synthetic open/APM, actual callback/DSP/terminal worker.
+
+    The 160-sample pairs deliberately use the existing unit resamplers, rather
+    than qualifying physical aggregate sampling or whole-pipeline startup.
+    """
     capture = EchoCancelledCapture(**kwargs)
     capture._mic_channels = 1
     capture._queue = queue.Queue()
@@ -47,6 +66,14 @@ def synthetic_aec(**kwargs):
     capture._rtc = SimpleNamespace(
         AudioFrame=lambda data, *_args: SimpleNamespace(data=data)
     )
+    capture._handle = capture._preset_handle
+    capture._preset_handle = None
+    capture._stream = FakeInputStream()
+    capture._stream.start()
+    capture._processing_thread = threading.Thread(target=capture._processing_loop)
+    capture._processing_thread.start()
+    with capture._callback_condition:
+        capture._callback_admission = True
     capture.start = lambda: None
     return capture
 
@@ -54,8 +81,11 @@ def synthetic_aec(**kwargs):
 def emit(aec, far=0.75):
     rows = np.column_stack((np.full(160, 0.25), np.full(160, far))).astype(np.float32)
     aec._callback(rows, 999999, None, None)
-    if not aec._queue.empty():
-        aec._process_pair(*aec._queue.get_nowait())
+    deadline = time.monotonic() + 2.0
+    while aec._queue.unfinished_tasks:
+        assert time.monotonic() < deadline, "Synthetic PCM DSP did not drain"
+        time.sleep(0.001)
+    assert not aec._callback_errors and not aec._dsp_errors
 
 
 def owner_fixture(tmp_path, **kwargs):
@@ -73,7 +103,7 @@ def owner_fixture(tmp_path, **kwargs):
         cfg=cfg,
         transcriber=_HeadlessTranscriber(),
         preferences_store=CapturePreferencesStore(tmp_path / "prefs.json"),
-        mic_tap_handle=SimpleNamespace(sample_rate=48000),
+        mic_tap_handle=_fake_handle(),
         session_factory=lambda **_options: session,
         recorder_factory=lambda **_options: _HeadlessResource(),
         sys_capture_factory=system_factory,
@@ -89,7 +119,12 @@ def owner_fixture(tmp_path, **kwargs):
 
 
 def close(fixture):
+    aec = fixture.owner._aec_capture
     fixture.runtime.shutdown()
+    if aec is not None:
+        assert aec._terminal_outcome.ok
+        assert aec._stream is None and aec._processing_thread is None
+        assert aec._handle is None and aec._preset_handle is None
     for capture in fixture.captures:
         capture.stop()
         assert capture.is_durably_closed and not capture._writer_thread
@@ -237,7 +272,8 @@ def test_default_tui_plane_retarget_and_recovery_gap_preserve_unqualified_pcm(tm
         assert np.allclose(second.drain_buffer(), 0.25)
         assert holder.boundary is None and second._routing_boundary is None
     finally:
-        aec.stop()
+        assert aec.stop().ok
+        assert aec._processing_thread is None and aec._stream is None
         first.stop()
         second.stop()
         assert not first._writer_thread and not second._writer_thread
@@ -271,9 +307,9 @@ def test_unsupported_routing_intent_does_not_disable_default_sys(tmp_path):
         close(fixture)
 
 
-def test_default_native_aec_transfer_keeps_existing_sys_writer(tmp_path, monkeypatch):
-    from scarecrow.capture_lifecycle import OperationKind
-
+def test_default_native_aec_transfer_keeps_existing_sys_writer(
+    tmp_path, synthetic_aggregate_close
+):
     fixture = owner_fixture(tmp_path)
     try:
         assert fixture.runtime.dispatch(command("start")).ok
@@ -284,19 +320,17 @@ def test_default_native_aec_transfer_keeps_existing_sys_writer(tmp_path, monkeyp
             owner._audio_recorder,
         )
         emit(old_aec)
+        aggregate = old_aec._handle
 
-        def replacement(old, **_kwargs):
-            assert old is old_aec and system._recording
-            old.stop()
-            return synthetic_aec(cfg=owner._cfg, far_sink_holder=owner._far_sink_holder)
-
-        monkeypatch.setattr(owner, "_build_fresh_aec", replacement)
         handle = fixture.runtime.dispatch_capture_operation(
             OperationKind.AEC_REPLACEMENT,
             lambda token: owner._aec_tier2_replace(token=token),
         )
         outcome = handle.wait(2)
         assert outcome.ok and outcome.result
+        assert old_aec._terminal_outcome.ok and old_aec._processing_thread is None
+        assert owner._aec_capture._handle is aggregate
+        assert not synthetic_aggregate_close, "Transfer destroyed the shared aggregate"
         assert owner._sys_capture is system and owner._audio_recorder is microphone
         assert system._recording and system._writer_thread.is_alive()
         assert (
@@ -306,6 +340,7 @@ def test_default_native_aec_transfer_keeps_existing_sys_writer(tmp_path, monkeyp
         emit(owner._aec_capture, 0.25)
     finally:
         close(fixture)
+    assert synthetic_aggregate_close == [aggregate]
     assert np.array_equal(sf.read(system._output_path)[0], np.repeat([0.75, 0.25], 160))
 
 
@@ -327,7 +362,10 @@ def test_strict_native_fresh_proof_resume_and_collision_are_fenced(tmp_path):
         owner._close_system_boundary()
         assert old_system.is_durably_closed and not owner._resume_system_boundary()
         proof.segment, proof.position = 2, 4000
-        assert owner._resume_system_boundary()
+        resumed = fixture.runtime.dispatch_capture_operation(
+            OperationKind.COMMAND, lambda _token: owner._resume_system_boundary()
+        ).wait(2)
+        assert resumed.ok and resumed.result
         fresh = owner._sys_capture
         assert (
             fresh is not old_system

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
+from unittest.mock import patch
 
+import sounddevice as sd
+
+from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.native_runtime import (
     RuntimeCoordinator,
     ScarecrowHeadlessCaptureOwner,
@@ -234,15 +239,201 @@ def test_failed_production_switch_restores_the_old_aec(tmp_path, monkeypatch):
 def test_stale_production_switch_restores_the_old_aec(tmp_path, monkeypatch):
     import pytest
 
+    from scarecrow import devices
+
     owner, _runtime, original, replacement, mic, agg, statuses = _switch_owner(
         tmp_path, monkeypatch, start_input=lambda *_a, **_k: 0
     )
+    original_mic = owner.audio_recorder
+    prepare = owner._input_switcher
+    make_aec = owner._make_aec
+    start_device = devices.start_input_device
     stale = type("Token", (), {"operation_id": "stale", "generation": 0})()
-    with pytest.raises(RuntimeError, match="stale"):
+    with (
+        patch.object(owner, "_input_switcher", wraps=prepare) as switcher,
+        patch.object(owner, "_make_aec", wraps=make_aec) as aec_factory,
+        patch.object(devices, "start_input_device", wraps=start_device) as start,
+        patch.object(original_mic, "stop", wraps=original_mic.stop) as mic_stop,
+        patch.object(original, "stop", wraps=original.stop) as aec_stop,
+        pytest.raises(RuntimeError, match="stale"),
+    ):
         owner._switch_input_admitted(0, stale)
+    switcher.assert_not_called()
+    aec_factory.assert_not_called()
+    start.assert_not_called()
+    mic_stop.assert_not_called()
+    aec_stop.assert_not_called()
+    assert owner.audio_recorder is original_mic and not original_mic.stopped
     assert owner.aec_capture is original and original.is_alive
-    assert replacement.stopped and mic.stopped
+    assert not replacement.stopped and not mic.stopped
     assert agg.peak == 1 and agg.live == 1 and statuses == []
+
+
+async def test_expired_admitted_switch_cleans_late_source_before_retry(tmp_path):
+    from scarecrow.recorder import AudioRecorder
+    from tests.native_pipeline_harness import native_pipeline
+
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        old_recorder, old_aec = owner.audio_recorder, owner.aec_capture
+        old_stream, old_archive = old_recorder._stream, old_recorder._sound_file
+        old_writer, old_system = old_recorder._writer_thread, owner.sys_capture
+        device_id = owner._input_device_entries()[0]["id"]
+        entered, release = threading.Event(), threading.Event()
+        factory = sd.InputStream.side_effect
+        opened = []
+        switcher, make_aec = owner._input_switcher, owner._make_aec
+        recorder_init = AudioRecorder.__init__
+        prepared, new_aecs = [], []
+
+        def pending_open(**kwargs):
+            assert not old_aec.is_alive
+            entered.set()
+            assert release.wait(timeout=2.0)
+            stream = factory(**kwargs)
+            opened.append(stream)
+            return stream
+
+        def capture_prepared(recorder, *args, **kwargs):
+            recorder_init(recorder, *args, **kwargs)
+            prepared.append(recorder)
+
+        def capture_aec(*args, **kwargs):
+            assert not old_aec.is_alive
+            aec = make_aec(*args, **kwargs)
+            new_aecs.append(aec)
+            return aec
+
+        def hardware_inventory(*args, **_kwargs):
+            entry = {
+                "default_samplerate": 48000,
+                "max_input_channels": 2,
+                "name": "Synthetic PCM",
+            }
+            return entry if args else [entry]
+
+        with (
+            patch("sounddevice.InputStream", side_effect=pending_open),
+            patch.object(owner, "_input_switcher", wraps=switcher) as prepare,
+            patch.object(
+                owner, "_make_aec", side_effect=capture_aec
+            ) as make_replacement_aec,
+            patch("sounddevice.query_devices", side_effect=hardware_inventory),
+            patch.object(AudioRecorder, "__init__", new=capture_prepared),
+        ):
+            handle = owner._runtime.dispatch_capture_operation(
+                OperationKind.DEVICE_SWITCH,
+                lambda token: owner._switch_input_admitted(device_id, token),
+                operation_id="expired-admitted-switch",
+            )
+            assert entered.wait(1.0)
+            try:
+                assert owner._runtime.lifecycle.expire(handle.operation_id)
+            finally:
+                release.set()
+            deadline = time.monotonic() + 2.0
+            while owner.operation_token(handle.operation_id) is not None:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.005)
+            result = handle.wait(timeout=0)
+            assert not result.ok and result.quarantined
+            assert len(opened) == 1 and opened[0].closed
+            assert len(prepared) == 1
+            late_recorder = prepared[0]
+            assert late_recorder._stream is None
+            assert late_recorder._sound_file is None
+            assert late_recorder._writer_thread is None
+            assert prepare.call_count == 1 and make_replacement_aec.call_count == 1
+            assert len(new_aecs) == 1
+            late_aec = new_aecs[0]
+            assert late_aec is not old_aec and not late_aec.is_alive
+            assert late_aec._stream is None
+            assert owner.audio_recorder is old_recorder
+            assert owner.aec_capture is old_aec and not old_aec.is_alive
+            assert owner.sys_capture is old_system
+            assert old_recorder._stream is None and old_stream.closed
+            assert old_recorder._sound_file is None and old_archive.closed
+            assert old_recorder._writer_thread is None and not old_writer.is_alive()
+            assert old_recorder.is_durably_closed
+            quarantined = owner._resource_graph.quarantined()
+            late = [item for item in quarantined.values() if item.resource is late_aec]
+            assert len(late) == 1, tuple(
+                (name, type(item.resource).__name__, item.reason)
+                for name, item in quarantined.items()
+            )
+            assert late_aec._stream is None and opened[0].closed
+            assert "stale capture hardware admission" in late[0].reason
+            assert late[0].operation_id == handle.operation_id
+            assert late[0].generation == handle.token.generation
+            assert not any(
+                event.payload.get("type") == "input_device_changed"
+                for event in owner._runtime.drain_events()
+            )
+
+
+async def test_actual_switch_succeeds_after_clean_late_raw_open_cleanup():
+    from tests.native_pipeline_harness import native_pipeline
+
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        recorder, old_aec = owner.audio_recorder, owner.aec_capture
+        archive, writer = recorder._sound_file, recorder._writer_thread
+        recorder._stream.active_error = sd.PortAudioError("synthetic invalid pointer")
+        entered, release = threading.Event(), threading.Event()
+        factory, opened = sd.InputStream.side_effect, []
+
+        def hardware_inventory(*args, **_kwargs):
+            entry = {
+                "default_samplerate": 48000,
+                "max_input_channels": 2,
+                "name": "Synthetic PCM",
+            }
+            return entry if args else [entry]
+
+        def pending_open(**kwargs):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(timeout=2.0)
+            stream = factory(**kwargs)
+            opened.append(stream)
+            return stream
+
+        with (
+            patch("sounddevice.InputStream", side_effect=pending_open),
+            patch("sounddevice.query_devices", side_effect=hardware_inventory),
+        ):
+            owner.poll()
+            deadline = time.monotonic() + 1.0
+            while not entered.is_set():
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.005)
+            handle = owner._raw_restart_pending
+            try:
+                assert owner._runtime.lifecycle.expire(handle.operation_id)
+            finally:
+                release.set()
+            deadline = time.monotonic() + 2.0
+            while owner.operation_token(handle.operation_id) is not None:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.005)
+
+        outcome = handle.wait(timeout=0)
+        assert not outcome.ok and outcome.quarantined
+        assert len(opened) == 1 and opened[0].closed
+        assert not owner._resource_graph.quarantined()
+        assert owner.audio_recorder is recorder and recorder._stream is None
+        assert recorder._sound_file is archive and not archive.closed
+        assert recorder._writer_thread is writer and writer.is_alive()
+        device_id = owner._input_device_entries()[0]["id"]
+        with patch("sounddevice.query_devices", side_effect=hardware_inventory):
+            switched = owner._runtime.dispatch(
+                command("switch_input", "after-clean-late-open", device_id=device_id)
+            )
+        assert switched.ok, switched.error
+        assert owner.audio_recorder is not recorder
+        assert owner.aec_capture is not old_aec
+        assert owner._resource_graph.quarantined() == {}
+        assert archive.closed and not writer.is_alive() and recorder.is_durably_closed
+        assert owner.audio_recorder._stream.active
+        assert owner.aec_capture.is_alive
 
 
 def test_failed_aec_restore_surfaces_a_degraded_status(tmp_path, monkeypatch):

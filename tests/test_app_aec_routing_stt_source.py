@@ -6,18 +6,15 @@ handoff-flag semantics, and _shutdown_context's stt_mic_source resolution.
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import numpy as np
 
-from scarecrow import (
-    capture,
-    shutdown,
-)
-from scarecrow.app import ScarecrowApp
-from tests._app_aec_routing_support import _mock_aec
+from tests._app_aec_routing_support import _native_aec_observation
 from tests.helpers import (
-    _app,
-    _mock_recorder,
+    _read_jsonl,
 )
+from tests.native_pipeline_harness import is_transcript, native_pipeline, wait_for_event
 
 # _install_sync_teardown moved to tests/helpers.py (shared with
 # test_app_sys_audio.py, which also exercises off-loop-dispatched recovery
@@ -30,61 +27,30 @@ from tests.helpers import (
 
 
 async def test_stt_mic_source_returns_aec_when_alive() -> None:
-    """The primary path: a live AEC capture becomes the STT mic source."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        aec = _mock_aec(is_alive=True)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        assert capture._stt_mic_source(app) is aec
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec = _native_aec_observation(owner, stale=False)
+        assert owner._stt_source() is aec
 
 
 async def test_stt_mic_source_falls_back_to_raw_when_aec_dead() -> None:
-    """INV-4/INV-6: a dead/rebuilding AEC capture must fall back to raw."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        aec = _mock_aec(is_alive=False)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        assert capture._stt_mic_source(app) is recorder
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec = _native_aec_observation(owner)
+        assert not aec.is_alive
+        assert owner._stt_source() is owner._audio_recorder
 
 
 async def test_stt_mic_source_raw_when_aec_alive_but_never_warmed_up() -> None:
-    """Regression (2026-07-24, session 17-19-32): a capture that was reopened
-    but "never stayed alive" reads is_alive True (restart_stream stamps
-    _last_callback_time = now, so staleness < 2s) while has_received_callback
-    is still False. Routing on is_alive alone sent STT to that dead capture
-    (no audio) and — via _discard_raw_if_aec_alive — wiped the raw fallback
-    every tick, silencing the mic for the rest of the session. STT routing
-    must use the SAME is_alive AND has_received_callback predicate the
-    recovery watchdog (_recover_aec_if_dead) uses, and fall back to raw."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        aec = _mock_aec(is_alive=True, has_received_callback=False)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        assert capture._stt_mic_source(app) is recorder
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec = _native_aec_observation(owner, callback=False)
+        assert aec.is_alive and not aec.has_received_callback
+        assert owner._stt_source() is owner._audio_recorder
 
 
 async def test_stt_mic_source_falls_back_to_raw_when_aec_capture_is_none() -> None:
-    """A missing AEC capture falls back to the raw recorder."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=None)
-        assert capture._stt_mic_source(app) is recorder
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        owner._aec_capture.stop()
+        owner._aec_capture = None
+        assert owner._stt_source() is owner._audio_recorder
 
 
 # ---------------------------------------------------------------------------
@@ -93,76 +59,41 @@ async def test_stt_mic_source_falls_back_to_raw_when_aec_capture_is_none() -> No
 
 
 async def test_discard_raw_calls_drain_buffer_once_when_aec_alive() -> None:
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        aec = _mock_aec(is_alive=True)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        app._mic_muted = False
-
-        capture._discard_raw_if_aec_alive(app)
-
-        assert recorder.drain_buffer.call_count == 1
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        _native_aec_observation(owner, stale=False)
+        raw = owner._audio_recorder
+        with patch.object(raw, "drain_buffer", wraps=raw.drain_buffer) as drain:
+            owner._discard_raw_if_aec_alive()
+        assert drain.call_count == 1
 
 
 async def test_discard_raw_noop_when_aec_dead() -> None:
-    """Dead/rebuilding AEC: the raw recorder IS the fallback, keep its buffer."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        aec = _mock_aec(is_alive=False)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        app._mic_muted = False
-
-        capture._discard_raw_if_aec_alive(app)
-
-        assert recorder.drain_buffer.call_count == 0
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        _native_aec_observation(owner)
+        raw = owner._audio_recorder
+        with patch.object(raw, "drain_buffer", wraps=raw.drain_buffer) as drain:
+            owner._discard_raw_if_aec_alive()
+        assert drain.call_count == 0
 
 
 async def test_discard_raw_noop_when_aec_alive_but_never_warmed_up() -> None:
-    """Regression (2026-07-24, session 17-19-32): the raw buffer is the ONLY
-    fallback while a reopened capture is is_alive True but has_received_callback
-    False (restart_stream stamps _last_callback_time = now, masking staleness).
-    Wiping the raw buffer every tick in that window — as the old is_alive-only
-    guard did — leaves STT nothing to read once _stt_mic_source also (wrongly)
-    routes to the not-yet-warm capture: total mic silence for the session.
-    The discard guard must use the same is_alive AND has_received_callback
-    predicate as _recover_aec_if_dead / _stt_mic_source and stay a no-op."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        aec = _mock_aec(is_alive=True, has_received_callback=False)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        app._mic_muted = False
-
-        capture._discard_raw_if_aec_alive(app)
-
-        assert recorder.drain_buffer.call_count == 0
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec = _native_aec_observation(owner, callback=False)
+        assert aec.is_alive and not aec.has_received_callback
+        raw = owner._audio_recorder
+        with patch.object(raw, "drain_buffer", wraps=raw.drain_buffer) as drain:
+            owner._discard_raw_if_aec_alive()
+        assert drain.call_count == 0
 
 
 async def test_discard_raw_noop_when_mic_muted() -> None:
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        aec = _mock_aec(is_alive=True)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        app._mic_muted = True
-
-        capture._discard_raw_if_aec_alive(app)
-
-        assert recorder.drain_buffer.call_count == 0
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        _native_aec_observation(owner, stale=False)
+        owner.set_muted("mic", True)
+        raw = owner._audio_recorder
+        with patch.object(raw, "drain_buffer", wraps=raw.drain_buffer) as drain:
+            owner._discard_raw_if_aec_alive()
+        assert drain.call_count == 0
 
 
 # ---------------------------------------------------------------------------
@@ -184,93 +115,88 @@ async def test_discard_raw_noop_when_mic_muted() -> None:
 
 
 async def test_discard_raw_flushes_pending_buffer_on_handoff() -> None:
-    async with _app(with_transcriber=True).run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        raw = owner._audio_recorder
+        assert owner._stt_source() is raw
+        pcm = np.full((48000, 1), 16384, dtype=np.int16)
+        raw._stream.feed(pcm)
+        _native_aec_observation(owner, stale=False)
+        assert owner._stt_source() is owner._aec_capture
+        assert owner._pending_raw_flush
+        actual_drains = []
+        original_drain = raw.drain_buffer_with_spans
 
-        audio = np.full(160, 0.5, dtype=np.float32)
-        recorder = _mock_recorder()
-        recorder.drain_buffer.return_value = audio
-        aec = _mock_aec(is_alive=True)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        app._mic_muted = False
-        app._pending_raw_flush = True
+        def record_drain():
+            result = original_drain()
+            actual_drains.append(result)
+            return result
 
-        submit_calls: list[tuple] = []
-        original_submit = app._batch.submit
-
-        def track_submit(source, submitted_audio, elapsed):
-            submit_calls.append((source, submitted_audio, elapsed))
-            return original_submit(source, submitted_audio, elapsed)
-
-        app._batch.submit = track_submit  # type: ignore[method-assign]
-
-        capture._discard_raw_if_aec_alive(app)
-
-        assert recorder.drain_buffer.call_count == 1
-        assert len(submit_calls) == 1
-        source, submitted_audio, _elapsed = submit_calls[0]
+        with (
+            patch.object(
+                raw, "drain_buffer_with_spans", side_effect=record_drain
+            ) as drain,
+            patch.object(owner._batch, "submit", wraps=owner._batch.submit) as submit,
+        ):
+            owner._discard_raw_if_aec_alive()
+        assert drain.call_count == 1 and submit.call_count == 1
+        source, audio, _elapsed, spans = submit.call_args.args
         assert source == "mic"
-        assert np.array_equal(submitted_audio, audio)
-        assert app._pending_raw_flush is False
+        assert np.array_equal(audio, np.full(16000, 0.5, dtype=np.float32))
+        assert audio is actual_drains[0].audio
+        assert spans is actual_drains[0].span_map
+        assert not owner._pending_raw_flush
+        event = await wait_for_event(owner, is_transcript("mic"))
+        assert is_transcript("mic")(event)
+        owner.session.force_flush()
+        assert (
+            sum(
+                is_transcript("mic")(event)
+                for event in _read_jsonl(owner.session.transcript_path)
+            )
+            == 1
+        )
 
 
 async def test_discard_raw_flush_clears_flag_when_buffer_empty() -> None:
-    """Nothing accumulated during the fallback window: no submit, but the
-    one-shot flag must still be consumed so later ticks resume discarding."""
-    async with _app(with_transcriber=True).run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        recorder.drain_buffer.return_value = None
-        aec = _mock_aec(is_alive=True)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        app._mic_muted = False
-        app._pending_raw_flush = True
-
-        submit_calls: list[tuple] = []
-        app._batch.submit = lambda *a: submit_calls.append(a)  # type: ignore[method-assign]
-
-        capture._discard_raw_if_aec_alive(app)
-
-        assert recorder.drain_buffer.call_count == 1
-        assert submit_calls == []
-        assert app._pending_raw_flush is False
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        assert owner._stt_source() is owner._audio_recorder
+        _native_aec_observation(owner, stale=False)
+        owner._stt_source()
+        assert owner._pending_raw_flush
+        with (
+            patch.object(
+                owner._audio_recorder,
+                "drain_buffer_with_spans",
+                wraps=owner._audio_recorder.drain_buffer_with_spans,
+            ) as drain,
+            patch.object(owner._batch, "submit", wraps=owner._batch.submit) as submit,
+        ):
+            owner._discard_raw_if_aec_alive()
+        assert drain.call_count == 1 and submit.call_count == 0
+        assert not owner._pending_raw_flush
 
 
 async def test_discard_raw_steady_state_discards_after_flush_consumed() -> None:
-    """Two consecutive ticks: first consumes the handoff flush, second (flag
-    already False) goes back to a plain discard -- proves the flush is truly
-    one-shot, not sticky."""
-    async with _app(with_transcriber=True).run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        recorder.drain_buffer.return_value = np.full(160, 0.5, dtype=np.float32)
-        aec = _mock_aec(is_alive=True)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        app._mic_muted = False
-        app._pending_raw_flush = True
-
-        submit_calls: list[tuple] = []
-        original_submit = app._batch.submit
-
-        def track_submit(source, submitted_audio, elapsed):
-            submit_calls.append((source, submitted_audio, elapsed))
-            return original_submit(source, submitted_audio, elapsed)
-
-        app._batch.submit = track_submit  # type: ignore[method-assign]
-
-        capture._discard_raw_if_aec_alive(app)
-        capture._discard_raw_if_aec_alive(app)
-
-        assert recorder.drain_buffer.call_count == 2
-        assert len(submit_calls) == 1, "second tick must not submit again"
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        raw = owner._audio_recorder
+        owner._stt_source()
+        pcm = np.full((48000, 1), 16384, dtype=np.int16)
+        raw._stream.feed(pcm)
+        _native_aec_observation(owner, stale=False)
+        owner._stt_source()
+        with (
+            patch.object(
+                raw, "drain_buffer_with_spans", wraps=raw.drain_buffer_with_spans
+            ) as handoff,
+            patch.object(raw, "drain_buffer", wraps=raw.drain_buffer) as discard,
+            patch.object(owner._batch, "submit", wraps=owner._batch.submit) as submit,
+        ):
+            owner._discard_raw_if_aec_alive()
+            raw._stream.feed(pcm)
+            owner._discard_raw_if_aec_alive()
+        assert handoff.call_count == 1 and discard.call_count == 1
+        assert submit.call_count == 1, "second tick must not submit again"
+        assert raw.buffer_seconds == 0 and not owner._pending_raw_flush
 
 
 # ---------------------------------------------------------------------------
@@ -279,53 +205,27 @@ async def test_discard_raw_steady_state_discards_after_flush_consumed() -> None:
 
 
 async def test_stt_mic_source_sets_pending_flush_on_raw_to_aec_transition() -> None:
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        aec = _mock_aec(is_alive=True)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        app._stt_source_kind = "raw"
-        app._pending_raw_flush = False
-
-        assert capture._stt_mic_source(app) is aec
-        assert app._pending_raw_flush is True
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        assert owner._stt_source() is owner._audio_recorder
+        assert not owner._pending_raw_flush
+        aec = _native_aec_observation(owner, stale=False)
+        assert owner._stt_source() is aec
+        assert owner._pending_raw_flush
 
 
 async def test_stt_mic_source_no_pending_flush_on_initial_resolution() -> None:
-    """Fresh session (_stt_source_kind starts None): resolving straight to
-    aec is not a raw->aec handoff -- there was no fallback window to flush."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        aec = _mock_aec(is_alive=True)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        app._stt_source_kind = None
-        app._pending_raw_flush = False
-
-        assert capture._stt_mic_source(app) is aec
-        assert app._pending_raw_flush is False
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec = _native_aec_observation(owner, stale=False)
+        assert owner._stt_source() is aec
+        assert not owner._pending_raw_flush
 
 
 async def test_stt_mic_source_no_pending_flush_when_staying_on_raw() -> None:
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        aec = _mock_aec(is_alive=False)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        app._stt_source_kind = "raw"
-        app._pending_raw_flush = False
-
-        assert capture._stt_mic_source(app) is recorder
-        assert app._pending_raw_flush is False
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        _native_aec_observation(owner)
+        for _ in range(2):
+            assert owner._stt_source() is owner._audio_recorder
+        assert not owner._pending_raw_flush
 
 
 # ---------------------------------------------------------------------------
@@ -334,28 +234,23 @@ async def test_stt_mic_source_no_pending_flush_when_staying_on_raw() -> None:
 
 
 async def test_shutdown_context_stt_mic_source_is_aec_when_live() -> None:
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        aec = _mock_aec(is_alive=True)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        ctx = shutdown._shutdown_context(app, include_ui=False)
-
-        assert ctx.stt_mic_source is aec
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec = _native_aec_observation(owner, stale=False)
+        with patch.object(
+            owner._batch, "flush_final", wraps=owner._batch.flush_final
+        ) as flush:
+            owner.stop()
+        assert flush.call_args.args[0] is aec
+        assert owner._aec_capture is None
 
 
 async def test_shutdown_context_stt_mic_source_is_raw_when_aec_dead() -> None:
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        recorder = _mock_recorder()
-        aec = _mock_aec(is_alive=False)
-        app._runtime_capture.update_resources(mic=recorder)
-        app._runtime_capture.update_resources(aec=aec)
-        ctx = shutdown._shutdown_context(app, include_ui=False)
-
-        assert ctx.stt_mic_source is recorder
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        _native_aec_observation(owner)
+        raw = owner._audio_recorder
+        with patch.object(
+            owner._batch, "flush_final", wraps=owner._batch.flush_final
+        ) as flush:
+            owner.stop()
+        assert flush.call_args.args[0] is raw
+        assert owner._audio_recorder is None

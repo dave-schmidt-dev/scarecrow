@@ -51,34 +51,23 @@ from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar
 
 from scarecrow import devices
+from scarecrow.devices.identity import (
+    SELF_OWNED_AUDIO_UID_PREFIXES as SELF_OWNED_AUDIO_UID_PREFIXES,
+)
+from scarecrow.devices.identity import (
+    DeviceBaseline as DeviceBaseline,
+)
+from scarecrow.devices.identity import (
+    external_device_count as external_device_count,
+)
+from scarecrow.devices.identity import (
+    self_excluded_uids as self_excluded_uids,
+)
 
 if TYPE_CHECKING:
     from scarecrow.session import Session
 
 log = logging.getLogger(__name__)
-
-# app.py origin: ScarecrowApp._SELF_OWNED_AUDIO_UID_PREFIXES (3469-3472).
-# Moved to module scope with the two classmethods that were its only readers.
-SELF_OWNED_AUDIO_UID_PREFIXES: tuple[str, ...] = (
-    "com.scarecrow.mictap-",
-    "com.scarecrow.tap-",
-)
-
-
-@dataclass(frozen=True, slots=True)
-class DeviceBaseline:
-    """One CoreAudio topology baseline: external count + self-excluded UIDs.
-
-    app.py origin: ``_snapshot_device_topology`` assigned ``_ca_device_count``
-    and ``_ca_device_uids`` directly. This names the pair so the computation
-    can move while the app keeps owning the two attributes. A ``None`` return
-    from ``snapshot_device_topology`` (not a ``DeviceBaseline`` with ``None``
-    fields) is the enumeration-failure case, preserving the original
-    reset-BOTH-baselines-to-None contract.
-    """
-
-    count: int
-    uids: frozenset[str]
 
 
 @dataclass(slots=True)
@@ -121,52 +110,6 @@ class AudioPlaneBindings:
     # label) — INV-3's sole off-loop dispatch chokepoint, injected so this
     # module never dispatches its own worker.
     run_teardown_off_loop: Callable[..., None]
-
-
-def self_excluded_uids(
-    topo: devices.DeviceTopology,
-    self_uid: str | None,
-    self_device_id: int | None = None,
-) -> frozenset[str]:
-    """Exclude all known Scarecrow virtual-device UIDs from *topo*.
-
-    app.py origin: ``ScarecrowApp._self_excluded_uids`` (3474-3498), a
-    classmethod whose only ``cls`` use was the prefix tuple now at module
-    scope.
-
-    The aggregate is deliberately re-minted on every refresh. Filtering
-    only the currently installed UID leaves the replacement UID looking
-    like an external hot-plug during the handover. The namespace filter
-    covers current and legacy Scarecrow virtual devices, while
-    *self_uid* and *self_device_id* keep duck-typed/test handles and the
-    temporary ``id:<device_id>`` fallback safe.
-    """
-    fallback_uid = f"id:{self_device_id}" if self_device_id is not None else None
-    return frozenset(
-        uid
-        for uid in topo.uids
-        if uid != self_uid
-        and uid != fallback_uid
-        and not uid.startswith(SELF_OWNED_AUDIO_UID_PREFIXES)
-    )
-
-
-def external_device_count(
-    topo: devices.DeviceTopology,
-    self_device_id: int | None = None,
-) -> int:
-    """Return the topology count after removing Scarecrow virtual devices.
-
-    app.py origin: ``ScarecrowApp._external_device_count`` (3499-3515).
-    """
-    excluded = {
-        uid for uid in topo.uids if uid.startswith(SELF_OWNED_AUDIO_UID_PREFIXES)
-    }
-    if self_device_id is not None:
-        fallback_uid = f"id:{self_device_id}"
-        if fallback_uid in topo.uids:
-            excluded.add(fallback_uid)
-    return max(0, topo.count - len(excluded))
 
 
 class AudioPlane:

@@ -6,6 +6,7 @@ lease authority.
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable, Mapping
 
 from scarecrow.capture_resources import ResourceGraph, ResourceSnapshot
@@ -291,8 +292,9 @@ class CaptureExecutor:
         operation_id = str(getattr(token, "operation_id", ""))
         if not operation_id:
             raise ValueError("capture operation token must have an operation_id")
-        self._operation_tokens[operation_id] = token
-        self._operation_context.token = token
+        with self._terminal_condition:
+            self._operation_tokens[operation_id] = token
+            self._operation_context.token = token
         return operation_id
 
     @property
@@ -302,14 +304,61 @@ class CaptureExecutor:
 
     def operation_token(self, operation_id: str) -> object | None:
         """Return a previously bound token for diagnostics."""
-        return self._operation_tokens.get(operation_id)
+        with self._terminal_condition:
+            return self._operation_tokens.get(operation_id)
 
     def release_operation(self, operation_id: str) -> None:
         """Drop only the executor's local token reference."""
-        self._operation_tokens.pop(operation_id, None)
-        token = getattr(self._operation_context, "token", None)
-        if getattr(token, "operation_id", None) == operation_id:
-            self._operation_context.token = None
+        with self._terminal_condition:
+            self._operation_tokens.pop(operation_id, None)
+            token = getattr(self._operation_context, "token", None)
+            if getattr(token, "operation_id", None) == operation_id:
+                self._operation_context.token = None
+
+    def _assert_hardware_open_admitted(self, token=None, *, resource=None) -> None:
+        """Reject unresolved ownership or stale authority before a new effect.
+
+        Outstanding tokens remain owned until their worker exits, even after
+        lifecycle expiry. Quarantine is persistent evidence, never clearance.
+        """
+        current = self.current_operation_token
+        token = current if token is None else token
+        runtime = getattr(self, "_runtime", None)
+        with self._terminal_condition:
+            active = runtime.lifecycle.active if runtime is not None else None
+            error = None
+            if self._resource_graph.quarantined():
+                error = "unresolved quarantined capture resources"
+            elif any(owned is not token for owned in self._operation_tokens.values()):
+                error = "another capture worker remains in flight"
+            elif token is not None and (
+                current is not token
+                or self._operation_tokens.get(token.operation_id) is not token
+                or active is None
+                or active.token is not token
+                or active.token.generation != token.generation
+                or runtime.lifecycle.generation != token.generation
+                or active.expired
+                or time.monotonic() >= token.deadline
+            ):
+                error = "stale capture hardware admission"
+            elif token is None and runtime is not None:
+                error = "capture hardware requires runtime lifecycle admission"
+            for name, field in (("AEC", "_aec_capture"), ("system", "_sys_capture")):
+                outcome = getattr(getattr(self, field, None), "_terminal_outcome", None)
+                if error is None and outcome is not None and not outcome.ok:
+                    error = f"{name} source termination remains unproven"
+            if error is not None:
+                if resource is not None:
+                    self.quarantine_resource(
+                        f"late-open:{getattr(token, 'operation_id', 'standalone')}:"
+                        f"{id(resource)}",
+                        operation_id=getattr(token, "operation_id", ""),
+                        generation=getattr(token, "generation", 0),
+                        resource=resource,
+                        reason=error,
+                    )
+                raise RuntimeError(f"hardware open denied: {error}")
 
     def start(self, payload: Mapping[str, object]) -> object:
         callback = self._operation_callbacks["start"]

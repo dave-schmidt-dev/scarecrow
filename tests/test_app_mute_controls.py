@@ -1,487 +1,226 @@
-"""Mic and sys-audio mute/unmute control tests."""
+"""Actual native mute boundaries; two explicit caller-only sys fault injections."""
 
 from __future__ import annotations
 
 import threading
-from dataclasses import replace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 
-from scarecrow.app import AppState, InfoBar, ScarecrowApp
-from scarecrow.batch_jobs import BatchCoordinatorBindings
-from scarecrow.batching import BatchCoordinator
-from scarecrow.capture_factories import CaptureFactories
-from scarecrow.config import Config
-from tests.helpers import _mock_recorder, _mock_sys_capture, _mock_transcriber, _sys_app
+from scarecrow.native_runtime import CommandName, RuntimeCommand
+from tests._native_runtime_support import _fake_stt
+from tests.native_pipeline_harness import native_pipeline
 
 
-def _app_with_submit_observer(transcriber, observer, *, cfg=None) -> ScarecrowApp:
-    """Build an app with the supported batch submission observation seam."""
-
-    def batch_factory(bindings: BatchCoordinatorBindings) -> BatchCoordinator:
-        bindings.on_submit = observer
-        return BatchCoordinator(bindings)
-
-    factories = replace(CaptureFactories.for_app(), batch_factory=batch_factory)
-    app = ScarecrowApp(
-        transcriber=transcriber,
-        cfg=cfg,
-        sys_audio=False,
-        factories=factories,
-    )
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    return app
-
-
-# ---------------------------------------------------------------------------
-# action_mute_sys()
-# ---------------------------------------------------------------------------
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_mute_sys_toggles_flag(mock_session, mock_rec, mock_sac) -> None:
-    """action_mute_sys() sets _sys_muted to True on first call."""
-    mock_sys = _mock_sys_capture()
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        assert app._sys_muted is False
-        app.action_mute_sys()
-        assert app._sys_muted is True
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_mute_sys_pauses_capture(mock_session, mock_rec, mock_sac) -> None:
-    """action_mute_sys() calls pause() on the sys capture."""
-    mock_sys = _mock_sys_capture()
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app.action_mute_sys()
-        assert app._runtime_capture.resource_view.aec is not None
-        assert app._runtime_capture.resource_view.aec._far_paused is True
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_unmute_sys_resumes_capture(mock_session, mock_rec, mock_sac) -> None:
-    """action_mute_sys() twice: second call resumes the capture."""
-    mock_sys = _mock_sys_capture()
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app.action_mute_sys()  # mute
-        app.action_mute_sys()  # unmute
-        assert app._runtime_capture.resource_view.aec is not None
-        assert app._runtime_capture.resource_view.aec._far_paused is False
-        assert app._sys_muted is False
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_mute_sys_noop_when_not_recording(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """action_mute_sys() does nothing when state is not RECORDING."""
-    mock_sys = _mock_sys_capture()
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        # Force state to IDLE without going through normal shutdown
-        app._reactive_state = AppState.IDLE
-        app.action_mute_sys()
-        assert app._sys_muted is False
-        mock_sys.pause.assert_not_called()
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_mute_sys_noop_when_no_capture(mock_session, mock_rec) -> None:
-    """action_mute_sys() with no sys capture does not crash."""
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    async with app.run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        assert app.state is AppState.RECORDING
-        assert app._runtime_capture.resource_view.system is None
-        # Must not raise
-        app.action_mute_sys()
-        assert app._sys_muted is False
-
-
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_info_bar_reflects_sys_muted(mock_session, mock_rec, mock_sac) -> None:
-    """After action_mute_sys(), InfoBar.sys_muted is True."""
-    mock_sys = _mock_sys_capture()
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app.action_mute_sys()
-        await pilot.pause()
-        bar = app.query_one(InfoBar)
-        assert bar.sys_muted is True
-
-
-# ---------------------------------------------------------------------------
-# action_mute_mic()
-# ---------------------------------------------------------------------------
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_mute_mic_toggles_flag(mock_session, mock_rec) -> None:
-    """action_mute_mic() sets _mic_muted to True on first call."""
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    async with app.run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        assert app.state is AppState.RECORDING
-        assert app._mic_muted is False
-        app.action_mute_mic()
-        assert app._mic_muted is True
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_mute_mic_pauses_recorder(mock_session, mock_rec) -> None:
-    """action_mute_mic() calls pause() on the audio recorder."""
-    recorder = _mock_recorder()
-    mock_rec.return_value = recorder
-    mock_session.return_value = MagicMock()
-
-    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    async with app.run_test() as pilot:
-        await pilot.press("enter")
-        if app._batch_timer is not None:
-            app._batch_timer.pause()
-        await pilot.pause(delay=0.3)
-        recorder.pause.reset_mock()
-        app.action_mute_mic()
-        recorder.pause.assert_called_once()
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_unmute_mic_resumes_recorder(mock_session, mock_rec) -> None:
-    """action_mute_mic() twice: second call resumes the recorder."""
-    recorder = _mock_recorder()
-    mock_rec.return_value = recorder
-    mock_session.return_value = MagicMock()
-
-    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    async with app.run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app.action_mute_mic()  # mute
-        recorder.resume.reset_mock()
-        app.action_mute_mic()  # unmute
-        recorder.resume.assert_called_once()
-        assert app._mic_muted is False
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_info_bar_reflects_mic_muted(mock_session, mock_rec) -> None:
-    """After action_mute_mic(), InfoBar.mic_muted is True."""
-    recorder = _mock_recorder()
-    mock_rec.return_value = recorder
-    mock_session.return_value = MagicMock()
-
-    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    async with app.run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app.action_mute_mic()
-        await pilot.pause()
-        bar = app.query_one(InfoBar)
-        assert bar.mic_muted is True
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_mute_mic_no_streak_no_audio_leaves_window_untouched(
-    mock_session, mock_rec
-) -> None:
-    """No pending streak and an empty pre-mute drain: nothing is submitted,
-    and the mic window-start must NOT advance either — regression guard for
-    a scope-creep bug caught during Finding-1's fix, where the window was
-    briefly called unconditionally and silently moved the window forward
-    even when nothing was submitted."""
-    recorder = _mock_recorder()  # drain_buffer() defaults to None
-    mock_rec.return_value = recorder
-    mock_session.return_value = MagicMock()
-
-    submit_calls: list[tuple] = []
-    app = _app_with_submit_observer(
-        _mock_transcriber(),
-        lambda source, audio, elapsed: submit_calls.append(
-            ((source, audio, elapsed), {})
-        ),
-    )
-    async with app.run_test() as pilot:
-        await pilot.press("enter")
-        if app._batch_timer is not None:
-            app._batch_timer.pause()
-        await pilot.pause(delay=0.3)
-
-        original_window_start = app._batch.snapshot.mic_window_start
-
-        app.action_mute_mic()
-
-        assert submit_calls == []
-        assert app._batch.snapshot.mic_window_start == original_window_start
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_mute_mic_merges_pending_low_floor_streak(mock_session, mock_rec) -> None:
-    """action_mute_mic() must not strand a pending low-floor rescue streak
-    across the mute gap (bug-hunter review round 2 2026-07-24, Finding 1 —
-    mute is a drain/gap boundary of the same class as pause; left unfixed,
-    a pending streak would survive an arbitrarily long mute gap and later
-    glue pre-mute and post-mute audio together under a stale timestamp).
-
-    A pending streak plus a fresh pre-mute remainder must merge into one
-    submission, contiguous-audio-first, stamped with the streak's earlier
-    window-start."""
-    recorder = _mock_recorder()
-    pending_audio = np.full(4, 0.1, dtype=np.float32)
-    fresh_audio = np.full(6, 0.2, dtype=np.float32)
-    mock_rec.return_value = recorder
-    mock_session.return_value = MagicMock()
-
-    submit_calls: list[tuple] = []
-    app = _app_with_submit_observer(
-        _mock_transcriber(),
-        lambda source, audio, elapsed: submit_calls.append((source, audio, elapsed)),
-        cfg=Config(VAD_LOW_FLOOR_STREAK=2),
-    )
-    async with app.run_test() as pilot:
-        await pilot.press("enter")
-        if app._batch_timer is not None:
-            app._batch_timer.pause()
-        await pilot.pause(delay=0.3)
-
-        # Keep the fixture silent until startup has settled and its timer is
-        # paused; otherwise startup may submit this audio under suite load.
-        recorder.drain_to_silence.return_value = (
-            pending_audio,
-            [0.001] * 4 + [0.0001] * 6,
+def _mute(owner, source, muted):
+    return owner._runtime.dispatch(
+        RuntimeCommand(
+            CommandName.MUTE, f"{source}-{muted}", {"source": source, "muted": muted}
         )
-        recorder.drain_buffer.return_value = fresh_audio
-        app._batch.reset_windows(3)
-        app._batch.poll_drain(app._runtime_capture.resource_view.mic, None, elapsed=3)
-        await pilot.pause()
-        assert app._batch.snapshot.low_floor_streak == 1
-
-        app.action_mute_mic()
-
-        assert app._batch.snapshot.low_floor_streak == 0
-        assert app._batch.snapshot.low_floor_pending_count == 0
-        assert len(submit_calls) == 1
-        source, audio, elapsed = submit_calls[0]
-        assert source == "mic"
-        assert np.array_equal(audio, np.concatenate([pending_audio, fresh_audio]))
-        assert elapsed == 3  # the streak's earlier window-start
+    )
 
 
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_mute_mic_discards_pending_low_floor_streak_when_executor_busy(
-    mock_session, mock_rec
-) -> None:
-    """Mirrors this call site's pre-existing "discard fresh audio if the
-    executor is busy" policy: a pending low-floor streak gets the same
-    treatment (discarded, not stranded to be incorrectly glued to
-    post-unmute audio later) rather than silently surviving the mute gap."""
-    recorder = _mock_recorder()
-    pending_audio = np.full(4, 0.1, dtype=np.float32)
-    mock_rec.return_value = recorder
-    mock_session.return_value = MagicMock()
-
-    transcriber = _mock_transcriber()
-    started = threading.Event()
-    release = threading.Event()
-
-    def blocking_transcribe(*_args, **_kwargs):
-        started.set()
-        release.wait(timeout=2)
-        return ""
-
-    transcriber.transcribe_batch.side_effect = blocking_transcribe
-    app = _app_with_submit_observer(transcriber, lambda *_args: None)
-    async with app.run_test() as pilot:
-        await pilot.press("enter")
-        if app._batch_timer is not None:
-            app._batch_timer.pause()
-        await pilot.pause(delay=0.3)
-
-        # Keep the fixture silent until startup has settled and its timer is
-        # paused; otherwise startup may consume the pending low-floor drain.
-        recorder.drain_to_silence.return_value = (
-            pending_audio,
-            [0.001] * 4 + [0.0001] * 6,
-        )
-        recorder.drain_buffer.return_value = np.full(6, 0.2, dtype=np.float32)
-        app._batch.reset_windows(3)
-        app._batch.poll_drain(app._runtime_capture.resource_view.mic, None, elapsed=3)
-        await pilot.pause()
-        assert app._batch.snapshot.low_floor_streak == 1
-        app._batch.submit("mic", np.ones(4, dtype=np.float32), 4)
-        assert started.wait(timeout=2)
-        assert app._batch.snapshot.mic_busy is True
-
-        app.action_mute_mic()
-
-        assert app._batch.snapshot.low_floor_streak == 0
-        assert app._batch.snapshot.low_floor_pending_count == 0
-        release.set()
-        await pilot.pause()
+def _feed_raw(owner, level, chunks):
+    for _ in range(chunks):
+        owner.audio_recorder._stream.feed(np.full((4800, 1), level, np.int16))
 
 
-# ---------------------------------------------------------------------------
-# Audit gap: action_mute_mic/action_mute_sys handle pause()/resume() failures
-# the same way action_pause does — a broad `except Exception`, not a narrow
-# PortAudioError-only guard (mirrors test_app_recording.py's
-# test_pause_handles_stream_stop_failure / test_resume_handles_stream_start_
-# failure). Exercised with a plain RuntimeError and a plain OSError to prove
-# the guard is genuinely broad, not tied to one exception type.
-# ---------------------------------------------------------------------------
+def _pending(owner):
+    owner._cfg.VAD_LOW_FLOOR_STREAK = 2
+    owner._batch.reset_windows(3)
+    _feed_raw(owner, 40, 7)
+    _feed_raw(owner, 0, 13)
+    owner._batch.poll_drain(owner.audio_recorder, None, 3)
+    assert owner._batch.snapshot.low_floor_streak == 1
+    return np.concatenate(owner._batch._impl._low_floor_pending_audio).copy()
 
 
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_mute_mic_handles_pause_failure(mock_session, mock_rec) -> None:
-    """action_mute_mic must not crash if recorder.pause() raises."""
-    recorder = _mock_recorder()
-    recorder.pause.side_effect = RuntimeError("device disconnected")
-    mock_rec.return_value = recorder
-    mock_session.return_value = MagicMock()
-
-    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    async with app.run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-
-        # Must not raise
-        app.action_mute_mic()
-
-        # Mute state still flips regardless of the hardware failure.
-        assert app._mic_muted is True
+async def test_mute_sys_toggles_flag():
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        assert not owner._sys_muted
+        assert _mute(owner, "sys", True).ok
+        assert owner._sys_muted
 
 
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_unmute_mic_handles_resume_failure(mock_session, mock_rec) -> None:
-    """action_mute_mic (resume branch) must not crash if recorder.resume() raises."""
-    recorder = _mock_recorder()
-    mock_rec.return_value = recorder
-    mock_session.return_value = MagicMock()
-
-    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=False)
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    async with app.run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-
-        app.action_mute_mic()  # mute (pause succeeds)
-        recorder.resume.side_effect = OSError("device gone")
-
-        # Must not raise
-        app.action_mute_mic()  # unmute
-
-        assert app._mic_muted is False
+async def test_mute_sys_pauses_capture():
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        system = owner.sys_capture
+        with patch.object(system, "pause", wraps=system.pause) as pause:
+            assert _mute(owner, "sys", True).ok
+            pause.assert_called_once()
+        assert system._paused and owner.aec_capture._far_paused
 
 
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_mute_sys_handles_pause_failure(mock_session, mock_rec, mock_sac) -> None:
-    """action_mute_sys must not crash if sys_capture.pause() raises."""
-    mock_sys = _mock_sys_capture()
-    mock_sys.pause.side_effect = RuntimeError("device disconnected")
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-
-        # Must not raise
-        app.action_mute_sys()
-
-        assert app._sys_muted is True
+async def test_unmute_sys_resumes_capture():
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        assert _mute(owner, "sys", True).ok
+        system = owner.sys_capture
+        with patch.object(system, "resume", wraps=system.resume) as resume:
+            assert _mute(owner, "sys", False).ok
+            resume.assert_called_once()
+        assert not system._paused and not owner.aec_capture._far_paused
+        assert not owner._sys_muted
 
 
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_unmute_sys_handles_resume_failure(
-    mock_session, mock_rec, mock_sac
-) -> None:
-    """action_mute_sys (resume branch) must not crash if sys_capture.resume() raises."""
-    mock_sys = _mock_sys_capture()
-    mock_sac.return_value = mock_sys
-    mock_rec.return_value = _mock_recorder()
-    mock_session.return_value = MagicMock()
+async def test_mute_sys_noop_when_not_recording():
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        system = owner.sys_capture
+        owner.stop()
+        with patch.object(system, "pause", wraps=system.pause) as pause:
+            assert not _mute(owner, "sys", True).ok
+            assert not owner._sys_muted
+            pause.assert_not_called()
 
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
 
-        app.action_mute_sys()  # mute (pause succeeds)
-        mock_sys.resume.side_effect = OSError("device gone")
+async def test_mute_sys_noop_when_no_capture():
+    async with native_pipeline(with_runtime=True) as owner:
+        assert owner.sys_capture is None
+        assert not _mute(owner, "sys", True).ok
+        assert not owner._sys_muted
 
-        # Must not raise
-        app.action_mute_sys()  # unmute
 
-        assert app._sys_muted is False
+async def test_info_bar_reflects_sys_muted():
+    """Presentation disposition: authoritative native controls replace InfoBar."""
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        assert _mute(owner, "sys", True).ok
+        assert owner.capture_controls_snapshot()["mute"]["sys"]["applied"] is True
+
+
+async def test_mute_mic_toggles_flag():
+    async with native_pipeline(with_runtime=True) as owner:
+        assert not owner._mic_muted
+        assert _mute(owner, "mic", True).ok
+        assert owner._mic_muted
+
+
+async def test_mute_mic_pauses_recorder():
+    async with native_pipeline(with_runtime=True) as owner:
+        recorder = owner.audio_recorder
+        with patch.object(recorder, "pause", wraps=recorder.pause) as pause:
+            assert _mute(owner, "mic", True).ok
+            pause.assert_called_once()
+        assert recorder.is_paused and not recorder._stream.active
+
+
+async def test_unmute_mic_resumes_recorder():
+    async with native_pipeline(with_runtime=True) as owner:
+        assert _mute(owner, "mic", True).ok
+        recorder = owner.audio_recorder
+        with patch.object(recorder, "resume", wraps=recorder.resume) as resume:
+            assert _mute(owner, "mic", False).ok
+            resume.assert_called_once()
+        assert not owner._mic_muted and recorder._stream.active
+
+
+async def test_info_bar_reflects_mic_muted():
+    """Presentation disposition: authoritative native controls replace InfoBar."""
+    async with native_pipeline(with_runtime=True) as owner:
+        assert _mute(owner, "mic", True).ok
+        assert owner.capture_controls_snapshot()["mute"]["mic"]["applied"] is True
+
+
+async def test_mute_mic_no_streak_no_audio_leaves_window_untouched():
+    async with native_pipeline(with_runtime=True) as owner:
+        calls = []
+        owner._batch._impl._bindings.on_submit = lambda *args: calls.append(args)
+        window = owner._batch.snapshot.mic_window_start
+        assert _mute(owner, "mic", True).ok
+        assert calls == []
+        assert owner._batch.snapshot.mic_window_start == window
+
+
+async def test_mute_mic_merges_pending_low_floor_streak():
+    async with native_pipeline(with_runtime=True) as owner:
+        pending = _pending(owner)
+        _feed_raw(owner, 3276, 6)
+        submitted, fresh = [], []
+        owner._batch._impl._bindings.on_submit = lambda *args: submitted.append(args)
+        recorder = owner.audio_recorder
+        drain = recorder.drain_buffer_with_spans
+
+        def observe_drain():
+            result = drain()
+            if result is not None:
+                fresh.append(result.audio.copy())
+            return result
+
+        with patch.object(
+            recorder, "drain_buffer_with_spans", side_effect=observe_drain
+        ):
+            assert _mute(owner, "mic", True).ok
+        assert owner._batch.snapshot.low_floor_streak == 0
+        assert owner._batch.snapshot.low_floor_pending_count == 0
+        assert len(submitted) == 1 and len(fresh) == 1
+        source, audio, elapsed = submitted[0]
+        assert source == "mic" and elapsed == 3
+        assert np.array_equal(audio, np.concatenate([pending, fresh[0]]))
+
+
+async def test_mute_mic_discards_pending_low_floor_streak_when_executor_busy():
+    """The pending accumulator cannot survive the mute gap with a busy job."""
+    async with native_pipeline(with_runtime=True) as owner:
+        _pending(owner)
+        _feed_raw(owner, 3276, 6)
+        entered, release = threading.Event(), threading.Event()
+
+        def rpc(audio, **kwargs):
+            entered.set()
+            assert release.wait(2)
+            return _fake_stt(audio, **kwargs)
+
+        with patch("scarecrow.transcriber.client.stt_pcm", side_effect=rpc):
+            try:
+                assert owner._batch.submit("mic", np.full(16000, 0.244, np.float32), 4)
+                assert entered.wait(1)
+                assert owner._batch.snapshot.mic_busy
+                assert _mute(owner, "mic", True).ok
+                assert owner._batch.snapshot.low_floor_streak == 0
+                assert owner._batch.snapshot.low_floor_pending_count == 0
+            finally:
+                release.set()
+
+
+async def test_mute_mic_handles_pause_failure():
+    async with native_pipeline(with_runtime=True) as owner:
+        with patch.object(
+            owner.audio_recorder._stream,
+            "stop",
+            side_effect=RuntimeError("device disconnected"),
+        ):
+            assert not _mute(owner, "mic", True).ok
+        assert owner._mic_muted
+        assert owner.capture_controls_snapshot()["mute"]["mic"]["state"] == "failed"
+
+
+async def test_unmute_mic_handles_resume_failure():
+    async with native_pipeline(with_runtime=True) as owner:
+        assert _mute(owner, "mic", True).ok
+        with patch.object(
+            owner.audio_recorder._stream, "start", side_effect=OSError("device gone")
+        ):
+            assert not _mute(owner, "mic", False).ok
+        assert not owner._mic_muted
+        assert owner.capture_controls_snapshot()["mute"]["mic"]["state"] == "failed"
+
+
+async def test_mute_sys_handles_pause_failure():
+    """Explicit caller fault injection; this does not qualify sys hardware."""
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        with patch.object(
+            owner.sys_capture, "pause", side_effect=RuntimeError("device disconnected")
+        ):
+            assert not _mute(owner, "sys", True).ok
+        assert owner._sys_muted
+        assert owner.capture_controls_snapshot()["mute"]["sys"]["state"] == "failed"
+
+
+async def test_unmute_sys_handles_resume_failure():
+    """Explicit caller fault injection; this does not qualify sys hardware."""
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        assert _mute(owner, "sys", True).ok
+        with patch.object(
+            owner.sys_capture, "resume", side_effect=OSError("device gone")
+        ):
+            assert not _mute(owner, "sys", False).ok
+        assert not owner._sys_muted
+        assert owner.capture_controls_snapshot()["mute"]["sys"]["state"] == "failed"

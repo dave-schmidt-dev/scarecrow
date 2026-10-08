@@ -1,163 +1,112 @@
-"""Regression coverage for per-instance watchdog warm-up grace.
-
-A long-running session can create a new recorder, sys capture, or AEC stream.
-Those objects must receive their own warm-up window; session elapsed time is
-not a proxy for the age of a replacement capture.
-"""
+"""Actual recorder/AEC instances receive grace independently of session age."""
 
 from __future__ import annotations
 
+import asyncio
 import time
-from unittest.mock import MagicMock
+from unittest.mock import patch
 
-from scarecrow import capture_aec, devices
-from scarecrow.app import AppState, ScarecrowApp
-from tests.helpers import (
-    _app,
-    _install_sync_teardown,
-    _mock_recorder,
-)
+import numpy as np
+
+from scarecrow.aec_recovery import DEVICE_LOSS_THRESHOLD, WARMUP_GRACE
+from tests.native_pipeline_harness import _settle_aec, native_pipeline
 
 NOW = 1000.0
 MID_SESSION = 60
-DISCRIMINATING_AGE = 5.0  # > 3s loss threshold, < 10s warm-up grace
+DISCRIMINATING_AGE = 5.0
 
 
-def test_warmup_threshold_uses_capture_age_not_session_age() -> None:
-    app = _app()
-
-    assert app._warmup_threshold(NOW - DISCRIMINATING_AGE, NOW) == 10.0
-    assert app._warmup_threshold(NOW - 11.0, NOW) == app._DEVICE_LOSS_THRESHOLD
-    assert app._warmup_threshold(0.0, NOW) == app._DEVICE_LOSS_THRESHOLD
-
-
-def test_warmup_threshold_is_independent_of_session_elapsed() -> None:
-    app = _app()
-    app._elapsed = MID_SESSION
-
-    # The old implementation selected 3s solely from this session age. The
-    # replacement capture is only 5s old and still receives the 10s grace.
-    assert app._warmup_threshold(NOW - DISCRIMINATING_AGE, NOW) == app._WARMUP_GRACE
-    assert app._DEVICE_LOSS_THRESHOLD < app._WARMUP_GRACE
+async def test_warmup_threshold_uses_capture_age_not_session_age():
+    async with native_pipeline() as owner:
+        threshold = owner._aec_policy.warmup_threshold
+        assert threshold(NOW - DISCRIMINATING_AGE, NOW) == 10.0
+        assert threshold(NOW - 11, NOW) == DEVICE_LOSS_THRESHOLD
+        assert threshold(0, NOW) == DEVICE_LOSS_THRESHOLD
 
 
-def _recording_mic_app(recorder: MagicMock) -> ScarecrowApp:
-    app = _app()
-    app._sync_info_bar = MagicMock()  # type: ignore[method-assign]
-    app.state = AppState.RECORDING
-    app._runtime_capture.update_resources(mic=recorder)
-    app._capture_busy = False
-    app._mic_muted = False
-    # Avoid topology refresh in this recorder-only watchdog test. An empty
-    # baseline represents the startup state before CoreAudio identity is known.
-    app._ca_device_count = 0
-    app._ca_device_uids = None
-    app._warn_transcript = MagicMock()  # type: ignore[method-assign]
-    app._set_status = MagicMock()  # type: ignore[method-assign]
-    return app
+async def test_warmup_threshold_is_independent_of_session_elapsed():
+    async with native_pipeline() as owner:
+        owner._elapsed = MID_SESSION
+        assert (
+            owner._aec_policy.warmup_threshold(NOW - DISCRIMINATING_AGE, NOW)
+            == WARMUP_GRACE
+        )
+        assert DEVICE_LOSS_THRESHOLD < WARMUP_GRACE
 
 
-def test_mid_session_recorder_rebuild_gets_its_own_grace() -> None:
-    recorder = _mock_recorder()
-    recorder.has_received_callback = True
-    recorder.seconds_since_last_callback = DISCRIMINATING_AGE
-    recorder.default_device_changed = False
-    recorder.is_stream_dead = False
-    recorder.is_stream_active = False
-    recorder._start_monotonic = time.monotonic() - DISCRIMINATING_AGE
-
-    app = _recording_mic_app(recorder)
-    app._elapsed = MID_SESSION
-
-    devices.check_device_loss(app)
-
-    recorder.restart_stream.assert_not_called()
-
-
-def test_active_stall_waits_for_capture_warmup() -> None:
-    recorder = _mock_recorder()
-    recorder.has_received_callback = True
-    recorder.seconds_since_last_callback = DISCRIMINATING_AGE
-    recorder.default_device_changed = False
-    recorder.is_stream_dead = False
-    recorder.is_stream_active = True
-    recorder._start_monotonic = time.monotonic() - DISCRIMINATING_AGE
-
-    app = _recording_mic_app(recorder)
-    app._elapsed = MID_SESSION
-    _install_sync_teardown(app)
-
-    devices.check_device_loss(app)
-
-    recorder.restart_stream.assert_not_called()
-
-
-def test_active_stall_restarts_after_capture_warmup() -> None:
-    recorder = _mock_recorder()
-    recorder.has_received_callback = True
-    recorder.seconds_since_last_callback = DISCRIMINATING_AGE
-    recorder.default_device_changed = False
-    recorder.is_stream_dead = False
-    recorder.is_stream_active = True
-    recorder._start_monotonic = time.monotonic() - 11.0
-
-    app = _recording_mic_app(recorder)
-    app._elapsed = MID_SESSION
-    _install_sync_teardown(app)
-
-    devices.check_device_loss(app)
-
-    recorder.restart_stream.assert_called_once()
+async def _raw_observation(*, active, start_age):
+    async with native_pipeline(with_runtime=True) as owner:
+        recorder = owner.audio_recorder
+        stream, writer, archive = (
+            recorder._stream,
+            recorder._writer_thread,
+            recorder._sound_file,
+        )
+        stream.feed(np.zeros((480, 1), np.int16))
+        recorder._start_monotonic = time.monotonic() - start_age
+        recorder._last_callback_time = time.monotonic() - DISCRIMINATING_AGE
+        stream.active = active
+        with patch.object(
+            recorder, "restart_stream", wraps=recorder.restart_stream
+        ) as restart:
+            owner.poll(MID_SESSION)
+            handle = getattr(owner, "_raw_restart_pending", None)
+            if handle is not None:
+                deadline = time.monotonic() + 2
+                while (
+                    not handle.done
+                    or owner.operation_token(handle.operation_id) is not None
+                ):
+                    assert time.monotonic() < deadline
+                    await asyncio.sleep(0.005)
+                assert handle.wait(0).ok
+                assert recorder._stream is not stream and stream.closed
+            else:
+                assert recorder._stream is stream and not stream.closed
+            assert recorder._writer_thread is writer and writer.is_alive()
+            assert recorder._sound_file is archive and not archive.closed
+        return restart
 
 
-def _recording_aec_app(aec: MagicMock) -> ScarecrowApp:
-    app = _app()
-    app._sync_info_bar = MagicMock()  # type: ignore[method-assign]
-    app.state = AppState.RECORDING
-    app._mic_muted = False
-    app._capture_busy = False
-    app._runtime_capture.update_resources(aec=aec)
-    app._runtime_capture.update_resources(mic=_mock_recorder())
-    app._tick_restarted_aggregates = set()
-    app._tick_start_alive = {"sys": False, "aec": False}
-    app._aec_policy.abandoned = False
-    app._aec_policy.recovery_failing = False
-    app._aec_policy.recovery_failures = 0
-    app._aec_policy.full_rebuild_failures = 0
-    app._aec_policy.last_alive_state = None
-    app._aec_policy.alive_since = None
-    app._aec_policy.last_recovery_time = 0.0
-    app._aec_policy.last_full_rebuild_time = 0.0
-    app._warn_transcript = MagicMock()  # type: ignore[method-assign]
-    _install_sync_teardown(app)
-    return app
+async def test_mid_session_recorder_rebuild_gets_its_own_grace():
+    (
+        await _raw_observation(active=False, start_age=DISCRIMINATING_AGE)
+    ).assert_not_called()
 
 
-def test_mid_session_aec_rebuild_gets_its_own_grace() -> None:
-    aec = MagicMock()
-    aec.is_alive = False
-    aec.has_received_callback = True
-    aec.restart_stream = MagicMock()
-
-    app = _recording_aec_app(aec)
-    app._elapsed = MID_SESSION
-    app._aec_started_at = time.monotonic() - DISCRIMINATING_AGE
-
-    capture_aec.recover_aec_if_dead(app)
-
-    aec.restart_stream.assert_not_called()
+async def test_active_stall_waits_for_capture_warmup():
+    (
+        await _raw_observation(active=True, start_age=DISCRIMINATING_AGE)
+    ).assert_not_called()
 
 
-def test_aec_recovers_after_its_own_grace_expires() -> None:
-    aec = MagicMock()
-    aec.is_alive = False
-    aec.has_received_callback = True
-    aec.restart_stream = MagicMock()
+async def test_active_stall_restarts_after_capture_warmup():
+    (await _raw_observation(active=True, start_age=11)).assert_called_once()
 
-    app = _recording_aec_app(aec)
-    app._elapsed = MID_SESSION
-    app._aec_started_at = time.monotonic() - 11.0
 
-    capture_aec.recover_aec_if_dead(app)
+async def _aec_observation(age):
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        owner.audio_recorder._stream.feed(np.zeros((480, 1), np.int16))
+        aec = owner.aec_capture
+        aec._stream.feed(np.zeros((480, 2), np.float32))
+        _settle_aec(owner)
+        old_stream, handle = aec._stream, aec._handle
+        old_stream.active = False
+        aec._last_callback_time = time.monotonic() - DISCRIMINATING_AGE
+        owner._aec_liveness_started_at = time.monotonic() - age
+        with patch.object(aec, "restart_stream", wraps=aec.restart_stream) as restart:
+            owner.poll(MID_SESSION)
+            if restart.call_count:
+                assert aec._stream is not old_stream and old_stream.closed
+                assert aec._handle is handle and aec._stream.active
+            else:
+                assert aec._stream is old_stream and not old_stream.closed
+        return restart
 
-    aec.restart_stream.assert_called_once()
+
+async def test_mid_session_aec_rebuild_gets_its_own_grace():
+    (await _aec_observation(DISCRIMINATING_AGE)).assert_not_called()
+
+
+async def test_aec_recovers_after_its_own_grace_expires():
+    (await _aec_observation(11)).assert_called_once()

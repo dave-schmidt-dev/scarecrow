@@ -56,9 +56,11 @@ class CorpusWriterMixin:
         hand-off guard (``is not None``) stays a correct no-op.
         """
         try:
+            self._corpus_archive_closed = False
             sink_dir = _corpus_sink_dir()
             sink_dir.mkdir(parents=True, exist_ok=True)
             self._corpus_queue = queue.Queue(maxsize=_CORPUS_QUEUE_MAXSIZE)
+            self._corpus_worker_queue = self._corpus_queue
             self._corpus_drop_count = 0
             self._corpus_thread = threading.Thread(
                 target=self._corpus_writer_loop,
@@ -67,13 +69,16 @@ class CorpusWriterMixin:
                 daemon=True,
             )
             self._corpus_thread.start()
-        except Exception:
+        except Exception as exc:
+            self._corpus_errors.append(f"corpus startup: {exc}")
             log.exception(
                 "Failed to start AEC corpus-capture writer -- continuing "
                 "without corpus capture (INV-6)"
             )
             self._corpus_queue = None
-            self._corpus_thread = None
+            if self._corpus_thread is None or not self._corpus_thread.is_alive():
+                self._corpus_thread = None
+                self._corpus_worker_queue = None
 
     def _corpus_writer_loop(self, sink_dir: Path) -> None:
         """Blocking-consume post-AEC frames onto a per-session ``.wav`` sink.
@@ -103,7 +108,13 @@ class CorpusWriterMixin:
                 wav_file.setframerate(APM_SAMPLE_RATE)
 
                 while True:
-                    item = q.get()
+                    try:
+                        item = q.get(timeout=0.02)
+                    except queue.Empty:
+                        if self._corpus_stop.is_set():
+                            clean_close = True
+                            break
+                        continue
                     try:
                         if item is None:
                             clean_close = True
@@ -124,6 +135,7 @@ class CorpusWriterMixin:
                         # a file a failed write touched must never be
                         # exposed under the final *.wav name the Phase C
                         # glob trusts.
+                        self._corpus_errors.append(f"corpus write: {exc}")
                         log.warning(
                             "AEC corpus writer failed to write a frame (%s) "
                             "-- disabling corpus capture for this session "
@@ -139,7 +151,9 @@ class CorpusWriterMixin:
             # expose under the final name the Phase C glob matches.
             if clean_close:
                 tmp_path.replace(final_path)
-        except Exception:
+                self._corpus_archive_closed = True
+        except Exception as exc:
+            self._corpus_errors.append(f"corpus close: {exc}")
             log.exception("AEC corpus writer failed for sink %s", tmp_path)
 
     def _atexit_cleanup(self) -> None:

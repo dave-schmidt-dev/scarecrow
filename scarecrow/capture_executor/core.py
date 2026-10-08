@@ -8,7 +8,7 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from scarecrow.aec_recovery import (
@@ -32,8 +32,10 @@ from .primitives import (
     log,
 )
 from .rotation import RotationMixin
+from .startup import StartupMixin
 from .status import StatusMixin
 from .teardown import TeardownMixin
+from .topology import TopologyMixin
 
 if TYPE_CHECKING:
     from scarecrow.native_runtime import RuntimeCoordinator
@@ -41,9 +43,11 @@ if TYPE_CHECKING:
 
 class HeadlessCaptureExecutor(
     StatusMixin,
+    StartupMixin,
     DeviceControlMixin,
     MonitoringMixin,
     RotationMixin,
+    TopologyMixin,
     AecRecoveryMixin,
     TeardownMixin,
     PostprocessingMixin,
@@ -135,6 +139,9 @@ class HeadlessCaptureExecutor(
         self._audio_recorder = None
         self._sys_capture = None
         self._aec_capture = None
+        self._stt_source_session = None
+        self._stt_source_kind = None
+        self._pending_raw_flush = False
         self._far_sink_holder = None
         self._batch = None
         self._recording = False
@@ -163,6 +170,9 @@ class HeadlessCaptureExecutor(
         self._raw_mic_healthy: bool | None = None
         self._last_meter = 0.0
         self._segment = 1
+        self._ca_device_count: int | None = None
+        self._ca_device_uids: frozenset[str] | None = None
+        self._ca_baseline_session = None
         self._mic_device_id: int | None = None
         self._aggregate_sample_rate: int = 0
         self._pipeline_thread: threading.Thread | None = None
@@ -272,109 +282,46 @@ class HeadlessCaptureExecutor(
             self._cfg = config.config
         return self._cfg
 
-    def start(self, payload: Mapping[str, object]) -> object:
-        """Open one raw archive plus optional aggregate/AEC sources."""
-        with self._controls_lock, self._lock:
-            if self._recording:
-                raise RuntimeError("capture is already active")
-            CaptureControlsMixin._reconcile_startup_gains(self)
-            self._mic_device_id = None
-            self._discarded = False
-            self._post_processing_pending = False
-            self._annotation_history = []
-            self._annotation_revision = 0
-            self._postprocessing_resumable = True
-            self._recovery_warning = None
-            self._skip_summary = False
-            self._word_count = 0
-            self._stop_event.clear()
-            self._session = self._make_session(payload)
-            self._register_session_address(self._session)
-            self._audio_recorder = self._make_recorder(self._session)
-            self._far_sink_holder = None
-            handle = self._prepare_tap()
-            if self._sys_audio or handle is not None:
-                from scarecrow.aec_capture import FarFrameSinkHolder
-
-                self._far_sink_holder = FarFrameSinkHolder(required=self._sys_audio)
-                self._far_sink_holder.boundary = self._system_boundary
-            try:
-                CaptureControlsMixin._start_controlled_source(
-                    self, self._audio_recorder, "mic"
-                )
-                self._sys_capture = self._make_system_capture(self._session, handle)
-                if self._sys_capture is not None:
-                    if self._system_boundary is not None:
-                        self._system_boundary.bind(
-                            self._sys_capture,
-                            generation=self._capture_generation + 1,
-                            segment=1,
-                            revision=self._preferences_store.snapshot().revision,
-                        )
-                        proof = self._system_boundary.fresh_proof()
-                        if proof is not None:
-                            self._system_boundary.resume(proof)
-                    CaptureControlsMixin._start_controlled_source(
-                        self, self._sys_capture, "sys"
-                    )
-                    self._far_sink_holder.target = self._sys_capture.ingest_frames
-                self._mic_tap_handle = None
-                self._aec_capture = self._make_aec(handle)
-                CaptureControlsMixin._start_controlled_source(
-                    self, self._aec_capture, "aec"
-                )
-                self._batch = self._build_batch()
-            except Exception:
-                self._teardown_sources()
-                if self.live_turn_sink is not None:
-                    self.live_turn_sink.end()
-                if self._session is not None:
-                    with contextlib.suppress(Exception):
-                        self._session.finalize()
-                    with contextlib.suppress(Exception):
-                        self._session.release_active_marker()
-                self._session = None
-                self._sync_resource_projection(state=ResourceState.EMPTY)
-                raise
-            self._recording = True
-            self._paused = False
-            self._capture_generation += 1
-            self._started_at = self._monotonic()
-            self._session_started_at = time.time()
-            self._aec_liveness_started_at = self._started_at
-            self._elapsed = 0
-            self._segment = 1
-            opened_device_id = getattr(self._audio_recorder, "_opened_device_id", None)
-            self._mic_device_id = (
-                opened_device_id
-                if isinstance(opened_device_id, int)
-                and not isinstance(opened_device_id, bool)
-                else None
-            )
-            self._sync_resource_projection(state=ResourceState.LIVE)
-            cfg = self._default_cfg()
-            self._aggregate_sample_rate = int(
-                getattr(handle, "sample_rate", None) or cfg.RECORDING_SAMPLE_RATE
-            )
-            self._aec_policy.reset_for_new_session()
-            self._raw_mic_healthy = None
-            self._reset_liveness()
-            self._poll_thread = threading.Thread(
-                target=self._poll_loop, name="scarecrow-headless-poll", daemon=True
-            )
-            self._poll_thread.start()
-            self._runtime_status("Recording")
-            return str(self._session.session_dir)
-
     def _stt_source(self):
+        """Resolve the ready source and remember one raw-to-AEC handoff."""
+        if self._stt_source_session is not self._session:
+            self._stt_source_session = self._session
+            self._stt_source_kind = None
+            self._pending_raw_flush = False
         aec = self._aec_capture
-        if (
+        ready = (
             aec is not None
             and bool(getattr(aec, "is_alive", False))
             and bool(getattr(aec, "has_received_callback", False))
+        )
+        kind = "aec" if ready else "raw"
+        if kind == "aec" and self._stt_source_kind == "raw":
+            self._pending_raw_flush = True
+        self._stt_source_kind = kind
+        return aec if ready else self._audio_recorder
+
+    def _discard_raw_if_aec_alive(self):
+        """Submit the fallback tail once, then bound the mirrored raw buffer."""
+        aec = self._aec_capture
+        raw = self._audio_recorder
+        if (
+            self._mic_muted
+            or aec is None
+            or not aec.is_alive
+            or not aec.has_received_callback
+            or raw is None
         ):
-            return aec
-        return self._audio_recorder
+            return
+        if self._pending_raw_flush:
+            batch = self._batch
+            if batch is None:
+                return
+            drain = raw.drain_buffer_with_spans()
+            self._pending_raw_flush = False
+            if drain is not None and len(drain.audio) > 0:
+                batch.submit("mic", drain.audio, self._elapsed, drain.span_map)
+            return
+        raw.drain_buffer()
 
     _ROTATION_POLL_LIMIT: int = 100  # 10 s at 0.1 s intervals
 
@@ -449,6 +396,7 @@ class HeadlessCaptureExecutor(
 
     def resume(self) -> object:
         """Resume all unmuted sources after a pause."""
+        self._assert_hardware_open_admitted()
         self._join_pause_drain_locked()
         with self._lock:
             if not self._recording:
@@ -462,7 +410,7 @@ class HeadlessCaptureExecutor(
                 )
             self._paused = False
             self._started_at = self._monotonic() - self._elapsed
-            self._aec_liveness_started_at = self._monotonic()
+            self._stamp_aec_started("resume")
             # Same instance, restarted clock: drop its alive run so the
             # warm-up grace applies on the way back.
             self._aec_policy.note_warmup_restarted()
@@ -478,11 +426,13 @@ class HeadlessCaptureExecutor(
                 continue
             if resource is self._aec_capture:
                 resume(mic=not self._mic_muted, far=not self._sys_muted)
+                self._assert_hardware_open_admitted(resource=resource)
             elif not (
                 (resource is self._audio_recorder and self._mic_muted)
                 or (resource is self._sys_capture and self._sys_muted)
             ):
                 resume()
+                self._assert_hardware_open_admitted(resource=resource)
         self._runtime_status("Recording")
         return None
 

@@ -7,9 +7,7 @@ Frames arrive from the single mic+tap aggregate through ``ingest_frames``.
 
 from __future__ import annotations
 
-import contextlib
 import logging
-import os
 import queue
 import threading
 import time
@@ -19,33 +17,23 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from scarecrow.audio_util import ChunkBuffer
+from scarecrow.system_audio_ingestion import (
+    INGEST_FENCE_TIMEOUT_SECONDS as INGEST_FENCE_TIMEOUT_SECONDS,
+)
+from scarecrow.system_audio_ingestion import SystemAudioIngestionMixin
+from scarecrow.system_audio_terminal import SystemAudioTerminalMixin
+from scarecrow.system_audio_writer import SystemAudioWriterMixin
 
 if TYPE_CHECKING:
     import soundfile as sf
 
 
-def _is_soundfile_write_error(exc: Exception) -> bool:
-    """Return whether SoundFile.write raised a known persistence error."""
-    if isinstance(exc, (OSError, AssertionError)):
-        return True
-    import soundfile as sf
-
-    soundfile_error = getattr(sf, "SoundFileError", None)
-    return isinstance(soundfile_error, type) and isinstance(exc, soundfile_error)
-
-
 log = logging.getLogger(__name__)
 
-# Upper bound on how long stop() waits for an ingestion that already passed the
-# gate to finish (see _fence_ingestion). Ingestion does no disk I/O -- it is
-# array math plus a put_nowait -- so a real wait is sub-millisecond; this is a
-# liveness backstop against a pathologically stalled callback thread, not a
-# budget. Exceeding it is logged, never raised: a delayed close is preferable
-# to a wedged stop(), and the writer's own join timeout still applies after.
-INGEST_FENCE_TIMEOUT_SECONDS = 2.0
 
-
-class SystemAudioCapture:
+class SystemAudioCapture(
+    SystemAudioIngestionMixin, SystemAudioTerminalMixin, SystemAudioWriterMixin
+):
     """Aggregate-fed system audio archive with STT buffering.
 
     The capture owns only the writer thread and durable file lifecycle. The
@@ -71,6 +59,16 @@ class SystemAudioCapture:
         )
         self._writer_thread: threading.Thread | None = None
         self._shutdown_requested = threading.Event()
+        self._source_condition = threading.Condition()
+        self._open_inflight = False
+        self._open_error = None
+        self._source_closing = False
+        self._source_started = False
+        self._terminal_running = False
+        self._terminal_outcome = None
+        self._terminal_error = None
+        self._terminal_resources = ()
+        self._file_closed = True
         self._lock = threading.Lock()
         self._recording = False
         self._paused = False
@@ -124,132 +122,6 @@ class SystemAudioCapture:
         self._transcription_buffer = ChunkBuffer(
             self._sample_rate, self._stt_sample_rate, input_format="int16"
         )
-
-    def start(self) -> None:
-        """Start the writer and accept aggregate frames."""
-        import soundfile as sf
-
-        if self._recording:
-            return
-
-        if self._writer_thread is not None and self._writer_thread.is_alive():
-            msg = "Cannot start system audio: previous writer thread is still alive"
-            log.error(msg)
-            raise RuntimeError(msg)
-        self._writer_thread = None
-
-        self._sound_file = sf.SoundFile(
-            self._output_path,
-            mode="w",
-            samplerate=self._sample_rate,
-            channels=self._channels,
-            subtype="PCM_16",
-        )
-
-        # Reset durable-close flags for this recording run
-        self._durable_close = False
-        self._close_failed = False
-        self._writer_crashed = False
-        self._disk_write_failed = False
-        self._frames_dropped = 0
-        now = time.monotonic()
-        with self._progress_lock:
-            self._progress_started_at = now
-            self._first_ingest_at = 0.0
-            self._last_ingest_at = 0.0
-            self._ingest_count = 0
-            self._last_write_at = 0.0
-            self._write_count = 0
-
-        # Create incomplete marker — present means WAV has NOT been durably closed
-        self._incomplete_marker_path = self._output_path.with_name(
-            self._output_path.name + ".incomplete"
-        )
-        with contextlib.suppress(OSError):
-            self._incomplete_marker_path.write_text(f"pid={os.getpid()}\n")
-
-        while not self._write_queue.empty():
-            try:
-                self._write_queue.get_nowait()
-            except queue.Empty:
-                break
-        self._shutdown_requested.clear()
-
-        # Clear transcription buffer from any prior run.
-        self._transcription_buffer.clear()
-
-        self._writer_thread = threading.Thread(
-            target=self._writer_loop,
-            name="sys-wav-writer",
-            daemon=True,
-        )
-        self._writer_thread.start()
-
-        try:
-            with self._lock:
-                self._recording = True
-                self._paused = False
-        except Exception:
-            # INV-4: failed start() must not leak the SoundFile fd or writer thread.
-            with self._lock:
-                self._recording = False
-            # Signal the writer to drain + close the SoundFile it owns, then join it.
-            if self._writer_thread is not None:
-                self._bounded_writer_shutdown()
-            raise
-
-    def _bounded_writer_shutdown(self) -> None:
-        """Request a bounded shutdown; drain later if the queue stays full."""
-        if self._writer_thread is None:
-            return
-
-        # A blocked writer can leave no room for the sentinel. The writer will
-        # still exit after draining the queue when it sees this request.
-        self._shutdown_requested.set()
-
-        if self._writer_thread.is_alive():
-            with contextlib.suppress(queue.Full):
-                self._write_queue.put_nowait(None)
-
-        self._writer_thread.join(timeout=self._writer_join_timeout)
-        if self._writer_thread.is_alive():
-            log.error(
-                "Writer thread did not exit within %.1fs; segment left incomplete",
-                self._writer_join_timeout,
-            )
-            self._disk_write_failed = True
-        else:
-            self._writer_thread = None
-
-        if self._writer_crashed:
-            self._disk_write_failed = True
-
-    def stop(self) -> Path:
-        """Stop recording and durably drain the writer.
-
-        NOTE: Does NOT clear the transcription buffer — shutdown code may still need
-        to drain the transcription buffer after stopping the stream.
-
-        The ingestion fence runs FIRST, before the writer is signalled: no
-        frame may enter the queue after the sentinel, and no ingestion may
-        still be running against this object once the writer starts draining.
-        """
-        self._fence_ingestion()
-
-        if self._writer_thread is not None:
-            self._bounded_writer_shutdown()
-
-        return self._output_path
-
-    @property
-    def is_durably_closed(self) -> bool:
-        """True iff the writer thread flushed and closed the WAV cleanly.
-
-        Downstream (compress/diarize/summarize) MUST NOT read the WAV until
-        this is True. False after stop() means the writer hung or the close
-        failed — the segment is incomplete and must not be treated as final.
-        """
-        return self._durable_close
 
     def pause(self) -> None:
         """Pause ingestion without stopping the writer or closing the file."""
@@ -499,242 +371,6 @@ class SystemAudioCapture:
                 self._frames_dropped += 1
                 return False
         return True
-
-    def _write_item(self, item):
-        event = item[2] if len(item) == 3 else None
-        failed_before = self._disk_write_failed
-        self._write_chunk(item[1])
-        if event is not None:
-            with self._lock:
-                event["state"] = (
-                    "write_failed"
-                    if self._disk_write_failed or failed_before
-                    else "written"
-                )
-
-    def ingest_frames(self, mono_f32: np.ndarray) -> None:
-        """Ingest mono aggregate frames without performing blocking I/O.
-
-        ``mono_f32`` is the raw aggregate signal at ``self._sample_rate``.
-        The archive receives pre-gain PCM16 mono samples; gain is applied only
-        to the meters and transcription buffer.  The bounded writer handoff
-        is deliberately ``put_nowait`` so an AEC callback never waits on disk.
-        """
-        boundary = self._routing_boundary
-        if boundary is not None:
-            with boundary.raw_admission() as allowed:
-                if allowed:
-                    self._ingest_authorized_frames(mono_f32)
-                    return
-            boundary.callback(
-                np.asarray(mono_f32).reshape(-1), self._ingest_authorized_frames
-            )
-            return
-        self._ingest_authorized_frames(mono_f32)
-
-    def _ingest_authorized_frames(self, mono_f32):
-        frames = np.asarray(mono_f32, dtype=np.float32).reshape(-1)
-        if frames.size == 0:
-            return
-        raw = np.clip(frames * 32768.0, -32768.0, 32767.0).astype(np.int16)
-        self._ingest_int16(raw)
-
-    def _end_ingest(self) -> None:
-        """Retire one in-flight ingestion and wake a waiting ``stop()``."""
-        with self._ingest_idle:
-            self._ingest_inflight -= 1
-            if self._ingest_inflight <= 0:
-                self._ingest_idle.notify_all()
-
-    def _fence_ingestion(self) -> None:
-        """Shut the ingest gate, then wait out ingestion already past it.
-
-        Two distinct hazards, both of which the pre-fence shape missed:
-
-        1. Taking ``self._lock`` only to set ``_recording = False`` does not
-           fence an ingestion already past that check. It could enqueue after
-           the sentinel ``stop()`` puts next -- stranding the frame behind a
-           drain that has already ended -- or reach a ``SoundFile`` the writer
-           has since closed. Fixed by ``_ingest_int16`` doing its check and its
-           ``put_nowait`` in ONE hold: once this method wins the lock, no
-           further frame can enter, and every frame that did enter is already
-           ahead of the sentinel, which is only put after this returns.
-        2. An ingestion past the gate may still be running its meter and
-           buffer tail. The in-flight counter covers that, so ``stop()`` never
-           begins draining while ingestion is still touching this object.
-
-        Bounded by ``INGEST_FENCE_TIMEOUT_SECONDS`` -- ingestion performs no
-        disk I/O, so this waits on the current frame, never on the writer
-        thread (INV-3).
-        """
-        deadline = time.monotonic() + INGEST_FENCE_TIMEOUT_SECONDS
-        with self._ingest_idle:
-            self._recording = False
-            while self._ingest_inflight > 0:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    log.error(
-                        "Ingestion fence timed out with %d frame(s) in flight; "
-                        "proceeding to drain the writer",
-                        self._ingest_inflight,
-                    )
-                    break
-                self._ingest_idle.wait(remaining)
-
-    def _ingest_int16(self, raw: np.ndarray) -> None:
-        """Queue mono PCM16 frames and update the transcription buffer."""
-        archive_data = raw
-
-        # The recording check and the queue hand-off must share one lock hold.
-        # Checking ``_recording`` and releasing the lock before put_nowait()
-        # lets stop() mark the capture closed, drain the queue, and close the
-        # SoundFile while this callback is still about to enqueue a frame.
-        # Queue.put_nowait() is bounded and does not perform disk I/O, so this
-        # short critical section is non-blocking in the common callback path;
-        # stop() can only wait for the current hand-off, never for the writer.
-        with self._lock:
-            if not self._recording:
-                return
-            # Counted while the gate is still held, so stop() can never read a
-            # zero in-flight count for an ingestion that has already passed it.
-            # The single lock hold above already guarantees no frame reaches a
-            # closed SoundFile; this counter is what extends the fence over the
-            # post-hand-off tail below (meters, transcription buffer), so
-            # stop() returns with nothing still running against this object.
-            self._ingest_inflight += 1
-            paused = self._paused
-            now = time.monotonic()
-            with self._progress_lock:
-                if self._ingest_count == 0:
-                    self._first_ingest_at = now
-                self._last_ingest_at = now
-                self._ingest_count += 1
-            if paused:
-                archive_data = np.zeros_like(archive_data)
-            # raw holds pre-gain audio and is written to disk so replaying the
-            # archive produces the same signal levels as the live session.
-            try:
-                self._write_queue.put_nowait(
-                    ("silence" if paused else "audio", archive_data)
-                )
-            except queue.Full:
-                self._frames_dropped += 1
-
-        try:
-            if paused:
-                return
-            self._ingest_tail(raw)
-        finally:
-            self._end_ingest()
-
-    def _ingest_tail(self, raw: np.ndarray) -> None:
-        """Meter + transcription-buffer work that follows the writer hand-off.
-
-        Split out of ``_ingest_int16`` only so the fenced region has a single
-        ``try``/``finally`` around it -- no behaviour change. Runs OUTSIDE the
-        hand-off lock hold: none of it may reach the writer.
-        """
-        # Apply gain to a separate copy used only for the transcription
-        # buffer and peak meter.
-        gain = self._gain
-        if gain != 1.0:
-            data_copy = np.clip(raw.astype(np.int32) * gain, -32768, 32767).astype(
-                np.int16
-            )
-        else:
-            data_copy = raw
-
-        # Peak and RMS level across the post-gain mono signal.
-        samples_i32 = data_copy.astype(np.int32)
-        peak = float(np.abs(samples_i32).max()) / 32768.0
-        rms = float(np.sqrt(np.mean(samples_i32.astype(np.float64) ** 2))) / 32768.0
-        with self._lock:
-            if peak > self._held_peak:
-                self._held_peak = peak
-            if rms > self._held_rms:
-                self._held_rms = rms
-
-        # RMS for VAD uses pre-gain audio so thresholds stay calibrated
-        # regardless of gain setting (consistent with mic recorder).
-        raw_mono = raw.reshape(-1)
-        rms = float(np.sqrt(np.mean((raw_mono.astype(np.float32) / 32768.0) ** 2)))
-
-        # The aggregate is mono, so no channel downmix is required.
-        mono = data_copy.reshape(-1)
-
-        self._transcription_buffer.append(mono, rms)
-
-    def _writer_loop(self) -> None:
-        """Dedicated thread: pulls audio from queue, writes to SoundFile."""
-        try:
-            while True:
-                if self._shutdown_requested.is_set():
-                    try:
-                        item = self._write_queue.get_nowait()
-                    except queue.Empty:
-                        break
-                else:
-                    item = self._write_queue.get()
-                if item is None:
-                    while True:
-                        try:
-                            remaining = self._write_queue.get_nowait()
-                        except queue.Empty:
-                            break
-                        if remaining is not None:
-                            self._write_item(remaining)
-                    break
-                self._write_item(item)
-        except Exception:
-            self._writer_crashed = True
-            self._disk_write_failed = True
-            log.exception("Writer thread crashed")
-        finally:
-            # Writer is the SOLE owner of the SoundFile handle (INV-2).
-            # A close exception is a disk-write/capture failure (INV-6), not
-            # a clean completion — surface it the same way as a write error.
-            closed_ok = True
-            if self._sound_file is not None:
-                try:
-                    self._sound_file.close()
-                except Exception:
-                    closed_ok = False
-                    self._close_failed = True
-                    self._disk_write_failed = True
-                    log.exception("Failed to close sound file")
-                self._sound_file = None
-            with self._lock:
-                for event in self._placeholder_events:
-                    # A writer crash leaves unwritten placeholders queued.
-                    if event["state"] == "queued":
-                        event["state"] = "write_failed"
-                    if event["state"] == "written":
-                        event["state"] = (
-                            "durably_archived"
-                            if closed_ok
-                            and not self._writer_crashed
-                            and not self._disk_write_failed
-                            else "close_failed"
-                        )
-            if closed_ok and not self._writer_crashed:
-                self._durable_close = True
-                if self._incomplete_marker_path is not None:
-                    with contextlib.suppress(OSError):
-                        self._incomplete_marker_path.unlink()
-
-    def _write_chunk(self, data: np.ndarray) -> None:
-        try:
-            if self._sound_file is not None:
-                self._sound_file.write(data)
-                with self._progress_lock:
-                    self._write_count += 1
-                    self._last_write_at = time.monotonic()
-        except Exception as exc:
-            if not _is_soundfile_write_error(exc):
-                raise
-            if not self._disk_write_failed:
-                self._disk_write_failed = True
-                log.exception("Failed to write sys audio to file")
 
     @property
     def capture_progress(self) -> dict[str, int | float | bool]:

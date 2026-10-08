@@ -9,6 +9,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
+from scarecrow.system_audio_terminal import SystemAudioTerminalError
 from tests._native_runtime_support import (
     _MIC_AMPLITUDE,
     _MIC_TEXT,
@@ -81,29 +82,78 @@ async def test_wrong_source_routing_is_rejected_by_content_oracle():
 
 @pytest.mark.parametrize("source", ["mic", "sys"])
 async def test_actual_writer_close_failure_retains_incomplete_evidence(source):
-    async with native_pipeline(sys_audio=True) as owner:
-        resource = owner.audio_recorder if source == "mic" else owner.sys_capture
-        inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
-        inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
-        sound_file = resource._sound_file
-        close = sound_file.close
-        writer_thread = resource._writer_thread
-        closers = []
+    archive = "raw" if source == "mic" else "system"
+    with pytest.raises(
+        RuntimeError, match=f"{archive} archive close is unproven"
+    ) as cleanup:
+        async with native_pipeline(sys_audio=True) as owner:
+            resource = owner.audio_recorder if source == "mic" else owner.sys_capture
+            session, batch = owner.session, owner._batch
+            inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+            inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
+            sound_file = resource._sound_file
+            close = sound_file.close
+            writer_thread = resource._writer_thread
+            closers = []
 
-        def fail_after_close():
-            closers.append(threading.current_thread())
-            close()
-            raise OSError("synthetic writer close failure")
+            def fail_after_close():
+                closers.append(threading.current_thread())
+                close()
+                raise OSError("synthetic writer close failure")
 
-        with patch.object(sound_file, "close", side_effect=fail_after_close):
-            owner.stop()
-        assert closers == [writer_thread]
-        assert not resource.is_durably_closed
-        assert resource.disk_write_failed
-        assert resource._output_path.with_name(
-            resource._output_path.name + ".incomplete"
-        ).exists()
-        assert resource._writer_thread is None
+            with (
+                patch.object(sound_file, "close", side_effect=fail_after_close),
+                patch.object(batch, "flush_final", wraps=batch.flush_final) as flush,
+                patch.object(session, "finalize", wraps=session.finalize) as finalize,
+                patch.object(
+                    owner, "_runtime_status", wraps=owner._runtime_status
+                ) as status,
+                pytest.raises(
+                    RuntimeError, match=f"{archive} archive close is unproven"
+                ) as first,
+            ):
+                owner.stop()
+            assert closers == [writer_thread]
+            assert not resource.is_durably_closed
+            assert resource.disk_write_failed
+            assert resource._output_path.with_name(
+                resource._output_path.name + ".incomplete"
+            ).exists()
+            if source == "sys":
+                assert isinstance(first.value, SystemAudioTerminalError)
+                assert resource._terminal_error is first.value
+                assert resource.terminal_outcome is first.value.outcome
+                assert first.value.outcome.writer_terminated
+                assert resource._writer_thread is writer_thread
+                assert not writer_thread.is_alive()
+                with pytest.raises(SystemAudioTerminalError) as replayed:
+                    resource.stop()
+                assert replayed.value is first.value
+                assert closers == [writer_thread]
+            else:
+                # The raw recorder still clears its proven-closed writer.
+                assert resource._writer_thread is None
+            assert session.active_marker_path.exists()
+            assert not owner.post_processing_pending
+            assert owner.resource_snapshot.state.value == "quarantined"
+            assert any(
+                item.resource is resource
+                for item in owner._resource_graph.quarantined().values()
+            )
+            flush.assert_not_called()
+            finalize.assert_not_called()
+            assert not any(call.args == ("Stopped",) for call in status.call_args_list)
+            with pytest.raises(RuntimeError) as repeated:
+                owner.stop()
+            assert repeated.value is first.value
+            assert owner._terminal_error is first.value
+            assert closers == [writer_thread]
+            # Close only test-owned background consumers after retention proof.
+            batch.shutdown(wait=True)
+            owner._transcriber.shutdown()
+            raise first.value
+    assert cleanup.value is first.value
+    assert closers == [writer_thread]
 
 
 @pytest.mark.parametrize("failure_in", ["body", "stop"])

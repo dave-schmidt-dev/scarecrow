@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.native_runtime import (
     EventName,
     RuntimeCoordinator,
@@ -21,6 +22,7 @@ from tests._native_runtime_support import (
     _HeadlessSession,
     _HeadlessTranscriber,
     _rotating_owner,
+    _unit_capture_factories,
     command,
 )
 
@@ -366,6 +368,7 @@ def test_late_transcript_never_attaches_to_a_superseded_session(tmp_path) -> Non
         return session
 
     owner = ScarecrowHeadlessCaptureOwner(
+        factories=_unit_capture_factories(),
         transcriber=_HeadlessTranscriber(),
         session_factory=_make_session,
         recorder_factory=lambda **_kwargs: _HeadlessResource(),
@@ -373,13 +376,28 @@ def test_late_transcript_never_attaches_to_a_superseded_session(tmp_path) -> Non
         batch_factory=lambda **_kwargs: _HeadlessBatch(),
         sys_audio=False,
     )
-    # Driven at the owner, not through the coordinator: the coordinator parks
-    # in PROCESSING awaiting a summary decision after stop, and the behavior
-    # under test is the owner's session binding, not that lifecycle.
-    owner.start({"surface": "native"})
+    # This unit targets session binding. Internal admitted operations keep
+    # hardware authority real without adding a postprocessing decision fixture.
+    runtime = RuntimeCoordinator(capture=owner)
+    first_start = runtime.dispatch_capture_operation(
+        OperationKind.START,
+        lambda _token: owner.start({"surface": "native"}),
+        operation_id="session-binding-first-start",
+    ).wait(1)
+    assert first_start.ok, first_start.error
     first = sessions[0]
     owner.stop()
-    owner.start({"surface": "native"})
+
+    def start_second_session(_token):
+        assert owner.reset_terminal_latch_for_new_session()
+        return owner.start({"surface": "native"})
+
+    second_start = runtime.dispatch_capture_operation(
+        OperationKind.START,
+        start_second_session,
+        operation_id="session-binding-second-start",
+    ).wait(1)
+    assert second_start.ok, second_start.error
     second = sessions[1]
     assert first is not second
 

@@ -6,9 +6,14 @@ pending production clock producer. No clock positions are inferred here.
 
 from __future__ import annotations
 
+import math
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+
+from scarecrow.sys_audio import SystemAudioCapture
+from scarecrow.system_audio_terminal import SystemAudioTerminalError
 
 
 @dataclass(frozen=True)
@@ -135,22 +140,49 @@ class SystemRoutingBoundary:
         for event in events:
             self.publish(event)
 
-    def quiesce(self, reason, *, revision=None):
+    @contextmanager
+    def _terminal_locks(self, deadline):
+        """Acquire both independent policy locks within one absolute budget."""
+        if not math.isfinite(deadline):
+            raise ValueError("System boundary terminal deadline must be finite")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self.processing_lock.acquire(timeout=remaining):
+            raise TimeoutError("system boundary processing remains in flight")
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+                raise TimeoutError("system boundary callback remains in flight")
+            try:
+                yield
+            finally:
+                self._lock.release()
+        finally:
+            self.processing_lock.release()
+
+    def _quiesce_locked(self, reason, revision):
+        self.known = False
+        self.epoch += 1
+        if revision is not None:
+            self.revision = revision
+        self._source = self._end_sample = None
+        self._event(
+            "routing_unavailable",
+            reason=reason,
+            start_sample=None,
+            end_sample=None,
+            segment=self.segment,
+        )
+
+    def quiesce(self, reason, *, revision=None, deadline=None):
         """Fence delivery, then retire processing before the owner drains STT."""
+        if deadline is not None:
+            with self._terminal_locks(deadline):
+                self._quiesce_locked(reason, revision)
+            return
         with self._lock:
             self.known = False
         with self.processing_lock, self._lock:
-            self.epoch += 1
-            if revision is not None:
-                self.revision = revision
-            self._source = self._end_sample = None
-            self._event(
-                "routing_unavailable",
-                reason=reason,
-                start_sample=None,
-                end_sample=None,
-                segment=self.segment,
-            )
+            self._quiesce_locked(reason, revision)
 
     def fresh_proof(self):
         """Read only the injected immutable fresh-resource envelope."""
@@ -226,25 +258,77 @@ class SystemRoutingBoundary:
                 allowed = self.known and epoch == self.epoch
             yield allowed
 
-    def close_system(self):
+    def close_system(self, *, deadline=None):
         """Close only the sys writer, from an owner worker rather than callback."""
-        self.quiesce("system_resource_close")
-        with self._lock:
-            capture = self.capture
-            self.close_requested = False
-            self._closed_segment = max(self._closed_segment, self.segment)
-        if capture is not None:
-            capture.stop()
-            with self._lock:
-                self._event(
-                    "routing_unavailable",
-                    segment=self.segment,
-                    start_sample=None,
-                    end_sample=None,
-                    durable_close=bool(getattr(capture, "is_durably_closed", False)),
+        if deadline is None:
+            deadline = time.monotonic() + 4.0
+        if not math.isfinite(deadline):
+            raise ValueError("System boundary terminal deadline must be finite")
+        # Never wait on policy locks before the source's own admitted effects
+        # have terminated. An independent callback may be holding those locks.
+        capture = self.capture
+        segment = self.segment
+        if isinstance(capture, SystemAudioCapture):
+            capture.stop(deadline=deadline)
+            outcome = capture.terminal_outcome
+            if outcome is None:
+                raise RuntimeError(
+                    "system archive close is unproven: missing source proof"
                 )
-        self.flush_events()
-        with self._lock:
+            if (
+                not outcome.ok
+                or not outcome.file_closed
+                or not outcome.archive_complete
+            ):
+                raise SystemAudioTerminalError(outcome)
+        elif capture is not None:
+            capture.stop()
+            if getattr(capture, "is_durably_closed", None) is False:
+                raise RuntimeError("system archive close is unproven")
+        with self._terminal_locks(deadline):
+            if self.capture is not capture or self.segment != segment:
+                raise RuntimeError("system boundary changed during source close")
+            prior = (
+                self.known,
+                self.epoch,
+                self._source,
+                self._end_sample,
+                self.close_requested,
+                self._closed_segment,
+            )
+            pending, count = self._events, len(self._events)
+            seen = dict(self._placeholder_seen)
+            try:
+                self._quiesce_locked("system_resource_close", None)
+                self.close_requested = False
+                self._closed_segment = max(self._closed_segment, self.segment)
+                if capture is not None:
+                    self._event(
+                        "routing_unavailable",
+                        segment=self.segment,
+                        start_sample=None,
+                        end_sample=None,
+                        durable_close=bool(
+                            getattr(capture, "is_durably_closed", False)
+                        ),
+                    )
+                # Reentrant flush uses already-proven locks, never a new budget
+                # after the epoch advancement. Keep refs on publication errors.
+                self.flush_events()
+            except BaseException:
+                (
+                    self.known,
+                    self.epoch,
+                    self._source,
+                    self._end_sample,
+                    self.close_requested,
+                    self._closed_segment,
+                ) = prior
+                del pending[count:]
+                self._events = pending
+                self._placeholder_seen.clear()
+                self._placeholder_seen.update(seen)
+                raise
             self.capture = None
         return capture
 

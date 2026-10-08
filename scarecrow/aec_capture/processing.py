@@ -4,45 +4,115 @@ from __future__ import annotations
 
 import contextlib
 import queue
+import threading
 import time
 
 import numpy as np
 
 from scarecrow.audio_util import frame_rms
 
+from .components import AECTerminalError, AECTerminalOutcome
 from .constants import APM_SAMPLE_RATE, FRAME_SAMPLES, log
 
 
 class ProcessingMixin:
     """EchoCancelledCapture's audio callback and AEC processing loop."""
 
-    def _stop_processing_thread(self) -> None:
-        if self._queue is not None:
-            with contextlib.suppress(Exception):
-                self._queue.put_nowait(None)
-        if self._processing_thread is not None:
-            self._processing_thread.join(timeout=2.0)
-            self._processing_thread = None
-        self._queue = None
+    @contextlib.contextmanager
+    def _open_admission(self):
+        """Keep aggregate ownership while a noncancellable open is in flight."""
+        with self._callback_condition:
+            if self._terminal_outcome is not None and not self._terminal_outcome.ok:
+                raise AECTerminalError(self._terminal_outcome)
+            if self._terminal_requested or self._opens_inflight:
+                raise RuntimeError("AEC source open is fenced or already in flight")
+            self._opens_inflight += 1
+            self._opening_thread = threading.current_thread()
+            self._terminal_outcome = None
+        try:
+            yield
+        finally:
+            with self._callback_condition:
+                self._opens_inflight -= 1
+                self._opening_thread = None
+                self._callback_condition.notify_all()
 
-        # Mirrors the aec-processing teardown above -- no-op (both already
-        # None) when AEC_CAPTURE_CORPUS was never on for this session.
-        if self._corpus_queue is not None:
-            with contextlib.suppress(Exception):
-                self._corpus_queue.put_nowait(None)
-        if self._corpus_thread is not None:
-            self._corpus_thread.join(timeout=2.0)
+    def _fence_callbacks(self, deadline: float, *, terminal: bool = True) -> bool:
+        """Reject new effects and wait for all already-admitted callbacks."""
+        with self._callback_condition:
+            self._callback_admission = False
+            if terminal:
+                self._terminal_requested = True
+            while self._callbacks_inflight or self._opens_inflight:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._callback_condition.wait(timeout=remaining)
+            return True
+
+    def _stop_processing_thread(self, deadline: float | None = None):
+        """Drain accepted pairs and corpus work through one absolute deadline."""
+        deadline = time.monotonic() + 4.0 if deadline is None else deadline
+        fenced = self._fence_callbacks(deadline)
+        with self._callback_condition:
+            callbacks = self._callbacks_inflight == 0
+            opens = self._opens_inflight == 0
+        dsp = self._processing_thread
+        if fenced:
+            self._processing_stop.set()
+            if dsp is not None:
+                dsp.join(timeout=max(0.0, deadline - time.monotonic()))
+        dsp_done = opens and (dsp is None or not dsp.is_alive())
+        corpus = self._corpus_thread
+        if fenced and dsp_done:
+            self._corpus_stop.set()
+            if corpus is not None:
+                corpus.join(timeout=max(0.0, deadline - time.monotonic()))
+        corpus_done = corpus is None or not corpus.is_alive()
+        if fenced and dsp_done:
+            self._processing_thread = None
+            self._queue = None
+        if dsp_done and corpus_done:
             self._corpus_thread = None
-        self._corpus_queue = None
+            self._corpus_queue = None
+            self._corpus_worker_queue = None
+        with self._callback_condition:
+            errors = tuple(self._callback_errors) + tuple(self._dsp_errors)
+        return AECTerminalOutcome(
+            callbacks_terminated=callbacks,
+            opens_terminated=opens,
+            dsp_terminated=dsp_done,
+            corpus_terminated=corpus_done,
+            deadline_exceeded=time.monotonic() > deadline
+            or not (callbacks and opens and dsp_done and corpus_done),
+            near_residual_samples=len(self._near_carry)
+            if fenced and dsp_done
+            else None,
+            far_residual_samples=len(self._far_carry) if fenced and dsp_done else None,
+            errors=errors,
+            corpus_errors=tuple(self._corpus_errors),
+            corpus_archive_closed=self._corpus_archive_closed,
+        )
 
     # -- capture path ------------------------------------------------------
 
     def _callback(self, indata: np.ndarray, _frames: int, _time, status) -> None:
         """PortAudio callback — must stay fast, no DSP here."""
+        with self._callback_condition:
+            if not self._callback_admission:
+                return
+            self._callbacks_inflight += 1
         try:
             self._callback_inner(indata, status)
-        except Exception:
+        except Exception as exc:
+            with self._callback_condition:
+                if len(self._callback_errors) < self._callback_errors.maxlen:
+                    self._callback_errors.append(f"callback: {exc}")
             log.exception("Unexpected error in AEC audio callback")
+        finally:
+            with self._callback_condition:
+                self._callbacks_inflight -= 1
+                self._callback_condition.notify_all()
 
     def _callback_inner(self, indata: np.ndarray, status) -> None:
         self._last_callback_time = time.monotonic()
@@ -100,7 +170,10 @@ class ProcessingMixin:
             return
         try:
             delivered = holder.deliver(far_block)
-        except Exception:
+        except Exception as exc:
+            with self._callback_condition:
+                if len(self._callback_errors) < self._callback_errors.maxlen:
+                    self._callback_errors.append(f"far tee: {exc}")
             log.exception("AEC far-frame tee failed (INV-6)")
             return
         if not delivered and holder.required and not self._far_sink_warned:
@@ -112,12 +185,20 @@ class ProcessingMixin:
         if q is None:
             return
         while True:
-            item = q.get()
+            try:
+                item = q.get(timeout=0.02)
+            except queue.Empty:
+                if self._processing_stop.is_set():
+                    break
+                continue
             try:
                 if item is None:
                     break
                 self._process_pair(*item)
-            except Exception:
+            except Exception as exc:
+                with self._callback_condition:
+                    if len(self._dsp_errors) < self._dsp_errors.maxlen:
+                        self._dsp_errors.append(f"DSP: {exc}")
                 log.exception("AEC processing loop error")
             finally:
                 q.task_done()

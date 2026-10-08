@@ -1,0 +1,476 @@
+"""Actual native owner terminal ordering and retained failure evidence."""
+
+from __future__ import annotations
+
+import threading
+import time
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from scarecrow.aec_capture.components import AECTerminalError
+from scarecrow.capture_lifecycle import OperationKind, OperationToken
+from scarecrow.system_audio_terminal import SystemAudioTerminalError
+from scarecrow.system_routing_boundary import SystemRoutingBoundary
+from tests.native_pipeline_harness import inject_mic_burst, native_pipeline
+
+
+def bind_deadline(owner, seconds=0.08):
+    now = time.monotonic()
+    token = OperationToken(
+        "terminal-retention",
+        owner._capture_generation + 1,
+        OperationKind.STOP,
+        now,
+        now + seconds,
+    )
+    owner.bind_operation(token)
+    return token
+
+
+def cleanup_synthetic(owner, source, system, raw, batch):
+    """Release test-owned fakes after assertions, without retrying owner Stop."""
+    source._processing_stop.set()
+    source._corpus_stop.set()
+    for thread in (source._processing_thread, source._corpus_thread):
+        if thread is not None:
+            thread.join(timeout=2.0)
+            assert not thread.is_alive()
+    if source._stream is not None:
+        source._stream.stop()
+        source._stream.close()
+    try:
+        system.stop()
+    except SystemAudioTerminalError as error:
+        # The synthetic close-failure cases already established this exact
+        # terminal failure. Cleanup may release only its proven-dead writer;
+        # it must not turn that failure into a successful close.
+        writer = system._writer_thread
+        assert system._terminal_error is error
+        assert system.terminal_outcome is error.outcome
+        assert not error.outcome.ok and error.outcome.writer_terminated
+        assert writer is not None and not writer.is_alive()
+        assert system._incomplete_marker_path is not None
+        assert system._incomplete_marker_path.exists()
+    raw.stop()
+    batch.shutdown(wait=True)
+    owner._transcriber.shutdown()
+
+
+@pytest.mark.parametrize("action", ["stop", "discard"])
+async def test_actual_owner_source_close_failure_retains_graph_and_replays(action):
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        source, system, raw = owner.aec_capture, owner.sys_capture, owner.audio_recorder
+        holder, session, batch = owner._far_sink_holder, owner.session, owner._batch
+        stream, close = source._stream, source._stream.close
+        closes = []
+
+        def fail_after_actual_close():
+            closes.append(threading.current_thread())
+            close()
+            raise OSError("synthetic AEC close failure")
+
+        with (
+            patch.object(stream, "close", side_effect=fail_after_actual_close),
+            patch.object(system, "stop", wraps=system.stop) as system_stop,
+            patch.object(batch, "flush_final", wraps=batch.flush_final) as flush,
+            patch.object(session, "finalize", wraps=session.finalize) as finalize,
+            patch.object(
+                session, "write_end_header", wraps=session.write_end_header
+            ) as header,
+            patch.object(
+                owner, "_finalize_session_rename", wraps=owner._finalize_session_rename
+            ) as rename,
+            patch.object(
+                owner, "_runtime_status", wraps=owner._runtime_status
+            ) as status,
+        ):
+            first = owner._runtime.dispatch_operation(
+                {"command": action, "request_id": "terminal-first"}
+            )
+            assert not first.wait(2.0).ok
+            repeated = owner._runtime.dispatch_operation(
+                {"command": "stop", "request_id": "terminal-repeat"}
+            )
+            assert repeated is first and not repeated.wait(1.0).ok
+            assert isinstance(owner._terminal_error, AECTerminalError)
+            assert len(closes) == 1
+            system_stop.assert_not_called()
+            flush.assert_not_called()
+            finalize.assert_not_called()
+            header.assert_not_called()
+            rename.assert_not_called()
+            assert not any(call.args == ("Stopped",) for call in status.call_args_list)
+            assert not any(
+                call.args == ("Discarded",) for call in status.call_args_list
+            )
+        assert owner.aec_capture is source and owner.sys_capture is system
+        assert (
+            owner._far_sink_holder is holder and holder.target == system.ingest_frames
+        )
+        assert raw.is_durably_closed and not system.is_durably_closed
+        assert session.active_marker_path.exists() and session.session_dir.exists()
+        assert not owner._post_processing_pending
+        assert not (
+            session.session_dir.parent / ".discarded" / session.session_dir.name
+        ).exists()
+        retained = owner._resource_graph.quarantined()
+        assert {id(item.resource) for item in retained.values()} >= {
+            id(source),
+            id(system),
+            id(holder),
+            id(session),
+            id(batch),
+            id(raw),
+        }
+        assert all(
+            item.operation_id == first.operation_id for item in retained.values()
+        )
+        assert owner.resource_snapshot.state.value == "quarantined"
+        cleanup_synthetic(owner, source, system, raw, batch)
+
+
+async def test_primary_aec_failure_retains_actual_raw_writer_failure_evidence():
+    async with native_pipeline(sys_audio=True) as owner:
+        source, system, raw = owner.aec_capture, owner.sys_capture, owner.audio_recorder
+        batch = owner._batch
+        stream_close, file_close = source._stream.close, raw._sound_file.close
+
+        def source_failure():
+            stream_close()
+            raise OSError("primary AEC close failure")
+
+        def archive_failure():
+            file_close()
+            raise OSError("secondary raw archive close failure")
+
+        with (
+            patch.object(source._stream, "close", side_effect=source_failure),
+            patch.object(raw._sound_file, "close", side_effect=archive_failure),
+            pytest.raises(
+                AECTerminalError, match="primary AEC close failure"
+            ) as failure,
+        ):
+            owner.stop()
+        assert "Independent raw archive remains incomplete" in failure.value.__notes__
+        assert raw.disk_write_failed and not raw.is_durably_closed
+        assert raw._output_path.with_name(
+            raw._output_path.name + ".incomplete"
+        ).exists()
+        assert owner.audio_recorder is raw and owner.sys_capture is system
+        assert owner.session.active_marker_path.exists()
+        cleanup_synthetic(owner, source, system, raw, batch)
+
+
+@pytest.mark.parametrize("archive", ["raw", "system"])
+async def test_actual_archive_close_false_blocks_owner_finalization(archive):
+    async with native_pipeline(sys_audio=True) as owner:
+        source, system, raw = owner.aec_capture, owner.sys_capture, owner.audio_recorder
+        session, batch = owner.session, owner._batch
+        resource = raw if archive == "raw" else system
+        sound_file, writer = resource._sound_file, resource._writer_thread
+        close, closers = sound_file.close, []
+
+        def failed_close():
+            closers.append(threading.current_thread())
+            close()
+            raise OSError("synthetic archive failure")
+
+        with (
+            patch.object(sound_file, "close", side_effect=failed_close),
+            patch.object(batch, "flush_final", wraps=batch.flush_final) as flush,
+            patch.object(session, "finalize", wraps=session.finalize) as finalize,
+            pytest.raises(
+                RuntimeError, match=f"{archive} archive close is unproven"
+            ) as first,
+        ):
+            owner.stop()
+        assert closers == [writer] and resource.disk_write_failed
+        assert not resource.is_durably_closed and source._terminal_outcome.ok
+        if archive == "system":
+            assert isinstance(first.value, SystemAudioTerminalError)
+            assert system._terminal_error is first.value
+            assert system.terminal_outcome is first.value.outcome
+            assert first.value.outcome.writer_terminated
+            assert system._writer_thread is writer and writer is not None
+            assert not writer.is_alive()
+            with pytest.raises(SystemAudioTerminalError) as replayed:
+                system.stop()
+            assert replayed.value is first.value
+            assert closers == [writer]
+        assert owner.audio_recorder is raw and owner.sys_capture is system
+        assert session.active_marker_path.exists()
+        assert resource._output_path.with_name(
+            resource._output_path.name + ".incomplete"
+        ).exists()
+        flush.assert_not_called()
+        finalize.assert_not_called()
+        with pytest.raises(RuntimeError) as repeated:
+            owner.discard()
+        assert repeated.value is first.value and closers == [writer]
+        cleanup_synthetic(owner, source, system, raw, batch)
+
+
+async def test_dependent_boundary_failure_retains_owner_graph_after_source_proof():
+    async with native_pipeline(sys_audio=True) as owner:
+        source, system, raw = owner.aec_capture, owner.sys_capture, owner.audio_recorder
+        holder, batch, session = owner._far_sink_holder, owner._batch, owner.session
+        system_writer = system._writer_thread
+        boundary = SystemRoutingBoundary()
+        owner._system_boundary = holder.boundary = boundary
+        quiesce = boundary.quiesce
+        error = OSError("synthetic boundary retirement failure")
+
+        def failed_retirement(*args, **kwargs):
+            quiesce(*args, **kwargs)
+            raise error
+
+        with (
+            patch.object(boundary, "quiesce", side_effect=failed_retirement),
+            patch.object(source, "stop", wraps=source.stop) as stop_source,
+            patch.object(system, "stop", wraps=system.stop) as stop_system,
+            patch.object(raw, "stop", wraps=raw.stop) as stop_raw,
+            patch.object(batch, "flush_final", wraps=batch.flush_final) as flush,
+            patch.object(session, "finalize", wraps=session.finalize) as finalize,
+            patch.object(
+                session, "write_end_header", wraps=session.write_end_header
+            ) as header,
+            patch.object(
+                owner, "_runtime_status", wraps=owner._runtime_status
+            ) as status,
+        ):
+            with pytest.raises(OSError) as caught:
+                owner.stop()
+            assert caught.value is error and owner._terminal_error is error
+            assert source._terminal_outcome.ok
+            outcome = system.terminal_outcome
+            assert outcome is not None and outcome.ok
+            assert outcome.file_closed and outcome.archive_complete
+            assert outcome.writer_terminated and system.is_durably_closed
+            assert system._writer_thread is None and not system_writer.is_alive()
+            assert raw.is_durably_closed
+            assert owner.aec_capture is source and owner._far_sink_holder is holder
+            assert holder.target == system.ingest_frames and owner.sys_capture is system
+            assert owner.audio_recorder is raw and owner._batch is batch
+            assert owner.session is session and session.active_marker_path.exists()
+            assert not owner._post_processing_pending
+            retained = owner._resource_graph.quarantined()
+            assert {id(item.resource) for item in retained.values()} >= {
+                id(source),
+                id(system),
+                id(raw),
+                id(holder),
+                id(batch),
+                id(session),
+            }
+            assert owner.resource_snapshot.state.value == "quarantined"
+            flush.assert_not_called()
+            finalize.assert_not_called()
+            header.assert_not_called()
+            assert not any(call.args == ("Stopped",) for call in status.call_args_list)
+            assert (
+                stop_source.call_count
+                == stop_system.call_count
+                == stop_raw.call_count
+                == 1
+            )
+
+            for operation in (owner.stop, owner.discard):
+                with pytest.raises(OSError) as replayed:
+                    operation()
+                assert replayed.value is error
+            assert (
+                stop_source.call_count
+                == stop_system.call_count
+                == stop_raw.call_count
+                == 1
+            )
+            flush.assert_not_called()
+            finalize.assert_not_called()
+            header.assert_not_called()
+            assert not any(call.args == ("Stopped",) for call in status.call_args_list)
+        cleanup_synthetic(owner, source, system, raw, batch)
+
+
+async def test_blocked_actual_dsp_retains_strict_boundary_and_shared_deadline():
+    async with native_pipeline(sys_audio=True) as owner:
+        source, system, raw = owner.aec_capture, owner.sys_capture, owner.audio_recorder
+        holder, batch = owner._far_sink_holder, owner._batch
+        boundary = SystemRoutingBoundary()
+        owner._system_boundary = holder.boundary = boundary
+        entered, release = threading.Event(), threading.Event()
+        process = source._apm.process_stream
+
+        def blocked(frame):
+            entered.set()
+            assert release.wait(2.0)
+            process(frame)
+
+        source._apm.process_stream = blocked
+        source._stream.feed(np.full((480, 2), 0.1, np.float32))
+        assert entered.wait(1.0)
+        token = bind_deadline(owner)
+        started = time.monotonic()
+        try:
+            with (
+                patch.object(boundary, "quiesce", wraps=boundary.quiesce) as quiesce,
+                patch.object(batch, "flush_final", wraps=batch.flush_final) as flush,
+                pytest.raises(AECTerminalError) as failure,
+            ):
+                owner.stop()
+            assert time.monotonic() - started < 0.5
+            assert failure.value.outcome.callbacks_terminated
+            assert not failure.value.outcome.dsp_terminated
+            quiesce.assert_not_called()
+            flush.assert_not_called()
+            assert boundary.epoch == 0 and holder._target == system.ingest_frames
+            assert owner.aec_capture is source and owner.sys_capture is system
+            assert source._processing_thread.is_alive() and not system.is_durably_closed
+            assert owner.session.active_marker_path.exists()
+            assert all(
+                item.operation_id == token.operation_id
+                and item.generation == token.generation
+                for item in owner._resource_graph.quarantined().values()
+            )
+        finally:
+            release.set()
+            cleanup_synthetic(owner, source, system, raw, batch)
+            owner.release_operation(token.operation_id)
+
+
+async def test_healthy_source_quiesces_before_actual_final_tail_flush():
+    async with native_pipeline(sys_audio=True) as owner:
+        source, system = owner.aec_capture, owner.sys_capture
+        batch = owner._batch
+        inject_mic_burst(owner, amplitude=2400, loud_chunks=5, silent_chunks=0)
+        assert source.buffer_seconds > 0
+        flush = batch.flush_final
+        observations = []
+
+        def observed(mic, sys_cap, **kwargs):
+            observations.append((mic, sys_cap, source._terminal_outcome))
+            assert source._terminal_outcome.ok and source._processing_thread is None
+            assert source.buffer_seconds > 0
+            return flush(mic, sys_cap, **kwargs)
+
+        with patch.object(batch, "flush_final", side_effect=observed):
+            owner.stop()
+        assert len(observations) == 1 and observations[0][:2] == (source, system)
+        assert source.buffer_seconds == 0 and system.is_durably_closed
+
+
+@pytest.mark.parametrize("worker", ["poll", "pause"])
+async def test_actual_owner_worker_join_is_bounded_and_retains_live_thread(worker):
+    async with native_pipeline(sys_audio=True) as owner:
+        source, system, raw = owner.aec_capture, owner.sys_capture, owner.audio_recorder
+        batch = owner._batch
+        entered, release = threading.Event(), threading.Event()
+        method = batch.poll_drain if worker == "poll" else batch.pause_drain
+
+        def blocked(*args, **kwargs):
+            entered.set()
+            assert release.wait(2.0)
+            return method(*args, **kwargs)
+
+        if worker == "poll":
+            owner._stop_event.set()
+            owner._poll_thread.join(timeout=1.0)
+            assert not owner._poll_thread.is_alive()
+            owner._stop_event.clear()
+            owner._default_cfg().VAD_POLL_INTERVAL_MS = 1
+        attribute = "poll_drain" if worker == "poll" else "pause_drain"
+        with patch.object(batch, attribute, side_effect=blocked):
+            if worker == "poll":
+                owner._poll_thread = threading.Thread(target=owner._poll_loop)
+                owner._poll_thread.start()
+            else:
+                owner.pause()
+            assert entered.wait(1.0)
+            thread = (
+                owner._poll_thread if worker == "poll" else owner._pause_drain_thread
+            )
+            token = bind_deadline(owner)
+            started = time.monotonic()
+            try:
+                with pytest.raises(RuntimeError, match="remains in flight") as first:
+                    owner.stop()
+                assert time.monotonic() - started < 0.5 and thread.is_alive()
+                assert (
+                    owner._poll_thread
+                    if worker == "poll"
+                    else owner._pause_drain_thread
+                ) is thread
+                assert owner.aec_capture is source and source._terminal_outcome is None
+                assert owner.session.active_marker_path.exists()
+                assert any(
+                    item.resource is thread
+                    for item in owner._resource_graph.quarantined().values()
+                )
+                with pytest.raises(RuntimeError) as repeated:
+                    owner.discard()
+                assert repeated.value is first.value
+            finally:
+                release.set()
+                thread.join(timeout=2.0)
+                assert not thread.is_alive()
+                source.stop()
+                cleanup_synthetic(owner, source, system, raw, batch)
+                owner.release_operation(token.operation_id)
+
+
+async def test_poll_and_pause_join_share_one_absolute_budget():
+    async with native_pipeline(sys_audio=True) as owner:
+        source, system, raw = owner.aec_capture, owner.sys_capture, owner.audio_recorder
+        batch = owner._batch
+        owner._stop_event.set()
+        owner._poll_thread.join(timeout=1.0)
+        assert not owner._poll_thread.is_alive()
+        owner._stop_event.clear()
+        owner._default_cfg().VAD_POLL_INTERVAL_MS = 1
+        poll_entered, pause_entered = threading.Event(), threading.Event()
+        poll_release, pause_release = threading.Event(), threading.Event()
+        poll, pause = batch.poll_drain, batch.pause_drain
+
+        def blocked_poll(*args, **kwargs):
+            poll_entered.set()
+            assert poll_release.wait(2.0)
+            return poll(*args, **kwargs)
+
+        def blocked_pause(*args, **kwargs):
+            pause_entered.set()
+            assert pause_release.wait(2.0)
+            return pause(*args, **kwargs)
+
+        with (
+            patch.object(batch, "poll_drain", side_effect=blocked_poll),
+            patch.object(batch, "pause_drain", side_effect=blocked_pause),
+        ):
+            owner._poll_thread = threading.Thread(target=owner._poll_loop)
+            owner._poll_thread.start()
+            assert poll_entered.wait(1.0)
+            owner.pause()
+            assert pause_entered.wait(1.0)
+            token = bind_deadline(owner, seconds=0.2)
+            timer = threading.Timer(0.12, poll_release.set)
+            timer.start()
+            started = time.monotonic()
+            try:
+                with pytest.raises(RuntimeError, match="pause transcript drain"):
+                    owner.stop()
+                assert time.monotonic() - started < 0.28
+                assert not owner._poll_thread.is_alive()
+                assert owner._pause_drain_thread.is_alive()
+                assert source._terminal_outcome is None
+                assert owner.session.active_marker_path.exists()
+            finally:
+                poll_release.set()
+                pause_release.set()
+                timer.cancel()
+                timer.join(timeout=1.0)
+                for thread in (owner._poll_thread, owner._pause_drain_thread):
+                    thread.join(timeout=2.0)
+                    assert not thread.is_alive()
+                source.stop()
+                cleanup_synthetic(owner, source, system, raw, batch)
+                owner.release_operation(token.operation_id)

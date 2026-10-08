@@ -69,3 +69,51 @@ def test_core_wait_fences_timed_out_workers_without_destroying_executor() -> Non
     assert core._jobs.futures == set()
     assert core._jobs.executor is executor
     assert core._ignore_batch_results is True
+
+
+def test_admitted_delivery_timeout_retains_proof_and_rejects_late_live_turn():
+    """An opaque entered writer is unproven; its late return cannot emit a turn."""
+    import threading
+    import time
+
+    import pytest
+
+    from scarecrow.batching import BatchTerminalError
+
+    core = _core()
+    entered, release = threading.Event(), threading.Event()
+    turns, errors = [], []
+
+    def writer(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=2)
+
+    core._bindings.on_transcript = writer
+    core._bindings.post_to_ui = lambda callback, *args: callback(*args)
+    core._bindings.on_turn = turns.append
+
+    def deliver():
+        try:
+            core._on_result("synthetic admitted delivery", 1)
+        except Exception as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=deliver)
+    worker.start()
+    try:
+        assert entered.wait(timeout=1)
+        with pytest.raises(BatchTerminalError) as failure:
+            core._terminate(None, None, deadline=time.monotonic() + 0.02, flush=False)
+        outcome = failure.value.outcome
+        assert not outcome.deliveries_terminated and outcome.deadline_exceeded
+        assert core._deliveries_inflight == 1 and not turns
+        release.set()
+        worker.join(timeout=1)
+        assert not worker.is_alive() and not errors and not turns
+        with pytest.raises(BatchTerminalError) as replay:
+            core._terminate(None, None, deadline=time.monotonic() + 0.1, flush=False)
+        assert replay.value is failure.value
+    finally:
+        release.set()
+        worker.join(timeout=2)
+        assert not worker.is_alive()

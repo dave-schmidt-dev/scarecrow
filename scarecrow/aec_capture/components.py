@@ -6,6 +6,7 @@ frame sink holder.
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -126,3 +127,45 @@ class FarFrameSinkHolder:
                 return allowed
             target(far_block)
             return True
+
+
+@dataclass(frozen=True)
+class AECTerminalOutcome:
+    """Source termination evidence; residuals have no invented timestamps."""
+
+    callbacks_terminated: bool
+    dsp_terminated: bool
+    corpus_terminated: bool
+    opens_terminated: bool = True
+    stream_closed: bool = False
+    aggregate_released: bool = False
+    deadline_exceeded: bool = False
+    near_residual_samples: int | None = None
+    far_residual_samples: int | None = None
+    errors: tuple[str, ...] = ()
+    corpus_errors: tuple[str, ...] = ()
+    corpus_archive_closed: bool | None = None
+    startup_error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        """True only when every owned producer/resource is proven released."""
+        return (
+            self.callbacks_terminated
+            and self.opens_terminated
+            and self.dsp_terminated
+            and self.corpus_terminated
+            and self.stream_closed
+            and self.aggregate_released
+            and not self.deadline_exceeded
+            and not self.errors
+        )
+
+
+class AECTerminalError(RuntimeError):
+    """A failed source terminal operation retaining its typed evidence."""
+
+    def __init__(self, outcome: AECTerminalOutcome) -> None:
+        self.outcome = outcome
+        details = "; ".join(outcome.errors) or "termination deadline exceeded"
+        super().__init__(f"AEC terminal failure: {details}")

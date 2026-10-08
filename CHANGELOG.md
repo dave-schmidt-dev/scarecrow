@@ -44,6 +44,14 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   still required before purge.
 
 ### Fixed
+- Preserve buffered fallback speech when native microphone transcription switches from raw audio to ready AEC.
+- Restore native hotplug/recovery and mute/resume warmup behavior; retain failed-close evidence and show bounded rotation waits for unfinished transcription.
+- Native Stop/discard retains failed capture resources and recovery markers, rejects explicit archive-close failure, and closes AEC before retiring its far sink or draining the final transcript tail.
+- System-audio shutdown proves pending opens, ingestion, writer termination and archive closure within one deadline; failed proof retains resources and incomplete markers without retrying or promoting late completion to success.
+- Failed partial mic+tap construction retains its acquired IDs and original setup/cleanup errors instead of silently forgetting unresolved resources.
+- Mic+tap destruction propagates CoreAudio failures and retains unresolved handle ownership; a failed aggregate close prevents dependent tap destruction.
+- Echo-cancellation source teardown fences admitted callbacks and pending opens, drains accepted DSP work through one shared deadline, and retains typed failure evidence and unresolved resources instead of claiming a successful close.
+- Native raw-microphone capture reconnects invalid or stalled streams through the existing bounded lifecycle worker, preserving archive/source-clock and AEC/system resources while reporting failed or stale recovery.
 - A failed or stale input-device switch restarts the previous echo-cancellation capture (or shows a visible raw-mic warning) instead of leaving AEC stopped; two AEC aggregates are never live at once.
 - A local model service connection saved in the Mac UI is now the one new summaries use; env configuration is only the fallback.
 - Native summary selection is confirmed again: selection receipts now carry their `select_summary` action instead of defaulting to "edit".

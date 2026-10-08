@@ -142,10 +142,40 @@ def class_defs(module: str, name: str) -> list[ast.ClassDef]:
 def class_methods(
     module: str, name: str
 ) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
-    """Every method of ``class <name>``'s original body (see ``class_defs``)."""
-    return [
+    """Return inherited methods and direct local ``Class.method`` aliases."""
+    methods = [
         item
         for node in class_defs(module, name)
         for item in node.body
         if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef)
     ]
+    # Native composition also assigns Class.method directly on the owner.
+    # Those methods are real owner entry points even without mixin inheritance.
+    classes = {
+        node.name: node
+        for node in module_tree(module).body
+        if isinstance(node, ast.ClassDef)
+    }
+    for node in class_defs(module, name):
+        for item in node.body:
+            if not isinstance(item, ast.Assign):
+                continue
+            value = item.value
+            if not (
+                isinstance(value, ast.Attribute)
+                and isinstance(value.value, ast.Name)
+                and value.value.id in classes
+            ):
+                continue
+            methods.extend(
+                method
+                for method in classes[value.value.id].body
+                if isinstance(method, ast.FunctionDef | ast.AsyncFunctionDef)
+                and method.name == value.attr
+                and not any(
+                    ast.dump(existing, include_attributes=False)
+                    == ast.dump(method, include_attributes=False)
+                    for existing in methods
+                )
+            )
+    return methods

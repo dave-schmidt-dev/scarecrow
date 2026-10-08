@@ -13,6 +13,7 @@ import pytest
 from scarecrow.audio_util import ChunkBuffer
 from scarecrow.batching import BatchCoordinator, BatchCoordinatorBindings
 from scarecrow.config import Config
+from scarecrow.system_audio_terminal import SystemAudioTerminalError
 
 
 @pytest.fixture()
@@ -457,7 +458,8 @@ def test_sys_soundfile_closed_once_by_writer(output_path: Path, mock_sf) -> None
     capture._write_queue.put(("audio", np.zeros(1024, dtype=np.int16)))
     assert release.wait(timeout=2)
 
-    capture.stop()
+    with pytest.raises(SystemAudioTerminalError):
+        capture.stop()
     assert mock_file.close.call_count == 0
 
     block.set()
@@ -487,7 +489,8 @@ def test_sys_durable_close_marker_contract(output_path: Path, mock_sf) -> None:
     capture._write_queue.put(("audio", np.zeros(1024, dtype=np.int16)))
     assert release.wait(timeout=2)
 
-    capture.stop()
+    with pytest.raises(SystemAudioTerminalError):
+        capture.stop()
     assert not capture.is_durably_closed
     assert marker.exists()
     assert segment_wav_is_incomplete(output_path)
@@ -496,8 +499,9 @@ def test_sys_durable_close_marker_contract(output_path: Path, mock_sf) -> None:
     mock_file.write.side_effect = None
     if capture._writer_thread is not None:
         capture._writer_thread.join(timeout=5)
-    assert capture.is_durably_closed
-    assert not marker.exists()
+    assert not capture.is_durably_closed
+    assert marker.exists()
+    assert capture.terminal_outcome.writer_terminated is False
 
 
 def test_sys_finalize_rename_after_durable_close_yields_flac(
@@ -553,7 +557,8 @@ def test_sys_write_failure_is_surfaced(output_path: Path, mock_sf) -> None:
     capture = _make_capture(output_path)
     capture.start()
     capture.ingest_frames(np.zeros(1024, dtype=np.float32))
-    capture.stop()
+    with pytest.raises(SystemAudioTerminalError):
+        capture.stop()
     assert capture.disk_write_failed is True
 
 
@@ -564,7 +569,8 @@ def test_sys_writer_handles_assertion_error(output_path: Path, mock_sf) -> None:
     capture = _make_capture(output_path)
     capture.start()
     capture.ingest_frames(np.zeros(1024, dtype=np.float32))
-    capture.stop()
+    with pytest.raises(SystemAudioTerminalError):
+        capture.stop()
     assert capture.disk_write_failed is True
 
 
@@ -593,7 +599,15 @@ def test_sys_stop_bounded_when_writer_fails_libsndfile_error_and_queue_full(
             break
 
     start_time = time.monotonic()
-    stop_thread = threading.Thread(target=capture.stop)
+    stop_errors = []
+
+    def stop_with_expected_error():
+        try:
+            capture.stop()
+        except BaseException as error:
+            stop_errors.append(error)
+
+    stop_thread = threading.Thread(target=stop_with_expected_error)
     stop_thread.start()
     stop_thread.join(timeout=1.5)
     elapsed = time.monotonic() - start_time
@@ -604,6 +618,8 @@ def test_sys_stop_bounded_when_writer_fails_libsndfile_error_and_queue_full(
         )
         assert elapsed <= capture._writer_join_timeout + 0.5
         assert capture.disk_write_failed is True
+        assert len(stop_errors) == 1
+        assert isinstance(stop_errors[0], SystemAudioTerminalError)
     finally:
         if stop_thread.is_alive():
             with contextlib.suppress(Exception):
@@ -640,7 +656,8 @@ def test_sys_full_queue_shutdown_eventually_closes_after_writer_unblocks(
     marker = output_path.with_name(output_path.name + ".incomplete")
 
     try:
-        capture.stop()
+        with pytest.raises(SystemAudioTerminalError):
+            capture.stop()
         assert capture.disk_write_failed is True
         assert writer is not None and writer.is_alive()
         assert marker.exists()
@@ -652,8 +669,9 @@ def test_sys_full_queue_shutdown_eventually_closes_after_writer_unblocks(
     assert writer is not None and not writer.is_alive()
     assert mock_file.write.call_count == queued_chunks
     mock_file.close.assert_called_once()
-    assert capture.is_durably_closed is True
-    assert not marker.exists()
+    assert capture.is_durably_closed is False
+    assert marker.exists()
+    assert capture.terminal_outcome.writer_terminated is False
 
 
 def test_sys_start_refuses_second_writer_while_prior_writer_is_alive(
@@ -675,7 +693,8 @@ def test_sys_start_refuses_second_writer_while_prior_writer_is_alive(
     writer = capture._writer_thread
     capture._write_queue.put(("audio", np.zeros(1, dtype="int16")))
     assert entered.wait(timeout=2)
-    capture.stop()
+    with pytest.raises(SystemAudioTerminalError):
+        capture.stop()
     mock_sf_module.SoundFile.side_effect = AssertionError("second SoundFile opened")
 
     try:
@@ -706,7 +725,8 @@ def test_sys_stop_writer_hang_sets_disk_write_failed(
     capture.start()
     capture.ingest_frames(np.zeros(1024, dtype=np.float32))
     assert release.wait(timeout=2)
-    capture.stop()
+    with pytest.raises(SystemAudioTerminalError):
+        capture.stop()
     assert capture.disk_write_failed is True
 
     block.set()
@@ -737,7 +757,8 @@ def test_sys_soundfile_close_exception_is_disk_write_failure(
     capture = _make_capture(output_path)
     capture.start()
     capture.ingest_frames(np.zeros(1024, dtype=np.float32))
-    capture.stop()
+    with pytest.raises(SystemAudioTerminalError):
+        capture.stop()
 
     assert capture.disk_write_failed is True
     assert capture.is_durably_closed is False

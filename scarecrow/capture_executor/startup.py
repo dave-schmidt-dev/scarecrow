@@ -1,0 +1,166 @@
+"""Native capture startup and failed preparation ownership."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Mapping
+
+from scarecrow.capture_resources import ResourceState
+
+from .controls import CaptureControlsMixin
+
+
+class StartupMixin:
+    """Open the owned capture graph before publishing Recording."""
+
+    def start(self, payload: Mapping[str, object]) -> object:
+        """Open one raw archive plus optional aggregate/AEC sources."""
+        with self._controls_lock, self._lock:
+            self._assert_hardware_open_admitted()
+            if self._recording:
+                raise RuntimeError("capture is already active")
+            CaptureControlsMixin._reconcile_startup_gains(self)
+            self._mic_device_id = None
+            self._discarded = False
+            self._post_processing_pending = False
+            self._annotation_history = []
+            self._annotation_revision = 0
+            self._postprocessing_resumable = True
+            self._recovery_warning = None
+            self._skip_summary = False
+            self._word_count = 0
+            self._stop_event.clear()
+            handle = None
+            transferred = False
+            try:
+                self._session = self._make_session(payload)
+                self._register_session_address(self._session)
+                self._assert_hardware_open_admitted()
+                self._audio_recorder = self._make_recorder(self._session)
+                self._assert_hardware_open_admitted()
+                self._far_sink_holder = None
+                handle = self._prepare_tap()
+                self._assert_hardware_open_admitted(resource=handle)
+                if self._sys_audio or handle is not None:
+                    from scarecrow.aec_capture import FarFrameSinkHolder
+
+                    self._far_sink_holder = FarFrameSinkHolder(required=self._sys_audio)
+                    self._far_sink_holder.boundary = self._system_boundary
+                CaptureControlsMixin._start_controlled_source(
+                    self, self._audio_recorder, "mic"
+                )
+                self._sys_capture = self._make_system_capture(self._session, handle)
+                self._assert_hardware_open_admitted(resource=self._sys_capture)
+                if self._sys_capture is not None:
+                    if self._system_boundary is not None:
+                        self._system_boundary.bind(
+                            self._sys_capture,
+                            generation=self._capture_generation + 1,
+                            segment=1,
+                            revision=self._preferences_store.snapshot().revision,
+                        )
+                        proof = self._system_boundary.fresh_proof()
+                        if proof is not None:
+                            self._system_boundary.resume(proof)
+                    CaptureControlsMixin._start_controlled_source(
+                        self, self._sys_capture, "sys"
+                    )
+                    self._far_sink_holder.target = self._sys_capture.ingest_frames
+                self._aec_capture = self._make_aec(handle)
+                transferred = self._aec_capture is not None
+                if transferred:
+                    self._mic_tap_handle = None
+                self._assert_hardware_open_admitted(resource=self._aec_capture)
+                CaptureControlsMixin._start_controlled_source(
+                    self, self._aec_capture, "aec"
+                )
+                self._batch = self._build_batch()
+                self._assert_hardware_open_admitted()
+            except Exception as error:
+                self._cleanup_failed_start(error, handle, transferred)
+                raise
+            self._recording = True
+            self._paused = False
+            self._capture_generation += 1
+            self._started_at = self._monotonic()
+            self._session_started_at = time.time()
+            self._stamp_aec_started("cold_start", at=self._started_at)
+            self._elapsed = 0
+            self._segment = 1
+            opened_device_id = getattr(self._audio_recorder, "_opened_device_id", None)
+            self._mic_device_id = (
+                opened_device_id
+                if isinstance(opened_device_id, int)
+                and not isinstance(opened_device_id, bool)
+                else None
+            )
+            self._sync_resource_projection(state=ResourceState.LIVE)
+            cfg = self._default_cfg()
+            self._aggregate_sample_rate = int(
+                getattr(handle, "sample_rate", None) or cfg.RECORDING_SAMPLE_RATE
+            )
+            self._aec_policy.reset_for_new_session()
+            self._raw_mic_healthy = None
+            self._reset_liveness()
+            self._poll_thread = threading.Thread(
+                target=self._poll_loop, name="scarecrow-headless-poll", daemon=True
+            )
+            self._poll_thread.start()
+            self._runtime_status("Recording")
+            if self._sys_audio and self._sys_capture is None:
+                self._runtime_status(
+                    "System audio unavailable (aggregate failed; INV-6)", warning=True
+                )
+            return str(self._session.session_dir)
+
+    def _cleanup_failed_start(self, error, handle, transferred) -> None:
+        """Close independently safe resources once, preserving primary evidence."""
+        retained = bool(self._resource_graph.quarantined())
+        try:
+            self._teardown_sources()
+        except Exception as cleanup_error:
+            error.add_note(f"Startup source cleanup failed: {cleanup_error!r}")
+            retained = True
+        if handle is not None and not transferred:
+            try:
+                # A complete local handle has not yet reached an AEC owner.
+                if self._factories.destroy_aggregate_factory(handle) is False:
+                    raise RuntimeError("Startup aggregate destruction is unproven")
+            except Exception as cleanup_error:
+                error.add_note(f"Startup aggregate cleanup failed: {cleanup_error!r}")
+                self._mic_tap_handle = handle
+                token = self.current_operation_token
+                self.quarantine_resource(
+                    f"startup-aggregate:{getattr(token, 'operation_id', 'direct')}",
+                    operation_id=getattr(token, "operation_id", ""),
+                    generation=getattr(token, "generation", self._capture_generation),
+                    resource=handle,
+                    reason=str(cleanup_error),
+                )
+                retained = True
+        if self.live_turn_sink is not None:
+            try:
+                self.live_turn_sink.end()
+            except Exception as cleanup_error:
+                error.add_note(f"Startup transcript cleanup failed: {cleanup_error!r}")
+                retained = True
+        retained = retained or bool(self._resource_graph.quarantined())
+        if not retained and self._session is not None:
+            try:
+                self._session.finalize()
+                self._session.release_active_marker()
+            except Exception as cleanup_error:
+                error.add_note(f"Startup session cleanup failed: {cleanup_error!r}")
+                retained = True
+        if retained:
+            self._retain_terminal_failure(error)
+            # Repeated Stop must replay the retained startup failure, not finalize.
+            with self._terminal_condition:
+                self._terminal_action = "startup-failure"
+                self._terminal_error = error
+                self._terminal_done = True
+                self._terminal_condition.notify_all()
+        else:
+            self._session = None
+            self._sync_resource_projection(state=ResourceState.EMPTY)

@@ -268,10 +268,13 @@ def test_rotation_result_is_discarded_when_the_generation_advances(
     original_worker = capture_module.finalize_rotation_worker
 
     def advancing_worker(old_mic, old_sys, build_recorders, next_seg, mic_device_id):
-        fixture.runtime.lifecycle.stop_admission(expire_active=True)
-        return original_worker(
+        result = original_worker(
             old_mic, old_sys, build_recorders, next_seg, mic_device_id
         )
+        # Expire after admitted construction but before commit: new hardware
+        # opens after an expired token are correctly denied by production.
+        fixture.runtime.lifecycle.stop_admission(expire_active=True)
+        return result
 
     monkeypatch.setattr(capture_module, "finalize_rotation_worker", advancing_worker)
     assert fixture.runtime.dispatch(command("start")).ok

@@ -88,7 +88,9 @@ class _BookkeepingMixin:
         ``.clear()`` calls — not a selective removal.
         """
         del futures  # accepted for symmetry with pending(); clear is total.
-        self._jobs.clear()
+        with self._jobs.lock:
+            self._guard_terminal_mutation()
+            self._jobs.clear()
 
     @staticmethod
     def _monotonic() -> float:

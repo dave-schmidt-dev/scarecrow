@@ -1,19 +1,22 @@
 """Mechanical INV-9 and archive-format gates.
 
-These tests deliberately inspect production syntax instead of relying on a
-mocked CoreAudio stack: the invariant is about forbidden ownership paths and
-the startup topology, not about whether a fake device happened to start.
+AST guards prohibit independent capture paths. Actual native owner tests
+exercise aggregate allocation and input opens through synthetic hardware,
+including admitted switch and topology replacement; no device is accessed.
 """
 
 from __future__ import annotations
 
 import ast
+import inspect
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import soundfile as sf
 
 from scarecrow.session import Session, resolve_audio_path
+from tests import native_pipeline_harness as native
 from tests.python_source import module_tree
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -70,32 +73,99 @@ def test_no_standalone_tap_symbols_remain_in_production_ast() -> None:
 def test_system_audio_has_writer_only_lifecycle() -> None:
     """SystemAudioCapture cannot own a second PortAudio input stream."""
     tree = _tree(PRODUCTION_ROOT / "sys_audio.py")
+    mixins = {
+        "SystemAudioIngestionMixin": (
+            "system_audio_ingestion.py",
+            "scarecrow.system_audio_ingestion",
+            {"ingest_frames"},
+        ),
+        "SystemAudioTerminalMixin": (
+            "system_audio_terminal.py",
+            "scarecrow.system_audio_terminal",
+            {"start", "stop"},
+        ),
+        "SystemAudioWriterMixin": (
+            "system_audio_writer.py",
+            "scarecrow.system_audio_writer",
+            {"_writer_loop"},
+        ),
+    }
+    mixin_trees = {
+        name: _tree(PRODUCTION_ROOT / spec[0]) for name, spec in mixins.items()
+    }
+    capture = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "SystemAudioCapture"
+    )
+    for name, (filename, module, required_methods) in mixins.items():
+        assert any(
+            isinstance(base, ast.Name) and base.id == name for base in capture.bases
+        )
+        assert any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == module
+            and any(alias.name == name for alias in node.names)
+            for node in tree.body
+        )
+        mixin = next(
+            node
+            for node in mixin_trees[name].body
+            if isinstance(node, ast.ClassDef) and node.name == name
+        )
+        methods = {
+            node.name
+            for node in mixin.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        assert required_methods <= methods, f"{filename} lost lifecycle methods"
+
+    trees = [tree, *mixin_trees.values()]
+    nodes = [node for source_tree in trees for node in ast.walk(source_tree)]
     imported_modules = {
         alias.name.split(".", 1)[0]
-        for node in ast.walk(tree)
+        for node in nodes
         if isinstance(node, ast.Import)
         for alias in node.names
     }
     assert "sounddevice" not in imported_modules
     assert not any(
         isinstance(node, ast.ImportFrom)
-        and any(alias.name == "InputStream" for alias in node.names)
-        for node in ast.walk(tree)
+        and (
+            node.module == "sounddevice"
+            or any(alias.name == "InputStream" for alias in node.names)
+        )
+        for node in nodes
     )
     assert not any(
-        isinstance(node, ast.Attribute) and node.attr == "InputStream"
-        for node in ast.walk(tree)
+        isinstance(node, ast.Attribute) and node.attr == "InputStream" for node in nodes
     )
     assert not any(
-        isinstance(node, ast.Name) and node.id == "InputStream"
-        for node in ast.walk(tree)
+        isinstance(node, ast.Name) and node.id == "InputStream" for node in nodes
     )
-    methods = {
-        node.name
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    forbidden_aggregate = {
+        "create_mic_tap_aggregate",
+        "destroy_mic_tap_aggregate",
+        "AudioHardwareCreateProcessTap",
+        "AudioHardwareDestroyProcessTap",
+        "create_aggregate_device",
+        "destroy_aggregate_device",
     }
-    assert {"start", "stop", "ingest_frames"} <= methods
+    assert not any(
+        (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name in forbidden_aggregate
+        )
+        or (isinstance(node, ast.Call) and _name(node.func) in forbidden_aggregate)
+        or (
+            isinstance(node, (ast.Import, ast.ImportFrom))
+            and any(
+                alias.name.rsplit(".", 1)[-1] in forbidden_aggregate
+                for alias in node.names
+            )
+        )
+        for node in nodes
+    )
 
 
 def test_startup_prebuilds_one_aggregate_and_recording_does_not_create_another() -> (
@@ -122,6 +192,88 @@ def test_startup_prebuilds_one_aggregate_and_recording_does_not_create_another()
         isinstance(node, ast.Call) and _name(node.func) == "create_mic_tap_aggregate"
         for node in ast.walk(start_method)
     )
+
+    native_tree = _tree(PRODUCTION_ROOT / "capture_executor" / "startup.py")
+    native_start = next(
+        node
+        for node in ast.walk(native_tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "start"
+    )
+    calls = [node for node in ast.walk(native_start) if isinstance(node, ast.Call)]
+    prepared = [node for node in calls if _name(node.func) == "_prepare_tap"]
+    inputs = [node for node in calls if _name(node.func) == "_start_controlled_source"]
+    assert len(prepared) == 1 and inputs
+    assert prepared[0].lineno < min(node.lineno for node in inputs)
+    assert not any(_name(node.func) == "create_mic_tap_aggregate" for node in calls)
+
+
+async def test_native_aggregate_precedes_inputs_and_remains_single_across_swaps(
+    monkeypatch,
+) -> None:
+    """Count actual native allocations/opens, not a second capture-plane fake."""
+    from scarecrow import devices
+    from scarecrow.aec_capture import capture as aec_module
+    from scarecrow.audio_tap import MicTapHandle
+
+    live, allocations, opened = set(), [], []
+    replaced = native.replace
+    constructor = native.SyntheticInputStream.__init__
+
+    def allocated(value, **kwargs):
+        result = replaced(value, **kwargs)
+        if isinstance(result, MicTapHandle):
+            assert not live, (
+                "a second aggregate was allocated before retiring the first"
+            )
+            live.add(result.aggregate_id)
+            allocations.append(result)
+        return result
+
+    def input_opened(stream, **kwargs):
+        assert len(live) == 1, "input opened before aggregate allocation"
+        opened.append((stream, next(iter(live))))
+        return constructor(stream, **kwargs)
+
+    monkeypatch.setattr(native, "replace", allocated)
+    monkeypatch.setattr(native.SyntheticInputStream, "__init__", input_opened)
+    async with native.native_pipeline(sys_audio=True, with_runtime=True) as owner:
+
+        def destroyed(handle):
+            assert handle.aggregate_id in live
+            live.remove(handle.aggregate_id)
+
+        aec_module.destroy_mic_tap_aggregate.side_effect = destroyed
+        assert len(allocations) == 1 and len(opened) == 2
+        assert owner.aec_capture._handle is allocations[0]
+        assert owner.sys_capture is not None
+        assert (
+            inspect.unwrap(owner._far_sink_holder.target).__self__ is owner.sys_capture
+        )
+        old, raw, system = owner.aec_capture, owner.audio_recorder, owner.sys_capture
+        owner.switch_input(0)
+        assert old._terminal_outcome.ok and old._handle is None
+        assert owner.aec_capture._handle is allocations[1]
+        assert len(live) == 1 and len(allocations) == 2 and len(opened) == 4
+        assert owner.audio_recorder is not raw and owner.sys_capture is system
+
+        old, raw, system = owner.aec_capture, owner.audio_recorder, owner.sys_capture
+        owner._ca_baseline_session = owner.session
+        owner._ca_device_count, owner._ca_device_uids = 4, None
+        topology = devices.DeviceTopology(count=3, uids=frozenset({"external"}))
+        with patch("scarecrow.devices.snapshot_device_topology", return_value=topology):
+            assert owner.sync_audio_devices_if_stale()
+            native._bounded_wait(
+                lambda: owner._runtime.lifecycle.active is None, "INV9 topology refresh"
+            )
+        assert old._terminal_outcome.ok and old._handle is None
+        assert system.terminal_outcome.ok and system.is_durably_closed
+        assert owner.aec_capture._handle is allocations[2]
+        assert owner.audio_recorder is not raw and owner.sys_capture is not system
+        assert len(live) == 1 and len(allocations) == 3 and len(opened) == 6
+        assert (
+            inspect.unwrap(owner._far_sink_holder.target).__self__ is owner.sys_capture
+        )
+    assert not live and all(stream.closed for stream, _ in opened)
 
 
 def test_legacy_stereo_and_aggregate_mono_archives_remain_consumable(

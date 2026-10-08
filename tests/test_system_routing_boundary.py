@@ -5,7 +5,6 @@ from __future__ import annotations
 import queue
 import threading
 from dataclasses import replace
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -14,7 +13,9 @@ import soundfile as sf
 from scarecrow.aec_capture import EchoCancelledCapture, FarFrameSinkHolder
 from scarecrow.config import Config
 from scarecrow.sys_audio import SystemAudioCapture
+from scarecrow.system_audio_terminal import SystemAudioTerminalError
 from scarecrow.system_routing_boundary import SourceSpan, SystemRoutingBoundary
+from tests.native_pipeline_harness import native_pipeline
 
 
 class FixtureProvenance:
@@ -56,8 +57,33 @@ def capture(tmp_path):
     value = SystemAudioCapture(tmp_path / "sys.wav", sample_rate=16000)
     value.start()
     yield value
-    value.stop()
-    assert not value._writer_thread
+    expected = getattr(value, "_fixture_expected_terminal", None)
+    if expected is None:
+        value.stop()
+        assert not value._writer_thread
+    else:
+        assert value._writer_thread is not None
+        assert not value._writer_thread.is_alive()
+        with pytest.raises(SystemAudioTerminalError) as replay:
+            value.stop()
+        assert replay.value is expected
+
+
+def failed_stop(value):
+    """Admit only an asserted cached failure to fixture cleanup."""
+    thread, sound_file = value._writer_thread, value._sound_file
+    with pytest.raises(SystemAudioTerminalError) as caught:
+        value.stop()
+    error = caught.value
+    assert value._writer_thread is thread and not thread.is_alive()
+    assert value._sound_file is sound_file
+    assert not error.outcome.ok and not error.outcome.archive_complete
+    assert not value.is_durably_closed and value._incomplete_marker_path.exists()
+    with pytest.raises(SystemAudioTerminalError) as replay:
+        value.stop()
+    assert replay.value is error
+    value._fixture_expected_terminal = error
+    return error
 
 
 def bound(capture, provenance=None):
@@ -74,6 +100,8 @@ def aec(holder):
     value = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000), far_sink_holder=holder)
     value._mic_channels = 1
     value._queue = queue.Queue()
+    # Synthetic callback admission, matching this manually prepared DSP queue.
+    value._callback_admission = True
     return value
 
 
@@ -181,6 +209,7 @@ def test_placeholder_queue_failure_is_not_durable_archival(capture):
         assert capture.frames_dropped == 1 and capture.drain_buffer() is None
     finally:
         capture._write_queue = original
+    failed_stop(capture)
 
 
 def test_placeholder_write_failure_never_claims_durable_archive(capture, monkeypatch):
@@ -193,7 +222,8 @@ def test_placeholder_write_failure_never_claims_durable_archive(capture, monkeyp
     monkeypatch.setattr(capture._sound_file, "write", write)
     assert capture.ingest_placeholder(FixtureProvenance().span(160, 0))
     assert failed.wait(1)
-    capture.stop()
+    error = failed_stop(capture)
+    assert error.outcome.file_closed
     assert capture.disk_write_failed
     assert capture.placeholder_events[0]["state"] == "write_failed"
     assert capture.drain_buffer() is None
@@ -239,46 +269,60 @@ def test_closed_segment_requires_fresh_producer_offset(capture, tmp_path):
         assert not fresh._writer_thread
 
 
-def test_native_aec_recovery_closes_only_system_before_handle_transfer(capture):
-    from scarecrow.capture_executor.aec_recovery import AecRecoveryMixin
-    from scarecrow.capture_lifecycle import OperationKind, OperationToken
-    from scarecrow.capture_resources import ResourceState
-
-    boundary, holder, events = bound(capture)
-    mic = object()
-    token = OperationToken("fixture-aec", 1, OperationKind.AEC_REPLACEMENT, 0, 100)
-    order = []
-
-    class Owner(AecRecoveryMixin):
-        _lock = threading.RLock()
-        _system_boundary = boundary
-        _sys_capture = capture
-        _aec_capture = object()
-        _audio_recorder = mic
-        _mic_muted = False
-        _runtime = SimpleNamespace(
-            lifecycle=SimpleNamespace(active=SimpleNamespace(token=token))
+async def test_native_aec_recovery_closes_only_system_before_handle_transfer(
+    monkeypatch,
+):
+    """Superseded order: actual AEC proof precedes boundary/System retirement."""
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        system, mic, old_aec = (
+            owner.sys_capture,
+            owner.audio_recorder,
+            owner.aec_capture,
         )
-        _aec_policy = SimpleNamespace(note_tier2_unavailable=lambda: "unavailable")
+        boundary, holder, events = bound(system)
+        owner._system_boundary = boundary
+        owner._far_sink_holder.boundary = boundary
+        old_aec._far_sink_holder.boundary = boundary
+        aggregate = old_aec._handle
+        order = []
+        detach, quiesce, stop = (
+            old_aec.detach_mic_tap_handle,
+            boundary.quiesce,
+            system.stop,
+        )
 
-        def _sync_resource_projection(self, **kwargs):
-            assert kwargs.get("state") is ResourceState.LIVE
+        def detached(**kwargs):
+            result = detach(**kwargs)
+            assert old_aec._terminal_outcome.ok and result is aggregate
+            order.append("detached")
+            return result
 
-        def _build_fresh_aec(self, _old, **kwargs):
-            assert capture.is_durably_closed
-            assert self._audio_recorder is mic
-            order.append("transferred")
-            return None
+        def retired(*args, **kwargs):
+            assert order == ["detached"] and old_aec._terminal_outcome.ok
+            order.append("boundary")
+            return quiesce(*args, **kwargs)
 
-        def _runtime_status(self, *args, **kwargs):
-            pass
+        def closed(**kwargs):
+            assert order == ["detached", "boundary"]
+            result = stop(**kwargs)
+            order.append("system")
+            return result
 
-    owner = Owner()
-    assert not owner._aec_tier2_replace(token=token)
-    assert order == ["transferred"] and owner._sys_capture is None
-    assert owner._audio_recorder is mic
-    assert events and events[0]["reason"] == "aec_tier2"
-    assert holder.boundary is boundary
+        monkeypatch.setattr(old_aec, "detach_mic_tap_handle", detached)
+        monkeypatch.setattr(boundary, "quiesce", retired)
+        monkeypatch.setattr(system, "stop", closed)
+        assert owner._aec_tier2_replace()
+        assert order == ["detached", "boundary", "system"]
+        assert system.is_durably_closed and system.terminal_outcome.ok
+        assert owner.sys_capture is None and owner.audio_recorder is mic
+        assert owner.aec_capture is not old_aec
+        assert owner.aec_capture._handle is aggregate and old_aec._handle is None
+        assert not mic._sound_file.closed and owner._far_sink_holder.target is None
+        assert events and events[0]["reason"] == "aec_tier2"
+        assert holder.boundary is boundary
+        # Wrappers asserted the one recovery operation; terminal cleanup is real.
+        monkeypatch.setattr(boundary, "quiesce", quiesce)
+        monkeypatch.setattr(system, "stop", stop)
 
 
 def test_close_and_fresh_resume_cannot_reauthorize_old_queued_far(capture, tmp_path):
@@ -302,24 +346,42 @@ def test_close_and_fresh_resume_cannot_reauthorize_old_queued_far(capture, tmp_p
         assert not fresh._writer_thread
 
 
-def test_mic_rotation_never_overwrites_existing_sys_only_segment(tmp_path):
-    from tests._native_runtime_support import _rotating_owner, command
+async def test_mic_rotation_never_overwrites_existing_sys_only_segment():
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        session, old_system, old_mic, aec = (
+            owner.session,
+            owner.sys_capture,
+            owner.audio_recorder,
+            owner.aec_capture,
+        )
+        path = session.audio_sys_path_for_segment(2)
+        path.write_bytes(b"retained sys-only segment")
+        effects = []
+        original = owner._sys_capture_factory
 
-    fixture = _rotating_owner(tmp_path)
-    fixture.owner._poll_loop = lambda: None
-    assert fixture.runtime.dispatch(command("start")).ok
-    path = fixture.session.audio_sys_path_for_segment(2)
-    path.write_bytes(b"retained sys-only segment")
-    try:
-        fixture.owner.poll(elapsed=30)
-        assert fixture.owner._segment == 2
+        def factory(**kwargs):
+            effects.append(threading.get_ident())
+            return original(**kwargs)
+
+        recorder_effects = []
+        recorder_factory = owner._recorder_factory
+
+        def recorder(**kwargs):
+            recorder_effects.append(threading.get_ident())
+            return recorder_factory(**kwargs)
+
+        owner._recorder_factory = recorder
+        owner._sys_capture_factory = factory
+        owner.poll(elapsed=owner._default_cfg().SEGMENT_DURATION_SECONDS)
+        assert owner._segment == 2
+        assert len(recorder_effects) == 1
+        assert recorder_effects[0] != threading.get_ident()
         assert path.read_bytes() == b"retained sys-only segment"
-        assert len(fixture.sys_factory.made) == 1
-        assert fixture.owner._sys_capture is None
-        assert fixture.owner._far_sink_holder.target is None
-        assert fixture.owner._audio_recorder is fixture.mic_factory.made[1]
-    finally:
-        fixture.runtime.dispatch(command("stop"))
+        assert effects == []  # Existing-path guard runs before actual writer factory.
+        assert owner.sys_capture is None and old_system.is_durably_closed
+        assert owner._far_sink_holder.target is None
+        assert owner.audio_recorder is not old_mic and old_mic._sound_file is None
+        assert owner.aec_capture is aec and owner._batch.snapshot.active_count == 0
 
 
 def test_direct_unqualified_raw_ingress_is_quarantined(capture):
@@ -341,6 +403,7 @@ def test_placeholder_unexpected_writer_error_is_never_left_queued(capture, monke
     monkeypatch.setattr(capture._sound_file, "write", write)
     assert capture.ingest_placeholder(FixtureProvenance().span(160, 0))
     assert failed.wait(1)
-    capture.stop()
+    error = failed_stop(capture)
+    assert error.outcome.file_closed
     assert capture.disk_write_failed
     assert capture.placeholder_events[0]["state"] == "write_failed"

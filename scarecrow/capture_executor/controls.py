@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Mapping
 from contextlib import nullcontext
 from functools import wraps
@@ -107,14 +108,23 @@ class CaptureControlsMixin:
             )
             attach_boundary(self)
 
-    def _close_system_boundary(self) -> None:
+    def _close_system_boundary(self, *, deadline: float | None = None) -> None:
         """Close the admitted sys resource without disturbing mic/session state."""
         boundary = self._system_boundary
         if boundary is None:
             return
+        from scarecrow.system_routing_boundary import SystemRoutingBoundary
+
+        if deadline is None:
+            token = self.current_operation_token
+            deadline = token.deadline if token is not None else time.monotonic() + 4.0
+        if isinstance(boundary, SystemRoutingBoundary):
+            boundary.close_system(deadline=deadline)
+        else:
+            # Injected legacy adapters predate the typed deadline contract.
+            boundary.close_system()
         if self._far_sink_holder is not None:
             self._far_sink_holder.target = None
-        boundary.close_system()
         with self._lock:
             self._sys_capture = None
             self._sync_resource_projection()
@@ -124,12 +134,14 @@ class CaptureControlsMixin:
         boundary = self._system_boundary
         if boundary is None:
             return False
+        token = self.current_operation_token
+        deadline = token.deadline if token is not None else time.monotonic() + 4.0
         proof = boundary.fresh_proof()
         if proof is None or self._session is None:
             return False
+        self._assert_hardware_open_admitted()
         if boundary.capture is not None:
-            boundary.close_system()
-            self._sys_capture = None
+            self._close_system_boundary(deadline=deadline)
             proof = boundary.fresh_proof()
             if proof is None:
                 return False
@@ -137,9 +149,11 @@ class CaptureControlsMixin:
         # Never overwrite any previous segment, including an incomplete file.
         if path.exists():
             return False
+        self._assert_hardware_open_admitted()
         capture = self._sys_capture_factory(
             output_path=path, sample_rate=proof.sample_rate
         )
+        self._assert_hardware_open_admitted(resource=capture)
         capture._gain = self._default_cfg().SYS_GAIN
         try:
             boundary.bind(
@@ -148,18 +162,23 @@ class CaptureControlsMixin:
                 segment=proof.segment,
                 revision=proof.routing_revision,
             )
+            self._sys_capture = capture
             if not boundary.resume(proof):
                 raise ValueError("fresh system source proof is stale")
             self._start_controlled_source(capture, "sys")
+            self._assert_hardware_open_admitted(resource=capture)
             self._sys_capture = capture
             self._far_sink_holder.target = capture.ingest_frames
             self._sync_resource_projection()
             boundary.flush_events()
             return True
-        except Exception:
-            boundary.close_system()
-            self._sys_capture = None
-            self._sync_resource_projection()
+        except Exception as primary:
+            try:
+                self._close_system_boundary(deadline=deadline)
+            except Exception as secondary:
+                primary.add_note(f"system capture cleanup also failed: {secondary!r}")
+                self._retain_terminal_failure(primary)
+                raise primary from None
             return False
 
     def _reconcile_startup_gains(self) -> None:
@@ -179,10 +198,20 @@ class CaptureControlsMixin:
 
     def _start_controlled_source(self, resource, source: str) -> None:
         """Fence retained source policy before start can synchronously deliver PCM."""
+        self._assert_hardware_open_admitted()
+        owner_field = {
+            "mic": "_audio_recorder",
+            "sys": "_sys_capture",
+            "aec": "_aec_capture",
+        }[source]
+        uncommitted = resource is not getattr(self, owner_field, None)
         if source == "aec":
             if self._mic_muted or self._sys_muted:
                 resource.pause(mic=self._mic_muted, far=self._sys_muted)
             resource.start()
+            self._assert_hardware_open_admitted(
+                resource=resource if uncommitted else None
+            )
             return
         muted = self._desired_mutes.get(source, getattr(self, f"_{source}_muted"))
         setattr(self, f"_{source}_muted", muted)
@@ -212,6 +241,9 @@ class CaptureControlsMixin:
             if muted:
                 resource.pause()
             resource.start()
+            self._assert_hardware_open_admitted(
+                resource=resource if uncommitted else None
+            )
             if muted:
                 resource.pause()
         except Exception:

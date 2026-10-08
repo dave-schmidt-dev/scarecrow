@@ -17,6 +17,7 @@ from scarecrow.batch_jobs import (
     BatchSnapshot,
     _BatchCoordinatorCore,
 )
+from scarecrow.batch_jobs.models import BatchTerminalError, BatchTerminalOutcome
 from scarecrow.batch_jobs.turn_clock import BatchTurn
 from scarecrow.batch_policy import (
     BatchCircuitBreakerPolicy,
@@ -26,7 +27,7 @@ from scarecrow.batch_policy import (
 
 
 class BatchCoordinator:
-    """Compose policy-aware job execution behind fifteen operations."""
+    """Compose policy-aware jobs and truthful terminal closure."""
 
     _MAX_CONSECUTIVE_FAILURES = _BatchCoordinatorCore._MAX_CONSECUTIVE_FAILURES
     _BREAKER_COOLDOWN_START = _BatchCoordinatorCore._BREAKER_COOLDOWN_START
@@ -90,6 +91,20 @@ class BatchCoordinator:
     ) -> bool:
         return self._impl._shutdown_flush(mic, sys_cap, include_ui=include_ui)
 
+    def terminate(
+        self,
+        mic: Any,
+        sys_cap: Any,
+        *,
+        deadline: float,
+        flush: bool = True,
+        include_ui: bool = False,
+    ) -> BatchTerminalOutcome:
+        """Prove one terminal batch effect within the admitted absolute deadline."""
+        return self._impl._terminate(
+            mic, sys_cap, deadline=deadline, flush=flush, include_ui=include_ui
+        )
+
 
 __all__ = [
     "BatchCircuitBreakerPolicy",
@@ -99,6 +114,8 @@ __all__ = [
     "BatchJobLedger",
     "BatchLossLedger",
     "BatchSnapshot",
+    "BatchTerminalError",
+    "BatchTerminalOutcome",
     "BatchTurn",
     "BatchWindowPolicy",
 ]

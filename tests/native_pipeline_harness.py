@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,15 +33,30 @@ class SyntheticInputStream:
         self.dtype = dtype
         self.channels = channels
         self.active = False
+        self.active_error = None
         self.closed = False
+        self.start_count = self.stop_count = self.close_count = 0
+
+    @property
+    def active(self):
+        if self.active_error is not None:
+            raise self.active_error
+        return self._active
+
+    @active.setter
+    def active(self, value):
+        self._active = value
 
     def start(self):
+        self.start_count += 1
         self.active = True
 
     def stop(self):
+        self.stop_count += 1
         self.active = False
 
     def close(self):
+        self.close_count += 1
         self.closed = True
 
     def feed(self, pcm, *, in_flight=False):
@@ -126,19 +143,45 @@ def is_transcript(source=None):
     )
 
 
+class _DeadlineTimers:
+    """Own real lifecycle expiry timers so tests cancel/join their timers only."""
+
+    def __init__(self):
+        self.timers = []
+
+    def call_later(self, delay, callback):
+        timer = threading.Timer(delay, callback)
+        timer.daemon = True
+        self.timers.append(timer)
+        timer.start()
+        return timer
+
+
 @contextlib.asynccontextmanager
-async def native_pipeline(*, sys_audio=False):
+async def native_pipeline(
+    *,
+    sys_audio=False,
+    with_runtime=False,
+    mic_muted=False,
+    preset_handle=None,
+    prepare_aggregate=True,
+    aec_open_error=None,
+):
     """Start/stop real native resources and remove all synthetic session bytes."""
     streams = []
     owned_threads = set()
     resources = []
+    runtime = None
+    deadlines = _DeadlineTimers()
 
     def stream_factory(**kwargs):
+        if kwargs["dtype"] == "float32" and aec_open_error is not None:
+            raise aec_open_error
         stream = SyntheticInputStream(**kwargs)
         streams.append(stream)
-        callback_owner = (
-            owner.audio_recorder if kwargs["dtype"] == "int16" else owner.aec_capture
-        )
+        # Native mute guards preserve the actual bound callback via @wraps.
+        # Resolve that resource even while rotation has not committed its swap.
+        callback_owner = inspect.unwrap(kwargs["callback"]).__self__
         resources.append(callback_owner)
         for attribute in ("_writer_thread", "_processing_thread", "_corpus_thread"):
             thread = getattr(callback_owner, attribute, None)
@@ -169,6 +212,22 @@ async def native_pipeline(*, sys_audio=False):
         if sys_audio
         else None
     )
+    allocations = []
+
+    def aggregate_factory(*_args, **_kwargs):
+        if handle is None:
+            return None
+        serial = len(allocations) + 1
+        allocated = replace(
+            handle,
+            tap_id=serial * 2 - 1,
+            aggregate_id=serial * 2,
+            tap_uuid=f"synthetic-tap-{serial}",
+            aggregate_uid=f"synthetic-aggregate-{serial}",
+        )
+        allocations.append(allocated)
+        return allocated
+
     with tempfile.TemporaryDirectory(prefix="scarecrow-native-pipeline-") as temporary:
         cfg = Config()
         cfg.DEFAULT_RECORDINGS_DIR = Path(temporary)
@@ -180,25 +239,61 @@ async def native_pipeline(*, sys_audio=False):
             patch("sounddevice.InputStream", side_effect=stream_factory),
             patch(
                 "sounddevice.query_devices",
-                return_value={
-                    "default_samplerate": 48000,
-                    "max_input_channels": 2,
-                    "name": "Synthetic PCM",
-                },
+                side_effect=lambda *args, **kwargs: (
+                    {
+                        "default_samplerate": 48000,
+                        "max_input_channels": 2,
+                        "name": "Synthetic PCM",
+                    }
+                    if args or kwargs
+                    else [
+                        {
+                            "default_samplerate": 48000,
+                            "max_input_channels": 2,
+                            "name": "Synthetic PCM",
+                        }
+                    ]
+                ),
             ),
-            patch("scarecrow.capture_factories.aggregate_factory", return_value=handle),
+            patch(
+                "scarecrow.capture_factories.aggregate_factory",
+                side_effect=aggregate_factory if prepare_aggregate else lambda: None,
+            ),
             patch(
                 "scarecrow.aec_capture.capture.create_mic_tap_aggregate",
-                return_value=handle,
+                side_effect=aggregate_factory,
             ),
             patch("scarecrow.aec_capture.capture.destroy_mic_tap_aggregate"),
             patch("livekit.rtc.AudioProcessingModule", SyntheticAPM),
             patch("scarecrow.transcriber.client.stt_pcm", side_effect=neural_rpc),
         ):
-            owner = HeadlessCaptureExecutor(cfg=cfg, sys_audio=sys_audio)
+            owner = HeadlessCaptureExecutor(
+                cfg=cfg,
+                sys_audio=sys_audio,
+                mic_muted=mic_muted,
+                mic_tap_handle=preset_handle,
+            )
             primary_error = None
             try:
-                owner.start({"recordings_dir": temporary, "name": "synthetic"})
+                payload = {"recordings_dir": temporary, "name": "synthetic"}
+                if with_runtime:
+                    from scarecrow.native_runtime import (
+                        CommandName,
+                        RuntimeCommand,
+                        RuntimeCoordinator,
+                    )
+
+                    runtime = RuntimeCoordinator(
+                        capture=owner,
+                        recordings_root=temporary,
+                        operation_scheduler=deadlines,
+                    )
+                    response = runtime.dispatch(
+                        RuntimeCommand(CommandName.START, "synthetic-start", payload)
+                    )
+                    assert response.ok, response.error
+                else:
+                    owner.start(payload)
                 resources.extend(
                     (owner.audio_recorder, owner.sys_capture, owner.aec_capture)
                 )
@@ -220,6 +315,9 @@ async def native_pipeline(*, sys_audio=False):
                 raise
             finally:
                 # Snapshot handles before production teardown clears projections.
+                resources.extend(
+                    (owner.audio_recorder, owner.sys_capture, owner.aec_capture)
+                )
                 for resource in resources:
                     for attribute in (
                         "_writer_thread",
@@ -238,6 +336,17 @@ async def native_pipeline(*, sys_audio=False):
                     if thread is not None:
                         owned_threads.add(thread)
                 cleanup_errors = []
+                if runtime is not None:
+                    owned_threads.update(runtime.lifecycle._executor._threads)
+                    try:
+                        runtime.shutdown()
+                    except BaseException as exc:
+                        cleanup_errors.append(exc)
+                    finally:
+                        runtime.lifecycle.close()
+                    for timer in deadlines.timers:
+                        timer.cancel()
+                        owned_threads.add(timer)
                 try:
                     if owner._recording:
                         owner.stop()

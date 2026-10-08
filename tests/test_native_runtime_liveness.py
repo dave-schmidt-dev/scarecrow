@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import pytest
 
+from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.native_runtime import (
     EventName,
     RuntimeCoordinator,
@@ -113,7 +114,12 @@ def test_liveness_resume_rearms_startup_grace(liveness_fixture) -> None:
 
     owner._paused = True
     owner._elapsed = 10
-    owner.resume()
+    outcome = owner._runtime.dispatch_capture_operation(
+        OperationKind.RESUME,
+        lambda _token: owner.resume(),
+        operation_id="liveness-grace-resume",
+    ).wait(1)
+    assert outcome.ok, outcome.error
     owner._monitor_capture_liveness()
     assert len(_liveness_messages(events)) == 1
 

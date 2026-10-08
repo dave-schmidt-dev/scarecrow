@@ -34,6 +34,7 @@ from .state import (
     BatchJobLedger,
     log,
 )
+from .terminal import _TerminalMixin
 from .turn_clock import freeze_job_spans
 
 
@@ -42,6 +43,7 @@ class _BatchCoordinatorCore(
     _BookkeepingMixin,
     _ShutdownMixin,
     _CallbacksMixin,
+    _TerminalMixin,
     BatchDrainPolicyMixin,
 ):
     """Owns batch-transcription executor/futures/window state.
@@ -70,6 +72,7 @@ class _BatchCoordinatorCore(
         self._bindings = bindings
         # app.py origin: __init__ init block, 508-543.
         self._jobs = BatchJobLedger()
+        self._init_terminal()
         # Scoped by _submit_drain for pause-boundary segments. Keeping this
         # internal avoids changing submit()'s call shape for app/test hooks.
         self._allow_busy_submit: bool = False
@@ -178,6 +181,12 @@ class _BatchCoordinatorCore(
             log.exception("Batch submission observer failed for %s", source)
 
     def _submit(self, source: str, audio, elapsed: int, span_map=None) -> bool:
+        """Atomically admit a live job or reject a terminal ownership fence."""
+        with self._jobs.lock:
+            self._guard_terminal_mutation()
+            return self._submit_admitted(source, audio, elapsed, span_map)
+
+    def _submit_admitted(self, source: str, audio, elapsed: int, span_map=None) -> bool:
         """app.py origin: ``_submit_batch_transcription`` (1358-1394), verbatim.
 
         *span_map* (a ``FrozenSpanMap`` from the recorder drain) is frozen
@@ -256,6 +265,7 @@ class _BatchCoordinatorCore(
         self._observe_submission(source, audio, elapsed)
 
         queued_at = self._monotonic()
+        job_token = object()
         fn = functools.partial(
             self._run_batch,
             self._generation_value,
@@ -263,6 +273,7 @@ class _BatchCoordinatorCore(
             is_probe,
             queued_at,
             frozen_spans,
+            job_token,
         )
         future = self._ensure_executor().submit(fn, audio, elapsed)
         if source == "mic":
@@ -277,11 +288,17 @@ class _BatchCoordinatorCore(
                 self._sys_future = future
         # Keep in shared set for shutdown drain, with metadata for correct
         # attribution.
-        self._jobs.track(future, source, elapsed)
+        self._jobs.track(future, source, elapsed, frozen_spans, job_token)
         return True
 
     def _reap(self) -> None:
+        with self._jobs.lock:
+            self._guard_terminal_mutation()
+            self._reap_admitted()
+
+    def _reap_admitted(self) -> None:
         """app.py origin: ``_reap_batch_futures`` (1301-1313), verbatim."""
+        self._guard_terminal_mutation()
         alive: set[Future[str | None]] = set()
         for future in self._batch_futures:
             if not future.done():
@@ -292,6 +309,8 @@ class _BatchCoordinatorCore(
             except Exception as exc:
                 log.exception("Batch worker failed")
                 self._bindings.on_warning(f"Batch transcription failed: {exc}")
+        for future in self._batch_futures - alive:
+            self._jobs.discard(future)
         self._batch_futures = alive
         self._batch_meta = {f: v for f, v in self._batch_meta.items() if f in alive}
 
@@ -314,6 +333,7 @@ class _BatchCoordinatorCore(
         is_probe: bool,
         queued_at: float,
         spans,
+        job_token,
         audio,
         elapsed: int,
     ):
@@ -327,6 +347,7 @@ class _BatchCoordinatorCore(
         """
         self._result_token.value = token
         self._result_token.spans = spans
+        self._result_token.job_token = job_token
         try:
             queue_wait = max(0.0, self._monotonic() - queued_at)
             if queue_wait >= _SLOW_STT_QUEUE:
@@ -341,18 +362,20 @@ class _BatchCoordinatorCore(
         finally:
             self._result_token.value = None
             self._result_token.spans = None
+            self._result_token.job_token = None
             if is_probe:
                 self._settle_breaker_probe()
 
     def _accepts_result(self) -> bool:
         """False when this result belongs to a superseded session/generation."""
-        if self._ignore_batch_results:
+        if self._ignore_batch_results or self._terminal_requested:
             return False
         token = getattr(self._result_token, "value", None)
         return token is None or token == self._generation_value
 
     def _advance_generation(self) -> int:
         """Fence every in-flight submission; later results are refused."""
+        self._guard_terminal_mutation()
         self._generation_value += 1
         return self._generation_value
 
@@ -361,6 +384,7 @@ class _BatchCoordinatorCore(
 
         app.py origin: ``_reap_source_future`` (1336-1356), verbatim.
         """
+        self._guard_terminal_mutation()
         queue = self._mic_queue if source == "mic" else self._sys_queue
         while True:
             future = self._mic_future if source == "mic" else self._sys_future
@@ -392,6 +416,7 @@ class _BatchCoordinatorCore(
 
     def _ensure_executor(self) -> ThreadPoolExecutor:
         """app.py origin: ``_ensure_batch_executor`` (1315-1334)."""
+        self._guard_terminal_mutation()
         if self._executor is None:
             # Single worker ensures all MLX/Metal inference runs on the same OS
             # thread. The Metal backend has thread-local state; calling generate()

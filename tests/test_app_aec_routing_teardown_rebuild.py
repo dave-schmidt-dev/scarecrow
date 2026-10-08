@@ -6,23 +6,34 @@ construction fallback.
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
-from scarecrow import (
-    capture,
-    capture_aec,
-    shutdown,
+from scarecrow.aec_capture.components import AECTerminalError
+from scarecrow.audio_tap import MicTapHandle
+from tests._app_aec_routing_support import (
+    _native_aec_handoff_failure,
+    _native_aec_observation,
+    _native_aec_open_failures,
 )
-from scarecrow.app import AppState, ScarecrowApp
-from tests._app_aec_routing_support import _mock_aec
-from tests.helpers import (
-    _app,
-    _mock_recorder,
-    _mock_sys_capture,
-    _mock_transcriber,
-)
+from tests.native_pipeline_harness import native_pipeline
+
+
+def _preset_handle():
+    return MicTapHandle(
+        tap_id=71,
+        tap_uuid="preset-tap",
+        aggregate_id=72,
+        aggregate_uid="preset-aggregate",
+        aggregate_name="Synthetic PCM",
+        device_index=3,
+        mic_uid="synthetic-mic",
+        mic_channels=1,
+        tap_channels=1,
+        sample_rate=48000,
+    )
+
 
 # ---------------------------------------------------------------------------
 # _cleanup_clear_recorder — final AEC teardown (CR-4)
@@ -30,52 +41,67 @@ from tests.helpers import (
 
 
 async def test_cleanup_clear_recorder_stops_and_clears_aec() -> None:
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        aec = _mock_aec(is_alive=True)
-        app._runtime_capture.update_resources(aec=aec)
-        app._runtime_capture.update_resources(mic=_mock_recorder())
-        app._runtime_capture.update_resources(system=_mock_sys_capture())
-
-        shutdown.cleanup_clear_recorder(app)
-
-        aec.stop.assert_called_once()
-        assert app._runtime_capture.resource_view.aec is None
-        assert app._runtime_capture.resource_view.mic is None
-        assert app._runtime_capture.resource_view.system is None
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec, raw, system = owner._aec_capture, owner._audio_recorder, owner._sys_capture
+        stream = aec._stream
+        owner.stop()
+        assert stream.closed and aec._handle is None
+        assert stream.stop_count == stream.close_count == 1
+        assert aec._terminal_outcome.ok and system.terminal_outcome.ok
+        assert raw.is_durably_closed
+        assert owner._aec_capture is owner._audio_recorder is owner._sys_capture is None
 
 
 async def test_cleanup_clear_recorder_tolerates_missing_aec() -> None:
-    """A missing AEC capture must not make cleanup raise."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
-
-        app._runtime_capture.update_resources(aec=None)
-        app._runtime_capture.update_resources(mic=_mock_recorder())
-
-        shutdown.cleanup_clear_recorder(app)  # must not raise
-
-        assert app._runtime_capture.resource_view.aec is None
-        assert app._runtime_capture.resource_view.mic is None
+    async with native_pipeline(with_runtime=True) as owner:
+        owner._aec_capture.stop()
+        owner._aec_capture = None
+        raw = owner._audio_recorder
+        owner.stop()
+        assert owner._aec_capture is owner._audio_recorder is None
+        assert raw.is_durably_closed
 
 
 async def test_cleanup_clear_recorder_swallows_stop_exception() -> None:
-    """A raising aec.stop() must not prevent _aec_capture from being cleared."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
+    # Superseded by accepted source integrity: a failed stop retains the graph
+    # and replays the exact owner failure rather than falsely clearing it.
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec, raw, system = owner._aec_capture, owner._audio_recorder, owner._sys_capture
+        session, batch, holder = owner.session, owner._batch, owner._far_sink_holder
+        stream, handle = aec._stream, aec._handle
+        close = stream.close
+        failure = OSError("synthetic aggregate teardown failure")
 
-        aec = _mock_aec(is_alive=True)
-        aec.stop.side_effect = RuntimeError("aggregate teardown failed")
-        app._runtime_capture.update_resources(aec=aec)
-        app._runtime_capture.update_resources(mic=_mock_recorder())
+        def fail_close():
+            close()
+            raise failure
 
-        shutdown.cleanup_clear_recorder(app)  # must not raise
-
-        assert app._runtime_capture.resource_view.aec is None
+        try:
+            with (
+                patch.object(stream, "close", side_effect=fail_close),
+                patch.object(batch, "flush_final", wraps=batch.flush_final) as flush,
+            ):
+                with pytest.raises(AECTerminalError) as first:
+                    owner.stop()
+                with pytest.raises(AECTerminalError) as replay:
+                    owner.stop()
+                assert replay.value is first.value
+                assert stream.stop_count == stream.close_count == 1
+                assert "synthetic aggregate teardown failure" in str(first.value)
+                assert flush.call_count == 0
+            assert owner._aec_capture is aec and aec._handle is handle
+            assert owner._sys_capture is system and owner._far_sink_holder is holder
+            assert owner._audio_recorder is raw and raw.is_durably_closed
+            assert owner.session is session and owner._batch is batch
+            assert owner._resource_graph.quarantined()
+            assert session.active_marker_path.exists()
+            with pytest.raises(RuntimeError):
+                owner.switch_input(0)
+            assert owner._aec_capture is aec
+        finally:
+            system.stop()
+            raw.stop()
+            batch.shutdown(grace_seconds=2)
 
 
 # ---------------------------------------------------------------------------
@@ -83,135 +109,125 @@ async def test_cleanup_clear_recorder_swallows_stop_exception() -> None:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.capture_factories.fresh_aec_factory")
-def test_build_fresh_aec_no_old_builds_and_starts(mock_aec_cls) -> None:
-    """With no old capture, build and start a fresh AEC capture."""
-    fresh = _mock_aec(is_alive=True)
-    mock_aec_cls.return_value = fresh
-    cfg = MagicMock()
-
-    result = capture_aec.build_fresh_aec(None, cfg, False)
-
-    mock_aec_cls.assert_called_once_with(cfg=cfg, far_sink_holder=None)
-    fresh.start.assert_called_once()
-    fresh.pause.assert_not_called()
-    assert result is fresh
+async def test_build_fresh_aec_no_old_builds_and_starts() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec = owner._aec_capture
+        assert aec.is_alive and aec._stream.active
+        assert not aec._mic_paused and not aec._far_paused
 
 
-@patch("scarecrow.capture_factories.fresh_aec_factory")
-def test_build_fresh_aec_with_old_and_muted_stops_builds_pauses(
-    mock_aec_cls,
-) -> None:
-    """With an old capture present and mic muted, stop, rebuild, and pause it;
-    mute state must carry across
-    a rebuild rather than resetting to unmuted."""
-    old = _mock_aec(is_alive=True)
-    fresh = _mock_aec(is_alive=True)
-    mock_aec_cls.return_value = fresh
-    cfg = MagicMock()
-
-    result = capture_aec.build_fresh_aec(old, cfg, True)
-
-    old.stop.assert_called_once()
-    mock_aec_cls.assert_called_once_with(cfg=cfg, far_sink_holder=None)
-    fresh.start.assert_called_once()
-    fresh.pause.assert_called_once()
-    assert result is fresh
+async def test_build_fresh_aec_with_old_and_muted_stops_builds_pauses() -> None:
+    async with native_pipeline(
+        sys_audio=True, with_runtime=True, mic_muted=True
+    ) as owner:
+        old = owner._aec_capture
+        stream = old._stream
+        owner.switch_input(0)
+        fresh = owner._aec_capture
+        assert fresh is not old and stream.closed and old._handle is None
+        assert owner._mic_muted
+        assert fresh._mic_paused
 
 
-@patch("scarecrow.capture_factories.fresh_aec_factory")
-def test_build_fresh_aec_supplied_handle_passed_to_aec(mock_aec_cls) -> None:
-    fresh = _mock_aec(is_alive=True)
-    mock_aec_cls.return_value = fresh
-    cfg = MagicMock()
-    sentinel_handle = object()
-
-    result = capture_aec.build_fresh_aec(
-        None, cfg, False, mic_tap_handle=sentinel_handle
-    )
-
-    mock_aec_cls.assert_called_once_with(
-        mic_tap_handle=sentinel_handle, cfg=cfg, far_sink_holder=None
-    )
-    fresh.start.assert_called_once()
-    assert result is fresh
+async def test_build_fresh_aec_supplied_handle_passed_to_aec() -> None:
+    handle = _preset_handle()
+    async with native_pipeline(
+        sys_audio=True, with_runtime=True, preset_handle=handle
+    ) as owner:
+        assert owner._aec_capture._handle is handle
+        assert owner._aec_capture.is_alive
 
 
-@patch("scarecrow.capture_factories.fresh_aec_factory")
-def test_build_fresh_aec_recovery_transfers_old_handle(mock_aec_cls) -> None:
-    old = _mock_aec(is_alive=False)
-    fresh = _mock_aec(is_alive=True)
-    handle = object()
-    old.detach_mic_tap_handle.return_value = handle
-    mock_aec_cls.return_value = fresh
-    cfg = MagicMock()
-
-    result = capture_aec.build_fresh_aec(old, cfg, False, reuse_old_handle=True)
-
-    old.detach_mic_tap_handle.assert_called_once()
-    old.stop.assert_not_called()
-    mock_aec_cls.assert_called_once_with(
-        mic_tap_handle=handle, cfg=cfg, far_sink_holder=None
-    )
-    assert result is fresh
+async def test_build_fresh_aec_recovery_transfers_old_handle() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        old = _native_aec_observation(owner)
+        stream, handle = old._stream, old._handle
+        failure, calls = _native_aec_open_failures()
+        with failure:
+            assert owner.recover_aec_if_dead()
+        assert len(calls) == 2
+        assert stream.closed and old._handle is None
+        assert owner._aec_capture is not old
+        assert owner._aec_capture._handle is handle
 
 
-@patch("scarecrow.capture_factories.fresh_aec_factory")
-def test_build_fresh_aec_recovery_failed_start_stays_degraded(mock_aec_cls) -> None:
-    old = _mock_aec(is_alive=False)
-    old.detach_mic_tap_handle.return_value = object()
-    fresh = _mock_aec(is_alive=False)
-    mock_aec_cls.return_value = fresh
-
-    result = capture_aec.build_fresh_aec(old, MagicMock(), False, reuse_old_handle=True)
-
-    fresh.start.assert_called_once()
-    fresh.stop.assert_called_once()
-    assert result is None
-
-
-@patch("scarecrow.capture_factories.fresh_aec_factory")
-def test_build_fresh_aec_recovery_failed_handoff_cleans_old_capture(
-    mock_aec_cls,
-) -> None:
-    old = _mock_aec(is_alive=False)
-    old.detach_mic_tap_handle.side_effect = RuntimeError("stream close failed")
-
-    with pytest.raises(RuntimeError, match="stream close failed"):
-        capture_aec.build_fresh_aec(old, MagicMock(), False, reuse_old_handle=True)
-
-    old.stop.assert_called_once()
-    mock_aec_cls.assert_not_called()
+async def test_build_fresh_aec_recovery_failed_start_stays_degraded() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        old = _native_aec_observation(owner)
+        failure, calls = _native_aec_open_failures(all_opens=True)
+        with failure:
+            assert not owner.recover_aec_if_dead()
+        assert len(calls) == 2
+        # A failed replacement now retains exact evidence rather than clearing
+        # it; raw fallback is the preserved original behavioral requirement.
+        assert owner._aec_capture is old
+        assert old._handle is None and old._stream is None
+        assert owner._stt_source() is owner._audio_recorder
+        retained = owner._resource_graph.quarantined().values()
+        assert any(item.resource is old for item in retained)
+        retained = owner._resource_graph.quarantined().values()
+        assert any(
+            item.name.endswith("fresh-aec") and item.resource is not old
+            for item in retained
+        )
+        assert owner.session.active_marker_path.exists()
+        with pytest.raises(RuntimeError):
+            owner.switch_input(0)
 
 
-@patch("scarecrow.capture_factories.fresh_aec_factory")
-def test_build_fresh_aec_recovery_without_old_handle_stays_degraded(
-    mock_aec_cls,
-) -> None:
-    old = _mock_aec(is_alive=False)
-    old.detach_mic_tap_handle.return_value = None
+async def test_build_fresh_aec_recovery_failed_handoff_cleans_old_capture() -> None:
+    # The original injected handoff failure is retained, but cleanup now means
+    # fail-closed retention, not a retry that pretends the old source is gone.
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        old = _native_aec_observation(owner)
+        handle = old._handle
+        system, holder, batch = owner._sys_capture, owner._far_sink_holder, owner._batch
+        raw = owner._audio_recorder
+        injection, streams, failure = _native_aec_handoff_failure()
+        try:
+            with injection:
+                assert not owner.recover_aec_if_dead()
+            assert len(streams) == 1, "no fresh AEC stream after failed detach"
+            assert owner._aec_capture is old and old._handle is handle
+            assert old._stream is streams[0]
+            assert str(failure) in str(old._terminal_outcome.errors)
+            assert owner._sys_capture is system and owner._far_sink_holder is holder
+            with pytest.raises(AECTerminalError) as first:
+                owner.stop()
+            with pytest.raises(AECTerminalError) as replay:
+                owner.stop()
+            assert first.value is replay.value
+            assert owner._resource_graph.quarantined()
+            assert owner.session.active_marker_path.exists()
+        finally:
+            system.stop()
+            raw.stop()
+            batch.shutdown(grace_seconds=2)
 
-    result = capture_aec.build_fresh_aec(old, MagicMock(), False, reuse_old_handle=True)
 
-    old.detach_mic_tap_handle.assert_called_once()
-    mock_aec_cls.assert_not_called()
-    assert result is None
+async def test_build_fresh_aec_recovery_without_old_handle_stays_degraded() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        old = owner._aec_capture
+        old.stop()
+        owner._aec_liveness_started_at = 0.0
+        owner._raw_mic_healthy = True
+        assert not owner.recover_aec_if_dead()
+        assert owner._aec_capture is None
+        assert owner._stt_source() is owner._audio_recorder
 
 
-@patch("scarecrow.capture_factories.fresh_aec_factory")
-def test_build_fresh_aec_default_handle_is_none_constructs_without_kwarg(
-    mock_aec_cls,
-) -> None:
-    fresh = _mock_aec(is_alive=True)
-    mock_aec_cls.return_value = fresh
-    cfg = MagicMock()
-
-    result = capture_aec.build_fresh_aec(None, cfg, False)
-
-    mock_aec_cls.assert_called_once_with(cfg=cfg, far_sink_holder=None)
-    fresh.start.assert_called_once()
-    fresh.pause.assert_not_called()
-    assert result is fresh
+async def test_build_fresh_aec_default_handle_is_none_constructs_without_kwarg() -> (
+    None
+):
+    # Native construction supplies None explicitly; the default-handle causality
+    # is the actual AEC allocating its own synthetic HAL handle during start.
+    async with native_pipeline(
+        sys_audio=True, with_runtime=True, prepare_aggregate=False
+    ) as owner:
+        aec = owner._aec_capture
+        assert aec._preset_handle is None
+        assert aec._handle is not None and aec.is_alive
+        assert aec._stream.active
 
 
 # ---------------------------------------------------------------------------
@@ -219,85 +235,29 @@ def test_build_fresh_aec_default_handle_is_none_constructs_without_kwarg(
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.capture_factories.fresh_aec_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_start_recording_aec_dead_falls_back_to_raw(
-    mock_session_cls, mock_recorder_cls, mock_aec_cls
-) -> None:
-    """INV-4: EchoCancelledCapture.start() never raises — on failure is_alive
-    stays False. Recording must proceed anyway (AEC never blocks recording),
-    ``_aec_capture`` holds the dead instance, and ``_stt_mic_source`` must
-    fall back to the raw recorder for the whole session."""
-    mock_session_cls.return_value = MagicMock()
-    raw = _mock_recorder()
-    mock_recorder_cls.return_value = raw
-    dead_aec = _mock_aec(is_alive=False)
-    mock_aec_cls.return_value = dead_aec
-
-    # on_mount() auto-calls _start_recording() (guarded by _preflight_check,
-    # which _app(with_transcriber=True) overrides to True) BEFORE the pilot
-    app = _app(with_transcriber=True)
-    async with app.run_test() as pilot:
-        app = pilot.app  # type: ignore[assignment]
-        app._start_recording()  # no-op: on_mount already started it
-        await pilot.pause(delay=0.3)
-
-        assert app.state is AppState.RECORDING
-        assert app._runtime_capture.resource_view.aec is dead_aec
-        assert capture._stt_mic_source(app) is raw
+async def test_start_recording_aec_dead_falls_back_to_raw() -> None:
+    async with native_pipeline(
+        sys_audio=True,
+        with_runtime=True,
+        aec_open_error=OSError("aggregate unavailable"),
+    ) as owner:
+        assert owner._recording
+        assert owner._aec_capture is not None and not owner._aec_capture.is_alive
+        assert owner._stt_source() is owner._audio_recorder
+        assert owner._audio_recorder._stream.active
 
 
-@patch("scarecrow.capture_factories.fresh_aec_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_start_recording_aec_alive_becomes_stt_source(
-    mock_session_cls, mock_recorder_cls, mock_aec_cls
-) -> None:
-    """Primary path: the AEC capture _start_recording constructs, once alive,
-    IS the STT mic source (routed through the real construction call, not a
-    hand-assigned mock)."""
-    mock_session_cls.return_value = MagicMock()
-    raw = _mock_recorder()
-    mock_recorder_cls.return_value = raw
-    live_aec = _mock_aec(is_alive=True)
-    mock_aec_cls.return_value = live_aec
-
-    app = _app(with_transcriber=True)
-    async with app.run_test() as pilot:
-        app = pilot.app  # type: ignore[assignment]
-        app._start_recording()  # no-op: on_mount already started it
-        await pilot.pause(delay=0.3)
-
-        assert app.state is AppState.RECORDING
-        assert app._runtime_capture.resource_view.aec is live_aec
-        assert capture._stt_mic_source(app) is live_aec
+async def test_start_recording_aec_alive_becomes_stt_source() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        assert owner._recording
+        aec = _native_aec_observation(owner, stale=False)
+        assert owner._stt_source() is aec
 
 
-@patch("scarecrow.capture_factories.fresh_aec_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_start_recording_passes_preset_mic_tap_handle_to_aec(
-    mock_session_cls, mock_recorder_cls, mock_aec_cls
-) -> None:
-    """The pre-built mic_tap_handle (2026-07-22 sys-audio-silence fix —
-    created in __main__ before any sounddevice stream opens) must be
-    threaded through to EchoCancelledCapture's construction as-is, and
-    consumed (cleared to None) so nothing later could reuse a one-shot
-    startup handle."""
-    mock_session_cls.return_value = MagicMock()
-    mock_recorder_cls.return_value = _mock_recorder()
-    live_aec = _mock_aec(is_alive=True)
-    mock_aec_cls.return_value = live_aec
-
-    sentinel_handle = object()
-    app = ScarecrowApp(transcriber=_mock_transcriber(), mic_tap_handle=sentinel_handle)
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    async with app.run_test() as pilot:
-        app = pilot.app  # type: ignore[assignment]
-        app._start_recording()  # no-op: on_mount already started it
-        await pilot.pause(delay=0.3)
-
-        _, kwargs = mock_aec_cls.call_args
-        assert kwargs["mic_tap_handle"] is sentinel_handle
-        assert app._runtime_capture.resource_view.mic_tap is None
+async def test_start_recording_passes_preset_mic_tap_handle_to_aec() -> None:
+    handle = _preset_handle()
+    async with native_pipeline(
+        sys_audio=True, with_runtime=True, preset_handle=handle
+    ) as owner:
+        assert owner._aec_capture._handle is handle
+        assert owner._mic_tap_handle is None

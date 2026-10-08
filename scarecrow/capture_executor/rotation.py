@@ -48,6 +48,9 @@ class RotationMixin:
                 batch = self._batch
                 mic = self._stt_source()
                 system = self._sys_capture
+        if not vad_fenced and self.sync_audio_devices_if_stale():
+            self._runtime_meter()
+            return
         if not vad_fenced:
             if batch is not None:
                 note_elapsed = getattr(batch, "note_live_elapsed", None)
@@ -58,6 +61,8 @@ class RotationMixin:
                     note_elapsed(now_elapsed)
                 with contextlib.suppress(Exception):
                     batch.poll_drain(mic, system, now_elapsed)
+                with contextlib.suppress(Exception):
+                    self._discard_raw_if_aec_alive()
             # Mirror TUI _check_segment_boundary: rotate at timed segment boundary.
             _should_rotate = False
             with self._lock:
@@ -72,8 +77,135 @@ class RotationMixin:
         # Publish before recovery: replacement/restart may wait on lifecycle
         # work or device resources, but the poll cadence must remain visible.
         self._runtime_meter()
-        if not vad_fenced:
+        # Raw recovery owns the same lease as AEC recovery. Recheck admission
+        # after monitoring, since another command can acquire it mid-poll.
+        if (
+            not vad_fenced
+            and not self._recover_raw_if_dead()
+            and (self._runtime is None or self._runtime.lifecycle.active is None)
+        ):
             self.recover_aec_if_dead()
+
+    def _recover_raw_if_dead(self) -> bool:
+        """Admit one nonblocking raw-stream reconnect on the runtime worker."""
+        with self._lock:
+            if not self._recording or self._paused or self._mic_muted:
+                return False
+            runtime = self._runtime
+            # A quarantined worker may still be reopening hardware after expiry.
+            with self._terminal_condition:
+                if any(
+                    token.kind is OperationKind.RAW_DEVICE_RESTART
+                    for token in self._operation_tokens.values()
+                ):
+                    return True
+            if runtime is not None and runtime.lifecycle.active is not None:
+                return False
+            recorder = self._audio_recorder
+            if recorder is None:
+                return False
+            reason = self._raw_restart_reason(recorder)
+            if reason is None:
+                return False
+            self._raw_mic_healthy = False
+            if runtime is None:
+                key = "mic:recovery_unbound"
+                message = "Raw mic recovery requires runtime lifecycle admission"
+                if key not in self._liveness_alerts:
+                    log.warning(message)
+                self._liveness_event(key, message, error=True)
+                return True
+            session = self._session
+            generation = self._capture_generation
+
+            def completed(outcome) -> None:
+                if not outcome.ok:
+                    log.warning("Mic reconnect failed: %s", outcome.error)
+                    self._runtime_status(
+                        f"Mic reconnect failed: {outcome.error}", error=True
+                    )
+                elif outcome.result is True:
+                    self._runtime_status("Mic reconnected")
+
+            self._runtime_status(f"Mic reconnecting: {reason}", warning=True)
+            self._raw_restart_pending = runtime.dispatch_capture_operation(
+                OperationKind.RAW_DEVICE_RESTART,
+                lambda token: self._restart_raw_admitted(
+                    token, recorder, session, generation
+                ),
+                operation_id=f"raw-restart-{time.monotonic_ns()}",
+                metadata={"reason": reason},
+                on_complete=completed,
+            )
+            return True
+
+    def _restart_raw_admitted(self, token, recorder, session, generation) -> bool:
+        """Reopen only the admitted raw stream, retaining its archive writer."""
+        self._assert_hardware_open_admitted(token)
+        with self._controls_lock, self._lock:
+            if not self._raw_restart_current(token, recorder, session, generation):
+                raise RuntimeError("stale raw microphone restart")
+        # Hold neither state nor controls locks across a potentially slow open.
+        # The lifecycle lease fences commands while status remains responsive.
+        restart_error = None
+        try:
+            recorder.restart_stream()
+        except Exception as exc:
+            restart_error = exc
+        with self._controls_lock, self._lock:
+            if not self._raw_restart_current(token, recorder, session, generation):
+                retired = (
+                    self._audio_recorder is not recorder
+                    or self._session is not session
+                    or not self._recording
+                )
+                paused = self._paused or self._mic_muted
+            else:
+                if restart_error is not None:
+                    raise restart_error
+                self._reset_liveness("mic")
+                self._raw_mic_healthy = None
+                return True
+        # An expired operation cannot leave a reopened stream admitting PCM.
+        # Keep current capture intent intact so a later admitted retry can recover.
+        error = restart_error or RuntimeError("raw microphone restart became stale")
+        stream = recorder._stream
+        try:
+            if retired:
+                # Separate the captured stream from writer finalization: stop()
+                # suppresses stream-close failures and would lose its identity.
+                recorder._stream = None
+                try:
+                    if stream is not None:
+                        try:
+                            stream.stop()
+                        finally:
+                            stream.close()
+                finally:
+                    recorder.stop()
+            elif paused:
+                recorder.pause()
+            else:
+                if stream is not None:
+                    try:
+                        stream.stop()
+                    finally:
+                        stream.close()
+                    recorder._stream = None
+        except Exception as cleanup_error:
+            error.add_note(f"Stale raw-stream cleanup failed: {cleanup_error}")
+            self.quarantine_resource(
+                f"raw-restart-stream:{token.operation_id}",
+                operation_id=token.operation_id,
+                generation=token.generation,
+                resource=stream,
+                reason=str(cleanup_error),
+            )
+            log.warning("Stale raw-stream cleanup failed", exc_info=True)
+            self._runtime_status(
+                f"Stale mic reconnect cleanup failed: {cleanup_error}", error=True
+            )
+        raise error
 
     def _poll_loop(self) -> None:
         interval = getattr(self._default_cfg(), "VAD_POLL_INTERVAL_MS", 250) / 1000
@@ -109,6 +241,7 @@ class RotationMixin:
         from scarecrow import capture as _capture
         from scarecrow.capture_rotation import RotationStaleError, RotationTransaction
 
+        self._assert_hardware_open_admitted(token)
         # 1. Snapshot the committed graph under the executor state lock.
         with self._lock:
             if not self._recording or self._paused:
@@ -146,30 +279,26 @@ class RotationMixin:
             #    commit below then discards the pair instead of installing
             #    it on a closed session.
             if batch is not None:
-                both_done = getattr(batch, "both_done", None)
-                if callable(both_done):
-                    announced = False
-                    for _ in range(self._ROTATION_POLL_LIMIT):
-                        if both_done() or self._stop_event.is_set():
-                            break
-                        if not announced:
-                            # One bounded notice, not one per poll.
-                            announced = True
-                            self._runtime_status(
-                                f"Finishing segment {next_segment - 1}"
-                            )
-                        # Keep the surface live rather than silent for up to
-                        # 10 s while the bounded flush waits (INV-1).
-                        self._runtime_meter()
-                        time.sleep(0.1)
-                    else:
-                        log.warning(
-                            "Rotation flush timed out after %ds",
-                            self._ROTATION_POLL_LIMIT // 10,
-                        )
-                        self._runtime_status(
-                            "Segment rotation flush timed out", warning=True
-                        )
+                announced = False
+                for _ in range(self._ROTATION_POLL_LIMIT):
+                    if batch.snapshot.active_count == 0 or self._stop_event.is_set():
+                        break
+                    if not announced:
+                        # One bounded notice, not one per poll.
+                        announced = True
+                        self._runtime_status(f"Finishing segment {next_segment - 1}")
+                    # Keep the surface live rather than silent for up to
+                    # 10 s while the bounded flush waits (INV-1).
+                    self._runtime_meter()
+                    time.sleep(0.1)
+                else:
+                    log.warning(
+                        "Rotation flush timed out after %ds",
+                        self._ROTATION_POLL_LIMIT // 10,
+                    )
+                    self._runtime_status(
+                        "Segment rotation flush timed out", warning=True
+                    )
                 reap = getattr(batch, "reap", None)
                 if callable(reap):
                     reap()
@@ -178,17 +307,30 @@ class RotationMixin:
             cfg = self._default_cfg()
 
             def build_recorders(next_seg: int, *, mic_device_id: int | None):
+                self._assert_hardware_open_admitted(token)
+
                 # Preserve the legacy keyword seams while routing every
                 # native rotation through the shared segment builder.
                 def guarded_system_factory(*, output_path, **kwargs):
+                    self._assert_hardware_open_admitted(token)
                     # A sys-only resume can be ahead of the mic segment.
                     if output_path.exists():
                         raise ValueError("system segment already exists")
-                    return self._sys_capture_factory(output_path=output_path, **kwargs)
+                    capture = self._sys_capture_factory(
+                        output_path=output_path, **kwargs
+                    )
+                    self._assert_hardware_open_admitted(token, resource=capture)
+                    return capture
+
+                def guarded_recorder_factory(**kwargs):
+                    self._assert_hardware_open_admitted(token)
+                    recorder = self._recorder_factory(**kwargs)
+                    self._assert_hardware_open_admitted(token, resource=recorder)
+                    return recorder
 
                 factories = replace(
                     self._factories,
-                    recorder_factory=self._recorder_factory,
+                    recorder_factory=guarded_recorder_factory,
                     system_capture_factory=guarded_system_factory,
                 )
                 result = _capture.build_recorders_for_segment(
@@ -249,6 +391,7 @@ class RotationMixin:
             committed = False
             try:
                 with self._lock:
+                    self._assert_hardware_open_admitted(token)
                     current_operation = (
                         self._runtime.lifecycle.active if self._runtime else None
                     )
@@ -306,10 +449,60 @@ class RotationMixin:
                     # Stop the old sys capture after the swap (the worker
                     # already stopped the old mic).
                     if old_sys is not None and old_sys is not new_sys_capture:
-                        stop_old = getattr(old_sys, "stop", None)
-                        if callable(stop_old):
-                            with contextlib.suppress(Exception):
-                                stop_old()
+                        from scarecrow.sys_audio import SystemAudioCapture
+                        from scarecrow.system_audio_terminal import (
+                            SystemAudioTerminalError,
+                        )
+
+                        try:
+                            if isinstance(old_sys, SystemAudioCapture):
+                                old_sys.stop(
+                                    deadline=(
+                                        token.deadline
+                                        if token is not None
+                                        else self._terminal_deadline()
+                                    )
+                                )
+                                outcome = old_sys.terminal_outcome
+                                if outcome is None:
+                                    raise RuntimeError(
+                                        "rotated system archive proof missing"
+                                    )
+                                if (
+                                    not outcome.ok
+                                    or not outcome.file_closed
+                                    or not outcome.archive_complete
+                                ):
+                                    raise SystemAudioTerminalError(outcome)
+                            else:
+                                # Explicit injected adapter seam; never retry TypeError.
+                                old_sys.stop()
+                                if getattr(old_sys, "is_durably_closed", None) is False:
+                                    raise RuntimeError(
+                                        "rotated system archive close is unproven"
+                                    )
+                        except Exception as error:
+                            self.quarantine_resource(
+                                f"rotation-old-sys:{generation}:"
+                                f"{getattr(token, 'operation_id', 'direct')}",
+                                operation_id=getattr(
+                                    token, "operation_id", "direct-rotation"
+                                ),
+                                generation=generation,
+                                resource=old_sys,
+                                reason=str(error),
+                            )
+                            disk_detail = (
+                                "; disk-write failure"
+                                if bool(getattr(old_sys, "disk_write_failed", False))
+                                else ""
+                            )
+                            self._runtime_status(
+                                "Could not stop previous system-audio capture: "
+                                f"did not close durably{disk_detail}; {error}",
+                                warning=True,
+                            )
+                            raise
 
                     # Re-apply mute state to new recorders.
                     if self._mic_muted and new_mic_recorder is not None:

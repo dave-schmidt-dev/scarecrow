@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import NamedTuple
 
 import numpy as np
 
+from scarecrow.batch_jobs.models import (
+    BatchLossLedger,
+    BatchLossSnapshot,
+    BatchSnapshot,
+)
+from scarecrow.capture_factories import CaptureFactories
 from scarecrow.native_runtime import (
     CommandName,
     RuntimeCommand,
@@ -115,10 +122,37 @@ class _HeadlessResource:
         self.drains += 1
 
 
+def _unit_capture_factories():
+    """Keep native unit resources hardware-free at the aggregate factory seam."""
+    return replace(CaptureFactories.defaults(), aggregate_factory=lambda: None)
+
+
+def _batch_snapshot(active_count=0):
+    """Project the fake's controlled readiness onto the actual public API."""
+    return BatchSnapshot(
+        generation=0,
+        pending_futures=(),
+        pending_count=active_count,
+        active_count=active_count,
+        mic_busy=bool(active_count),
+        sys_busy=False,
+        mic_window_start=0,
+        sys_window_start=0,
+        low_floor_streak=0,
+        low_floor_pending_count=0,
+        low_floor_pending_elapsed=None,
+        loss=BatchLossSnapshot(**BatchLossLedger().as_dict()),
+    )
+
+
 class _HeadlessBatch:
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.pause_sources: list[tuple[object, object]] = []
+
+    @property
+    def snapshot(self) -> BatchSnapshot:
+        return _batch_snapshot()
 
     def poll_drain(self, _mic, _system, _elapsed) -> None:
         self.calls.append("poll")
@@ -149,6 +183,12 @@ class _RotatingHeadlessBatch(_HeadlessBatch):
     def boundary_drain(self, mic, system, elapsed, *, check_busy=False) -> None:
         self.calls.append("boundary-drain")
         self.boundary_drain_calls.append((mic, system, elapsed))
+
+    @property
+    def snapshot(self) -> BatchSnapshot:
+        # Preserve the existing observer/blocked-job seam used by these units;
+        # production now reads active_count rather than the removed method.
+        return _batch_snapshot(0 if self.both_done() else 1)
 
     def both_done(self) -> bool:
         self.calls.append("both-done")

@@ -61,6 +61,8 @@ class DeviceControlMixin:
         with self._lock:
             if not self._recording or self._session is None:
                 raise RuntimeError("capture is not active")
+            if not muted and not self._paused:
+                self._assert_hardware_open_admitted()
             resource = self._audio_recorder if source == "mic" else self._sys_capture
             if resource is None:
                 raise RuntimeError(f"{source} capture is unavailable")
@@ -85,6 +87,8 @@ class DeviceControlMixin:
                 action = getattr(resource, "pause" if muted else "resume", None)
                 if callable(action):
                     action()
+                    if not muted:
+                        self._assert_hardware_open_admitted(resource=resource)
                 aec_action = getattr(
                     self._aec_capture, "pause" if muted else "resume", None
                 )
@@ -92,7 +96,7 @@ class DeviceControlMixin:
                     aec_action(mic=source == "mic", far=source == "sys")
             self._reset_liveness(source, "aec")
             if source == "mic" and not muted:
-                self._aec_liveness_started_at = self._monotonic()
+                self._stamp_aec_started("unmute")
             self._session.append_event(
                 {
                     "type": "mute" if muted else "unmute",
@@ -195,6 +199,7 @@ class DeviceControlMixin:
 
     def _switch_input_admitted(self, device_id: int, token: OperationToken) -> object:
         """Prepare and commit a device switch under one lifecycle lease."""
+        self._assert_hardware_open_admitted(token)
         with self._lock:
             if not self._recording or self._session is None:
                 raise RuntimeError("capture is not active")
@@ -213,6 +218,7 @@ class DeviceControlMixin:
         result = transaction.prepare()
         try:
             with self._lock:
+                self._assert_hardware_open_admitted(token)
                 lease = self._runtime.lifecycle.active if self._runtime else None
                 if lease is None or lease.token.operation_id != token.operation_id:
                     raise RuntimeError("stale input switch result")
@@ -220,7 +226,9 @@ class DeviceControlMixin:
                 if isinstance(result, _PreparedInputSwitch):
                     self._audio_recorder = result.mic_recorder
                     self._aec_capture = result.aec_capture
-                    self._aec_liveness_started_at = self._monotonic()
+                    if result.aec_capture is not None:
+                        self._aec_policy.note_fresh_capture()
+                    self._stamp_aec_started("input_switch")
                     self._reset_liveness("mic", "aec")
                     self._segment += 1
                     device_id = result.actual_device_id
@@ -255,13 +263,15 @@ class DeviceControlMixin:
         if old_aec is None:
             return
         try:
+            self._assert_hardware_open_admitted()
             old_aec.start()
+            self._assert_hardware_open_admitted(resource=old_aec)
             alive = bool(getattr(old_aec, "is_alive", False))
         except Exception:
             alive = False
         if alive:
             with self._lock:
-                self._aec_liveness_started_at = self._monotonic()
+                self._stamp_aec_started("switch_rollback")
                 self._reset_liveness("aec")
             return
         self._runtime_status(
@@ -284,6 +294,7 @@ class DeviceControlMixin:
         """Build and start a real replacement mic/AEC pair for production."""
         from scarecrow import devices
 
+        self._assert_hardware_open_admitted()
         with self._lock:
             session = self._session
             old_recorder = self._audio_recorder
@@ -316,6 +327,7 @@ class DeviceControlMixin:
             old_aec.stop()
         new_recorder = fresh_aec = None
         try:
+            self._assert_hardware_open_admitted()
             if old_recorder is None:
                 # A failed segment reopen leaves no raw archive recorder to hand
                 # to the normal switch worker. Constructing the replacement here
@@ -340,14 +352,21 @@ class DeviceControlMixin:
                     factories=self._factories,
                 )
                 new_recorder = result.mic_recorder
+            self._assert_hardware_open_admitted(resource=new_recorder)
             fresh_aec = self._make_aec(None)
+            self._assert_hardware_open_admitted(resource=fresh_aec)
             fresh_aec.start()
+            self._assert_hardware_open_admitted(resource=fresh_aec)
+            if mic_muted:
+                fresh_aec.pause(mic=True, far=False)
+                self._assert_hardware_open_admitted(resource=fresh_aec)
             actual_device_id = devices.start_input_device(
                 new_recorder,
                 mic_muted=mic_muted,
                 device_id=device_id,
                 device_name=device_name,
             )
+            self._assert_hardware_open_admitted(resource=new_recorder)
         except BaseException:
             self._discard_prepared_switch(
                 _PreparedInputSwitch(new_recorder, fresh_aec, device_id)

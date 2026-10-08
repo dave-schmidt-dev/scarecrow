@@ -16,6 +16,16 @@ from .primitives import log
 class MonitoringMixin:
     """Liveness tracking, batch/transcriber construction, and transcript/meter relay."""
 
+    def _stamp_aec_started(self, reason: str, at: float | None = None) -> None:
+        """Stamp the native AEC warm-up clock and emit its watchdog event."""
+        self._aec_liveness_started_at = self._monotonic() if at is None else at
+        log.debug(
+            "watchdog tag=aec event=start reason=%s t=%.3f elapsed=%s",
+            reason,
+            self._aec_liveness_started_at,
+            getattr(self, "_elapsed", None),
+        )
+
     def _clear_liveness_alerts(self, *sources: str) -> None:
         """Forget outstanding incidents for the named sources."""
         selected = set(sources or ("mic", "sys", "aec"))
@@ -153,6 +163,44 @@ class MonitoringMixin:
             "AEC degraded: cleaned microphone frames stalled; continuing with raw mic"
             if degraded
             else None,
+        )
+
+    def _raw_restart_reason(self, recorder: object) -> str | None:
+        """Distinguish invalid pointers from warmed-up callback loss."""
+        if not callable(getattr(recorder, "restart_stream", None)):
+            return None
+        if bool(getattr(recorder, "is_stream_dead", False)):
+            return "invalid stream pointer"
+        now = self._monotonic()
+        started = float(getattr(recorder, "_start_monotonic", now))
+        if now - started < self._WARMUP_SECONDS:
+            return None
+        received = bool(getattr(recorder, "has_received_callback", False))
+        stale = float(getattr(recorder, "seconds_since_last_callback", 0.0))
+        if not received:
+            return "no first callback after warmup"
+        if bool(getattr(recorder, "is_stream_active", False)) and stale >= 1.0:
+            return "active stream callbacks stalled"
+        if stale >= 3.0:
+            return "microphone callbacks stale"
+        return None
+
+    def _raw_restart_current(self, token, recorder, session, generation) -> bool:
+        """Fence effects against expired leases and superseded capture graphs."""
+        runtime = self._runtime
+        lease = runtime.lifecycle.active if runtime is not None else None
+        return bool(
+            lease is not None
+            and not lease.expired
+            and lease.token.operation_id == token.operation_id
+            and lease.token.generation == token.generation
+            and runtime.lifecycle.generation == token.generation
+            and self._recording
+            and not self._paused
+            and not self._mic_muted
+            and self._capture_generation == generation
+            and self._session is session
+            and self._audio_recorder is recorder
         )
 
     def _runtime_transcript(
@@ -324,9 +372,24 @@ class MonitoringMixin:
     def _prepare_tap(self):
         if self._mic_tap_handle is not None:
             return self._mic_tap_handle
-        with contextlib.suppress(Exception):
+        from scarecrow.audio_tap_allocation import PartialTapAllocationError
+
+        try:
             return self._aggregate_factory()
-        return None
+        except PartialTapAllocationError as error:
+            token = self.current_operation_token
+            for name, resource in (("allocation", error.allocation), ("error", error)):
+                self.quarantine_resource(
+                    f"startup-partial-{name}:"
+                    f"{getattr(token, 'operation_id', 'direct')}",
+                    operation_id=getattr(token, "operation_id", ""),
+                    generation=getattr(token, "generation", self._capture_generation),
+                    resource=resource,
+                    reason=str(error),
+                )
+            raise
+        except Exception:
+            return None
 
     def _make_system_capture(self, session, handle):
         if not self._sys_audio or handle is None:

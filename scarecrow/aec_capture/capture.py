@@ -10,27 +10,35 @@ import contextlib
 import queue
 import threading
 import time
+from collections import deque
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from scarecrow import config
 from scarecrow.audio_tap import create_mic_tap_aggregate, destroy_mic_tap_aggregate
+from scarecrow.audio_tap_allocation import PartialTapAllocationError
 from scarecrow.audio_util import ChunkBuffer, ResidualEchoReference
 from scarecrow.config import Config
 
-from .components import FarFrameSinkHolder, _StreamResampler
+from .components import (
+    AECTerminalError,
+    AECTerminalOutcome,
+    FarFrameSinkHolder,
+    _StreamResampler,
+)
 from .constants import (
     _QUEUE_MAXSIZE,
     APM_SAMPLE_RATE,
     FRAME_MS,
-    STALENESS_THRESHOLD_SECONDS,
     log,
 )
 from .corpus import (
     CorpusWriterMixin,
 )
 from .processing import ProcessingMixin
+from .query import QueryMixin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -40,7 +48,7 @@ if TYPE_CHECKING:
     from scarecrow.audio_tap import MicTapHandle
 
 
-class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin):
+class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
     """Mic+tap aggregate capture with continuous AEC3 cleaning (Stage C).
 
     Duck-typed to the ``mic`` slot ``BatchCoordinator`` uses — see module
@@ -86,6 +94,7 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin):
         )
 
         self._handle: MicTapHandle | None = None
+        self._partial_allocation_error: PartialTapAllocationError | None = None
         self._stream: sd.InputStream | None = None
         self._apm = None  # rtc.AudioProcessingModule, set on successful start()
         self._rtc = None  # the livekit.rtc module, bound lazily in start()
@@ -124,160 +133,249 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin):
         # for a stream that never produces a single callback.
         self._first_callback_received = False
         self._atexit_registered = False
+        self._callback_condition = threading.Condition()
+        self._callback_admission = False
+        self._callbacks_inflight = 0
+        self._opens_inflight = 0
+        self._opening_thread = None
+        self._terminal_requested = False
+        # Saturated records retain the first failures for terminal evidence.
+        self._callback_errors: deque[str] = deque(maxlen=16)
+        self._dsp_errors: deque[str] = deque(maxlen=16)
+        self._corpus_errors = []
+        self._processing_stop = threading.Event()
+        self._corpus_stop = threading.Event()
+        self._corpus_worker_queue = None
+        self._corpus_archive_closed = None
+        self._terminal_outcome = None
+        self._terminal_lock = threading.Lock()
+        self._terminal_thread = None
 
     # -- lifecycle --------------------------------------------------------
 
     def start(self) -> None:
-        """Build the aggregate + APM and open the capture stream.
+        """Build one aggregate/APM/stream under source-owned open admission.
 
-        Uses the preset ``mic_tap_handle`` from ``__init__`` if one was
-        given (the startup path — see ``ScarecrowApp._start_recording``),
-        otherwise builds a fresh aggregate here via
-        ``create_mic_tap_aggregate`` (the mid-session rebuild path, e.g.
-        ``ScarecrowApp._build_fresh_aec``).
-
-        INV-4: never raises. Any failure (missing ``livekit``, aggregate
-        construction failure, stream-open failure) leaves this capture dead
-        (``is_alive`` False, drains return ``None``) so callers fall back to
-        the raw mic recorder for this session.
+        Missing dependencies and safely closed startup failures degrade to raw
+        capture. Unproven cleanup raises ``AECTerminalError`` and retains all
+        unresolved resources; another start cannot overwrite their ownership.
         """
-        if self._stream is not None:
-            return  # already started (idempotent, mirrors AudioRecorder.start())
+        if self._terminal_outcome is not None and not self._terminal_outcome.ok:
+            raise AECTerminalError(self._terminal_outcome)
+        with self._callback_condition:
+            if self._opens_inflight:
+                raise RuntimeError("AEC source open is already in flight")
+            if self._stream is not None:
+                return
+            if self._terminal_requested:
+                if self._terminal_outcome is None or not self._terminal_outcome.ok:
+                    raise RuntimeError("AEC source termination is in flight")
+                self._terminal_requested = False
+        if self._handle is not None or self._processing_thread is not None:
+            raise RuntimeError("AEC source retains unresolved startup resources")
 
+        admitted = False
         try:
-            from livekit import rtc
-        except ImportError:
-            log.warning(
-                "livekit not installed — signal-level AEC unavailable, "
-                "falling back to raw mic capture (INV-4)"
-            )
-            return
-        self._rtc = rtc
+            with self._open_admission():
+                admitted = True
+                try:
+                    from livekit import rtc
+                except ImportError:
+                    log.warning(
+                        "livekit not installed — signal-level AEC unavailable, "
+                        "falling back to raw mic capture (INV-4)"
+                    )
+                    return
+                self._rtc = rtc
+                if self._preset_handle is not None:
+                    handle = self._preset_handle
+                    self._preset_handle = None
+                else:
+                    try:
+                        handle = create_mic_tap_aggregate(self._mic_uid)
+                    except PartialTapAllocationError as exc:
+                        # Retain before _open_admission drops its in-flight count:
+                        # a concurrent Stop must observe this ownership failure.
+                        with self._callback_condition:
+                            self._partial_allocation_error = exc
+                        raise
+                if handle is None:
+                    log.warning(
+                        "mic+tap aggregate unavailable — signal-level AEC disabled "
+                        "for this session, falling back to raw mic capture (INV-4)"
+                    )
+                    return
+                self._handle = handle
+                with self._callback_condition:
+                    if self._terminal_requested:
+                        raise RuntimeError("AEC startup superseded by termination")
+                self._callback_errors.clear()
+                self._dsp_errors.clear()
+                self._corpus_errors.clear()
+                self._corpus_archive_closed = None
+                self._processing_stop.clear()
+                self._corpus_stop.clear()
+                self._near_carry = np.zeros(0, dtype=np.float32)
+                self._far_carry = np.zeros(0, dtype=np.float32)
+                self._first_callback_received = False
+                self._last_callback_time = 0.0
+                self._apm = rtc.AudioProcessingModule(echo_cancellation=True)
+                self._near_resampler = _StreamResampler(
+                    handle.sample_rate, APM_SAMPLE_RATE
+                )
+                self._far_resampler = _StreamResampler(
+                    handle.sample_rate, APM_SAMPLE_RATE
+                )
+                self._queue = queue.Queue(maxsize=_QUEUE_MAXSIZE)
+                self._processing_thread = threading.Thread(
+                    target=self._processing_loop, name="aec-processing", daemon=True
+                )
+                self._processing_thread.start()
+                if self._cfg.AEC_CAPTURE_CORPUS:
+                    self._start_corpus_writer()
+                self._mic_channels = handle.mic_channels
+                import sounddevice as sd
 
-        if self._preset_handle is not None:
-            handle = self._preset_handle
-            self._preset_handle = None
-        else:
-            handle = create_mic_tap_aggregate(self._mic_uid)
-        if handle is None:
-            log.warning(
-                "mic+tap aggregate unavailable — signal-level AEC disabled "
-                "for this session, falling back to raw mic capture (INV-4)"
-            )
-            return
-
-        import sounddevice as sd
-
-        stream = None
-        try:
-            self._apm = rtc.AudioProcessingModule(echo_cancellation=True)
-            self._near_resampler = _StreamResampler(handle.sample_rate, APM_SAMPLE_RATE)
-            self._far_resampler = _StreamResampler(handle.sample_rate, APM_SAMPLE_RATE)
-            self._queue = queue.Queue(maxsize=_QUEUE_MAXSIZE)
-            self._processing_thread = threading.Thread(
-                target=self._processing_loop, name="aec-processing", daemon=True
-            )
-            self._processing_thread.start()
-
-            if self._cfg.AEC_CAPTURE_CORPUS:
-                self._start_corpus_writer()
-
-            self._mic_channels = handle.mic_channels
-            stream = sd.InputStream(
-                device=handle.device_index,
-                samplerate=handle.sample_rate,
-                channels=handle.mic_channels + handle.tap_channels,
-                dtype="float32",
-                callback=self._callback,
-            )
-            stream.start()
-        except Exception:
+                stream = sd.InputStream(
+                    device=handle.device_index,
+                    samplerate=handle.sample_rate,
+                    channels=handle.mic_channels + handle.tap_channels,
+                    dtype="float32",
+                    callback=self._callback,
+                )
+                self._stream = stream
+                with self._callback_condition:
+                    if self._terminal_requested:
+                        raise RuntimeError("AEC startup superseded by termination")
+                    self._callback_admission = True
+                stream.start()
+        except Exception as startup_error:
+            if not admitted:
+                raise
             log.exception(
                 "Failed to start EchoCancelledCapture — falling back to raw "
                 "mic capture (INV-4)"
             )
-            if stream is not None:
-                with contextlib.suppress(Exception):
-                    stream.stop()
-                    stream.close()
-            self._stop_processing_thread()
-            self._apm = None
-            with contextlib.suppress(Exception):
-                destroy_mic_tap_aggregate(handle)
+            try:
+                self.stop()
+            except AECTerminalError as cleanup_error:
+                if self._partial_allocation_error is not None:
+                    raise cleanup_error from startup_error
+                outcome = replace(
+                    cleanup_error.outcome, startup_error=str(startup_error)
+                )
+                self._terminal_outcome = outcome
+                raise AECTerminalError(outcome) from startup_error
             return
-
-        self._handle = handle
-        self._stream = stream
 
         if not self._atexit_registered:
             atexit.register(self._atexit_cleanup)
             self._atexit_registered = True
 
-    def detach_mic_tap_handle(self) -> MicTapHandle | None:
-        """Stop this capture while transferring ownership of its aggregate.
+    def _terminate_source(self, *, deadline=None, transfer=False):
+        """Retain every unresolved ownership reference on terminal failure."""
+        deadline = time.monotonic() + 4.0 if deadline is None else deadline
+        if not self._terminal_lock.acquire(
+            timeout=max(0.0, deadline - time.monotonic())
+        ):
+            with self._callback_condition:
+                callbacks = self._callbacks_inflight == 0
+                opens = self._opens_inflight == 0
+            dsp = self._processing_thread
+            corpus = self._corpus_thread
+            raise AECTerminalError(
+                AECTerminalOutcome(
+                    callbacks_terminated=callbacks,
+                    opens_terminated=opens,
+                    dsp_terminated=opens and (dsp is None or not dsp.is_alive()),
+                    corpus_terminated=corpus is None or not corpus.is_alive(),
+                    deadline_exceeded=True,
+                    errors=("terminal operation remains in flight",),
+                )
+            )
+        self._terminal_thread = threading.current_thread()
+        try:
+            with self._callback_condition:
+                cached = self._terminal_outcome
+            if cached is not None:
+                if not cached.ok:
+                    raise AECTerminalError(cached)
+                return cached, None
+            outcome = self._stop_processing_thread(deadline)
+            errors = list(outcome.errors)
+            stream_closed = self._stream is None and outcome.opens_terminated
+            handle = self._handle
+            if handle is None:
+                handle = self._preset_handle
+            released = handle is None and outcome.opens_terminated
+            partial_error = self._partial_allocation_error
+            if partial_error is not None:
+                released = False
+                errors.append(str(partial_error))
+            if (
+                outcome.callbacks_terminated
+                and outcome.opens_terminated
+                and outcome.dsp_terminated
+            ):
+                stream = self._stream
+                if stream is not None:
+                    stream_errors = []
+                    for action in (stream.stop, stream.close):
+                        try:
+                            action()
+                        except Exception as exc:
+                            stream_errors.append(f"stream close: {exc}")
+                    errors.extend(stream_errors)
+                    if not stream_errors:
+                        self._stream = None
+                        stream_closed = True
+                if stream_closed and outcome.corpus_terminated and handle is not None:
+                    try:
+                        if not transfer:
+                            destroy_mic_tap_aggregate(handle)
+                        self._handle = None
+                        self._preset_handle = None
+                        released = True
+                    except Exception as exc:
+                        errors.append(f"aggregate close: {exc}")
+                if stream_closed and released and outcome.corpus_terminated:
+                    self._apm = None
+            outcome = replace(
+                outcome,
+                stream_closed=stream_closed,
+                aggregate_released=released,
+                deadline_exceeded=outcome.deadline_exceeded
+                or time.monotonic() > deadline,
+                errors=tuple(errors),
+                startup_error=str(partial_error.setup_error)
+                if partial_error is not None
+                else outcome.startup_error,
+            )
+            self._terminal_outcome = outcome
+            if not outcome.ok:
+                raise AECTerminalError(outcome)
+            return outcome, handle if transfer else None
 
-        The returned handle remains live and is owned by the caller. This is
-        the tier-2 recovery hand-off: close the old AEC stream and processing
-        thread, but do not destroy the mic+tap aggregate before the replacement
-        opens its stream against it. A capture with no active or preset handle
-        returns ``None``.
-        """
-        handle = self._handle
-        if handle is None:
-            handle = self._preset_handle
-            self._preset_handle = None
-        else:
-            stream = self._stream
-            if stream is not None:
-                stream_error: Exception | None = None
-                try:
-                    stream.stop()
-                except Exception as exc:
-                    stream_error = exc
-                try:
-                    stream.close()
-                except Exception as exc:
-                    if stream_error is None:
-                        stream_error = exc
-                if stream_error is not None:
-                    # Keep ownership on the old capture when the stream could
-                    # not be closed; transferring the aggregate in that state
-                    # would leave two live streams on one topology.
-                    raise stream_error
-                self._stream = None
+        finally:
+            self._terminal_thread = None
+            self._terminal_lock.release()
 
-            self._stop_processing_thread()
-            self._handle = None
-
-        if handle is None:
-            return None
-
-        self._apm = None
-        self._near_carry = np.zeros(0, dtype=np.float32)
-        self._far_carry = np.zeros(0, dtype=np.float32)
+    def detach_mic_tap_handle(
+        self, *, deadline: float | None = None
+    ) -> MicTapHandle | None:
+        """Transfer the exact aggregate only after proven source termination."""
+        _, handle = self._terminate_source(deadline=deadline, transfer=True)
         return handle
 
-    def stop(self) -> None:
-        """Tear down the stream, processing thread, and aggregate.
+    def stop(self, *, deadline: float | None = None) -> AECTerminalOutcome:
+        """Prove terminal quiescence or raise with retained typed evidence.
 
-        Safe to call even if ``start()`` never succeeded (INV-4 dead state).
+        The default bound is one shared four-second deadline. Hardware calls
+        cannot be cancelled; an elapsed deadline never proves their completion.
+        Cleaned buffers and unprocessed near/far residuals survive this call.
         """
-        if self._stream is not None:
-            with contextlib.suppress(Exception):
-                self._stream.stop()
-                self._stream.close()
-            self._stream = None
-
-        self._stop_processing_thread()
-
-        if self._handle is not None:
-            with contextlib.suppress(Exception):
-                destroy_mic_tap_aggregate(self._handle)
-            self._handle = None
-
-        self._apm = None
-        self._near_carry = np.zeros(0, dtype=np.float32)
-        self._far_carry = np.zeros(0, dtype=np.float32)
+        outcome, _ = self._terminate_source(deadline=deadline)
+        return outcome
 
     def restart_stream(self, on_phase: Callable[[str], None] | None = None) -> None:
         """Reopen the capture stream in place, on the SAME existing aggregate.
@@ -308,6 +406,8 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin):
         and resampler carries are untouched -- only the audio stream feeding
         them is cycled.
         """
+        if self._terminal_outcome is not None and not self._terminal_outcome.ok:
+            raise AECTerminalError(self._terminal_outcome)
         if self._handle is None:
             raise RuntimeError(
                 "EchoCancelledCapture.restart_stream: no aggregate to reopen "
@@ -323,32 +423,61 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin):
                     on_phase(name)
 
         _phase("pre_close")
-        if self._stream is not None:
-            with contextlib.suppress(Exception):
-                self._stream.stop()
-                self._stream.close()
-            self._stream = None
-        _phase("closed")
+        deadline = time.monotonic() + 4.0
+        if not self._fence_callbacks(deadline, terminal=False):
+            outcome = AECTerminalOutcome(False, False, False, deadline_exceeded=True)
+            self._terminal_outcome = outcome
+            raise AECTerminalError(outcome)
+        with self._open_admission():
+            if self._stream is not None:
+                stream = self._stream
+                errors = []
+                for action in (stream.stop, stream.close):
+                    try:
+                        action()
+                    except Exception as exc:
+                        errors.append(f"restart stream close: {exc}")
+                if errors or time.monotonic() > deadline:
+                    outcome = AECTerminalOutcome(
+                        True,
+                        False,
+                        False,
+                        errors=tuple(errors),
+                        deadline_exceeded=time.monotonic() > deadline,
+                    )
+                    self._terminal_outcome = outcome
+                    raise AECTerminalError(outcome)
+                self._stream = None
+            _phase("closed")
 
-        stream = sd.InputStream(
-            device=self._handle.device_index,
-            samplerate=self._handle.sample_rate,
-            channels=self._handle.mic_channels + self._handle.tap_channels,
-            dtype="float32",
-            callback=self._callback,
-        )
-        _phase("opened")
-        # Assign BEFORE start(): if start() raises, self._stream must still
-        # reference the constructed (if unstarted) stream so a subsequent
-        # stop() -- e.g. the tier-2 rebuild's old_aec.stop() teardown, when
-        # this raise sends the caller down that fallback path -- actually
-        # closes it instead of leaking the PortAudio handle in an orphaned
-        # local variable.
-        self._stream = stream
-        self._first_callback_received = False
-        stream.start()
-        _phase("started")
-        self._last_callback_time = time.monotonic()
+            stream = sd.InputStream(
+                device=self._handle.device_index,
+                samplerate=self._handle.sample_rate,
+                channels=self._handle.mic_channels + self._handle.tap_channels,
+                dtype="float32",
+                callback=self._callback,
+            )
+            _phase("opened")
+            # Assign BEFORE start(): if start() raises, self._stream must still
+            # reference the constructed (if unstarted) stream so a subsequent
+            # stop() -- e.g. the tier-2 rebuild's old_aec.stop() teardown, when
+            # this raise sends the caller down that fallback path -- actually
+            # closes it instead of leaking the PortAudio handle in an orphaned
+            # local variable.
+            self._stream = stream
+            self._first_callback_received = False
+            with self._callback_condition:
+                if self._terminal_requested or time.monotonic() > deadline:
+                    raise RuntimeError("AEC reopen superseded or past deadline")
+                self._callback_admission = True
+            try:
+                stream.start()
+            except Exception:
+                with self._callback_condition:
+                    self._callback_admission = False
+                raise
+            _phase("started")
+            self._last_callback_time = time.monotonic()
 
     def pause(self, *, mic: bool = True, far: bool = True) -> None:
         """Pause selected paths while keeping the aggregate/stream alive.
@@ -368,120 +497,3 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin):
                 self._mic_paused = False
             if far:
                 self._far_paused = False
-
-    # -- duck-typed mic-slot surface ---------------------------------------
-
-    def drain_buffer(self) -> np.ndarray | None:
-        """Return accumulated cleaned-mic audio since the last drain.
-
-        Float32 normalized to [-1, 1] at ``cfg.SAMPLE_RATE`` — same contract
-        as ``AudioRecorder.drain_buffer``. ``None`` when empty, including
-        the INV-4 dead-capture case (nothing was ever buffered).
-        """
-        return self._buffer.drain_buffer()
-
-    def drain_buffer_with_energies(self) -> tuple[np.ndarray, list[float]] | None:
-        """Flush everything buffered, returning ``(audio, chunk_energies)``.
-
-        Same contract as ``AudioRecorder.drain_buffer_with_energies`` (A1.1):
-        the force-flush call sites in ``BatchCoordinator`` (``pause_drain``
-        Stage 2, both ``boundary_drain`` variants) call this on whichever
-        object ``ScarecrowApp._stt_mic_source()`` returns, and that is this
-        class whenever AEC is live. It was missing here until 2026-09-05
-        (row 0t work): those sites raised ``AttributeError`` against a live
-        AEC capture. ``None`` when empty.
-        """
-        return self._buffer.drain_buffer_with_energies()
-
-    def drain_buffer_with_spans(self):
-        """Flush-all drain paired atomically with its frozen source span map."""
-        return self._buffer.drain_buffer_with_spans()
-
-    def drain_to_silence_with_spans(
-        self,
-        silence_threshold: float | None = None,
-        min_silence_ms: int | None = None,
-        max_buffer_seconds: float | None = None,
-    ):
-        """``drain_to_silence`` returning a ``SourceDrain`` (audio + span map)."""
-        if silence_threshold is None:
-            silence_threshold = self._cfg.VAD_SILENCE_THRESHOLD
-        if min_silence_ms is None:
-            min_silence_ms = self._cfg.VAD_MIN_SILENCE_MS
-        if max_buffer_seconds is None:
-            max_buffer_seconds = self._cfg.VAD_MAX_BUFFER_SECONDS
-        return self._buffer.drain_to_silence_with_spans(
-            silence_threshold, min_silence_ms, max_buffer_seconds
-        )
-
-    def drain_to_silence(
-        self,
-        silence_threshold: float | None = None,
-        min_silence_ms: int | None = None,
-        max_buffer_seconds: float | None = None,
-    ) -> tuple[np.ndarray, list[float]] | None:
-        """Drain audio up to the most recent silence boundary.
-
-        Same contract as ``AudioRecorder.drain_to_silence`` (defaults come
-        from this capture's ``Config``); the scan itself is delegated to the
-        shared ``ChunkBuffer`` (Stage C extraction).
-        """
-        if silence_threshold is None:
-            silence_threshold = self._cfg.VAD_SILENCE_THRESHOLD
-        if min_silence_ms is None:
-            min_silence_ms = self._cfg.VAD_MIN_SILENCE_MS
-        if max_buffer_seconds is None:
-            max_buffer_seconds = self._cfg.VAD_MAX_BUFFER_SECONDS
-
-        return self._buffer.drain_to_silence(
-            silence_threshold, min_silence_ms, max_buffer_seconds
-        )
-
-    @property
-    def buffer_seconds(self) -> float:
-        return self._buffer.buffer_seconds
-
-    @property
-    def seconds_since_last_callback(self) -> float:
-        """Seconds since the last audio callback. High = device/stream loss."""
-        if self._last_callback_time == 0.0:
-            return 0.0
-        return time.monotonic() - self._last_callback_time
-
-    @property
-    def has_received_callback(self) -> bool:
-        """True if at least one stream callback has arrived since (re)start.
-
-        Mirrors ``AudioRecorder.has_received_callback``. Lets a caller
-        distinguish "never warmed up yet" from "was alive, now dead" --
-        ``seconds_since_last_callback`` reads 0.0 (not stale) the entire time
-        this is False, which would otherwise mask an eternally-stuck cold
-        start as indefinitely healthy.
-        """
-        return self._first_callback_received
-
-    @property
-    def aggregate_uid(self) -> str | None:
-        """UID of the live mic+tap aggregate, or None if none is open yet.
-
-        Exposed so ``ScarecrowApp`` can exclude its OWN aggregate's UID from the
-        device-topology staleness compare. Every rebuild mints a FRESH aggregate
-        UID, so without this exclusion the app's own churn would read as an
-        external device swap and loop the refresh forever (CR-1). Reads the live
-        ``_handle`` first; before ``start()`` consumes it, falls back to the
-        preset handle so the UID is queryable across the whole lifecycle.
-        """
-        if self._handle is not None:
-            return self._handle.aggregate_uid
-        if self._preset_handle is not None:
-            return self._preset_handle.aggregate_uid
-        return None
-
-    @property
-    def is_alive(self) -> bool:
-        """Callback-fresh ∧ stream open ∧ APM healthy (aggregate + thread up)."""
-        if self._handle is None or self._stream is None:
-            return False
-        if self._processing_thread is None or not self._processing_thread.is_alive():
-            return False
-        return self.seconds_since_last_callback < STALENESS_THRESHOLD_SECONDS

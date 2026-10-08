@@ -9,6 +9,7 @@ from scarecrow.aec_recovery import (
     MAX_RECOVERY_ATTEMPTS,
     UNAVAILABLE_WARNING,
 )
+from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.native_runtime import (
     EventName,
     RuntimeCoordinator,
@@ -19,6 +20,7 @@ from tests._native_runtime_support import (
     _HeadlessResource,
     _HeadlessSession,
     _HeadlessTranscriber,
+    _unit_capture_factories,
     command,
 )
 
@@ -38,6 +40,7 @@ def _warmed_up_dead_aec_owner(tmp_path):
     raw_mic = _HeadlessResource()
     aec = _RestartSensitiveAEC()
     owner = ScarecrowHeadlessCaptureOwner(
+        factories=_unit_capture_factories(),
         transcriber=_HeadlessTranscriber(),
         session_factory=lambda **_kwargs: session,
         recorder_factory=lambda **_kwargs: raw_mic,
@@ -174,6 +177,7 @@ def test_absent_aec_replaces_the_instance_on_the_existing_handle(tmp_path) -> No
         return capture
 
     owner = ScarecrowHeadlessCaptureOwner(
+        factories=_unit_capture_factories(),
         transcriber=_HeadlessTranscriber(),
         session_factory=lambda **_kwargs: session,
         recorder_factory=lambda **_kwargs: raw_mic,
@@ -203,6 +207,7 @@ def test_tier2_with_no_handle_abandons_with_the_unavailable_message(tmp_path) ->
             return None
 
     owner = ScarecrowHeadlessCaptureOwner(
+        factories=_unit_capture_factories(),
         transcriber=_HeadlessTranscriber(),
         session_factory=lambda **_kwargs: session,
         recorder_factory=lambda **_kwargs: _HeadlessResource(),
@@ -237,6 +242,7 @@ def test_a_transient_tier2_failure_does_not_abandon_the_session(tmp_path) -> Non
             raise OSError("device busy")
 
     owner = ScarecrowHeadlessCaptureOwner(
+        factories=_unit_capture_factories(),
         transcriber=_HeadlessTranscriber(),
         session_factory=lambda **_kwargs: session,
         recorder_factory=lambda **_kwargs: _HeadlessResource(),
@@ -274,6 +280,7 @@ def test_a_replacement_that_opens_dead_stays_retryable(tmp_path) -> None:
     captures = [_DeadOnArrivalAEC(True), dead]
 
     owner = ScarecrowHeadlessCaptureOwner(
+        factories=_unit_capture_factories(),
         transcriber=_HeadlessTranscriber(),
         session_factory=lambda **_kwargs: session,
         recorder_factory=lambda **_kwargs: _HeadlessResource(),
@@ -291,8 +298,18 @@ def test_a_replacement_that_opens_dead_stays_retryable(tmp_path) -> None:
 
 
 def test_new_session_clears_a_previous_sessions_abandon_latch(tmp_path) -> None:
-    owner, _runtime, _raw_mic, _aec = _warmed_up_dead_aec_owner(tmp_path)
+    owner, runtime, _raw_mic, _aec = _warmed_up_dead_aec_owner(tmp_path)
     owner._aec_policy.abandoned = True
     owner.stop()
-    assert owner.start({}) is not None
+
+    def start_new_session(_token):
+        assert owner.reset_terminal_latch_for_new_session()
+        return owner.start({})
+
+    outcome = runtime.dispatch_capture_operation(
+        OperationKind.START,
+        start_new_session,
+        operation_id="new-session-after-abandon",
+    ).wait(1)
+    assert outcome.ok and outcome.result is not None, outcome.error
     assert owner._aec_policy.abandoned is False
