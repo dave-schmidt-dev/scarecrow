@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "scripts" / "native_mvp_gate.py"
@@ -169,13 +172,15 @@ def _entries(log: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in log.read_text().splitlines()]
 
 
+@pytest.mark.parametrize("mode", ["mac", "shared"])
 def test_gate_reuses_cache_per_checkout_and_keeps_results_transient(
     tmp_path: Path,
+    mode: str,
 ) -> None:
     first_root = tmp_path / "first"
     first_gate, first_log, first_env = _tree(first_root)
-    assert _run(first_gate, first_env).returncode == 0
-    assert _run(first_gate, first_env).returncode == 0
+    assert _run(first_gate, first_env, mode).returncode == 0
+    assert _run(first_gate, first_env, mode).returncode == 0
 
     first_entries = _entries(first_log)
     first_cache = first_root / ".build" / "native-ui-derived-data"
@@ -186,15 +191,20 @@ def test_gate_reuses_cache_per_checkout_and_keeps_results_transient(
     assert len(result_paths) == 2
     assert all(not path.exists() for path in result_paths)
     assert len(set(result_paths)) == 2
+    assert all(row["products"] is not None for row in test_entries)
     product_paths = [Path(str(row["products"])) for row in test_entries]
     assert len(product_paths) == 2
-    assert all(not (path / "fake-product").exists() for path in product_paths)
+    assert all(not path.exists() for path in product_paths)
+    assert all(
+        product.parent == result.parent
+        for product, result in zip(product_paths, result_paths, strict=True)
+    )
     assert len(set(product_paths)) == 2
     assert all(path.is_relative_to(Path(first_env["TMPDIR"])) for path in product_paths)
 
     second_root = tmp_path / "second"
     second_gate, second_log, second_env = _tree(second_root)
-    assert _run(second_gate, second_env).returncode == 0
+    assert _run(second_gate, second_env, mode).returncode == 0
     second_cache = second_root / ".build" / "native-ui-derived-data"
     second_entries = _entries(second_log)
     assert {entry["derived"] for entry in second_entries} == {str(second_cache)}
@@ -206,11 +216,14 @@ def test_gate_reuses_cache_per_checkout_and_keeps_results_transient(
     assert not (second_products / "fake-product").exists()
 
 
-def test_failed_xcodebuild_removes_result_but_preserves_cache(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["mac", "shared"])
+def test_failed_xcodebuild_removes_result_but_preserves_cache(
+    tmp_path: Path, mode: str
+) -> None:
     gate, log, env = _tree(tmp_path / "failure")
     env["FAKE_XCODE_FAIL"] = "1"
 
-    result = _run(gate, env)
+    result = _run(gate, env, mode)
 
     cache = tmp_path / "failure" / ".build" / "native-ui-derived-data"
     test_entry = next(row for row in _entries(log) if row["result"])
@@ -218,40 +231,56 @@ def test_failed_xcodebuild_removes_result_but_preserves_cache(tmp_path: Path) ->
     assert "COMMAND_FAILED exit=7" in result.stderr
     assert (cache / "cache-sentinel").exists()
     assert not Path(str(test_entry["result"])).exists()
-    assert not (Path(str(test_entry["products"])) / "fake-product").exists()
+    assert test_entry["products"] is not None
+    products = Path(str(test_entry["products"]))
+    assert products.is_relative_to(Path(env["TMPDIR"]))
+    assert products.parent == Path(str(test_entry["result"])).parent
+    assert not products.exists()
 
 
-def test_sigterm_removes_result_but_preserves_cache(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["mac", "shared"])
+def test_sigterm_removes_result_but_preserves_cache(tmp_path: Path, mode: str) -> None:
     gate, _log, env = _tree(tmp_path / "interrupted")
     env["FAKE_XCODE_BLOCK"] = "1"
     process = subprocess.Popen(
-        [sys.executable, str(gate), "mac"],
+        [sys.executable, str(gate), mode],
         cwd=gate.parents[1],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
-    marker = Path(env["FAKE_XCODE_RESULT_MARKER"])
-    deadline = time.monotonic() + 10
-    while (
-        not marker.exists() and process.poll() is None and time.monotonic() < deadline
-    ):
-        time.sleep(0.02)
-    assert marker.exists(), "fake xcodebuild did not reach its blocked test invocation"
-    paths = json.loads(marker.read_text())
-    result_path = Path(paths["result"])
-    product_path = Path(paths["products"])
-    assert (product_path / "fake-product").exists()
+    try:
+        marker = Path(env["FAKE_XCODE_RESULT_MARKER"])
+        deadline = time.monotonic() + 10
+        while (
+            not marker.exists()
+            and process.poll() is None
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
+        assert marker.exists(), (
+            "fake xcodebuild did not reach its blocked test invocation"
+        )
+        paths = json.loads(marker.read_text())
+        result_path = Path(paths["result"])
+        product_path = Path(paths["products"])
+        assert (product_path / "fake-product").exists()
 
-    process.send_signal(signal.SIGTERM)
-    stdout, stderr = process.communicate(timeout=10)
+        process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=10)
 
-    cache = tmp_path / "interrupted" / ".build" / "native-ui-derived-data"
-    assert process.returncode == 128 + signal.SIGTERM, (stdout, stderr)
-    assert (cache / "cache-sentinel").exists()
-    assert not result_path.exists()
-    assert not (product_path / "fake-product").exists()
+        cache = tmp_path / "interrupted" / ".build" / "native-ui-derived-data"
+        assert process.returncode == 128 + signal.SIGTERM, (stdout, stderr)
+        assert (cache / "cache-sentinel").exists()
+        assert not result_path.exists()
+        assert product_path.is_relative_to(Path(env["TMPDIR"]))
+        assert product_path.parent == result_path.parent
+        assert not product_path.exists()
+    finally:
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+            process.communicate(timeout=10)
 
 
 def test_shared_and_mac_gates_serialize_same_checkout_cache(tmp_path: Path) -> None:
@@ -331,3 +360,43 @@ def test_shared_and_mac_gates_serialize_same_checkout_cache(tmp_path: Path) -> N
     assert not overlap.exists()
     cache = root / ".build" / "native-ui-derived-data"
     assert {entry["derived"] for entry in _entries(log)} == {str(cache)}
+
+
+def test_shared_design_source_is_staged_as_test_resource() -> None:
+    project = (ROOT / "native/ScarecrowMVP.xcodeproj/project.pbxproj").read_text()
+    reference = re.search(
+        r"([A-F0-9]{24}) /\* Design source fixture \*/ = \{"
+        r"isa = PBXFileReference; explicitFileType = text; "
+        r"path = ScarecrowShared/ScarecrowDesign.swift; sourceTree = SOURCE_ROOT; \};",
+        project,
+    )
+    assert reference is not None
+    build_file = re.search(
+        r"([A-F0-9]{24}) /\* Design source in Shared Tests Resources \*/ = "
+        rf"\{{isa = PBXBuildFile; fileRef = {reference[1]}; \}};",
+        project,
+    )
+    assert build_file is not None
+    resources = re.search(
+        r"A00000000000000000000077 = \{isa = PBXResourcesBuildPhase;"
+        r".*?files = \((.*?)\);",
+        project,
+    )
+    assert resources is not None and resources[1].strip() == f"{build_file[1]},"
+    assert (
+        "buildPhases = (A00000000000000000000073, "
+        "A00000000000000000000043, A00000000000000000000077,);" in project
+    )
+    test_path = ROOT / "native/ScarecrowSharedTests/ScarecrowSharedTests.swift"
+    source = test_path.read_text()
+    case = source.split(
+        "func testRecordingControlUsesExplicitExpandedPresentationState() throws {", 1
+    )[1].split("\n    }", 1)[0]
+    assert (
+        'Bundle(for: Self.self).url(forResource: "ScarecrowDesign", '
+        'withExtension: "swift")' in case
+    )
+    assert "XCTUnwrap(" in case and "#filePath" not in case
+    assert 'XCTAssertTrue(source.contains("public let isExpanded: Bool"))' in case
+    assert 'XCTAssertTrue(source.contains("isExpanded && !isRecording"))' in case
+    assert 'XCTAssertFalse(source.contains(".animation("))' in case

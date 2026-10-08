@@ -59,10 +59,8 @@ final class ScarecrowSharedTests: XCTestCase {
     }
 
     func testRecordingControlUsesExplicitExpandedPresentationState() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("ScarecrowShared/ScarecrowDesign.swift")
+        let sourceURL = try XCTUnwrap(
+            Bundle(for: Self.self).url(forResource: "ScarecrowDesign", withExtension: "swift"))
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
         XCTAssertTrue(source.contains("public let isExpanded: Bool"))

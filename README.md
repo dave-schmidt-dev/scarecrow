@@ -682,10 +682,10 @@ Every native `xcodebuild` invocation must include
 inside an explicit project-owned or temporary root, including ad-hoc
 invocations typed at a shell. The Mac deployment wrapper uses the shared
 app-only `ScarecrowMac` scheme and sets `CONFIGURATION_BUILD_DIR` to its
-temporary candidate root while `.build/native-ui-derived-data` persists for reuse. Shared and normal Mac gates use the existing exclusive Apple UI test lock to serialize cache access. Mac gate runtime products and each gate invocation's explicit XCTest result bundle are removed after the run; existing cache contents survive successful and failed attempts. `tests/test_xcodebuild_derived_data_policy.py`
+temporary candidate root while `.build/native-ui-derived-data` persists for reuse. Shared and normal Mac gates use the existing exclusive Apple UI test lock to serialize cache access. Shared and Mac runtime products are staged under `$TMPDIR`; transient products and each gate invocation's explicit XCTest result bundle are removed on success, failure, timeout or signal, while the existing DerivedData cache survives. `tests/test_xcodebuild_derived_data_policy.py`
 rejects scripted invocations that omit the derived-data flag.
 
-Follow the [Apple Development & Testing Permissions Guide](../apple_developer/documents/apple-development-permissions.md) for stable development signing, responsible-process permission diagnosis, and temporary execution staging. Reuse one project-local build cache per worktree, stage owned Mac runtime products under `$TMPDIR`, and clean transient products on every exit. Keep the existing signed identity of each requesting app, helper, or test host; do not use TCC resets or blanket Full Disk Access as default test fixes.
+Follow the [Apple Development & Testing Permissions Guide](../apple_developer/documents/apple-development-permissions.md) for stable development signing, responsible-process permission diagnosis, and temporary execution staging. Reuse one project-local build cache per worktree, stage owned Shared and Mac runtime products under `$TMPDIR`, and clean transient products on every exit. Keep the existing signed identity of each requesting app, helper, or test host; do not use TCC resets or blanket Full Disk Access as default test fixes.
 
 The native iOS gate selects a shut-down iPhone on the newest installed iOS
 26.x Simulator runtime. It skips booted devices that another project may own

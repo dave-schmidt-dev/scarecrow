@@ -12,6 +12,7 @@
 		A00000000000000000000005 /* Shared in Mac Embed Frameworks */ = {isa = PBXBuildFile; fileRef = A00000000000000000000010 /* ScarecrowShared.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		B00000000000000000000001 = {isa = PBXBuildFile; fileRef = A00000000000000000000010; };
 		B00000000000000000000002 = {isa = PBXBuildFile; fileRef = A00000000000000000000010; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		C00000000000000000000002 /* Design source in Shared Tests Resources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000001; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -39,6 +40,7 @@
 		A00000000000000000000015 /* ScarecrowMacTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ScarecrowMacTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B00000000000000000000006 /* ScarecrowMacUIFixture.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ScarecrowMacUIFixture.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B00000000000000000000007 /* ScarecrowMacUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ScarecrowMacUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		C00000000000000000000001 /* Design source fixture */ = {isa = PBXFileReference; explicitFileType = text; path = ScarecrowShared/ScarecrowDesign.swift; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -91,7 +93,7 @@
 		A00000000000000000000074 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000075 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000076 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-		A00000000000000000000077 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000077 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (C00000000000000000000002,); runOnlyForDeploymentPostprocessing = 0; };
 		A0000000000000000000007A = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		A0000000000000000000007B = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		B00000000000000000000010 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };

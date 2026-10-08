@@ -232,13 +232,10 @@ def run_tests(
             "CODE_SIGNING_ALLOWED=NO",
             "CODE_SIGNING_REQUIRED=NO",
         ]
+        if scheme in {"ScarecrowMacTests", "ScarecrowSharedTests"}:
+            command.append(f"CONFIGURATION_BUILD_DIR={Path(output) / 'Debug'}")
         if scheme == "ScarecrowMacTests":
-            command.extend(
-                [
-                    f"CONFIGURATION_BUILD_DIR={Path(output) / 'Debug'}",
-                    "DEBUG_INFORMATION_FORMAT=dwarf-with-dsym",
-                ]
-            )
+            command.append("DEBUG_INFORMATION_FORMAT=dwarf-with-dsym")
         run(command, timeout=xcode_timeout)
 
 
