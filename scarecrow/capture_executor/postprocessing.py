@@ -30,16 +30,29 @@ class PostprocessingMixin:
     """Post-processing handoff, decision recovery, and processing-control file I/O."""
 
     def complete_postprocessing(self) -> None:
-        """Release the session marker after all post-processing is done."""
+        """Release a proven session marker, retaining ownership on failure."""
+        self._check_terminal_commit()
         session = self._session
-        if session is not None and self.post_processing_pending:
-            with contextlib.suppress(Exception):
+        try:
+            if session is not None and self.post_processing_pending:
                 session.release_active_marker()
+                marker = getattr(session, "active_marker_path", None)
+                if marker is not None and marker.exists():
+                    raise RuntimeError("session active marker release is unproven")
+            self._check_terminal_commit()
+        except BaseException as error:
+            with self._terminal_condition:
+                if self._terminal_error is None:
+                    self._terminal_error = error
+                error = self._terminal_error
+            self._retain_terminal_failure(error)
+            raise error
         with self._lock:
             self._post_processing_pending = False
 
     def begin_postprocessing(self, on_complete: Callable[..., object]) -> bool:
         """Start the native post-session pipeline on one owned worker."""
+        self._check_terminal_commit()
         with self._lock:
             if not self._post_processing_pending or not self._postprocessing_resumable:
                 return False

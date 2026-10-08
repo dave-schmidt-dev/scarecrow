@@ -88,6 +88,13 @@ class _HeadlessSession:
     def finalize(self) -> None:
         self.finalized = True
 
+    def pending_rename_target(self) -> None:
+        """The injected unit session does not model deferred filesystem relocation."""
+        return None
+
+    def finalize_rename(self) -> None:
+        """Explicit injected unit-session seam: no deferred rename is modeled."""
+
     def release_active_marker(self) -> None:
         self.released = True
 
@@ -148,6 +155,7 @@ def _batch_snapshot(active_count=0):
 class _HeadlessBatch:
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.ignore_results = False
         self.pause_sources: list[tuple[object, object]] = []
 
     @property
@@ -164,6 +172,10 @@ class _HeadlessBatch:
     def flush_final(self, _mic, _system, *, include_ui) -> None:
         assert include_ui is False
         self.calls.append("flush")
+
+    def set_ignore_results(self, value) -> None:
+        self.ignore_results = bool(value)
+        self.calls.append(f"ignore={value}")
 
     def shutdown(self, *, wait) -> None:
         assert wait is True
@@ -204,9 +216,6 @@ class _RotatingHeadlessBatch(_HeadlessBatch):
 
     def pending(self) -> list:
         return []
-
-    def set_ignore_results(self, value) -> None:
-        self.calls.append(f"ignore={value}")
 
 
 class _HeadlessTranscriber:

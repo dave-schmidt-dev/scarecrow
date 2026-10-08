@@ -66,6 +66,7 @@ class CaptureExecutor:
         self._terminal_result: object | None = None
         self._terminal_error: BaseException | None = None
         self._terminal_done = False
+        self._terminal_admitted_deadline = None
         if not isinstance(getattr(type(self), "skip_summary", None), property):
             self.skip_summary = False
         if not isinstance(getattr(type(self), "word_count", None), property):
@@ -102,6 +103,7 @@ class CaptureExecutor:
             self._terminal_result = None
             self._terminal_error = None
             self._terminal_done = False
+            self._terminal_admitted_deadline = None
             return True
 
     def _invoke_operation_callback(self, name: str, *args, **kwargs) -> object:
@@ -127,36 +129,60 @@ class CaptureExecutor:
         """Return the immutable live handle projection."""
         return self._resource_view
 
-    def _run_terminal(self, action: str, operation) -> object:
-        """Run one terminal operation and make later callers join it.
+    def _check_terminal_commit(self) -> None:
+        """Reject a failed or expired terminal effect before its next commit."""
+        with self._terminal_condition:
+            if self._terminal_error is None and (
+                not self._terminal_done
+                and self._terminal_admitted_deadline is not None
+                and time.monotonic() >= self._terminal_admitted_deadline
+            ):
+                self._terminal_error = TimeoutError(
+                    "terminal capture deadline exceeded"
+                )
+                self._terminal_condition.notify_all()
+            error = self._terminal_error
+        if error is not None:
+            raise error
 
-        Capture shutdown is deliberately a single-owner operation.  The
-        lifecycle coordinator normally supplies that serialization, but the
-        executor also needs this guard for direct/native teardown callers and
-        for a repeated stop racing a bridge close.  A completed operation is
-        replayed; a failed operation is replayed as the same failure.
-        """
+    def _run_terminal(self, action: str, operation) -> object:
+        """Execute once; every caller replays the same result or primary error."""
         with self._terminal_condition:
             if self._terminal_action is not None:
-                while not self._terminal_done:
-                    if not self._terminal_condition.wait(timeout=30.0):
-                        raise TimeoutError(
+                while not self._terminal_done and self._terminal_error is None:
+                    remaining = self._terminal_admitted_deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._terminal_error = TimeoutError(
                             "terminal capture operation did not complete "
                             "before deadline"
                         )
-                if self._terminal_error is not None:
-                    raise self._terminal_error
+                        self._terminal_condition.notify_all()
+                        break
+                    self._terminal_condition.wait(timeout=remaining)
+                self._check_terminal_commit()
                 return self._terminal_result
+            token = self.current_operation_token
+            self._terminal_admitted_deadline = (
+                float(token.deadline) if token is not None else time.monotonic() + 30.0
+            )
             self._terminal_action = action
         try:
             result = operation()
+            self._check_terminal_commit()
         except BaseException as exc:
             with self._terminal_condition:
-                self._terminal_error = exc
+                if self._terminal_error is None:
+                    self._terminal_error = exc
+                error = self._terminal_error
+            retain = getattr(self, "_retain_terminal_failure", None)
+            if callable(retain):
+                retain(error)
+            with self._terminal_condition:
                 self._terminal_done = True
                 self._terminal_condition.notify_all()
-            raise
+            raise error from None
         with self._terminal_condition:
+            self._check_terminal_commit()
             self._terminal_result = result
             self._terminal_done = True
             self._terminal_condition.notify_all()
@@ -327,7 +353,9 @@ class CaptureExecutor:
         with self._terminal_condition:
             active = runtime.lifecycle.active if runtime is not None else None
             error = None
-            if self._resource_graph.quarantined():
+            if self._terminal_error is not None:
+                error = "terminal capture failure remains unresolved"
+            elif self._resource_graph.quarantined():
                 error = "unresolved quarantined capture resources"
             elif any(owned is not token for owned in self._operation_tokens.values()):
                 error = "another capture worker remains in flight"

@@ -203,6 +203,7 @@ TEST_FILES=(
   tests/test_voice_management.py
   tests/test_mac_voices_settings_sibling.py
   tests/test_native_bridge_stop_ordering_heartbeat.py
+  tests/test_native_inv3_responsiveness.py
   tests/test_native_bridge_meter_backlog_postprocessing.py
   tests/test_native_bridge_relaunch_handshake.py
   tests/test_native_bridge_hygiene_and_logging.py

@@ -1,224 +1,192 @@
-"""
-Runtime-command dispatch/admission for TUI terminal callbacks (self-wait avoidance,
-Textual-loop marshalling), the shutting-down status message, the deferred-quit non-
-blocking pattern, shutdown summary metrics, and start_recording unwind on recorder-start
-failure.
+"""Native terminal admission and lifecycle presentation counterparts.
+
+Textual loop/exit timers map to offthread native operation handles; Processing
+state publication precedes terminal completion, and durable metrics replace the
+TUI shutdown-summary string.
 """
 
 from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
-from scarecrow import shutdown
-from scarecrow.app import AppState, ScarecrowApp
-from scarecrow.runtime_protocol import CommandName, RuntimeCommand
-from tests.helpers import (
-    _app,
-    _mock_recorder,
-    _mock_transcriber,
-)
+from scarecrow.native_runtime import CommandName, RuntimeCommand, RuntimeState
+from tests.helpers import _read_jsonl
+from tests.native_pipeline_harness import SyntheticInputStream, native_pipeline
 
 
 @pytest.mark.parametrize("command", [CommandName.STOP, CommandName.DISCARD])
-def test_admitted_tui_terminal_callback_does_not_self_wait(command) -> None:
-    """Coordinator-admitted TUI terminal callbacks finish without re-entry."""
-    app = ScarecrowApp(sys_audio=False)
-    teardown_calls: list[bool] = []
-
-    def cleanup(_app, *, include_ui: bool = False, discard: bool = False) -> None:
-        teardown_calls.append(discard)
-
-    runtime = app._runtime_owner
-    app._runtime_capture._operation_callbacks["start"] = lambda _payload: None
-    assert runtime.dispatch(RuntimeCommand(CommandName.START)).ok
-
-    with patch.object(shutdown, "_cleanup_after_exit_impl", cleanup):
-        handle = runtime.dispatch_operation(
-            RuntimeCommand(command),
-            operation_id=f"test-tui-{command.value}",
-            deadline=0.5,
+async def test_admitted_tui_terminal_callback_does_not_self_wait(command) -> None:
+    async with native_pipeline(with_runtime=True) as owner:
+        raw, batch = owner.audio_recorder, owner._batch
+        session, transcript = owner.session, owner.session._transcript_file
+        handle = owner._runtime.dispatch_operation(RuntimeCommand(command), deadline=1)
+        assert (await asyncio.to_thread(handle.wait, 1)).ok
+        assert raw.is_durably_closed and batch._impl._terminal_outcome.ok
+        assert owner._terminal_done and owner._runtime.lifecycle.active is None
+        assert (
+            transcript.closed
+            and session._transcript_file is None
+            and session._finalized
         )
-        outcome = handle.wait(0.5)
-
-    assert outcome.ok
-    assert teardown_calls == [command is CommandName.DISCARD]
-    runtime.shutdown()
 
 
 async def test_admitted_tui_callback_runs_on_textual_loop() -> None:
-    """Lifecycle admission must marshal TUI effects back to Textual's loop."""
-    app = ScarecrowApp(sys_audio=False)
-    observed: dict[str, object] = {}
+    """Native counterpart: actual source effects leave the caller asyncio loop."""
+    async with native_pipeline(with_runtime=True) as owner:
+        caller = threading.get_ident()
+        observed = []
+        actual = owner.audio_recorder._stream.stop
 
-    def start(_payload: object) -> str:
-        observed["thread"] = threading.get_ident()
-        observed["loop"] = asyncio.get_running_loop()
-        return "session"
+        def stop():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            observed.append((threading.get_ident(), loop))
+            return actual()
 
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app._runtime_capture._operation_callbacks["start"] = start
-        app._runtime_capture._operation_callbacks["stop"] = lambda: None
-
-        handle = app._runtime_owner.dispatch_operation(
-            RuntimeCommand(CommandName.START),
-            operation_id="test-tui-affinity-start",
-            deadline=0.5,
-        )
-        outcome = await asyncio.to_thread(handle.wait, 0.5)
-        assert outcome.ok
-        assert observed["thread"] == app._thread_id
-        assert observed["loop"] is app._loop
-
-        stop = await asyncio.to_thread(
-            app._runtime_owner.dispatch,
-            RuntimeCommand(CommandName.STOP),
-        )
-        assert stop.ok
-        app._runtime_owner.shutdown()
-
-
-# ---------------------------------------------------------------------------
-# 6. Shutdown messages appear in the live log
-# ---------------------------------------------------------------------------
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_shutdown_writes_shutting_down_message(
-    mock_session_cls, mock_recorder_cls
-) -> None:
-    """action_quit must set status to 'Shutting down' before the deferred exit fires."""
-    mock_recorder_cls.return_value = _mock_recorder()
-    mock_session = MagicMock()
-    mock_session.session_dir = Path("/tmp/test-session")
-    mock_session.audio_path = Path("/tmp/test-session/audio.wav")
-    mock_session.transcript_path = Path("/tmp/test-session/transcript.jsonl")
-    mock_session_cls.return_value = mock_session
-
-    async with _app(with_transcriber=True).run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause(delay=0.5)
-
-        messages: list[str] = []
-        original_set_status = app._set_status
-
-        def track_status(text: str, **kwargs) -> None:
-            messages.append(text)
-            original_set_status(text, **kwargs)
-
-        app._set_status = track_status  # type: ignore[method-assign]
-
-        # Suppress the deferred quit so the app doesn't close under us
-        with patch.object(app, "_deferred_quit"):
-            app.action_quit()
-            await pilot.pause(delay=0.1)
-
-        assert any("Shutting down" in m for m in messages), (
-            f"Expected 'Shutting down' in status messages; got: {messages}"
+        with patch.object(owner.audio_recorder._stream, "stop", side_effect=stop):
+            handle = owner._runtime.dispatch_operation(
+                RuntimeCommand(CommandName.STOP), deadline=1
+            )
+            assert (await asyncio.to_thread(handle.wait, 1)).ok
+        assert (
+            len(observed) == 1 and observed[0][0] != caller and observed[0][1] is None
         )
 
 
-# ---------------------------------------------------------------------------
-# 10. Deferred quit pattern — action_quit uses timer, not direct exit
-# ---------------------------------------------------------------------------
+async def test_shutdown_writes_shutting_down_message() -> None:
+    """Native exposes Processing before terminal close, replacing TUI copy."""
+    entered, release = threading.Event(), threading.Event()
+    async with native_pipeline(with_runtime=True) as owner:
+        actual = owner.audio_recorder._stream.stop
+
+        def stop():
+            entered.set()
+            assert release.wait(3)
+            return actual()
+
+        with patch.object(owner.audio_recorder._stream, "stop", side_effect=stop):
+            try:
+                handle = owner._runtime.dispatch_operation(
+                    RuntimeCommand(CommandName.STOP), deadline=2
+                )
+                assert entered.wait(1) and not handle.done
+                assert owner._runtime.state is RuntimeState.PROCESSING
+                events = owner._runtime.drain_events()
+                assert any(
+                    e.name.value == "state" and e.payload.get("state") == "processing"
+                    for e in events
+                )
+                assert not any(e.payload.get("message") == "Stopped" for e in events)
+                release.set()
+                assert (await asyncio.to_thread(handle.wait, 2)).ok
+            finally:
+                release.set()
 
 
 async def test_action_quit_does_not_call_exit_immediately() -> None:
-    """action_quit must NOT call exit() synchronously; it defers via set_timer."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
+    """Native terminal admission returns an unfinished handle without self-wait."""
+    entered, release = threading.Event(), threading.Event()
+    async with native_pipeline(with_runtime=True) as owner:
+        actual = owner.audio_recorder._stream.stop
 
-        exit_calls: list[bool] = []
-        original_exit = app.exit
+        def stop():
+            entered.set()
+            assert release.wait(3)
+            return actual()
 
-        def tracking_exit(*args, **kwargs):
-            exit_calls.append(True)
-            return original_exit(*args, **kwargs)
-
-        app.exit = tracking_exit  # type: ignore[method-assign]
-
-        # Call action_quit but don't wait long enough for the deferred timer
-        app.action_quit()
-        # exit should NOT have been called yet — it's deferred by 0.05s
-        assert len(exit_calls) == 0, (
-            "action_quit must defer exit via set_timer, not call it synchronously"
-        )
+        with patch.object(owner.audio_recorder._stream, "stop", side_effect=stop):
+            try:
+                start = time.monotonic()
+                handle = owner._runtime.dispatch_operation(
+                    RuntimeCommand(CommandName.STOP), deadline=2
+                )
+                assert time.monotonic() - start < 0.5
+                assert (
+                    entered.wait(1) and not handle.done and not owner.session._finalized
+                )
+                release.set()
+                assert (await asyncio.to_thread(handle.wait, 2)).ok
+            finally:
+                release.set()
 
 
 async def test_deferred_quit_exits_without_blocking_on_cleanup() -> None:
-    """_deferred_quit must call exit() immediately — cleanup runs post-TUI."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        await pilot.pause()
+    """Native caller asyncio loop remains runnable while real cleanup waits."""
+    entered, release = threading.Event(), threading.Event()
+    async with native_pipeline(with_runtime=True) as owner:
+        actual = owner.audio_recorder._stream.stop
 
-        stop_called: list[bool] = []
-        exit_called: list[bool] = []
+        def stop():
+            entered.set()
+            assert release.wait(3)
+            return actual()
 
-        original_exit = app.exit
-
-        def track_stop():
-            stop_called.append(True)
-
-        def track_exit(*args, **kwargs):
-            exit_called.append(True)
-            return original_exit(*args, **kwargs)
-
-        app._stop_recording = track_stop  # type: ignore[method-assign]
-        app.exit = track_exit  # type: ignore[method-assign]
-
-        app._deferred_quit()
-        await pilot.pause()
-
-        assert len(stop_called) == 0, "_deferred_quit must NOT call _stop_recording"
-        assert len(exit_called) == 1, "_deferred_quit must call exit"
+        with patch.object(owner.audio_recorder._stream, "stop", side_effect=stop):
+            try:
+                handle = owner._runtime.dispatch_operation(
+                    RuntimeCommand(CommandName.STOP), deadline=2
+                )
+                assert entered.wait(1)
+                await asyncio.sleep(0)
+                assert not handle.done and not release.is_set()
+                release.set()
+                assert (await asyncio.to_thread(handle.wait, 2)).ok
+            finally:
+                release.set()
 
 
 async def test_shutdown_summary_contains_metrics() -> None:
-    """_shutdown_summary must contain duration and word count for terminal output."""
-    async with _app().run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        app._elapsed = 125  # 2:05
-        app._word_count = 42
-        await pilot.pause()
+    async with native_pipeline(with_runtime=True) as owner:
+        session = owner.session
+        owner._started_at -= 125
+        owner._on_batch_transcript(" ".join(["word"] * 42), 0)
+        assert owner._runtime.dispatch(RuntimeCommand(CommandName.STOP)).ok
+        metrics = [
+            e
+            for e in _read_jsonl(session.transcript_path)
+            if e.get("type") == "session_metrics"
+        ]
+        assert (
+            len(metrics) == 1
+            and metrics[0]["elapsed"] == 125
+            and metrics[0]["word_count"] == 42
+        )
+        assert session._finalized
 
-        with patch.object(app, "_deferred_quit"):
-            app.action_quit()
-            await pilot.pause()
 
-        assert "00:02:05" in app._shutdown_summary
-        assert "42" in app._shutdown_summary
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
 async def test_start_recording_unwinds_recorder_when_recorder_start_fails(
-    mock_session_cls, mock_recorder_cls
+    tmp_path: Path,
 ) -> None:
-    """Startup failure in AudioRecorder.start() must unwind recorder and session."""
-    mock_recorder = _mock_recorder()
-    mock_recorder.start.side_effect = RuntimeError("mic unavailable")
-    mock_session = MagicMock()
-    mock_recorder_cls.return_value = mock_recorder
-    mock_session_cls.return_value = mock_session
+    streams = []
+    actual_start = SyntheticInputStream.start
 
-    app = ScarecrowApp(transcriber=_mock_transcriber())
-    app._preflight_check = lambda: False  # type: ignore[method-assign]
-    async with app.run_test() as pilot:
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        # Re-enable so the manual call works
-        app._preflight_check = lambda: True  # type: ignore[method-assign]
-        app._start_recording()
-        await pilot.pause()
+    def fail(stream):
+        streams.append(stream)
+        if stream.dtype == "int16":
+            raise RuntimeError("mic unavailable")
+        return actual_start(stream)
 
-        mock_recorder.stop.assert_called_once()
-        mock_session.finalize.assert_called_once()
-        assert app._runtime_capture.resource_view.mic is None
-        assert app._runtime_capture.resource_view.session is None
-        assert app.state is AppState.IDLE
+    async with native_pipeline(
+        with_runtime=True, start=False, recordings_dir=tmp_path
+    ) as owner:
+        with patch.object(SyntheticInputStream, "start", new=fail):
+            result = owner._runtime.dispatch(
+                RuntimeCommand(CommandName.START, payload={"name": "synthetic"})
+            )
+        assert not result.ok and "mic unavailable" in result.error
+        assert (
+            owner.audio_recorder is None
+            and owner.session is None
+            and not owner._recording
+        )
+        assert owner._runtime.state is RuntimeState.ERROR
+        assert len(streams) == 1 and streams[0].closed and streams[0].close_count == 1
+        assert not (tmp_path / "synthetic" / ".active").exists()

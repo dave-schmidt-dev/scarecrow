@@ -141,6 +141,11 @@ class MonitoringMixin:
             aec = self._aec_capture
             mic_muted = self._mic_muted
             sys_muted = self._sys_muted
+        warning = getattr(mic, "_last_warning", None)
+        if isinstance(warning, str) and warning:
+            self._runtime_status(warning, warning=True)
+            if getattr(mic, "_last_warning", None) == warning:
+                mic._last_warning = None
         raw_healthy = self._progress_health("mic", mic, muted=mic_muted)
         self._raw_mic_healthy = raw_healthy
         self._progress_health("sys", system, muted=sys_muted)
@@ -423,17 +428,14 @@ class MonitoringMixin:
         source: str = "mic",
         session: object | None = None,
     ) -> None:
-        """Persist and emit live or final transcript callbacks.
+        """Persist shared live and typed terminal callbacks before publication.
 
-        ``BatchCoordinator.flush_final`` includes its presentation flag in the
-        callback even though this owner publishes through the runtime event
-        surface.  Accepting it keeps the shared batching contract intact; a
-        false value also identifies the native shutdown-only final flush.
+        ``include_ui=False`` identifies final transcript delivery; failed
+        persistence or terminal proof never advances counts or publication.
         """
-        if not text:
+        if not text or self._terminal_done or self._terminal_error is not None:
             return
-        with self._lock:
-            self._word_count += len(text.split())
+        self._check_terminal_commit()
         elapsed = self.elapsed if batch_elapsed is None else int(batch_elapsed)
         # ``session`` is the one bound at _build_batch time; fall back to the
         # live one only for callers that predate the binding (tests, the
@@ -443,15 +445,55 @@ class MonitoringMixin:
         elif session is not self._session:
             log.info("Dropping transcript from a superseded session")
             return
-        if session is not None:
-            event = {
-                "type": "transcript",
-                "elapsed": elapsed,
-                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "text": text,
-                "source": source,
-            }
-            session.append_event(event)
-        self._runtime_transcript(
-            text, source=source, elapsed=elapsed, final=not include_ui
-        )
+        key = (source, elapsed, text)
+        with self._lock:
+            if key in self._recorded_keys or key in self._transcript_pending:
+                return
+            self._transcript_pending.add(key)
+            divider = (
+                session is not None
+                and not self._divider_pending
+                and elapsed - self._last_divider_elapsed
+                >= self._default_cfg().DIVIDER_INTERVAL
+            )
+            if divider:
+                self._divider_pending = True
+        try:
+            timestamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+            if divider:
+                self._check_terminal_commit()
+                if (
+                    session.append_event(
+                        {"type": "divider", "elapsed": elapsed, "timestamp": timestamp}
+                    )
+                    is False
+                ):
+                    raise OSError("transcript divider persistence failed")
+                self._check_terminal_commit()
+                with self._lock:
+                    self._last_divider_elapsed = elapsed
+            if session is not None:
+                self._check_terminal_commit()
+                event = {
+                    "type": "transcript",
+                    "elapsed": elapsed,
+                    "timestamp": timestamp,
+                    "text": text,
+                    "source": source,
+                }
+                if session.append_event(event) is False:
+                    raise OSError("transcript persistence failed")
+            self._check_terminal_commit()
+            with self._lock:
+                if len(self._recorded_keys) >= 200:
+                    self._recorded_keys.popitem(last=False)
+                self._recorded_keys[key] = None
+                self._word_count += len(text.split())
+            self._runtime_transcript(
+                text, source=source, elapsed=elapsed, final=not include_ui
+            )
+        finally:
+            with self._lock:
+                self._transcript_pending.discard(key)
+                if divider:
+                    self._divider_pending = False

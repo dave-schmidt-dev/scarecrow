@@ -30,6 +30,10 @@ class StartupMixin:
             self._recovery_warning = None
             self._skip_summary = False
             self._word_count = 0
+            self._recorded_keys.clear()
+            self._transcript_pending.clear()
+            self._divider_pending = False
+            self._last_divider_elapsed = -self._default_cfg().DIVIDER_INTERVAL
             self._stop_event.clear()
             handle = None
             transferred = False

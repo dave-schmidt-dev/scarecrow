@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -181,6 +182,10 @@ class HeadlessCaptureExecutor(
         self._recovery_warning: str | None = None
         self._skip_summary: bool = False
         self._word_count: int = 0
+        self._recorded_keys: OrderedDict[tuple[str, int, str], None] = OrderedDict()
+        self._transcript_pending: set[tuple[str, int, str]] = set()
+        self._divider_pending = False
+        self._last_divider_elapsed = -self._default_cfg().DIVIDER_INTERVAL
         self._annotation_history: list[dict[str, object]] = []
         # Monotonic within a session, bumped on every APPLIED annotation
         # change. A reconnecting client uses it to reject a snapshot that
@@ -433,6 +438,8 @@ class HeadlessCaptureExecutor(
             ):
                 resume()
                 self._assert_hardware_open_admitted(resource=resource)
+        with self._lock:
+            self._last_divider_elapsed = -self._default_cfg().DIVIDER_INTERVAL
         self._runtime_status("Recording")
         return None
 

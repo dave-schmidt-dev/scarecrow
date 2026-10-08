@@ -176,7 +176,7 @@ def test_end_to_end_live_event_equals_persisted_event(tmp_path):
 
     events = live_events(runtime)
     kinds = [e["kind"] for e in events]
-    assert kinds.count("delta") == 3  # session_start line, transcript line, span map
+    assert kinds.count("delta") == 4  # session_start, divider, transcript, span map
     assert events[-1]["delta"]["status"] == "updated"
     persisted = [
         json.loads(line)
@@ -186,9 +186,14 @@ def test_end_to_end_live_event_equals_persisted_event(tmp_path):
     assert len(persisted) == 1
     live = runtime.live_publisher._streams[rid].projector.live
     live_lines = [json.loads(x) for x in live.source_bytes().decode().splitlines()]
+    dividers = [event for event in live_lines if event.get("type") == "divider"]
+    assert len(dividers) == 1 and dividers[0]["elapsed"] == 0
     assert live_lines[-1] == persisted[0]  # field equality incl. timestamp
     assert live.source_bytes() == session.transcript_path.read_bytes()
-    span_map = live.machine.effective()["line-1"]["span_map"]
+    transcript_line = next(
+        i for i, event in enumerate(live_lines) if event == persisted[0]
+    )
+    span_map = live.machine.effective()[live._turn_ids[transcript_line]]["span_map"]
     assert span_map["spans"][0]["archive_sample_start"] == 0
 
     owner.live_turn_sink.end()

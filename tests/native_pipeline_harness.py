@@ -166,6 +166,9 @@ async def native_pipeline(
     preset_handle=None,
     prepare_aggregate=True,
     aec_open_error=None,
+    recordings_dir=None,
+    session_name="synthetic",
+    start=True,
 ):
     """Start/stop real native resources and remove all synthetic session bytes."""
     streams = []
@@ -230,7 +233,8 @@ async def native_pipeline(
 
     with tempfile.TemporaryDirectory(prefix="scarecrow-native-pipeline-") as temporary:
         cfg = Config()
-        cfg.DEFAULT_RECORDINGS_DIR = Path(temporary)
+        root = Path(temporary) if recordings_dir is None else Path(recordings_dir)
+        cfg.DEFAULT_RECORDINGS_DIR = root
         cfg.AEC_CAPTURE_CORPUS = False
         cfg.MIC_GAIN = cfg.SYS_GAIN = 1.0
         # Retain the real poll thread but make explicit owner.poll() deterministic.
@@ -275,7 +279,7 @@ async def native_pipeline(
             )
             primary_error = None
             try:
-                payload = {"recordings_dir": temporary, "name": "synthetic"}
+                payload = {"recordings_dir": str(root), "name": session_name}
                 if with_runtime:
                     from scarecrow.native_runtime import (
                         CommandName,
@@ -285,14 +289,17 @@ async def native_pipeline(
 
                     runtime = RuntimeCoordinator(
                         capture=owner,
-                        recordings_root=temporary,
+                        recordings_root=root,
                         operation_scheduler=deadlines,
                     )
-                    response = runtime.dispatch(
-                        RuntimeCommand(CommandName.START, "synthetic-start", payload)
-                    )
-                    assert response.ok, response.error
-                else:
+                    if start:
+                        response = runtime.dispatch(
+                            RuntimeCommand(
+                                CommandName.START, "synthetic-start", payload
+                            )
+                        )
+                        assert response.ok, response.error
+                elif start:
                     owner.start(payload)
                 resources.extend(
                     (owner.audio_recorder, owner.sys_capture, owner.aec_capture)

@@ -1,208 +1,203 @@
-"""
-Shutdown-summary visibility on quit, the diarization phase inside post_exit_cleanup
-(including quick-quit skip), and the INV-6/INV-5 regressions: genuine compression-
-failure surfacing and the .active marker staying live for all of phase 2.
+"""Actual native post-session phases and durable marker ownership.
+
+Native metrics/events replace the terminal summary string. An incomplete native
+pipeline retains .active and publishes a failed completion; the old unconditional
+marker release on pipeline exceptions is intentionally superseded.
 """
 
 from __future__ import annotations
 
+import asyncio
+import time
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
+import soundfile as sf
 
-from scarecrow.app import ScarecrowApp
+from scarecrow import diarizer, summarizer
+from scarecrow.native_runtime import CommandName, RuntimeCommand
+from tests._native_runtime_support import _MIC_AMPLITUDE
+from tests.helpers import _read_jsonl
+from tests.native_pipeline_harness import inject_mic_burst, native_pipeline
 
-# ---------------------------------------------------------------------------
-# Bug: shutdown metrics not visible — TUI exits too fast.
-# Metrics must be saved to app._shutdown_summary for __main__.py to print.
-# ---------------------------------------------------------------------------
+
+def _stop(owner, *, quick=True):
+    name = CommandName.STOP_WITHOUT_SUMMARY if quick else CommandName.STOP
+    return owner._runtime.dispatch(RuntimeCommand(name))
+
+
+async def _pipeline(owner):
+    owner._runtime.drain_events()
+    assert owner._runtime.start_pending_postprocessing()
+    thread = owner._pipeline_thread
+    events = []
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        events.extend(owner._runtime.drain_events())
+        completed = [e for e in events if e.name.value == "pipeline_finished"]
+        if completed:
+            if thread is not None:
+                await asyncio.to_thread(thread.join, 1)
+                assert not thread.is_alive()
+            return completed[-1], events
+        await asyncio.sleep(0.005)
+    raise AssertionError("Native post-session worker did not finish")
 
 
 async def test_shutdown_summary_saved_on_quit() -> None:
-    """action_quit must save _shutdown_summary before exiting."""
-    from scarecrow.app import ScarecrowApp
-
-    async with ScarecrowApp().run_test() as pilot:
-        app = pilot.app
-        with patch.object(app, "_deferred_quit"):
-            app.action_quit()
-            await pilot.pause()
-        assert hasattr(app, "_shutdown_summary")
-        assert "Duration" in app._shutdown_summary
-        assert "Words" in app._shutdown_summary
-
-
-# ---------------------------------------------------------------------------
-# Diarization phase in post_exit_cleanup
-# ---------------------------------------------------------------------------
+    """Native saves duration/words durably before pipeline startup."""
+    async with native_pipeline(with_runtime=True) as owner:
+        session = owner.session
+        assert _stop(owner).ok
+        metrics = [
+            e
+            for e in _read_jsonl(session.transcript_path)
+            if e.get("type") == "session_metrics"
+        ]
+        assert (
+            len(metrics) == 1 and "elapsed" in metrics[0] and "word_count" in metrics[0]
+        )
+        assert session._finalized and owner.post_processing_pending
 
 
-def test_post_exit_cleanup_calls_diarize_session(tmp_path: Path) -> None:
-    """post_exit_cleanup must call diarize_session before summarization."""
-    from scarecrow.config import Config
-    from scarecrow.session import Session
+async def test_post_exit_cleanup_calls_diarize_session(tmp_path: Path) -> None:
+    async with native_pipeline(
+        with_runtime=True, sys_audio=True, recordings_dir=tmp_path
+    ) as owner:
+        session = owner.session
+        owner._cfg.OBSIDIAN_VAULT_DIR = None
+        session.append_event(
+            {
+                "type": "note",
+                "tag": "SPEAKERS",
+                "elapsed": 0,
+                "text": "mic:Dave sys:Mike",
+            }
+        )
+        owner._on_batch_transcript("Hello", 5, source="sys")
+        assert _stop(owner, quick=False).ok
+        order = []
+        actual_diarize, actual_summarize = (
+            diarizer.diarize_session,
+            summarizer.summarize_session_segments,
+        )
 
-    real_session = Session(base_dir=tmp_path)
-    # Write a minimal transcript with a SPEAKERS note
-    real_session.append_event(
-        {"type": "note", "tag": "SPEAKERS", "elapsed": 0, "text": "mic:Dave sys:Mike"}
-    )
-    real_session.append_event(
-        {"type": "transcript", "elapsed": 5, "text": "Hello", "source": "sys"}
-    )
+        def diarize(*args, **kwargs):
+            order.append("diarize")
+            return actual_diarize(*args, **kwargs)
 
-    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
-    app = ScarecrowApp(cfg=cfg)
-    app._completed_session = real_session
-    app._current_segment = 1
-    app._skip_summary = False
-    app._sys_audio_enabled = True
+        def summarize(*args, **kwargs):
+            order.append("summarize")
+            return actual_summarize(*args, **kwargs)
 
-    diarize_calls = []
-
-    with (
-        patch(
-            "scarecrow.diarizer.diarize_session",
-            side_effect=lambda *_a, **kw: diarize_calls.append(True) or False,
-        ),
-        patch("scarecrow.summarizer.summarize_session_segments", return_value=None),
-    ):
-        app.post_exit_cleanup()
-
-    assert len(diarize_calls) == 1
-
-
-def test_post_exit_cleanup_skips_diarize_on_quick_quit(tmp_path: Path) -> None:
-    """post_exit_cleanup must skip diarization when _skip_summary is True."""
-    from scarecrow.config import Config
-    from scarecrow.session import Session
-
-    real_session = Session(base_dir=tmp_path)
-
-    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
-    app = ScarecrowApp(cfg=cfg)
-    app._completed_session = real_session
-    app._current_segment = 1
-    app._skip_summary = True
-    app._sys_audio_enabled = True
-
-    with patch("scarecrow.diarizer.diarize_session") as mock_diar:
-        app.post_exit_cleanup()
-
-    mock_diar.assert_not_called()
+        with (
+            patch.object(diarizer, "diarize_session", side_effect=diarize),
+            patch.object(
+                summarizer, "summarize_session_segments", side_effect=summarize
+            ),
+            patch.object(
+                diarizer,
+                "_load_pipeline",
+                side_effect=RuntimeError("synthetic neural loader unavailable"),
+            ),
+            patch(
+                "scarecrow.legacy_summary._create_backend",
+                side_effect=RuntimeError("synthetic inference unavailable"),
+            ),
+        ):
+            completed, events = await _pipeline(owner)
+        assert order == ["diarize", "summarize"]
+        assert not completed.payload["success"] and session.active_marker_path.exists()
+        assert any(
+            "Post-processing incomplete" in e.payload.get("message", "") for e in events
+        )
 
 
-# ---------------------------------------------------------------------------
-# INV-6: a genuine compression failure (None return, WAV still on disk) must
-# print a terminal warning, not just log.exception silently.
-# ---------------------------------------------------------------------------
+async def test_post_exit_cleanup_skips_diarize_on_quick_quit(tmp_path: Path) -> None:
+    async with native_pipeline(
+        with_runtime=True, sys_audio=True, recordings_dir=tmp_path
+    ) as owner:
+        assert _stop(owner).ok
+        with patch.object(
+            diarizer, "diarize_session", wraps=diarizer.diarize_session
+        ) as diarize:
+            completed, _events = await _pipeline(owner)
+        diarize.assert_not_called()
+        assert completed.payload["success"] and completed.payload["summary_skipped"]
+        assert not owner.session.active_marker_path.exists()
 
 
-def test_post_exit_cleanup_surfaces_audio_compression_failure(
-    tmp_path: Path, capsys
-) -> None:
-    """post_exit_cleanup must print a ⚠ warning when compress_audio_segment
-    returns None while the source WAV still exists on disk."""
-    from scarecrow.config import Config
-    from scarecrow.session import Session
-
-    real_session = Session(base_dir=tmp_path)
-    mic_wav = real_session.audio_path_for_segment(1)
-    mic_wav.write_bytes(b"RIFF....WAVEfmt ")  # placeholder — presence is what matters
-
-    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
-    app = ScarecrowApp(cfg=cfg)
-    app._completed_session = real_session
-    app._current_segment = 1
-    app._skip_summary = True  # avoid diarize/summarize path
-    app._sys_audio_enabled = False
-
-    with patch.object(real_session, "compress_audio_segment", return_value=None):
-        app.post_exit_cleanup()
-
-    captured = capsys.readouterr()
-    assert "⚠ Audio compression failed" in captured.out
-    assert mic_wav.name in captured.out
-
-
-# ---------------------------------------------------------------------------
-# INV-5: the .active marker must stay live for the full duration of phase-2
-# (compress/diarize/summarize) and only be released once post_exit_cleanup
-# actually finishes — success or failure. Phase-1 finalize() must never
-# release it (see tests/test_session.py and tests/test_cleanup.py for the
-# session/script-level half of this gate).
-# ---------------------------------------------------------------------------
-
-
-def test_post_exit_cleanup_keeps_marker_live_during_phase2(tmp_path: Path) -> None:
-    """The .active marker must still exist WHILE phase-2 is running, and be
-    released only once post_exit_cleanup completes."""
-    from scarecrow.config import Config
-    from scarecrow.session import Session
-
-    real_session = Session(base_dir=tmp_path)
-    real_session.finalize()  # phase-1 / TUI shutdown already ran
-    assert real_session.active_marker_path.exists(), (
-        "marker must survive phase-1 finalize() going into phase-2"
-    )
-
-    marker_seen_during_pipeline = []
-
-    def _fake_compress(root, _wav, progress):
-        marker_seen_during_pipeline.append(real_session.active_marker_path.exists())
-        return None
-
-    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
-    app = ScarecrowApp(cfg=cfg)
-    app._completed_session = real_session
-    app._current_segment = 1
-    app._skip_summary = True
-    app._sys_audio_enabled = False
-
-    with patch(
-        "scarecrow.legacy_summary.pipeline.compress_legacy_audio",
-        side_effect=_fake_compress,
-    ):
-        app.post_exit_cleanup()
-
-    assert marker_seen_during_pipeline == [True], (
-        "the .active marker must still be present while phase-2 (compress/"
-        "diarize/summarize) is running (INV-5) — cleanup.py/report.py must not "
-        "treat the session as reclaimable mid-processing"
-    )
-    assert not real_session.active_marker_path.exists(), (
-        "marker must be released once post_exit_cleanup (phase-2) completes"
-    )
-
-
-def test_post_exit_cleanup_releases_marker_even_if_pipeline_raises(
+async def test_post_exit_cleanup_surfaces_audio_compression_failure(
     tmp_path: Path,
 ) -> None:
-    """The .active marker must still be released if the phase-2 pipeline
-    raises — no permanently-stuck marker on an error path."""
-    from scarecrow.config import Config
-    from scarecrow.session import Session
+    async with native_pipeline(with_runtime=True, recordings_dir=tmp_path) as owner:
+        inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE, silent_chunks=0)
+        session = owner.session
+        assert _stop(owner).ok
+        wav = session.audio_path_for_segment(1)
+        actual_open = sf.SoundFile
 
-    real_session = Session(base_dir=tmp_path)
-    real_session.finalize()
+        def fail_flac(file, *args, **kwargs):
+            if kwargs.get("format") == "FLAC":
+                raise OSError("synthetic compression disk full")
+            return actual_open(file, *args, **kwargs)
 
-    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path, OBSIDIAN_VAULT_DIR=None)
-    app = ScarecrowApp(cfg=cfg)
-    app._completed_session = real_session
-    app._current_segment = 1
-    app._skip_summary = True
-    app._sys_audio_enabled = False
+        with patch.object(sf, "SoundFile", side_effect=fail_flac):
+            completed, events = await _pipeline(owner)
+        assert wav.exists()
+        messages = [e.payload.get("message", "") for e in events]
+        assert any(
+            "Audio compression incomplete" in m and wav.name in m for m in messages
+        )
+        assert completed.payload["success"]  # optional compression preserves raw WAV
 
-    with (
-        patch(
-            "scarecrow.pipeline.run_post_session_pipeline",
-            side_effect=RuntimeError("boom"),
-        ),
-        pytest.raises(RuntimeError),
-    ):
-        app.post_exit_cleanup()
 
-    assert not real_session.active_marker_path.exists(), (
-        "marker must be released even when the phase-2 pipeline raises"
-    )
+async def test_post_exit_cleanup_keeps_marker_live_during_phase2(
+    tmp_path: Path,
+) -> None:
+    async with native_pipeline(with_runtime=True, recordings_dir=tmp_path) as owner:
+        session = owner.session
+        assert _stop(owner).ok
+        assert session._finalized and session.active_marker_path.exists()
+        observed = []
+        from scarecrow.legacy_summary import native_pipeline as native_steps
+
+        actual_compress = native_steps.compress_legacy_audio
+
+        def compress(*args, **kwargs):
+            observed.append(session.active_marker_path.exists())
+            return actual_compress(*args, **kwargs)
+
+        with patch.object(native_steps, "compress_legacy_audio", side_effect=compress):
+            completed, _events = await _pipeline(owner)
+        assert observed == [True] and completed.payload["success"]
+        assert (
+            not session.active_marker_path.exists()
+            and not owner.post_processing_pending
+        )
+
+
+async def test_post_exit_cleanup_releases_marker_even_if_pipeline_raises(
+    tmp_path: Path,
+) -> None:
+    """Native disposition: failed actual pipeline keeps protected marker live."""
+    async with native_pipeline(with_runtime=True, recordings_dir=tmp_path) as owner:
+        session = owner.session
+        assert _stop(owner).ok
+        open_file = Path.open
+
+        def fail_checkpoint(path, *args, **kwargs):
+            if ".native-pipeline.json" in path.name and args and args[0] == "w":
+                raise OSError("boom: synthetic checkpoint failure")
+            return open_file(path, *args, **kwargs)
+
+        with patch.object(Path, "open", new=fail_checkpoint):
+            completed, events = await _pipeline(owner)
+        assert not completed.payload["success"] and "boom" in completed.payload["error"]
+        assert session.active_marker_path.exists() and owner.post_processing_pending
+        assert owner.session is session and session._finalized
+        assert any(
+            e.name.value == "warning"
+            and "Post-processing incomplete" in e.payload.get("message", "")
+            for e in events
+        )

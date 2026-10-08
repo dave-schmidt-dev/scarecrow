@@ -18,6 +18,7 @@ import pytest
 
 from scarecrow.capture_executor import HeadlessCaptureExecutor
 from scarecrow.capture_preferences import CapturePreferencesStore
+from scarecrow.config import Config
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.runtime_protocol import RuntimeErrorCode
 from tests._native_runtime_support import command
@@ -339,7 +340,10 @@ def test_directory_sync_orders_ack_and_closes_fd(tmp_path, monkeypatch, fail_dir
     import os
 
     path = tmp_path / "prefs.json"
-    owner = HeadlessCaptureExecutor(preferences_store=CapturePreferencesStore(path))
+    owner = HeadlessCaptureExecutor(
+        cfg=Config(MIC_GAIN=1.0, SYS_GAIN=1.0, DEFAULT_RECORDINGS_DIR=tmp_path),
+        preferences_store=CapturePreferencesStore(path),
+    )
     runtime = RuntimeCoordinator(capture=owner)
     events, directory_fds = [], []
     real_sync, real_replace, real_close = os.fsync, os.replace, os.close
@@ -401,13 +405,11 @@ def test_directory_sync_orders_ack_and_closes_fd(tmp_path, monkeypatch, fail_dir
 
 
 def test_oversized_intent_preserves_owner_desired_and_applied_state(tmp_path):
-    from types import SimpleNamespace
-
     store = CapturePreferencesStore(tmp_path / "prefs.json")
     store.update({"mic_gain": "low"}, 0)
     original = store.path.read_bytes()
     owner = HeadlessCaptureExecutor(
-        cfg=SimpleNamespace(MIC_GAIN=0.5, SYS_GAIN=1.0),
+        cfg=Config(MIC_GAIN=0.5, SYS_GAIN=1.0, DEFAULT_RECORDINGS_DIR=tmp_path),
         preferences_store=store,
     )
     runtime = RuntimeCoordinator(capture=owner)

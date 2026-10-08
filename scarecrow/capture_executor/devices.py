@@ -168,6 +168,19 @@ class DeviceControlMixin:
                 opened_device_id, bool
             ):
                 active_device_id = opened_device_id
+        selected = next(
+            (item for item in devices if item["id"] == active_device_id), None
+        )
+        if selected is not None:
+            from scarecrow.devices.identity import _BT_KEYWORDS
+
+            name = selected["name"]
+            if any(keyword in name.lower() for keyword in _BT_KEYWORDS):
+                self._runtime_status(
+                    f"Possible Bluetooth input: {name}. "
+                    "Consider selecting the built-in microphone.",
+                    warning=True,
+                )
         return {"devices": devices, "active_device_id": active_device_id}
 
     def _input_device_entries(self) -> list[Mapping[str, object]]:

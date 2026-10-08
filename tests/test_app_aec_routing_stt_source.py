@@ -236,11 +236,14 @@ async def test_stt_mic_source_no_pending_flush_when_staying_on_raw() -> None:
 async def test_shutdown_context_stt_mic_source_is_aec_when_live() -> None:
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
         aec = _native_aec_observation(owner, stale=False)
+        batch = owner._batch
         with patch.object(
-            owner._batch, "flush_final", wraps=owner._batch.flush_final
+            owner._batch, "terminate", wraps=owner._batch.terminate
         ) as flush:
             owner.stop()
         assert flush.call_args.args[0] is aec
+        assert flush.call_count == 1 and flush.call_args.kwargs["flush"] is True
+        assert batch._impl._terminal_outcome.ok and aec._terminal_outcome.ok
         assert owner._aec_capture is None
 
 
@@ -248,9 +251,12 @@ async def test_shutdown_context_stt_mic_source_is_raw_when_aec_dead() -> None:
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
         _native_aec_observation(owner)
         raw = owner._audio_recorder
+        batch = owner._batch
         with patch.object(
-            owner._batch, "flush_final", wraps=owner._batch.flush_final
+            owner._batch, "terminate", wraps=owner._batch.terminate
         ) as flush:
             owner.stop()
         assert flush.call_args.args[0] is raw
+        assert flush.call_count == 1 and flush.call_args.kwargs["flush"] is True
+        assert batch._impl._terminal_outcome.ok and raw.is_durably_closed
         assert owner._audio_recorder is None

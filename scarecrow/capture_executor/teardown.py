@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import math
 import threading
 import time
@@ -10,6 +9,8 @@ from pathlib import Path
 
 from scarecrow.aec_capture import EchoCancelledCapture
 from scarecrow.aec_capture.components import AECTerminalError
+from scarecrow.batching import BatchCoordinator
+from scarecrow.recorder import AudioRecorder
 from scarecrow.sys_audio import SystemAudioCapture
 from scarecrow.system_audio_terminal import SystemAudioTerminalError
 
@@ -49,6 +50,8 @@ class TeardownMixin:
             self._runtime_status(f"Pause transcript drain failed: {error}", error=True)
 
     def _terminal_deadline(self) -> float:
+        if self._terminal_admitted_deadline is not None:
+            return self._terminal_admitted_deadline
         token = self.current_operation_token
         if token is None:
             return time.monotonic() + 4.0
@@ -62,7 +65,9 @@ class TeardownMixin:
         raw = self._audio_recorder
         if close_raw and raw is not None:
             try:
-                raw.stop()
+                raw.stop(deadline=self._terminal_deadline()) if isinstance(
+                    raw, AudioRecorder
+                ) else raw.stop()
                 if getattr(raw, "is_durably_closed", None) is False:
                     error.add_note("Independent raw archive remains incomplete")
             except Exception as secondary:
@@ -91,6 +96,14 @@ class TeardownMixin:
                     reason=str(error),
                 )
         self._sync_resource_projection(state="quarantined")
+        batch = self._batch
+        if isinstance(batch, BatchCoordinator):
+            from scarecrow.pending_batch import MARKER_NAME, write_pending_batch
+
+            write_pending_batch(
+                self._default_cfg().DEFAULT_RECORDINGS_DIR / MARKER_NAME,
+                batch.snapshot.active_count,
+            )
         self._runtime_status(f"Capture terminal close failed: {error}", error=True)
 
     def _join_pause_drain_locked(self, deadline: float | None = None) -> None:
@@ -120,7 +133,7 @@ class TeardownMixin:
                 raise error
         self._join_pause_drain_locked(deadline)
 
-    def _teardown_sources(self, deadline: float | None = None) -> None:
+    def _teardown_sources(self, deadline: float | None = None, *, retire=True) -> None:
         """Prove AEC termination before retiring its dependent far sink."""
         deadline = self._terminal_deadline() if deadline is None else deadline
         source = self._aec_capture
@@ -162,7 +175,7 @@ class TeardownMixin:
         stop = getattr(raw, "stop", None)
         if callable(stop):
             try:
-                stop()
+                stop(deadline=deadline) if isinstance(raw, AudioRecorder) else stop()
                 if getattr(raw, "is_durably_closed", None) is False:
                     raise RuntimeError("raw archive close is unproven")
             except Exception as error:
@@ -172,11 +185,17 @@ class TeardownMixin:
             boundary = getattr(self, "_system_boundary", None)
             if boundary is not None:
                 boundary.quiesce("terminal", deadline=deadline)
-            if self._far_sink_holder is not None:
-                self._far_sink_holder.target = None
         except Exception as error:
             self._retain_terminal_failure(error)
             raise
+        if retire:
+            self._retire_terminal_sources()
+
+    def _retire_terminal_sources(self) -> None:
+        """Clear proven sources only after the whole terminal effect commits."""
+        self._check_terminal_commit()
+        if self._far_sink_holder is not None:
+            self._far_sink_holder.target = None
         self._aec_capture = None
         self._sys_capture = None
         self._audio_recorder = None
@@ -237,114 +256,129 @@ class TeardownMixin:
             mover=lambda _old, _new: session.finalize_rename(),
         )
         if receipt.status not in ("renamed", "unchanged"):
-            log.warning("Rename handoff %s: %s", receipt.status, receipt.detail)
+            raise RuntimeError(f"Rename handoff {receipt.status}: {receipt.detail}")
+
+    def _terminate_batch(self, batch, mic, system, deadline, *, flush):
+        """Use the typed batch domain; retain the explicit legacy injected seam."""
+        self._check_terminal_commit()
+        if isinstance(batch, BatchCoordinator):
+            outcome = batch.terminate(
+                mic, system, deadline=deadline, flush=flush, include_ui=False
+            )
+            if not outcome.ok:
+                raise RuntimeError("batch terminal closure is unproven")
+        elif batch is not None:
+            if flush:
+                batch.flush_final(mic, system, include_ui=False)
+            else:
+                batch.set_ignore_results(True)
+            batch.shutdown(wait=True)
+        self._check_terminal_commit()
 
     def _stop_locked(
         self, session, batch, mic, system, elapsed: int, deadline=None
     ) -> object:
-        """Finish stop() with the capture operation lock held."""
-        self._teardown_sources(deadline)
-        flush_error: Exception | None = None
-        if batch is not None:
-            try:
-                batch.flush_final(mic, system, include_ui=False)
-            except Exception as exc:
-                flush_error = exc
-                log.exception("Final native transcript flush failed")
-                self._runtime_status(
-                    f"Final transcript flush failed: {exc}", warning=True
-                )
-            with contextlib.suppress(Exception):
-                batch.shutdown(wait=True)
-        transcriber = self._transcriber
-        if transcriber is not None:
-            with contextlib.suppress(Exception):
-                transcriber.shutdown()
+        """Commit session completion only after sources and batch prove closure."""
+        self._teardown_sources(deadline, retire=False)
+        self._terminate_batch(batch, mic, system, deadline, flush=True)
+        if self._transcriber is not None:
+            # Actual Transcriber owns no worker; preserve the legacy injected seam.
+            self._transcriber.shutdown()
+            self._check_terminal_commit()
         if session is not None:
-            with contextlib.suppress(Exception):
-                session.append_event(
-                    {
-                        "type": "session_metrics",
-                        "elapsed": elapsed,
-                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                        "word_count": self._word_count,
-                    }
-                )
-            with contextlib.suppress(Exception):
-                session.write_end_header()
-            with contextlib.suppress(Exception):
-                session.finalize()
-            with contextlib.suppress(Exception):
-                self._finalize_session_rename(session)
+            session.append_event(
+                {
+                    "type": "session_metrics",
+                    "elapsed": elapsed,
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "word_count": self._word_count,
+                }
+            )
+            for effect in (
+                session.write_end_header,
+                session.finalize,
+                lambda: self._finalize_session_rename(session),
+            ):
+                self._check_terminal_commit()
+                effect()
+                self._check_terminal_commit()
             binder = getattr(self, "live_turn_sink", None)
             if binder is not None:
                 binder.end()
-            # Keep the liveness marker until the owner of post-processing
-            # explicitly closes it.  This prevents cleanup/report tools from
-            # touching a session between phase 1 and summary/diarization.
-            with self._lock:
-                self._post_processing_pending = True
-        self._batch = None
-        self._poll_thread = None
-        self.commit_resources(
-            generation=self._capture_generation,
-            session_id=str(session.session_dir) if session is not None else "",
-            segment=self._segment,
-            state="closed",
-        )
-        self._runtime_status("Stopped")
-        if flush_error is not None:
-            raise RuntimeError("final transcript flush failed") from flush_error
-        return str(session.session_dir) if session is not None else None
+        result = str(session.session_dir) if session is not None else None
+        with self._terminal_condition:
+            self._check_terminal_commit()
+            self._retire_terminal_sources()
+            self._batch = self._poll_thread = None
+            self.commit_resources(
+                generation=self._capture_generation,
+                session_id=str(session.session_dir) if session is not None else "",
+                segment=self._segment,
+                state="closed",
+            )
+            if session is not None:
+                with self._lock:
+                    self._post_processing_pending = True
+            self._runtime_status("Stopped")
+            self._terminal_result, self._terminal_done = result, True
+        return result
 
     def _discard_impl(self) -> object:
-        """Perform the one permitted native discard close."""
+        """Prove closed capture and batch ownership before relocating a discard."""
         with self._lock:
-            batch = self._batch
-            session = self._session
+            batch, session = self._batch, self._session
+            mic, system = self._stt_source(), self._sys_capture
             self._recording = False
             self._stop_event.set()
         deadline = self._terminal_deadline()
         self._join_terminal_workers(deadline)
-        self._teardown_sources(deadline)
-        with self._lock:
-            self._discarded = True
-            self._recording = False
-            self._paused = False
+        self._teardown_sources(deadline, retire=False)
+        self._terminate_batch(batch, mic, system, deadline, flush=False)
         return self._discard_locked(batch, session)
 
     def _discard_locked(self, batch, session) -> object:
-        """Finish discard() with the capture operation lock held."""
-        if batch is not None:
-            with contextlib.suppress(Exception):
-                batch.set_ignore_results(True)
-            with contextlib.suppress(Exception):
-                batch.shutdown(wait=True)
+        """Relocation or marker failure remains a failed retained terminal effect."""
         if session is None:
             return None
         source = session.session_dir
         target = source.parent / ".discarded" / source.name
+        self._check_terminal_commit()
+        session.finalize()
+        self._check_terminal_commit()
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
+            self._check_terminal_commit()
             source.rename(target)
+            self._check_terminal_commit()
             (target / ".active").unlink(missing_ok=True)
-        except OSError:
+            self._check_terminal_commit()
+        except BaseException as error:
             if target.exists() and not source.exists():
-                with contextlib.suppress(OSError):
+                try:
                     target.rename(source)
-            with contextlib.suppress(Exception):
-                session.finalize()
-            target = source
-        self._session = session
-        with self._lock:
-            self._post_processing_pending = False
-        self._batch = None
-        self._poll_thread = None
-        self.commit_resources(
-            generation=self._capture_generation,
-            session_id=str(session.session_dir),
-            segment=self._segment,
-            state="closed",
-        )
-        self._runtime_status("Discarded")
-        return str(target)
+                except OSError as rollback_error:
+                    error.add_note(
+                        f"Discard relocation rollback failed: {rollback_error}"
+                    )
+            preserved = source if source.exists() else target
+            self._runtime_status(
+                f"Discard failed; recording directory: {preserved}: {error}", error=True
+            )
+            raise
+        result = str(target)
+        with self._terminal_condition:
+            self._check_terminal_commit()
+            self._retire_terminal_sources()
+            with self._lock:
+                self._discarded = True
+                self._paused = self._post_processing_pending = False
+            self._batch = self._poll_thread = None
+            self.commit_resources(
+                generation=self._capture_generation,
+                session_id=str(session.session_dir),
+                segment=self._segment,
+                state="closed",
+            )
+            self._runtime_status("Discarded")
+            self._terminal_result, self._terminal_done = result, True
+        return result

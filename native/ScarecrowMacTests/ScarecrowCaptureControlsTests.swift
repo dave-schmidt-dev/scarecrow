@@ -446,6 +446,58 @@ final class ScarecrowCaptureControlsTests: XCTestCase {
         XCTAssertEqual(bridge.calls.count, 4)
     }
 
+    func testINV3HeldRealStopResponseLeavesMainActorResponsiveAndFailureVisible() async throws {
+        let transport = CaptureOriginTransport()
+        let child = CaptureOriginChild()
+        let dependencies = ScarecrowBridgeLifecycleDependencies(
+            isExecutable: { _ in true }, endpointExists: { _ in true },
+            launch: { _, _, _ in child }, connect: { _ in transport },
+            sleep: { _ in await Task.yield() })
+        let client = ScarecrowBridgeClient(
+            socketPath: "/synthetic-unused.sock", bridgeCommand: ["synthetic"],
+            environment: [:], maximumRestarts: 0, heartbeatInterval: 3600,
+            ownerToken: "synthetic", dependencies: dependencies)
+        defer { client.disconnect(); transport.close() }
+        let connected = expectation(description: "actual client hello acknowledged")
+        client.onConnectionState = { if $0 == .connected { connected.fulfill() } }
+        await client.connect()
+        await fulfillment(of: [connected], timeout: 2)
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: client, microphonePermission: CaptureFakePermission())
+        model.connectionState = .connected
+        model.runtimeState = .recording
+        let written = expectation(description: "actual Stop frame written")
+        transport.onCommand = { if $0["command"] as? String == "stop" { written.fulfill() } }
+        let failed = expectation(description: "actual failed Stop waiter resumes")
+        var succeeded = false
+        model.command("stop", onFailure: { failed.fulfill() }, onSuccess: { succeeded = true })
+        await fulfillment(of: [written], timeout: 2)
+        let stop = try XCTUnwrap(transport.commands.first)
+        let requestID = try XCTUnwrap(stop["request_id"] as? String)
+        XCTAssertEqual(transport.commands.count, 1)
+        let progressed = expectation(description: "MainActor advances while Stop response held")
+        Task { @MainActor in
+            model.telemetry.update(micLevel: 0.7, systemLevel: 0.2, elapsed: nil, wordCount: nil)
+            progressed.fulfill()
+        }
+        await fulfillment(of: [progressed], timeout: 0.5)
+        XCTAssertEqual(model.micLevel, 0.7)
+        XCTAssertEqual(model.runtimeState, .recording)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(succeeded)
+        // Release only the external response boundary. Real reader/parser/awaiter
+        // and VM command completion must expose the Python proof's failure shape.
+        transport.deliver(try encode([
+            "protocol": "scarecrow.native.bridge", "version": 1,
+            "type": "response", "command": "stop", "request_id": requestID,
+            "ok": false, "state": "error", "payload": [:],
+            "error_code": "capture_failure", "error": "synthetic INV3 source close failure"]))
+        await fulfillment(of: [failed], timeout: 2)
+        XCTAssertFalse(succeeded)
+        XCTAssertEqual(model.errorMessage, "synthetic INV3 source close failure")
+        XCTAssertEqual(transport.commands.count, 1)
+    }
+
     func testUnmatchedRealClientFrameCannotPoisonFreshAcknowledgedRead() async throws {
         let bridge = CaptureFakeBridge()
         let model = CaptureFakeBridge.model(bridge)
@@ -637,6 +689,7 @@ private final class CaptureOriginTransport: ScarecrowBridgeTransport {
     private var sentHello = false
     private var closed = false
     private var heldRead: CheckedContinuation<Data?, Never>?
+    private var queuedFrames: [Data] = []
     func write(_ data: Data) throws {
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         if object["type"] as? String == "command" { commands.append(object); onCommand?(object) }
@@ -647,7 +700,16 @@ private final class CaptureOriginTransport: ScarecrowBridgeTransport {
             sentHello = true
             return Data(#"{"protocol":"scarecrow.native.bridge","version":1,"type":"hello_ack","owner_token":"synthetic","capabilities":["capture_snapshot","capture_preferences_update"]}"#.utf8)
         }
+        if !queuedFrames.isEmpty { return queuedFrames.removeFirst() }
         return await withCheckedContinuation { heldRead = $0 }
+    }
+    func deliver(_ frame: Data) {
+        if let read = heldRead {
+            heldRead = nil
+            read.resume(returning: frame)
+        } else {
+            queuedFrames.append(frame)
+        }
     }
     func close() {
         closed = true

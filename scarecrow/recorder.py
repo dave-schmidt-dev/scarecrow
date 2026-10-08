@@ -16,6 +16,7 @@ import numpy as np
 from scarecrow import config
 from scarecrow.audio_util import ChunkBuffer
 from scarecrow.config import Config
+from scarecrow.recorder_stream import RecorderStreamClosure
 from scarecrow.source_clock_feed import PassiveSourceClock
 
 if TYPE_CHECKING:
@@ -33,7 +34,7 @@ def _is_soundfile_write_error(exc: Exception) -> bool:
     return isinstance(soundfile_error, type) and isinstance(exc, soundfile_error)
 
 
-class AudioRecorder:
+class AudioRecorder(RecorderStreamClosure):
     """Records audio from microphone to WAV file.
 
     Also maintains an in-memory buffer of audio for VAD-based batch
@@ -58,6 +59,7 @@ class AudioRecorder:
         self._device_id = device
 
         self._stream: sd.InputStream | None = None
+        self._stream_error: Exception | None = None
         self._sound_file: sf.SoundFile | None = None
 
         self._recording = False
@@ -321,6 +323,7 @@ class AudioRecorder:
         import sounddevice as sd
         import soundfile as sf
 
+        self._check_stream_failure()
         if self._recording:
             return
 
@@ -416,11 +419,7 @@ class AudioRecorder:
             # INV-4: failed start() must not leak the SoundFile fd or writer thread.
             with self._lock:
                 self._recording = False
-            if self._stream is not None:
-                with contextlib.suppress(Exception):
-                    self._stream.stop()
-                    self._stream.close()
-                self._stream = None
+            self._close_stream()
             # Signal the writer to drain + close the SoundFile it owns, then join it.
             if self._writer_thread is not None:
                 self._bounded_writer_shutdown()
@@ -549,7 +548,7 @@ class AudioRecorder:
         if self._stream is not None:
             self._stream.start()
 
-    def _bounded_writer_shutdown(self) -> None:
+    def _bounded_writer_shutdown(self, deadline: float | None = None) -> None:
         """Request a bounded shutdown; drain later if the queue stays full."""
         if self._writer_thread is None:
             return
@@ -563,11 +562,13 @@ class AudioRecorder:
             with contextlib.suppress(queue.Full):
                 self._write_queue.put_nowait(None)
 
-        self._writer_thread.join(timeout=self._writer_join_timeout)
+        remaining = self._writer_join_timeout
+        if deadline is not None:
+            remaining = max(0.0, min(remaining, deadline - time.monotonic()))
+        self._writer_thread.join(timeout=remaining)
         if self._writer_thread.is_alive():
             # Writer still draining — do NOT touch the SoundFile (INV-2).
-            # Leave the .incomplete marker so downstream refuses the partial
-            # WAV (INV-1).
+            # The incomplete marker protects downstream reads (INV-1).
             self._disk_write_failed = True
             self._last_warning = "Recording did not close cleanly — disk too slow"
             logging.getLogger(__name__).error(
@@ -580,21 +581,15 @@ class AudioRecorder:
         if self._writer_crashed:
             self._disk_write_failed = True
 
-    def stop(self) -> Path:
+    def stop(self, *, deadline: float | None = None) -> Path:
         with self._lock:
             self._recording = False
 
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                logging.getLogger(__name__).exception("Error closing audio stream")
-            self._stream = None
-
+        error = self._close_stream()
         if self._writer_thread is not None:
-            self._bounded_writer_shutdown()
-
+            self._bounded_writer_shutdown(deadline)
+        if error is not None:
+            raise error
         return self._output_path
 
     @property
@@ -737,11 +732,10 @@ class AudioRecorder:
         """
         import sounddevice as sd
 
-        if self._stream is not None:
-            with contextlib.suppress(Exception):
-                self._stream.stop()
-                self._stream.close()
-            self._stream = None
+        self._check_stream_failure()
+        error = self._close_stream()
+        if error is not None:
+            raise error
 
         stream = sd.InputStream(
             samplerate=self._sample_rate,

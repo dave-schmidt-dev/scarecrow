@@ -159,7 +159,7 @@ async def test_independent_system_boundary_lock_timeout_retains_owner_and_one_bu
             with (
                 patch.object(system, "stop", wraps=system.stop) as source_stop,
                 patch.object(boundary, "quiesce", wraps=boundary.quiesce) as quiesce,
-                patch.object(batch, "flush_final", wraps=batch.flush_final) as flush,
+                patch.object(batch, "terminate", wraps=batch.terminate) as flush,
                 patch.object(session, "finalize", wraps=session.finalize) as finalize,
                 patch.object(
                     owner, "_runtime_status", wraps=owner._runtime_status
@@ -287,7 +287,7 @@ async def test_actual_system_archive_failure_keeps_boundary_holder_graph_and_ses
             patch.object(file, "write", side_effect=write_effect)
             if failure == "write"
             else contextlib.nullcontext(),
-            patch.object(batch, "flush_final", wraps=batch.flush_final) as flush,
+            patch.object(batch, "terminate", wraps=batch.terminate) as flush,
             patch.object(session, "finalize", wraps=session.finalize) as finalize,
             patch.object(
                 owner, "_runtime_status", wraps=owner._runtime_status
@@ -351,7 +351,7 @@ async def test_healthy_owner_stops_aec_system_raw_then_boundary_before_tail_drai
                 boundary, "quiesce", side_effect=effect("boundary", boundary.quiesce)
             ) as quiesce,
             patch.object(
-                batch, "flush_final", side_effect=effect("flush", batch.flush_final)
+                batch, "terminate", side_effect=effect("flush", batch.terminate)
             ),
         ):
             owner.stop()
@@ -436,31 +436,47 @@ async def test_non_cancelled_raw_close_cannot_advance_boundary_after_owner_deadl
     async with native_pipeline(sys_audio=True) as owner:
         system, holder, session, batch = handles(owner)
         boundary, events = bind_boundary(owner)
+        raw = owner.audio_recorder
+        file, writer = raw._sound_file, raw._writer_thread
         entered, release = threading.Event(), threading.Event()
-        actual = owner.audio_recorder._sound_file.close
+        actual = file.close
 
         def close():
             entered.set()
-            assert release.wait(1.0)
+            assert release.wait(2.0)
             actual()
 
-        absolute = deadline(owner, 0.08)
+        deadline(owner, 0.08)
         token = owner.current_operation_token
-        with patch.object(owner.audio_recorder._sound_file, "close", side_effect=close):
+        with patch.object(file, "close", side_effect=close):
             stop, errors = run_thread(
                 lambda: (owner.bind_operation(token), owner.stop())
             )
-            assert entered.wait(1.0)
-            wait_for(lambda: time.monotonic() > absolute)
-            assert stop.is_alive()  # Raw file closure is explicitly noncancellable.
-            release.set()
-            stop.join(1.0)
-        assert not stop.is_alive()
-        assert len(errors) == 1 and isinstance(errors[0], TimeoutError)
-        assert system.terminal_outcome.ok and owner.audio_recorder.is_durably_closed
+            try:
+                assert entered.wait(1.0)
+                stop.join(1.0)
+                assert not stop.is_alive()
+                assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+                assert str(errors[0]) == "raw archive close is unproven"
+                assert owner._terminal_error is errors[0]
+                assert writer.is_alive() and not file.closed
+                assert raw._sound_file is file and raw._writer_thread is writer
+                assert not raw.is_durably_closed
+                assert raw._incomplete_marker_path.exists()
+                assert system.terminal_outcome.ok
+                retained(owner, system, holder, session, batch, boundary, 0)
+                assert boundary.known and not events
+                replay(owner, errors[0])
+                assert writer.is_alive() and not file.closed
+            finally:
+                release.set()
+                stop.join(1.0)
+                writer.join(1.0)
+        assert not stop.is_alive() and not writer.is_alive()
+        assert file.closed and raw.is_durably_closed
         retained(owner, system, holder, session, batch, boundary, 0)
-        assert boundary.known and not events
         replay(owner, errors[0])
+        assert boundary.known and not events
         cleanup(owner, system, batch)
 
 
@@ -484,3 +500,75 @@ async def test_standalone_publication_failure_retains_prior_boundary_state():
         )
         assert boundary._events is pending and len(pending) == 1
         owner.stop()
+
+
+@pytest.mark.parametrize("effect", ["rename", "unlink"])
+async def test_actual_discard_filesystem_failure_retains_graph_and_marker(effect):
+    from pathlib import Path
+
+    async with native_pipeline(sys_audio=True) as owner:
+        session, batch, raw = owner.session, owner._batch, owner.audio_recorder
+        original = session.session_dir
+        target = original.parent / ".discarded" / original.name
+        actual = getattr(Path, effect)
+        primary = OSError(f"synthetic discard {effect} failure")
+
+        def filesystem(path, *args, **kwargs):
+            if (effect == "rename" and path == original) or (
+                effect == "unlink" and path == target / ".active"
+            ):
+                raise primary
+            return actual(path, *args, **kwargs)
+
+        with patch.object(Path, effect, filesystem):
+            with pytest.raises(OSError) as caught:
+                owner.discard()
+            assert caught.value is primary
+        assert original.exists() and session.active_marker_path.exists()
+        assert not target.exists() and owner._batch is batch
+        assert owner.audio_recorder is raw and raw.is_durably_closed
+        assert not owner._discarded and not owner.post_processing_pending
+        assert owner.resource_snapshot.state.value == "quarantined"
+        replay(owner, primary)
+
+
+async def test_actual_postprocessing_marker_failure_prohibits_completion():
+    from pathlib import Path
+
+    async with native_pipeline(sys_audio=True) as owner:
+        owner.stop()
+        session = owner.session
+        marker, unlink = session.active_marker_path, Path.unlink
+
+        def denied(path, *args, **kwargs):
+            if path == marker:
+                raise OSError("synthetic marker permission failure")
+            return unlink(path, *args, **kwargs)
+
+        with (
+            patch.object(Path, "unlink", denied),
+            pytest.raises(RuntimeError, match="marker release is unproven") as first,
+        ):
+            owner.complete_postprocessing()
+        assert marker.exists() and owner.post_processing_pending
+        assert owner.resource_snapshot.state.value == "quarantined"
+        replay(owner, first.value)
+        with pytest.raises(RuntimeError) as repeated:
+            owner.complete_postprocessing()
+        assert repeated.value is first.value
+
+
+async def test_healthy_typed_discard_closes_once_then_moves_and_releases_marker():
+    async with native_pipeline(sys_audio=True) as owner:
+        session, batch = owner.session, owner._batch
+        original = session.session_dir
+        with patch.object(batch, "terminate", wraps=batch.terminate) as terminal:
+            result = owner.discard()
+            assert owner.discard() == owner.stop() == result
+            assert terminal.call_count == 1
+            assert terminal.call_args.kwargs["flush"] is False
+            assert batch._impl._terminal_outcome.ok
+        assert not original.exists()
+        from pathlib import Path
+
+        assert Path(result).exists() and not (Path(result) / ".active").exists()

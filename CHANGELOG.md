@@ -44,9 +44,11 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   still required before purge.
 
 ### Fixed
+- Native transcript persistence retains divider throttling and FIFO duplicate suppression; resumed sessions reset divider timing, recorder warnings surface once, and observed input names provide a nonblocking possible-Bluetooth advisory.
 - Preserve buffered fallback speech when native microphone transcription switches from raw audio to ready AEC.
 - Restore native hotplug/recovery and mute/resume warmup behavior; retain failed-close evidence and show bounded rotation waits for unfinished transcription.
-- Native Stop/discard retains failed capture resources and recovery markers, rejects explicit archive-close failure, and closes AEC before retiring its far sink or draining the final transcript tail.
+- Native Stop and Discard require durable source and batch closure, Session finalization, rename and marker operations; failures retain the primary error, exact capture graph and recovery markers instead of reporting success. AEC closes before its far sink retires or the final transcript tail drains.
+- Native INV-3 responsiveness is qualified through synthetic software boundaries: actual lifecycle/bridge handling stays responsive during held teardown, and the actual Swift client leaves MainActor responsive during a held response. Physical hardware responsiveness remains unqualified.
 - System-audio shutdown proves pending opens, ingestion, writer termination and archive closure within one deadline; failed proof retains resources and incomplete markers without retrying or promoting late completion to success.
 - Failed partial mic+tap construction retains its acquired IDs and original setup/cleanup errors instead of silently forgetting unresolved resources.
 - Mic+tap destruction propagates CoreAudio failures and retains unresolved handle ownership; a failed aggregate close prevents dependent tap destruction.

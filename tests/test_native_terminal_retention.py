@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -74,7 +75,7 @@ async def test_actual_owner_source_close_failure_retains_graph_and_replays(actio
         with (
             patch.object(stream, "close", side_effect=fail_after_actual_close),
             patch.object(system, "stop", wraps=system.stop) as system_stop,
-            patch.object(batch, "flush_final", wraps=batch.flush_final) as flush,
+            patch.object(batch, "terminate", wraps=batch.terminate) as flush,
             patch.object(session, "finalize", wraps=session.finalize) as finalize,
             patch.object(
                 session, "write_end_header", wraps=session.write_end_header
@@ -179,7 +180,7 @@ async def test_actual_archive_close_false_blocks_owner_finalization(archive):
 
         with (
             patch.object(sound_file, "close", side_effect=failed_close),
-            patch.object(batch, "flush_final", wraps=batch.flush_final) as flush,
+            patch.object(batch, "terminate", wraps=batch.terminate) as flush,
             patch.object(session, "finalize", wraps=session.finalize) as finalize,
             pytest.raises(
                 RuntimeError, match=f"{archive} archive close is unproven"
@@ -231,7 +232,7 @@ async def test_dependent_boundary_failure_retains_owner_graph_after_source_proof
             patch.object(source, "stop", wraps=source.stop) as stop_source,
             patch.object(system, "stop", wraps=system.stop) as stop_system,
             patch.object(raw, "stop", wraps=raw.stop) as stop_raw,
-            patch.object(batch, "flush_final", wraps=batch.flush_final) as flush,
+            patch.object(batch, "terminate", wraps=batch.terminate) as flush,
             patch.object(session, "finalize", wraps=session.finalize) as finalize,
             patch.object(
                 session, "write_end_header", wraps=session.write_end_header
@@ -315,7 +316,7 @@ async def test_blocked_actual_dsp_retains_strict_boundary_and_shared_deadline():
         try:
             with (
                 patch.object(boundary, "quiesce", wraps=boundary.quiesce) as quiesce,
-                patch.object(batch, "flush_final", wraps=batch.flush_final) as flush,
+                patch.object(batch, "terminate", wraps=batch.terminate) as flush,
                 pytest.raises(AECTerminalError) as failure,
             ):
                 owner.stop()
@@ -345,7 +346,7 @@ async def test_healthy_source_quiesces_before_actual_final_tail_flush():
         batch = owner._batch
         inject_mic_burst(owner, amplitude=2400, loud_chunks=5, silent_chunks=0)
         assert source.buffer_seconds > 0
-        flush = batch.flush_final
+        flush = batch.terminate
         observations = []
 
         def observed(mic, sys_cap, **kwargs):
@@ -354,7 +355,7 @@ async def test_healthy_source_quiesces_before_actual_final_tail_flush():
             assert source.buffer_seconds > 0
             return flush(mic, sys_cap, **kwargs)
 
-        with patch.object(batch, "flush_final", side_effect=observed):
+        with patch.object(batch, "terminate", side_effect=observed):
             owner.stop()
         assert len(observations) == 1 and observations[0][:2] == (source, system)
         assert source.buffer_seconds == 0 and system.is_durably_closed
@@ -474,3 +475,270 @@ async def test_poll_and_pause_join_share_one_absolute_budget():
                 source.stop()
                 cleanup_synthetic(owner, source, system, raw, batch)
                 owner.release_operation(token.operation_id)
+
+
+@pytest.mark.parametrize("failure_kind", ["blocked", "future-error"])
+async def test_actual_batch_terminal_failure_retains_executor_and_fences_late_text(
+    failure_kind,
+):
+    from scarecrow.batching import BatchTerminalError
+    from scarecrow.transcriber import client
+
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        batch, session = owner._batch, owner.session
+        source, system, raw = owner.aec_capture, owner.sys_capture, owner.audio_recorder
+        entered, release = threading.Event(), threading.Event()
+        rpc = client.stt_pcm
+        primary = KeyboardInterrupt("synthetic neural future failure")
+        owner._on_batch_transcript("prior committed words", 3, session=session)
+        session.force_flush()
+
+        def neural(*args, **kwargs):
+            entered.set()
+            if failure_kind == "future-error":
+                raise primary
+            assert release.wait(2.0)
+            return rpc(*args, **kwargs)
+
+        with patch.object(client, "stt_pcm", side_effect=neural):
+            assert batch.submit("mic", np.full(16000, 0.2, np.float32), 7)
+            assert entered.wait(1.0)
+            future = batch.snapshot.pending_futures[0]
+            executor = batch._impl._jobs.executor
+            first = owner._runtime.dispatch_capture_operation(
+                OperationKind.STOP,
+                lambda _token: owner.stop(),
+                operation_id=f"batch-{failure_kind}",
+                deadline=0.15,
+            )
+            try:
+                assert not first.wait(1.0).ok
+                from tests.native_pipeline_harness import _bounded_wait
+
+                _bounded_wait(
+                    lambda: owner.resource_snapshot.state.value == "quarantined",
+                    "terminal worker retention before observing its proof",
+                )
+                error = owner._terminal_error
+                assert isinstance(error, BatchTerminalError)
+                assert error.outcome.resources.executor is executor
+                assert future in error.outcome.resources.futures
+                assert owner._batch is batch and owner.session is session
+                assert owner.aec_capture is source and owner.sys_capture is system
+                assert owner.audio_recorder is raw and raw.is_durably_closed
+                assert session.active_marker_path.exists()
+                assert not owner.post_processing_pending
+                assert owner.resource_snapshot.state.value == "quarantined"
+                if failure_kind == "blocked":
+                    assert not future.done() and not error.outcome.executor_terminated
+                else:
+                    assert primary in error.outcome.errors and future.done()
+                for operation in (owner.stop, owner.discard):
+                    with pytest.raises(BatchTerminalError) as replayed:
+                        operation()
+                    assert replayed.value is error
+                release.set()
+                try:
+                    future.result(timeout=1.0)
+                except KeyboardInterrupt as caught:
+                    assert caught is primary
+                executor.shutdown(wait=True)
+                owner._on_batch_transcript("late forbidden words", 9, session=session)
+                session.force_flush()
+                persisted = session.transcript_path.read_text()
+                assert "late forbidden words" not in persisted
+                assert "prior committed words" in persisted and owner.word_count == 3
+                assert batch._impl._jobs.executor is executor
+                with pytest.raises(BatchTerminalError) as guarded:
+                    batch.submit("mic", np.ones(16000, np.float32), 9)
+                assert guarded.value is error
+            finally:
+                release.set()
+                executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("effect", ["write_end_header", "finalize", "finalize_rename"])
+async def test_actual_session_finalization_error_is_cached_and_retains_marker(effect):
+    async with native_pipeline(sys_audio=True) as owner:
+        batch, session = owner._batch, owner.session
+        source, raw = owner.aec_capture, owner.audio_recorder
+        primary = OSError(f"synthetic {effect} failure")
+        with patch.object(session, effect, side_effect=primary) as failed:
+            with pytest.raises(OSError) as caught:
+                owner.stop()
+            assert caught.value is primary
+            assert owner._batch is batch and owner.aec_capture is source
+            assert owner.audio_recorder is raw and raw.is_durably_closed
+            assert (
+                session.active_marker_path.exists()
+                and not owner.post_processing_pending
+            )
+            assert owner.resource_snapshot.state.value == "quarantined"
+            with pytest.raises(OSError) as replayed:
+                owner.discard()
+            assert replayed.value is primary and failed.call_count == 1
+
+
+async def test_healthy_typed_stop_is_exactly_once_and_does_not_expire_on_replay():
+    async with native_pipeline(sys_audio=True) as owner:
+        batch, session = owner._batch, owner.session
+        with patch.object(batch, "terminate", wraps=batch.terminate) as terminal:
+            result = owner.stop()
+            assert owner.stop() == owner.discard() == result
+            assert terminal.call_count == 1
+            assert terminal.call_args.kwargs["flush"] is True
+            assert batch._impl._terminal_outcome.ok
+            assert owner.post_processing_pending and session.active_marker_path.exists()
+            owner.complete_postprocessing()
+            assert not session.active_marker_path.exists()
+
+
+async def test_actual_discard_closes_session_before_relocation_and_replays_once():
+    async with native_pipeline(sys_audio=True) as owner:
+        session, batch = owner.session, owner._batch
+        source, handle = session.session_dir, session._transcript_file
+        target = source.parent / ".discarded" / source.name
+        rename = Path.rename
+        observations = []
+
+        def relocate(path, destination):
+            if path == source:
+                observations.append(handle.closed)
+                assert handle.closed and session._transcript_file is None
+                assert session.active_marker_path.exists()
+                assert owner.resource_snapshot.state.value != "closed"
+            return rename(path, destination)
+
+        with (
+            patch.object(handle, "close", wraps=handle.close) as close,
+            patch.object(Path, "rename", autospec=True, side_effect=relocate),
+            patch.object(batch, "terminate", wraps=batch.terminate) as terminate,
+        ):
+            assert owner.discard() == str(target)
+            assert owner.stop() == owner.discard() == str(target)
+            assert close.call_count == terminate.call_count == 1
+            assert terminate.call_args.kwargs["flush"] is False
+        assert observations == [True] and not source.exists()
+        assert target.exists() and not (target / ".active").exists()
+        assert owner.resource_snapshot.state.value == "closed"
+
+
+@pytest.mark.parametrize("failure", ["close", "relocation", "rollback"])
+async def test_actual_discard_failure_retains_session_and_primary_once(failure):
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        session, batch = owner.session, owner._batch
+        aec, raw = owner.aec_capture, owner.audio_recorder
+        source, handle = session.session_dir, session._transcript_file
+        target = source.parent / ".discarded" / source.name
+        primary = OSError(f"synthetic discard {failure} failure")
+        rename, unlink = Path.rename, Path.unlink
+        close_count = []
+
+        def close():
+            close_count.append(True)
+            if failure == "close":
+                raise primary
+            original_close()
+
+        def relocate(path, destination):
+            if path == source and failure == "relocation":
+                assert handle.closed
+                raise primary
+            if path == target and failure == "rollback":
+                raise OSError("synthetic rollback failure")
+            return rename(path, destination)
+
+        def remove(path, *args, **kwargs):
+            if path == target / ".active" and failure == "rollback":
+                assert handle.closed
+                raise primary
+            return unlink(path, *args, **kwargs)
+
+        original_close = handle.close
+        with (
+            patch.object(handle, "close", side_effect=close),
+            patch.object(Path, "rename", autospec=True, side_effect=relocate),
+            patch.object(Path, "unlink", autospec=True, side_effect=remove),
+        ):
+            with pytest.raises(OSError) as caught:
+                owner.discard()
+            assert caught.value is primary and owner._terminal_error is primary
+            for operation in (owner.discard, owner.stop):
+                with pytest.raises(OSError) as replayed:
+                    operation()
+                assert replayed.value is primary
+            assert close_count == [True]
+            assert owner.session is session and owner._batch is batch
+            assert owner.aec_capture is aec and owner.audio_recorder is raw
+            assert raw.is_durably_closed and not owner.post_processing_pending
+            assert owner.resource_snapshot.state.value == "quarantined"
+            preserved = target if failure == "rollback" else source
+            assert preserved.exists() and (preserved / ".active").exists()
+            assert target.exists() == (failure == "rollback")
+            before = session.transcript_path.read_text() if source.exists() else None
+            words = owner.word_count
+            owner._on_batch_transcript(
+                "forbidden late discard text", 8, session=session
+            )
+            assert owner.word_count == words
+            if before is not None:
+                assert session.transcript_path.read_text() == before
+            events = owner._runtime.drain_events()
+            messages = [event.payload.get("message", "") for event in events]
+            assert "Discarded" not in messages
+            if failure != "close":
+                assert any(str(preserved) in message for message in messages)
+            if failure == "rollback":
+                assert any("rollback failed" in note for note in primary.__notes__)
+        if not handle.closed:
+            handle.close()
+
+
+@pytest.mark.parametrize("action", ["stop", "discard"])
+async def test_concurrent_timeout_freezes_failure_before_opaque_close_returns(action):
+    from tests.native_pipeline_harness import _bounded_wait
+
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        session, batch = owner.session, owner._batch
+        source, raw = owner.aec_capture, owner.audio_recorder
+        entered, release = threading.Event(), threading.Event()
+        close = session._transcript_file.close
+
+        def opaque_close():
+            entered.set()
+            assert release.wait(2.0)
+            close()
+
+        with patch.object(session._transcript_file, "close", side_effect=opaque_close):
+            first = owner._runtime.dispatch_capture_operation(
+                OperationKind.STOP if action == "stop" else OperationKind.DISCARD,
+                lambda _token: getattr(owner, action)(),
+                operation_id="opaque-session-finalize",
+                deadline=0.15,
+            )
+            assert entered.wait(1.0)
+            try:
+                with pytest.raises(TimeoutError) as waiter:
+                    owner.stop()
+                assert not first.wait(1.0).ok
+                primary = waiter.value
+                assert owner._terminal_error is primary
+                release.set()
+                _bounded_wait(
+                    lambda: owner._terminal_done, "opaque terminal worker exit"
+                )
+                assert owner._terminal_error is primary
+                assert owner._batch is batch and owner.aec_capture is source
+                assert owner.audio_recorder is raw and raw.is_durably_closed
+                assert session.active_marker_path.exists()
+                assert not owner.post_processing_pending
+                assert owner.resource_snapshot.state.value == "quarantined"
+                with pytest.raises(TimeoutError) as replayed:
+                    owner.discard()
+                assert replayed.value is primary
+                assert not any(
+                    event.payload.get("message") == "Stopped"
+                    for event in owner._runtime.drain_events()
+                )
+            finally:
+                release.set()

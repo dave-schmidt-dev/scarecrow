@@ -1,410 +1,514 @@
-"""Unit tests for scarecrow.shutdown, in isolation.
-
-No Textual App involved — every step function is exercised directly against
-a ``shutdown.ShutdownContext`` built from fakes (mirroring how
-tests/test_capture.py and tests/test_devices.py fake recorders/sessions for
-their free-function modules). ``batch``/``session``/``transcriber`` are
-``MagicMock``s; ``show_error``/``record_transcript`` are plain
-list-appending callables so assertions can inspect exactly what surfaced.
-See ``scarecrow/shutdown.py``'s module docstring for the app.py
-``_cleanup_*`` methods each function replaces.
-"""
+"""Original shutdown oracles through actual native sources, batch and Session."""
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+import ast
+import threading
+import time
+from unittest.mock import patch
 
+import numpy as np
 import pytest
 
-from scarecrow import shutdown
-
-# ---------------------------------------------------------------------------
-# ShutdownContext construction helper
-# ---------------------------------------------------------------------------
-
-
-def _ctx_defaults(overrides: dict) -> dict:
-    base = dict(
-        batch=MagicMock(),
-        transcriber=None,
-        session=None,
-        audio_recorder=None,
-        sys_capture=None,
-        stt_mic_source=None,
-        tick_timer=None,
-        batch_timer=None,
-        elapsed=0,
-        word_count=0,
-        include_ui=False,
-        show_error=lambda _msg: None,
-        record_transcript=lambda *a, **kw: None,
-    )
-    base.update(overrides)
-    return base
-
-
-def _ctx(**overrides) -> shutdown.ShutdownContext:
-    """Build a ShutdownContext for tests that don't need to inspect what
-    show_error/record_transcript were called with — use _ctx_with_captures
-    for those."""
-    return shutdown.ShutdownContext(**_ctx_defaults(overrides))
-
-
-def _ctx_with_captures(**overrides):
-    """Like _ctx but returns (ctx, show_error_calls, record_transcript_calls)
-    so callers can assert on exactly what was surfaced."""
-    show_error_calls: list[str] = []
-    record_transcript_calls: list[tuple] = []
-    merged = {
-        "show_error": lambda msg: show_error_calls.append(msg),
-        "record_transcript": lambda *a, **kw: record_transcript_calls.append((a, kw)),
-        **overrides,
-    }
-    ctx = shutdown.ShutdownContext(**_ctx_defaults(merged))
-    return ctx, show_error_calls, record_transcript_calls
-
-
-def test_shutdown_context_missing_field_raises_loudly() -> None:
-    """PM-5: a construction call missing a required field must fail loudly
-    (TypeError), never silently default. ShutdownContext deliberately
-    defines no field defaults."""
-    with pytest.raises(TypeError):
-        shutdown.ShutdownContext(batch=MagicMock())  # type: ignore[call-arg]
-
-
-# ---------------------------------------------------------------------------
-# pause_timers()
-# ---------------------------------------------------------------------------
-
-
-def test_pause_timers_pauses_both_present_timers() -> None:
-    tick_timer = MagicMock()
-    batch_timer = MagicMock()
-    ctx = _ctx(tick_timer=tick_timer, batch_timer=batch_timer)
-
-    shutdown.pause_timers(ctx)
-
-    tick_timer.pause.assert_called_once()
-    batch_timer.pause.assert_called_once()
-
-
-def test_pause_timers_tolerates_absent_timers() -> None:
-    """app.py origin used hasattr() guards for timers not yet created
-    (pre-on_mount construction); the None-supplying getattr() at the
-    call-site collapses to the same no-op here. Must not raise."""
-    ctx = _ctx(tick_timer=None, batch_timer=None)
-
-    shutdown.pause_timers(ctx)  # must not raise
-
-
-# ---------------------------------------------------------------------------
-# stop_recorder()
-# ---------------------------------------------------------------------------
-
-
-def test_stop_recorder_stops_mic_and_aggregate_writer() -> None:
-    mic = MagicMock()
-    sys_cap = MagicMock()
-    shutdown.stop_recorder(_ctx(audio_recorder=mic, sys_capture=sys_cap))
-    mic.stop.assert_called_once()
-    sys_cap.stop.assert_called_once()
-
-
-def test_stop_recorder_surfaces_mic_stop_failure_when_include_ui() -> None:
-    """INV-6: a failed mic .stop() must be logged AND surfaced via
-    show_error when include_ui is True."""
-    mic = MagicMock()
-    mic.stop.side_effect = RuntimeError("PortAudio closed")
-    ctx, show_error_calls, _ = _ctx_with_captures(audio_recorder=mic, include_ui=True)
-
-    shutdown.stop_recorder(ctx)
-
-    assert len(show_error_calls) == 1
-    assert "PortAudio closed" in show_error_calls[0]
-
-
-def test_stop_recorder_mic_stop_failure_not_surfaced_without_include_ui() -> None:
-    """Without include_ui, the failure is logged but must not call show_error
-    (mirrors every other include_ui-gated step)."""
-    mic = MagicMock()
-    mic.stop.side_effect = RuntimeError("PortAudio closed")
-    ctx, show_error_calls, _ = _ctx_with_captures(audio_recorder=mic, include_ui=False)
-
-    shutdown.stop_recorder(ctx)  # must not raise
-
-    assert show_error_calls == []
-
-
-def test_stop_recorder_sys_stop_failure_is_swallowed_not_surfaced() -> None:
-    """Sys-capture stop failures are logged only — never routed through
-    show_error, matching the app.py original (asymmetric with the mic
-    branch, which does surface)."""
-    sys_cap = MagicMock()
-    sys_cap.stop.side_effect = RuntimeError("sys tap gone")
-    ctx, show_error_calls, _ = _ctx_with_captures(sys_capture=sys_cap, include_ui=True)
-
-    shutdown.stop_recorder(ctx)  # must not raise
-
-    assert show_error_calls == []
-
-
-# ---------------------------------------------------------------------------
-# flush_audio()
-# ---------------------------------------------------------------------------
-
-
-def test_flush_audio_sets_ignore_results_before_waiting() -> None:
-    """Shutdown delegates fencing, waiting, and final flush atomically."""
-    call_order: list[str] = []
-    batch = MagicMock()
-    batch.shutdown_flush.side_effect = lambda mic, sys_cap, include_ui: (
-        call_order.append("shutdown_flush") or True
-    )
-    ctx = _ctx(batch=batch)
-
-    shutdown.flush_audio(ctx)
-
-    assert call_order == ["shutdown_flush"]
-    batch.shutdown_flush.assert_called_once_with(
-        ctx.stt_mic_source, ctx.sys_capture, include_ui=ctx.include_ui
-    )
-
-
-def test_flush_audio_replays_captured_transcripts_and_flushes_final() -> None:
-    batch = MagicMock()
-    ctx, _, record_calls = _ctx_with_captures(batch=batch, include_ui=True)
-    batch.shutdown_flush.side_effect = lambda mic, sys_cap, include_ui: (
-        ctx.record_transcript("hello world", 12, include_ui=include_ui, source="mic")
-        or True
-    )
-
-    shutdown.flush_audio(ctx)
-
-    assert record_calls == [
-        (("hello world", 12), {"include_ui": True, "source": "mic"})
-    ]
-    batch.shutdown_flush.assert_called_once_with(
-        ctx.audio_recorder, ctx.sys_capture, include_ui=True
-    )
-
-
-def test_flush_audio_worker_timeout_skips_final_flush_and_shows_error() -> None:
-    batch = MagicMock()
-    batch.shutdown_flush.return_value = False
-    ctx, show_error_calls, _ = _ctx_with_captures(batch=batch, include_ui=True)
-
-    shutdown.flush_audio(ctx)
-
-    batch.shutdown_flush.assert_called_once()
-    assert len(show_error_calls) == 1
-    assert "timed out" in show_error_calls[0]
-
-
-def test_flush_audio_worker_timeout_without_include_ui_stays_silent() -> None:
-    batch = MagicMock()
-    batch.shutdown_flush.return_value = False
-    ctx, show_error_calls, _ = _ctx_with_captures(batch=batch, include_ui=False)
-
-    shutdown.flush_audio(ctx)
-
-    batch.shutdown_flush.assert_called_once()
-    assert show_error_calls == []
-
-
-def test_flush_audio_keyboard_interrupt_does_not_propagate_or_surface_error() -> None:
-    """H1/data-loss guard: KeyboardInterrupt during shutdown_flush must be
-    swallowed (continuing cleanup) and must NOT be routed through
-    show_error (only genuine Exceptions are user-facing errors).
-
-    Negative-control verified: temporarily narrowing shutdown.flush_audio's
-    ``except BaseException`` to ``except Exception`` makes this test fail
-    with an unhandled KeyboardInterrupt, confirming the assertion actually
-    exercises the BaseException-catching branch rather than passing
-    vacuously.
-    """
-    batch = MagicMock()
-    batch.shutdown_flush.side_effect = KeyboardInterrupt
-    ctx, show_error_calls, _ = _ctx_with_captures(batch=batch, include_ui=True)
-
-    shutdown.flush_audio(ctx)  # must not raise
-
-    assert show_error_calls == []
-
-
-def test_flush_audio_generic_exception_surfaces_via_show_error() -> None:
-    """Contrasts with the KeyboardInterrupt case: a genuine Exception during
-    the flush IS a user-facing error when include_ui is True."""
-    batch = MagicMock()
-    batch.shutdown_flush.side_effect = RuntimeError("GPU OOM")
-    ctx, show_error_calls, _ = _ctx_with_captures(batch=batch, include_ui=True)
-
-    shutdown.flush_audio(ctx)  # must not raise
-
-    assert len(show_error_calls) == 1
-    assert "GPU OOM" in show_error_calls[0]
-
-
-# ---------------------------------------------------------------------------
-# shutdown_executor()
-# ---------------------------------------------------------------------------
-
-
-def test_shutdown_executor_calls_batch_shutdown_with_grace_period() -> None:
-    batch = MagicMock()
-    ctx = _ctx(batch=batch)
-
-    shutdown.shutdown_executor(ctx)
-
-    batch.shutdown.assert_called_once_with(wait=True, grace_seconds=10.0)
-
-
-# ---------------------------------------------------------------------------
-# shutdown_transcriber()
-# ---------------------------------------------------------------------------
-
-
-def test_shutdown_transcriber_none_is_a_noop() -> None:
-    ctx = _ctx(transcriber=None)
-
-    shutdown.shutdown_transcriber(ctx)  # must not raise
-
-
-def test_shutdown_transcriber_not_ready_is_a_noop() -> None:
-    transcriber = MagicMock(is_ready=False)
-    ctx = _ctx(transcriber=transcriber)
-
-    shutdown.shutdown_transcriber(ctx)
-
-    transcriber.shutdown.assert_not_called()
-
-
-def test_shutdown_transcriber_ready_calls_shutdown_with_timeout() -> None:
-    transcriber = MagicMock(is_ready=True)
-    ctx = _ctx(transcriber=transcriber)
-
-    shutdown.shutdown_transcriber(ctx)
-
-    transcriber.shutdown.assert_called_once_with(timeout=5)
-
-
-def test_shutdown_transcriber_failure_surfaces_when_include_ui() -> None:
-    transcriber = MagicMock(is_ready=True)
-    transcriber.shutdown.side_effect = RuntimeError("daemon hung")
-    ctx, show_error_calls, _ = _ctx_with_captures(
-        transcriber=transcriber, include_ui=True
-    )
-
-    shutdown.shutdown_transcriber(ctx)  # must not raise
-
-    assert len(show_error_calls) == 1
-    assert "daemon hung" in show_error_calls[0]
-
-
-# ---------------------------------------------------------------------------
-# session_metrics()
-# ---------------------------------------------------------------------------
-
-
-def test_session_metrics_none_session_is_a_noop() -> None:
-    ctx = _ctx(session=None)
-
-    shutdown.session_metrics(ctx)  # must not raise
-
-
-def test_session_metrics_appends_expected_event() -> None:
-    session = MagicMock()
-    ctx = _ctx(session=session, elapsed=125, word_count=42)
-
-    shutdown.session_metrics(ctx)
-
-    session.append_event.assert_called_once()
-    (event,), _kwargs = session.append_event.call_args
-    assert event["type"] == "session_metrics"
-    assert event["elapsed"] == 125
-    assert event["word_count"] == 42
-    assert "timestamp" in event
-
-
-# ---------------------------------------------------------------------------
-# session_end_header()
-# ---------------------------------------------------------------------------
-
-
-def test_session_end_header_none_session_is_a_noop() -> None:
-    ctx = _ctx(session=None)
-
-    shutdown.session_end_header(ctx)  # must not raise
-
-
-def test_session_end_header_writes_header() -> None:
-    session = MagicMock()
-    ctx = _ctx(session=session)
-
-    shutdown.session_end_header(ctx)
-
-    session.write_end_header.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# finalize_session()
-# ---------------------------------------------------------------------------
-
-
-def test_finalize_session_none_session_is_a_noop() -> None:
-    ctx = _ctx(session=None)
-
-    shutdown.finalize_session(ctx)  # must not raise
-
-
-def test_finalize_session_calls_finalize() -> None:
-    session = MagicMock()
-    ctx = _ctx(session=session)
-
-    shutdown.finalize_session(ctx)
-
-    session.finalize.assert_called_once()
-
-
-def test_finalize_session_failure_surfaces_when_include_ui() -> None:
-    session = MagicMock()
-    session.finalize.side_effect = RuntimeError("disk full")
-    ctx, show_error_calls, _ = _ctx_with_captures(session=session, include_ui=True)
-
-    shutdown.finalize_session(ctx)  # must not raise
-
-    assert len(show_error_calls) == 1
-    assert "disk full" in show_error_calls[0]
-
-
-def test_finalize_session_failure_silent_without_include_ui() -> None:
-    session = MagicMock()
-    session.finalize.side_effect = RuntimeError("disk full")
-    ctx, show_error_calls, _ = _ctx_with_captures(session=session, include_ui=False)
-
-    shutdown.finalize_session(ctx)  # must not raise
-
-    assert show_error_calls == []
-
-
-# ---------------------------------------------------------------------------
-# CLEANUP_STEP_NAMES
-# ---------------------------------------------------------------------------
+from scarecrow.batching import BatchTerminalError
+from scarecrow.capture_lifecycle import OperationKind
+from scarecrow.native_runtime import RuntimeState
+from scarecrow.transcriber import client
+from tests.helpers import _read_jsonl
+from tests.native_pipeline_harness import (
+    _bounded_wait,
+    inject_mic_burst,
+    native_pipeline,
+)
+from tests.python_source import function_sources
+
+
+def _visible_failure(owner, error):
+    events = owner._runtime.drain_events()
+    messages = [str(event.payload) for event in events]
+    assert any(str(error) in message for message in messages)
+    assert not any(event.payload.get("message") == "Stopped" for event in events)
+    assert owner._terminal_error is error
+    assert owner.resource_snapshot.state.value == "quarantined"
+    assert owner.session.active_marker_path.exists()
+    assert not owner.post_processing_pending
+    for action in (owner.stop, owner.discard):
+        with pytest.raises(type(error)) as replay:
+            action()
+        assert replay.value is error
+
+
+async def _archive_failure(archive, *, runtime_shutdown=False):
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        raw, system, aec = owner.audio_recorder, owner.sys_capture, owner.aec_capture
+        session, batch = owner.session, owner._batch
+        source = raw if archive == "raw" else system
+        writer, sound_file = source._writer_thread, source._sound_file
+        close, closes = sound_file.close, []
+
+        def failed_close():
+            closes.append(threading.current_thread())
+            close()
+            raise OSError(f"synthetic {archive} disk close failure")
+
+        with (
+            patch.object(sound_file, "close", side_effect=failed_close),
+            patch.object(batch, "terminate", wraps=batch.terminate) as terminal,
+            patch.object(session, "finalize", wraps=session.finalize) as finalize,
+        ):
+            with pytest.raises(RuntimeError) as caught:
+                owner.stop()
+            error = caught.value
+            _visible_failure(owner, error)
+            terminal.assert_not_called()
+            finalize.assert_not_called()
+            assert closes == [writer] and not writer.is_alive()
+            assert source.disk_write_failed and not source.is_durably_closed
+            assert source._output_path.with_name(
+                source._output_path.name + ".incomplete"
+            ).exists()
+            assert owner.audio_recorder is raw and owner.sys_capture is system
+            assert owner.aec_capture is aec and owner.session is session
+            assert aec._terminal_outcome.ok and raw._stream is None
+            if runtime_shutdown:
+                owner._runtime.shutdown()
+                assert owner._runtime.state is RuntimeState.STOPPED
+                assert owner._terminal_error is error
+                assert owner.session is session and session.active_marker_path.exists()
+                assert owner.resource_snapshot.state.value == "quarantined"
+                assert closes == [writer]
+                assert not owner.post_processing_pending
+        batch.shutdown(wait=True)
+
+
+async def _batch_failure(*, interrupt=False):
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        batch, session = owner._batch, owner.session
+        entered, release = threading.Event(), threading.Event()
+        rpc = client.stt_pcm
+        primary = KeyboardInterrupt("synthetic neural future failure")
+
+        def neural(*args, **kwargs):
+            entered.set()
+            if interrupt:
+                raise primary
+            assert release.wait(2.0)
+            return rpc(*args, **kwargs)
+
+        inject_mic_burst(owner, amplitude=8000, loud_chunks=5, silent_chunks=0)
+        assert owner.aec_capture.buffer_seconds > 0
+        owner._on_batch_transcript("prior committed text", 3, session=session)
+        with patch.object(client, "stt_pcm", side_effect=neural):
+            assert batch.submit("mic", np.full(16000, 0.2, np.float32), 7)
+            assert entered.wait(1.0)
+            future = batch.snapshot.pending_futures[0]
+            executor = batch._impl._jobs.executor
+            handle = owner._runtime.dispatch_capture_operation(
+                OperationKind.STOP,
+                lambda _token: owner.stop(),
+                operation_id="shutdown-batch-fault",
+                deadline=0.15,
+            )
+            try:
+                _bounded_wait(
+                    lambda: batch._impl._ignore_batch_results,
+                    "batch fencing before waiting",
+                )
+                if not interrupt:
+                    assert not future.done()
+                assert not handle.wait(1.0).ok
+                _bounded_wait(lambda: owner._terminal_done, "terminal failure commit")
+                error = owner._terminal_error
+                assert isinstance(error, BatchTerminalError)
+                _visible_failure(owner, error)
+                assert error.outcome.resources.executor is executor
+                assert future in error.outcome.resources.futures
+                assert owner._batch is batch and owner.session is session
+                assert owner.audio_recorder.is_durably_closed
+                assert owner.aec_capture._terminal_outcome.ok
+                assert owner.sys_capture.is_durably_closed
+                assert batch._impl._ignore_batch_results
+                assert owner.aec_capture.buffer_seconds > 0
+                assert error.outcome.final_jobs == ()
+                if interrupt:
+                    assert primary in error.outcome.errors and future.done()
+                else:
+                    assert not future.done() and not error.outcome.executor_terminated
+                    assert error.outcome.deadline_exceeded
+                release.set()
+                try:
+                    future.result(timeout=1.0)
+                except KeyboardInterrupt as caught:
+                    assert caught is primary
+                executor.shutdown(wait=True)
+                owner._on_batch_transcript("late forbidden text", 9, session=session)
+                session.force_flush()
+                text = session.transcript_path.read_text()
+                assert (
+                    "prior committed text" in text and "late forbidden text" not in text
+                )
+                assert not any(
+                    e.get("type") == "session_end"
+                    for e in _read_jsonl(session.transcript_path)
+                )
+                with pytest.raises(BatchTerminalError) as guarded:
+                    batch.submit("mic", np.ones(16000, np.float32), 9)
+                assert guarded.value is error
+            finally:
+                release.set()
+                executor.shutdown(wait=True)
+
+
+async def _session_failure():
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        session, batch = owner.session, owner._batch
+        close, closes = session._transcript_file.close, []
+        primary = OSError("synthetic session disk full")
+
+        def failed_close():
+            closes.append(threading.current_thread())
+            close()
+            raise primary
+
+        with patch.object(session._transcript_file, "close", side_effect=failed_close):
+            with pytest.raises(OSError) as caught:
+                owner.stop()
+            assert caught.value is primary and len(closes) == 1
+            _visible_failure(owner, primary)
+            assert owner._batch is batch and batch._impl._terminal_outcome.ok
+            assert owner.audio_recorder.is_durably_closed
+            assert owner.sys_capture.is_durably_closed
+            assert owner.aec_capture._terminal_outcome.ok
+            assert owner.session is session and len(closes) == 1
+
+
+async def _idle_terminal():
+    async with native_pipeline(with_runtime=True, start=False) as owner:
+        assert owner.session is owner.audio_recorder is owner._transcriber is None
+        assert owner._poll_thread is None
+        assert owner.stop() is None
+        owner._runtime.shutdown()
+        assert owner._runtime.state is RuntimeState.STOPPED
+        assert owner.session is owner._batch is owner.audio_recorder is None
+        assert owner._terminal_error is None
+
+
+async def test_shutdown_context_missing_field_raises_loudly() -> None:
+    """A bound native batch rejects invalid deadlines before resource mutation."""
+    async with native_pipeline(sys_audio=True) as owner:
+        batch, mic, system = owner._batch, owner.aec_capture, owner.sys_capture
+        snapshot = batch.snapshot
+        resources = batch._impl._freeze_terminal_resources()
+        streams = (mic._stream, owner.audio_recorder._stream)
+        for deadline in (None, float("nan"), float("inf"), True, False):
+            with pytest.raises(ValueError, match="finite absolute deadline"):
+                batch.terminate(mic, system, deadline=deadline)
+            assert batch.snapshot == snapshot
+            assert batch._impl._freeze_terminal_resources() == resources
+            assert batch._impl._terminal_outcome is None
+            assert batch._impl._terminal_resources is None
+            assert not batch._impl._ignore_batch_results
+            assert owner._batch is batch and owner.aec_capture is mic
+            assert owner.sys_capture is system and owner._recording
+            assert all(
+                not stream.closed and stream.close_count == 0 for stream in streams
+            )
+
+
+async def test_pause_timers_pauses_both_present_timers() -> None:
+    async with native_pipeline(sys_audio=True) as owner:
+        poll = owner._poll_thread
+        raw, aec = owner.audio_recorder, owner.aec_capture
+        owner.stop()
+        assert not poll.is_alive() and owner._stop_event.is_set()
+        assert raw.is_durably_closed and aec._terminal_outcome.ok
+        assert owner._poll_thread is None
+
+
+async def test_pause_timers_tolerates_absent_timers() -> None:
+    await _idle_terminal()
+
+
+async def test_stop_recorder_stops_mic_and_aggregate_writer() -> None:
+    async with native_pipeline(sys_audio=True) as owner:
+        raw, system, aec = owner.audio_recorder, owner.sys_capture, owner.aec_capture
+        threads = [raw._writer_thread, system._writer_thread, aec._processing_thread]
+        streams = [raw._stream, aec._stream]
+        owner.stop()
+        assert raw.is_durably_closed and system.is_durably_closed
+        assert aec._terminal_outcome.ok
+        assert all(not thread.is_alive() for thread in threads)
+        assert all(stream.closed and stream.close_count == 1 for stream in streams)
+        assert owner.audio_recorder is owner.sys_capture is owner.aec_capture is None
+
+
+async def test_stop_recorder_surfaces_mic_stop_failure_when_include_ui() -> None:
+    await _archive_failure("raw")
+    async with native_pipeline(with_runtime=True) as owner:
+        stream = owner.audio_recorder._stream
+        stop, close = stream.stop, stream.close
+        primary = RuntimeError("synthetic PortAudio closed")
+        try:
+            with patch.object(stream, "stop", side_effect=primary) as failed_stop:
+                with pytest.raises(RuntimeError) as caught:
+                    owner.stop()
+                assert caught.value is primary
+                _visible_failure(owner, primary)
+                failed_stop.assert_called_once_with()
+                assert owner.audio_recorder._stream is stream
+                assert stream.closed and stream.close_count == 1
+        finally:
+            if not stream.closed:
+                stop()
+                close()
+            if owner._batch is not None:
+                owner._batch.shutdown(wait=True)
+
+
+async def test_stop_recorder_mic_stop_failure_not_surfaced_without_include_ui() -> None:
+    """Native disposition: no include_ui suppression of durable-close errors."""
+    await _archive_failure("raw", runtime_shutdown=True)
+
+
+async def test_stop_recorder_sys_stop_failure_is_swallowed_not_surfaced() -> None:
+    """Native disposition: system archive failure is visible and retained."""
+    await _archive_failure("system")
+
+
+async def test_flush_audio_sets_ignore_results_before_waiting() -> None:
+    await _batch_failure()
+
+
+async def test_flush_audio_replays_captured_transcripts_and_flushes_final() -> None:
+    async with native_pipeline(sys_audio=True) as owner:
+        session, batch = owner.session, owner._batch
+        source, system = owner.aec_capture, owner.sys_capture
+        inject_mic_burst(owner, amplitude=8000, loud_chunks=5, silent_chunks=0)
+        assert source.buffer_seconds > 0
+        terminal, observations = batch.terminate, []
+
+        def observed(mic, sys_cap, **kwargs):
+            assert source._terminal_outcome.ok and system.is_durably_closed
+            observations.append((mic, sys_cap, kwargs))
+            return terminal(mic, sys_cap, **kwargs)
+
+        with patch.object(batch, "terminate", side_effect=observed):
+            owner.stop()
+        events = _read_jsonl(session.transcript_path)
+        assert len(observations) == 1 and observations[0][:2] == (source, system)
+        assert observations[0][2]["flush"] is True and source.buffer_seconds == 0
+        assert any(
+            e.get("type") == "transcript" and e.get("source") == "mic" for e in events
+        )
+        assert batch._impl._terminal_outcome.ok
+
+
+async def test_flush_audio_worker_timeout_skips_final_flush_and_shows_error() -> None:
+    await _batch_failure()
+
+
+async def test_flush_audio_worker_timeout_without_include_ui_stays_silent() -> None:
+    """Native disposition: deadline error remains visible without a TUI."""
+    await _batch_failure()
+
+
+async def test_flush_audio_keyboard_interrupt_does_not_propagate_or_surface_error() -> (
+    None
+):
+    """Native disposition: BaseException future becomes cached typed failure."""
+    await _batch_failure(interrupt=True)
+
+
+async def test_flush_audio_generic_exception_surfaces_via_show_error() -> None:
+    async with native_pipeline(with_runtime=True) as owner:
+        session, batch = owner.session, owner._batch
+        raw, transcriber = owner.audio_recorder, owner._transcriber
+        with patch.object(
+            client, "stt_pcm", side_effect=RuntimeError("GPU OOM")
+        ) as rpc:
+            assert batch.submit("mic", np.full(16000, 0.2, np.float32), 7)
+            future = batch.snapshot.pending_futures[0]
+            assert future.result(timeout=3.0) is None
+            assert rpc.call_count >= 1 and transcriber.consecutive_failures == 1
+            assert batch.snapshot.loss.failed_drops == 1
+            assert any(
+                "Batch transcription failed" in str(event.payload)
+                for event in owner._runtime.drain_events()
+            )
+            owner.stop()
+        assert raw.is_durably_closed and batch._impl._terminal_outcome.ok
+        assert not any(
+            e.get("type") == "transcript" for e in _read_jsonl(session.transcript_path)
+        )
+        assert owner.post_processing_pending and session.active_marker_path.exists()
+    await _session_failure()
+
+
+async def test_shutdown_executor_calls_batch_shutdown_with_grace_period() -> None:
+    async with native_pipeline() as owner:
+        batch = owner._batch
+        assert batch.submit("mic", np.full(16000, 0.2, np.float32), 1)
+        executor = batch._impl._jobs.executor
+        terminal = batch.terminate
+        deadlines = []
+
+        def observed(*args, **kwargs):
+            deadlines.append(kwargs["deadline"])
+            return terminal(*args, **kwargs)
+
+        before = time.monotonic()
+        with patch.object(batch, "terminate", side_effect=observed):
+            owner.stop()
+        assert len(deadlines) == 1 and before < deadlines[0] <= before + 30.1
+        assert batch._impl._terminal_outcome.executor_terminated
+        assert all(not thread.is_alive() for thread in executor._threads)
+
+
+async def test_shutdown_transcriber_none_is_a_noop() -> None:
+    await _idle_terminal()
+
+
+async def test_shutdown_transcriber_not_ready_is_a_noop() -> None:
+    async with native_pipeline() as owner:
+        transcriber = owner._transcriber
+        transcriber.shutdown()
+        assert not transcriber.is_ready
+        owner.stop()
+        assert not transcriber.is_ready and owner._terminal_error is None
+        assert owner.post_processing_pending
+
+
+async def test_shutdown_transcriber_ready_calls_shutdown_with_timeout() -> None:
+    """Native Transcriber owns no worker; actual batch carries the deadline."""
+    async with native_pipeline() as owner:
+        transcriber, batch = owner._transcriber, owner._batch
+        assert transcriber.is_ready
+        with patch.object(transcriber, "shutdown", wraps=transcriber.shutdown) as close:
+            owner.stop()
+        close.assert_called_once_with()
+        assert not transcriber.is_ready and batch._impl._terminal_outcome.ok
+
+
+async def test_shutdown_transcriber_failure_surfaces_when_include_ui() -> None:
+    await _batch_failure()
+
+
+async def test_session_metrics_none_session_is_a_noop() -> None:
+    await _idle_terminal()
+
+
+async def test_session_metrics_appends_expected_event() -> None:
+    async with native_pipeline() as owner:
+        session = owner.session
+        owner._started_at -= 125
+        owner._on_batch_transcript(" ".join(["word"] * 42), 42, session=session)
+        owner.stop()
+        metrics = [
+            e
+            for e in _read_jsonl(session.transcript_path)
+            if e.get("type") == "session_metrics"
+        ]
+        assert len(metrics) == 1
+        assert metrics[0]["elapsed"] == 125 and metrics[0]["word_count"] == 42
+        assert metrics[0]["timestamp"]
+
+
+async def test_session_end_header_none_session_is_a_noop() -> None:
+    await _idle_terminal()
+
+
+async def test_session_end_header_writes_header() -> None:
+    async with native_pipeline() as owner:
+        session = owner.session
+        result = owner.stop()
+        assert owner.stop() == result
+        headers = [
+            e
+            for e in _read_jsonl(session.transcript_path)
+            if e.get("type") == "session_end"
+        ]
+        assert len(headers) == 1 and headers[0]["timestamp"]
+
+
+async def test_finalize_session_none_session_is_a_noop() -> None:
+    await _idle_terminal()
+
+
+async def test_finalize_session_calls_finalize() -> None:
+    async with native_pipeline() as owner:
+        session = owner.session
+        with patch.object(session, "finalize", wraps=session.finalize) as finalize:
+            result = owner.stop()
+            assert owner.stop() == owner.discard() == result
+        finalize.assert_called_once_with()
+        assert session._finalized and session._transcript_file is None
+        assert session.active_marker_path.exists() and owner.post_processing_pending
+        owner.complete_postprocessing()
+        assert (
+            not session.active_marker_path.exists()
+            and not owner.post_processing_pending
+        )
+
+
+async def test_finalize_session_failure_surfaces_when_include_ui() -> None:
+    await _session_failure()
+
+
+async def test_finalize_session_failure_silent_without_include_ui() -> None:
+    """Native disposition: persistence failure cannot become silent success."""
+    await _session_failure()
 
 
 def test_cleanup_step_names_matches_pinned_ten_step_order() -> None:
-    """Reference constant only (not consumed by cleanup_after_exit's own
-    executable list — see app.py) but must stay in sync with the pinned
-    order in tests/test_app_shutdown.py::
-    test_cleanup_after_exit_step_order_and_no_swallowed_errors."""
-    assert shutdown.CLEANUP_STEP_NAMES == (
-        "pause_timers",
-        "stop_recorder",
-        "flush_audio",
-        "clear_recorder",
-        "shutdown_executor",
-        "shutdown_transcriber",
-        "session_metrics",
-        "session_end_header",
-        "session_finalize",
-        "reset_state",
+    """Inspect executable native ordering; reject a reordered negative control."""
+    source = function_sources("scarecrow/capture_executor", "_stop_locked")[0]
+
+    def ordered(text):
+        tree = ast.parse(text)
+        calls = [
+            node.func.attr
+            for node in sorted(
+                (
+                    n
+                    for n in ast.walk(tree)
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                ),
+                key=lambda n: (n.lineno, n.col_offset),
+            )
+        ]
+        return (
+            calls.index("_teardown_sources")
+            < calls.index("_terminate_batch")
+            < calls.index("append_event")
+            < calls.index("_retire_terminal_sources")
+            < calls.index("commit_resources")
+            < calls.index("_runtime_status")
+        )
+
+    assert ordered(source)
+    negative = (
+        source.replace(
+            "self._teardown_sources(deadline, retire=False)", "PLACEHOLDER", 1
+        )
+        .replace(
+            "self._terminate_batch(batch, mic, system, deadline, flush=True)",
+            "self._teardown_sources(deadline, retire=False)",
+            1,
+        )
+        .replace(
+            "PLACEHOLDER",
+            "self._terminate_batch(batch, mic, system, deadline, flush=True)",
+            1,
+        )
+    )
+    assert not ordered(negative)
+    for effect in (
+        "session.write_end_header",
+        "session.finalize",
+        "_finalize_session_rename(session)",
+    ):
+        assert effect in source
+    worker = function_sources("scarecrow/capture_executor", "_stop_impl")[0]
+    assert worker.index("_join_terminal_workers(deadline)") < worker.index(
+        "_stop_locked("
     )

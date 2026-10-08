@@ -42,7 +42,6 @@ post-step reassignment tails themselves.
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import time
 from collections.abc import Callable
@@ -592,25 +591,8 @@ def _check_pending_batch_marker(app) -> None:
     on_unmount itself can't reach because the widget tree is already
     torn down by the time it runs.
     """
-    marker_path = app._pending_batch_marker_path()
-    try:
-        raw = marker_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return
-    except OSError:
-        log.exception("Failed to read pending-batch marker %s", marker_path)
-        return
-    with contextlib.suppress(OSError):
-        marker_path.unlink()
-    try:
-        pending_count = int(json.loads(raw)["pending_count"])
-    except (json.JSONDecodeError, KeyError, TypeError, ValueError):
-        log.warning("Malformed pending-batch marker %s: %r", marker_path, raw)
-        return
-    noun = "recording" if pending_count == 1 else "recordings"
-    verb = "was" if pending_count == 1 else "were"
-    app.notify(
-        f"{pending_count} {noun} {verb} pending when you last quit",
-        severity="warning",
-        timeout=8,
-    )
+    from scarecrow.pending_batch import consume_pending_batch
+
+    message = consume_pending_batch(app._pending_batch_marker_path())
+    if message is not None:
+        app.notify(message, severity="warning", timeout=8)

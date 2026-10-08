@@ -4,6 +4,7 @@ Durable .tmp-rename close contract (INV-1/INV-2), failed-start resource release
 """
 
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -420,3 +421,109 @@ def test_soundfile_close_exception_is_disk_write_failure(
     assert recorder.is_durably_closed is False
     marker_path = wav_path.with_name(wav_path.name + ".incomplete")
     assert marker_path.exists(), "Marker must persist after a failed close"
+
+
+def test_raw_writer_join_consumes_remaining_absolute_deadline(tmp_path, mock_sd):
+    """Actual writer retains its file and marker after the admitted budget expires."""
+    from unittest.mock import patch
+
+    recorder = AudioRecorder(tmp_path / "audio.wav")
+    recorder.start()
+    writer = recorder._writer_thread
+    entered, release = threading.Event(), threading.Event()
+    write = recorder._sound_file.write
+
+    def blocked(data):
+        entered.set()
+        assert release.wait(2.0)
+        write(data)
+
+    with patch.object(recorder._sound_file, "write", side_effect=blocked):
+        recorder._write_queue.put(("audio", np.ones((1024, 1), dtype="int16")))
+        assert entered.wait(1.0)
+        started = time.monotonic()
+        try:
+            recorder.stop(deadline=started + 0.05)
+            assert time.monotonic() - started < 0.3
+            assert writer.is_alive() and recorder._writer_thread is writer
+            assert not recorder.is_durably_closed
+            assert recorder._output_path.with_name("audio.wav.incomplete").exists()
+        finally:
+            release.set()
+            writer.join(1.0)
+    assert not writer.is_alive() and recorder.is_durably_closed
+
+
+@pytest.mark.parametrize("failure", ["stop", "close", "both"])
+def test_actual_raw_stream_failure_retains_primary_and_independent_wav_close(
+    tmp_path, mock_sd, failure
+):
+    from unittest.mock import patch
+
+    stream = mock_sd[1]
+    recorder = AudioRecorder(tmp_path / "audio.wav")
+    recorder.start()
+    file = recorder._sound_file
+    primary = OSError(f"synthetic raw {failure} failure")
+    if failure in ("stop", "both"):
+        stream.stop.side_effect = primary
+    if failure in ("close", "both"):
+        stream.close.side_effect = (
+            OSError("secondary close failure") if failure == "both" else primary
+        )
+    with patch.object(file, "close", wraps=file.close) as close:
+        with pytest.raises(OSError) as caught:
+            recorder.stop()
+        assert caught.value is primary
+        assert recorder._stream is stream
+        assert recorder.is_durably_closed and close.call_count == 1
+        assert recorder._writer_thread is None
+        for operation in (recorder.stop, recorder.start, recorder.restart_stream):
+            with pytest.raises(OSError) as replayed:
+                operation()
+            assert replayed.value is primary
+        assert stream.stop.call_count == stream.close.call_count == 1
+        assert close.call_count == 1
+        if failure == "both":
+            assert any("secondary close failure" in note for note in primary.__notes__)
+
+
+async def test_native_owner_retains_actual_raw_stop_failure_and_active_session():
+    from unittest.mock import patch
+
+    from tests.native_pipeline_harness import native_pipeline
+
+    async with native_pipeline(with_runtime=True) as owner:
+        raw, session, batch = owner.audio_recorder, owner.session, owner._batch
+        stream, file = raw._stream, raw._sound_file
+        primary = RuntimeError("synthetic PortAudio stop failure")
+        with (
+            patch.object(stream, "stop", side_effect=primary) as stop,
+            patch.object(stream, "close", wraps=stream.close) as close,
+        ):
+            response = owner._runtime.dispatch_operation(
+                {"command": "stop", "request_id": "raw-stop-failure"}
+            ).wait(2.0)
+            assert not response.ok
+            assert owner._terminal_error is primary
+            assert owner.audio_recorder is raw and raw._stream is stream
+            assert file.closed and raw.is_durably_closed
+            assert owner._batch is batch and owner.session is session
+            assert (
+                session.active_marker_path.exists()
+                and not owner.post_processing_pending
+            )
+            assert owner.resource_snapshot.state.value == "quarantined"
+            for operation in (owner.stop, owner.discard, raw.stop, raw.start):
+                with pytest.raises(RuntimeError) as replayed:
+                    operation()
+                assert replayed.value is primary
+            assert stop.call_count == close.call_count == 1
+            messages = [
+                event.payload.get("message", "")
+                for event in owner._runtime.drain_events()
+            ]
+            assert "Stopped" not in messages
+            assert any(str(primary) in message for message in messages)
+        stream.stop()
+        batch.shutdown(wait=True)

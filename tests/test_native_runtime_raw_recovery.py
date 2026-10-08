@@ -467,13 +467,34 @@ async def test_retired_late_reopen_cannot_escape_stop_or_close_fresh_switch(
                 terminal = owner._runtime.dispatch(
                     command("stop", request_id="close-original-after-late-open")
                 )
-                assert terminal.ok, terminal.error
-                assert owner.audio_recorder is None
+                if close_fails:
+                    assert (
+                        not terminal.ok
+                        and "late synthetic close failure" in terminal.error
+                    )
+                    primary = owner._terminal_error
+                    assert (
+                        owner.audio_recorder is recorder
+                        and recorder._stream is reopened[0]
+                    )
+                    assert owner.session.active_marker_path.exists()
+                    assert not owner.post_processing_pending
+                    assert owner.resource_snapshot.state.value == "quarantined"
+                    for replay in (owner.stop, owner.discard):
+                        with pytest.raises(OSError) as caught:
+                            replay()
+                        assert caught.value is primary
+                else:
+                    assert terminal.ok, terminal.error
+                    assert owner.audio_recorder is None
             else:
                 assert owner.audio_recorder is None
             assert archive.closed and not writer.is_alive()
             assert recorder.is_durably_closed
-            assert recorder._stream is None
+            if action == "switch_input" and close_fails:
+                assert recorder._stream is reopened[0] and not reopened[0].closed
+            else:
+                assert recorder._stream is None
             messages = [
                 str(event.payload.get("message", ""))
                 for event in owner._runtime.drain_events()

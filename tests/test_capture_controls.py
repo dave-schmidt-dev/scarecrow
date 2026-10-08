@@ -11,6 +11,7 @@ import pytest
 from scarecrow.audio_app_inventory import AppObservation, AudioAppInventory
 from scarecrow.capture_executor import CaptureExecutor, HeadlessCaptureExecutor
 from scarecrow.capture_preferences import CapturePreferencesStore
+from scarecrow.config import Config
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.native_runtime.primitives import NullCaptureOwner
 from scarecrow.runtime_protocol import RuntimeState
@@ -165,7 +166,7 @@ def test_synthetic_pcm_archive_and_pre_gain_vad_unchanged(tmp_path, preset, gain
 
     capture = SystemAudioCapture(tmp_path / "synthetic.wav", sample_rate=48000)
     owner = HeadlessCaptureExecutor(
-        cfg=SimpleNamespace(MIC_GAIN=1.0, SYS_GAIN=1.0),
+        cfg=Config(MIC_GAIN=1.0, SYS_GAIN=1.0, DEFAULT_RECORDINGS_DIR=tmp_path),
         preferences_store=CapturePreferencesStore(tmp_path / "prefs.json"),
     )
     owner._session = SimpleNamespace(append_event=lambda _: None)
@@ -381,7 +382,12 @@ def test_start_callbacks_obey_retained_mutes_and_saved_gains(
         _HeadlessSession,
     )
 
-    cfg = SimpleNamespace(MIC_GAIN=7.0, SYS_GAIN=9.0, RECORDING_SAMPLE_RATE=48000)
+    cfg = Config(
+        MIC_GAIN=7.0,
+        SYS_GAIN=9.0,
+        RECORDING_SAMPLE_RATE=48000,
+        DEFAULT_RECORDINGS_DIR=tmp_path,
+    )
     store = CapturePreferencesStore(tmp_path / "prefs.json")
     constructed, resources = [], []
 
@@ -543,7 +549,7 @@ def actual_callback_owner(tmp_path, source, preset):
         _HeadlessSession,
     )
 
-    cfg = Config()
+    cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path)
     cfg.MIC_GAIN, cfg.SYS_GAIN = 7.0, 9.0
     session = _HeadlessSession(tmp_path)
     resources, callbacks = {}, {}

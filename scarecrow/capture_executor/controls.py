@@ -40,6 +40,19 @@ class CaptureControlsMixin:
             self._capture_controls_runtime = runtime
             # Attaching injected observers does not query hardware or the provider.
             self._app_inventory.start(refresh=False)
+        cfg = getattr(self, "_cfg", None)
+        default_cfg = getattr(self, "_default_cfg", None)
+        if callable(default_cfg):
+            cfg = default_cfg() if cfg is None else cfg
+            root = getattr(cfg, "DEFAULT_RECORDINGS_DIR", None)
+        else:
+            root = None  # Generic adapters retain their own startup presentation.
+        if root is not None:
+            from scarecrow.pending_batch import MARKER_NAME, consume_pending_batch
+
+            message = consume_pending_batch(root / MARKER_NAME)
+            if message is not None:
+                runtime.emit_status(message, warning=True)
 
     def capture_preferences(self) -> dict[str, object]:
         """Return persisted intent, surfacing corrupt/read-denied stores."""

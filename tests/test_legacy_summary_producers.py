@@ -247,7 +247,9 @@ def test_actual_tui_post_exit_consumer_preserves_originals(producer):
 
 @pytest.mark.parametrize("selected", ["empty", "invalidated", "unqualified"])
 def test_actual_capture_worker_default_stop_status_and_marker(producer, selected):
+    from scarecrow.capture_executor import CaptureExecutor
     from scarecrow.capture_executor.postprocessing import PostprocessingMixin
+    from scarecrow.capture_preferences import CapturePreferencesStore
 
     session, backend = producer
     statuses, completed = [], []
@@ -267,7 +269,7 @@ def test_actual_capture_worker_default_stop_status_and_marker(producer, selected
         emit_status=lambda msg, **kw: statuses.append(msg),
     )
 
-    class Executor(PostprocessingMixin):
+    class Executor(PostprocessingMixin, CaptureExecutor):
         @property
         def post_processing_pending(self):
             return self._post_processing_pending
@@ -275,7 +277,11 @@ def test_actual_capture_worker_default_stop_status_and_marker(producer, selected
         def processing_control(self):
             return None
 
-    owner = Executor()
+    owner = Executor(
+        preferences_store=CapturePreferencesStore(
+            session.session_dir.parent / "worker-prefs.json"
+        )
+    )
     owner._session, owner._runtime = session, runtime
     owner._lock = threading.RLock()
     owner._post_processing_pending = owner._postprocessing_resumable = True

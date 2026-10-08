@@ -7,8 +7,9 @@ from unittest.mock import patch
 
 import pytest
 
-from scarecrow.app import ScarecrowApp
 from scarecrow.capture_factories import CaptureFactories, CaptureFactoryBundle
+from scarecrow.native_runtime import RuntimeCoordinator, ScarecrowHeadlessCaptureOwner
+from tests.native_pipeline_harness import native_pipeline
 
 
 def _factory(*_args, **_kwargs):
@@ -54,42 +55,54 @@ def test_bundle_overrides_do_not_mutate_production_defaults() -> None:
     assert defaults.recorder_factory is not fake_recorder
 
 
-def test_app_uses_explicit_bundle_without_default_hardware_resolution() -> None:
-    """An injected bundle must prevent every default construction path."""
+async def test_app_uses_explicit_bundle_without_default_hardware_resolution() -> None:
+    """Native counterpart: actual constructors use the explicit immutable bundle."""
+    async with native_pipeline(sys_audio=True, start=False) as fixture:
+        constructed = []
+        original = fixture._factories.batch_factory
 
-    def _hardware_tripwire(*_args, **_kwargs):
-        raise AssertionError("default hardware construction was reached")
+        def batch_factory(bindings):
+            batch = original(bindings)
+            constructed.append(batch)
+            return batch
 
-    batch_sentinel = object()
-
-    def _batch_factory(_bindings):
-        return batch_sentinel
-
-    factories = CaptureFactories(
-        session_factory=_hardware_tripwire,
-        recorder_factory=_hardware_tripwire,
-        system_capture_factory=_hardware_tripwire,
-        aec_factory=_hardware_tripwire,
-        aggregate_factory=_hardware_tripwire,
-        batch_factory=_batch_factory,
-        device_provider=_hardware_tripwire,
-        input_switcher=_hardware_tripwire,
-        destroy_aggregate_factory=_hardware_tripwire,
-    )
-
-    with (
-        patch.object(
-            CaptureFactories,
-            "for_app",
-            side_effect=AssertionError("for_app() was reached"),
-        ),
-        patch.object(
-            CaptureFactories,
-            "defaults",
-            side_effect=AssertionError("defaults() was reached"),
-        ),
-    ):
-        app = ScarecrowApp(factories=factories, sys_audio=False)
-
-    assert app._factories is factories
-    assert app._batch is batch_sentinel
+        factories = replace(fixture._factories, batch_factory=batch_factory)
+        with (
+            patch.object(
+                CaptureFactories, "for_app", side_effect=AssertionError("for_app")
+            ),
+            patch.object(
+                CaptureFactories, "defaults", side_effect=AssertionError("defaults")
+            ),
+        ):
+            owner = ScarecrowHeadlessCaptureOwner(
+                cfg=fixture._cfg, factories=factories, sys_audio=True
+            )
+            runtime = RuntimeCoordinator(
+                capture=owner, recordings_root=fixture._cfg.DEFAULT_RECORDINGS_DIR
+            )
+            try:
+                response = runtime.dispatch(
+                    {"command": "start", "request_id": "bundle"}
+                )
+                assert response.ok, response.error
+                assert owner._factories is factories and constructed == [owner._batch]
+                assert owner.session is not None and owner.audio_recorder._stream.active
+                assert (
+                    owner.aec_capture._stream.active and owner.sys_capture is not None
+                )
+                threads = [
+                    owner._poll_thread,
+                    owner.audio_recorder._writer_thread,
+                    owner.sys_capture._writer_thread,
+                    owner.aec_capture._processing_thread,
+                ]
+                assert runtime.dispatch(
+                    {"command": "stop", "request_id": "bundle-stop"}
+                ).ok
+                assert all(not thread.is_alive() for thread in threads)
+                owner.complete_postprocessing()
+            finally:
+                runtime.shutdown()
+                runtime.lifecycle.close()
+                owner.close_capture_controls()

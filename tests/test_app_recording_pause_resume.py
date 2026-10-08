@@ -1,210 +1,119 @@
-"""
-action_pause/resume device-loss exception handling, pre-pause buffer flushing, and mic-
-independent system-audio pause/resume lifecycle.
-"""
+"""Actual native device faults, force flush and mic-independent sys controls."""
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-import numpy as np
-
-from scarecrow.app import AppState, ScarecrowApp
-from tests.helpers import (
-    _mock_recorder,
-    _mock_sys_capture,
-    _mock_transcriber,
-    _sys_app,
+from scarecrow.native_runtime import CommandName, RuntimeCommand, RuntimeState
+from tests._native_runtime_support import (
+    _MIC_AMPLITUDE,
+    _MIC_TEXT,
+    _SYS_AMPLITUDE,
+    _SYS_TEXT,
+)
+from tests.native_pipeline_harness import (
+    inject_mic_burst,
+    inject_sys_burst,
+    is_transcript,
+    native_pipeline,
+    wait_for_event,
 )
 
-# ---------------------------------------------------------------------------
-# Audit gap: action_pause handles device-loss exceptions from stream.pause/resume
-# ---------------------------------------------------------------------------
+
+def _command(owner, command):
+    return owner._runtime.dispatch(RuntimeCommand(command, command.value, {}))
 
 
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_pause_handles_stream_stop_failure(
-    mock_session_cls, mock_recorder_cls
-) -> None:
-    """action_pause must not crash if recorder.pause() raises (e.g. device lost)."""
-    mock_rec = _mock_recorder()
-    mock_rec.pause.side_effect = OSError("device disconnected")
-    mock_recorder_cls.return_value = mock_rec
-    mock_session_cls.return_value = MagicMock()
+def _retire_raw(owner):
+    """Model the original absent raw slot only after its actual durable close.
 
-    app = ScarecrowApp(transcriber=_mock_transcriber())
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    async with app.run_test() as pilot:
-        app._start_recording()
-        await pilot.pause(delay=0.3)
-        assert app.state is AppState.RECORDING
-
-        # Must not raise
-        app.action_pause()
-        await pilot.pause()
-
-        # State transitions to PAUSED regardless
-        assert app.state is AppState.PAUSED
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_resume_handles_stream_start_failure(
-    mock_session_cls, mock_recorder_cls
-) -> None:
-    """action_pause (resume branch) must not crash if recorder.resume() raises."""
-    mock_rec = _mock_recorder()
-    mock_rec.resume.side_effect = OSError("device gone")
-    mock_recorder_cls.return_value = mock_rec
-    mock_session_cls.return_value = MagicMock()
-
-    app = ScarecrowApp(transcriber=_mock_transcriber())
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    async with app.run_test() as pilot:
-        app._start_recording()
-        await pilot.pause(delay=0.3)
-
-        # Pause first (recorder.pause works fine here)
-        mock_rec.pause.side_effect = None
-        app.action_pause()
-        await pilot.pause()
-        assert app.state is AppState.PAUSED
-
-        # Now resume — recorder.resume raises
-        app.action_pause()
-        await pilot.pause()
-
-        # State transitions to RECORDING regardless
-        assert app.state is AppState.RECORDING
-
-
-# ---------------------------------------------------------------------------
-# M2: action_pause must flush remaining pre-pause audio buffer
-# ---------------------------------------------------------------------------
-
-
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_pause_flushes_remaining_audio_buffer(
-    mock_session_cls, mock_recorder_cls
-) -> None:
-    """action_pause must call drain_buffer() to flush any audio VAD didn't drain.
-
-    Regression: pre-pause audio without a silence boundary was left in the
-    buffer and would bleed into the post-resume transcription window.
+    The aggregate remains the native far producer. This fixture does not
+    claim that initial native startup tolerates a failed raw construction.
     """
-    mock_rec = _mock_recorder()
-    # drain_to_silence returns None (no silence boundary found)
-    mock_rec.drain_to_silence.return_value = None
-    # drain_buffer_with_energies returns leftover speech audio — A1.3:
-    # pause_drain's Stage 2 force-flush now drains mic via
-    # drain_buffer_with_energies() instead of drain_buffer().
-    leftover = np.zeros(8000, dtype=np.float32)
-    mock_rec.drain_buffer_with_energies.return_value = (leftover, [1.0] * 10)
-    mock_recorder_cls.return_value = mock_rec
-    mock_session_cls.return_value = MagicMock()
-
-    app = ScarecrowApp(transcriber=_mock_transcriber())
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    async with app.run_test() as pilot:
-        app._start_recording()
-        await pilot.pause(delay=0.3)
-        assert app.state is AppState.RECORDING
-
-        app.action_pause()
-        await pilot.pause()
-
-        assert app.state is AppState.PAUSED
-        # drain_buffer_with_energies must have been called to flush
-        # pre-pause audio (A1.3: mic Stage 2 no longer uses drain_buffer()).
-        mock_rec.drain_buffer_with_energies.assert_called()
+    recorder = owner.audio_recorder
+    recorder.stop()
+    assert recorder.is_durably_closed and recorder._writer_thread is None
+    owner._audio_recorder = None
+    owner._sync_resource_projection()
+    assert owner.resource_view.mic is None
 
 
-# ---------------------------------------------------------------------------
-# Task 2.3 (CR-2 / D3; INV-1 + INV-4): mic-independent sys lifecycle —
-# pause/resume must not skip sys handling when mic is absent
-# ---------------------------------------------------------------------------
+async def test_pause_handles_stream_stop_failure() -> None:
+    async with native_pipeline(with_runtime=True) as owner:
+        assert owner._runtime.state is RuntimeState.RECORDING
+        with patch.object(
+            owner.audio_recorder._stream,
+            "stop",
+            side_effect=OSError("device disconnected"),
+        ):
+            assert _command(owner, CommandName.PAUSE).ok
+        assert owner._runtime.state is RuntimeState.PAUSED
+        assert owner.audio_recorder.is_paused
 
 
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_pause_drains_and_pauses_sys_when_mic_absent(
-    mock_session_cls, mock_recorder_cls, mock_sac_cls
-) -> None:
-    """action_pause must drain+submit and pause sys audio even when mic is
-    absent (mic=None, sys=running is reachable via
-    _build_recorders_for_segment's per-slot failure tolerance — Task 1.3(c)).
-
-    Pre-Task-2.3, the sys drain/submit/pause block was nested under
-    ``if self._audio_recorder is not None:`` alongside the mic block — with
-    mic absent, sys could never be drained or paused, leaking a running sys
-    capture across the pause boundary.
-    """
-    mock_recorder_cls.return_value = _mock_recorder()
-    mock_sys = _mock_sys_capture()
-    mock_sys.drain_to_silence.return_value = None
-    # B1.3: pause_drain's Stage 2 force-flush now drains sys via
-    # drain_buffer_with_energies() — real-speech energies keep this test
-    # unaffected by the new near-silence gate.
-    mock_sys.drain_buffer_with_energies.return_value = (
-        np.zeros(4000, dtype=np.float32),
-        [1.0] * 10,
-    )
-    mock_sac_cls.return_value = mock_sys
-    mock_session_cls.return_value = MagicMock()
-
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        assert app.state is AppState.RECORDING
-
-        # Simulate mic construction having failed for this segment while sys
-        # succeeded — a state _build_recorders_for_segment can produce.
-        app._runtime_capture.update_resources(mic=None)
-
-        app.action_pause()
-        await pilot.pause()
-
-        assert app.state is AppState.PAUSED
-        mock_sys.drain_buffer_with_energies.assert_called()
-        mock_sys.pause.assert_called_once()
+async def test_resume_handles_stream_start_failure() -> None:
+    """A native failed response replaces the TUI's swallowed exception."""
+    async with native_pipeline(with_runtime=True) as owner:
+        assert _command(owner, CommandName.PAUSE).ok
+        assert owner._runtime.state is RuntimeState.PAUSED
+        with patch.object(
+            owner.audio_recorder._stream, "start", side_effect=OSError("device gone")
+        ):
+            response = _command(owner, CommandName.RESUME)
+        assert not response.ok and "device gone" in response.error
+        assert owner._runtime.state is RuntimeState.ERROR
+        # Existing owner intent transitions before the failed hardware call.
+        assert not owner._paused and owner._recording
+        assert not owner.audio_recorder._stream.active
 
 
-@patch("scarecrow.capture_factories.app_system_capture_factory")
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
-async def test_resume_resumes_sys_when_mic_absent(
-    mock_session_cls, mock_recorder_cls, mock_sac_cls
-) -> None:
-    """action_pause's resume branch must resume sys audio even when mic is
-    absent.
+async def test_pause_flushes_remaining_audio_buffer() -> None:
+    async with native_pipeline(with_runtime=True) as owner:
+        recorder = owner.audio_recorder
+        inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE, silent_chunks=0)
+        assert recorder.buffer_seconds > 0
+        with patch.object(
+            recorder, "drain_buffer_with_spans", wraps=recorder.drain_buffer_with_spans
+        ) as drain:
+            assert _command(owner, CommandName.PAUSE).ok
+            event = await wait_for_event(owner, is_transcript("mic"))
+        assert owner._runtime.state is RuntimeState.PAUSED
+        drain.assert_called()
+        assert recorder.buffer_seconds == 0
+        assert event is not None and event["text"] == _MIC_TEXT
 
-    Pre-Task-2.3, sys resume was nested under ``if self._audio_recorder is
-    not None:`` alongside the mic resume — with mic absent, sys could never
-    be resumed after a pause.
-    """
-    mock_recorder_cls.return_value = _mock_recorder()
-    mock_sys = _mock_sys_capture()
-    mock_sac_cls.return_value = mock_sys
-    mock_session_cls.return_value = MagicMock()
 
-    async with _sys_app().run_test() as pilot:
-        await pilot.press("enter")
-        await pilot.pause(delay=0.3)
-        app: ScarecrowApp = pilot.app  # type: ignore[assignment]
-        assert app.state is AppState.RECORDING
+async def test_pause_drains_and_pauses_sys_when_mic_absent() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        system = owner.sys_capture
+        inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE, silent_chunks=0)
+        _retire_raw(owner)
+        with (
+            patch.object(
+                system, "drain_buffer_with_spans", wraps=system.drain_buffer_with_spans
+            ) as drain,
+            patch.object(system, "pause", wraps=system.pause) as pause,
+        ):
+            assert _command(owner, CommandName.PAUSE).ok
+            event = await wait_for_event(owner, is_transcript("sys"))
+        assert owner._runtime.state is RuntimeState.PAUSED
+        drain.assert_called()
+        pause.assert_called_once()
+        assert system._paused and system.buffer_seconds == 0
+        assert event is not None and event["text"] == _SYS_TEXT
 
-        app.action_pause()
-        await pilot.pause()
-        assert app.state is AppState.PAUSED
-        app._runtime_capture.update_resources(mic=None)
-        mock_sys.resume.reset_mock()
 
-        app.action_pause()
-        await pilot.pause()
-
-        assert app.state is AppState.RECORDING
-        mock_sys.resume.assert_called_once()
+async def test_resume_resumes_sys_when_mic_absent() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        assert _command(owner, CommandName.PAUSE).ok
+        assert owner._runtime.state is RuntimeState.PAUSED
+        _retire_raw(owner)
+        system = owner.sys_capture
+        with patch.object(system, "resume", wraps=system.resume) as resume:
+            assert _command(owner, CommandName.RESUME).ok
+        assert owner._runtime.state is RuntimeState.RECORDING
+        resume.assert_called_once()
+        assert not system._paused
+        inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
+        event = await wait_for_event(owner, is_transcript("sys"))
+        assert event is not None and event["text"] == _SYS_TEXT

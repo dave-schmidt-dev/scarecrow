@@ -156,32 +156,40 @@ async def test_failed_actual_source_stop_blocks_opens_after_token_release():
             )
             assert not stopped.wait(1.0).ok
             await exited(owner, stopped.operation_id)
-        with (
-            patch.object(
-                owner, "_aggregate_factory", wraps=owner._aggregate_factory
-            ) as aggregate,
-            patch.object(
-                owner, "_recorder_factory", wraps=owner._recorder_factory
-            ) as writer,
-        ):
-            with pytest.raises(RuntimeError, match="quarantined"):
-                owner.start({})
-            for effect in ("switch", "aec_replace", "rotation", "raw"):
-                result = owner._runtime.dispatch_capture_operation(
-                    OperationKind.COMMAND,
-                    lambda token, effect=effect: attempt(owner, effect, token),
-                    operation_id=f"retained-{effect}",
-                ).wait(1.0)
-                assert not result.ok and "quarantined" in result.error
-            aggregate.assert_not_called()
-            writer.assert_not_called()
-        assert owner.session is session and session.active_marker_path.exists()
-        assert source._terminal_outcome is owner._terminal_error.outcome
-        assert owner.aec_capture is source and owner.sys_capture is system
-        system.stop()
-        raw.stop()
-        batch.shutdown(wait=True)
-        owner._transcriber.shutdown()
+        try:
+            with (
+                patch.object(
+                    owner, "_aggregate_factory", wraps=owner._aggregate_factory
+                ) as aggregate,
+                patch.object(
+                    owner, "_recorder_factory", wraps=owner._recorder_factory
+                ) as writer,
+            ):
+                with pytest.raises(
+                    RuntimeError, match="terminal capture failure remains unresolved"
+                ):
+                    owner.start({})
+                for effect in ("switch", "aec_replace", "rotation", "raw"):
+                    result = owner._runtime.dispatch_capture_operation(
+                        OperationKind.COMMAND,
+                        lambda token, effect=effect: attempt(owner, effect, token),
+                        operation_id=f"retained-{effect}",
+                    ).wait(1.0)
+                    assert (
+                        not result.ok
+                        and "terminal capture failure remains unresolved"
+                        in result.error
+                    )
+                aggregate.assert_not_called()
+                writer.assert_not_called()
+            assert owner.session is session and session.active_marker_path.exists()
+            assert source._terminal_outcome is owner._terminal_error.outcome
+            assert owner.aec_capture is source and owner.sys_capture is system
+        finally:
+            system.stop()
+            raw.stop()
+            batch.shutdown(wait=True)
+            owner._transcriber.shutdown()
 
 
 async def test_actual_failed_source_outcome_blocks_without_owner_quarantine():
@@ -324,7 +332,9 @@ async def test_initial_aggregate_late_return_cannot_start_or_publish_recording()
                 item.resource is handles[0]
                 for item in owner._resource_graph.quarantined().values()
             )
-            with pytest.raises(RuntimeError, match="quarantined"):
+            with pytest.raises(
+                RuntimeError, match="terminal capture failure remains unresolved"
+            ):
                 owner.start({})
             assert constructor.call_count == 1
         assert owner.session.active_marker_path.exists()

@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from scarecrow.capture_executor import CaptureExecutor
+from scarecrow.capture_preferences import CapturePreferencesStore
 from scarecrow.components.assets import LoadReceipt, inspect_asset
 from scarecrow.components.settings_store import SettingsStore
 from scarecrow.native_runtime import RuntimeCoordinator
@@ -306,8 +308,14 @@ def test_existing_capture_worker_freezes_before_launch_and_recovery(
         SUMMARIZER_CHARS_PER_TOKEN=7,
     )
 
-    class Capture(PostprocessingMixin):
+    class Capture(PostprocessingMixin, CaptureExecutor):
         def __init__(self):
+            CaptureExecutor.__init__(
+                self,
+                preferences_store=CapturePreferencesStore(
+                    tmp_path / "worker-prefs.json"
+                ),
+            )
             self._lock = threading.RLock()
             self._session = session
             self._post_processing_pending = self._postprocessing_resumable = True
@@ -489,8 +497,14 @@ def test_invalidated_selection_preserves_failed_worker_identity(
     completed = threading.Event()
     outcomes = []
 
-    class Capture(PostprocessingMixin):
+    class Capture(PostprocessingMixin, CaptureExecutor):
         def __init__(self):
+            CaptureExecutor.__init__(
+                self,
+                preferences_store=CapturePreferencesStore(
+                    tmp_path / "worker-prefs.json"
+                ),
+            )
             self._lock = threading.RLock()
             self._session = session
             self._post_processing_pending = self._postprocessing_resumable = True
