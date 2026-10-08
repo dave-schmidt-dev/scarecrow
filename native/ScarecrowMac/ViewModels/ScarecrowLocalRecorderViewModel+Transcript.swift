@@ -274,6 +274,7 @@ extension ScarecrowLocalRecorderViewModel {
             errorMessage = nil
         }
         if event.name == "pipeline_finished" {
+            pipelineFinishedRevision += 1
             pendingProcessingControl = nil
             if event.success == true {
                 if event.discarded == true {
@@ -337,6 +338,11 @@ extension ScarecrowLocalRecorderViewModel {
         }
         if event.name == "warning" || event.name == "error" {
             if errorMessage != event.text { errorMessage = event.text }
+        }
+        if event.name == "warning", event.recoveryKind == "legacy",
+           let count = event.recoveryCount, count > 0, let message = event.text {
+            let notice = ScarecrowLegacyRecoveryNotice(count: count, message: message)
+            if legacyRecoveryNotice != notice { legacyRecoveryNotice = notice }
         }
     }
 

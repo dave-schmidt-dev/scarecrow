@@ -4,7 +4,7 @@ import SwiftUI
 
 // BEGIN ROOT FIXTURE SCRATCH
 /// Same Foundation-only ownership rules compile in the host and test runner.
-private enum RootFixtureScratch {
+enum RootFixtureScratch {
     static let runnerID = "com.zerodelta.scarecrow.mac.project-root-ui-tests.xctrunner"
     static func require(_ condition: Bool, _ reason: String) throws {
         if !condition { throw NSError(domain: "RootFixtureScratch", code: 1,
@@ -94,6 +94,8 @@ private final class FixtureOwner: ObservableObject {
     let suite: String
     let defaults: UserDefaults
     let bridge: FixtureBridge
+    let recordingsDirectory: URL
+    let scenario: FixtureScenario?
     let recorder: ScarecrowLocalRecorderViewModel
     let nearby: ScarecrowMacNearbyViewModel
     let destination: ScarecrowDesign.Destination
@@ -117,6 +119,14 @@ private final class FixtureOwner: ObservableObject {
                 temporary: URL(fileURLWithPath: root).standardizedFileURL)
         } catch { fatalError("Fixture scratch ownership rejected: \(error)") }
         self.nonce = nonce; self.directory = directory
+        let scenarioValue = FixtureScenario.resolve(env)
+        let recordingsURL = scenarioValue == nil ? directory : directory.appendingPathComponent("recordings")
+        if let scenarioValue {
+            do { try FixtureScenarioSupport.prepare(scenarioValue, recordingsDirectory: recordingsURL) }
+            catch { fatalError("Synthetic scenario setup failed: \(error)") }
+        }
+        scenario = scenarioValue
+        recordingsDirectory = recordingsURL
         suite = "ScarecrowRootUI.\(nonce)"
         defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
@@ -125,18 +135,22 @@ private final class FixtureOwner: ObservableObject {
             defaults.set(size, forKey: ScarecrowMacTextSize.userDefaultsKey)
         }
         width = env["SCARECROW_UI_WIDTH"] == "1040" ? 1040 : 720
-        destination = env["SCARECROW_UI_DESTINATION"] == "capture" ? .capture : .settings
-        bridge = FixtureBridge(directory: directory, nonce: nonce,
-                               extremes: env["SCARECROW_UI_EXTREMES"] == "1")
+        switch scenarioValue {
+        case .metadataRetry, .recoverySuccess, .recoveryRefusal: destination = .recordings
+        case .voicesRetry: destination = .settings
+        case nil: destination = env["SCARECROW_UI_DESTINATION"] == "capture" ? .capture : .settings
+        }
+        bridge = FixtureBridge(directory: directory, recordingsDirectory: recordingsURL,
+            nonce: nonce, scenario: scenarioValue, extremes: env["SCARECROW_UI_EXTREMES"] == "1")
         recorder = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: FixturePermission())
         let keychain = ScarecrowNearbyKeychain(service: suite, defaults: defaults, useVolatileStore: true)
-        nearby = ScarecrowMacNearbyViewModel(keychain: keychain, recordingsDirectory: directory)
+        nearby = ScarecrowMacNearbyViewModel(keychain: keychain, recordingsDirectory: recordingsURL)
         precondition(nearby.state == .notPaired)
         bridge.audit()
     }
 
     var root: some View {
-        ScarecrowMacContentView(model: recorder, recordingsDirectory: directory,
+        ScarecrowMacContentView(model: recorder, recordingsDirectory: recordingsDirectory,
             componentClient: ScarecrowComponentClient { role, completion in
                 completion(.success(.init(role: role, state: .unknown,
                     observedAt: Date(), source: "Synthetic UI fixture"))); return {}
@@ -160,6 +174,7 @@ private final class FixtureOwner: ObservableObject {
     }
     /// Render the existing mounted content only. No WindowServer or replacement view.
     private func renderPendingRequests() {
+        bridge.processPendingControlRequests()
         guard let files = try? FileManager.default.contentsOfDirectory(at: directory,
             includingPropertiesForKeys: nil) else { return }
         for file in files where file.lastPathComponent.hasSuffix(".request.json") {
@@ -224,6 +239,7 @@ private final class FixtureOwner: ObservableObject {
             "capture_kind": "mounted-view-content", "root_title": title, "images": images,
             "occlusion_verified": false]
         let file = try RootFixtureScratch.renderFile(directory, requestID: requestID, suffix: "response.json")
+        bridge.audit()
         try JSONSerialization.data(withJSONObject: response).write(to: file, options: .atomic)
     }
 }
@@ -234,94 +250,6 @@ private final class FixturePermission: ScarecrowMacMicrophonePermissionProviding
     func requestRecordingPermission() async -> Bool {
         fatalError("Fixture must never request OS recording permission")
     }
-}
-
-/// Only the existing correlated component commands are simulated.
-@MainActor
-private final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServing {
-    var onEvent: ((ScarecrowBridgeEvent) -> Void)?
-    var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
-    var listeners: [UUID: @MainActor (ScarecrowBridgeConnectionState) -> Void] = [:]
-    let directory: URL
-    let nonce: String
-    let extremes: Bool
-    var calls: [String] = []
-    var revision = 0
-    var asset: [String: Any]?
-    init(directory: URL, nonce: String, extremes: Bool) {
-        self.directory = directory; self.nonce = nonce; self.extremes = extremes
-    }
-    func connect() async {
-        onConnectionState?(.connected)
-        for callback in listeners.values { callback(.connected) }
-    }
-    func disconnect() { onConnectionState?(.disconnected) }
-    func reconfigure(recordingsDirectory: URL) async {
-        precondition(recordingsDirectory.standardizedFileURL == directory)
-    }
-    func send(command: String, payload: [String: String]) async throws {
-        fatalError("Forbidden runtime command in fixture: \(command)")
-    }
-    func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String,
-                      accepted: Bool, note: String?) async throws {
-        fatalError("Forbidden owner decision in fixture")
-    }
-    func subscribeComponentConnectionStates(
-        _ callback: @escaping @MainActor (ScarecrowBridgeConnectionState) -> Void
-    ) -> ScarecrowBridgeCancellable {
-        let id = UUID(); listeners[id] = callback
-        return ScarecrowBridgeAnyCancellable { [weak self] in
-            Task { @MainActor in self?.listeners.removeValue(forKey: id) }
-        }
-    }
-    func sendComponentCommand(name: String, payload: [String: Any], requestID: String,
-                              timeout: TimeInterval) async throws -> ScarecrowRecordingDocumentResponse {
-        guard ["component_settings", "component_inspect", "component_select", "component_clear"].contains(name),
-              let generation = payload["generation"], timeout > 0, timeout <= 30 else {
-            fatalError("Forbidden component command in fixture")
-        }
-        calls.append(name)
-        defer { audit() }
-        var body: [String: Any] = ["request_id": requestID, "generation": generation, "load_verified": false]
-        if name == "component_inspect" {
-            guard let path = payload["path"] as? String else { throw FixtureError.invalid }
-            body["asset"] = makeAsset(path: path)
-        } else {
-            if name == "component_select" {
-                guard payload["expected_revision"] as? Int == revision,
-                      let path = payload["path"] as? String else { throw FixtureError.invalid }
-                guard payload["verify"] as? Bool == false else { throw FixtureError.ownerUnavailable }
-                asset = makeAsset(path: path); revision += 1
-            }
-            if name == "component_clear" {
-                guard payload["expected_revision"] as? Int == revision else { throw FixtureError.invalid }
-                if asset != nil { asset = nil; revision += 1 }
-            }
-            body["selection"] = ["revision": revision, "asset": asset as Any? ?? NSNull(),
-                                 "receipt": NSNull(), "invalidated": false]
-            body["applies_to"] = "next_summary_admission"
-        }
-        return .init(requestID: requestID, command: name, ok: true, state: "idle",
-                     payloadData: try JSONSerialization.data(withJSONObject: body))
-    }
-    private func makeAsset(path: String) -> [String: Any] {
-        ["path": path, "sha256": String(repeating: "a", count: 64), "size": 128,
-         "metadata": ["architecture": extremes ? String(repeating: "A", count: 512) : "gemma4",
-                      "tensor_count": 1, "name": extremes ? String(repeating: "N", count: 512) : "Synthetic model",
-                      "license": extremes ? String(repeating: "L", count: 512) as Any : NSNull(),
-                      "quantization": NSNull()]]
-    }
-    func audit() {
-        // This file proves synthetic transport state, never rendered UI reachability.
-        let body: [String: Any] = ["nonce": nonce, "pid": ProcessInfo.processInfo.processIdentifier,
-            "bundle_id": Bundle.main.bundleIdentifier!, "executable": Bundle.main.executableURL!.path,
-            "calls": calls, "revision": revision, "asset_path": asset?["path"] ?? NSNull(),
-            "forbidden_commands": [], "synthetic": true]
-        do { try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]).write(
-            to: directory.appendingPathComponent("audit.json"), options: .atomic) }
-        catch { fatalError("Cannot retain fixture audit: \(error)") }
-    }
-    private enum FixtureError: Error { case invalid, ownerUnavailable }
 }
 
 @main

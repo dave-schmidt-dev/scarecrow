@@ -40,6 +40,10 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public var wordCount: Int { telemetry.wordCount }
     @Published public internal(set) var pendingDecision: ScarecrowBridgeDecisionRequest?
     @Published public internal(set) var errorMessage: String?
+    @Published public internal(set) var legacyRecoveryNotice: ScarecrowLegacyRecoveryNotice?
+    /// Admission is pending before the runtime can publish Processing.
+    @Published public internal(set) var isCheckingLegacyRecording = false
+    @Published public internal(set) var pipelineFinishedRevision = 0
     @Published public internal(set) var annotationNotice: String?
     @Published public internal(set) var annotationNoticeIsError = false
     @Published public internal(set) var isAnnotationMutationInFlight = false

@@ -409,6 +409,10 @@ public enum ScarecrowBridgeFrameParser {
         let processingSkipped = payload["processing_skipped"] as? Bool
         let discarded = payload["discarded"] as? Bool
         let liveUpdate = name == "recording_live" ? try ScarecrowLiveUpdate.decode(payload) : nil
+        let recoveryKind = payload["recovery_kind"] as? String
+        let recoveryCount = recoveryKind == "legacy"
+            ? recordingWireInteger(payload["recovery_count"]).flatMap { $0 > 0 ? $0 : nil }
+            : nil
         return .init(
             name: name,
             state: state,
@@ -427,7 +431,9 @@ public enum ScarecrowBridgeFrameParser {
             annotationSessionID: payload["session_id"] as? String,
             timestamp: date(object["timestamp"]),
             sessionStartedAt: date(payload["started_at"]),
-            liveUpdate: liveUpdate)
+            liveUpdate: liveUpdate,
+            recoveryKind: recoveryKind,
+            recoveryCount: recoveryCount)
     }
 
     private static func responseEventName(for command: String, ok: Bool?) -> String? {

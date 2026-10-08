@@ -20,7 +20,6 @@ struct ScarecrowVoicesView: View {
     var historicalEntries: [ScarecrowVoiceImportEntry] = []
     /// Audio source for a reference label; nil keeps Load Audio disabled with its reason shown.
     var clipSource: (String) -> ScarecrowVoiceClipSource? = { _ in nil }
-    @State private var drafts: [String: String] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
@@ -28,7 +27,7 @@ struct ScarecrowVoicesView: View {
                 Image(systemName: ScarecrowMacSettingsSibling.voices.symbolName)
                     .foregroundStyle(Color.scarecrowAccent).accessibilityHidden(true)
                 Text(ScarecrowMacSettingsSibling.voices.title)
-                    .font(ScarecrowDesign.Typography.section).foregroundStyle(Color.scarecrowTextPrimary)
+                    .scarecrowFont(ScarecrowFont.section).foregroundStyle(Color.scarecrowTextPrimary)
                 if model.isBusy { ProgressView().controlSize(.small) }
             }
             .accessibilityElement(children: .combine)
@@ -42,7 +41,7 @@ struct ScarecrowVoicesView: View {
             if !model.tentativeRows.isEmpty { tentativeSection }
             importSection
             if let notice = model.notice {
-                Text(notice).font(.caption).foregroundStyle(Color.scarecrowError)
+                Text(notice).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("scarecrow.voices.notice")
             }
@@ -61,7 +60,7 @@ struct ScarecrowVoicesView: View {
     }
 
     private func note(_ text: String, _ id: String) -> some View {
-        Text(text).font(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+        Text(text).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("scarecrow.voices.\(id)")
     }
@@ -82,16 +81,16 @@ struct ScarecrowVoicesView: View {
                 .accessibilityLabel("Color for \(row.name)")
                 .accessibilityIdentifier(ScarecrowVoicesID.color(row.label))
                 TextField("Speaker name", text: Binding(
-                    get: { drafts[row.label] ?? row.name }, set: { drafts[row.label] = $0 }))
-                    .textFieldStyle(.roundedBorder).disabled(!model.canMutate)
+                    get: { model.nameDraft(for: row.label, savedName: row.name) },
+                    set: { model.setNameDraft(label: row.label, value: $0) }))
+                    .textFieldStyle(.roundedBorder).disabled(!model.isEnabled)
                     .onSubmit {
-                        let draft = drafts[row.label] ?? row.name
-                        drafts[row.label] = nil
+                        let draft = model.nameDraft(for: row.label, savedName: row.name)
                         Task { await model.rename(label: row.label, to: draft) }
                     }
                     .accessibilityIdentifier(ScarecrowVoicesID.name(row.label))
             }
-            Text(model.statusText(for: row)).font(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+            Text(model.statusText(for: row)).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
                 .accessibilityIdentifier("scarecrow.voices.\(row.label).status")
             if row.reference != nil { referenceControls(row) }
         }
@@ -130,14 +129,14 @@ struct ScarecrowVoicesView: View {
 
     private var tentativeSection: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            Text("Tentative review").font(ScarecrowDesign.Typography.label).foregroundStyle(Color.scarecrowTextMuted)
+            Text("Tentative review").scarecrowFont(ScarecrowFont.label).foregroundStyle(Color.scarecrowTextMuted)
             ForEach(model.tentativeRows) { row in
                 let reason = model.confirmDisabledReason(for: row.label)
                 HStack(spacing: ScarecrowDesign.Spacing.s) {
                     Button("Confirm \(row.name)") { Task { await model.confirmTentative(label: row.label) } }
                         .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent)).disabled(reason != nil)
                         .accessibilityIdentifier(ScarecrowVoicesID.confirm(row.label))
-                    if let reason { Text(reason).font(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                    if let reason { Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
                         .fixedSize(horizontal: false, vertical: true) }
                 }
             }
@@ -185,7 +184,7 @@ struct ScarecrowVoicesSettingsHost: View {
                 ScarecrowVoicesView(model: model)
             } else {
                 Text("Voices is unavailable until the speech runtime offers it.")
-                    .font(ScarecrowDesign.Typography.body).foregroundStyle(Color.scarecrowTextSecondary)
+                    .scarecrowFont(ScarecrowFont.body).foregroundStyle(Color.scarecrowTextSecondary)
                     .accessibilityIdentifier("scarecrow.voices.unavailable")
             }
         }

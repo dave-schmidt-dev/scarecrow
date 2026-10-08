@@ -459,6 +459,7 @@ class HeadlessCaptureExecutor(
             if resource is self._aec_capture:
                 resume(mic=not self._mic_muted, far=not self._sys_muted)
                 self._assert_hardware_open_admitted(resource=resource)
+                self._log_aec_started("resume")
             elif not (
                 (resource is self._audio_recorder and self._mic_muted)
                 or (resource is self._sys_capture and self._sys_muted)

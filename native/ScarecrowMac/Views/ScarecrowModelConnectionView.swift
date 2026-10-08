@@ -44,7 +44,7 @@ struct ScarecrowModelConnectionView: View {
                         .accessibilityIdentifier("models.connection.embedded")
                 }
                 Text(model.statusMessage)
-                    .font(ScarecrowDesign.Typography.caption)
+                    .scarecrowFont(ScarecrowFont.caption)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("models.connection.status")
@@ -55,12 +55,12 @@ struct ScarecrowModelConnectionView: View {
                             .accessibilityIdentifier("models.connection.model.\(item.name)")
                         if let context = item.contextLength {
                             Text("Loaded context \(context)")
-                                .font(ScarecrowDesign.Typography.caption)
+                                .scarecrowFont(ScarecrowFont.caption)
                                 .foregroundStyle(Color.scarecrowTextSecondary)
                         }
                     }
                     if probe.truncated {
-                        Text("List truncated.").font(ScarecrowDesign.Typography.caption)
+                        Text("List truncated.").scarecrowFont(ScarecrowFont.caption)
                     }
                 }
             }

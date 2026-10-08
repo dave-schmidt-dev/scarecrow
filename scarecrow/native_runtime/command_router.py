@@ -469,18 +469,22 @@ class CommandRouterMixin:
                     RuntimeErrorCode.BUSY,
                     f"cannot recover while runtime is {state.value}",
                 )
-            raw_session_dir = payload.get("session_dir")
-            if (
-                not isinstance(raw_session_dir, str)
-                or not raw_session_dir.strip()
-                or "/" in raw_session_dir
-                or "\\" in raw_session_dir
-                or raw_session_dir in (".", "..")
-            ):
+            from scarecrow.capture_executor import legacy_reprocessing as legacy
+
+            try:
+                raw_session_dir, digest = legacy.validate_recovery_selection(payload)
+            except ValueError as error:
                 raise RuntimeCommandError(
-                    RuntimeErrorCode.INVALID_COMMAND,
-                    "session_dir must be a bare directory name",
-                )
+                    RuntimeErrorCode.INVALID_COMMAND, str(error)
+                ) from error
+            if digest is not None:
+                try:
+                    self.reprocess_legacy(raw_session_dir, digest)
+                except Exception as error:
+                    raise RuntimeCommandError(
+                        RuntimeErrorCode.UNAVAILABLE, str(error)
+                    ) from error
+                return {"result": "reprocessing", "session_dir": raw_session_dir}
             recovered = self.recover_postprocessing(raw_session_dir)
             if not recovered:
                 raise RuntimeCommandError(

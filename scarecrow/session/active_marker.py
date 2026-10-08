@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 
 import psutil
@@ -338,6 +340,159 @@ class SessionMarkerMixin:
                 finally:
                     with contextlib.suppress(OSError):
                         fcntl.flock(claim_handle.fileno(), fcntl.LOCK_UN)
+
+    def claim_legacy_reprocessing_marker(self, original: bytes) -> bytes | None:
+        """Claim exact stale legacy evidence only for explicit reprocessing."""
+        try:
+            data = json.loads(original)
+            create_time = _this_process_create_time()
+            if (
+                not isinstance(data, dict)
+                or type(data.get("pid")) is not int
+                or data["pid"] <= 0
+                or data.get("owner") is not None
+                or data.get("phase") not in {None, *_PHASE_LABELS}
+                or create_time is None
+            ):
+                return None
+            adopted = dict(data)
+            adopted.update(
+                owner="local-capture",
+                pid=os.getpid(),
+                create_time=create_time,
+                phase=PHASE_COMPRESS,
+                legacy_reprocessing={
+                    "original_marker_digest": hashlib.sha256(original).hexdigest(),
+                    "previous_phase": data.get("phase"),
+                },
+            )
+            claimed = json.dumps(
+                adopted, sort_keys=True, separators=(",", ":")
+            ).encode()
+            return claimed if self._replace_legacy_marker(original, claimed) else None
+        except (ValueError, TypeError):
+            return None
+
+    def rollback_legacy_reprocessing_marker(
+        self, original: bytes, claimed: bytes, checkpoint: bytes | None
+    ) -> bool:
+        """Restore failed startup only while this exact claim is still ours."""
+        try:
+            data = json.loads(claimed)
+            if (
+                data.get("owner") != "local-capture"
+                or data.get("pid") != os.getpid()
+                or data.get("create_time") != _this_process_create_time()
+            ):
+                return False
+        except (ValueError, TypeError, AttributeError):
+            return False
+        return self._replace_legacy_marker(
+            claimed, original, rollback=True, checkpoint=checkpoint
+        )
+
+    def _replace_legacy_marker(
+        self, expected: bytes, replacement: bytes, *, rollback=False, checkpoint=None
+    ) -> bool:
+        """Pin regular files and serialize legacy claim/rollback across processes."""
+        with self._mutation_lock:
+            directory = lock_fd = None
+            created_temporary = False
+            temporary = f".active.{os.getpid()}.legacy.tmp"
+            try:
+                directory = os.open(
+                    self.session_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                )
+                lock_fd = os.open(
+                    ".active.claim.lock",
+                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    0o600,
+                    dir_fd=directory,
+                )
+                if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+                    return False
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+                def read_regular(name):
+                    fd = os.open(
+                        name,
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        dir_fd=directory,
+                    )
+                    with os.fdopen(fd, "rb") as handle:
+                        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                            raise ValueError("nonregular legacy evidence")
+                        return handle.read(1024 * 1024 + 1)
+
+                if read_regular(".active") != expected:
+                    return False
+                if not rollback:
+                    if session_is_live(self.session_dir):
+                        return False
+                    for name in (
+                        ".native-pipeline.json",
+                        ".native-processing-control.json",
+                        ".native-decisions",
+                        "phone_import.json",
+                        "iphone_events.jsonl",
+                    ):
+                        try:
+                            os.stat(name, dir_fd=directory, follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        return False
+                else:
+                    try:
+                        current_checkpoint = read_regular(".native-pipeline.json")
+                    except FileNotFoundError:
+                        current_checkpoint = None
+                    if current_checkpoint != checkpoint:
+                        return False
+                fd = os.open(
+                    temporary,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=directory,
+                )
+                created_temporary = True
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(replacement)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if read_regular(".active") != expected:
+                    return False
+                if (
+                    rollback
+                    and checkpoint is not None
+                    and read_regular(".native-pipeline.json") != checkpoint
+                ):
+                    return False
+                os.replace(
+                    temporary, ".active", src_dir_fd=directory, dst_dir_fd=directory
+                )
+                os.fsync(directory)
+                if rollback and checkpoint is not None:
+                    # Retire evidence only after the restored marker is durable.
+                    if (
+                        read_regular(".active") != replacement
+                        or read_regular(".native-pipeline.json") != checkpoint
+                    ):
+                        return False
+                    os.unlink(".native-pipeline.json", dir_fd=directory)
+                    os.fsync(directory)
+                return True
+            except (OSError, ValueError, TypeError):
+                return False
+            finally:
+                if directory is not None and created_temporary:
+                    with contextlib.suppress(OSError):
+                        os.unlink(temporary, dir_fd=directory)
+                if lock_fd is not None:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    os.close(lock_fd)
+                if directory is not None:
+                    os.close(directory)
 
     def update_active_metadata(self, **updates: object) -> bool:
         """Atomically update a truthful local marker, preserving unknown keys."""

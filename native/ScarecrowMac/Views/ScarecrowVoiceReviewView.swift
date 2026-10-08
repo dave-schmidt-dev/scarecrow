@@ -27,7 +27,7 @@ struct ScarecrowVoiceReviewView: View {
             }
             if let text = model.statusText {
                 Text(text)
-                    .font(.caption)
+                    .scarecrowFont(.caption)
                     .foregroundStyle(statusColor)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("scarecrow.voice.status")

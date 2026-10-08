@@ -22,6 +22,24 @@ from scarecrow.runtime_protocol import DecisionKind, DecisionRequest, DecisionRe
 log = logging.getLogger(__name__)
 
 
+def parse_decision_result(
+    payload: Mapping[str, object], request_id: str
+) -> DecisionResult:
+    """Parse a decision response without resolving or publishing it."""
+    raw_kind = payload.get("kind")
+    kind = (
+        raw_kind if isinstance(raw_kind, DecisionKind) else DecisionKind(str(raw_kind))
+    )
+    accepted = bool(payload.get("accepted", True))
+    return DecisionResult(
+        request_id,
+        kind,
+        payload.get("value"),
+        accepted=accepted,
+        note=payload.get("note") if isinstance(payload.get("note"), str) else None,
+    )
+
+
 @runtime_checkable
 class DecisionAdapter(Protocol):
     """Structural interface for a decision request/response adapter."""

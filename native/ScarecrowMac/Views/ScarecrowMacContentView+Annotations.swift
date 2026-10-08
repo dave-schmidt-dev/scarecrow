@@ -11,7 +11,7 @@ extension ScarecrowMacContentView {
     func decisionCard(_ request: ScarecrowBridgeDecisionRequest) -> some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                Text("\(request.kind.uppercased()) DECISION").font(ScarecrowDesign.Typography.eyebrow).foregroundStyle(Color.scarecrowAccent)
+                Text("\(request.kind.uppercased()) DECISION").scarecrowFont(ScarecrowFont.eyebrow).foregroundStyle(Color.scarecrowAccent)
                 inlineMarkdown(request.prompt).foregroundStyle(Color.scarecrowTextPrimary)
                 if request.kind.caseInsensitiveCompare("task") == .orderedSame {
                     if let tasks = request.tasks, !tasks.isEmpty {
@@ -28,7 +28,7 @@ extension ScarecrowMacContentView {
                             .foregroundStyle(Color.scarecrowTextSecondary)
                     }
                     Text("Replacement tasks, one per line")
-                        .font(.caption)
+                        .scarecrowFont(.caption)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                     TextEditor(text: $model.decisionText)
                         .frame(minHeight: 72, maxHeight: 120)
@@ -41,7 +41,7 @@ extension ScarecrowMacContentView {
                     if let suggestion = request.suggestion {
                         HStack {
                             Text(suggestion.displayLabel)
-                                .font(.caption)
+                                .scarecrowFont(.caption)
                                 .foregroundStyle(Color.scarecrowTextSecondary)
                                 .accessibilityIdentifier("scarecrow.speaker.suggestion")
                             Spacer()
@@ -113,7 +113,7 @@ extension ScarecrowMacContentView {
                     model.setMuted(source: source, muted: !muted)
                 } label: {
                     Image(systemName: muted ? mutedSymbol : symbol)
-                        .font(.system(.body, design: .default, weight: .semibold))
+                        .scarecrowFont(.system(.body, design: .default, weight: .semibold))
                         .foregroundStyle(Color.scarecrowTextSecondary)
                         .frame(
                             minWidth: ScarecrowDesign.Metrics.minimumHitTarget,
@@ -131,9 +131,9 @@ extension ScarecrowMacContentView {
                         HStack(spacing: ScarecrowDesign.Spacing.xs) {
                             Text("\(label) · \(gain.capitalized)")
                             Image(systemName: "chevron.down")
-                                .font(.caption2)
+                                .scarecrowFont(.caption2)
                         }
-                        .font(.system(.body, design: .default, weight: .semibold))
+                        .scarecrowFont(.system(.body, design: .default, weight: .semibold))
                         .foregroundStyle(Color.scarecrowTextPrimary)
                         ScarecrowMacLevelMeter(level: muted ? 0 : value, isMuted: muted)
                             .frame(width: 184, alignment: .leading)
@@ -256,12 +256,12 @@ extension ScarecrowMacContentView {
 
                 if let selected {
                     Text("\(selected.categoryTitle) • \(formatElapsed(selected.elapsed))")
-                        .font(ScarecrowDesign.Typography.eyebrow)
+                        .scarecrowFont(ScarecrowFont.eyebrow)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                         .accessibilityIdentifier("scarecrow.annotation-pane.metadata")
                 } else {
                     Text("New \(category.title.lowercased()) item")
-                        .font(ScarecrowDesign.Typography.eyebrow)
+                        .scarecrowFont(ScarecrowFont.eyebrow)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                         .accessibilityIdentifier("scarecrow.annotation-pane.metadata")
                 }
@@ -286,14 +286,14 @@ extension ScarecrowMacContentView {
                     .accessibilityIdentifier("scarecrow.annotation-pane.close")
             }
             Text(category.purpose)
-                .font(ScarecrowDesign.Typography.body)
+                .scarecrowFont(ScarecrowFont.body)
                 .foregroundStyle(Color.scarecrowTextSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("scarecrow.annotation-pane.guidance")
             if let hint = category.formatHint {
                 Text(hint)
-                    .font(.callout.monospaced())
+                    .scarecrowFont(.callout.monospaced())
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
@@ -301,12 +301,12 @@ extension ScarecrowMacContentView {
             }
             if model.canAnnotate && category.flagsMomentWhenEmpty && isNew {
                 Text("Save an empty draft to flag this moment without text.")
-                    .font(.callout)
+                    .scarecrowFont(.callout)
                     .foregroundStyle(Color.scarecrowTextSecondary)
             }
             if category == .speakers, let notice = model.speakerRecallNotice {
                 HStack {
-                    Text(notice).font(.callout)
+                    Text(notice).scarecrowFont(.callout)
                     Spacer()
                     if notice.hasPrefix("Recalled from"), !model.speakerHints.isEmpty {
                         Button("Use recalled names") { annotationDraft = model.speakerHints }
@@ -325,18 +325,18 @@ extension ScarecrowMacContentView {
             }
             if category == .name {
                 TextField(category.prompt, text: $annotationDraft)
-                    .font(ScarecrowDesign.Typography.body)
+                    .scarecrowFont(ScarecrowFont.body)
                     .textFieldStyle(.roundedBorder)
                     .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
                     .accessibilityIdentifier("scarecrow.annotation-pane.editor")
             } else {
                 TextEditor(text: $annotationDraft)
-                    .font(ScarecrowDesign.Typography.body)
+                    .scarecrowFont(ScarecrowFont.body)
                     .frame(minHeight: 70, maxHeight: 140)
                     .overlay(alignment: .topLeading) {
                         if isEmpty {
                             Text(category.prompt)
-                                .font(ScarecrowDesign.Typography.body)
+                                .scarecrowFont(ScarecrowFont.body)
                                 .foregroundStyle(Color.scarecrowTextSecondary)
                                 .padding(.horizontal, 5)
                                 .padding(.top, 0)
@@ -355,7 +355,7 @@ extension ScarecrowMacContentView {
                 HStack(spacing: ScarecrowDesign.Spacing.s) {
                     ProgressView().controlSize(.small)
                     Text(label)
-                        .font(.callout)
+                        .scarecrowFont(.callout)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                 }
                 .accessibilityIdentifier("scarecrow.annotation-pane.progress")

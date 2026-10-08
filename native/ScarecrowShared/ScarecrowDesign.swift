@@ -340,11 +340,11 @@ public struct ScarecrowFieldSignalRail: View {
                 .frame(width: 4)
             VStack(alignment: .leading, spacing: 3) {
                 Text(state.label)
-                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .scarecrowFont(.eyebrow)
                     .tracking(1.2)
                     .foregroundStyle(tint)
                 Text(detail)
-                    .font(ScarecrowDesign.Typography.body)
+                    .scarecrowFont(.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
             }
             Spacer(minLength: 0)
@@ -447,10 +447,10 @@ public struct ScarecrowRecordingRail<Leading: View, Trailing: View>: View {
                         .imageScale(.large)
                         .fontWeight(.bold)
                     Text(isRecording ? "Stop" : "Start")
-                        .font(ScarecrowDesign.Typography.eyebrow)
+                        .scarecrowFont(.eyebrow)
                     if let visibleElapsedText {
                         Text(visibleElapsedText)
-                            .font(.caption2.monospacedDigit())
+                            .scarecrowFont(.caption2.monospacedDigit())
                             .accessibilityIdentifier("scarecrow.recording.elapsed")
                     }
                 }

@@ -411,7 +411,7 @@ def test_installed_pre_push_executes_once_and_preserves_stdin_and_status(
 
 
 def test_public_package_version_and_optional_prototype_dependencies() -> None:
-    """The maintenance package is 3.0; Textual is a prototype-only invocation."""
+    """The maintenance package is 3.1; Textual is a prototype-only invocation."""
     import tomllib
     from pathlib import Path
 
@@ -419,7 +419,7 @@ def test_public_package_version_and_optional_prototype_dependencies() -> None:
 
     root = Path(__file__).resolve().parents[1]
     metadata = tomllib.loads((root / "pyproject.toml").read_text())
-    assert metadata["project"]["version"] == scarecrow.__version__ == "3.0.0"
+    assert metadata["project"]["version"] == scarecrow.__version__ == "3.1.0"
     dependencies = metadata["project"]["dependencies"]
     development = metadata["dependency-groups"]["dev"]
     assert not any("textual" in item.lower() for item in dependencies + development)
@@ -428,7 +428,7 @@ def test_public_package_version_and_optional_prototype_dependencies() -> None:
     native_project = (
         root / "native/ScarecrowMVP.xcodeproj/project.pbxproj"
     ).read_text()
-    assert "MARKETING_VERSION = 0.2.0;" in native_project
+    assert "MARKETING_VERSION = 0.3.0;" in native_project
 
 
 def test_production_imports_do_not_require_textual() -> None:

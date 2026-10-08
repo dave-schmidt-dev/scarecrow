@@ -19,28 +19,29 @@ extension ScarecrowMacContentView {
 
 /// Native controls share the recorder VM used by the dock and its meters.
 struct ScarecrowCaptureAudioPopover: View {
+    @Environment(\.scarecrowTextScale) private var textScale
     @ObservedObject var model: ScarecrowLocalRecorderViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             HStack {
-                Text("Audio").font(ScarecrowDesign.Typography.section)
+                Text("Audio").scarecrowFont(ScarecrowFont.section)
                 Spacer(minLength: 0)
                 action("Refresh", id: "refresh", enabled: model.connectionState == .connected && model.capabilities.contains("capture_snapshot")) {
                     model.requestCaptureSnapshot()
-                }.frame(width: 70)
+                }.frame(width: 70 * textScale)
                 action("Done", id: "dismiss", key: "\u{1b}") { model.showsAudioControls = false }
-                    .frame(width: 60)
+                    .frame(width: 60 * textScale)
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                    Text("Microphone").font(.headline)
-                    ScarecrowCaptureInputPicker(model: model).frame(height: 28)
+                    Text("Microphone").scarecrowFont(.headline)
+                    ScarecrowCaptureInputPicker(model: model).frame(height: 28 * textScale)
                     Text(model.activeInputLabel).fixedSize(horizontal: false, vertical: true)
                     channel("Microphone", source: "mic")
                     channel("System", source: "sys")
                     Divider()
-                    Text("Remembered app routing").font(.headline)
+                    Text("Remembered app routing").scarecrowFont(.headline)
                     notice("Saved preferences only. Runtime filtering unsupported; applied routing and source timing unavailable.", id: "scarecrow.audio.routing.unsupported")
                     HStack {
                         action("Include", id: "mode.include", enabled: model.canEditCapturePreferences) {
@@ -51,7 +52,8 @@ struct ScarecrowCaptureAudioPopover: View {
                         }
                     }
                     notice(savedRoutingPreferenceLabel, id: "scarecrow.audio.saved-routing")
-                    Text(model.captureInventoryLabel).accessibilityIdentifier("scarecrow.audio.inventory")
+                    notice(model.captureInventoryLabel, id: "scarecrow.audio.inventory", font: .callout,
+                           textColor: NSColor(Color.scarecrowTextPrimary))
                     ForEach(model.captureApps) { app in
                         let mode = model.desiredRoutingMode == .all ? ScarecrowCaptureRoutingMode.exclude : model.desiredRoutingMode
                         let selected = model.selectedCaptureApps(mode: mode).contains(app.bundleID)
@@ -61,7 +63,7 @@ struct ScarecrowCaptureAudioPopover: View {
                                     && app.bundleID != "com.zerodelta.scarecrow.mac") {
                                 model.selectCaptureApp(app, selected: !selected)
                             }
-                            Text(appLabel(app)).font(.caption).fixedSize(horizontal: false, vertical: true)
+                            Text(appLabel(app)).scarecrowFont(.caption).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     notice("Saved exclusions are not applied during capture.", id: "scarecrow.audio.self-exclusion")
@@ -70,7 +72,7 @@ struct ScarecrowCaptureAudioPopover: View {
                            id: "scarecrow.audio.permission")
                     if let notice = model.captureNotice { Text(notice).foregroundStyle(Color.scarecrowWarning) }
                 }
-                .font(.callout)
+                .scarecrowFont(.callout)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.trailing, 4)
@@ -112,12 +114,13 @@ struct ScarecrowCaptureAudioPopover: View {
                 }
             }
             Text("Desired \(model.desiredGain(source: source)?.rawValue ?? "unknown"); applied \(gain.map { String($0) } ?? "unknown")\(pendingMute == nil ? "" : "; mute pending")")
-                .font(.caption).fixedSize(horizontal: false, vertical: true)
+                .scarecrowFont(.caption).fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private func notice(_ text: String, id: String) -> some View {
-        ScarecrowCaptureNoticeText(text: text, identifier: id)
+    private func notice(_ text: String, id: String, font: ScarecrowFont = .body,
+                        textColor: NSColor? = nil) -> some View {
+        ScarecrowCaptureNoticeText(text: text, identifier: id, font: font, textColor: textColor)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -130,7 +133,7 @@ struct ScarecrowCaptureAudioPopover: View {
                         perform: @escaping @MainActor () -> Void) -> some View {
         ScarecrowCaptureAction(title: title, identifier: "scarecrow.audio.\(id)", key: key,
                                enabled: enabled, perform: perform)
-            .frame(maxWidth: .infinity).frame(height: 28)
+            .frame(maxWidth: .infinity).frame(height: 28 * textScale)
     }
 }
 
@@ -160,13 +163,14 @@ struct ScarecrowCaptureAction: NSViewRepresentable {
         let button = Button(title: title, target: nil, action: #selector(Button.invoke))
         button.target = button
         button.bezelStyle = .rounded
-        button.font = .systemFont(ofSize: 12)
+        button.font = ScarecrowFont.system(size: 12).nsFont(scale: context.environment.scarecrowTextScale)
         button.lineBreakMode = .byTruncatingMiddle
         button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return button
     }
     func updateNSView(_ button: Button, context: Context) {
         button.title = title
+        button.font = ScarecrowFont.system(size: 12).nsFont(scale: context.environment.scarecrowTextScale)
         button.identifier = .init(identifier)
         button.setAccessibilityIdentifier(identifier)
         button.setAccessibilityLabel(title)
@@ -192,6 +196,7 @@ struct ScarecrowCaptureInputPicker: NSViewRepresentable {
     }
     func makeNSView(context: Context) -> Picker {
         let picker = Picker(frame: .zero, pullsDown: false)
+        picker.font = ScarecrowFont.body.nsFont(scale: context.environment.scarecrowTextScale)
         picker.target = picker
         picker.action = #selector(Picker.changed)
         picker.setAccessibilityIdentifier("scarecrow.audio.input")
@@ -200,6 +205,7 @@ struct ScarecrowCaptureInputPicker: NSViewRepresentable {
         return picker
     }
     func updateNSView(_ picker: Picker, context: Context) {
+        picker.font = ScarecrowFont.body.nsFont(scale: context.environment.scarecrowTextScale)
         picker.removeAllItems()
         for device in model.inputDevices {
             picker.addItem(withTitle: device.name)
@@ -215,16 +221,25 @@ struct ScarecrowCaptureInputPicker: NSViewRepresentable {
 struct ScarecrowCaptureNoticeText: NSViewRepresentable {
     let text: String
     let identifier: String
+    var font: ScarecrowFont = .body
+    var textColor: NSColor? = nil
+    final class Label: NSTextField {
+        // SwiftUI lays out the alignment rect. The default label insets extend
+        // native drawing two points beyond each horizontal edge of that rect.
+        override var alignmentRectInsets: NSEdgeInsets { .init() }
+    }
     func makeNSView(context: Context) -> NSTextField {
-        let field = NSTextField(wrappingLabelWithString: text)
-        field.font = .preferredFont(forTextStyle: .body)
-        field.textColor = .labelColor
+        let field = Label(wrappingLabelWithString: text)
+        field.font = font.nsFont(scale: context.environment.scarecrowTextScale)
+        field.textColor = textColor ?? .labelColor
         field.maximumNumberOfLines = 0
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return field
     }
     func updateNSView(_ field: NSTextField, context: Context) {
         field.stringValue = text
+        field.textColor = textColor ?? .labelColor
+        field.font = font.nsFont(scale: context.environment.scarecrowTextScale)
         field.identifier = .init(identifier)
         field.setAccessibilityIdentifier(identifier)
         field.setAccessibilityLabel(text)

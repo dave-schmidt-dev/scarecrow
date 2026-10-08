@@ -78,6 +78,16 @@ public struct ScarecrowBridgeAnnotation: Equatable, Sendable {
     }
 }
 
+public struct ScarecrowLegacyRecoveryNotice: Equatable, Sendable {
+    public let count: Int
+    public let message: String
+
+    public init(count: Int, message: String) {
+        self.count = count
+        self.message = message
+    }
+}
+
 public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let name: String
     public let state: ScarecrowBridgeRuntimeState?
@@ -109,6 +119,8 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let recallTimedOut: Bool?
     public let captureSnapshot: ScarecrowCaptureSnapshot?
     public let liveUpdate: ScarecrowLiveUpdate?
+    public let recoveryKind: String?
+    public let recoveryCount: Int?
 
     public init(
         name: String,
@@ -140,7 +152,9 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         telemetry: [String: Double]? = nil,
         recallTimedOut: Bool? = nil,
         captureSnapshot: ScarecrowCaptureSnapshot? = nil,
-        liveUpdate: ScarecrowLiveUpdate? = nil
+        liveUpdate: ScarecrowLiveUpdate? = nil,
+        recoveryKind: String? = nil,
+        recoveryCount: Int? = nil
     ) {
         self.liveUpdate = liveUpdate
         self.name = name
@@ -172,6 +186,8 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         self.annotations = annotations
         self.annotationRevision = annotationRevision
         self.annotationSessionID = annotationSessionID
+        self.recoveryKind = recoveryKind
+        self.recoveryCount = recoveryCount
     }
 }
 

@@ -118,6 +118,8 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
     private var nonce = ""
     private var directory: URL?
     private var receiptFile: URL?
+    var fixtureNonce: String { nonce }
+    func fixtureDirectory() throws -> URL { try XCTUnwrap(directory) }
     // AppKit may expose the fixture window as Window or Dialog.
     private var window: XCUIElement {
         app!.descendants(matching: .any).matching(NSPredicate(
@@ -152,7 +154,8 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         }
         try await super.tearDown()
     }
-    private func launch(destination: String = "settings", extremes: Bool = false) throws {
+    func launch(destination: String = "settings", scenario: String? = nil,
+                extremes: Bool = false) throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
         let product = try XCTUnwrap(env["SCARECROW_UI_FIXTURE_APP"], "Gate must supply exact built fixture URL")
@@ -180,6 +183,7 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
             "SCARECROW_UI_RUN_ID": runID, "SCARECROW_UI_RUNNER_TMP": temporary.path,
             "SCARECROW_UI_DESTINATION": destination,
             "SCARECROW_UI_EXTREMES": extremes ? "1" : "0"]
+        if let scenario { application.launchEnvironment["SCARECROW_UI_SCENARIO"] = scenario }
         application.launchEnvironment.merge(try RootFixturePackagedFramework.environment(for: url)) { _, packaged in packaged }
         let receipts = scratch.appendingPathComponent("ownership")
         XCTAssertEqual(receipts.path, env["SCARECROW_UI_RECEIPT_DIR"])
@@ -211,15 +215,18 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         }
         print("SCARECROW_XCUI_NAVIGATION_REACHABILITY_QUALIFIED", nonce)
     }
-    private func writeReceipt(completed: Bool) throws {
-        let cases = ["testRootNavigationDraftAndSavedReference", "testRootHelpFocusRecovery", "testRootExpandedMetadataReachability"]
+    func writeReceipt(completed: Bool) throws {
+        let cases = ["testRootNavigationDraftAndSavedReference", "testRootHelpFocusRecovery",
+                     "testRootExpandedMetadataReachability", "testRootMetadataDraftRetry",
+                     "testRootVoiceDraftRetry", "testRootLegacyRecoverySuccess",
+                     "testRootLegacyRecoveryRefusal"]
         let method = try XCTUnwrap(cases.first { name.contains($0) })
         var body = (try? JSONSerialization.jsonObject(with: Data(contentsOf: try XCTUnwrap(receiptFile))) as? [String: Any]) ?? [:]
         body.merge( ["nonce": nonce, "directory": try XCTUnwrap(directory).path,
                                   "case": method, "completed": completed]) { _, new in new }
         try JSONSerialization.data(withJSONObject: body).write(to: try XCTUnwrap(receiptFile), options: .atomic)
     }
-    private func audit() throws -> [String: Any] {
+    func audit() throws -> [String: Any] {
         let file = try XCTUnwrap(directory).appendingPathComponent("audit.json")
         let predicate = NSPredicate { _, _ in FileManager.default.fileExists(atPath: file.path) }
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: nil)], timeout: 5), .completed)
@@ -229,19 +236,47 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         return value
     }
     private func element(_ id: String) -> XCUIElement { window.descendants(matching: .any)[id] }
-    private func require(_ item: XCUIElement, _ name: String) {
+    func appElement(_ id: String) -> XCUIElement { app!.descendants(matching: .any)[id] }
+    func appElement(label: String) -> XCUIElement {
+        app!.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
+    }
+    func appMenuItem(title: String) -> XCUIElement {
+        app!.menuItems.matching(NSPredicate(format: "title == %@", title)).firstMatch
+    }
+    func firstAppScrollView() -> XCUIElement { app!.scrollViews.firstMatch }
+    func appText(containing value: String) -> XCUIElement {
+        app!.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", value, value)).firstMatch
+    }
+    func require(_ item: XCUIElement, _ name: String) {
         XCTAssertTrue(item.waitForExistence(timeout: 5), "Missing actual control: \(name)")
         XCTAssertTrue(item.isHittable, "Unreachable actual control: \(name)")
     }
+    private func ownedDebugDescription(of element: XCUIElement) -> String {
+        let description = element.debugDescription
+        return description.components(separatedBy: "\nPath to element:").first ?? description
+    }
+    func attachTreeOnly(_ name: String) {
+        let tree = XCTAttachment(string: ownedDebugDescription(of: window))
+        tree.name = name + ".owned-window.elements"; tree.lifetime = .keepAlways; add(tree)
+        for title in ["Rename", "Edit Details", "Share Audio", "Review recovery options"] {
+            let item = appMenuItem(title: title)
+            guard item.exists, item.isHittable else { continue }
+            let menu = XCTAttachment(string: ownedDebugDescription(of: item))
+            menu.name = name + ".menu-item." + title.lowercased().replacingOccurrences(of: " ", with: "-")
+            menu.lifetime = .keepAlways; add(menu)
+        }
+    }
     private func press(_ id: String) { let item = element(id); require(item, id); item.click() }
+    func pressApp(_ id: String) { let item = appElement(id); require(item, id); item.click() }
     private func enter(_ text: String) {
         require(path, "models.gguf.path"); path.click()
         path.typeKey("a", modifierFlags: .command); path.typeText(text)
         XCTAssertEqual(path.value as? String, text)
     }
-    private func attach(_ name: String) {
+    func attach(_ name: String) {
         // Tree-first evidence remains available even if the content renderer fails.
-        let tree = XCTAttachment(string: window.debugDescription)
+        let tree = XCTAttachment(string: ownedDebugDescription(of: window))
         tree.name = name + ".owned-window.elements"; tree.lifetime = .keepAlways; add(tree)
         do {
             let directory = try XCTUnwrap(directory)
@@ -382,22 +417,28 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
             let option = window.buttons[size]
             let scroll = window.scrollViews.firstMatch
             for _ in 0..<24 where !option.isHittable {
-                let before = option.frame.minY
-                let delta = max(-scroll.frame.height / 2,
-                                min(scroll.frame.height / 2, option.frame.midY - scroll.frame.midY))
+                let before = option.frame
+                let viewport = scroll.frame
+                let delta = max(-viewport.height / 2,
+                                min(viewport.height / 2, viewport.midY - before.midY))
                 scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
                     .scroll(byDeltaX: 0, deltaY: delta)
-                XCTAssertNotEqual(option.frame.minY, before, "Actual scroll did not move the text-size target")
+                let after = option.frame
+                XCTAssertNotEqual(after.minY, before.minY,
+                    "Actual scroll did not move text-size target; before=\(before), after=\(after), viewport=\(viewport), delta=\(delta)")
             }
             require(option, "Text size " + size); option.click()
             let inspect = element("models.gguf.inspect")
             for _ in 0..<24 where !inspect.isHittable {
-                let before = inspect.frame.minY
-                let delta = max(-scroll.frame.height / 2,
-                                min(scroll.frame.height / 2, inspect.frame.midY - scroll.frame.midY))
+                let before = inspect.frame
+                let viewport = scroll.frame
+                let delta = max(-viewport.height / 2,
+                                min(viewport.height / 2, viewport.midY - before.midY))
                 scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
                     .scroll(byDeltaX: 0, deltaY: delta)
-                XCTAssertNotEqual(inspect.frame.minY, before, "Actual scroll did not move the Models target")
+                let after = inspect.frame
+                XCTAssertNotEqual(after.minY, before.minY,
+                    "Actual scroll did not move Models target; before=\(before), after=\(after), viewport=\(viewport), delta=\(delta)")
             }
             require(inspect, "Returned Models controls")
             // ScarecrowModelsRootRenderTests covers exact 720/1040 layout headlessly; this GUI journey does not drag-resize.

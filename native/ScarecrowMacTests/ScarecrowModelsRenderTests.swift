@@ -139,7 +139,7 @@ final class ScarecrowModelsRenderTests: XCTestCase {
         for width in [380, 660] {
             for size in ScarecrowMacTextSize.allCases {
                 let model = model(service: ModelsRenderSelection())
-                let host = NSHostingView(rootView: ScarecrowMacContentView.modelsSettingsCard(model: model).dynamicTypeSize(size.dynamicTypeSize))
+                let host = NSHostingView(rootView: ScarecrowMacContentView.modelsSettingsCard(model: model).environment(\.scarecrowTextScale, size.scaleFactor))
                 host.frame = NSRect(x: 0, y: 0, width: width, height: 560)
                 host.appearance = NSAppearance(named: .darkAqua)
                 host.layoutSubtreeIfNeeded()

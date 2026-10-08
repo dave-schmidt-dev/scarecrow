@@ -37,6 +37,14 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         case awaitingDecision = "awaiting-decision"
     }
 
+    public enum RecoveryDisposition: Equatable, Sendable {
+        case none
+        case nativeResume
+        case legacyReprocess(markerDigest: String)
+        case legacyUnavailable(reason: String)
+        case unavailable(reason: String)
+    }
+
     public struct Artifact: Identifiable, Equatable, Sendable {
         public enum Kind: String, CaseIterable, Sendable {
             case transcript, summary, html, pdf
@@ -69,6 +77,7 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
     public let artifacts: [Artifact]
     public let processingPhase: String?
     public let processingState: ProcessingState
+    public let recoveryDisposition: RecoveryDisposition
 
     public var name: String { displayTitle ?? canonicalDirectoryName }
 
@@ -86,7 +95,8 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         audioURL: URL,
         artifacts: [Artifact] = [],
         processingState: ProcessingState = .complete,
-        processingPhase: String? = nil
+        processingPhase: String? = nil,
+        recoveryDisposition: RecoveryDisposition = .none
     ) {
         self.id = id
         self.canonicalDirectoryName = canonicalDirectoryName
@@ -102,6 +112,7 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         self.artifacts = artifacts
         self.processingState = processingState
         self.processingPhase = processingPhase
+        self.recoveryDisposition = recoveryDisposition
     }
 }
 

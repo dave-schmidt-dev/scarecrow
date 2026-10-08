@@ -99,3 +99,40 @@ def test_recordings_root_is_chmod_0o700_on_session_creation(tmp_path: Path) -> N
     mode = stat.S_IMODE(base_dir.stat().st_mode)
     assert mode == 0o700
     session.finalize()
+
+
+def test_explicit_legacy_layout_validates_real_wav_flac_and_segment_ten(tmp_path):
+    import numpy as np
+    import soundfile as sf
+
+    from scarecrow.capture_executor.legacy_reprocessing import legacy_audio_layout
+
+    for segment in range(1, 11):
+        stem = "audio" if segment == 1 else f"audio_seg{segment}"
+        sf.write(tmp_path / f"{stem}.flac", np.zeros(32), 16000, subtype="PCM_16")
+        system = "audio_sys" if segment == 1 else f"audio_sys_seg{segment}"
+        sf.write(tmp_path / f"{system}.wav", np.zeros((32, 2)), 16000, subtype="PCM_16")
+    assert legacy_audio_layout(tmp_path) == (10, True)
+
+
+@pytest.mark.parametrize("defect", ["symlink", "truncated", "partial", "missing"])
+def test_explicit_legacy_layout_refuses_incomplete_inputs(tmp_path, defect):
+    import numpy as np
+    import soundfile as sf
+
+    from scarecrow.capture_executor.legacy_reprocessing import legacy_audio_layout
+
+    audio = tmp_path / "audio.wav"
+    sf.write(audio, np.zeros(32), 16000, subtype="PCM_16")
+    before = audio.read_bytes()
+    if defect == "symlink":
+        audio.rename(tmp_path / "original.wav")
+        audio.symlink_to(tmp_path / "original.wav")
+    elif defect == "truncated":
+        audio.write_bytes(before[:-2])
+    elif defect == "partial":
+        (tmp_path / "audio.wav.partial").touch()
+    elif defect == "missing":
+        audio.rename(tmp_path / "audio_seg2.wav")
+    with pytest.raises(ValueError):
+        legacy_audio_layout(tmp_path)

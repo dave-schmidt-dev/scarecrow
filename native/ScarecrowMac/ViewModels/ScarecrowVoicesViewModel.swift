@@ -60,6 +60,7 @@ public final class ScarecrowVoicesViewModel: ObservableObject {
     @Published public private(set) var library: ScarecrowVoiceLibrary?
     @Published public private(set) var notice: String?
     @Published public private(set) var isBusy = false
+    @Published public private(set) var nameDrafts: [String: String] = [:]
     @Published public private(set) var clipStates: [String: ClipState] = [:]
     @Published public private(set) var importPlan: ScarecrowVoiceImportPlan?
     /// Awaiting the owner's explicit confirmation; nothing is sent until `confirm…` is called.
@@ -153,10 +154,27 @@ public final class ScarecrowVoicesViewModel: ObservableObject {
         await run { self.library = try await self.client.setRemember(on) }
     }
 
-    public func rename(label: String, to name: String) async {
+    public func setNameDraft(label: String, value: String) {
+        nameDrafts[label] = value
+    }
+
+    public func nameDraft(for label: String, savedName: String) -> String {
+        nameDrafts[label] ?? savedName
+    }
+
+    /// Keeps the submitted draft when the bridge fails and clears only the matching draft on success.
+    @discardableResult
+    public func rename(label: String, to name: String) async -> Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canMutate, !trimmed.isEmpty, library?.names[label] != trimmed else { return }
-        await run { self.library = try await self.client.rename(label: label, name: trimmed) }
+        guard canMutate, !trimmed.isEmpty else { return false }
+        if library?.names[label] == trimmed {
+            if nameDrafts[label] == name { nameDrafts[label] = nil }
+            return true
+        }
+        nameDrafts[label] = name
+        let saved = await run { self.library = try await self.client.rename(label: label, name: trimmed) }
+        if saved, nameDrafts[label] == name { nameDrafts[label] = nil }
+        return saved
     }
 
     public func setColor(label: String, hex: String) async {
@@ -264,12 +282,19 @@ public final class ScarecrowVoicesViewModel: ObservableObject {
 
     // MARK: Plumbing
 
-    private func run(_ work: @MainActor () async throws -> Void) async {
-        guard !isBusy else { return }
+    @discardableResult
+    private func run(_ work: @MainActor () async throws -> Void) async -> Bool {
+        guard !isBusy else { return false }
         isBusy = true
         defer { isBusy = false }
         notice = nil
-        do { try await work() } catch { notice = Self.describe(error) }
+        do {
+            try await work()
+            return true
+        } catch {
+            notice = Self.describe(error)
+            return false
+        }
     }
 
     private static func describe(_ error: Error) -> String {

@@ -8,6 +8,7 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
+from scarecrow.aec_capture import EchoCancelledCapture
 from scarecrow.capture_lifecycle import OperationKind
 
 from .primitives import log
@@ -17,8 +18,18 @@ class MonitoringMixin:
     """Liveness tracking, batch/transcriber construction, and transcript/meter relay."""
 
     def _stamp_aec_started(self, reason: str, at: float | None = None) -> None:
-        """Stamp the native AEC warm-up clock and emit its watchdog event."""
+        """Rearm warm-up; resume announces only after its admitted source effect."""
         self._aec_liveness_started_at = self._monotonic() if at is None else at
+        if reason != "resume":
+            self._log_aec_started(reason)
+
+    def _log_aec_started(self, reason: str) -> None:
+        """Announce resource start without requiring callback maturity."""
+        aec = self._aec_capture
+        if aec is None or (
+            isinstance(aec, EchoCancelledCapture) and aec._stream is None
+        ):
+            return
         log.debug(
             "watchdog tag=aec event=start reason=%s t=%.3f elapsed=%s",
             reason,

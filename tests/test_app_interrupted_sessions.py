@@ -335,6 +335,7 @@ def test_unreadable_recordings_dir_logs_and_is_not_fatal(
 def test_check_notifies_with_phase(tmp_path: Path) -> None:
     sess = _session_dir(tmp_path, "2026-08-14_10-00-00")
     _write_marker(sess, pid=_DEAD_PID, phase=PHASE_SUMMARIZE)
+    marker = (sess / ".active").read_bytes()
     app = _app_with_recordings_dir(tmp_path)
 
     notifications = _notifications(app)
@@ -342,10 +343,14 @@ def test_check_notifies_with_phase(tmp_path: Path) -> None:
     assert len(notifications) == 1
     event = notifications[0]
     message = event.payload["message"]
-    assert "2026-08-14_10-00-00" in message
-    assert "while summarizing" in message
+    assert event.payload["recovery_kind"] == "legacy"
+    assert event.payload["recovery_count"] == 1
+    assert "1 legacy recording needs review" in message
+    assert "Open Recordings" in message
     assert "reprocess" in message
     assert event.name is EventName.WARNING
+    assert (sess / ".active").read_bytes() == marker
+    assert app.capture.session is None
 
 
 def test_check_is_silent_when_nothing_interrupted(tmp_path: Path) -> None:
@@ -360,13 +365,20 @@ def test_check_is_silent_when_nothing_interrupted(tmp_path: Path) -> None:
 def test_check_reports_count_when_several(tmp_path: Path) -> None:
     for name in ("2026-08-12_09-00-00", "2026-08-13_09-00-00", "2026-08-14_10-00-00"):
         _write_marker(_session_dir(tmp_path, name), pid=_DEAD_PID, phase=PHASE_DIARIZE)
+    markers = {path: path.read_bytes() for path in tmp_path.glob("*/.active")}
     app = _app_with_recordings_dir(tmp_path)
 
     notifications = _notifications(app)
 
-    message = notifications[0].payload["message"]
-    assert "3 sessions" in message
-    assert "2026-08-14_10-00-00" in message  # newest named
+    assert len(notifications) == 1
+    event = notifications[0]
+    assert event.name is EventName.WARNING
+    assert event.payload["recovery_kind"] == "legacy"
+    assert event.payload["recovery_count"] == 3
+    assert "3 legacy recordings need review" in event.payload["message"]
+    assert "Open Recordings" in event.payload["message"]
+    assert all(path.read_bytes() == marker for path, marker in markers.items())
+    assert app.capture.session is None
 
 
 # ---------------------------------------------------------------------------
@@ -388,7 +400,9 @@ async def test_on_mount_surfaces_interrupted_session(
     notifications = _notifications(app)
     assert any(
         event.name is EventName.WARNING
-        and "while summarizing" in event.payload["message"]
+        and event.payload["recovery_kind"] == "legacy"
+        and event.payload["recovery_count"] == 1
+        and "Open Recordings" in event.payload["message"]
         for event in notifications
     )
     assert (sess / ".active").read_bytes() == marker

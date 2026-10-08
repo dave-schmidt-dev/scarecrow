@@ -25,17 +25,17 @@ extension ScarecrowMacContentView {
                     .frame(width: 36, height: 36)
                     .accessibilityHidden(true)
                 Text("Scarecrow")
-                    .font(.system(.title2, design: .default, weight: .bold))
+                    .scarecrowFont(.system(.title2, design: .default, weight: .bold))
                     .foregroundStyle(Color.scarecrowTextPrimary)
                 Text(currentDestination.title)
-                    .font(.system(.body, design: .default, weight: .semibold))
+                    .scarecrowFont(.system(.body, design: .default, weight: .semibold))
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .accessibilityIdentifier("scarecrow.header.destination")
             }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             Label(recorderAccess.label, systemImage: recorderAccess.symbolName)
-                .font(.system(.caption, design: .monospaced, weight: .bold))
+                .scarecrowFont(.system(.caption, design: .monospaced, weight: .bold))
                 .foregroundStyle(
                     model.connectionState == .connected
                         ? Color.scarecrowAccent : Color.scarecrowTextSecondary)
@@ -70,7 +70,7 @@ extension ScarecrowMacContentView {
             withAnimation(.easeInOut(duration: 0.22)) { sidebarExpanded.toggle() }
         } label: {
             Image(systemName: "sidebar.leading")
-                .font(.system(.title2, design: .default, weight: .semibold))
+                .scarecrowFont(.system(.title2, design: .default, weight: .semibold))
                 .foregroundStyle(Color.scarecrowTextSecondary)
                 .frame(width: 30, height: 30)
                 .contentShape(Rectangle())
@@ -151,7 +151,7 @@ extension ScarecrowMacContentView {
                                 .frame(maxWidth: .infinity, alignment: .center)
                         }
                     }
-                    .font(.system(.body, design: .default, weight: .semibold))
+                    .scarecrowFont(.system(.body, design: .default, weight: .semibold))
                     .padding(.horizontal, showsSidebarLabels ? 12 : 4)
                     .padding(.vertical, 9)
                     .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
@@ -188,6 +188,28 @@ extension ScarecrowMacContentView {
             .accessibilityIdentifier(ScarecrowDesign.Destination.capture.pageIdentifier)
     }
 
+    private func legacyRecoveryActionNotice(_ notice: ScarecrowLegacyRecoveryNotice) -> some View {
+        HStack(alignment: .top, spacing: ScarecrowDesign.Spacing.s) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(Color.scarecrowError)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                Text(notice.message)
+                    .scarecrowFont(.callout)
+                    .foregroundStyle(Color.scarecrowTextPrimary)
+                Button("Review recordings") {
+                    recordings.filter = .recovery
+                    selection = .recordings
+                }
+                .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
+                .accessibilityIdentifier("scarecrow.recovery.review-recordings")
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("scarecrow.recovery.notice")
+    }
+
     private var captureWorkspace: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
@@ -198,19 +220,29 @@ extension ScarecrowMacContentView {
                         .frame(maxWidth: .infinity, alignment: .center)
                 }
 
+                if let notice = model.legacyRecoveryNotice {
+                    legacyRecoveryActionNotice(notice)
+                }
+
                 if case .degraded = model.connectionState {
                     recorderRecovery
                 } else if model.showsConnectionProgress || model.isRequestingMicrophonePermission {
                     recorderConnectionStatus
-                } else if let error = model.errorMessage {
+                } else if let error = model.errorMessage,
+                          error != model.legacyRecoveryNotice?.message {
                     recorderActionError(error)
                 }
                 if let notice = model.annotationNotice {
                     annotationStatusNotice(notice, isError: model.annotationNoticeIsError)
                 }
+                if model.isCheckingLegacyRecording {
+                    ProgressView("Checking recording for reprocessing…")
+                        .scarecrowFont(.caption)
+                        .accessibilityIdentifier("scarecrow.recovery.admission-progress")
+                }
                 if let progress = model.processingProgress, model.runtimeState == .processing {
                     Label(progress, systemImage: "arrow.triangle.2.circlepath")
-                        .font(.caption)
+                        .scarecrowFont(.caption)
                         .accessibilityIdentifier("scarecrow.processing.progress")
                 }
             }
@@ -297,6 +329,7 @@ extension ScarecrowMacContentView {
 
             recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("recording-rail")
     }
 
@@ -351,9 +384,9 @@ extension ScarecrowMacContentView {
                     .imageScale(isIdleStart ? .large : .medium)
                     .fontWeight(.semibold)
                 Text(model.isPausing ? "Pausing…" : (action ?? .start).title)
-                    .font(isIdleStart
+                    .scarecrowFont(isIdleStart
                         ? .system(.headline, design: .default, weight: .semibold)
-                        : ScarecrowDesign.Typography.eyebrow)
+                        : ScarecrowFont.eyebrow)
             }
             .foregroundStyle(foreground)
             .frame(width: controlDiameter, height: controlDiameter)

@@ -300,6 +300,9 @@ public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
 }
 
 public final class ScarecrowNearbyReceiver: @unchecked Sendable {
+    static let transferFailureStatus =
+        "Nearby transfer failed. The recording is still on your iPhone. Retry Nearby from your iPhone."
+
     public typealias Status = @Sendable (String) -> Void
     public typealias Committed = @Sendable () -> Void
 
@@ -544,7 +547,7 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
         } catch {
             if let transferStage { try? FileManager.default.removeItem(at: transferStage) }
             log(.failed(diagnosticStage), since: attemptStartedAt)
-            onStatus("Direct transfer failed; iCloud retry remains available")
+            onStatus(Self.transferFailureStatus)
         }
     }
 

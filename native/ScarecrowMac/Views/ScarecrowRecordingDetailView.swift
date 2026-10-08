@@ -14,6 +14,7 @@ struct ScarecrowRecordingDetailView: View {
     @State private var editing = false
     @State private var showsHistory = false
     @State private var exportError: String?
+    @State private var pendingLegacyReprocess: ScarecrowMacRecordingRow?
 
 
     init(detail: ScarecrowRecordingDetailViewModel, back: @escaping () -> Void,
@@ -33,16 +34,24 @@ struct ScarecrowRecordingDetailView: View {
                 VStack(alignment: .leading) { navigation; actions }
             }
             if let row = detail.row {
-                Text(row.displayTitle ?? row.recordedAt.formatted(date: .abbreviated, time: .shortened)).font(.title2)
-                Text(row.canonicalDirectoryName).font(.caption.monospaced()).foregroundStyle(Color.scarecrowTextMuted)
+                Text(row.displayTitle ?? row.recordedAt.formatted(date: .abbreviated, time: .shortened)).scarecrowFont(.title2)
+                Text(row.canonicalDirectoryName).scarecrowFont(.caption.monospaced()).foregroundStyle(Color.scarecrowTextMuted)
                 Text(row.processingState.libraryLabel).foregroundStyle(Color.scarecrowTextSecondary)
                 if let details = row.details { Text(details).foregroundStyle(Color.scarecrowTextSecondary) }
-                if let phase = row.processingPhase { Text("Phase: \(phase)").font(.caption) }
+                if let phase = row.processingPhase { Text("Phase: \(phase)").scarecrowFont(.caption) }
                 if row.processingState != .complete {
-                    Text("This recording is read-only while active, processing, or awaiting recovery.")
+                    Text(Self.recoveryContext(for: row))
                     if row.enabledActions.contains(.recover) {
-                        Button(Self.recoveryLabel(row.processingState)) { recover(row) }.buttonStyle(ScarecrowMacActionButtonStyle())
-                            .disabled(runtimeState == .processing)
+                        Button(Self.recoveryLabel(for: row)) {
+                            if case .legacyReprocess = row.recoveryDisposition {
+                                pendingLegacyReprocess = row
+                            } else if case .nativeResume = row.recoveryDisposition {
+                                recover(row)
+                            }
+                        }
+                        .buttonStyle(ScarecrowMacActionButtonStyle())
+                        .disabled(recoveryIsBusy)
+                        .accessibilityIdentifier("scarecrow.recording.recovery")
                     }
                 }
             }
@@ -57,7 +66,7 @@ struct ScarecrowRecordingDetailView: View {
                 if document.isReadOnly { notice("The document service is unavailable or this recording is read-only. Editing is disabled.") }
                 if let reason = Self.protectionReason(document) { notice(reason) }
                 if let retained = detail.retainedCorrections {
-                    DisclosureGroup("Retained corrections") { Text(retained).font(.caption.monospaced()).textSelection(.enabled) }
+                    DisclosureGroup("Retained corrections") { Text(retained).scarecrowFont(.caption.monospaced()).textSelection(.enabled) }
                 }
                 HStack(spacing: ScarecrowDesign.Spacing.s) {
                     ForEach(["Transcript", "Summary"], id: \.self) { option in
@@ -73,7 +82,7 @@ struct ScarecrowRecordingDetailView: View {
                 if detail.selectedTab == "Summary" {
                     if document.selectedSummaryVersionID != nil || !(document.summaryText ?? "").isEmpty {
                         Text(document.selectedSummaryVersionID != nil ? (document.selectedSummaryStale ? "Selected verified summary · out of date after transcript changes" : "Selected verified summary · current input") : "Legacy original-source snapshot · unknown provenance")
-                            .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                            .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                     }
                     if let summary = document.summaryText, !summary.isEmpty {
                         ScarecrowSummaryMarkdownView(markdown: summary)
@@ -85,7 +94,7 @@ struct ScarecrowRecordingDetailView: View {
                         ForEach(speakerLabels(document), id: \.self) { label in
                             if let model = voiceReview(label) {
                                 VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                                    Text(label).font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                                    Text(label).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                                     ScarecrowVoiceReviewView(model: model, suggestions: labelSuggestions(document, label))
                                 }
                             }
@@ -94,13 +103,13 @@ struct ScarecrowRecordingDetailView: View {
                 }
                 if showsHistory {
                     VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                        Text("Change history").font(.headline)
+                        Text("Change history").scarecrowFont(.headline)
                         if !document.historyComplete { Text("History is incomplete and read-only for this reader.") }
                         else if let metadata = document.historyMetadata {
                             ScarecrowRecordingHistoryHorizonView(metadata: metadata)
                         } else if document.history.isEmpty { Text("No saved changes.") }
                         ForEach(document.history, id: \.revision) { entry in
-                            Text("Revision \(entry.revision) · \(entry.action) · \(entry.timestamp.formatted())").font(.caption)
+                            Text("Revision \(entry.revision) · \(entry.action) · \(entry.timestamp.formatted())").scarecrowFont(.caption)
                         }
                         Button("Undo last change") { Task { await detail.undo() } }
                             .disabled(!detail.canUndo)
@@ -109,9 +118,9 @@ struct ScarecrowRecordingDetailView: View {
             } else if !detail.isLoading {
                 Text("Verified recording text is unavailable.").foregroundStyle(Color.scarecrowTextSecondary)
                 if let summary = detail.sourceSummary {
-                    Text("Original-source snapshot · correction state unavailable").font(.caption)
+                    Text("Original-source snapshot · correction state unavailable").scarecrowFont(.caption)
                     ScarecrowSummaryMarkdownView(markdown: summary)
-                } else { Text("No summary is available.").font(.caption) }
+                } else { Text("No summary is available.").scarecrowFont(.caption) }
             }
             if let explanation = detail.nonundoableExplanation {
                 VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
@@ -136,7 +145,48 @@ struct ScarecrowRecordingDetailView: View {
             }
         }
         .textSelection(.enabled)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.recording.detail")
+        .confirmationDialog(
+            "Reprocess this legacy recording?",
+            isPresented: Binding(
+                get: { pendingLegacyReprocess != nil },
+                set: { if !$0 { pendingLegacyReprocess = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingLegacyReprocess
+        ) { row in
+            Button("Reprocess as a new run") {
+                pendingLegacyReprocess = nil
+                recover(row)
+            }
+            .accessibilityIdentifier("scarecrow.recording.recovery.confirm")
+            Button("Cancel", role: .cancel) { pendingLegacyReprocess = nil }
+                .accessibilityIdentifier("scarecrow.recording.recovery.cancel")
+        } message: { row in
+            Text(Self.recoveryConfirmation(for: row))
+        }
+    }
+
+    private var recoveryIsBusy: Bool {
+        [.recording, .paused, .processing].contains(runtimeState)
+    }
+
+    private static func recoveryContext(for row: ScarecrowMacRecordingRow) -> String {
+        if case .legacyReprocess = row.recoveryDisposition {
+            return "Review the original recording before choosing whether to start processing again."
+        }
+        switch row.recoveryDisposition {
+        case .legacyUnavailable(let reason), .unavailable(let reason): return reason
+        case .none, .nativeResume, .legacyReprocess: break
+        }
+        return "This recording is read-only while active, processing, or awaiting recovery."
+    }
+
+    private static func recoveryConfirmation(for row: ScarecrowMacRecordingRow) -> String {
+        if row.processingState == .awaitingDecision {
+            return "The earlier run was waiting for a decision. This starts processing again as a new run with a new decision flow; it does not resume that old decision."
+        }
+        return "This starts processing again from the original recording as a new run. The original files stay in place."
     }
 
     /// Distinct read-only speaker suggestions across the entries spoken as `label`.
@@ -176,7 +226,7 @@ struct ScarecrowRecordingDetailView: View {
                             .disabled(detail.isLoading || detail.isSaving)
                         if detail.hasPendingSummarySelection {
                             Text("Discarding abandons the local retry only. Reload to confirm the saved selection.")
-                                .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                                .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                             Button("Discard pending selection") {
                                 detail.discardPendingSummarySelection()
                             }
@@ -191,11 +241,11 @@ struct ScarecrowRecordingDetailView: View {
                 if detail.hasPendingSummarySelection, !detail.needsSummarySelectionReload,
                    !detail.isSelectingSummaryVersion {
                     Text("Retrying reuses the original selection request.")
-                        .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                        .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                 }
                 if detail.summaryVersionList?.legacyProvenanceUnknown == true {
                     Text("Legacy summary · provenance unknown")
-                        .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                        .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                 }
                 if !detail.isLoadingSummaryVersions, detail.summaryVersions.isEmpty,
                    detail.summaryVersionError == nil {
@@ -210,10 +260,10 @@ struct ScarecrowRecordingDetailView: View {
                         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                             HStack {
                                 Text("Preview · \(preview.version.versionID)")
-                                    .font(.caption.monospaced())
+                                    .scarecrowFont(.caption.monospaced())
                                 Spacer()
                                 Text(preview.version.stale ? "Stale input" : "Current input")
-                                    .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                                    .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                             }
                             ScarecrowSummaryMarkdownView(markdown: preview.text)
                         }
@@ -227,7 +277,7 @@ struct ScarecrowRecordingDetailView: View {
                 Text("Summary versions")
                 Spacer()
                 if let list = detail.summaryVersionList {
-                    Text("\(list.versions.count)").font(.caption.monospaced())
+                    Text("\(list.versions.count)").scarecrowFont(.caption.monospaced())
                         .foregroundStyle(Color.scarecrowTextMuted)
                 }
             }
@@ -239,26 +289,26 @@ struct ScarecrowRecordingDetailView: View {
         ScarecrowSessionCard(padding: ScarecrowDesign.Spacing.m) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(version.origin.capitalized).font(.caption.weight(.medium))
+                    Text(version.origin.capitalized).scarecrowFont(.caption.weight(.medium))
                     Spacer()
                     if version.selected {
-                        Text("Selected").font(.caption).foregroundStyle(Color.scarecrowAccent)
+                        Text("Selected").scarecrowFont(.caption).foregroundStyle(Color.scarecrowAccent)
                     }
                 }
-                Text(version.versionID).font(.caption.monospaced()).textSelection(.enabled)
+                Text(version.versionID).scarecrowFont(.caption.monospaced()).textSelection(.enabled)
                 Text(version.stale ? "Out of date after transcript changes" : "Matches current input")
-                    .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                    .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                 if let parent = version.parent {
                     Text(parent.versionID.map { "Based on \(parent.origin): \($0)" }
                          ?? "Based on \(parent.origin) summary")
-                        .font(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                        .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
                 }
                 Text(Self.qualificationLabel(version.qualification))
-                    .font(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                    .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
                 let available = version.derivatives.filter(\.available).map(\.name)
                 if !available.isEmpty {
                     Text("Available files: \(available.joined(separator: ", "))")
-                        .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                        .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                 }
                 HStack(spacing: ScarecrowDesign.Spacing.s) {
                     Button("Preview") { Task { await detail.previewSummaryVersion(version.versionID) } }
@@ -300,16 +350,16 @@ struct ScarecrowRecordingDetailView: View {
                 ScarecrowSessionCard(padding: ScarecrowDesign.Spacing.m) {
                     VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                         HStack {
-                            Text(Self.elapsed(entry.elapsed)).font(.caption.monospaced())
+                            Text(Self.elapsed(entry.elapsed)).scarecrowFont(.caption.monospaced())
                             if let speaker = entry.speaker {
-                                Text(speaker).font(.caption.weight(.medium))
+                                Text(speaker).scarecrowFont(.caption.weight(.medium))
                                     .foregroundStyle(Self.speakerColor(speaker))
                                     .padding(.horizontal, 6).padding(.vertical, 2)
                                     .background(Self.speakerColor(speaker).opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
                             }
-                            Text(Self.sourceLabel(entry.source)).font(.caption.monospaced())
+                            Text(Self.sourceLabel(entry.source)).scarecrowFont(.caption.monospaced())
                                 .foregroundStyle(Self.sourceColor(entry.source))
-                            if entry.isModified { Text("Corrected").font(.caption) }
+                            if entry.isModified { Text("Corrected").scarecrowFont(.caption) }
                         }
                         if editing && detail.canEdit {
                             TextEditor(text: Binding(get: { detail.draft.texts[entry.id] ?? entry.text },
@@ -323,10 +373,10 @@ struct ScarecrowRecordingDetailView: View {
                 }
             }
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                Text("Notes & Tasks").font(.headline)
+                Text("Notes & Tasks").scarecrowFont(.headline)
                 ForEach(detail.notes) { note in
                     HStack(alignment: .top) {
-                        Text(detail.document?.correctionStateAvailable == false ? "Annotation" : note.tag == "TASK" ? "Task" : "Note").font(.caption.monospaced()).foregroundStyle(Color.scarecrowAccent)
+                        Text(detail.document?.correctionStateAvailable == false ? "Annotation" : note.tag == "TASK" ? "Task" : "Note").scarecrowFont(.caption.monospaced()).foregroundStyle(Color.scarecrowAccent)
                         if editing && detail.canEdit {
                             TextEditor(text: Binding(get: { detail.draft.texts[note.id] ?? note.text },
                                 set: { detail.setText($0, entry: note) })).frame(minHeight: 60)
@@ -362,11 +412,11 @@ struct ScarecrowRecordingDetailView: View {
                     .buttonStyle(ScarecrowMacActionButtonStyle())
             }
             Text("Legacy HTML, PDF and reports remain original-source snapshots. Selected summary freshness follows its verified input digest.")
-                .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
         }
     }
     private func notice(_ text: String) -> some View {
-        Text(text).font(.callout).foregroundStyle(Color.scarecrowError).textSelection(.enabled)
+        Text(text).scarecrowFont(.callout).foregroundStyle(Color.scarecrowError).textSelection(.enabled)
     }
     private func export() {
         let panel = NSSavePanel()
@@ -388,6 +438,11 @@ struct ScarecrowRecordingDetailView: View {
         case .interrupted: "Reprocess"
         default: "Review Recovery"
         }
+    }
+
+    static func recoveryLabel(for row: ScarecrowMacRecordingRow) -> String {
+        if case .legacyReprocess = row.recoveryDisposition { return "Reprocess…" }
+        return recoveryLabel(row.processingState)
     }
     private static func speakerColor(_ speaker: String) -> Color {
         let palette = [Color(red: 0.56, green: 0.73, blue: 0.59),
@@ -434,7 +489,7 @@ extension ScarecrowMacRecordingRow.ProcessingState {
 struct ScarecrowRecordingHistoryHorizonView: View {
     let metadata: ScarecrowRecordingHistoryMetadata
     var body: some View {
-        Text(metadata.statusText).font(.caption)
+        Text(metadata.statusText).scarecrowFont(.caption)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("scarecrow.recording.history.horizon")
     }

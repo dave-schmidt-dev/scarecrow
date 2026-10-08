@@ -1,7 +1,8 @@
 import Combine
+import CryptoKit
 import Foundation
 import XCTest
-import ScarecrowMac
+@testable import ScarecrowMac
 
 @MainActor
 final class ScarecrowMacParityTests: XCTestCase {
@@ -171,16 +172,28 @@ final class ScarecrowMacParityTests: XCTestCase {
     func testInterruptedAndAwaitingDecisionSessionsExposeRecovery() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        for (name, phase) in [("2026-08-30_14-00-00", "summarize"), ("2026-08-30_14-01-00", "awaiting-decision")] {
+        let markers = [
+            "2026-08-30_14-00-00": Data(#"{"phase":"summarize"}"#.utf8),
+            "2026-08-30_14-01-00": Data(#"{"phase":"awaiting-decision"}"#.utf8),
+        ]
+        for (name, marker) in markers {
             let session = root.appendingPathComponent(name)
             try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
             try Data("audio".utf8).write(to: session.appendingPathComponent("audio.wav"))
             try Data("{}\n".utf8).write(to: session.appendingPathComponent("transcript.jsonl"))
-            try Data("{\"phase\":\"\(phase)\"}".utf8).write(to: session.appendingPathComponent(".active"))
+            try marker.write(to: session.appendingPathComponent(".active"))
         }
         let rows = try ScarecrowMacRecordingCatalog(recordingsDirectory: root).load()
         XCTAssertEqual(Set(rows.map(\.processingState)), [.interrupted, .awaitingDecision])
-        XCTAssertTrue(rows.allSatisfy { $0.enabledActions.contains(.recover) && $0.enabledActions.contains(.reprocess) })
+        for (name, marker) in markers {
+            let row = try XCTUnwrap(rows.first { $0.canonicalDirectoryName == name })
+            let digest = SHA256.hash(data: marker).map { String(format: "%02x", $0) }.joined()
+            XCTAssertEqual(row.recoveryDisposition, .legacyReprocess(markerDigest: digest))
+            XCTAssertEqual(row.enabledActions, [.recover])
+        }
+        let awaitingDecision = try XCTUnwrap(
+            rows.first { $0.processingState == .awaitingDecision })
+        XCTAssertEqual(awaitingDecision.processingState.libraryLabel, "Awaiting a decision")
     }
 
     func testDeadOwnerNoPhaseRecoveryAndLiveOwnerReadOnlyVisibility() throws {

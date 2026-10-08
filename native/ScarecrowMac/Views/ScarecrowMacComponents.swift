@@ -39,7 +39,7 @@ struct ScarecrowMacActionButtonStyle: ButtonStyle {
         }
         let border: Color = emphasis == .prominent ? Color.scarecrowAccent : Color.scarecrowBorder
         return configuration.label
-            .font(ScarecrowDesign.Typography.label)
+            .scarecrowFont(ScarecrowFont.label)
             .padding(.horizontal, ScarecrowDesign.Spacing.m)
             .padding(.vertical, ScarecrowDesign.Spacing.s)
             .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
@@ -81,7 +81,7 @@ struct ScarecrowMacArtifactChipStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .font(.system(.caption, design: .default, weight: .medium))
+                .scarecrowFont(.system(.caption, design: .default, weight: .medium))
                 .foregroundStyle(Color.scarecrowAccent)
                 .underline(isHovering)
                 .opacity(configuration.isPressed ? 0.6 : 1)
@@ -99,11 +99,11 @@ struct ScarecrowSettingsRowStyle: LabeledContentStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.m) {
             configuration.label
-                .font(ScarecrowDesign.Typography.label)
+                .scarecrowFont(ScarecrowFont.label)
                 .foregroundStyle(Color.scarecrowTextMuted)
                 .frame(width: Self.labelColumnWidth, alignment: .leading)
             configuration.content
-                .font(ScarecrowDesign.Typography.body)
+                .scarecrowFont(ScarecrowFont.body)
                 .foregroundStyle(Color.scarecrowTextPrimary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -123,10 +123,10 @@ struct ScarecrowMacAccessRow: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                 Text(label)
-                    .font(ScarecrowDesign.Typography.label)
+                    .scarecrowFont(ScarecrowFont.label)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 Text(detail)
-                    .font(ScarecrowDesign.Typography.body)
+                    .scarecrowFont(ScarecrowFont.body)
                     .foregroundStyle(Color.scarecrowTextPrimary)
             }
             Spacer(minLength: 0)
@@ -157,24 +157,24 @@ struct ScarecrowSummaryMarkdownView: View {
                 switch block {
                 case .heading(let level, let text):
                     inlineText(text)
-                        .font(headingFont(level))
+                        .scarecrowFont(headingFont(level))
                 case .paragraph(let text):
                     inlineText(text)
-                        .font(ScarecrowDesign.Typography.body)
+                        .scarecrowFont(ScarecrowFont.body)
                 case .unorderedList(let items):
                     list(items, ordered: false)
                 case .orderedList(let items):
                     list(items, ordered: true)
                 case .code(_, let text):
                     Text(text)
-                        .font(.body.monospaced())
+                        .scarecrowFont(.body.monospaced())
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.scarecrowSurface)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                 case .plain(let text):
                     Text(text)
-                        .font(ScarecrowDesign.Typography.body)
+                        .scarecrowFont(ScarecrowFont.body)
                 }
             }
         }
@@ -200,13 +200,13 @@ struct ScarecrowSummaryMarkdownView: View {
                     Text(ordered ? "\(index + 1)." : "•")
                         .foregroundStyle(Color.scarecrowTextSecondary)
                     inlineText(item)
-                        .font(ScarecrowDesign.Typography.body)
+                        .scarecrowFont(ScarecrowFont.body)
                 }
             }
         }
     }
 
-    private func headingFont(_ level: Int) -> Font {
+    private func headingFont(_ level: Int) -> ScarecrowFont {
         switch level {
         case 1: .title.weight(.bold)
         case 2: .title2.weight(.semibold)
@@ -231,7 +231,7 @@ struct ScarecrowMacArtifactViewer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.l) {
             Text(selection.artifact.kind.rawValue.capitalized)
-                .font(.title2.weight(.semibold))
+                .scarecrowFont(.title2.weight(.semibold))
             Group {
                 switch loadState {
                 case .loading:
@@ -241,7 +241,7 @@ struct ScarecrowMacArtifactViewer: View {
                     ScrollView {
                         if document.kind == .transcript {
                             Text(document.text)
-                                .font(.body.monospaced())
+                                .scarecrowFont(.body.monospaced())
                                 .foregroundStyle(Color.scarecrowTextPrimary)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .topLeading)

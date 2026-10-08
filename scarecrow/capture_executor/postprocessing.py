@@ -197,12 +197,16 @@ class PostprocessingMixin:
                     if retry:
                         self.begin_postprocessing(on_complete)
 
+            from .legacy_reprocessing import record_legacy_start_checkpoint
+
+            record_legacy_start_checkpoint(self)
             self._pipeline_thread = threading.Thread(
                 target=run,
                 name="scarecrow-native-post-session",
                 daemon=True,
             )
             self._pipeline_thread.start()
+            self._legacy_reprocessing_start = None
             return True
 
     def prepare_decision(self, request: DecisionRequest) -> None:
@@ -222,6 +226,21 @@ class PostprocessingMixin:
         ):
             raise RuntimeError("active marker could not record decision wait")
 
+    def prepare_legacy_reprocessing(
+        self, session_name: str, expected_digest: str
+    ) -> None:
+        """Prepare explicitly confirmed legacy work; never used by discovery."""
+        self._check_terminal_commit()
+        from .legacy_reprocessing import prepare_legacy_reprocessing
+
+        prepare_legacy_reprocessing(self, session_name, expected_digest)
+
+    def rollback_legacy_reprocessing_start(self) -> bool:
+        """Restore exact ownership when the prepared worker never started."""
+        from .legacy_reprocessing import rollback_legacy_start
+
+        return rollback_legacy_start(self)
+
     def recover_postprocessing(self, session_name: str | None = None) -> str | None:
         """Discover one exact protected local pipeline or decision journal.
 
@@ -232,8 +251,13 @@ class PostprocessingMixin:
         root = Path(self._default_cfg().DEFAULT_RECORDINGS_DIR)
         from scarecrow.pipeline import legacy_interruption_warning
 
+        from .legacy_reprocessing import publish_legacy_warning
+
         legacy_warning = legacy_interruption_warning(root, session_name)
         self._recovery_warning = legacy_warning
+        self._legacy_recovery_published_message = None
+        if legacy_warning is not None:
+            publish_legacy_warning(self, root, session_name)
         from scarecrow.session import (
             session_is_live,
         )
@@ -250,8 +274,6 @@ class PostprocessingMixin:
             protected_evidence = checkpoint_exists or control_exists or decisions_exist
             if marker is None:
                 if not protected_evidence:
-                    if legacy_warning is not None:
-                        self._runtime_status(legacy_warning, warning=True)
                     return None
                 self._recovery_warning = (
                     "Protected session has an unreadable or malformed active marker; "
@@ -259,8 +281,6 @@ class PostprocessingMixin:
                 )
                 return "protected"
             if marker.get("owner") != "local-capture":
-                if legacy_warning is not None:
-                    self._runtime_status(legacy_warning, warning=True)
                 return None
             interrupted_recording = marker.get("phase") is None
             wav_layout = (
@@ -320,8 +340,6 @@ class PostprocessingMixin:
             # it for the explicit, session-targeted Recordings action instead
             # of silently beginning old-audio processing during worker startup.
             if not all_candidates:
-                if legacy_warning is not None:
-                    self._runtime_status(legacy_warning, warning=True)
                 return None
             if len(all_candidates) != 1:
                 self._recovery_warning = (

@@ -19,6 +19,11 @@ final class VoicesBridge: ScarecrowBridgeServing {
     ]
     var removed: [String: [String: Any]] = [:]
     var failOpen = false
+    var failRename = false
+    var holdRename = false
+    private var renameStarted = false
+    private var renameStartedWaiter: CheckedContinuation<Void, Never>?
+    private var renameRelease: CheckedContinuation<Void, Never>?
     /// Serve a page shorter than the manifest says, so the clip can never verify.
     var truncatePages = false
     /// Answer import actions with a foreign schema to prove the client checks it.
@@ -31,6 +36,16 @@ final class VoicesBridge: ScarecrowBridgeServing {
     func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?) async throws {}
 
     var mutatingCalls: [String] { calls.map { $0.payload["action"] as? String ?? $0.name }.filter { $0 != "library" } }
+
+    func waitForRenameStart() async {
+        guard !renameStarted else { return }
+        await withCheckedContinuation { renameStartedWaiter = $0 }
+    }
+
+    func releaseRename() {
+        renameRelease?.resume()
+        renameRelease = nil
+    }
 
     func sendDocumentCommand(name: String, payload: [String: Any], requestID: String) async throws -> ScarecrowRecordingDocumentResponse {
         calls.append((name, payload))
@@ -48,6 +63,13 @@ final class VoicesBridge: ScarecrowBridgeServing {
         switch action {
         case "set_remember": rememberOn = payload["remember_on"] as? Bool ?? rememberOn
         case "rename":
+            if holdRename {
+                renameStarted = true
+                renameStartedWaiter?.resume()
+                renameStartedWaiter = nil
+                await withCheckedContinuation { renameRelease = $0 }
+            }
+            if failRename { return fail("unavailable", "synthetic rename failure") }
             names[label] = payload["name"] as? String
             references[label]?["name"] = names[label]
         case "set_color": colors[label] = payload["color"] as? String
@@ -168,6 +190,41 @@ final class ScarecrowVoicesTests: XCTestCase {
         XCTAssertEqual(bridge.names, ["S1": "Ada L.", "S2": "Bo", "S3": "Cy"])
         XCTAssertEqual(bridge.colors, ["S1": ScarecrowMacSettings.identityColors[1]])
         XCTAssertEqual(bridge.mutatingCalls, ["rename", "set_color"])
+    }
+
+    func testRenameFailureKeepsExactDraftAndRetryClearsOnlyThatDraft() async {
+        let (bridge, model) = await make()
+        bridge.failRename = true
+        let draft = "  Ada revised  "
+        model.setNameDraft(label: "S1", value: draft)
+        let failed = await model.rename(label: "S1", to: draft)
+        XCTAssertFalse(failed)
+        XCTAssertEqual(model.nameDraft(for: "S1", savedName: "Ada"), draft)
+        XCTAssertEqual(model.notice, "synthetic rename failure")
+        XCTAssertEqual(bridge.names["S1"], "Ada")
+
+        bridge.failRename = false
+        let saved = await model.rename(label: "S1", to: model.nameDraft(for: "S1", savedName: "Ada"))
+        XCTAssertTrue(saved)
+        XCTAssertNil(model.nameDrafts["S1"])
+        XCTAssertEqual(bridge.names["S1"], "Ada revised")
+    }
+
+    func testRenameSuccessDoesNotClearNewerInputEnteredWhileRequestIsInFlight() async {
+        let (bridge, model) = await make()
+        bridge.holdRename = true
+        model.setNameDraft(label: "S1", value: "Ada next")
+        let save = Task { await model.rename(label: "S1", to: "Ada next") }
+        await bridge.waitForRenameStart()
+        model.setNameDraft(label: "S1", value: "Ada newer")
+        let duplicate = await model.rename(label: "S1", to: "Ada newer")
+        XCTAssertFalse(duplicate)
+        XCTAssertEqual(bridge.mutatingCalls, ["rename"], "in-flight duplicate must not reach the bridge")
+        bridge.releaseRename()
+        let saved = await save.value
+        XCTAssertTrue(saved)
+        XCTAssertEqual(bridge.names["S1"], "Ada next")
+        XCTAssertEqual(model.nameDraft(for: "S1", savedName: "Ada next"), "Ada newer")
     }
 
     func testRemovalNeedsExplicitConfirmationAndKeepsNames() async throws {

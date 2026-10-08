@@ -6,7 +6,9 @@ import XCTest
 @MainActor
 enum RootFixtureEvidence {
     static let cases = ["testRootNavigationDraftAndSavedReference", "testRootHelpFocusRecovery",
-                        "testRootExpandedMetadataReachability"]
+                        "testRootExpandedMetadataReachability", "testRootMetadataDraftRetry",
+                        "testRootVoiceDraftRetry", "testRootLegacyRecoverySuccess",
+                        "testRootLegacyRecoveryRefusal"]
     private static var retained: Set<String> = []
     private static var activeRun: String?
     static func finish(test: XCTestCase, directory: URL, receipt: URL, nonce: String,
@@ -29,7 +31,9 @@ enum RootFixtureEvidence {
             try validate()
             try require(activeRun == nil || activeRun == runID, "Runner switched run identity")
             activeRun = runID
+            _ = try validatedRecords(directory: directory, method: method)
             let children = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                .filter { $0.lastPathComponent != "recordings" }
             try require(children.count <= 256, "Too many case evidence files")
             var files: [[String: Any]] = []
             var total = 0
@@ -65,8 +69,14 @@ enum RootFixtureEvidence {
                                      "fixture_terminated": true, "errors": [String]()]
         do {
             try validate()
+            _ = try validatedRecords(directory: directory, method: method)
             // Revalidate every remaining leaf, including partial renders, before exact deletion.
             for file in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey]) {
+                if file.lastPathComponent == "recordings" { continue }
+                if file.lastPathComponent.hasPrefix("fixture-control-") {
+                    try validateControl(file, directory: directory, method: method)
+                    continue
+                }
                 let values = try file.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
                 try require(file.resolvingSymlinksInPath().path == file.path && values.isRegularFile == true &&
                             values.isSymbolicLink != true, "Redirected cleanup leaf")
@@ -96,6 +106,7 @@ enum RootFixtureEvidence {
                 }
             }
             try require(receipt.resolvingSymlinksInPath().path == receipt.path, "Redirected ownership receipt")
+            try removeRecords(directory: directory, method: method)
             try fm.removeItem(at: directory); try fm.removeItem(at: receipt)
             cleanup["case_removed"] = true
             try require(retained.insert(method).inserted, "Duplicate journey cleanup")
@@ -114,6 +125,122 @@ enum RootFixtureEvidence {
         try attach(cleanup, kind: "cleanup")
         try require((cleanup["errors"] as! [String]).isEmpty, "Runner evidence retention or cleanup failed: \(cleanup)")
     }
+    // BEGIN ROOT FIXTURE RECORDS
+    static let scenarios = ["testRootMetadataDraftRetry": "metadata-retry",
+        "testRootVoiceDraftRetry": "voices-retry", "testRootLegacyRecoverySuccess": "recovery-success",
+        "testRootLegacyRecoveryRefusal": "recovery-refusal"]
+    static let sessions = ["metadata-retry": "2026-10-08_12-00-01",
+        "recovery-success": "2026-10-08_12-00-03", "recovery-refusal": "2026-10-08_12-00-04"]
+    static let recordLimits = ["audio.wav": 64, "transcript.jsonl": 1024, ".active": 4096,
+        ".native-pipeline.json": 1024, "manifest.json": 1024, "audio.wav.partial": 0,
+        ".recording-library-metadata.json": 4096]
+
+    static func validateControl(_ file: URL, directory: URL, method: String) throws {
+        let name = file.lastPathComponent
+        let id = String(name.dropFirst("fixture-control-".count).prefix(36))
+        try require(UUID(uuidString: id)?.uuidString == id &&
+            name == "fixture-control-\(id).request.json", "Foreign fixture control")
+        let scenario = scenarios[method]
+        let data = try recordBytes(file, maximum: 4096)
+        let body = try required(try JSONSerialization.jsonObject(with: data) as? [String: String], "Invalid control")
+        let operation = body["operation"] ?? ""
+        let allowed = scenario == "metadata-retry" ? Set(["release-metadata-blocker"]) :
+            scenario == "recovery-success" ? Set(["remove-manual-fixture-marker", "release-recovery-validation"]) :
+            scenario == "recovery-refusal" ? Set(["release-recovery-validation"]) : Set<String>()
+        try require(allowed.contains(operation), "Foreign control scenario or operation")
+        try require(body == ["nonce": String(directory.lastPathComponent.dropFirst("scarecrow-mac-".count)),
+            "request_id": id, "scenario": scenario!, "operation": operation], "Foreign control binding")
+    }
+    static func recordDirectory(_ url: URL) throws {
+        let v = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        try require(url.resolvingSymlinksInPath().path == url.path &&
+            v.isDirectory == true && v.isSymbolicLink != true, "Redirected recording directory: \(url.path) -> \(url.resolvingSymlinksInPath().path)")
+    }
+    static func recordBytes(_ url: URL, maximum: Int) throws -> Data {
+        let v = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        try require(url.resolvingSymlinksInPath().path == url.path && v.isRegularFile == true &&
+            v.isSymbolicLink != true && (v.fileSize ?? maximum + 1) <= maximum,
+            "Unbounded recording leaf")
+        let bytes = try Data(contentsOf: url)
+        try require(bytes.count <= maximum, "Oversized recording leaf")
+        return bytes
+    }
+    static func recordInventory(directory: URL, method: String) throws -> [[String: Any]] {
+        try recordDirectory(directory)
+        let fm = FileManager.default, root = directory.appendingPathComponent("recordings")
+        let present = try fm.contentsOfDirectory(atPath: directory.path).contains("recordings")
+        guard present else {
+            try require(sessions[scenarios[method] ?? ""] == nil, "Missing synthetic recordings")
+            return []
+        }
+        try recordDirectory(root)
+        let scenario = scenarios[method], session = sessions[scenario ?? ""]
+        let children = try fm.contentsOfDirectory(atPath: root.path).map { root.appendingPathComponent($0) }
+        var entries: [[String: Any]] = [], seen = Set<String>(), manualPartial = false
+        var metadataSidecar = false
+        func retain(_ file: URL, relative: String) throws {
+            let bytes = try recordBytes(file, maximum: recordLimits[file.lastPathComponent]!)
+            entries.append(["path": relative, "size": bytes.count,
+                "sha256": SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()])
+        }
+        for child in children {
+            if child.lastPathComponent == ".recording-library-metadata.json" && scenario == "metadata-retry" {
+                metadataSidecar = true
+                try retain(child, relative: "recordings/.recording-library-metadata.json")
+            } else {
+                let manual = scenario == "recovery-success" && child.lastPathComponent == "2026-10-08_12-00-05"
+                try require(child.lastPathComponent == session || manual, "Foreign recordings child")
+                try recordDirectory(child)
+                let leaves = try fm.contentsOfDirectory(atPath: child.path).map { child.appendingPathComponent($0) }
+                let allowed = manual ? Set([".active", "audio.wav.partial"]) :
+                    scenario == "metadata-retry" ? Set(["audio.wav", "transcript.jsonl", "manifest.json"]) :
+                    Set(["audio.wav", "transcript.jsonl", ".active", ".native-pipeline.json"])
+                for leaf in leaves {
+                    try require(allowed.contains(leaf.lastPathComponent), "Foreign recording leaf")
+                    if !manual { seen.insert(leaf.lastPathComponent) }
+                    if manual && leaf.lastPathComponent == "audio.wav.partial" { manualPartial = true }
+                    try retain(leaf, relative: "recordings/\(child.lastPathComponent)/\(leaf.lastPathComponent)")
+                }
+            }
+        }
+        if session != nil { try require(seen.isSuperset(of: ["audio.wav", "transcript.jsonl"]), "Missing synthetic assets") }
+        if scenario == "metadata-retry" {
+            try require(metadataSidecar && seen.contains("manifest.json"), "Missing metadata parity assets")
+        }
+        if scenario == "recovery-success" { try require(manualPartial, "Missing manual recovery row") }
+        return entries.sorted { ($0["path"] as! String) < ($1["path"] as! String) }
+    }
+    static func validatedRecords(directory: URL, method: String) throws -> [[String: Any]] {
+        let bytes = try recordBytes(directory.appendingPathComponent("audit.json"), maximum: 1024 * 1024)
+        let audit = try required(try JSONSerialization.jsonObject(with: bytes) as? [String: Any], "Invalid audit")
+        try require(audit["scenario"] as? String == scenarios[method], "Foreign fixture scenario")
+        let declared = try required(audit["records_manifest"] as? [[String: Any]], "Missing records manifest")
+        let actual = try recordInventory(directory: directory, method: method)
+        try require(try JSONSerialization.data(withJSONObject: declared, options: [.sortedKeys]) ==
+            JSONSerialization.data(withJSONObject: actual, options: [.sortedKeys]), "Recording hash inventory mismatch")
+        return actual
+    }
+    static func removeRecords(directory: URL, method: String) throws {
+        let records = try validatedRecords(directory: directory, method: method)
+        let fm = FileManager.default, root = directory.appendingPathComponent("recordings")
+        guard try fm.contentsOfDirectory(atPath: directory.path).contains("recordings") else { return }
+        try recordDirectory(root)
+        if scenarios[method] == "metadata-retry" {
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        }
+        for record in records { try fm.removeItem(at: directory.appendingPathComponent(record["path"] as! String)) }
+        var folders = sessions[scenarios[method] ?? ""].map { [$0] } ?? []
+        if scenarios[method] == "recovery-success" { folders.append("2026-10-08_12-00-05") }
+        for session in folders {
+            let folder = root.appendingPathComponent(session)
+            try recordDirectory(folder)
+            try require(fm.contentsOfDirectory(atPath: folder.path).isEmpty, "Foreign remaining recording")
+            try fm.removeItem(at: folder)
+        }
+        try require(fm.contentsOfDirectory(atPath: root.path).isEmpty, "Foreign remaining recordings")
+        try fm.removeItem(at: root)
+    }
+    // END ROOT FIXTURE RECORDS
     private static func require(_ value: Bool, _ message: String) throws {
         if !value { throw NSError(domain: "RootFixtureEvidence", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
     }

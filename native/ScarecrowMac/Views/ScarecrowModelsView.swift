@@ -5,6 +5,7 @@ import ScarecrowShared
 
 /// Models controls remain visible while readiness evidence scrolls independently.
 struct ScarecrowModelsView: View {
+    @Environment(\.scarecrowTextScale) private var textScale
     @ObservedObject var model: ScarecrowModelsViewModel
     @State private var showsHelp = false
     private let freshnessTick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -12,7 +13,7 @@ struct ScarecrowModelsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             HStack {
-                Text("Models").font(ScarecrowDesign.Typography.display)
+                Text("Models").scarecrowFont(ScarecrowFont.display)
                 Spacer()
                 Button { showsHelp.toggle() } label: { Image(systemName: "questionmark.circle") }
                     .buttonStyle(.plain)
@@ -30,16 +31,30 @@ struct ScarecrowModelsView: View {
             if let connection = model.connection { ScarecrowModelConnectionView(model: connection) }
             ScrollView {
                 VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+                    if let asset = model.inspectedGGUF ?? model.selectedGGUF?.asset {
+                        DisclosureGroup("Reference details") {
+                            Text(asset.name ?? "Name: Unknown")
+                            Text("Architecture: \(asset.architecture)")
+                            Text("Quantization: \(asset.quantization ?? "Unknown")")
+                            Text("License metadata: \(asset.license ?? "Unknown")")
+                            Text("Verified size: \(asset.sizeBytes) bytes")
+                            Text(asset.path).textSelection(.enabled)
+                        }
+                    }
                     ForEach(model.rows) { row in
                         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                            Text(roleTitle(row.role)).font(ScarecrowDesign.Typography.section)
+                            ScarecrowCaptureNoticeText(text: roleTitle(row.role),
+                                identifier: "models.role-heading.\(row.role.rawValue)", font: .section,
+                                textColor: NSColor(Color.scarecrowTextPrimary))
                             ScarecrowCaptureNoticeText(text: "Status: \(row.state.title)",
                                 identifier: "component-status-\(row.role.rawValue)")
                             identity("Configured", row.configured)
                             evidence("Asset observed", row.observation?.asset)
                             evidence("Runtime observed", row.observation?.runtime)
                             if let dependency = row.observation?.dependency { Text("Dependency: \(dependency)") }
-                            Text(row.state.action).foregroundStyle(Color.scarecrowTextSecondary)
+                            ScarecrowCaptureNoticeText(text: row.state.action,
+                                identifier: "component-action-\(row.role.rawValue)", font: .body,
+                                textColor: NSColor(Color.scarecrowTextSecondary))
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(ScarecrowDesign.Metrics.standardPadding)
@@ -53,7 +68,7 @@ struct ScarecrowModelsView: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("models.readiness.scroll")
         }
-        .font(ScarecrowDesign.Typography.body)
+        .scarecrowFont(ScarecrowFont.body)
         .foregroundStyle(Color.scarecrowTextPrimary)
         .padding(ScarecrowDesign.Spacing.m)
         .preferredColorScheme(.dark)
@@ -80,8 +95,8 @@ struct ScarecrowModelsView: View {
 
     private var ggufSelection: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            Text("Summarizer reference").font(ScarecrowDesign.Typography.section)
-            ScarecrowModelsPathInput(path: $model.ggufPath).frame(height: 24)
+            Text("Summarizer reference").scarecrowFont(ScarecrowFont.section)
+            ScarecrowModelsPathInput(path: $model.ggufPath).frame(height: 24 * textScale)
             HStack(spacing: ScarecrowDesign.Spacing.s) {
                 action("Inspect", "inspect", enabled: model.canSelectGGUF && model.ggufPath.hasPrefix("/")) {
                     model.inspectGGUF(path: model.ggufPath)
@@ -101,16 +116,6 @@ struct ScarecrowModelsView: View {
                     action("Undo", "undo", enabled: model.canUndoGGUF, perform: model.undoGGUF)
                 }
             }
-            if let asset = model.inspectedGGUF ?? model.selectedGGUF?.asset {
-                DisclosureGroup("Reference details") {
-                    Text(asset.name ?? "Name: Unknown")
-                    Text("Architecture: \(asset.architecture)")
-                    Text("Quantization: \(asset.quantization ?? "Unknown")")
-                    Text("License metadata: \(asset.license ?? "Unknown")")
-                    Text("Verified size: \(asset.sizeBytes) bytes")
-                    Text(asset.path).textSelection(.enabled)
-                }
-            }
         }
     }
 
@@ -120,7 +125,7 @@ struct ScarecrowModelsView: View {
                 .textSelection(.enabled)
             if let value, !value.details.isEmpty {
                 Text(value.details)
-                    .font(ScarecrowDesign.Typography.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                    .scarecrowFont(ScarecrowFont.caption).foregroundStyle(Color.scarecrowTextSecondary)
                     .textSelection(.enabled)
             }
         }
@@ -131,7 +136,7 @@ struct ScarecrowModelsView: View {
             identity(label, value?.identity)
             if let value {
                 Text("\(value.source) · \(value.observedAt.formatted())")
-                    .font(ScarecrowDesign.Typography.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                    .scarecrowFont(ScarecrowFont.caption).foregroundStyle(Color.scarecrowTextSecondary)
             }
         }
     }
@@ -150,6 +155,7 @@ struct ScarecrowModelsPathInput: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator { path = $0 } }
     func makeNSView(context: Context) -> NSTextField {
         let field = NSTextField(string: path)
+        field.font = ScarecrowFont.body.nsFont(scale: context.environment.scarecrowTextScale)
         field.placeholderString = "Path to existing GGUF"
         field.delegate = context.coordinator
         field.setAccessibilityIdentifier("models.gguf.path")
@@ -158,6 +164,7 @@ struct ScarecrowModelsPathInput: NSViewRepresentable {
         return field
     }
     func updateNSView(_ field: NSTextField, context: Context) {
+        field.font = ScarecrowFont.body.nsFont(scale: context.environment.scarecrowTextScale)
         if field.stringValue != path { field.stringValue = path }
         context.coordinator.update = { path = $0 }
     }
@@ -203,15 +210,17 @@ struct ScarecrowModelsAction: NSViewRepresentable {
     }
     func makeNSView(context: Context) -> Button {
         let button = Button(title: title, target: nil, action: #selector(Button.invoke))
-        button.target = button; button.font = .systemFont(ofSize: 12, weight: .medium)
+        button.target = button; button.font = ScarecrowFont.system(size: 12, weight: .medium).nsFont(scale: context.environment.scarecrowTextScale)
         button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return button
     }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: Button, context: Context) -> CGSize? {
         let width = (title as NSString).size(withAttributes: [.font: nsView.font!]).width + 24
-        return CGSize(width: proposal.width ?? width, height: 32)
+        let textHeight = (title as NSString).size(withAttributes: [.font: nsView.font!]).height
+        return CGSize(width: proposal.width ?? width, height: max(32, ceil(textHeight) + 16))
     }
     func updateNSView(_ button: Button, context: Context) {
+        button.font = ScarecrowFont.system(size: 12, weight: .medium).nsFont(scale: context.environment.scarecrowTextScale)
         button.title = title; button.identifier = .init(identifier)
         button.setAccessibilityIdentifier(identifier); button.setAccessibilityLabel(title)
         button.keyEquivalent = key; button.keyEquivalentModifierMask = []

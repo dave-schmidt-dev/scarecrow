@@ -20,15 +20,15 @@ struct ScarecrowSummaryRequestView: View {
                 } else if let inspection {
                     if inspection.entries.isEmpty {
                         Text("No model requests were recorded for this version.")
-                            .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                            .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                     }
                     ForEach(inspection.entries) { entry in
                         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                             Text("\(entry.index + 1) · \(entry.phase)")
-                                .font(.caption.weight(.medium))
+                                .scarecrowFont(.caption.weight(.medium))
                             ScrollView {
                                 Text(entry.text)
-                                    .font(.caption.monospaced())
+                                    .scarecrowFont(.caption.monospaced())
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
@@ -39,7 +39,7 @@ struct ScarecrowSummaryRequestView: View {
                 }
             }
         } label: {
-            Text("Exact requests").font(.caption)
+            Text("Exact requests").scarecrowFont(.caption)
         }
         .onChange(of: expanded) { _, open in
             if open, inspection == nil { Task { await detail.inspectSummaryRequests(version.versionID) } }

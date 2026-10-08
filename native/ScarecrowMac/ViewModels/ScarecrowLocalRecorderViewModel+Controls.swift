@@ -10,6 +10,7 @@ import ScarecrowShared
 extension ScarecrowLocalRecorderViewModel {
     public var canStart: Bool {
         !isRequestingMicrophonePermission
+            && !isCheckingLegacyRecording
             && !isStarting
             && connectionState == .connected
             && [.idle, .stopped, .discarded].contains(runtimeState)
@@ -19,7 +20,7 @@ extension ScarecrowLocalRecorderViewModel {
     public var canStop: Bool { runtimeState == .recording || runtimeState == .paused }
     public var canAnnotate: Bool { runtimeState == .recording || runtimeState == .paused }
     public var canChangeRecordingsDirectory: Bool {
-        ![.recording, .paused, .processing].contains(runtimeState)
+        !isCheckingLegacyRecording && ![.recording, .paused, .processing].contains(runtimeState)
     }
     public var showsConnectionProgress: Bool {
         if isRetrying { return true }
@@ -310,8 +311,35 @@ extension ScarecrowLocalRecorderViewModel {
         // reconnect would kill the very work Reprocess/Resume Decision
         // claims to resume, and would recover whatever session the runtime
         // discovers rather than the one the user selected.
-        guard runtimeState != .processing else { return }
+        guard !isCheckingLegacyRecording, runtimeState != .processing else { return }
         command("recover", payload: ["session_dir": sessionID])
+    }
+
+    public func reprocessLegacyRecording(sessionID: String, markerDigest: String) {
+        let digestBytes = markerDigest.utf8
+        guard !isCheckingLegacyRecording, !isStarting, !isRequestingMicrophonePermission,
+              ![.recording, .paused, .processing].contains(runtimeState),
+              digestBytes.count == 64,
+              digestBytes.allSatisfy({ (0x30...0x39).contains($0) || (0x61...0x66).contains($0) })
+        else {
+            return
+        }
+        isCheckingLegacyRecording = true
+        command("recover", payload: [
+            "session_dir": sessionID,
+            "action": "reprocess_legacy",
+            "expected_marker_digest": markerDigest,
+        ], onFailure: { [weak self] in
+            self?.isCheckingLegacyRecording = false
+        }, onSuccess: { [weak self] in
+            self?.isCheckingLegacyRecording = false
+            if let notice = self?.legacyRecoveryNotice,
+               self?.errorMessage == notice.message {
+                self?.errorMessage = nil
+            }
+            self?.legacyRecoveryNotice = nil
+            self?.processingProgress = "Reprocessing started with a new decision flow"
+        })
     }
 
     private func requestProcessingControl(_ action: String) {

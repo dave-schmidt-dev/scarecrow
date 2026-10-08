@@ -9,6 +9,19 @@ import ScarecrowShared
 
 /// Reads validated local lifecycle rows and durably indexed phone imports.
 public struct ScarecrowMacRecordingCatalog: Sendable {
+    private struct ActiveMarker {
+        let fields: [String: Any]
+        let digest: String
+    }
+
+    private static let legacyProcessingPhases: Set<String> = [
+        "compress", "diarize", "summarize", "review", "awaiting-decision",
+    ]
+    private static let protectedRecoveryFiles: Set<String> = [
+        ".native-pipeline.json", ".native-processing-control.json",
+        ".native-decisions", "phone_import.json", "iphone_events.jsonl",
+    ]
+
     private struct ImportIndexEntry: Decodable {
         let audioSHA256: String
         let audioBytes: Int64
@@ -179,7 +192,9 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             transferBadge: resolved.transferBadge,
             enabledActions: resolved.enabledActions,
             audioURL: audioURL,
-            artifacts: canonicalArtifacts(in: directory)
+            artifacts: canonicalArtifacts(in: directory),
+            recoveryDisposition: .unavailable(
+                reason: "Imported iPhone recordings cannot use Mac legacy recovery.")
         )
     }
 
@@ -190,55 +205,104 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         let name = directory.lastPathComponent
         guard !name.hasSuffix("_phone"), let recordedAt = timestamp(from: name) else { return nil }
         let activeURL = directory.appendingPathComponent(".active")
-        let active = isRegularFile(activeURL)
+        let active = pathExists(activeURL)
         guard active || isRegularFile(directory.appendingPathComponent("transcript.jsonl")) else { return nil }
-        let marker = active ? activeMarker(at: activeURL) : nil
-        // A malformed marker is evidence that needs manual filesystem review,
-        // not enough information to expose a recovery action in the app.
-        if active, marker == nil { return nil }
+        let marker = active && isRegularFile(activeURL) ? activeMarker(at: activeURL) : nil
         // This mirrors the Python session liveness protection: a process that
         // still owns the marker is never exposed or mutated by the catalog.
-        let liveOwner = active && markerOwnerIsLive(marker, markerURL: activeURL)
+        let liveOwner = active && markerOwnerIsLive(marker?.fields, markerURL: activeURL)
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
-        ), let audioURL = files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).first(where: { file in
+        ) else { return nil }
+        let audioURL = files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).first(where: { file in
             let filename = file.lastPathComponent.lowercased()
             return isRegularFile(file)
                 && filename.hasPrefix("audio")
                 && (filename.hasSuffix(".wav") || filename.hasSuffix(".flac")
                     || (liveOwner && (filename.hasSuffix(".incomplete") || filename.hasSuffix(".partial"))))
                 && (liveOwner || (!filename.hasSuffix(".incomplete") && !filename.hasSuffix(".partial")))
-        }) else { return nil }
+        }) ?? files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).first(where: {
+            let filename = $0.lastPathComponent.lowercased()
+            return isRegularFile($0) && filename.hasPrefix("audio")
+                && [".wav", ".flac", ".incomplete", ".partial", ".tmp"].contains {
+                    filename.hasSuffix($0)
+                }
+        })
+        if !active && audioURL == nil { return nil }
         let hasUnsafeAudio = files.contains { file in
             let name = file.lastPathComponent.lowercased()
-            return isRegularFile(file)
-                && name.hasPrefix("audio")
-                && (name.hasSuffix(".incomplete") || name.hasSuffix(".partial"))
+            return name.hasPrefix("audio")
+                && [".incomplete", ".partial", ".tmp"].contains { name.hasSuffix($0) }
         }
         let processingState: ScarecrowMacRecordingRow.ProcessingState
+        let recoveryDisposition: ScarecrowMacRecordingRow.RecoveryDisposition
+        let markerOwner = marker?.fields["owner"] as? String
+        let markerOwnerSupportsLegacyReprocess = marker.map {
+            !$0.fields.keys.contains("owner") || $0.fields["owner"] is NSNull
+        } ?? false
+        let markerOwnerIsLegacyReview =
+            markerOwner != "local-capture" && markerOwner != "native-import-supervisor"
+        let markerPhase = marker?.fields["phase"] as? String
+        let protectedEvidence = Self.protectedRecoveryFiles.contains {
+            pathExists(directory.appendingPathComponent($0))
+        }
         if liveOwner {
-            guard marker?["owner"] as? String == "local-capture" || marker?["phase"] is String else { return nil }
-            processingState = ["compress", "diarize", "summarize", "review", "awaiting-decision"].contains(marker?["phase"] as? String ?? "")
+            processingState = ["compress", "diarize", "summarize", "review", "awaiting-decision"].contains(markerPhase ?? "")
                 ? .processing : .active
-        } else if active, let phase = marker?["phase"] as? String {
+            let reason = "This recording is still active. Stop it from Capture before recovery."
+            recoveryDisposition = markerOwnerIsLegacyReview
+                ? .legacyUnavailable(reason: reason) : .unavailable(reason: reason)
+        } else if active, marker == nil {
+            processingState = .interruptedRecordingManual
+            recoveryDisposition = .legacyUnavailable(
+                reason: "The recovery marker is unreadable. Keep the files unchanged for manual review.")
+        } else if active, markerOwner == "native-import-supervisor" {
+            processingState = .interruptedRecordingManual
+            recoveryDisposition = .unavailable(
+                reason: "This recording belongs to an import. Mac legacy recovery is unavailable.")
+        } else if active, markerOwnerSupportsLegacyReprocess, protectedEvidence {
+            processingState = markerPhase == "awaiting-decision" ? .awaitingDecision : .interrupted
+            recoveryDisposition = .legacyUnavailable(
+                reason: "This recording contains protected native/import data and cannot use legacy recovery.")
+        } else if active, markerOwnerSupportsLegacyReprocess,
+                  markerPhase == nil || Self.legacyProcessingPhases.contains(markerPhase ?? ""),
+                  let marker {
+            if hasUnsafeAudio || audioURL == nil || !isRegularFile(directory.appendingPathComponent("transcript.jsonl")) {
+                processingState = markerPhase == nil ? .interruptedRecordingManual
+                    : (markerPhase == "awaiting-decision" ? .awaitingDecision : .interrupted)
+                recoveryDisposition = .legacyUnavailable(
+                    reason: "Audio or transcript evidence is incomplete. Keep this recording unchanged.")
+            } else {
+                processingState = markerPhase == nil ? .interruptedRecording
+                    : (markerPhase == "awaiting-decision" ? .awaitingDecision : .interrupted)
+                recoveryDisposition = .legacyReprocess(markerDigest: marker.digest)
+            }
+        } else if active, markerOwner == "local-capture", markerPhase == nil {
+            processingState = hasUnsafeAudio ? .interruptedRecordingManual : .interruptedRecording
+            recoveryDisposition = .nativeResume
+        } else if active, markerOwner == "local-capture", let phase = markerPhase {
             if phase == "awaiting-decision" {
                 processingState = .awaitingDecision
             } else if ["compress", "diarize", "summarize", "review"].contains(phase) {
                 processingState = .interrupted
             } else {
-                return nil
+                processingState = .interruptedRecordingManual
             }
+            recoveryDisposition = ["compress", "diarize", "summarize", "review", "awaiting-decision"].contains(phase)
+                ? .nativeResume
+                : .unavailable(reason: "The native recovery phase is not recognized.")
         } else if active {
-            guard marker?["owner"] as? String == "local-capture" else { return nil }
-            processingState = hasUnsafeAudio
-                ? .interruptedRecordingManual
-                : .interruptedRecording
+            processingState = .interruptedRecordingManual
+            let reason = "The recovery marker is not a recognized local recording owner."
+            recoveryDisposition = markerOwnerIsLegacyReview
+                ? .legacyUnavailable(reason: reason) : .unavailable(reason: reason)
         } else if files.contains(where: { $0.lastPathComponent.hasSuffix(".incomplete") }) {
             return nil
         } else {
             processingState = .complete
+            recoveryDisposition = .none
         }
         let resolved = ScarecrowMacRecordingResolver.resolve(
             hasValidatedMacAsset: true,
@@ -246,6 +310,16 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             isComplete: processingState == .complete,
             isQuarantined: false,
             transferBadge: nil)
+        let enabledActions: Set<ScarecrowMacRecordingRow.Action>
+        if processingState == .complete {
+            enabledActions = resolved.enabledActions
+        } else {
+            switch recoveryDisposition {
+            case .nativeResume: enabledActions = [.recover, .reprocess]
+            case .legacyReprocess: enabledActions = [.recover]
+            case .none, .legacyUnavailable, .unavailable: enabledActions = []
+            }
+        }
         return .init(
             id: name,
             canonicalDirectoryName: name,
@@ -256,12 +330,12 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             byteCount: safeDirectoryByteCount(directory),
             location: resolved.location,
             transferBadge: resolved.transferBadge,
-            enabledActions: processingState == .complete ? resolved.enabledActions
-                : (liveOwner ? [] : [.recover, .reprocess]),
-            audioURL: audioURL,
+            enabledActions: enabledActions,
+            audioURL: audioURL ?? directory.appendingPathComponent("audio.wav"),
             artifacts: canonicalArtifacts(in: directory),
             processingState: processingState,
-            processingPhase: marker?["phase"] as? String
+            processingPhase: markerPhase,
+            recoveryDisposition: recoveryDisposition
         )
     }
 
@@ -300,12 +374,18 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
     }
 
-    private func activeMarker(at url: URL) -> [String: Any]? {
+    private func activeMarker(at url: URL) -> ActiveMarker? {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
               data.count <= 64 * 1_024,
               let marker = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
-        return marker
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return ActiveMarker(fields: marker, digest: digest)
+    }
+
+    private func pathExists(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0
     }
 
     private func markerOwnerIsLive(_ marker: [String: Any]?, markerURL: URL) -> Bool {

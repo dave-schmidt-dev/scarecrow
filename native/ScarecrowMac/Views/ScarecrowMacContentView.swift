@@ -56,6 +56,7 @@ public struct ScarecrowMacContentView: View {
     @State var renameTarget: ScarecrowMacRecordingRow?
     @State var detailsTarget: ScarecrowMacRecordingRow?
     @State var editDraft = ""
+    @State private var metadataEditorGeneration = 0
     @State var sharedAudio: ScarecrowMacSharePayload?
     @State var annotationPane = ScarecrowMacAnnotationPaneState()
     @State var selectedAnnotationID: UUID?
@@ -214,6 +215,16 @@ public struct ScarecrowMacContentView: View {
                 height: geometry.size.height,
                 alignment: .topLeading)
             .clipped()
+            .sheet(isPresented: Binding(
+                get: { renameTarget != nil || detailsTarget != nil },
+                set: { if !$0 { closeMetadataEditor() } }
+            )) {
+                metadataEditor
+                    .onAppear {
+                        metadataEditorGeneration += 1
+                        recordings.clearMetadataSaveError()
+                    }
+            }
             .onAppear { captureContentWidth = proposedWidth }
             .onChange(of: geometry.size.width) { _, width in
                 captureContentWidth = Self.captureContentWidth(windowProposal: width)
@@ -222,7 +233,8 @@ public struct ScarecrowMacContentView: View {
         .background(Color.scarecrowBackground.ignoresSafeArea())
         .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(.dark)
-        .dynamicTypeSize(textSize.dynamicTypeSize)
+        .scarecrowFont(.body)
+        .environment(\.scarecrowTextScale, textSize.scaleFactor)
         .frame(minWidth: 720, minHeight: 620)
         .task { await model.connect() }
         .onChange(of: scenePhase, initial: true) { _, phase in
@@ -240,6 +252,15 @@ public struct ScarecrowMacContentView: View {
                 resetAnnotationPaneForSessionBoundary()
             }
         }
+        .onChange(of: model.legacyRecoveryNotice) { previous, notice in
+            if (previous == nil) != (notice == nil) { recordings.refresh() }
+        }
+        .onChange(of: model.pipelineFinishedRevision) { _, _ in recordings.refresh() }
+        .onChange(of: recordings.isRefreshing) { wasRefreshing, isRefreshing in
+            if wasRefreshing && !isRefreshing && recordings.errorMessage == nil {
+                reconcileLegacyRecoveryNotice()
+            }
+        }
         .alert(
             model.runtimeState == .processing
                 ? "Discard this saved recording?"
@@ -251,41 +272,9 @@ public struct ScarecrowMacContentView: View {
         } message: {
             Text("The local session will be moved to Scarecrow’s discarded recordings and cannot be resumed.")
         }
-        .alert("Rename Recording", isPresented: Binding(
-            get: { renameTarget != nil },
-            set: { if !$0 { renameTarget = nil } }
-        )) {
-            TextField("Recording title", text: $editDraft)
-            Button("Cancel", role: .cancel) { renameTarget = nil }
-            Button("Save") {
-                if let row = renameTarget {
-                    recordings.updateMetadata(
-                        sessionID: row.id,
-                        displayTitle: editDraft,
-                        details: row.details)
-                }
-                renameTarget = nil
-            }
-        }
-        .alert("Edit Details", isPresented: Binding(
-            get: { detailsTarget != nil },
-            set: { if !$0 { detailsTarget = nil } }
-        )) {
-            TextField("Recording details", text: $editDraft)
-            Button("Cancel", role: .cancel) { detailsTarget = nil }
-            Button("Save") {
-                if let row = detailsTarget {
-                    recordings.updateMetadata(
-                        sessionID: row.id,
-                        displayTitle: row.displayTitle,
-                        details: editDraft)
-                }
-                detailsTarget = nil
-            }
-        }
         .sheet(item: $sharedAudio) { payload in
             VStack(spacing: ScarecrowDesign.Spacing.l) {
-                Text("Share Audio").font(.headline)
+                Text("Share Audio").scarecrowFont(.headline)
                 ShareLink(item: payload.url) { Label("Open Share Sheet", systemImage: "square.and.arrow.up") }
                     .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
                 Button("Done") { sharedAudio = nil }
@@ -309,6 +298,103 @@ public struct ScarecrowMacContentView: View {
                 loader: ScarecrowMacArtifactLoader(
                     recordingsDirectory: recordingsDirectory))
         }
+    }
+
+    private var metadataEditor: some View {
+        let isTitle = renameTarget != nil
+        let row = renameTarget ?? detailsTarget
+        let saving = row.map { recordings.metadataSavingSessionID == $0.id } ?? false
+        return VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+            Text(isTitle ? "Rename Recording" : "Edit Recording Details")
+                .scarecrowFont(.headline).foregroundStyle(Color.scarecrowTextPrimary)
+            Group {
+                if isTitle {
+                    TextField("Recording title", text: $editDraft)
+                        .accessibilityIdentifier("scarecrow.recording.metadata.field")
+                } else {
+                    TextField("Recording details", text: $editDraft, axis: .vertical)
+                        .lineLimit(3...6)
+                        .accessibilityIdentifier("scarecrow.recording.metadata.field")
+                }
+            }
+            .textFieldStyle(.roundedBorder)
+            if let error = recordings.metadataSaveError {
+                Text(error).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("scarecrow.recording.metadata.error")
+            }
+            if saving { ProgressView("Saving recording details…").scarecrowFont(.caption) }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: closeMetadataEditor)
+                    .buttonStyle(ScarecrowMacActionButtonStyle()).disabled(saving)
+                Button("Save", action: saveMetadataEdits)
+                    .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
+                    .disabled(saving || row == nil)
+                    .accessibilityIdentifier("scarecrow.recording.metadata.save")
+            }
+        }
+        .padding(ScarecrowDesign.Spacing.l)
+        .frame(minWidth: 360, idealWidth: 420, maxWidth: 520)
+        .interactiveDismissDisabled(saving)
+    }
+
+    private func reconcileLegacyRecoveryNotice() {
+        let remaining = recordings.rows.filter { row in
+            switch row.recoveryDisposition {
+            case .legacyReprocess, .legacyUnavailable: true
+            case .none, .nativeResume, .unavailable: false
+            }
+        }
+        guard !remaining.isEmpty else {
+            if let previous = model.legacyRecoveryNotice,
+               model.errorMessage == previous.message {
+                model.errorMessage = nil
+            }
+            model.legacyRecoveryNotice = nil
+            return
+        }
+        let count = remaining.count
+        let noun = count == 1 ? "recording" : "recordings"
+        let hasManualReview = remaining.contains {
+            if case .legacyUnavailable = $0.recoveryDisposition { return true }
+            return false
+        }
+        let hasPendingDecision = remaining.contains { $0.processingState == .awaitingDecision }
+        var message = "\(count) interrupted legacy \(noun) \(count == 1 ? "needs" : "need") review. Open Recordings to review available recovery options."
+        if hasManualReview { message += " Some require manual review because their evidence is incomplete or protected." }
+        if hasPendingDecision { message += " Reprocessing an earlier decision starts a new decision flow." }
+        let notice = ScarecrowLegacyRecoveryNotice(count: count, message: message)
+        guard model.legacyRecoveryNotice != notice else { return }
+        if let previous = model.legacyRecoveryNotice,
+           model.errorMessage == previous.message {
+            model.errorMessage = notice.message
+        }
+        model.legacyRecoveryNotice = notice
+    }
+
+    private func saveMetadataEdits() {
+        guard let row = renameTarget ?? detailsTarget,
+              recordings.metadataSavingSessionID == nil else { return }
+        let editingTitle = renameTarget != nil
+        let submittedDraft = editDraft
+        let generation = metadataEditorGeneration
+        let title = editingTitle ? submittedDraft : row.displayTitle
+        let details = editingTitle ? row.details : submittedDraft
+        Task {
+            let saved = await recordings.saveMetadata(
+                sessionID: row.id, displayTitle: title, details: details)
+            guard generation == metadataEditorGeneration,
+                  (renameTarget ?? detailsTarget)?.id == row.id,
+                  editDraft == submittedDraft else { return }
+            if saved { closeMetadataEditor() }
+        }
+    }
+
+    private func closeMetadataEditor() {
+        renameTarget = nil
+        detailsTarget = nil
+        editDraft = ""
     }
 
 }

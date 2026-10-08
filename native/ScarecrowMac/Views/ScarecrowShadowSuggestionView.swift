@@ -13,7 +13,7 @@ struct ScarecrowShadowSuggestionBadge: View {
                 Image(systemName: "questionmark.circle")
                 Text("\(suggestion.headline) — \(ScarecrowShadowSuggestion.notApplied)")
             }
-            .font(ScarecrowDesign.Typography.label)
+            .scarecrowFont(ScarecrowFont.label)
             .foregroundStyle(Color.scarecrowTextSecondary)
             .padding(.horizontal, ScarecrowDesign.Spacing.s)
             .padding(.vertical, ScarecrowDesign.Spacing.xs)
@@ -25,15 +25,15 @@ struct ScarecrowShadowSuggestionBadge: View {
         .popover(isPresented: $showsDetail) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 Text(suggestion.reasonText)
-                    .font(ScarecrowDesign.Typography.body)
+                    .scarecrowFont(ScarecrowFont.body)
                 if let score = suggestion.score {
                     Text("Match \(Int((score * 100).rounded()))%")
-                        .font(ScarecrowDesign.Typography.caption)
+                        .scarecrowFont(ScarecrowFont.caption)
                         .foregroundStyle(Color.scarecrowTextMuted)
                 }
                 if suggestion.visibilityPinned {
                     Text("Visibility is pinned by your restore.")
-                        .font(ScarecrowDesign.Typography.caption)
+                        .scarecrowFont(ScarecrowFont.caption)
                         .foregroundStyle(Color.scarecrowTextMuted)
                 }
             }

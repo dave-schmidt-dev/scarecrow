@@ -23,7 +23,16 @@ extension ScarecrowMacContentView {
                 share: share,
                 recover: { row in
                     selection = .capture
-                    model.recoverProcessing(sessionID: row.canonicalDirectoryName)
+                    switch row.recoveryDisposition {
+                    case .legacyReprocess(let markerDigest):
+                        model.reprocessLegacyRecording(
+                            sessionID: row.canonicalDirectoryName,
+                            markerDigest: markerDigest)
+                    case .nativeResume:
+                        model.recoverProcessing(sessionID: row.canonicalDirectoryName)
+                    case .none, .legacyUnavailable, .unavailable:
+                        break
+                    }
                 })
         }
     }
@@ -45,16 +54,16 @@ extension ScarecrowMacContentView {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 settingsCardTitle(.deviceAndTransfer)
-                Text("Direct transfer goes to your paired iPhone first; iCloud takes over only when it is unavailable.")
-                    .font(ScarecrowDesign.Typography.body)
+                Text("Receives recordings from your paired iPhone over Nearby.")
+                    .scarecrowFont(ScarecrowFont.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 deviceDetails
                 if case .confirming(let code) = nearby.state {
                     Text(code)
-                        .font(.title.monospacedDigit().weight(.bold))
+                        .scarecrowFont(.title.monospacedDigit().weight(.bold))
                         .accessibilityIdentifier("scarecrow.pairingCode")
                     Text("Confirm only if this exact 8-digit code is visible on the iPhone.")
-                        .font(.caption)
+                        .scarecrowFont(.caption)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                     HStack {
                         Button("Confirm") { nearby.confirm() }
@@ -188,18 +197,19 @@ extension ScarecrowMacContentView {
                         .foregroundStyle(Color.scarecrowAccent)
                         .accessibilityHidden(true)
                     Text("Appearance")
-                        .font(ScarecrowDesign.Typography.section)
+                        .scarecrowFont(ScarecrowFont.section)
                         .foregroundStyle(Color.scarecrowTextPrimary)
                 }
                 Text("Text size applies throughout Scarecrow.")
-                    .font(ScarecrowDesign.Typography.body)
+                    .scarecrowFont(ScarecrowFont.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 HStack(spacing: ScarecrowDesign.Spacing.s) {
                     Text("Text size")
-                        .font(ScarecrowDesign.Typography.label)
+                        .scarecrowFont(ScarecrowFont.label)
                         .foregroundStyle(Color.scarecrowTextMuted)
                     ForEach(ScarecrowMacTextSize.allCases) { option in
                         Button(option.title) { textSizeRawValue = option.rawValue }
+                            .accessibilityIdentifier("scarecrow.settings.textSize.\(option.rawValue)")
                             .buttonStyle(
                                 ScarecrowMacActionButtonStyle(
                                     emphasis: textSizeRawValue == option.rawValue
@@ -259,15 +269,15 @@ extension ScarecrowMacContentView {
                     .accessibilityIdentifier("scarecrow.settings.library-choose-folder")
                 if ScarecrowMacLibraryLocation.hasEnvironmentOverride() {
                     Text("This launch’s folder is set by SCARECROW_DEFAULT_RECORDINGS_DIR.")
-                        .font(.caption)
+                        .scarecrowFont(.caption)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                 } else if nearby.isTransferActive {
                     Text("Wait for the current phone transfer to finish before changing folders.")
-                        .font(.caption)
+                        .scarecrowFont(.caption)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                 }
                 Text("Recordings stay in their current folder until you move or delete them; choosing a new folder does not move existing recordings.")
-                    .font(.caption)
+                    .scarecrowFont(.caption)
                     .foregroundStyle(Color.scarecrowTextSecondary)
             }
             .labeledContentStyle(ScarecrowSettingsRowStyle())
@@ -282,7 +292,7 @@ extension ScarecrowMacContentView {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 settingsCardTitle(.access)
                 Text("Review the local recorder and capture input Scarecrow uses on this Mac.")
-                    .font(ScarecrowDesign.Typography.body)
+                    .scarecrowFont(ScarecrowFont.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 ScarecrowMacAccessRow(
                     label: recorderAccess.label,

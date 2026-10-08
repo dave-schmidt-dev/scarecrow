@@ -9,8 +9,48 @@ import re
 import stat
 import struct
 import subprocess
-import uuid
 from pathlib import Path
+
+try:
+    from scripts.native_mac_ui_records_evidence import (
+        RECORD_LIMITS as RECORD_LIMITS,
+    )
+    from scripts.native_mac_ui_records_evidence import (
+        SCENARIOS as SCENARIOS,
+    )
+    from scripts.native_mac_ui_records_evidence import (
+        SESSIONS as SESSIONS,
+    )
+    from scripts.native_mac_ui_records_evidence import (
+        _canonical_uuid as _canonical_uuid,
+    )
+    from scripts.native_mac_ui_records_evidence import (
+        _digest as _digest,
+    )
+    from scripts.native_mac_ui_records_evidence import (
+        validate_records_audit as validate_records_audit,
+    )
+except ModuleNotFoundError as error:
+    if error.name != "scripts":
+        raise
+    from native_mac_ui_records_evidence import (
+        RECORD_LIMITS as RECORD_LIMITS,
+    )
+    from native_mac_ui_records_evidence import (
+        SCENARIOS as SCENARIOS,
+    )
+    from native_mac_ui_records_evidence import (
+        SESSIONS as SESSIONS,
+    )
+    from native_mac_ui_records_evidence import (
+        _canonical_uuid as _canonical_uuid,
+    )
+    from native_mac_ui_records_evidence import (
+        _digest as _digest,
+    )
+    from native_mac_ui_records_evidence import (
+        validate_records_audit as validate_records_audit,
+    )
 
 
 def _bounded_file(directory: Path, name: str, maximum: int) -> bytes:
@@ -27,12 +67,6 @@ def _bounded_file(directory: Path, name: str, maximum: int) -> bytes:
         value = stream.read(maximum + 1)
     if len(value) > maximum:
         raise ValueError("Oversized export evidence")
-    return value
-
-
-def _canonical_uuid(value: str) -> str:
-    if str(uuid.UUID(value)).upper() != value:
-        raise ValueError("Noncanonical transport identity")
     return value
 
 
@@ -124,6 +158,7 @@ def _validate_case_files(
         or not all(isinstance(x, int) and x >= 0 for x in record["process_start"])
     ):
         raise ValueError("Fixture ownership/audit identity mismatch")
+    validate_records_audit(audit, case)
     requests = [path for path in observed if path.endswith(".request.json")]
     referenced = {"runner.json", f"ownership/{nonce}.json", prefix + "audit.json"}
     for request_path in requests:
@@ -241,12 +276,12 @@ def collect_run_evidence(
         for node in nodes["testNodes"]:
             visit(node)
         expected = {_case_identifier(case) for case in cases}
-        if len(actual) != 3 or {x[0] for x in actual} != expected:
-            errors.append("Missing exact three XCTest result identities")
+        if len(actual) != len(cases) or {x[0] for x in actual} != expected:
+            errors.append("Missing exact seven XCTest result identities")
         elif any(value != "Passed" for _, value in actual):
             errors.append("XCTest journeys did not all pass")
         manifest = json.loads(_bounded_file(exported, "manifest.json", 1024 * 1024))
-        if not isinstance(manifest, list) or len(manifest) > 3:
+        if not isinstance(manifest, list) or len(manifest) > len(cases):
             raise ValueError("Missing or oversized export manifest")
         seen_cases, nonces, exported_names = set(), set(), set()
         removed_runs = 0
@@ -363,7 +398,7 @@ def collect_run_evidence(
                 errors.append(str(error))
         if seen_cases != expected or removed_runs != 1:
             errors.append(
-                "Missing exact three retained cases or final Runner run cleanup"
+                "Missing exact seven retained cases or final Runner run cleanup"
             )
     except (Exception, SystemExit) as error:
         errors.append(str(error))

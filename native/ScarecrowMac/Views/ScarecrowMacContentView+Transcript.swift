@@ -12,7 +12,7 @@ extension ScarecrowMacContentView {
     @ViewBuilder var liveSyncNoticeView: some View {
         if let notice = model.liveSyncNotice {
             Text(notice)
-                .font(ScarecrowDesign.Typography.label)
+                .scarecrowFont(ScarecrowFont.label)
                 .foregroundStyle(Color.scarecrowTextMuted)
                 .accessibilityLabel(notice)
                 .accessibilityIdentifier("scarecrow.mac.liveTranscript.syncNotice")
@@ -23,7 +23,7 @@ extension ScarecrowMacContentView {
     @ViewBuilder var liveSuggestionNoticeView: some View {
         if model.liveSuggestionCount > 0 {
             Text("\(model.liveSuggestionCount) voice suggestions — \(ScarecrowShadowSuggestion.notApplied)")
-                .font(ScarecrowDesign.Typography.label)
+                .scarecrowFont(ScarecrowFont.label)
                 .foregroundStyle(Color.scarecrowTextMuted)
                 .accessibilityIdentifier("scarecrow.mac.liveTranscript.suggestionNotice")
         }
@@ -32,7 +32,7 @@ extension ScarecrowMacContentView {
     var transcript: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             Text("LIVE TRANSCRIPT")
-                .font(ScarecrowDesign.Typography.label)
+                .scarecrowFont(ScarecrowFont.label)
                 .foregroundStyle(Color.scarecrowTextPrimary)
             liveSyncNoticeView
             liveSuggestionNoticeView
@@ -111,7 +111,7 @@ extension ScarecrowMacContentView {
                                         Image(systemName: "arrow.down")
                                         Text("Jump to latest")
                                     }
-                                    .font(ScarecrowDesign.Typography.label)
+                                    .scarecrowFont(ScarecrowFont.label)
                                     .padding(.horizontal, ScarecrowDesign.Spacing.m)
                                     .padding(.vertical, ScarecrowDesign.Spacing.s)
                                     .background(
@@ -162,10 +162,10 @@ extension ScarecrowMacContentView {
                 .foregroundStyle(Color.scarecrowTextMuted)
             VStack(spacing: ScarecrowDesign.Spacing.xs) {
                 Text("No transcript yet")
-                    .font(ScarecrowDesign.Typography.section)
+                    .scarecrowFont(ScarecrowFont.section)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 Text("Press Start to capture this Mac.")
-                    .font(ScarecrowDesign.Typography.caption)
+                    .scarecrowFont(ScarecrowFont.caption)
                     .foregroundStyle(Color.scarecrowTextMuted)
             }
         }
@@ -186,7 +186,7 @@ extension ScarecrowMacContentView {
                 .frame(width: Self.transcriptEventColumnWidth, alignment: .leading)
             Text("SYS AUDIO").frame(maxWidth: .infinity, alignment: .leading)
         }
-        .font(ScarecrowDesign.Typography.eyebrow)
+        .scarecrowFont(ScarecrowFont.eyebrow)
         .foregroundStyle(Color.scarecrowTextMuted)
         .accessibilityHidden(true)
     }
@@ -204,7 +204,7 @@ extension ScarecrowMacContentView {
                 .foregroundStyle(Color.scarecrowTextMuted)
             }
         }
-        .font(ScarecrowDesign.Typography.eyebrow)
+        .scarecrowFont(ScarecrowFont.eyebrow)
         .monospacedDigit()
         .frame(width: Self.transcriptTimeColumnWidth, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -230,7 +230,7 @@ extension ScarecrowMacContentView {
                 timelineGridRow(for: item)
             }
         }
-        .font(ScarecrowDesign.Typography.body)
+        .scarecrowFont(ScarecrowFont.body)
         .foregroundStyle(Color.scarecrowTextPrimary)
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -267,7 +267,7 @@ extension ScarecrowMacContentView {
                 .foregroundStyle(Color.scarecrowTextMuted)
             }
         }
-        .font(ScarecrowDesign.Typography.eyebrow)
+        .scarecrowFont(ScarecrowFont.eyebrow)
         .monospacedDigit()
         .frame(width: Self.transcriptTimeColumnWidth, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -280,10 +280,10 @@ extension ScarecrowMacContentView {
         } label: {
             HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
                 Text(annotation.categoryTag)
-                    .font(ScarecrowDesign.Typography.eyebrow)
+                    .scarecrowFont(ScarecrowFont.eyebrow)
                     .foregroundStyle(Color.scarecrowAccent)
                 Text(annotation.displayBody)
-                    .font(ScarecrowDesign.Typography.body)
+                    .scarecrowFont(ScarecrowFont.body)
                     .foregroundStyle(
                         annotation.isFlaggedMoment
                             ? Color.scarecrowTextSecondary
@@ -318,7 +318,7 @@ extension ScarecrowMacContentView {
                 Text(texts[index])
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
-                    .font(transcriptLaneFont(for: lane))
+                    .scarecrowFont(transcriptLaneFont(for: lane))
                     .foregroundStyle(transcriptLaneForeground(for: lane))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityLabel(
@@ -337,10 +337,10 @@ extension ScarecrowMacContentView {
         }
     }
 
-    private func transcriptLaneFont(for lane: ScarecrowTranscriptLane) -> Font {
+    private func transcriptLaneFont(for lane: ScarecrowTranscriptLane) -> ScarecrowFont {
         switch lane {
-        case .microphone, .system: ScarecrowDesign.Typography.body
-        case .event: ScarecrowDesign.Typography.eyebrow
+        case .microphone, .system: ScarecrowFont.body
+        case .event: ScarecrowFont.eyebrow
         }
     }
 
@@ -360,7 +360,7 @@ extension ScarecrowMacContentView {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 HStack(alignment: .firstTextBaseline) {
                     Text("SUMMARY REVIEW")
-                        .font(ScarecrowDesign.Typography.eyebrow)
+                        .scarecrowFont(ScarecrowFont.eyebrow)
                         .foregroundStyle(Color.scarecrowAccent)
                     Spacer()
                     // The summary is markdown, so it is rendered by default and
@@ -374,11 +374,11 @@ extension ScarecrowMacContentView {
                     .disabled(model.isAwaitingSummaryRevision)
                 }
                 inlineMarkdown(request.prompt)
-                    .font(ScarecrowDesign.Typography.body)
+                    .scarecrowFont(ScarecrowFont.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 if isEditingSummary {
                     TextEditor(text: $model.decisionText)
-                        .font(ScarecrowDesign.Typography.body)
+                        .scarecrowFont(ScarecrowFont.body)
                         .foregroundStyle(Color.scarecrowTextPrimary)
                         .scrollContentBackground(.hidden)
                         .padding(10)
@@ -404,10 +404,10 @@ extension ScarecrowMacContentView {
                     .accessibilityIdentifier("scarecrow.summary-preview")
                 }
                 Text("Revision instructions")
-                    .font(.caption)
+                    .scarecrowFont(.caption)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 TextEditor(text: $model.summaryRevisionInstructions)
-                    .font(ScarecrowDesign.Typography.body)
+                    .scarecrowFont(ScarecrowFont.body)
                     .foregroundStyle(Color.scarecrowTextPrimary)
                     .scrollContentBackground(.hidden)
                     .padding(8)

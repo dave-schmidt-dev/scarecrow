@@ -469,7 +469,12 @@ def test_fixture_target_excludes_production_entry_only(tmp_path) -> None:
         ".requestRecordPermission(",
     ):
         assert forbidden not in source
-    assert 'fatalError("Forbidden runtime command' in source
+    assert 'fatalError("Forbidden or mismatched runtime command' in (
+        source
+        + (
+            ROOT / "native/ScarecrowMacUIFixture/ScarecrowRecoveryEditorFixture.swift"
+        ).read_text()
+    )
     assert 'fatalError("Fixture requires explicit isolated launch inputs")' in source
     from tests._native_mac_ui_fixture import assert_fixture_scratch_ownership
 
@@ -501,8 +506,14 @@ def test_ui_scheme_targets_owned_fixture_and_registers_three_cases(tmp_path) -> 
     ).read_text()
     from scripts.native_mac_ui_gate import CASES
 
-    assert set(re.findall(r"func (test\w+)\(", source)) == set(CASES)
-    assert len(CASES) == 3
+    journeys = (
+        source
+        + (
+            ROOT / "native/ScarecrowMacUITests/ScarecrowMacVisibleJourneys.swift"
+        ).read_text()
+    )
+    assert set(re.findall(r"func (test\w+)\(", journeys)) == set(CASES)
+    assert len(CASES) == 7
     assert "XCTSkip" not in source
     assert "XCUIApplication(url: url)" in source
     assert 'app!.typeText("-focus-probe")' in source
@@ -606,7 +617,7 @@ def test_mac_ui_gate_propagates_failure(tmp_path, monkeypatch) -> None:
     from tests._native_mac_ui_fixture import assert_project_test_signing
 
     assert_project_test_signing(PROJECT.read_text(), commands[0])
-    assert len([x for x in commands[7] if x.startswith("-only-testing:")]) == 3
+    assert len([x for x in commands[7] if x.startswith("-only-testing:")]) == 7
     for command in commands[1:7]:
         assert command[:3] == ["codesign", "--verify", "--strict"]
     assert list((tmp_path / ".logs/native-root-ui").glob("*/cleanup.json"))

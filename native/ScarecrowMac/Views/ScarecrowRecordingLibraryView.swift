@@ -44,7 +44,7 @@ struct ScarecrowRecordingLibraryView: View {
                 })
             } else {
                 HStack {
-                    Text("Library").font(.title2)
+                    Text("Library").scarecrowFont(.title2)
                     Spacer()
                     Button("Refresh", systemImage: "arrow.clockwise") { library.refresh() }
                         .buttonStyle(ScarecrowMacActionButtonStyle()).disabled(library.isRefreshing)
@@ -54,7 +54,9 @@ struct ScarecrowRecordingLibraryView: View {
                     .textFieldStyle(.roundedBorder).onChange(of: searchText) { _, value in library.search(value) }
                 Picker("Filter", selection: $library.filter) {
                     ForEach(ScarecrowMacRecordingsViewModel.Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.menu)
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("scarecrow.recordings.filter")
                 if library.isRefreshing { ProgressView("Refreshing recordings…") }
                 if library.isSearching { ProgressView("Searching corrected transcripts…") }
                 if let error = library.errorMessage { Text(error).foregroundStyle(Color.scarecrowError) }
@@ -99,20 +101,24 @@ struct ScarecrowRecordingLibraryView: View {
                     Task { await detail.select(row) }
                 } label: {
                     VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                        Text(Self.recordingHeadline(row)).font(.headline)
-                        Text(Self.recordingSubtitle(row)).font(.caption.monospaced()).foregroundStyle(Color.scarecrowTextMuted)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }.buttonStyle(.plain)
-                Text(row.processingState.libraryLabel).font(.caption).foregroundStyle(Color.scarecrowTextSecondary)
-                if let phase = row.processingPhase { Text(phase).font(.caption.monospaced()) }
-                if let details = row.details { Text(details).font(.caption).foregroundStyle(Color.scarecrowTextSecondary) }
-                if let result = library.searchResults.first(where: { $0.address == row.canonicalDirectoryName }) {
-                    Text(result.snippet).font(.caption).lineLimit(3)
+                        Text(Self.recordingHeadline(row)).scarecrowFont(.headline)
+                        Text(Self.recordingSubtitle(row)).scarecrowFont(.caption.monospaced()).foregroundStyle(Color.scarecrowTextMuted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                Text(Self.locationLabel(row)).font(.caption).foregroundStyle(Color.scarecrowTextMuted)
-                if let badge = row.transferBadge { Text(badge.rawValue).font(.caption) }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("scarecrow.recordings.row.\(row.id).open")
+                Text(row.processingState.libraryLabel).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                if let phase = row.processingPhase { Text(phase).scarecrowFont(.caption.monospaced()) }
+                if let details = row.details { Text(details).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary) }
+                if let result = library.searchResults.first(where: { $0.address == row.canonicalDirectoryName }) {
+                    Text(result.snippet).scarecrowFont(.caption).lineLimit(3)
+                }
+                Text(Self.locationLabel(row)).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                if let badge = row.transferBadge { Text(badge.rawValue).scarecrowFont(.caption) }
                 Text(row.artifacts.contains(where: { $0.kind == .summary }) ? "Summary saved" : "No summary saved")
-                    .font(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                    .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                 HStack {
                     Button("Transcript") { open(row, tab: "Transcript") }
                         .buttonStyle(ScarecrowMacArtifactChipStyle())
@@ -133,10 +139,23 @@ struct ScarecrowRecordingLibraryView: View {
             if row.enabledActions.contains(.rename) { Button("Rename") { rename(row) } }
             if row.enabledActions.contains(.editDetails) { Button("Edit Details") { editDetails(row) } }
             if row.enabledActions.contains(.shareAudio) { Button("Share Audio", systemImage: "square.and.arrow.up") { share(row) } }
-            if row.enabledActions.contains(.recover) { Button(ScarecrowRecordingDetailView.recoveryLabel(row.processingState)) { recover(row) }.disabled(runtimeState == .processing) }
+            if row.enabledActions.contains(.recover) {
+                if case .legacyReprocess = row.recoveryDisposition {
+                    Button("Review recovery options") { open(row, tab: "Transcript") }
+                } else if case .nativeResume = row.recoveryDisposition {
+                    Button(ScarecrowRecordingDetailView.recoveryLabel(for: row)) { recover(row) }
+                        .disabled(recoveryIsBusy)
+                }
+            }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.recording.\(row.id)")
     }
+
+    private var recoveryIsBusy: Bool {
+        [.recording, .paused, .processing].contains(runtimeState)
+    }
+
     private func open(_ row: ScarecrowMacRecordingRow, tab: String) {
         selectedID = row.canonicalDirectoryName
         detail.selectedTab = tab

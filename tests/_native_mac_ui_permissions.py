@@ -121,5 +121,5 @@ def observe_staged_launch(command, ui, cache):
     assert product.is_relative_to(staging) and "Documents" not in str(product)
     assert staging.name.startswith("scarecrow-ui-products-")
     assert product == ui.fixture_product(staging, staging)
-    assert len([x for x in command if x.startswith("-only-testing:")]) == 3
+    assert len([x for x in command if x.startswith("-only-testing:")]) == len(ui.CASES)
     return staging

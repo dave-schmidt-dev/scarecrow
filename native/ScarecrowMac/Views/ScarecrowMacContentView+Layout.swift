@@ -38,7 +38,7 @@ extension ScarecrowMacContentView {
                 .foregroundStyle(Color.scarecrowAccent)
                 .accessibilityHidden(true)
             Text(card.title)
-                .font(ScarecrowDesign.Typography.section)
+                .scarecrowFont(ScarecrowFont.section)
                 .foregroundStyle(Color.scarecrowTextPrimary)
         }
         .accessibilityElement(children: .combine)
@@ -86,9 +86,9 @@ extension ScarecrowMacContentView {
                 .foregroundStyle(Color.scarecrowError)
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                 Text("Local recorder isn’t available")
-                    .font(.headline)
+                    .scarecrowFont(.headline)
                 Text(model.errorMessage ?? "Scarecrow could not connect to the recorder.")
-                    .font(.caption)
+                    .scarecrowFont(.caption)
                     .foregroundStyle(Color.scarecrowTextSecondary)
             }
             Spacer()
@@ -104,7 +104,7 @@ extension ScarecrowMacContentView {
         HStack(spacing: ScarecrowDesign.Spacing.s) {
             ProgressView().controlSize(.small)
             Text(model.status)
-                .font(.caption)
+                .scarecrowFont(.caption)
                 .foregroundStyle(Color.scarecrowTextSecondary)
         }
         .padding(.horizontal, 10)
@@ -115,7 +115,7 @@ extension ScarecrowMacContentView {
 
     func recorderActionError(_ message: String) -> some View {
         Label(message, systemImage: "exclamationmark.triangle.fill")
-            .font(.caption)
+            .scarecrowFont(.caption)
             .foregroundStyle(Color.scarecrowError)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -125,7 +125,7 @@ extension ScarecrowMacContentView {
 
     func annotationStatusNotice(_ notice: String, isError: Bool) -> some View {
         Label(notice, systemImage: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-            .font(.caption)
+            .scarecrowFont(.caption)
             .foregroundStyle(isError ? Color.scarecrowError : Color.scarecrowSuccess)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -190,7 +190,7 @@ extension ScarecrowMacContentView {
 
         var body: some View {
             Text(ScarecrowMacContentView.formatElapsed(telemetry.elapsed))
-                .font(ScarecrowDesign.Typography.metricInline)
+                .scarecrowFont(ScarecrowFont.metricInline)
                 .foregroundStyle(Color.scarecrowTextPrimary)
                 .accessibilityIdentifier("capture-elapsed")
         }
@@ -201,7 +201,7 @@ extension ScarecrowMacContentView {
 
         var body: some View {
             Text("\(telemetry.wordCount) words")
-                .font(.system(.body, design: .default, weight: .medium))
+                .scarecrowFont(.system(.body, design: .default, weight: .medium))
                 .foregroundStyle(Color.scarecrowTextSecondary)
                 .accessibilityIdentifier("word-count")
                 .frame(minWidth: 80, idealWidth: 120, maxWidth: 160, alignment: .leading)
@@ -216,9 +216,9 @@ extension ScarecrowMacContentView {
                 } label: {
                     VStack(spacing: ScarecrowDesign.Spacing.xs) {
                         Image(systemName: category.symbolName)
-                            .font(.system(.headline, design: .default, weight: .medium))
+                            .scarecrowFont(.system(.headline, design: .default, weight: .medium))
                         Text(category.title)
-                            .font(.system(.body, design: .default, weight: .semibold))
+                            .scarecrowFont(.system(.body, design: .default, weight: .semibold))
                     }
                     .frame(
                         minWidth: 64,

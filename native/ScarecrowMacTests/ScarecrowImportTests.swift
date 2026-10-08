@@ -104,11 +104,18 @@ final class ScarecrowImportTests: XCTestCase {
         XCTAssertEqual(Set(rows.map(\.name)), Set([
             try XCTUnwrap(committed.receiptURL?.deletingLastPathComponent().lastPathComponent),
             local.lastPathComponent,
+            active.lastPathComponent,
         ]))
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(rows.first { $0.source == .phone }?.byteCount), Int64(audio.count))
-        XCTAssertEqual(rows.first { $0.source == .local }?.name, local.lastPathComponent)
+        let completedLocal = try XCTUnwrap(rows.first { $0.name == local.lastPathComponent })
+        XCTAssertEqual(completedLocal.source, .local)
         XCTAssertFalse(rows.contains { $0.name == incomplete.lastPathComponent })
-        XCTAssertFalse(rows.contains { $0.name == active.lastPathComponent })
+        let malformedActive = try XCTUnwrap(rows.first { $0.name == active.lastPathComponent })
+        guard case .legacyUnavailable(let reason) = malformedActive.recoveryDisposition else {
+            return XCTFail("Malformed active markers must remain visible for manual review")
+        }
+        XCTAssertFalse(reason.isEmpty)
+        XCTAssertFalse(malformedActive.enabledActions.contains(.recover))
         XCTAssertFalse(rows.contains { $0.name.hasPrefix(".") })
     }
 

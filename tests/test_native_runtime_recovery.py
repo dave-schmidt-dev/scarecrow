@@ -276,3 +276,54 @@ def test_processing_control_commands_acknowledge_before_current_stage_exits(
         discarded = tmp_path / ".discarded" / session.session_dir.name
         assert discarded.exists()
         assert not (discarded / ".active").exists()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"session_dir": "selected", "expected_marker_digest": "0" * 64},
+        {
+            "session_dir": "selected",
+            "action": "resume_legacy",
+            "expected_marker_digest": "0" * 64,
+        },
+        {
+            "session_dir": "../outside",
+            "action": "reprocess_legacy",
+            "expected_marker_digest": "0" * 64,
+        },
+        {
+            "session_dir": "selected",
+            "action": "reprocess_legacy",
+            "expected_marker_digest": None,
+        },
+        {
+            "session_dir": "selected",
+            "action": "reprocess_legacy",
+            "expected_marker_digest": "A" * 64,
+        },
+        {
+            "session_dir": "selected",
+            "action": "reprocess_legacy",
+            "expected_marker_digest": "0",
+        },
+        {
+            "session_dir": "selected",
+            "action": "reprocess_legacy",
+            "expected_marker_digest": "0" * 64,
+            "force": True,
+        },
+    ],
+)
+def test_explicit_legacy_reprocess_requires_exact_intent_and_digest(tmp_path, payload):
+    capture = FakeCapture()
+    runtime = RuntimeCoordinator(capture=capture, recordings_root=tmp_path)
+    try:
+        response = runtime.dispatch(
+            {"command": "recover", "request_id": "invalid-intent", "payload": payload}
+        )
+        assert not response.ok
+        assert response.error_code is RuntimeErrorCode.INVALID_COMMAND
+        assert runtime.state is RuntimeState.IDLE
+    finally:
+        runtime.shutdown()

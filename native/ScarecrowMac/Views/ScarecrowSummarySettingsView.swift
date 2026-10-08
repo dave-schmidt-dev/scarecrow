@@ -7,9 +7,9 @@ struct ScarecrowSummarySettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            Text("Summary template").font(ScarecrowDesign.Typography.section)
+            Text("Summary template").scarecrowFont(ScarecrowFont.section)
             TextEditor(text: $model.draft)
-                .font(.body.monospaced())
+                .scarecrowFont(.body.monospaced())
                 .frame(minHeight: 96, maxHeight: 160)
                 .accessibilityIdentifier("models.summaryTemplate.editor")
             if let message = model.validationMessage {
@@ -26,7 +26,7 @@ struct ScarecrowSummarySettingsView: View {
                     .accessibilityIdentifier("models.summaryTemplate.builtIn")
             }
             Text(model.statusMessage)
-                .font(ScarecrowDesign.Typography.caption)
+                .scarecrowFont(ScarecrowFont.caption)
                 .foregroundStyle(Color.scarecrowTextSecondary)
                 .accessibilityIdentifier("models.summaryTemplate.status")
         }

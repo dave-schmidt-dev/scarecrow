@@ -133,9 +133,9 @@ def test_mac_controls_and_stacks_use_scarecrow_tokens() -> None:
     transcript_start = source.index('Text("LIVE TRANSCRIPT")')
     transcript_end = source.index("if !model.transcriptLines.isEmpty", transcript_start)
     transcript_heading = source[transcript_start:transcript_end]
-    assert ".font(ScarecrowDesign.Typography.label)" in transcript_heading
+    assert ".scarecrowFont(ScarecrowFont.label)" in transcript_heading
     assert ".foregroundStyle(Color.scarecrowTextPrimary)" in transcript_heading
-    assert "ScarecrowDesign.Typography.eyebrow" not in transcript_heading
+    assert "ScarecrowFont.eyebrow" not in transcript_heading
     assert "Color.scarecrowTextMuted" not in transcript_heading
 
     # Nonzero SwiftUI stack and grid spacing must use the shared rhythm. Zero
@@ -232,9 +232,17 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert 'accessibilityIdentifier("scarecrow.header.destination")' in switcher
     assert 'Image("BrandMark")' in switcher
     assert ".frame(width: 36, height: 36)" in switcher
-    assert ".font(.system(.title2, design: .default, weight: .bold))" in switcher
-    assert ".font(.system(.body, design: .default, weight: .semibold))" in switcher
-    assert ".font(.system(.caption, design: .monospaced, weight: .bold))" in switcher
+    assert (
+        ".scarecrowFont(.system(.title2, design: .default, weight: .bold))" in switcher
+    )
+    assert (
+        ".scarecrowFont(.system(.body, design: .default, weight: .semibold))"
+        in switcher
+    )
+    assert (
+        ".scarecrowFont(.system(.caption, design: .monospaced, weight: .bold))"
+        in switcher
+    )
     assert 'accessibilityIdentifier("scarecrow.header.recorderStatus")' in switcher
     assert ".windowStyle(.hiddenTitleBar)" in source
     shell_root = source[
@@ -344,23 +352,29 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
     gauge_end = source.index("    func inlineAnnotationEditor", gauge_start)
     gauge = source[gauge_start:gauge_end]
 
-    assert ".font(.caption)" not in utility
-    assert ".font(.caption2)" not in utility
+    assert ".scarecrowFont(.caption)" not in utility
+    assert ".scarecrowFont(.caption2)" not in utility
     # The decorative gain chevron may be small; the visible text label uses
     # the explicit body font asserted below.
-    assert gauge.count(".font(.caption2)") == 1
+    assert gauge.count(".scarecrowFont(.caption2)") == 1
     assert re.search(
-        r'Image\(systemName: "chevron.down"\)\s*\.font\(\.caption2\)', gauge
+        r'Image\(systemName: "chevron.down"\)\s*\.scarecrowFont\(\.caption2\)', gauge
     )
     # Tokenized 2026-09-18; the token resolves to the same
     # headline/monospaced/semibold face this contract has always required.
-    assert "ScarecrowDesign.Typography.metricInline" in utility
-    assert ".font(.system(.body, design: .default, weight: .medium))" in utility
-    annotation_font = ".font(.system(.body, design: .default, weight: .semibold))"
+    assert "ScarecrowFont.metricInline" in utility
+    assert (
+        ".scarecrowFont(.system(.body, design: .default, weight: .medium))" in utility
+    )
+    annotation_font = (
+        ".scarecrowFont(.system(.body, design: .default, weight: .semibold))"
+    )
     assert utility.count(annotation_font) == 1
     # The meter source is an icon-led, two-action control. The icon mutes and
     # the labeled meter body opens the gain choices.
-    assert ".font(.system(.body, design: .default, weight: .semibold))" in gauge
+    assert (
+        ".scarecrowFont(.system(.body, design: .default, weight: .semibold))" in gauge
+    )
     assert "Image(systemName: muted ? mutedSymbol : symbol)" in gauge
     assert ".frame(width: 184, alignment: .leading)" in gauge
     assert '.accessibilityLabel("\\(label) gain")' in gauge
@@ -382,18 +396,24 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
     rail_start = design.index("public struct ScarecrowRecordingRail")
     rail = design[rail_start:]
     assert ".font(.system(size:" not in rail
+    assert ".scarecrowFont(.system(size:" not in rail
 
 
 def test_text_size_is_persisted_and_applied_once_for_every_destination() -> None:
-    """One Settings choice drives Dynamic Type for the complete Mac shell."""
+    """One persisted choice drives explicit Mac font scaling for every destination."""
     source = mac_source()
 
     assert 'public static let userDefaultsKey = "ScarecrowMacTextSize"' in source
     assert "public static let defaultChoice = ScarecrowMacTextSize.large" in source
-    assert "case .large: return .xxLarge" in source
+    assert "case .large: return 1.2" in source
+    assert "case .standard: return 1.0" in source
+    assert "case .extraLarge: return 1.4" in source
     assert "@AppStorage(ScarecrowMacTextSize.userDefaultsKey)" in source
-    assert source.count(".dynamicTypeSize(") == 1
-    assert ".dynamicTypeSize(textSize.dynamicTypeSize)" in source
+    assert ".dynamicTypeSize(textSize.dynamicTypeSize)" not in source
+    assert (
+        source.count(".environment(\\.scarecrowTextScale, textSize.scaleFactor)") == 1
+    )
+    assert ".scarecrowFont(.body)" in source
     # A segmented Picker paints the system accent; the choices are a
     # tokenized button row that marks the active one as selected.
     assert ".pickerStyle(.segmented)" not in source
@@ -459,12 +479,12 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
         'Button("Use recalled names") { annotationDraft = model.speakerHints }'
         in annotation
     )
-    assert ".font(ScarecrowDesign.Typography.body)" in annotation
+    assert ".scarecrowFont(ScarecrowFont.body)" in annotation
     pane_start = source.index("    func inlineAnnotationEditor")
     pane_end = source.index("    private func formatElapsed", pane_start)
     pane = source[pane_start:pane_end]
-    assert ".font(.caption)" not in pane
-    assert ".font(.caption2)" not in pane
+    assert ".scarecrowFont(.caption)" not in pane
+    assert ".scarecrowFont(.caption2)" not in pane
     assert "draftCategory" in pane
     assert "reopeningDraft" in pane
     assert "startsFreshSession" in source
@@ -737,3 +757,19 @@ def test_native_audio_popover_uses_one_entry_and_authoritative_owner() -> None:
     assert "func drainCaptureCommand() async" in source
     assert "await drainCaptureCommand()" in source
     assert "runtime filtering unsupported" in source
+
+
+def test_legacy_recovery_admission_progress_is_visible_before_runtime_processing() -> (
+    None
+):
+    """Native Capture exposes validation while the acknowledged runtime is idle."""
+    source = mac_source()
+    start = source.index("if model.isCheckingLegacyRecording {")
+    end = source.index("if let progress = model.processingProgress", start)
+    admission = source[start:end]
+    assert 'ProgressView("Checking recording for reprocessing…")' in admission
+    assert (
+        'accessibilityIdentifier("scarecrow.recovery.admission-progress")' in admission
+    )
+    assert "runtimeState == .processing" not in admission
+    assert "model.runtimeState == .processing" in source[end : end + 120]

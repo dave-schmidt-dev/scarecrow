@@ -169,7 +169,11 @@ def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> No
             )
         ]
         assert "settingsCardTitle(.deviceAndTransfer)" in card
-        assert "ScarecrowDesign.Typography.body" in card
+        assert (
+            "ScarecrowFont.body"
+            if peer == "iPhone"
+            else "ScarecrowDesign.Typography.body"
+        ) in card
         assert "deviceDetails" in card
         assert "Text(nearby.status)" not in card
         assert 'Button("Confirm")' in card
@@ -199,7 +203,11 @@ def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> No
         title_helper = source[source.index("func settingsCardTitle") :]
         assert "Image(systemName: card.symbolName)" in title_helper
         assert ".foregroundStyle(Color.scarecrowAccent)" in title_helper
-        assert "ScarecrowDesign.Typography.section" in title_helper
+        assert (
+            "ScarecrowFont.section"
+            if peer == "iPhone"
+            else "ScarecrowDesign.Typography.section"
+        ) in title_helper
         assert ".foregroundStyle(Color.scarecrowTextPrimary)" in title_helper
 
     access_card = ios[
@@ -318,3 +326,26 @@ def test_models_mount_is_mac_only_and_uses_standalone_injected_client() -> None:
     assert "ScarecrowModelsView" not in ios
     assert "case models" not in design
     assert "ScarecrowMacActionButtonStyle" in mac
+
+
+def test_mac_nearby_copy_describes_receiving_and_retained_phone_retry() -> None:
+    mac = mac_source()
+    receiver = MAC_NEARBY_RECEIVER.read_text()
+    model = (
+        ROOT
+        / "native"
+        / "ScarecrowMac"
+        / "ViewModels"
+        / "ScarecrowMacNearbyViewModel.swift"
+    ).read_text()
+    failure = (
+        "Nearby transfer failed. The recording is still on your iPhone. "
+        "Retry Nearby from your iPhone."
+    )
+    assert failure in receiver
+    assert "onStatus(Self.transferFailureStatus)" in receiver
+    assert "ScarecrowNearbyReceiver.transferFailureStatus" in model
+    assert "Receives recordings from your paired iPhone over Nearby." in mac
+    assert "Direct transfer goes to your paired iPhone first" not in mac
+    assert "iCloud takes over" not in mac
+    assert "iCloud retry remains available" not in receiver + model

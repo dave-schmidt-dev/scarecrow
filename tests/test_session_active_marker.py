@@ -7,8 +7,11 @@ import fcntl
 import json
 import multiprocessing
 import os
+import stat
 import time
 from pathlib import Path
+
+import pytest
 
 from scarecrow.session import (
     PHASE_AWAITING_DECISION,
@@ -220,3 +223,167 @@ def test_adopt_stale_active_marker_serializes_processes_and_recovers_lock(
     assert recovered.adopt_stale_active_marker(stale_after_winner_exit)
     assert session_is_live(session.session_dir)
     recovered.release_active_marker()
+
+
+def test_explicit_legacy_claim_and_guarded_rollback_keep_exact_bytes(tmp_path):
+    session = Session(base_dir=tmp_path)
+    session.finalize()
+    raw = b'{ "pid": 2000000000, "phase": "awaiting-decision", "unknown": 17 }\n'
+    session.active_marker_path.write_bytes(raw)
+    recovered = Session.open_existing(session.session_dir)
+    claimed = recovered.claim_legacy_reprocessing_marker(raw)
+    assert claimed is not None
+    marker = json.loads(claimed)
+    assert marker["owner"] == "local-capture" and marker["pid"] == os.getpid()
+    assert marker["unknown"] == 17
+    assert marker["legacy_reprocessing"]["previous_phase"] == "awaiting-decision"
+    assert session_is_live(session.session_dir)
+    assert recovered.rollback_legacy_reprocessing_marker(raw, claimed, None)
+    assert session.active_marker_path.read_bytes() == raw
+
+
+def test_explicit_legacy_claim_refuses_changed_and_foreign_live_rollback(tmp_path):
+    session = Session(base_dir=tmp_path)
+    session.finalize()
+    raw = b'{"pid":2000000000,"phase":"summarize"}'
+    changed = raw + b"\n"
+    session.active_marker_path.write_bytes(changed)
+    recovered = Session.open_existing(session.session_dir)
+    assert recovered.claim_legacy_reprocessing_marker(raw) is None
+    assert session.active_marker_path.read_bytes() == changed
+    claimed = recovered.claim_legacy_reprocessing_marker(changed)
+    assert claimed is not None
+    foreign = dict(json.loads(claimed), pid=os.getpid(), foreign_update=True)
+    foreign_raw = json.dumps(foreign).encode()
+    session.active_marker_path.write_bytes(foreign_raw)
+    assert not recovered.rollback_legacy_reprocessing_marker(changed, claimed, None)
+    assert session.active_marker_path.read_bytes() == foreign_raw
+
+
+def test_explicit_legacy_claim_preserves_colliding_temporary_file(tmp_path):
+    session = Session(base_dir=tmp_path)
+    session.finalize()
+    raw = b'{"pid":2000000000,"phase":"compress"}'
+    session.active_marker_path.write_bytes(raw)
+    temporary = session.session_dir / f".active.{os.getpid()}.legacy.tmp"
+    temporary.write_bytes(b"another operation's bytes")
+    assert session.claim_legacy_reprocessing_marker(raw) is None
+    assert session.active_marker_path.read_bytes() == raw
+    assert temporary.read_bytes() == b"another operation's bytes"
+
+
+def test_explicit_legacy_claim_serializes_competing_sessions(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    session = Session(base_dir=tmp_path)
+    session.finalize()
+    raw = b'{"pid":2000000000,"phase":"diarize"}'
+    session.active_marker_path.write_bytes(raw)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(
+                Session.open_existing(
+                    session.session_dir
+                ).claim_legacy_reprocessing_marker,
+                raw,
+            )
+            for _ in range(2)
+        ]
+        claims = [future.result(timeout=5) for future in futures]
+    assert sum(claim is not None for claim in claims) == 1
+    assert session_is_live(session.session_dir)
+
+
+def _legacy_claim_child(directory, raw, start, results, release):
+    """Compete using the real marker lock, keeping a winning owner alive."""
+    if not start.wait(5):
+        return
+    claimed = Session.open_existing(Path(directory)).claim_legacy_reprocessing_marker(
+        raw
+    )
+    results.put(claimed is not None)
+    if claimed is not None:
+        release.wait(5)
+
+
+def test_explicit_legacy_claim_has_one_live_process_winner(tmp_path):
+    session = Session(base_dir=tmp_path)
+    session.finalize()
+    raw = b'{"pid":2000000000,"phase":"summarize"}'
+    session.active_marker_path.write_bytes(raw)
+    context = multiprocessing.get_context("spawn")
+    start, release, results = context.Event(), context.Event(), context.Queue()
+    children = [
+        context.Process(
+            target=_legacy_claim_child,
+            args=(str(session.session_dir), raw, start, results, release),
+        )
+        for _ in range(2)
+    ]
+    try:
+        for child in children:
+            child.start()
+        start.set()
+        assert sum(results.get(timeout=8) for _ in children) == 1
+        assert session_is_live(session.session_dir)
+    finally:
+        release.set()
+        for child in children:
+            child.join(8)
+            if child.is_alive():
+                child.kill()
+                child.join(3)
+            assert not child.is_alive()
+        results.close()
+        results.join_thread()
+    assert all(child.exitcode == 0 for child in children)
+
+
+@pytest.mark.parametrize(
+    "failure", [None, "replace", "directory_fsync1", "directory_fsync2"]
+)
+def test_legacy_rollback_retires_checkpoint_only_after_durable_marker(
+    tmp_path, monkeypatch, failure
+):
+    from scarecrow.session import active_marker
+
+    session = Session(base_dir=tmp_path)
+    session.finalize()
+    raw = b'{"pid":2000000000,"phase":"summarize"}'
+    session.active_marker_path.write_bytes(raw)
+    claimed = session.claim_legacy_reprocessing_marker(raw)
+    assert claimed is not None
+    checkpoint = b'{"version":1,"owned":"failed-start"}\n'
+    checkpoint_path = session.session_dir / ".native-pipeline.json"
+    checkpoint_path.write_bytes(checkpoint)
+    replace = active_marker.os.replace
+    fsync = active_marker.os.fsync
+    directory_syncs = []
+
+    def fail_replace(*args, **kwargs):
+        if failure == "replace" and args[1] == ".active":
+            raise OSError("synthetic marker replacement failed")
+        return replace(*args, **kwargs)
+
+    def fail_directory_fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            directory_syncs.append(fd)
+            if failure == f"directory_fsync{len(directory_syncs)}":
+                raise OSError("synthetic directory durability failure")
+        return fsync(fd)
+
+    monkeypatch.setattr(active_marker.os, "replace", fail_replace)
+    monkeypatch.setattr(active_marker.os, "fsync", fail_directory_fsync)
+    restored = session.rollback_legacy_reprocessing_marker(raw, claimed, checkpoint)
+    assert restored is (failure is None)
+    assert session.active_marker_path.read_bytes() == (
+        claimed if failure == "replace" else raw
+    )
+    if failure in {"replace", "directory_fsync1"}:
+        assert checkpoint_path.read_bytes() == checkpoint
+    else:
+        assert not checkpoint_path.exists()
+    assert len(directory_syncs) == (
+        0 if failure == "replace" else 1 if failure == "directory_fsync1" else 2
+    )
+    assert not list(session.session_dir.glob(".active.*.legacy.tmp"))

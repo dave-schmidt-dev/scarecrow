@@ -106,7 +106,7 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
             isTransferActive = true
         case "Ready for direct transfers from the paired iPhone",
              "Direct recording committed",
-             "Direct transfer failed; iCloud retry remains available",
+             ScarecrowNearbyReceiver.transferFailureStatus,
              "Direct transfer listener stopped",
              "Direct transfers paused":
             isTransferActive = false

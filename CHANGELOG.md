@@ -45,7 +45,12 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   still required before purge.
 
 ### Fixed
-- Native startup and recovery surface interrupted legacy processing with explicit maintenance CLI guidance, preserving original ownership markers and native checkpoint recovery without starting legacy work.
+- Interrupted legacy recordings can be reviewed in the Mac app under Needs recovery and reprocessed after explicit confirmation; protected or unavailable reasons remain visible, and old pending decisions are not resumed.
+- Confirmed legacy reprocessing shows checking progress during admission and prevents repeated recovery, Start and recordings-folder changes until admission succeeds or fails.
+- Mac San Francisco text now scales across screens and editors: Standard 100%, Large 120% (default), and Extra Large 140%.
+- Failed recording-metadata and voice-name saves retain the entered draft for correction and retry; successful metadata retries refresh saved detail and audit state.
+- Nearby keeps paired-device identity separate from transient transfer status; Mac copy describes receiving from the paired iPhone, and a failed transfer retains the recording on the phone with Nearby retry guidance.
+- Native AEC start diagnostics include the admitted start clock after startup/rebuild and successful source resume without implying callback maturity.
 - Native transcript persistence retains divider throttling and FIFO duplicate suppression; resumed sessions reset divider timing, recorder warnings surface once, and observed input names provide a nonblocking possible-Bluetooth advisory.
 - Preserve buffered fallback speech when native microphone transcription switches from raw audio to ready AEC.
 - Restore native hotplug/recovery and mute/resume warmup behavior; retain failed-close evidence and show bounded rotation waits for unfinished transcription.

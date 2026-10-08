@@ -9,7 +9,12 @@ def assert_fixture_scratch_ownership(source, runner, tmp_path):
     # Execute the exact compiled ownership declarations, not a Python translation.
     begin, end = "// BEGIN ROOT FIXTURE SCRATCH", "// END ROOT FIXTURE SCRATCH"
     helper = source.split(begin)[1].split(end)[0]
-    assert runner.split(begin)[1].split(end)[0] == helper
+    assert (
+        runner.split(begin)[1]
+        .split(end)[0]
+        .replace("private enum RootFixtureScratch", "enum RootFixtureScratch")
+        == helper
+    )
     boundary = (
         Path(__file__).resolve().parents[1]
         / "native/ScarecrowMacTests/ScarecrowModelsRootRenderTests.swift"
@@ -439,6 +444,9 @@ def transport_export(ui, output, run_id, temporary, product):
             synthetic=True,
             forbidden_commands=[],
         )
+        from tests.test_native_mac_ui_recordings_evidence import synthetic_records_audit
+
+        audit.update(synthetic_records_audit(case))
         image = f"render-{request}.0.png"
         objects = {
             "runner.json": dict(
@@ -637,8 +645,8 @@ def assert_attachment_transport(ui, tmp_path, monkeypatch):
         return errors, output
 
     errors, output = scenario("valid")
-    assert errors == [] and len(calls) == 3
-    assert len(list((output / "scratch-evidence/ownership").glob("*.json"))) == 3
+    assert errors == [] and len(calls) == 7
+    assert len(list((output / "scratch-evidence/ownership").glob("*.json"))) == 7
     for kind in [
         "missing",
         "foreign",

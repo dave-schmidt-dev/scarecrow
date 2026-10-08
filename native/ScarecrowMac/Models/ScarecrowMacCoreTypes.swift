@@ -19,11 +19,11 @@ public enum ScarecrowMacTextSize: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    public var dynamicTypeSize: DynamicTypeSize {
+    public var scaleFactor: CGFloat {
         switch self {
-        case .standard: return .xLarge
-        case .large: return .xxLarge
-        case .extraLarge: return .xxxLarge
+        case .standard: return 1.0
+        case .large: return 1.2
+        case .extraLarge: return 1.4
         }
     }
 }

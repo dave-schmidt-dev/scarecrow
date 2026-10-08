@@ -12,6 +12,7 @@ from scarecrow.capture_executor import (
 from scarecrow.decision_runtime import (
     DurableDecisionAdapter,  # noqa: F401 - compatibility import path
     QueueDecisionAdapter,
+    parse_decision_result,
 )
 from scarecrow.runtime_protocol import (
     MAX_DECISION_WAIT_SECONDS,
@@ -67,6 +68,35 @@ class PostprocessingDecisionsMixin:
 
         return bool(begin(complete))
 
+    def reprocess_legacy(self, session_name: str, expected_digest: str) -> None:
+        """Queue one explicitly reviewed legacy recording without decision replay."""
+        prepare = getattr(self.capture, "prepare_legacy_reprocessing", None)
+        if not callable(prepare):
+            raise ValueError("legacy reprocessing is unavailable")
+        with self._lock:
+            prior_state = self._state
+        try:
+            prepare(session_name, expected_digest)
+            with self._lock:
+                self._state = RuntimeState.PROCESSING
+                self._postprocessing_ready = True
+            if not self.start_pending_postprocessing():
+                raise RuntimeError("legacy processing worker did not start")
+        except Exception:
+            rollback = getattr(self.capture, "rollback_legacy_reprocessing_start", None)
+            restored = callable(rollback) and rollback()
+            with self._lock:
+                self._postprocessing_ready = False
+                if restored:
+                    self._state = prior_state
+            self.emit_status(
+                "Legacy reprocessing could not start; recording remains protected",
+                warning=True,
+                recovery_kind="legacy",
+                recovery_count=1,
+            )
+            raise
+
     def recover_postprocessing(self, session_name: str | None = None) -> bool:
         """Restore one production-owned protected pipeline after relaunch.
 
@@ -88,7 +118,9 @@ class PostprocessingDecisionsMixin:
             self._state = RuntimeState.PROCESSING
             self._postprocessing_ready = outcome == "resumable"
         warning = getattr(self.capture, "recovery_warning", None)
-        if warning:
+        if warning and warning != getattr(
+            self.capture, "_legacy_recovery_published_message", None
+        ):
             self.emit_status(str(warning), warning=True, recovery=True)
         return True
 
@@ -240,25 +272,12 @@ class PostprocessingDecisionsMixin:
         self, payload: Mapping[str, object]
     ) -> dict[str, object]:
         request_id = _request_id(payload.get("request_id", payload.get("id")))
-        raw_kind = payload.get("kind")
         try:
-            kind = (
-                raw_kind
-                if isinstance(raw_kind, DecisionKind)
-                else DecisionKind(str(raw_kind))
-            )
+            result = parse_decision_result(payload, request_id)
         except ValueError as exc:
             raise RuntimeCommandError(
                 RuntimeErrorCode.INVALID_COMMAND, "decision kind is invalid"
             ) from exc
-        accepted = bool(payload.get("accepted", True))
-        result = DecisionResult(
-            request_id,
-            kind,
-            payload.get("value"),
-            accepted=accepted,
-            note=payload.get("note") if isinstance(payload.get("note"), str) else None,
-        )
         resolver = getattr(self.decision_adapter, "resolve", None)
         if not callable(resolver) or not resolver(result):
             raise RuntimeCommandError(
@@ -274,8 +293,8 @@ class PostprocessingDecisionsMixin:
         self._emit(
             EventName.DECISION_RESULT,
             request_id=request_id,
-            kind=kind.value,
+            kind=result.kind.value,
             value=result.value,
-            accepted=accepted,
+            accepted=result.accepted,
         )
-        return {"request_id": request_id, "accepted": accepted}
+        return {"request_id": request_id, "accepted": result.accepted}

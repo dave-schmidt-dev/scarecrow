@@ -12,8 +12,17 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     @Published public private(set) var rows: [ScarecrowMacRecordingRow] = []
     @Published public private(set) var isRefreshing = false
     @Published public private(set) var errorMessage: String?
+    @Published public private(set) var metadataSavingSessionID: String?
+    @Published public private(set) var metadataSaveError: String?
     @Published public private(set) var recordingsDirectory: URL
-    public enum Filter: String, CaseIterable { case all = "All", active = "Active", processing = "Processing", ready = "Ready", interrupted = "Interrupted" }
+    public enum Filter: String, CaseIterable {
+        case all = "All"
+        case active = "Active"
+        case processing = "Processing"
+        case ready = "Ready"
+        case interrupted = "Interrupted"
+        case recovery = "Needs recovery"
+    }
     @Published public var filter: Filter = .all
     @Published public private(set) var query = ""
     @Published public private(set) var searchResults: [ScarecrowRecordingSearchResult] = []
@@ -27,6 +36,7 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     private var catalog: ScarecrowMacRecordingCatalog
     private var metadataStore: ScarecrowMacRecordingMetadataStore
     private var refreshGeneration = 0
+    private var metadataSaveSessionID: String?
 
     public init(recordingsDirectory: URL, initialRows: [ScarecrowMacRecordingRow] = []) {
         let standardized = recordingsDirectory.standardizedFileURL
@@ -53,6 +63,11 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
             case .processing: matchesFilter = row.processingState == .processing || row.processingState == .awaitingDecision
             case .ready: matchesFilter = row.processingState == .complete
             case .interrupted: matchesFilter = [.interrupted, .interruptedRecording, .interruptedRecordingManual].contains(row.processingState)
+            case .recovery:
+                switch row.recoveryDisposition {
+                case .legacyReprocess, .legacyUnavailable: matchesFilter = true
+                case .none, .nativeResume, .unavailable: matchesFilter = false
+                }
             }
             let matchesTitle = row.name.localizedCaseInsensitiveContains(query)
             return matchesFilter && (query.isEmpty || matchesTitle || searchResults.contains { $0.address == row.canonicalDirectoryName })
@@ -145,25 +160,57 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         }
     }
 
-    public func updateMetadata(sessionID: String, displayTitle: String?, details: String?) {
+    /// Saves metadata and reports completion to the editor before it dismisses or clears its draft.
+    /// A repeated submit while this identity is saving is rejected without starting another write.
+    @discardableResult
+    public func saveMetadata(sessionID: String, displayTitle: String?, details: String?) async -> Bool {
+        guard metadataSaveSessionID == nil else { return false }
+        metadataSaveSessionID = sessionID
+        metadataSavingSessionID = sessionID
+        metadataSaveError = nil
         errorMessage = nil
         let store = metadataStore
         let libraryToken = libraryGeneration
-        Task {
-            do {
-                try await Task.detached {
-                    try store.update(sessionID: sessionID, displayTitle: displayTitle, details: details)
-                }.value
-                guard libraryToken == libraryGeneration else { return }
-                refresh()
-            } catch {
-                guard libraryToken == libraryGeneration else { return }
-                errorMessage = "Recording details could not be saved."
+        defer {
+            if metadataSaveSessionID == sessionID {
+                metadataSaveSessionID = nil
+                metadataSavingSessionID = nil
             }
+        }
+        do {
+            try await Task.detached {
+                try store.update(sessionID: sessionID, displayTitle: displayTitle, details: details)
+            }.value
+            guard libraryToken == libraryGeneration else {
+                metadataSaveError =
+                    "The recordings library changed while these details were saving. Review and retry."
+                return false
+            }
+            refresh()
+            return true
+        } catch {
+            guard libraryToken == libraryGeneration else {
+                metadataSaveError =
+                    "The recordings library changed while these details were saving. Review and retry."
+                return false
+            }
+            metadataSaveError = "Recording details could not be saved."
+            errorMessage = metadataSaveError
+            return false
         }
     }
 
+    /// Compatibility action for non-editor callers that do not need an observable result.
+    public func updateMetadata(sessionID: String, displayTitle: String?, details: String?) {
+        Task { _ = await saveMetadata(sessionID: sessionID, displayTitle: displayTitle, details: details) }
+    }
+
     public func reportActionError(_ message: String) { errorMessage = message }
+
+    public func clearMetadataSaveError() {
+        metadataSaveError = nil
+        errorMessage = nil
+    }
 }
 
 struct ScarecrowMacSharePayload: Identifiable {

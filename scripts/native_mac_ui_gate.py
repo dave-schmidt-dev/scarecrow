@@ -32,6 +32,10 @@ CASES = (
     "testRootNavigationDraftAndSavedReference",
     "testRootHelpFocusRecovery",
     "testRootExpandedMetadataReachability",
+    "testRootMetadataDraftRetry",
+    "testRootVoiceDraftRetry",
+    "testRootLegacyRecoverySuccess",
+    "testRootLegacyRecoveryRefusal",
 )
 
 
@@ -128,7 +132,10 @@ def cleanup_owned_fixture(
             ):
                 os.kill(pid, signal.SIGKILL)
     if directory.exists():
-        shutil.rmtree(directory)
+        # Protected Runner cleanup owns evidence leaves; the host never recurses.
+        if any(directory.iterdir()):
+            raise SystemExit("UI fixture cleanup has unvalidated remaining content")
+        directory.rmdir()
 
 
 def runner_temp_root(runner: Path) -> Path:
@@ -353,7 +360,7 @@ def run_mac_ui_tests(
         try:
             run(command, timeout=xcode_timeout)
             progress(
-                "three root XCUI journeys passed; "
+                "seven root XCUI journeys passed; "
                 "exact nonce preference cleanup required"
             )
         except BaseException as error:
