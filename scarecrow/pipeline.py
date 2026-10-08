@@ -567,6 +567,65 @@ def run_post_session_pipeline(
     )
 
 
+def legacy_interruption_warning(
+    recordings_dir: Path, session_name: str | None = None
+) -> str | None:
+    """Describe legacy evidence without adopting or rewriting its ownership.
+
+    Native capture/import markers retain their own recovery protocols. Legacy
+    stages require an explicit maintenance command after their owner exits.
+    """
+    from scarecrow.session import read_active_marker, session_is_live
+
+    if session_name is not None:
+        directory = recordings_dir / session_name
+        if not (directory / ".active").exists():
+            return None
+        marker = read_active_marker(directory)
+        if marker is not None and marker.get("owner") in {
+            "local-capture",
+            "native-import-supervisor",
+        }:
+            return None
+        if marker is None:
+            return (
+                f"Legacy session {directory.name} has an unreadable or malformed "
+                "ownership marker; manual recovery required before reprocessing"
+            )
+        if session_is_live(directory):
+            return (
+                f"Legacy session {directory.name} is still owned by a live process; "
+                "wait for its owner to exit before maintenance recovery"
+            )
+        phase = marker.get("phase")
+        candidates = [(directory, phase if isinstance(phase, str) else None)]
+    else:
+        candidates = [
+            (directory, phase)
+            for directory, phase in find_interrupted_sessions(recordings_dir)
+            if (read_active_marker(directory) or {}).get("owner")
+            not in {"local-capture", "native-import-supervisor"}
+        ]
+    if not candidates:
+        return None
+    directory, phase = candidates[-1]
+    state = (
+        "Decision pending"
+        if phase == PHASE_AWAITING_DECISION
+        else f"Legacy processing was interrupted {describe_interruption(phase)}"
+    )
+    scope = (
+        directory.name
+        if len(candidates) == 1
+        else f"{len(candidates)} sessions (latest: {directory.name})"
+    )
+    return (
+        f"{state} for {scope}; explicit maintenance recovery required: "
+        "run 'scarecrow reprocess <session-dir>' for each session. "
+        "Original ownership markers are preserved; no old processing was started."
+    )
+
+
 def _check_interrupted_sessions(app) -> None:
     """Surface sessions whose post-exit processing never finished.
 

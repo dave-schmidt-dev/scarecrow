@@ -290,6 +290,7 @@ TEST_FILES=(
   tests/test_app_shutdown_discard_quit.py
   tests/test_app_pending_batch_marker.py
   tests/test_app_interrupted_sessions.py
+  tests/test_native_interrupted_session_recovery.py
   tests/test_aec_warmup_analyzer.py
   tests/test_device_switch_analyzer.py
   tests/test_shutdown_steps.py

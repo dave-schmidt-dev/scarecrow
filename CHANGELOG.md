@@ -44,6 +44,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   still required before purge.
 
 ### Fixed
+- Native startup and recovery surface interrupted legacy processing with explicit maintenance CLI guidance, preserving original ownership markers and native checkpoint recovery without starting legacy work.
 - Native transcript persistence retains divider throttling and FIFO duplicate suppression; resumed sessions reset divider timing, recorder warnings surface once, and observed input names provide a nonblocking possible-Bluetooth advisory.
 - Preserve buffered fallback speech when native microphone transcription switches from raw audio to ready AEC.
 - Restore native hotplug/recovery and mute/resume warmup behavior; retain failed-close evidence and show bounded rotation waits for unfinished transcription.

@@ -16,7 +16,7 @@ it names. Covers:
   liveness claim (the pid must survive the rewrite).
 - ``find_interrupted_sessions`` distinguishes live / clean / interrupted, and
   reports which phase was in flight.
-- ``ScarecrowApp._check_interrupted_sessions`` surfaces them at next launch.
+- The actual native runtime surfaces legacy maintenance warnings at launch.
 - A successful ``reprocess`` clears the marker, so recovery actually silences
   the warning instead of nagging forever.
 """
@@ -29,8 +29,9 @@ import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from scarecrow.app import ScarecrowApp
+from scarecrow.capture_executor import HeadlessCaptureExecutor
 from scarecrow.config import Config
+from scarecrow.native_runtime import EventName, RuntimeCoordinator
 from scarecrow.session import (
     PHASE_AWAITING_DECISION,
     PHASE_COMPRESS,
@@ -43,7 +44,6 @@ from scarecrow.session import (
     read_active_marker,
     session_is_live,
 )
-from tests.helpers import _mock_recorder, _mock_transcriber
 
 _DEAD_PID = 2**22  # far above any live PID on macOS/Linux
 
@@ -61,11 +61,18 @@ def _write_marker(sess: Path, *, pid: int, phase: str | None = None) -> None:
     (sess / ".active").write_text(json.dumps(data), encoding="utf-8")
 
 
-def _app_with_recordings_dir(tmp_path: Path) -> ScarecrowApp:
+def _app_with_recordings_dir(tmp_path: Path) -> RuntimeCoordinator:
     cfg = Config(DEFAULT_RECORDINGS_DIR=tmp_path)
-    app = ScarecrowApp(transcriber=_mock_transcriber(), cfg=cfg)
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    return app
+    owner = HeadlessCaptureExecutor(cfg=cfg)
+    return RuntimeCoordinator(capture=owner, recordings_root=tmp_path)
+
+
+def _notifications(runtime):
+    try:
+        runtime.recover_postprocessing()
+        return [event for event in runtime.drain_events() if "message" in event.payload]
+    finally:
+        runtime.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -198,15 +205,12 @@ def test_awaiting_decision_restores_pending_copy_not_damage_copy(
     app = _app_with_recordings_dir(tmp_path)
     sess = _session_dir(tmp_path, "2026-08-24_01-02-03_phone")
     _write_marker(sess, pid=_DEAD_PID, phase=PHASE_AWAITING_DECISION)
-    app.notify = MagicMock()  # type: ignore[method-assign]
-
-    app._check_interrupted_sessions()
-
-    app.notify.assert_called_once()
-    message = app.notify.call_args.args[0]
+    notifications = _notifications(app)
+    assert len(notifications) == 1
+    message = notifications[0].payload["message"]
     assert "Decision pending" in message
     assert "interrupted" not in message
-    assert "reprocess" not in message
+    assert "reprocess" in message  # Legacy decisions have no native journal to answer.
 
 
 def test_describe_interruption_falls_back_to_raw_phase_for_unknown_value() -> None:
@@ -333,27 +337,22 @@ def test_check_notifies_with_phase(tmp_path: Path) -> None:
     _write_marker(sess, pid=_DEAD_PID, phase=PHASE_SUMMARIZE)
     app = _app_with_recordings_dir(tmp_path)
 
-    notifications: list[tuple[str, dict]] = []
-    app.notify = lambda message, **kwargs: notifications.append((message, kwargs))  # type: ignore[method-assign]
-
-    app._check_interrupted_sessions()
+    notifications = _notifications(app)
 
     assert len(notifications) == 1
-    message, kwargs = notifications[0]
+    event = notifications[0]
+    message = event.payload["message"]
     assert "2026-08-14_10-00-00" in message
     assert "while summarizing" in message
     assert "reprocess" in message
-    assert kwargs.get("severity") == "warning"
+    assert event.name is EventName.WARNING
 
 
 def test_check_is_silent_when_nothing_interrupted(tmp_path: Path) -> None:
     _session_dir(tmp_path, "2026-08-14_10-00-00")
     app = _app_with_recordings_dir(tmp_path)
 
-    notifications: list[tuple[str, dict]] = []
-    app.notify = lambda message, **kwargs: notifications.append((message, kwargs))  # type: ignore[method-assign]
-
-    app._check_interrupted_sessions()
+    notifications = _notifications(app)
 
     assert notifications == []
 
@@ -363,12 +362,9 @@ def test_check_reports_count_when_several(tmp_path: Path) -> None:
         _write_marker(_session_dir(tmp_path, name), pid=_DEAD_PID, phase=PHASE_DIARIZE)
     app = _app_with_recordings_dir(tmp_path)
 
-    notifications: list[tuple[str, dict]] = []
-    app.notify = lambda message, **kwargs: notifications.append((message, kwargs))  # type: ignore[method-assign]
+    notifications = _notifications(app)
 
-    app._check_interrupted_sessions()
-
-    message, _ = notifications[0]
+    message = notifications[0].payload["message"]
     assert "3 sessions" in message
     assert "2026-08-14_10-00-00" in message  # newest named
 
@@ -378,29 +374,26 @@ def test_check_reports_count_when_several(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@patch("scarecrow.capture_factories.app_recorder_factory")
-@patch("scarecrow.capture_factories.app_session_factory")
+@patch("scarecrow.recorder.AudioRecorder")
+@patch("scarecrow.session.Session")
 async def test_on_mount_surfaces_interrupted_session(
     mock_session_cls, mock_recorder_cls, tmp_path: Path
 ) -> None:
-    mock_recorder_cls.return_value = _mock_recorder()
-    mock_session = MagicMock()
-    mock_session.session_dir = tmp_path / "live"
-    mock_session.audio_path = tmp_path / "live" / "audio.wav"
-    mock_session.transcript_path = tmp_path / "live" / "transcript.jsonl"
-    mock_session_cls.return_value = mock_session
-
     sess = _session_dir(tmp_path, "2026-08-14_10-00-00")
     _write_marker(sess, pid=_DEAD_PID, phase=PHASE_SUMMARIZE)
-
+    marker = (sess / ".active").read_bytes()
     app = _app_with_recordings_dir(tmp_path)
-    notifications: list[tuple[str, dict]] = []
-    app.notify = lambda message, **kwargs: notifications.append((message, kwargs))  # type: ignore[method-assign]
-
-    async with app.run_test() as pilot:
-        await pilot.pause(delay=0.2)
-
-    assert any("while summarizing" in msg for msg, _ in notifications)
+    assert app.capture._session_factory is mock_session_cls
+    assert app.capture._recorder_factory is mock_recorder_cls
+    notifications = _notifications(app)
+    assert any(
+        event.name is EventName.WARNING
+        and "while summarizing" in event.payload["message"]
+        for event in notifications
+    )
+    assert (sess / ".active").read_bytes() == marker
+    mock_session_cls.assert_not_called()
+    mock_recorder_cls.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from scarecrow.native_runtime import CommandName, RuntimeCommand, RuntimeState
 from tests._native_runtime_support import _MIC_AMPLITUDE, _MIC_TEXT, _fake_stt
@@ -80,23 +84,59 @@ async def test_on_unmount_noop_when_executor_already_cleaned() -> None:
 
 
 async def test_end_to_end_recording_session_text_appears_in_view() -> None:
-    """Native source-tagged transcript event replaces TwoColumnView text."""
+    """Persisted text precedes bounded real native transcript publication."""
     async with native_pipeline(with_runtime=True) as owner:
         assert owner._runtime.state is RuntimeState.RECORDING
         text = "hello from the batch transcriber"
-        with patch(
-            "scarecrow.transcriber.client.stt_pcm",
-            side_effect=lambda audio, **kwargs: {
-                "text": text if _fake_stt(audio, **kwargs)["text"] == _MIC_TEXT else ""
-            },
+        runtime = owner._runtime
+        publish = runtime.emit_transcript
+        entered, release = threading.Event(), threading.Event()
+
+        def held_publication(value, **kwargs):
+            if value == text and kwargs.get("source") == "mic":
+                entered.set()
+                if not release.wait(5.0):
+                    raise TimeoutError("synthetic publication barrier was not released")
+            return publish(value, **kwargs)
+
+        def matching(event):
+            return (
+                event.name.value == "transcript"
+                and event.payload.get("text") == text
+                and event.payload.get("source") == "mic"
+            )
+
+        with (
+            patch(
+                "scarecrow.transcriber.client.stt_pcm",
+                side_effect=lambda audio, **kwargs: {
+                    "text": text
+                    if _fake_stt(audio, **kwargs)["text"] == _MIC_TEXT
+                    else ""
+                },
+            ),
+            patch.object(runtime, "emit_transcript", side_effect=held_publication),
         ):
-            inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
-            event = await wait_for_event(owner, is_transcript("mic"))
-        assert event is not None and event["text"] == text
-        assert any(
-            event.name.value == "transcript" and event.payload.get("text") == text
-            for event in owner._runtime.drain_events()
-        )
+            try:
+                inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
+                event = await wait_for_event(owner, is_transcript("mic"))
+                assert event is not None and event["text"] == text
+                async with asyncio.timeout(2.0):
+                    while not entered.is_set():
+                        await asyncio.sleep(0.01)
+                # Negative control: the old immediate assertion fails while
+                # the real callback has persisted text but cannot publish yet.
+                with pytest.raises(AssertionError):
+                    assert any(matching(event) for event in runtime.drain_events())
+            finally:
+                release.set()
+            events = []
+            async with asyncio.timeout(2.0):
+                while not any(matching(event) for event in events):
+                    events.extend(runtime.drain_events())
+                    if not any(matching(event) for event in events):
+                        await asyncio.sleep(0.01)
+            assert any(matching(event) for event in events)
 
 
 async def test_end_to_end_session_append_event_called() -> None:

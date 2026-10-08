@@ -230,6 +230,10 @@ class PostprocessingMixin:
         to find exactly one candidate under it.
         """
         root = Path(self._default_cfg().DEFAULT_RECORDINGS_DIR)
+        from scarecrow.pipeline import legacy_interruption_warning
+
+        legacy_warning = legacy_interruption_warning(root, session_name)
+        self._recovery_warning = legacy_warning
         from scarecrow.session import (
             session_is_live,
         )
@@ -245,14 +249,18 @@ class PostprocessingMixin:
             decisions_exist = (child / DurableDecisionAdapter.JOURNAL_DIR).exists()
             protected_evidence = checkpoint_exists or control_exists or decisions_exist
             if marker is None:
-                if protected_evidence:
-                    self._recovery_warning = (
-                        "Protected native session has a malformed active marker; "
-                        f"manual recovery required: {child.name}"
-                    )
-                    return "protected"
-                return None
+                if not protected_evidence:
+                    if legacy_warning is not None:
+                        self._runtime_status(legacy_warning, warning=True)
+                    return None
+                self._recovery_warning = (
+                    "Protected session has an unreadable or malformed active marker; "
+                    f"manual recovery required: {child.name}"
+                )
+                return "protected"
             if marker.get("owner") != "local-capture":
+                if legacy_warning is not None:
+                    self._runtime_status(legacy_warning, warning=True)
                 return None
             interrupted_recording = marker.get("phase") is None
             wav_layout = (
@@ -292,17 +300,14 @@ class PostprocessingMixin:
                 checkpoint_exists = (child / ".native-pipeline.json").exists()
                 control_exists = (child / PROCESSING_CONTROL_FILENAME).exists()
                 decisions_exist = (child / DurableDecisionAdapter.JOURNAL_DIR).exists()
-                protected_evidence = (
-                    checkpoint_exists or control_exists or decisions_exist
-                )
                 if marker is None:
-                    if protected_evidence:
-                        self._recovery_warning = (
-                            "Protected native session has a malformed active "
-                            f"marker; manual recovery required: {child.name}"
-                        )
-                        return "protected"
-                    continue
+                    if not (checkpoint_exists or control_exists or decisions_exist):
+                        continue
+                    self._recovery_warning = (
+                        "Protected session has an unreadable or malformed active "
+                        f"marker; manual recovery required: {child.name}"
+                    )
+                    return "protected"
                 if marker.get("owner") != "local-capture":
                     continue
                 candidate_markers[child] = marker
@@ -315,6 +320,8 @@ class PostprocessingMixin:
             # it for the explicit, session-targeted Recordings action instead
             # of silently beginning old-audio processing during worker startup.
             if not all_candidates:
+                if legacy_warning is not None:
+                    self._runtime_status(legacy_warning, warning=True)
                 return None
             if len(all_candidates) != 1:
                 self._recovery_warning = (
