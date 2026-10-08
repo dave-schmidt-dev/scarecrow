@@ -177,10 +177,8 @@ final class ScarecrowiOSTests: XCTestCase {
     }
 
     func testIdleCaptureGuideUsesViewportFillingResponsiveLargeType() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("ScarecrowiOS/ScarecrowiOS.swift")
+        let sourceURL = try XCTUnwrap(
+            Bundle(for: Self.self).url(forResource: "ScarecrowiOS", withExtension: "swift"))
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
         XCTAssertTrue(source.contains("@ScaledMetric(relativeTo: .largeTitle)"))

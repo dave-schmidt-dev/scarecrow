@@ -232,7 +232,7 @@ def run_tests(
             "CODE_SIGNING_ALLOWED=NO",
             "CODE_SIGNING_REQUIRED=NO",
         ]
-        if scheme in {"ScarecrowMacTests", "ScarecrowSharedTests"}:
+        if scheme in {"ScarecrowMacTests", "ScarecrowSharedTests", "ScarecrowiOSTests"}:
             command.append(f"CONFIGURATION_BUILD_DIR={Path(output) / 'Debug'}")
         if scheme == "ScarecrowMacTests":
             command.append("DEBUG_INFORMATION_FORMAT=dwarf-with-dsym")

@@ -385,7 +385,10 @@ def test_gate_has_finite_timeout_and_project_argument() -> None:
     assert '"xcrun", "simctl"' in source
     assert 'ROOT / ".build" / "native-ui-derived-data"' in source
     assert '"-resultBundlePath"' in source
-    assert 'if scheme in {"ScarecrowMacTests", "ScarecrowSharedTests"}' in source
+    assert (
+        'if scheme in {"ScarecrowMacTests", "ScarecrowSharedTests", '
+        '"ScarecrowiOSTests"}' in source
+    )
     assert 'if scheme == "ScarecrowMacTests"' in source
     assert '"DEBUG_INFORMATION_FORMAT=dwarf-with-dsym"' in source
     for scheme_path, target_id, target_name in (

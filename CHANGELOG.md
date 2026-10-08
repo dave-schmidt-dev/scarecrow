@@ -19,7 +19,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - One-pass allowlisted summary templates, exact stored-request inspection (paged, digest-bound cursors) and a context plan that rejects overflow, chunks oversized input losslessly and synthesizes hierarchically without truncation; the Mac detail version list shows exact requests.
 
 ### Changed
-- Native shared, iOS, Mac, and all gates reuse the checkout-local `.build/native-ui-derived-data` cache; Shared and Mac test runtime products and per-invocation XCTest result bundles remain temporary and are removed on success, failure, timeout, or signal.
+- Native shared, iOS, Mac, and all gates reuse the checkout-local `.build/native-ui-derived-data` cache; Shared, iOS and Mac test runtime products and per-invocation XCTest result bundles remain temporary and are removed on success, failure, timeout, or signal.
 - Per-app tap routing activates only with owner-minted source-clock provenance and an explicit host gate (closed by default).
 - Prerelease Mac UI journeys locate the fixture window as Window or Dialog,
   dismiss Help through the application, and no longer drag-resize the window;

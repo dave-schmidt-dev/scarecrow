@@ -155,11 +155,27 @@ def _tree(root: Path) -> tuple[Path, Path, dict[str, str]]:
     return gate, log, env
 
 
+def _command(gate: Path, mode: str) -> list[str]:
+    if mode != "ios":
+        return [sys.executable, str(gate), mode]
+    # Exercise product staging directly without inventing simulator discovery.
+    return [
+        sys.executable,
+        "-c",
+        "import runpy,sys; gate=runpy.run_path(sys.argv[1]); "
+        "gate['_install_signal_handlers'](); "
+        "gate['run_tests']('ScarecrowiOSTests', 'platform=iOS Simulator,id=synthetic', "
+        "derived_data=sys.argv[2], xcode_timeout=5)",
+        str(gate),
+        str(gate.parents[1] / ".build/native-ui-derived-data"),
+    ]
+
+
 def _run(
     gate: Path, env: dict[str, str], mode: str = "mac"
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(gate), mode],
+        _command(gate, mode),
         cwd=gate.parents[1],
         env=env,
         capture_output=True,
@@ -172,7 +188,7 @@ def _entries(log: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in log.read_text().splitlines()]
 
 
-@pytest.mark.parametrize("mode", ["mac", "shared"])
+@pytest.mark.parametrize("mode", ["mac", "shared", "ios"])
 def test_gate_reuses_cache_per_checkout_and_keeps_results_transient(
     tmp_path: Path,
     mode: str,
@@ -184,7 +200,9 @@ def test_gate_reuses_cache_per_checkout_and_keeps_results_transient(
 
     first_entries = _entries(first_log)
     first_cache = first_root / ".build" / "native-ui-derived-data"
-    assert [entry["derived"] for entry in first_entries] == [str(first_cache)] * 4
+    assert [entry["derived"] for entry in first_entries] == [str(first_cache)] * (
+        2 if mode == "ios" else 4
+    )
     assert (first_cache / "cache-sentinel").exists()
     test_entries = [row for row in first_entries if row["result"]]
     result_paths = [Path(str(row["result"])) for row in test_entries]
@@ -216,7 +234,7 @@ def test_gate_reuses_cache_per_checkout_and_keeps_results_transient(
     assert not (second_products / "fake-product").exists()
 
 
-@pytest.mark.parametrize("mode", ["mac", "shared"])
+@pytest.mark.parametrize("mode", ["mac", "shared", "ios"])
 def test_failed_xcodebuild_removes_result_but_preserves_cache(
     tmp_path: Path, mode: str
 ) -> None:
@@ -238,12 +256,12 @@ def test_failed_xcodebuild_removes_result_but_preserves_cache(
     assert not products.exists()
 
 
-@pytest.mark.parametrize("mode", ["mac", "shared"])
+@pytest.mark.parametrize("mode", ["mac", "shared", "ios"])
 def test_sigterm_removes_result_but_preserves_cache(tmp_path: Path, mode: str) -> None:
     gate, _log, env = _tree(tmp_path / "interrupted")
     env["FAKE_XCODE_BLOCK"] = "1"
     process = subprocess.Popen(
-        [sys.executable, str(gate), mode],
+        _command(gate, mode),
         cwd=gate.parents[1],
         env=env,
         stdout=subprocess.PIPE,
@@ -295,7 +313,7 @@ def test_shared_and_mac_gates_serialize_same_checkout_cache(tmp_path: Path) -> N
 
     def launch(mode: str) -> subprocess.Popen[str]:
         process = subprocess.Popen(
-            [sys.executable, str(gate), mode],
+            _command(gate, mode),
             cwd=gate.parents[1],
             env=env,
             stdout=subprocess.PIPE,
@@ -400,3 +418,47 @@ def test_shared_design_source_is_staged_as_test_resource() -> None:
     assert 'XCTAssertTrue(source.contains("public let isExpanded: Bool"))' in case
     assert 'XCTAssertTrue(source.contains("isExpanded && !isRecording"))' in case
     assert 'XCTAssertFalse(source.contains(".animation("))' in case
+
+
+def test_ios_source_is_staged_as_test_resource() -> None:
+    project = (ROOT / "native/ScarecrowMVP.xcodeproj/project.pbxproj").read_text()
+    reference = re.search(
+        r"([A-F0-9]{24}) /\* iOS source fixture \*/ = \{"
+        r"isa = PBXFileReference; explicitFileType = text; "
+        r"path = ScarecrowiOS/ScarecrowiOS.swift; sourceTree = SOURCE_ROOT; \};",
+        project,
+    )
+    assert reference is not None
+    build_file = re.search(
+        r"([A-F0-9]{24}) /\* iOS source in iOS Tests Resources \*/ = "
+        rf"\{{isa = PBXBuildFile; fileRef = {reference[1]}; \}};",
+        project,
+    )
+    assert build_file is not None
+    resources = re.search(
+        r"A0000000000000000000007A = \{isa = PBXResourcesBuildPhase;"
+        r".*?files = \((.*?)\);",
+        project,
+    )
+    assert resources is not None and resources[1].strip() == f"{build_file[1]},"
+    assert (
+        "buildPhases = (A00000000000000000000078, "
+        "A00000000000000000000044, A0000000000000000000007A,);" in project
+    )
+    test_path = ROOT / "native/ScarecrowiOSTests/ScarecrowiOSTests.swift"
+    source = test_path.read_text()
+    case = source.split(
+        "func testIdleCaptureGuideUsesViewportFillingResponsiveLargeType() throws {", 1
+    )[1].split("\n    }", 1)[0]
+    assert (
+        'Bundle(for: Self.self).url(forResource: "ScarecrowiOS", '
+        'withExtension: "swift")' in case
+    )
+    assert "XCTUnwrap(" in case and "#filePath" not in case
+    for assertion in (
+        "@ScaledMetric(relativeTo: .largeTitle)",
+        "GeometryReader { geometry in",
+        "geometry.size.width * 0.16",
+        ".frame(maxWidth: .infinity, maxHeight: .infinity)",
+    ):
+        assert f'XCTAssertTrue(source.contains("{assertion}"))' in case
