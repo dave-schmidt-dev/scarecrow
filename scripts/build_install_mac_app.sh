@@ -66,14 +66,13 @@ if [[ "$build_stamp" != unknown ]] &&
 fi
 status "build stamp=$build_stamp"
 status 'build start'
-# The shared app-only scheme permits -derivedDataPath and keeps all intermediates
-# under the disposable candidate root. CONFIGURATION_BUILD_DIR places the app
-# candidate at the path consumed by the installer.
+# Reuse the existing worktree build cache; only the signed candidate is temporary.
+# CONFIGURATION_BUILD_DIR places it at the path consumed by the installer.
 "$xcodebuild_command" build -quiet \
   -project "$repo_root/native/ScarecrowMVP.xcodeproj" \
   -scheme ScarecrowMac \
   -configuration Debug \
-  -derivedDataPath "$candidate_root/DerivedData" \
+  -derivedDataPath "$repo_root/.build/native-ui-derived-data" \
   "CONFIGURATION_BUILD_DIR=$candidate_root" \
   "SCARECROW_BUILD_STAMP=$build_stamp"
 [[ -d "$candidate" ]] || {

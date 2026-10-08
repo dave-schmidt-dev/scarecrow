@@ -18,7 +18,6 @@ from scarecrow.native_runtime import (
     RuntimeCoordinator,
     RuntimeState,
     ScarecrowHeadlessCaptureOwner,
-    TUIDecisionAdapter,
     WriterLease,
 )
 from scarecrow.session import Session
@@ -41,7 +40,7 @@ from tests._native_runtime_support import (
     ],
 )
 def test_tui_and_native_decision_services_cover_all_typed_kinds(method, kind) -> None:
-    """Both presentation adapters expose the same typed decision surface."""
+    """The native queue adapter exposes every typed decision kind."""
 
     def answer(request):
         return DecisionResult(
@@ -50,10 +49,7 @@ def test_tui_and_native_decision_services_cover_all_typed_kinds(method, kind) ->
             f"{request.kind.value}-answer",
         )
 
-    adapters = (
-        QueueDecisionAdapter(on_request=answer),
-        TUIDecisionAdapter(on_request=answer),
-    )
+    adapters = (QueueDecisionAdapter(on_request=answer),)
     for adapter in adapters:
         runtime = RuntimeCoordinator(decision_adapter=adapter)
         result = getattr(runtime, method)("choose", options=("yes",))

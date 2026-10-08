@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE_HASHES = {
     "scarecrow/native_bridge/framing.py": "e325fab59e787c3c98945cefc27a5adb20789d631732e92cb37a790bdf6aa582",
     "scarecrow/runtime_protocol.py": "aa4a39b39dbff263f792e6ef63c927fbfb116ea7e739a621cdde309109fdf7f5",
-    "scarecrow/__init__.py": "1250b44252945de6a700fff8c21802165b3b2ffbe306956c0799bcc220192cd3",
+    "scarecrow/__init__.py": "b273d58e576125afe3e5458a66d627f43f3ee526094987e5f219736e7ea58a45",
 }
 FROZEN_HASHES = {
     "benchmarks/_pipeline_qualification/__init__.py": "ce003877908a2b168dce955ad58decf6faf9585d8e196d50fe3bd179b20a76be",

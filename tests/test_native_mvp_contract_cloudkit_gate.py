@@ -383,7 +383,10 @@ def test_gate_has_finite_timeout_and_project_argument() -> None:
     assert "simulator_destination_from_payload(payload)" in source
     assert '"ScarecrowMacTests"' in source
     assert '"xcrun", "simctl"' in source
-    assert source.count('TemporaryDirectory(prefix="scarecrow-native-mvp-")') == 1
+    assert 'ROOT / ".build" / "native-ui-derived-data"' in source
+    assert '"-resultBundlePath"' in source
+    assert 'if scheme == "ScarecrowMacTests"' in source
+    assert '"DEBUG_INFORMATION_FORMAT=dwarf-with-dsym"' in source
     for scheme_path, target_id, target_name in (
         (SHARED_TEST_SCHEME, "A00000000000000000000063", "ScarecrowSharedTests"),
         (IOS_TEST_SCHEME, "A00000000000000000000064", "ScarecrowiOSTests"),
@@ -679,7 +682,7 @@ def test_publication_and_normal_mac_modes_exclude_root_ui_journeys(monkeypatch) 
         monkeypatch.setattr(gate.sys, "argv", ["native_mvp_gate.py", mode])
         assert gate.main() == 0
         assert ("tests", "ScarecrowMacTests") in calls
-        assert ("lock", "mac") not in calls
+        assert ("lock", mode) in calls
     source = " ".join(GATE.read_text().split())
     assert 'if args.mode == "mac-ui":' in source
     assert 'if args.mode in {"mac-ui", "mac", "all"}:' not in source

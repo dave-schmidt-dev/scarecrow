@@ -6,12 +6,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from scarecrow.audio_plane import external_device_count, self_excluded_uids
 from scarecrow.capture_devices import (
     DeviceRebuildTransaction,
     PreparedDeviceResources,
 )
 from scarecrow.devices import DeviceTopology
+from scarecrow.devices.identity import external_device_count, self_excluded_uids
 
 
 def test_device_prepare_commit_transfers_resources_without_late_close() -> None:

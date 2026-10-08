@@ -2,36 +2,6 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
-from scarecrow.app import AppState, ScarecrowApp
-from tests.helpers import (
-    _mock_recorder,
-)
-
-
-def _mock_aec(
-    *, is_alive: bool = True, has_received_callback: bool = True
-) -> MagicMock:
-    """Return a MagicMock standing in for EchoCancelledCapture's mic-slot surface.
-
-    ``has_received_callback`` defaults True — the common case tests want is
-    "genuinely dead", not "still in its cold-start warm-up window"; tests for
-    the masked-liveness grace path override it explicitly.
-    """
-    mock = MagicMock()
-    mock.is_alive = is_alive
-    mock.has_received_callback = has_received_callback
-    mock.buffer_seconds = 0.0
-    mock.drain_buffer.return_value = None
-    mock.drain_to_silence.return_value = None
-    mock.pause.return_value = None
-    mock.resume.return_value = None
-    mock.stop.return_value = None
-    mock.restart_stream.return_value = None
-    return mock
-
-
 # ---------------------------------------------------------------------------
 # _recover_aec_if_dead — two-tier mid-session AEC recovery (regression)
 #
@@ -56,25 +26,6 @@ def _mock_aec(
 # test_recover_aec_if_dead_tier2_deferred_when_raw_recorder_unsettled) proves
 # the exact mechanism that caused the reverted regression can no longer fire.
 # ---------------------------------------------------------------------------
-
-
-def _prime_dead_aec_app(
-    app: ScarecrowApp, *, has_received_callback: bool = True
-) -> MagicMock:
-    """Put ``app`` in the dead-AEC state _recover_aec_if_dead must recover.
-
-    Returns the dead capture so tests can assert what happens to it.
-    """
-    app._runtime_capture.update_resources(mic=_mock_recorder())
-    dead_aec = _mock_aec(is_alive=False, has_received_callback=has_received_callback)
-    app._runtime_capture.update_resources(aec=dead_aec)
-    app._mic_muted = False
-    app._capture_busy = False
-    app._aec_policy.last_recovery_time = 0.0
-    app._aec_policy.last_full_rebuild_time = 0.0
-    app._aec_started_at = 0.0
-    app.state = AppState.RECORDING
-    return dead_aec
 
 
 def _native_aec_observation(owner, *, callback=True, stale=True, age=20.0):

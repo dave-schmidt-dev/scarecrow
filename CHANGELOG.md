@@ -19,6 +19,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - One-pass allowlisted summary templates, exact stored-request inspection (paged, digest-bound cursors) and a context plan that rejects overflow, chunks oversized input losslessly and synthesizes hierarchically without truncation; the Mac detail version list shows exact requests.
 
 ### Changed
+- Native shared, iOS, Mac, and all gates reuse the checkout-local `.build/native-ui-derived-data` cache; Mac test runtime products and per-invocation XCTest result bundles remain temporary and are removed on success, failure, timeout, or signal.
 - Per-app tap routing activates only with owner-minted source-clock provenance and an explicit host gate (closed by default).
 - Prerelease Mac UI journeys locate the fixture window as Window or Dialog,
   dismiss Help through the application, and no longer drag-resize the window;
@@ -60,6 +61,14 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Native summary selection is confirmed again: selection receipts now carry their `select_summary` action instead of defaulting to "edit".
 - Summarizer GGUF discovery checks candidates by metadata only instead of hashing every multi-GB file (twice) silently; pinned jobs still verify content.
 - Summaries keep legacy speaker names when the edited recording projection is read-only or in source conflict, instead of silently dropping all labels.
+
+## [3.0.0] - 2026-10-08
+
+### Removed
+- Retired the Textual recording application, layout, snapshots, and default CLI capture startup. Recording uses the native macOS app; `reprocess` and `speakers` maintenance remain available. Textual is now optional for the standalone live-caption prototype.
+
+### Changed
+- Mac installation builds reuse the worktree DerivedData cache while temporary signed candidates are cleaned after every attempt. Native Mac marketing version remains 0.2.0, separate from the public CLI/package version.
 
 ## [2.0.0] - 2026-10-04
 

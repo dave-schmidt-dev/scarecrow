@@ -17,7 +17,6 @@ from scarecrow.capture_lifecycle import (
 )
 from scarecrow.decision_runtime import (
     DurableDecisionAdapter,  # noqa: F401 - compatibility import path
-    TUIDecisionAdapter,  # noqa: F401 - legacy import path for TUI callers
 )
 from scarecrow.runtime_protocol import (
     ARCHIVE_COMMANDS,

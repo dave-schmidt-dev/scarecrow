@@ -18,7 +18,6 @@ from scripts import setup as setup_script
 # ---------------------------------------------------------------------------
 
 CORE_IMPORT_MODULES = [
-    "textual",
     "sounddevice",
     "soundfile",
     "numpy",
@@ -65,14 +64,15 @@ def test_setup_alias_prints_project_dir(capsys) -> None:
     setup_script.setup_alias()
     output = capsys.readouterr().out
     assert "alias sc=" in output
-    assert ".venv/bin/scarecrow" in output
+    assert "scripts/launch.sh" in output
+    assert "native macOS app for recording" in output
 
 
 def test_explain_architecture_mentions_parakeet(capsys) -> None:
     """explain_architecture should describe the parakeet backend."""
     setup_script.explain_architecture()
     output = capsys.readouterr().out
-    assert "parakeet" in output.lower()
+    assert "speech daemon" in output.lower()
     assert "VAD" in output
 
 
@@ -408,3 +408,54 @@ def test_installed_pre_push_executes_once_and_preserves_stdin_and_status(
     assert recorded.read_bytes() == payload
     assert count.read_text().splitlines() == ["call"]
     assert b"tracked file(s) are modified" not in clean_result.stdout
+
+
+def test_public_package_version_and_optional_prototype_dependencies() -> None:
+    """The maintenance package is 3.0; Textual is a prototype-only invocation."""
+    import tomllib
+    from pathlib import Path
+
+    import scarecrow
+
+    root = Path(__file__).resolve().parents[1]
+    metadata = tomllib.loads((root / "pyproject.toml").read_text())
+    assert metadata["project"]["version"] == scarecrow.__version__ == "3.0.0"
+    dependencies = metadata["project"]["dependencies"]
+    development = metadata["dependency-groups"]["dev"]
+    assert not any("textual" in item.lower() for item in dependencies + development)
+    prototype = (root / "scripts/live_caption_prototype.py").read_text()
+    assert "uv run --with textual python scripts/live_caption_prototype.py" in prototype
+    native_project = (
+        root / "native/ScarecrowMVP.xcodeproj/project.pbxproj"
+    ).read_text()
+    assert "MARKETING_VERSION = 0.2.0;" in native_project
+
+
+def test_production_imports_do_not_require_textual() -> None:
+    """Import actual maintenance/native owners while refusing retired UI modules."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import importlib.abc
+import sys
+class RefuseTextual(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in {'textual', 'pytest_textual_snapshot'}:
+            raise AssertionError('production imported retired UI: ' + fullname)
+sys.meta_path.insert(0, RefuseTextual())
+import scarecrow.__main__
+import scarecrow.native_runtime
+import scarecrow.native_bridge.supervisor
+assert not any(name.split('.')[0] == 'textual' for name in sys.modules)
+print('production imports without Textual')
+""",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "production imports without Textual"

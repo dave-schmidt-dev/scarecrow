@@ -4,7 +4,7 @@ Tests speculative Parakeet captions in isolation from the main Scarecrow app.
 Two-tier transcription: speculative (full buffer peek) + committed (VAD drain).
 
 Usage:
-    uv run python scripts/live_caption_prototype.py
+    uv run --with textual python scripts/live_caption_prototype.py
 """
 
 from __future__ import annotations

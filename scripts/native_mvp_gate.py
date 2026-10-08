@@ -24,6 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "native" / "ScarecrowMVP.xcodeproj"
 MODES = {"shared", "ios", "mac", "companion", "all", "cleanup", "mac-ui"}
+LOCKED_MODES = {"shared", "ios", "mac", "all", "cleanup", "mac-ui"}
 DEFAULT_XCODE_TIMEOUT_SECONDS = 600.0
 SIMULATOR_DISCOVERY_TIMEOUT_SECONDS = 30.0
 SIMULATOR_COMMAND_TIMEOUT_SECONDS = 30.0
@@ -210,8 +211,8 @@ def has_swift_sources(*directories: str) -> bool:
 def run_tests(
     scheme: str, destination: str, *, derived_data: str, xcode_timeout: float
 ) -> None:
-    run(
-        [
+    with tempfile.TemporaryDirectory(prefix="scarecrow-native-xcresult-") as output:
+        command = [
             "xcodebuild",
             "test",
             "-project",
@@ -224,13 +225,21 @@ def run_tests(
             "Debug",
             "-derivedDataPath",
             derived_data,
+            "-resultBundlePath",
+            str(Path(output) / "result.xcresult"),
             "-parallel-testing-enabled",
             "NO",
             "CODE_SIGNING_ALLOWED=NO",
             "CODE_SIGNING_REQUIRED=NO",
-        ],
-        timeout=xcode_timeout,
-    )
+        ]
+        if scheme == "ScarecrowMacTests":
+            command.extend(
+                [
+                    f"CONFIGURATION_BUILD_DIR={Path(output) / 'Debug'}",
+                    "DEBUG_INFORMATION_FORMAT=dwarf-with-dsym",
+                ]
+            )
+        run(command, timeout=xcode_timeout)
 
 
 def _ios_26_runtime_version(runtime: str) -> tuple[int, ...] | None:
@@ -685,14 +694,14 @@ def _exec_under_ui_lock(mode: str) -> None:
     command = [
         str(lock),
         "--label",
-        "Scarecrow exclusive native UI gate",
+        "Scarecrow exclusive native gate",
         "--",
         sys.executable,
         str(Path(__file__).resolve()),
         mode,
         "--inside-ui-lock",
     ]
-    progress("waiting for the exclusive Apple UI-test lock")
+    progress("waiting for the exclusive Apple native gate lock")
     os.execv(str(lock), command)
 
 
@@ -701,9 +710,11 @@ def main() -> int:
     parser.add_argument("mode", choices=sorted(MODES))
     parser.add_argument("--inside-ui-lock", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.inside_ui_lock and args.mode not in {"ios", "all", "cleanup", "mac-ui"}:
-        raise SystemExit("--inside-ui-lock is only valid for UI gate modes")
-    if args.mode in {"ios", "all", "cleanup", "mac-ui"} and not args.inside_ui_lock:
+    if args.inside_ui_lock and args.mode not in LOCKED_MODES:
+        raise SystemExit(
+            "--inside-ui-lock is only valid for serialized native gate modes"
+        )
+    if args.mode in LOCKED_MODES and not args.inside_ui_lock:
         _exec_under_ui_lock(args.mode)
     _install_signal_handlers()
     xcode_timeout = positive_timeout(
@@ -732,56 +743,47 @@ def main() -> int:
         if args.mode == "mac-ui":
             progress("pass")
             return 0
-    with tempfile.TemporaryDirectory(prefix="scarecrow-native-mvp-") as derived_data:
-        # Inside the temporary directory, and after it exists, so the preflight
-        # cannot mint a shared DerivedData entry.  xcodebuild keys that shared
-        # directory on the project's absolute path, so a gate run from a copied
-        # tree -- a mutation harness, a worktree, an agent scratchpad -- left a
-        # permanent entry behind for a tree that no longer exists.  -scheme is
-        # not decoration: xcodebuild rejects -derivedDataPath without one of
-        # -scheme, -testProductsPath or -xctestrun, and -list still reports
-        # every target with it present.
-        run(
-            [
-                "xcodebuild",
-                "-list",
-                "-project",
-                str(PROJECT),
-                "-scheme",
-                "ScarecrowSharedTests",
-                "-derivedDataPath",
-                derived_data,
-            ],
-            timeout=xcode_timeout,
+    derived_data = str(ROOT / ".build" / "native-ui-derived-data")
+    Path(derived_data).mkdir(parents=True, exist_ok=True)
+    # xcodebuild requires -scheme when -derivedDataPath is used with -list.
+    # Scope the reusable cache to this checkout; keep result bundles transient.
+    run(
+        [
+            "xcodebuild",
+            "-list",
+            "-project",
+            str(PROJECT),
+            "-scheme",
+            "ScarecrowSharedTests",
+            "-derivedDataPath",
+            derived_data,
+        ],
+        timeout=xcode_timeout,
+    )
+    if args.mode in {"shared", "all"}:
+        run_tests(
+            "ScarecrowSharedTests",
+            "platform=macOS",
+            derived_data=derived_data,
+            xcode_timeout=xcode_timeout,
         )
-        if args.mode in {"shared", "all"}:
-            run_tests(
-                "ScarecrowSharedTests",
-                "platform=macOS",
-                derived_data=derived_data,
-                xcode_timeout=xcode_timeout,
+    if args.mode in {"ios", "all"}:
+        if has_swift_sources("ScarecrowiOS", "ScarecrowiOSTests"):
+            run_ios_tests(derived_data=derived_data, xcode_timeout=xcode_timeout)
+        else:
+            progress("iOS target is predeclared; app lane source is not present yet")
+    if args.mode in {"mac", "all"}:
+        if has_swift_sources("ScarecrowMac", "ScarecrowMacTests"):
+            run_with_native_temp_hygiene(
+                lambda: run_tests(
+                    "ScarecrowMacTests",
+                    "platform=macOS",
+                    derived_data=derived_data,
+                    xcode_timeout=xcode_timeout,
+                )
             )
-        if args.mode in {"ios", "all"}:
-            if has_swift_sources("ScarecrowiOS", "ScarecrowiOSTests"):
-                run_ios_tests(derived_data=derived_data, xcode_timeout=xcode_timeout)
-            else:
-                progress(
-                    "iOS target is predeclared; app lane source is not present yet"
-                )
-        if args.mode in {"mac", "all"}:
-            if has_swift_sources("ScarecrowMac", "ScarecrowMacTests"):
-                run_with_native_temp_hygiene(
-                    lambda: run_tests(
-                        "ScarecrowMacTests",
-                        "platform=macOS",
-                        derived_data=derived_data,
-                        xcode_timeout=xcode_timeout,
-                    )
-                )
-            else:
-                progress(
-                    "Mac target is predeclared; app lane source is not present yet"
-                )
+        else:
+            progress("Mac target is predeclared; app lane source is not present yet")
     if args.mode == "all":
         progress("shared, iOS, Mac, and all mode progress contracts emitted")
     progress("pass")

@@ -6,15 +6,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
-def _parse_bucket_seconds(value: str) -> int:
-    try:
-        return int(value)
-    except ValueError as exc:
-        raise ValueError(
-            f"SCARECROW_TWO_COLUMN_BUCKET_SECONDS must be an integer, got {value!r}"
-        ) from exc
-
-
 def _parse_recordings_dir(value: str | None) -> Path:
     """Resolve DEFAULT_RECORDINGS_DIR from SCARECROW_DEFAULT_RECORDINGS_DIR.
 
@@ -403,14 +394,6 @@ class Config:
     # Diarization (pyannote-audio, optional)
     DIARIZATION_MODEL: str = "pyannote/speaker-diarization-3.1"
     DIARIZATION_DEVICE: str = "mps"  # MPS default; CPU fallback on failure
-
-    # Bucket width (seconds) for the two-column layout. Startup-only.
-    # Values ≤ 0 are accepted here; the consumer (TwoColumnView) floor-clamps to 1.
-    TWO_COLUMN_BUCKET_SECONDS: int = field(
-        default_factory=lambda: _parse_bucket_seconds(
-            os.environ.get("SCARECROW_TWO_COLUMN_BUCKET_SECONDS", "5")
-        )
-    )
 
     # PDF report generation on session end (Task 5)
     PDF_REPORT_ENABLED: bool = field(

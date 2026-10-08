@@ -17,7 +17,6 @@ from scarecrow.capture_executor import (
 from scarecrow.capture_executor.controls import CaptureControlsMixin
 from scarecrow.decision_runtime import (
     DurableDecisionAdapter,  # noqa: F401 - compatibility import path
-    TUIDecisionAdapter,  # noqa: F401 - legacy import path for TUI callers
 )
 from scarecrow.runtime_protocol import (
     DEFAULT_EVENT_CAPACITY,

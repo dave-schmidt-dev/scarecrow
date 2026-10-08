@@ -6,13 +6,13 @@ import queue
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import soundfile as sf
 
-from scarecrow.aec_capture import EchoCancelledCapture, FarFrameSinkHolder
-from scarecrow.audio_plane import AudioPlane, AudioPlaneBindings
+from scarecrow.aec_capture import EchoCancelledCapture
 from scarecrow.capture_executor import HeadlessCaptureExecutor
 from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.capture_preferences import CapturePreferencesStore
@@ -230,53 +230,44 @@ def test_explicit_fixture_keeps_strict_known_unknown_and_fresh_resume_fences(tmp
         close(fixture)
 
 
-def plane_for(capture, holder):
-    return AudioPlane(
-        AudioPlaneBindings(
-            sys_audio_enabled=True,
-            far_sink_holder=holder,
-            session=lambda: None,
-            elapsed=lambda: 0,
-            aec_capture=lambda: None,
-            sys_capture=lambda: capture,
-            audio_recorder=lambda: None,
-            mic_tap_handle=lambda: None,
-            on_warning=lambda *_args, **_kw: None,
-            on_error=lambda *_args, **_kw: None,
-            on_status=lambda *_args, **_kw: None,
-            run_teardown_off_loop=lambda *_args, **_kw: None,
-        )
-    )
-
-
 def test_default_tui_plane_retarget_and_recovery_gap_preserve_unqualified_pcm(tmp_path):
-    holder = FarFrameSinkHolder(required=True)
-    first = SystemAudioCapture(tmp_path / "first.wav", sample_rate=48000)
-    second = SystemAudioCapture(tmp_path / "second.wav", sample_rate=48000)
-    first.start()
-    second.start()
-    aec = synthetic_aec(cfg=Config(), far_sink_holder=holder)
-    plane = plane_for(first, holder)
+    """Native counterpart: real recovery gap and rotation preserve PCM archives."""
+    fixture = owner_fixture(tmp_path)
     try:
-        plane.set_far_sink_target(first)
-        emit(aec)
-        assert np.any(aec._apm.references[0]), "default TUI SYS was erased"
+        assert fixture.runtime.dispatch(command("start")).ok
+        owner = fixture.owner
+        first = owner._sys_capture
+        old_aec = owner._aec_capture
+        emit(old_aec)
+        assert np.any(old_aec._apm.references[0]), "default SYS was erased"
         assert np.allclose(first.drain_buffer(), 0.75)
-        assert holder.boundary is None and first._routing_boundary is None
-        gap = plane.start_aec_tee_gap()
-        assert gap is first and first._recording
-        plane.end_aec_tee_gap(gap, "synthetic_recovery")
-        plane.set_far_sink_target(second)
-        first.stop()
-        emit(aec, 0.25)
+        assert owner._far_sink_holder.boundary is None
+        assert first._routing_boundary is None
+        with (
+            patch.object(first, "begin_aec_gap", wraps=first.begin_aec_gap) as begin,
+            patch.object(first, "end_aec_gap", wraps=first.end_aec_gap) as end,
+        ):
+            outcome = fixture.runtime.dispatch_capture_operation(
+                OperationKind.AEC_REPLACEMENT,
+                lambda token: owner._aec_tier2_replace(token=token),
+            ).wait(2)
+            assert outcome.ok and outcome.result
+            begin.assert_called_once_with()
+            end.assert_called_once_with("completed")
+        assert owner._sys_capture is first and first._recording
+        assert owner._aec_capture is not old_aec and old_aec._terminal_outcome.ok
+        owner.poll(elapsed=30)
+        second = owner._sys_capture
+        assert owner._segment == 2 and second is fixture.captures[1]
+        assert first.is_durably_closed and not first._writer_thread
+        assert owner._far_sink_holder.target.__self__ is second
+        emit(owner._aec_capture, 0.25)
+        assert np.any(owner._aec_capture._apm.references[-1])
         assert np.allclose(second.drain_buffer(), 0.25)
-        assert holder.boundary is None and second._routing_boundary is None
+        assert owner._far_sink_holder.boundary is None
+        assert second._routing_boundary is None
     finally:
-        assert aec.stop().ok
-        assert aec._processing_thread is None and aec._stream is None
-        first.stop()
-        second.stop()
-        assert not first._writer_thread and not second._writer_thread
+        close(fixture)
     assert np.array_equal(sf.read(first._output_path)[0], np.full(160, 0.75))
     assert np.array_equal(sf.read(second._output_path)[0], np.full(160, 0.25))
 

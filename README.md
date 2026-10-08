@@ -4,7 +4,7 @@
 
 # Scarecrow
 
-Always-recording TUI for transcription and inline notes.
+Native macOS recording and transcription, with a maintenance Python CLI.
 
 Scarecrow sends batch transcription to the resident speech-stack daemon. You can attach timestamped notes inline by typing prefix commands (`/task`) or plain text. Audio and transcripts are saved per-session.
 
@@ -87,67 +87,26 @@ python3 scripts/setup.py   # checks prereqs, installs deps, shows launch options
 
 ## Launch Contract
 
-The speech daemon is mandatory. Before launching Scarecrow, install it from
-the sibling repository:
+Recording uses the native macOS app, launched by its canonical bundle identity:
 
 ```bash
-make -C ../speech-stack install-daemon
+open -b com.zerodelta.scarecrow.mac
 ```
 
-The canonical no-argument launch chain is:
-
-```text
-sc -> iTerm2 dynamic profile (scarecrow.json) -> /bin/zsh -lc -> scripts/launch.sh -> .venv/bin/python -m scarecrow
-```
-
-The iTerm2 profile is recommended because it also controls font sizing and
-auto-close behavior. Non-iTerm aliases call `scripts/launch.sh` directly. The
-launcher changes into the repository and uses that repository's exact `.venv`;
-do not call a global `scarecrow` entry point.
-
-Today, `sc` with no arguments follows the canonical iTerm2 chain. `sc <args>`
-currently invokes `.venv/bin/scarecrow` directly outside the repository; it
-uses the same exact project venv but bypasses the launcher. Any launcher, STT
-backend, or launch-venv change must update this section, the dynamic profile,
-and `scripts/launch.sh` together.
-
-### iTerm2 profile (recommended)
-
-Scarecrow includes a dynamic iTerm2 profile (`Scarecrow`) with a larger font (Monaco 16pt) for readability. Copy the example profile to iTerm2's dynamic profiles directory:
+The resident speech-stack daemon supplies transcription. The maintenance CLI
+keeps `reprocess` and `speakers`; no-argument or old recording-option invocations
+report retirement and exit before configuration, audio, model, or session setup.
+The repository launcher forwards maintenance arguments to its exact `.venv`:
 
 ```bash
-cp examples/scarecrow-iterm-profile.json \
-   ~/Library/Application\ Support/iTerm2/DynamicProfiles/scarecrow.json
-```
-
-Edit the file to update the path to your scarecrow project (replace `$HOME/path/to/scarecrow` with the actual path).
-
-Then add this function to `~/.zshrc` (replace `/path/to/scarecrow` with the
-repository path):
-
-```bash
-sc() {
-  local repo="/path/to/scarecrow"
-  if (( $# )); then
-    "$repo/.venv/bin/scarecrow" "$@"
-  else
-    open -a iTerm && osascript -e 'tell application "iTerm2" to create window with profile "Scarecrow"'
-  fi
-}
-```
-
-With no arguments, `sc` opens a dedicated iTerm2 window that auto-runs
-`scripts/launch.sh`, shows errors on failure, and closes 3 seconds after a
-clean exit. With arguments, it executes the repository's `.venv/bin/scarecrow`
-directly, passing them through unchanged.
-
-### Shell alias (alternative)
-
-If you don't use iTerm2, add to `~/.zshrc` (or `~/.bashrc`):
-
-```bash
+scripts/launch.sh --help
+scripts/launch.sh reprocess <session-dir>
+scripts/launch.sh speakers --help
 alias sc="/path/to/scarecrow/scripts/launch.sh"
 ```
+
+The optional iTerm profile now shows maintenance help. It does not start capture.
+Use the signed native installer described below to prepare the macOS app.
 
 ## Configuration
 
@@ -167,7 +126,6 @@ Defaults live in `scarecrow/config.py`. Each of the following can also be overri
 | `SCARECROW_SUMMARIZER_GGUF_STD_FILENAME` | GGUF filename in the standard local-models directory — the primary summarizer-GGUF source, resolved at `LOCAL_MODELS_DIR/gemma-4-repaired/<this>` | `gemma-4-26B_q4_0-it-2026-07-15-repaired.gguf` |
 | `LOCAL_MODELS_DIR` | Root directory for locally-stored models, used to locate the standard-dir GGUF above | `~/models` |
 | `SCARECROW_SUMMARIZER_MLX_MODEL_ID` | MLX summarizer model ID (used when `SCARECROW_SUMMARIZER_BACKEND=mlx`) | `mlx-community/gemma-4-26b-a4b-it-4bit` |
-| `SCARECROW_TWO_COLUMN_BUCKET_SECONDS` | Two-column transcript view bucket width, in seconds | `5` |
 | `SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR` | Absolute per-buffer mean-energy floor for the mic VAD gate. Buffers whose mean chunk energy is below this value are suppressed as near-silence. The shipped default `0.002` is an **active** gate (A1.4/A1.5/A2.6); it is not an inert default. Set to `0.0` to disable | `0.002` |
 | `SCARECROW_AEC_RESIDUAL_LEAK_RATIO` | Residual-echo discount for the mic VAD energy while AEC is active. Each post-AEC chunk is scored by `max(0, cleaned_rms − ratio × trailing_max(far_rms))` before the silence scan and the gates above run, so speaker bleed that AEC3 leaves behind no longer counts as speech. Recalibrated from the 2026-09-06 owner playback test so speech over playback remains eligible while the original delayed, time-varying echo regression stays suppressed. Non-negative number; `0.0` disables the discount | `0.25` |
 | `SCARECROW_AEC_RESIDUAL_TAIL_MS` | Window over which the far-end envelope is held for the discount above. Must cover the acoustic delay plus reverberant tail (117 ms bulk delay measured on the same session). Integer, at least 10 | `200` |
@@ -176,74 +134,26 @@ Invalid values (bad integers, an unrecognized `SUMMARIZER_BACKEND`, an unparseab
 
 ## Usage
 
+Use the native Recorder for Record, Pause/Resume, source mute controls, notes,
+and Stop. Native lifecycle admission retains failed closure evidence and markers;
+process exit alone is not proof that an archive durably closed. Legacy recording
+artifacts remain available to maintenance commands without automatic migration.
+
 ```bash
-sc                   # launch Scarecrow (auto-starts recording + sys audio)
-sc --no-sys-audio    # launch without system audio capture
-sc --mic-only        # mic only (no system audio)
-sc --sys-only        # system audio only (no mic)
+scarecrow reprocess <session-dir>
+scarecrow speakers --help
+scarecrow --help
 ```
 
-**Keybindings** inside the TUI:
-- `Ctrl+P` — pause / resume (releases microphone while paused)
-- `Ctrl+V` — Audio menu (mute toggles, gain presets, mic input-device switch). Also reachable by clicking the `[⚙ Inputs]` chip in the InfoBar.
-- `Ctrl+M` or click mic label — mute / unmute mic
-- `Ctrl+Shift+S` or click sys label — mute / unmute system audio
-- `Ctrl+Shift+Q` — quick quit (skip summary, still saves transcript + audio)
-- `Ctrl+Q` — quit (full cleanup and supported summary attempt; unavailable output is reported)
-- `Ctrl+Shift+D` — discard session & quit (moves session to `.discarded/`)
-- `Enter` — submit note (or, at startup, start recording)
+The standalone captions experiment remains optional and separate from production:
 
-**Commands** (type at the start of your note, then press Enter):
-- `/task <text>` or `/t <text>` — submit note tagged `[TASK]`
-- `/t` or `/task` (bare, no args) — drop a zero-content `[TASK]` moment-flag at the current elapsed time; the summarizer uses surrounding transcript as the implied task
-- `/context <text>` or `/c <text>` — add background context (spelling, names — improves summary accuracy, not surfaced directly)
-- `/c` or `/context` (bare, no args) — drop a zero-content `[CONTEXT]` moment-flag; surrounding transcript is treated as background context
-- `/flush` or `/f` — force-flush the audio buffer (transcribe immediately)
-- `/speakers` or `/sp` — opt in to speaker diarization with optional name hints (see Speaker Review section below); bare `/sp` (no args) first checks the most recent prior session sharing the same class tag (the leading hyphen-segment of the session slug, e.g. `itn260` from `itn260-week3`) and prefills the input with the recalled hint so you can review and press Enter again to commit — useful for recurring classes where the instructor's name is the same every week
-- no prefix — submit note tagged `[NOTE]` (default)
-
-**Help:**
-- `/help`, `/h`, or `?` — show available commands and keybindings inline in the transcript pane
-
-### TUI layout
-
-The TUI shows:
-- **Info bar** — recording state (`REC` / `PAUSED`), mic indicator with level label (quiet/low/med/high), elapsed time, word count, buffer/batch countdown, and an audio level meter (▁▂▃▄▅▆▇█) with color coding (green/yellow/red) using a log scale with peak-hold decay
-- **Transcript pane** — time-bucketed two-column live view: mic on the left, sys-audio on the right, rows aligned on a shared elapsed-time index (5-second buckets). Banners (pause/resume/mute/segment rotation) render as centered dim text between sub-tables. An auto-shrinking overlay panel underneath captures help dumps, errors, warnings, and note-confirmation lines without disrupting the transcript flow. Bucket width is tunable via `SCARECROW_TWO_COLUMN_BUCKET_SECONDS=N` (default 5).
-- **Notes pane** — text input for inline annotations; `/task` or `/t` prefix tags as `[TASK]`; plain text defaults to `[NOTE]`; `/context` or `/c` provides background info for the summarizer; notes are written to the transcript pane and transcript file with a wall-clock timestamp
-- **Footer** — keybindings
-
-### Pause behavior
-
-- Microphone is released (system mic indicator turns off)
-- Buffered audio is transcribed immediately before pausing
-- A "Recording paused" marker is written to the transcript pane and file
-- Elapsed timer continues running (tracks total session time)
-- On resume, batch countdown resets for clean intervals
-
-### Shutdown output
-
-Scarecrow has three quit modes:
-
-| Shortcut | What happens |
-|---|---|
-| `Ctrl+Q` | Full quit — preserves transcript/audio, compresses audio and attempts the supported initial summary path; unavailable qualification is reported |
-| `Ctrl+Shift+Q` | Quick quit — saves transcript + audio, skips summary |
-| `Ctrl+Shift+D` | Discard — moves session to `.discarded/` (confirmation required) |
-
-On quit, Scarecrow prints session metrics (duration, word count, file sizes) to the terminal.
-
-Shutdown runs in two phases for a responsive TUI:
-- **Phase 1** (in-TUI, fast): stop microphone, flush final audio batch, close session files
-- **Phase 2** (post-TUI, terminal output): attempt lossless compression, speaker diarization (if `/speakers` was used), supported summary generation and summary/task review, then render the final digest PDF. The legacy compatibility path preserves original WAV and established summary artifacts; repeated processing writes contained derived output and reports its actual location. `PCM_16` and `PCM_24` retain their subtype in FLAC; FLOAT or unsupported audio reports unavailable rather than silently converting or deleting the source. PDF rendering uses an isolated WeasyPrint subprocess with `SCARECROW_PDF_RENDER_TIMEOUT_SECONDS` (default 60s). Timeout or failure removes only incomplete output for that attempt, preserves existing originals and reports the failure. No unavailable summary or export is reported as successful.
-
-If phase 2 is interrupted before it finishes (crash, force-kill, power loss), the session's `.active` marker records which stage it reached; Scarecrow reports this at the next launch so the incomplete work isn't silently lost — run `scarecrow reprocess <session-dir>` explicitly to finish legacy work (see **Session files** below). Native discovery preserves legacy markers and never starts their old processing automatically; native checkpoints retain their existing recovery path.
-
-Ctrl+C uses the same cleanup path as Ctrl+Q.
+```bash
+uv run --with textual python scripts/live_caption_prototype.py
+```
 
 ### 2.0 output compatibility
 
-Package **2.0.0** and Mac **0.2.0** identify this source checkpoint; iOS remains
+Public CLI/package **3.0.0** and Mac **0.2.0** identify this source checkpoint; iOS remains
 **0.1.0** and native build numbers remain **1**. Final shipment validation is
 pending for the resulting candidate.
 
@@ -367,7 +277,7 @@ Weekly reports group sessions by day, collapse brief recordings, consolidate act
 items, generate a 1-2 paragraph top-level weekly overview with the local LLM,
 and then list each session with a short 1-2 sentence brief.
 
-After successful supported CLI/TUI legacy generation, Scarecrow offers two
+After successful supported maintenance legacy generation, Scarecrow offers two
 terminal review steps on a copied derived summary, preserving the original:
 - summary review: `[a]ccept` the draft, `[e]dit via feedback` (each round
   applies your corrections to the existing summary rather than re-summarizing
@@ -390,18 +300,18 @@ established original remains unchanged:
   text of every `[e]` round for audit)
 - `task_review.json` — reviewed task metadata
 
-### Startup output
+### Startup and logging
 
-On launch, Scarecrow prints:
-- `Loading Parakeet model…`, followed by the overall `Ready (<seconds>s)` timing
-- Where recordings and transcripts are saved
-- A recovery notice for any prior session whose phase-2 post-processing was interrupted, naming the stage it reached (see **Shutdown output** above)
-
-The `Loading Parakeet model…` label and the corresponding portion of the overall readiness timing describe Scarecrow's warm/readiness ping to the speech-stack daemon; Scarecrow does not load Parakeet in-process. The ping makes the first batch transcription ready without a cold-start delay. Local VAD, audio capture, and the TUI remain in Scarecrow; the daemon owns the resident Parakeet inference. Scarecrow-local summarizer and diarizer models run in offline mode (`HF_HUB_OFFLINE=1`) to avoid network stalls, while the daemon manages its Parakeet model separately. Debug logs are written to the project-local `.logs/scarecrow.log`. On first migration, if that file is absent and legacy `~/.cache/scarecrow/debug.log*` files exist, Scarecrow copies the full rotation into `.logs/`, leaves every source unchanged, and prints where the duplicates remain.
+The maintenance CLI reports retirement without capture or eager model loading.
+Native startup observes dependency readiness passively; installed metadata is not
+loaded-runtime proof. Existing recordings-root and speaker-library permissions
+are restricted nonrecursively before worker server construction, with visible
+best-effort failures and unchanged library bytes. Native logs use
+`.logs/scarecrow.log`; retained maintenance log migration preserves legacy files.
 
 ### Architecture
 
-Scarecrow uses the resident speech-stack daemon as its sole transcription engine. A 16kHz audio stream is buffered locally and sent to the daemon using VAD-based chunking — audio drains at natural speech pauses (1250ms+ silence), with a 30-second hard cap for continuous mic speech (shortened to 12 seconds while system audio is active). When system audio is on, the mic is echo-cancelled at the signal level (WebRTC AEC3) before transcription, so speaker playback doesn't bleed into the mic column (see **Echo cancellation** below). Polling runs every 150ms. Audio capture and the TUI run in Scarecrow; Parakeet inference runs in the daemon.
+Scarecrow uses the resident speech-stack daemon as its sole transcription engine. A 16kHz audio stream is buffered locally and sent to the daemon using VAD-based chunking — audio drains at natural speech pauses (1250ms+ silence), with a 30-second hard cap for continuous mic speech (shortened to 12 seconds while system audio is active). When system audio is on, the mic is echo-cancelled at the signal level (WebRTC AEC3) before transcription, so speaker playback doesn't bleed into the mic column (see **Echo cancellation** below). Polling runs every 150ms. Native audio capture runs in Scarecrow; Parakeet inference runs in the daemon.
 
 **Hallucination prevention:** Before sending audio to the speech daemon, the local VAD checks the speech-frame ratio and mean adjusted energy of drained audio. Buffers with at least 15% speech frames (`VAD_MIN_SPEECH_RATIO`) pass; shorter bursts also pass when their mean clears `VAD_MIC_ABS_ENERGY_FLOOR` (default `0.002`). Near-silence below that floor remains suppressed. While system audio plays, each mic chunk's energy is first discounted by the far-end level (`AEC_RESIDUAL_LEAK_RATIO`, default `0.25`, held over an `AEC_RESIDUAL_TAIL_MS` window) so the residual speaker bleed AEC3 leaves behind can neither stop the VAD from finding a pause nor pass the gates as speech; the audio itself is not modified. The discount is a fixed fraction of the far level, so very quiet speech during loud playback can still be discounted to silence and dropped; lower the ratio (or set it to `0`) if that occurs. After the daemon returns a transcription, a post-inference filter catches repeated-word hallucinations (e.g., "the the the the").
 
@@ -417,7 +327,7 @@ Transcript dividers show the start time of each audio batch window (not the time
 - AEC is always enabled when the aggregate is available. If it fails to start, Scarecrow falls back to the raw mic without blocking recording and surfaces the degraded state. If AEC becomes unresponsive mid-session, Scarecrow detects the failure and recovers automatically — first with a lightweight in-place stream restart, falling back to a full pipeline rebuild only if that isn't enough. If recovery keeps failing, it gives up cleanly after a few attempts and stays on the raw mic for the rest of the session, warning once, rather than retrying in an endless loop. The raw mic archive (`audio.flac`) is always the unprocessed signal; AEC only cleans the transient copy sent to transcription.
 - **Bluetooth-speaker limitation:** AEC works for the **built-in speakers**. It cannot cancel echo from a **Bluetooth speaker** — BT output latency is invisible below the audio HAL, so AEC has no accurate reference there. Use the built-in speakers, or Bluetooth **headphones** (which the mic can't hear), for echo-free capture. AEC also targets the built-in mic and does not follow a `Ctrl+V` switch to a different input device.
 
-> **Office Mode Phase 0 (experimental):** `companion/` and `scripts/tcc_spike/` contain a signed-companion TCC proof harness. They are not an Office Mode service and do not change the foreground TUI. A Developer ID target-Mac lifecycle verdict is still required before Office Mode can ship.
+> **Office Mode Phase 0 (experimental):** `companion/` and `scripts/tcc_spike/` contain a signed-companion TCC proof harness. They are not an Office Mode service and do not change the native foreground recorder. A Developer ID target-Mac lifecycle verdict is still required before Office Mode can ship.
 
 ## Session files
 
@@ -517,9 +427,9 @@ uv run vulture scarecrow/ vulture_whitelist.py --min-confidence=80 --ignore-name
 **Do not run `pytest` directly** — always use `bash scripts/run_test_suite.sh`. The suite runner isolates each test file in its own subprocess to handle PortAudio teardown cleanly and mirrors the macOS Homebrew GLib loader fallback used at application startup.
 Some MLX-backed dependencies can abort the interpreter during Metal device initialization on misconfigured hosts; setup smoke tests avoid importing those modules in-process and verify package discoverability instead.
 
-Native INV-3 is qualified by `tests/test_native_inv3_responsiveness.py`: actual capture teardown is held at a synthetic source-close boundary while the real bridge answers heartbeats and correlated busy responses, then exposes and retains a failed close without retry. `ScarecrowCaptureControlsTests.testINV3HeldRealStopResponseLeavesMainActorResponsiveAndFailureVisible` uses the actual Swift client and recorder view model with a held synthetic transport response, proving MainActor progress and visible failure. Existing bridge Stop-ordering and endpoint-teardown suites remain complementary checks; this does not qualify physical hardware or retire the remaining TUI paths.
+Native INV-3 is qualified by `tests/test_native_inv3_responsiveness.py`: actual capture teardown is held at a synthetic source-close boundary while the real bridge answers heartbeats and correlated busy responses, then exposes and retains a failed close without retry. `ScarecrowCaptureControlsTests.testINV3HeldRealStopResponseLeavesMainActorResponsiveAndFailureVisible` uses the actual Swift client and recorder view model with a held synthetic transport response, proving MainActor progress and visible failure. Existing bridge Stop-ordering and endpoint-teardown suites remain complementary checks; this does not qualify physical hardware. The Textual application is retired.
 
-`tests/test_functional_transcription.py` uses `tests/native_pipeline_harness.py` to construct the actual native `HeadlessCaptureExecutor`, session, recorder/system writers, AEC lifecycle, batching, transcriber and VAD/`ChunkBuffer`. Synthetic InputStreams, aggregate handles, identity APM and content-keyed neural RPC replace hardware/model access; production start, pause, stop, transcript persistence and writer close remain intact. Its eight synthetic cases cover text/source routing, mute/pause, hallucination filtering, near-silence submission gating and dead-AEC raw-mic fallback. `tests/test_native_pipeline_harness.py` adds persisted WAV/teardown evidence and negative controls for swapped source routing and actual mic/system writer-close errors. Writer-close regressions now prove retained `.incomplete` and session markers, owner failure replay, and no finalization or post-processing when an archive explicitly reports failed closure. Both files are registered in the default runner. This qualifies software behavior only; physical hardware, real model accuracy and owner acceptance remain separate. The older Textual `tests/functional_harness.py` stays available for suites awaiting migration.
+`tests/test_functional_transcription.py` uses `tests/native_pipeline_harness.py` to construct the actual native `HeadlessCaptureExecutor`, session, recorder/system writers, AEC lifecycle, batching, transcriber and VAD/`ChunkBuffer`. Synthetic InputStreams, aggregate handles, identity APM and content-keyed neural RPC replace hardware/model access; production start, pause, stop, transcript persistence and writer close remain intact. Its eight synthetic cases cover text/source routing, mute/pause, hallucination filtering, near-silence submission gating and dead-AEC raw-mic fallback. `tests/test_native_pipeline_harness.py` adds persisted WAV/teardown evidence and negative controls for swapped source routing and actual mic/system writer-close errors. Writer-close regressions now prove retained `.incomplete` and session markers, owner failure replay, and no finalization or post-processing when an archive explicitly reports failed closure. Both files are registered in the default runner. This qualifies software behavior only; physical hardware, real model accuracy and owner acceptance remain separate. The obsolete Textual harness is removed; retained tests use native/shared owners.
 
 The native migration suites exercise actual count/UID topology refresh, source termination proof before replacement, and one live aggregate across startup and swaps. Raw-to-ready-AEC handoff submits fallback audio once with its frozen source spans. Cold starts, resume, mute and recovery restart the logged warmup clock; failed source close retains ownership and markers, and rotation waits for unfinished jobs with visible status. These registered synthetic cases qualify software behavior; physical hardware, real model performance and owner acceptance remain separate.
 
@@ -667,7 +577,7 @@ confirmation so Cancel keeps the session active.
 Native Stop acknowledges only after capture assets are durably closed, then
 keeps the runtime in `processing` while an owned worker runs the same ordered
 compression, diarization, speaker review, summary/task review, and HTML/PDF
-pipeline as the TUI. Speaker, summary, and task choices are typed bridge
+pipeline retained from the former recorder. Speaker, summary, and task choices are typed bridge
 requests, not terminal/editor prompts. Unresolved requests are journaled in the
 session, replay once per reconnect with their original IDs, and retain `.active`
 protection until resolution or explicit archive; `pipeline_finished` is a
@@ -686,7 +596,7 @@ writer to unwind, then moves the whole session into `.discarded`. Both intents
 are persisted before acknowledgement so a bridge relaunch completes the same
 choice instead of reopening review.
 
-Recording-time behavior matches the TUI. The headless owner rotates audio
+Recording-time behavior uses the native owner. The headless owner rotates audio
 files on the same `SEGMENT_DURATION_SECONDS` boundary (boundary drain, bounded
 flush wait, replacement recorders through the shared `capture` seams, a
 `segment_boundary` event, and an `event`-lane `segment N (Mm)` transcript
@@ -696,7 +606,7 @@ with `summary_skipped: true`; the checkpoint records `skip_summary` for
 provenance, and a recovered pipeline always resumes into the summary steps.
 `task` and `context` accept empty text as bare moment flags; `name`, `note`,
 and `speaker` still reject it. Meter events carry a running `word_count`, and
-`stop` appends the TUI's `session_metrics` event immediately before
+`stop` appends the retained `session_metrics` event immediately before
 `session_end` (never on discard). `speaker_recall` (capability
 `speaker_recall`) returns the prior same-tag session's `/sp` names and slug,
 or nulls, and native speaker decisions carry the same library `suggestion`
@@ -765,10 +675,10 @@ a live process is shown as Active or Processing with no mutation or recovery act
 
 Every native `xcodebuild` invocation must include
 `-project native/ScarecrowMVP.xcodeproj` and an explicit `-derivedDataPath`
-inside a disposable project-owned or temporary root, including ad-hoc
+inside an explicit project-owned or temporary root, including ad-hoc
 invocations typed at a shell. The Mac deployment wrapper uses the shared
 app-only `ScarecrowMac` scheme and sets `CONFIGURATION_BUILD_DIR` to its
-temporary candidate root. `tests/test_xcodebuild_derived_data_policy.py`
+temporary candidate root while `.build/native-ui-derived-data` persists for reuse. Shared and normal Mac gates use the existing exclusive Apple UI test lock to serialize cache access. Mac gate runtime products and each gate invocation's explicit XCTest result bundle are removed after the run; existing cache contents survive successful and failed attempts. `tests/test_xcodebuild_derived_data_policy.py`
 rejects scripted invocations that omit the derived-data flag.
 The native iOS gate selects a shut-down iPhone on the newest installed iOS
 26.x Simulator runtime. It skips booted devices that another project may own
@@ -880,7 +790,7 @@ extend the matching regression test in the same change.
 
 ### Commit discipline
 
-Changes that affect **observable behavior** — audio quality, TUI rendering, hardware/device interaction — are not committed until they have been validated in a live `--debug` hardware session. Hermetic (non-observable) changes commit once the test suite is green. Roadmap and future work live in `TASKS.md`, never in scattered notes or memory files.
+Changes that affect **observable behavior** — audio quality, native rendering, hardware/device interaction — are not committed until they have been validated in a live `--debug` hardware session. Hermetic (non-observable) changes commit once the test suite is green. Roadmap and future work live in `TASKS.md`, never in scattered notes or memory files.
 
 ### Git hooks
 
@@ -935,33 +845,30 @@ Slow capture diagnostics in those logs identify the source and duration of buffe
 
 ```
 scarecrow/
-  __main__.py           # entry point (`python -m scarecrow`), daemon readiness bootstrap, startup output
+  __main__.py           # maintenance reprocess/speakers CLI; default exits before capture setup
   _coreaudio.py         # low-level CoreAudio/CoreFoundation ctypes helpers (process tap, device config)
   _pdf_render_worker.py # subprocess worker for WeasyPrint PDF render (timeout + resource isolation)
   aec_capture.py        # signal-level AEC: mic+tap aggregate + WebRTC AEC3 echo cancellation
-  app.py                # Textual TUI application, VAD scheduling, AEC/STT source routing, notes pane
-  app.tcss              # TUI stylesheet
-  audio_plane.py        # far-sink tee wiring, aggregate gap accounting, device-topology identity (from app.py)
   audio_tap.py          # macOS Process Tap API — system audio capture + mic+tap AEC aggregate
   audio_util.py         # shared audio finalize (resample) + ChunkBuffer VAD-drain buffer
   batch_policy.py       # VAD windows, speech gates, and circuit-breaker policy
   batch_jobs.py         # single-worker executor, FIFO futures, result/loss ordering
   batching.py           # narrow BatchCoordinator construction facade
-  capture.py            # builds mic recorder + sys capture per segment and across rotation (from app.py)
+  capture.py            # retained shared recorder construction/rotation compatibility facade
   config.py             # constants and default configuration (VAD, summarizer, session settings)
-  devices.py            # audio-device enumeration, input-device switching, device-refresh (from app.py)
+  devices/              # shared device identity, input switching and recorder refresh
   diarizer.py           # post-session speaker diarization via pyannote-audio; label_events()
   html_report.py        # renders summary.html from summary.md + transcript events (no LLM calls)
   native_bridge.py      # versioned bidirectional Unix-socket bridge for the headless runtime (Mac shell control plane)
   native_import.py      # crash-safe import of immutable phone recording packages into canonical sessions
-  native_runtime.py     # headless capture/session/pipeline owner shared by the TUI and the native bridge
+  native_runtime/       # native lifecycle admission and headless capture/session/pipeline owner
   pdf_report.py         # digest summary.pdf via WeasyPrint (graceful skip on render failure)
   pipeline.py           # post-session cleanup sequence (stop, finalize, compress, diarize, summarize)
   recorder.py           # sounddevice InputStream audio capture + WAV writing
   runtime.py            # local process environment and HF offline setup
   segments.py           # segment-boundary enumeration and metadata consolidation (shared leaf)
   session.py            # timestamped session directories and transcript JSONL files
-  shutdown.py           # cleanup/teardown step logic driving cleanup_after_exit (from app.py)
+  shutdown.py           # retained shared elapsed-time formatting
   speaker_bootstrap.py  # speaker library management (import/label/prune/rebuild from diarization)
   speaker_library.py    # voice fingerprint storage and threshold calibration (per-person embeddings)
   speaker_recall.py     # speaker recall helpers (prior-session hint lookup)
@@ -971,7 +878,6 @@ scarecrow/
   sys_audio.py          # aggregate-fed mono system audio archival + VAD drain buffer
   task_review.py        # interactive post-call task review with LLM-assisted refinement
   transcriber.py        # VAD batching and speech-stack daemon client for transcription
-  two_column_view.py    # time-bucketed two-column transcript view (pure Rich rendering, no Textual)
 assets/
   scarecrow-icon.svg # generated compatibility copy of the brand mark
 scripts/
@@ -1155,7 +1061,7 @@ its manifest, summary and input identity, including stale state. It shows an
 explicitly labeled legacy original summary only when no version is selected; an
 unreadable or invalid selected bundle is unavailable rather than silently falling
 back to older root summary text.
-Initial CLI/TUI/reprocess summary workflows remain available on their supported
+Maintenance reprocess summary workflows remain available on their supported
 legacy branch. Repeated summary, review and export operations preserve established
 originals and create contained derived output; callers use the accepted returned
 location rather than assuming the original root filename was replaced. Original

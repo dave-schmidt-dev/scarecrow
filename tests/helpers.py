@@ -2,36 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from concurrent.futures import Future
 from unittest.mock import MagicMock
-
-
-class _SynchronousExecutor:
-    """Deterministic lifecycle executor for tests that need immediate results."""
-
-    runs_inline = True
-
-    def submit(self, fn: Callable[[], object]) -> Future[object]:
-        future: Future[object] = Future()
-        try:
-            future.set_result(fn())
-        except BaseException as exc:
-            future.set_exception(exc)
-        return future
-
-    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
-        """Match the executor shutdown surface; inline work has no queue."""
-
-
-def _install_sync_teardown(app) -> None:
-    """Inject an inline executor without bypassing lifecycle admission.
-
-    Production rebuilds retain CaptureLifecycle's thread-pool executor. Tests
-    use this deterministic executor so lifecycle lease, rollback, completion,
-    and error behavior remain part of the exercised path.
-    """
-    app._runtime_owner.lifecycle.replace_executor(_SynchronousExecutor())
 
 
 def _mock_sys_capture() -> MagicMock:
@@ -63,21 +34,6 @@ def _mock_sys_capture() -> MagicMock:
     # crash _sys_gate_helper's callers.
     mock.drain_buffer_with_energies.return_value = None
     mock.is_durably_closed = True
-    return mock
-
-
-def _mock_transcriber() -> MagicMock:
-    """Return a mock batch-only Transcriber."""
-    mock = MagicMock()
-    mock.is_ready = True
-    mock.consecutive_failures = 0
-    mock.shutdown.return_value = None
-
-    def _shutdown(timeout=5):
-        mock.is_ready = False
-        return None
-
-    mock.shutdown.side_effect = _shutdown
     return mock
 
 
@@ -123,37 +79,6 @@ def _mock_recorder() -> MagicMock:
     # _mic_abs_floor_gate_helper's callers.
     mock.drain_buffer_with_energies.return_value = None
     return mock
-
-
-def _app(with_transcriber: bool = False):
-    """Return a ScarecrowApp, optionally with a mock transcriber."""
-    from scarecrow.app import ScarecrowApp
-
-    if with_transcriber:
-        app = ScarecrowApp(transcriber=_mock_transcriber())
-        app._preflight_check = lambda: True  # type: ignore[method-assign]
-        return app
-    return ScarecrowApp()
-
-
-def _sys_app(**kwargs):
-    """Return a ScarecrowApp with sys_audio=True and a ready transcriber."""
-    from scarecrow.app import ScarecrowApp
-
-    # Provide the same pre-created aggregate handle that production startup
-    # passes into the first AEC instance.
-    kwargs.setdefault(
-        "mic_tap_handle",
-        MagicMock(
-            device_index=3,
-            aggregate_id=2,
-            aggregate_uid="com.scarecrow.mictap-test",
-            sample_rate=48000,
-        ),
-    )
-    app = ScarecrowApp(transcriber=_mock_transcriber(), sys_audio=True, **kwargs)
-    app._preflight_check = lambda: True  # type: ignore[method-assign]
-    return app
 
 
 def _read_jsonl(path) -> list[dict]:

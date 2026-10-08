@@ -17,7 +17,6 @@ import soundfile as sf
 
 from scarecrow.session import Session, resolve_audio_path
 from tests import native_pipeline_harness as native
-from tests.python_source import module_tree
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PRODUCTION_ROOT = PROJECT_ROOT / "scarecrow"
@@ -171,26 +170,11 @@ def test_system_audio_has_writer_only_lifecycle() -> None:
 def test_startup_prebuilds_one_aggregate_and_recording_does_not_create_another() -> (
     None
 ):
-    """Normal startup has one aggregate creation site, before recording."""
+    """Retired CLI creates no tap; native startup prepares one before inputs."""
     main_tree = _tree(PRODUCTION_ROOT / "__main__.py")
-    startup_calls = [
-        node
-        for node in ast.walk(main_tree)
-        if isinstance(node, ast.Call) and _name(node.func) == "create_mic_tap_aggregate"
-    ]
-    assert len(startup_calls) == 1
-
-    app_tree = module_tree("scarecrow/app")
-    start_methods = [
-        node
-        for node in ast.walk(app_tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "_start_recording"
-    ]
-    assert len(start_methods) == 1, "expected exactly one _start_recording method"
-    start_method = start_methods[0]
     assert not any(
         isinstance(node, ast.Call) and _name(node.func) == "create_mic_tap_aggregate"
-        for node in ast.walk(start_method)
+        for node in ast.walk(main_tree)
     )
 
     native_tree = _tree(PRODUCTION_ROOT / "capture_executor" / "startup.py")

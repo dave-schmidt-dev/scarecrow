@@ -145,6 +145,7 @@ TEST_FILES=(
   tests/test_mac_installer.py
   tests/test_build_install_mac_app.py
   tests/test_native_mvp_contract_cloudkit_gate.py
+  tests/test_native_mvp_gate_cache.py
   tests/test_native_mvp_contract_sharing_nearby_and_logging.py
   tests/test_native_mvp_contract_assets.py
   tests/test_native_mvp_contract_ios.py
@@ -246,6 +247,7 @@ TEST_FILES=(
   tests/test_marker_liveness.py
   tests/test_setup.py
   tests/test_startup_imports_and_env.py
+  tests/test_tui_retirement.py
   tests/test_startup_main_wiring.py
   tests/test_startup_transcriber_review.py
   tests/test_startup_logging_detection.py

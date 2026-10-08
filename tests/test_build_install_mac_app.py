@@ -19,15 +19,33 @@ def environment(
     tmp_path: Path, *, build_exit: int = 0, install_exit: int = 0
 ) -> dict[str, str]:
     """Return fake build/install/open commands with a shared order log."""
+    checkout = tmp_path / "checkout"
+    (checkout / "scripts").mkdir(parents=True)
+    wrapper = checkout / "scripts" / "build_install_mac_app.sh"
+    wrapper.write_text(SCRIPT.read_text())
+    wrapper.chmod(0o755)
+    cache = checkout / ".build" / "native-ui-derived-data"
+    cache.mkdir(parents=True)
+    (cache / "retained-sentinel").write_text("existing cache")
+    # Only repository metadata is real; all builds/cache/candidates are synthetic.
+    fake_git = executable(
+        tmp_path / "git",
+        f'if [[ "$1" == -C ]]; then shift 2; fi\nexec /usr/bin/git -C "{ROOT}" "$@"\n',
+    )
     log = tmp_path / "calls.log"
     fake_build = executable(
         tmp_path / "xcodebuild",
         f"""
 printf 'build\\n' >> {log!s}
 printf '%s\\n' "$*" >> {tmp_path / "build-args.log"!s}
+previous=''
 for value in "$@"; do
   case "$value" in CONFIGURATION_BUILD_DIR=*) output="${{value#*=}}";; esac
+  if [[ "$previous" == -derivedDataPath ]]; then cache="$value"; fi
+  previous="$value"
 done
+[[ -f "$cache/retained-sentinel" ]]
+printf 'reuse\n' >> "$cache/build-receipts"
 if (({build_exit} == 0)); then mkdir -p "$output/ScarecrowMac.app"; fi
 exit {build_exit}
 """,
@@ -47,6 +65,8 @@ exit {install_exit}
     )
     return {
         **os.environ,
+        "SCARECROW_TEST_WRAPPER": str(wrapper),
+        "PATH": str(fake_git.parent) + os.pathsep + os.environ["PATH"],
         "SCARECROW_XCODEBUILD": str(fake_build),
         "SCARECROW_MAC_INSTALLER": str(fake_install),
         "SCARECROW_OPEN": str(fake_open),
@@ -57,18 +77,37 @@ exit {install_exit}
 def run_wrapper(env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
     """Run the wrapper without touching the host app."""
     return subprocess.run(
-        [str(SCRIPT), *args],
+        [env["SCARECROW_TEST_WRAPPER"], *args],
         cwd=ROOT,
         env=env,
         text=True,
         capture_output=True,
         check=False,
+        input="",
+        timeout=15,
     )
+
+
+def environment_reuse(tmp_path: Path) -> dict[str, str]:
+    """Reuse the same synthetic checkout and preexisting build cache."""
+    return {
+        **os.environ,
+        "SCARECROW_TEST_WRAPPER": str(
+            tmp_path / "checkout/scripts/build_install_mac_app.sh"
+        ),
+        "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+        "SCARECROW_XCODEBUILD": str(tmp_path / "xcodebuild"),
+        "SCARECROW_MAC_INSTALLER": str(tmp_path / "installer"),
+        "SCARECROW_OPEN": str(tmp_path / "open"),
+        "SCARECROW_MAC_TEMP_PARENT": str(tmp_path),
+    }
 
 
 def assert_clean(tmp_path: Path) -> None:
     """The wrapper must remove every unique candidate root."""
     assert not list(tmp_path.glob("scarecrow-mac-install.*"))
+    cache = tmp_path / "checkout" / ".build" / "native-ui-derived-data"
+    assert (cache / "retained-sentinel").read_text() == "existing cache"
 
 
 def test_happy_path_builds_installs_then_launches_and_cleans(tmp_path: Path) -> None:
@@ -183,13 +222,7 @@ def test_build_passes_a_git_describe_stamp_to_xcodebuild(tmp_path: Path) -> None
 def test_build_keeps_its_build_directories_inside_the_candidate_root(
     tmp_path: Path,
 ) -> None:
-    """Derived data and the candidate app must die with the candidate root.
-
-    Left at their defaults they land under the shared
-    ``~/Library/Developer/Xcode/DerivedData``, which xcodebuild keys on the
-    project's absolute path, so every copy of this tree a harness builds from
-    leaves a permanent entry naming a directory that no longer exists.
-    """
+    """The worktree cache survives while each candidate root is disposable."""
     result = run_wrapper(environment(tmp_path))
 
     assert result.returncode == 0, result.stderr
@@ -200,7 +233,12 @@ def test_build_keeps_its_build_directories_inside_the_candidate_root(
         if value.startswith("CONFIGURATION_BUILD_DIR=")
     )
     assert "-scheme ScarecrowMac" in args
-    assert f"-derivedDataPath {candidate_root}/DerivedData" in args
+    cache = tmp_path / "checkout" / ".build" / "native-ui-derived-data"
+    assert f"-derivedDataPath {cache}" in args
+    assert (cache / "build-receipts").read_text() == "reuse\n"
+    second = run_wrapper({**environment_reuse(tmp_path)})
+    assert second.returncode == 0, second.stderr
+    assert (cache / "build-receipts").read_text() == "reuse\nreuse\n"
     # The wrapper removes the candidate root on exit, which is the whole point.
     assert not Path(candidate_root).exists()
 
@@ -239,3 +277,24 @@ def test_info_plist_and_project_carry_the_build_stamp_setting() -> None:
     # Both Mac configurations, so an unstamped xcodebuild never leaves the
     # literal $(SCARECROW_BUILD_STAMP) token in a shipped bundle.
     assert project.count("SCARECROW_BUILD_STAMP = unknown;") == 2
+
+
+def test_unavailable_temp_parent_fails_before_build(tmp_path: Path) -> None:
+    env = environment(tmp_path)
+    env["SCARECROW_MAC_TEMP_PARENT"] = str(tmp_path / "absent")
+    result = run_wrapper(env)
+    assert result.returncode == 1
+    assert "temporary parent is unavailable" in result.stderr
+    assert not (tmp_path / "calls.log").exists()
+    assert_clean(tmp_path)
+
+
+def test_existing_candidate_like_directory_is_not_removed(tmp_path: Path) -> None:
+    env = environment(tmp_path)
+    retained = tmp_path / "scarecrow-mac-install.existing"
+    retained.mkdir()
+    (retained / "sentinel").write_text("owner bytes")
+    result = run_wrapper(env)
+    assert result.returncode == 0, result.stderr
+    assert (retained / "sentinel").read_text() == "owner bytes"
+    assert list(tmp_path.glob("scarecrow-mac-install.*")) == [retained]

@@ -1,6 +1,6 @@
 # Scarecrow - Agent Instructions
 
-Scarecrow is a Python TUI for always-on audio recording and transcription, built with Textual, Parakeet-MLX (ASR), and Gemma 4 26B MoE (summarizer).
+Scarecrow uses a native macOS client with a Python recording runtime and resident speech-stack transcription. The public Python CLI is maintenance-only (`reprocess` and `speakers`); the retired Textual recorder is not a production entry point.
 
 ## Key conventions
 - **Test runner**: Never run `pytest` directly. Use `bash scripts/run_test_suite.sh`. See README.md for why.

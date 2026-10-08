@@ -23,17 +23,17 @@ uses at startup.
 
 - **Golden rule: never run `pytest` directly.** A bare `pytest` shares one process across
   files and will flake or abort on PortAudio/Metal teardown. Always go through the runner.
-- **Expected tail:** `80 passed (80 files)`.
+- **Expected tail:** `<N> passed (<N> files)`, matching the registered manifest.
 - **Knobs:**
   - `SCARECROW_TEST_JOBS=N` — cap concurrent files (default 8). E.g. `SCARECROW_TEST_JOBS=4 bash scripts/run_test_suite.sh`.
-  - Per-file timeout is 120 s; a file exceeding it is killed and reported as `TIMEOUT`.
+  - Per-file timeout is 240 s; a file exceeding it is killed and reported as `TIMEOUT`.
 - **Adding a test file:** it is not in the gate until its path is added to the `TEST_FILES=(...)`
   array in `scripts/run_test_suite.sh` — wire it in the same change (verify by the file-count delta).
 
 Iterate on a single file with the same runner the gate uses:
 
 ```bash
-.venv/bin/python scripts/run_pytest_file.py tests/test_app_segment_rotation.py
+SCARECROW_TEST_FILES=tests/test_app_segment_rotation.py bash scripts/run_test_suite.sh
 ```
 
 ## Lint & dead-code (the pre-commit gates)
@@ -65,29 +65,35 @@ clean run.
 | `tests/test_app_pause_resume.py` | 1 | Pause **mid-utterance** force-flushes both panes; resume still transcribes both — exactly 2 events per source, no loss/duplication |
 | `tests/test_app_segment_rotation.py` | 1 | Segment rotation resolves deterministically, transcript spans the boundary with no loss/duplication, and **zero real `sd.InputStream`** is constructed (including the rotation-rebuilt recorder) |
 | `tests/test_speech_stack_smoke.py` | 3 | `speech_stack.stt` API drift — import + signature param names, no model load |
-| `tests/test_functional_transcription.py` | 8 (+1 skipped) | Real audio→transcript pipeline via synthetic PCM. The 1 skip is the word-error-rate check, which needs the live STT daemon and skips cleanly when it isn't reachable (keeps the gate hermetic) |
-| `tests/test_inv9_single_tap.py` | 4 | INV-9: no deleted standalone tap API or stream owner, one startup aggregate creation site, and legacy stereo/new mono system archives remain resolvable, playable, compressible, and downmixable |
+| `tests/test_functional_transcription.py` | 8 (+1 skipped) | Actual native audio→transcript pipeline via synthetic PCM and neural RPC; no physical capture or model accuracy claim |
+| `tests/test_inv9_single_tap.py` | 4 | INV-9: no deleted standalone tap API or stream owner, native preparation before both input opens, and legacy stereo/new mono system archives remain resolvable, playable, compressible, and downmixable |
 
-## The hermetic harness — `tests/functional_harness.py`
+## The native hermetic harness — `tests/native_pipeline_harness.py`
 
-Not a test file (no `test_` prefix, so pytest doesn't collect it) — it's the shared
-substrate the functional tests import: `_functional_app`, mic/sys burst injectors, the
-STT fake, real-recorder/sys-capture factories, and bounded poll helpers (no wall-clock
-sleeps). It has **zero import-time CoreAudio**.
+The harness constructs actual native lifecycle, session, recorder/system writers,
+AEC, batching, transcriber and VAD owners. Synthetic InputStreams, aggregate
+handles, identity APM and content-keyed neural RPC replace only hardware/model
+boundaries. Drive production start/poll/pause/stop and bounded lifecycle outcomes;
+never open real hardware or run a neural model in the standing suite. The former
+Textual harness, snapshots and layout tests are retired. Filename-compatible
+`test_app_*` and `test_audio_plane.py` suites now exercise native/shared owners;
+their retained safety assertions and runner registrations remain.
 
-Two details matter when writing new functional tests:
+The public maintenance CLI is 3.0.0; the native Mac marketing version remains 0.2.0.
+`tests/test_tui_retirement.py` proves default CLI/help import no capture/model/session
+setup, and exercises the actual maintenance launcher/profile with synthetic
+executables. Textual is optional only for the standalone prototype:
 
-- The recorder factory stubs `.start`, `.stop`, **and** `.restart_stream`. The last one is
-  load-critical: under segment-rotation thread contention a stray `_tick()` calls
-  `restart_stream()`, which — left unstubbed — opens a real, never-torn-down `sd.InputStream`
-  and eventually SIGSEGVs.
-- `AudioRecorder` is patched at **both** import sites — `scarecrow.app` (the initial recorder)
-  and `scarecrow.capture` (the one segment rotation rebuilds via `build_recorders_for_segment`).
-  Patching only the app site would leave a rotated-in recorder real.
+```bash
+uv run --with textual python scripts/live_caption_prototype.py
+```
 
-Drive time-based flows (rotation, VAD polls) explicitly — call the production entry point
-(`_check_segment_boundary()`, `_on_vad_poll()`) and resolve async chains through a bounded
-`await pilot.pause(delay=...)` loop. Never `asyncio.sleep` or `future.result()` in a test.
+Installer behavioral tests execute a copied wrapper and fake builder/installer/open
+commands in a temporary checkout. They retain an existing
+`.build/native-ui-derived-data` sentinel across repeated and failed builds while
+checking independent temporary candidate cleanup, signed build-stamp arguments,
+installer skip-roots and canonical bundle-ID launch. No installed app or real
+build cache is touched by those tests.
 
 ## Static source checks — `tests/python_source.py`
 
@@ -121,7 +127,7 @@ audio, which only a hardware session can produce:
 
 ```bash
 # AEC must be active (the default). Runs your normal --debug session with capture on:
-SCARECROW_AEC_CAPTURE_CORPUS=true .venv/bin/python -m scarecrow --debug
+SCARECROW_AEC_CAPTURE_CORPUS=true SCARECROW_DEBUG=1 open -b com.zerodelta.scarecrow.mac --env SCARECROW_AEC_CAPTURE_CORPUS=true --env SCARECROW_DEBUG=1
 ```
 
 - Each post-AEC frame is written to `.logs/aec-corpus/aec-corpus-<timestamp>.wav`
@@ -138,4 +144,4 @@ SCARECROW_AEC_CAPTURE_CORPUS=true .venv/bin/python -m scarecrow --debug
 - **`GLib`/WeasyPrint load error:** the runner sets `DYLD_FALLBACK_LIBRARY_PATH` to the
   Homebrew lib dir on macOS; running a file outside the runner drops that fallback.
 - **A functional test flakes on timing:** you're almost certainly waiting on a real timer —
-  drive the seam directly and poll with `pilot.pause`, per the harness notes above.
+  drive the native production seam and wait on its bounded outcome, per the harness notes above.

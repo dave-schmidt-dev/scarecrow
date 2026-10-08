@@ -26,22 +26,6 @@ def _query_input_devices() -> object:
     return sd.query_devices()
 
 
-def app_session_factory(**kwargs: Any) -> Any:
-    """Construct the app session through the typed test seam."""
-
-    from scarecrow.session import Session
-
-    return Session(**kwargs)
-
-
-def app_recorder_factory(**kwargs: Any) -> Any:
-    """Construct the app microphone recorder through the typed test seam."""
-
-    from scarecrow.recorder import AudioRecorder
-
-    return AudioRecorder(**kwargs)
-
-
 def segment_recorder_factory(**kwargs: Any) -> Any:
     """Construct a segment microphone recorder through the typed test seam."""
 
@@ -50,34 +34,12 @@ def segment_recorder_factory(**kwargs: Any) -> Any:
     return AudioRecorder(**kwargs)
 
 
-def app_system_capture_factory(**kwargs: Any) -> Any:
-    """Construct the app system writer through the typed test seam."""
-
-    from scarecrow.sys_audio import SystemAudioCapture
-
-    return SystemAudioCapture(**kwargs)
-
-
 def segment_system_capture_factory(**kwargs: Any) -> Any:
     """Construct a segment system writer through the typed test seam."""
 
     from scarecrow.sys_audio import SystemAudioCapture
 
     return SystemAudioCapture(**kwargs)
-
-
-def app_aec_factory(**kwargs: Any) -> Any:
-    """Construct the app AEC instance through the typed test seam."""
-
-    return fresh_aec_factory(**kwargs)
-
-
-def fresh_aec_factory(**kwargs: Any) -> Any:
-    """Construct a replacement AEC instance through the typed test seam."""
-
-    from scarecrow.aec_capture import EchoCancelledCapture
-
-    return EchoCancelledCapture(**kwargs)
 
 
 def aggregate_factory(*args: Any, **kwargs: Any) -> Any:
@@ -102,14 +64,6 @@ def device_recorder_factory(**kwargs: Any) -> Any:
     from scarecrow.recorder import AudioRecorder
 
     return AudioRecorder(**kwargs)
-
-
-def _default_batch_factory(*args: Any, **kwargs: Any) -> Any:
-    """Construct the batching coordinator lazily."""
-
-    from scarecrow.batching import BatchCoordinator
-
-    return BatchCoordinator(*args, **kwargs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,28 +139,6 @@ class CaptureFactories:
             aec_factory=EchoCancelledCapture,
             aggregate_factory=aggregate_factory,
             batch_factory=BatchCoordinator,
-            device_provider=_query_input_devices,
-            input_switcher=devices.switch_input_device,
-            destroy_aggregate_factory=destroy_aggregate_factory,
-        )
-
-    @classmethod
-    def for_app(cls) -> CaptureFactories:
-        """Return app-compatible defaults while preserving legacy patch seams.
-
-        The TUI and its tests resolve construction through these named seams;
-        no concrete constructor is imported into the presentation module.
-        """
-
-        from scarecrow import devices
-
-        return cls(
-            session_factory=app_session_factory,
-            recorder_factory=app_recorder_factory,
-            system_capture_factory=app_system_capture_factory,
-            aec_factory=app_aec_factory,
-            aggregate_factory=aggregate_factory,
-            batch_factory=_default_batch_factory,
             device_provider=_query_input_devices,
             input_switcher=devices.switch_input_device,
             destroy_aggregate_factory=destroy_aggregate_factory,

@@ -1,3 +1,3 @@
-"""Scarecrow — always-recording TUI for transcription and inline notes."""
+"""Scarecrow — native recording runtime and maintenance CLI."""
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"

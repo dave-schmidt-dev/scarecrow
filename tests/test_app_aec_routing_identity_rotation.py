@@ -8,11 +8,9 @@ from __future__ import annotations
 import time
 from unittest.mock import patch
 
-from scarecrow import (
-    audio_plane,
-    devices,
-)
+from scarecrow import devices
 from scarecrow.aec_recovery import RECOVERY_STABLE_SECONDS
+from scarecrow.devices import identity
 from tests._app_aec_routing_support import _native_aec_observation
 from tests.native_pipeline_harness import _bounded_wait, native_pipeline
 
@@ -92,8 +90,8 @@ async def test_sync_audio_devices_if_stale_with_non_none_aggregate_uid() -> None
         topo = devices.DeviceTopology(
             count=2, uids=frozenset({app_uid, "external-uid"})
         )
-        baseline = audio_plane.self_excluded_uids(topo, app_uid, aggregate_id)
-        count = audio_plane.external_device_count(topo, aggregate_id)
+        baseline = identity.self_excluded_uids(topo, app_uid, aggregate_id)
+        count = identity.external_device_count(topo, aggregate_id)
         owner._ca_baseline_session = owner.session
         with patch("scarecrow.devices.snapshot_device_topology", return_value=topo):
             owner._ca_device_count = count

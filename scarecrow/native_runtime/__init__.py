@@ -37,7 +37,6 @@ from scarecrow.decision_runtime import (
     DecisionAdapter,  # noqa: F401
     DurableDecisionAdapter,  # noqa: F401 - compatibility import path
     QueueDecisionAdapter,  # noqa: F401
-    TUIDecisionAdapter,  # noqa: F401 - legacy import path for TUI callers
 )
 from scarecrow.runtime_protocol import (
     DEFAULT_EVENT_CAPACITY,  # noqa: F401

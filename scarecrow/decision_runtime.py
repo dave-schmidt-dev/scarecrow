@@ -1,4 +1,4 @@
-"""Decision request adapters for terminal, TUI, and native clients.
+"""Decision request adapters for native clients.
 
 The adapters depend only on runtime protocol values.  They never import audio,
 capture, or presentation implementations.
@@ -284,13 +284,8 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
         return True
 
 
-class TUIDecisionAdapter(QueueDecisionAdapter):
-    """Decision adapter seam for the existing TUI."""
-
-
 __all__ = [
     "DecisionAdapter",
     "DurableDecisionAdapter",
     "QueueDecisionAdapter",
-    "TUIDecisionAdapter",
 ]

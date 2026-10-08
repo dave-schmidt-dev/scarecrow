@@ -2,6 +2,22 @@
 
 ## Status and scope
 
+Current enforcement uses `RuntimeCoordinator` and the native
+`HeadlessCaptureExecutor` (`scarecrow/native_runtime/core.py`,
+`scarecrow/capture_executor/base.py`, `scarecrow/capture_executor/teardown.py`).
+The default maintenance CLI creates no capture. Native terminal outcomes retain
+failed source/batch graphs and markers, and source closure precedes routing
+retirement. `tests/test_native_terminal_retention.py`,
+`tests/test_native_system_terminal_retention.py`, and
+`tests/test_native_inv3_responsiveness.py` qualify synthetic software boundaries.
+They do not qualify physical capture, models, installation, or owner acceptance.
+
+### Historical migration specification
+
+The status, source inventory, and Required dispositions below record the original
+migration baseline. References to removed TUI modules are historical citations,
+not current callers or current enforcement claims.
+
 This is a **migration contract**. Phase 5 now routes terminal capture close
 through the shared coordinator/executor and gives downstream work a finalized
 artifact boundary; later phases still migrate every capture mutation behind
@@ -34,7 +50,7 @@ every constructor and can fail immediately if a default concrete constructor
 is reached. Production defaults are lazy and resolve to the same concrete
 classes and aggregate helpers used before this seam was introduced.
 
-## Current owner inventory and required disposition
+## Historical owner inventory and required disposition
 
 Every current-state claim in this table names its repository source and symbol.
 

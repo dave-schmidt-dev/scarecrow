@@ -69,9 +69,6 @@ async def test_app_uses_explicit_bundle_without_default_hardware_resolution() ->
         factories = replace(fixture._factories, batch_factory=batch_factory)
         with (
             patch.object(
-                CaptureFactories, "for_app", side_effect=AssertionError("for_app")
-            ),
-            patch.object(
                 CaptureFactories, "defaults", side_effect=AssertionError("defaults")
             ),
         ):

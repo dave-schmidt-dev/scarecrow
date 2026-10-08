@@ -264,7 +264,9 @@ def _write_daemon_contract_fixture(root: Path) -> None:
                 "Profiles": [
                     {
                         "Name": "Scarecrow",
-                        "Command": "cd repo && scripts/launch.sh; rc=$?; exit $rc",
+                        "Command": (
+                            "cd repo && scripts/launch.sh --help; rc=$?; exit $rc"
+                        ),
                     }
                 ]
             }

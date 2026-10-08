@@ -282,10 +282,12 @@ def check_daemon_launch_contract() -> list[str]:
                 "Scarecrow iTerm profile must contain a valid Command field."
             )
         else:
-            if not re.search(r"(?:^|&&\s*)scripts/launch\.sh;\s*rc=\$\?", command):
+            if not re.search(
+                r"(?:^|&&\s*)scripts/launch\.sh\s+--help;\s*rc=\$\?", command
+            ):
                 failures.append(
-                    "Scarecrow iTerm profile must invoke scripts/launch.sh "
-                    "with its exit-status capture."
+                    "Scarecrow iTerm profile must invoke scripts/launch.sh --help "
+                    "for maintenance with its exit-status capture."
                 )
             if ".venv/bin/scarecrow" in command or re.search(
                 r"(?:^|[^\w.-])python\s+-m\s+scarecrow\b", command

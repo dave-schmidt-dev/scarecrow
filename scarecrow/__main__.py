@@ -4,18 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import logging.handlers
 import os
 import shutil
-import signal
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
 from scarecrow.runtime import configure_runtime_environment
 from scarecrow.segments import _count_segments, _max_ondisk_segment
-from scarecrow.session import resolve_audio_path, session_is_live
 
 configure_runtime_environment()
 
@@ -131,6 +127,8 @@ def _resolve_session_dir(args: list[str]) -> Path:
 
 def _detect_sys_audio(session_dir: Path, n_segments: int) -> bool:
     """Check whether the session has system audio files."""
+    from scarecrow.session import resolve_audio_path
+
     return any(
         resolve_audio_path(session_dir, "sys", seg) is not None
         for seg in range(1, n_segments + 1)
@@ -266,6 +264,8 @@ def _review_reprocessed_summary(
 
 def _cmd_reprocess(args: list[str]) -> None:
     """Re-run diarization and/or summarization on an existing session."""
+    from scarecrow.session import session_is_live
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
@@ -401,42 +401,14 @@ _SUBCOMMANDS = {
 }
 
 
-def _wait_for_enter_or_timeout(timeout: int = 30) -> None:
-    """Wait for Enter key or timeout, whichever comes first."""
-    import select
-    import termios
-    import tty
-
-    fd = sys.stdin.fileno()
-    old_settings = None
-    try:
-        old_settings = termios.tcgetattr(fd)
-        tty.setcbreak(fd)
-        ready, _, _ = select.select([sys.stdin], [], [], timeout)
-        if ready:
-            sys.stdin.read(1)
-    except (termios.error, OSError, ValueError):
-        time.sleep(timeout)
-    finally:
-        if old_settings is not None:
-            with contextlib.suppress(termios.error, OSError, ValueError):
-                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-
-
 _HELP = """\
 usage: scarecrow [subcommand] [options]
 
-Live captions TUI — launch with no arguments to start recording.
+Maintenance CLI. Use the native macOS app for recording.
 
 subcommands:
   reprocess <dir> | --latest   Re-run diarization and/or summarization
   speakers precompute ...       Precompute diarization + embeddings sidecars
-
-recording options:
-  --no-sys-audio               Disable system audio capture
-  --mic-only                   Start with system audio muted
-  --sys-only                   Start with microphone muted
-  --debug                      Raise debug.log level to DEBUG (default: WARNING)
 
 reprocess options:
   --latest                     Use most recent session in ~/recordings
@@ -445,7 +417,6 @@ reprocess options:
   --backend <gguf|mlx>         Summarizer backend
 
 examples:
-  scarecrow                    Launch TUI with mic + system audio
   scarecrow reprocess --latest Re-diarize + re-summarize latest session
   scarecrow --help             Show this help
 """
@@ -457,252 +428,18 @@ def main() -> None:
         print(_HELP)
         return
 
-    # Dispatch subcommands before any TUI/model setup
+    # Dispatch maintenance commands before any recording or model setup
     if len(sys.argv) > 1 and sys.argv[1] in _SUBCOMMANDS:
         _SUBCOMMANDS[sys.argv[1]](sys.argv[2:])
         return
 
-    # --debug raises the file-log level to DEBUG; default is WARNING so
-    # routine runs don't accumulate verbose per-utterance chatter.
-    debug_mode = "--debug" in sys.argv
-    if debug_mode:
-        sys.argv.remove("--debug")
-
-    log_path = _prepare_debug_log()
-    file_handler = logging.handlers.RotatingFileHandler(
-        str(log_path), maxBytes=1_048_576, backupCount=2
+    print(
+        "Scarecrow's terminal recorder has retired. Use the native macOS app "
+        "for recording; this CLI supports reprocess and speakers maintenance. "
+        "Run scarecrow --help for usage.",
+        file=sys.stderr,
     )
-    file_handler.setFormatter(
-        logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s")
-    )
-    logging.basicConfig(
-        level=logging.DEBUG if debug_mode else logging.WARNING,
-        handlers=[file_handler],
-        # force=True: reconfigure the root logger every call rather than
-        # no-op when handlers are already present. main() should be the
-        # single source of truth for the root logger's level/handlers on
-        # every invocation (also makes --debug deterministic under a test
-        # suite that calls main() more than once per process).
-        force=True,
-    )
-    # chmod after the handler opens the file — restricts a log that can
-    # capture stack traces / paths, even with content scrubbed elsewhere.
-    with contextlib.suppress(OSError):
-        os.chmod(log_path, 0o600)
-
-    # System audio capture is on by default; --no-sys-audio disables it
-    if "--no-sys-audio" in sys.argv:
-        sys_audio = False
-        sys.argv.remove("--no-sys-audio")
-    else:
-        sys_audio = True
-    # Remove legacy flag if present
-    if "--sys-audio" in sys.argv:
-        sys.argv.remove("--sys-audio")
-
-    # Launch with one source muted
-    mic_muted = False
-    sys_muted = False
-    if "--mic-only" in sys.argv:
-        sys.argv.remove("--mic-only")
-        sys_muted = True
-    if "--sys-only" in sys.argv:
-        sys.argv.remove("--sys-only")
-        mic_muted = True
-
-    from scarecrow import config
-
-    # Build the single mic+tap aggregate before any sounddevice stream opens.
-    # Its discovery may reinitialize PortAudio, so absorbing that work before
-    # recording starts prevents it from killing a live stream. The same
-    # aggregate backs both AEC and the archived system-audio writer.
-    sys_audio_requested = sys_audio
-    sys_audio_degraded = False
-
-    # Signal-level AEC consumes this same pre-created handle. If creation
-    # fails, system audio is unavailable for this session; there is no second
-    # capture path to fall back to.
-    mic_tap_handle = None
-    # A None handle is not fatal to raw-mic recording: AEC can retry its own
-    # aggregate start later, but the requested system-audio archive remains
-    # unavailable until a shared aggregate exists.
-    mic_tap_degraded = False
-    from scarecrow.audio_tap import create_mic_tap_aggregate
-
-    mic_tap_handle = create_mic_tap_aggregate()
-    if mic_tap_handle is None:
-        mic_tap_degraded = True
-        if sys_audio_requested:
-            sys_audio_degraded = True
-            sys_audio = False
-
-    from scarecrow.app import ScarecrowApp
-    from scarecrow.speaker_library import SpeakerLibrary
-    from scarecrow.transcriber import Transcriber
-
-    print(flush=True)
-    print("  Scarecrow", flush=True)
-    print("  " + "─" * 40, flush=True)
-
-    print("  Backend:      parakeet-mlx (Apple Silicon GPU)", flush=True)
-    print(f"  Model:        {config.PARAKEET_MODEL}", flush=True)
-    print("  Chunking:     VAD (drains at speech pauses)", flush=True)
-
-    recordings_dir = config.DEFAULT_RECORDINGS_DIR.resolve()
-    # Idempotent startup hygiene: restrict the recordings root + the speaker
-    # library file if they already exist from a prior run (e.g. one created
-    # before this permissions hardening landed). Touches ONLY these two
-    # paths — no walk over historical per-session directories.
-    if recordings_dir.is_dir():
-        with contextlib.suppress(OSError):
-            os.chmod(recordings_dir, 0o700)
-    library_path = SpeakerLibrary.default_path(recordings_dir)
-    if library_path.exists():
-        with contextlib.suppress(OSError):
-            os.chmod(library_path, 0o600)
-
-    # Compute the session's directory basename ONCE here and thread it into
-    # ScarecrowApp (→ Session) below, so the path advertised on the next line
-    # is the exact directory that gets created — not a separate datetime.now()
-    # that races this one across a second boundary.
-    session_dir_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    print(f"  Recordings:   {recordings_dir}/", flush=True)
-    print(f"  This session: {recordings_dir}/{session_dir_name}/", flush=True)
-    print(flush=True)
-
-    print("  Preparing…", flush=True)
-    t0 = time.monotonic()
-
-    transcriber = Transcriber()
-    try:
-        transcriber.prepare()
-    except Exception as exc:
-        print(f"Failed to prepare batch transcriber: {exc}", file=sys.stderr)
-        sys.exit(1)
-
-    print("  Loading Parakeet model…", flush=True)
-    try:
-        transcriber.preload_batch_model()
-    except Exception as exc:
-        print(f"  Failed to load Parakeet model: {exc}", file=sys.stderr)
-        sys.exit(1)
-
-    if sys_audio:
-        print("  System audio: mic+tap aggregate", flush=True)
-    elif sys_audio_requested and sys_audio_degraded:
-        # Same precedent as the "Summarization failed" warning above (both
-        # print a non-fatal degraded-capability message to stderr and keep
-        # going): sys audio was requested but the mic+tap aggregate could not
-        # be prepared — see .logs/scarecrow.log for the specific cause. Falling back to
-        # mic-only.
-        print(
-            "  System audio: unavailable — falling back to mic-only "
-            "(see .logs/scarecrow.log)",
-            file=sys.stderr,
-        )
-    if mic_tap_degraded:
-        print(
-            "  Signal-level AEC: mic+tap pre-build unavailable — will retry "
-            "when recording starts (see .logs/scarecrow.log)",
-            file=sys.stderr,
-        )
-
-    t1 = time.monotonic()
-    print(f"  Ready ({t1 - t0:.1f}s)", flush=True)
-    print("  Starting TUI…", flush=True)
-    print(flush=True)
-
-    app = ScarecrowApp(
-        transcriber=transcriber,
-        sys_audio=sys_audio,
-        mic_muted=mic_muted,
-        sys_muted=sys_muted,
-        mic_tap_handle=mic_tap_handle,
-        session_dir_name=session_dir_name,
-        debug=debug_mode,
-    )
-
-    # SIGTERM/SIGHUP (a plain `kill`, or a terminal window closing) have no
-    # handler by default, so Python kills the process immediately -- the
-    # `finally` block below (which flushes audio, finalizes the session, and
-    # closes the WAV files) never runs, and if the parent shell already
-    # exited the process just gets silently re-parented to launchd instead
-    # of dying at all, left recording indefinitely. Ctrl+C (SIGINT) already
-    # works correctly because Python's *default* SIGINT handler raises
-    # KeyboardInterrupt, which unwinds out of `app.run()`'s asyncio loop into
-    # the `except`/`finally` below -- mirror that exact behavior for
-    # SIGTERM/SIGHUP instead of adding a second, different shutdown path.
-    def _raise_keyboard_interrupt(_signum, _frame):
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
-    if hasattr(signal, "SIGHUP"):
-        signal.signal(signal.SIGHUP, _raise_keyboard_interrupt)
-
-    try:
-        app.run()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        if getattr(app, "_discard_mode", False):
-            print("\n  Session discarded.", flush=True)
-            if app._shutdown_summary:
-                print(app._shutdown_summary, flush=True)
-        else:
-            if getattr(app, "_skip_summary", False):
-                print("\n  Shutting down (quick quit)…", flush=True)
-            else:
-                print("\n  Shutting down…", flush=True)
-            try:
-                if callable(getattr(type(app), "dispatch_terminal_shutdown", None)):
-                    app.dispatch_terminal_shutdown()  # Phase 1: flush + finalize
-                else:
-                    # Compatibility for test/embedding doubles that expose
-                    # only the historical cleanup hook.
-                    app.cleanup_after_exit()
-            except Exception:
-                logging.getLogger(__name__).exception("Phase 1 cleanup failed")
-            try:
-                from scarecrow.pipeline import (
-                    FinalizedArtifact,
-                    run_finalized_artifact_pipeline,
-                )
-                from scarecrow.session import Session
-
-                finalized = getattr(app, "_completed_session", None)
-                if isinstance(finalized, Session):
-                    run_finalized_artifact_pipeline(
-                        FinalizedArtifact(
-                            session=finalized,
-                            n_segments=app._current_segment,
-                            sys_audio_enabled=app._sys_audio_enabled,
-                            skip_summary=app._skip_summary,
-                            obsidian_dir=app._cfg.OBSIDIAN_VAULT_DIR,
-                        ),
-                        summary_sink=lambda path: setattr(app, "_summary_path", path),
-                    )
-                else:
-                    # Compatibility for embedders that provide only the
-                    # historical app hook and no finalized Session object.
-                    app.post_exit_cleanup()
-            except Exception:
-                logging.getLogger(__name__).exception("Phase 2 cleanup failed")
-                print(
-                    "  ⚠ Post-processing failed "
-                    "(details in .logs/scarecrow.log) — your "
-                    "recording and transcript are safe.",
-                    flush=True,
-                )
-            # Re-collect metrics after compression so FLAC sizes are shown
-            app._shutdown_summary = app._collect_shutdown_metrics()
-            if app._shutdown_summary:
-                print(app._shutdown_summary, flush=True)
-            if getattr(app, "_summary_path", None):
-                print(f"  Summary: {app._summary_path}", flush=True)
-            print("  Done.", flush=True)
-        print(flush=True)
-        print("  Press Enter to close (auto-close in 30s)…", flush=True)
-        _wait_for_enter_or_timeout(30)
+    raise SystemExit(2)
 
 
 if __name__ == "__main__":

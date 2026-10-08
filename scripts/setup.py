@@ -214,7 +214,9 @@ def explain_architecture():
     print("HOW SCARECROW WORKS")
     print("-" * 40)
     print()
-    print("Scarecrow uses parakeet-mlx for VAD-based batch transcription.")
+    print(
+        "The native Scarecrow app uses the speech daemon for VAD batch transcription."
+    )
     print("Audio drains at natural speech pauses (750ms+ silence),")
     print("with a 30-second hard max for continuous speech.")
     print()
@@ -226,12 +228,13 @@ def explain_architecture():
 
 def setup_alias():
     """Show alias setup instructions."""
-    print("LAUNCH SETUP")
+    print("MAINTENANCE CLI SETUP")
     print("-" * 40)
     print()
-    print("Option 1 — Shell alias (add to ~/.zshrc or ~/.bashrc):")
+    print("Use the native macOS app for recording.")
+    print("Option 1 — Maintenance alias (add to ~/.zshrc or ~/.bashrc):")
     print()
-    print(f'  alias sc="{PROJECT_ROOT}/.venv/bin/scarecrow"')
+    print(f'  alias sc="{PROJECT_ROOT}/scripts/launch.sh"')
     print()
     print("Option 2 — iTerm2 profile (see README.md for details):")
     print()
