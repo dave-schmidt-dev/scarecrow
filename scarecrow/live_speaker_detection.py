@@ -1,13 +1,10 @@
 """Automatic live speaker detection on persisted transcript turns.
 
-A persisted turn's submitted PCM reaches :class:`LiveSpeakerDetector` through a
-bounded queue. A worker thread picks the loudest speech window, embeds it in a
-spawn child running the owner library's model (``EMBEDDING_MODEL_ID``),
+A worker thread embeds each persisted turn's loudest window in a spawn child,
 clusters it online per source, and appends ``detect`` ops to the session's
-``speaker_ops.jsonl``. Detection never edits ``transcript.jsonl`` or the
-recording document (INV-7), and the fold lets human ops win. Any failure stops
-detection for the session with one warning and one status notice; capture and
-transcription continue.
+``speaker_ops.jsonl``; a line covering a voice change gets a ``split`` op plus
+one ``detect`` per sub-entry instead. Detection never edits the transcript or
+recording document (INV-7), and the fold lets human ops win.
 """
 
 from __future__ import annotations
@@ -17,22 +14,35 @@ import logging
 import multiprocessing
 import queue
 import threading
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
+from scarecrow.batch_jobs.turn_clock import DETECTION_PCM_SECONDS
+from scarecrow.live_speaker_changes import (
+    SAMPLE_RATE,
+    SPLIT_HOP_SECONDS,
+    SPLIT_MAX_WINDOWS,
+    SPLIT_WINDOW_SECONDS,
+    active_ops,
+    canonicalizer,
+    change_word_indexes,
+    mono_float,
+    select_speech_window,
+    unit,
+)
 from scarecrow.live_speaker_labels import append_op, next_speaker_id, read_ops
+from scarecrow.live_speaker_split import sub_entry_ids
 from scarecrow.speaker_library.primitives import EMBEDDING_MODEL_ID
 
 log = logging.getLogger(__name__)
 
-SAMPLE_RATE = 16000
-FRAME_SECONDS = 0.02
-MIN_SPEECH_SECONDS = 1.0
-WINDOW_SECONDS = 6.0  # embedding window; the contract minimum is 1.5 s
-ABS_NOISE_FLOOR = 1e-3  # frame RMS, about -60 dBFS
+SPLIT_SIMILARITY = 0.30  # calibrated: benchmarks/live_split_calibration.py
+SPLIT_EMBED_BUDGET_SECONDS = 15.0  # ProcessEmbedder's default job timeout
+SPLIT_MIN_LINE_SECONDS = 3.0
 MAX_CLUSTERS_PER_SOURCE = 16
 QUEUE_SIZE = 4
 NOTICE = "Live speaker detection stopped for this recording; transcription continues."
@@ -76,9 +86,8 @@ def _child_main(conn, model_id: str) -> None:  # pragma: no cover - spawn child
 class ProcessEmbedder:
     """Embedding model in a dedicated ``multiprocessing`` spawn child.
 
-    An embedder needs only ``embed(pcm, rate)`` and a bounded, non-raising
-    ``close()``. The child starts here; its model load is awaited by the first
-    :meth:`embed`, which always runs on the detector worker thread.
+    Needs only ``embed(pcm, rate)`` and a bounded, non-raising ``close()``;
+    the child's model load is awaited by the first :meth:`embed`.
     """
 
     def __init__(self, load_timeout: float = 120.0, job_timeout: float = 15.0):
@@ -90,6 +99,7 @@ class ProcessEmbedder:
         self._proc.start()
         child.close()
         self._timeouts = (load_timeout, job_timeout)
+        self.job_timeout = job_timeout
         self._ready = False
 
     def _receive(self, timeout: float):
@@ -101,7 +111,6 @@ class ProcessEmbedder:
         return message
 
     def embed(self, pcm: np.ndarray, sample_rate: int) -> np.ndarray:
-        """Embed ``pcm`` in the child; raise on crash, error, or timeout."""
         if not self._ready:
             self._receive(self._timeouts[0])
             self._ready = True
@@ -109,7 +118,7 @@ class ProcessEmbedder:
         return np.asarray(self._receive(self._timeouts[1])[1], dtype=np.float64)
 
     def close(self, timeout: float = 2.0) -> None:
-        """Stop the child: terminate, then kill, both bounded.
+        """Stop the child: terminate, then kill, both bounded; never raise.
 
         No polite stop message: a send can block while an unread embed request
         fills the pipe, which would hang Stop.
@@ -124,7 +133,6 @@ class ProcessEmbedder:
 
 
 def load_owner_library():
-    """Load the owner's speaker library, or ``None`` when it cannot be read."""
     try:
         from scarecrow.speaker_library import SpeakerLibrary
 
@@ -132,70 +140,6 @@ def load_owner_library():
     except Exception as exc:
         log.info("Live speaker naming disabled: library unavailable (%s)", exc)
         return None
-
-
-def mono_float(pcm) -> np.ndarray:
-    """Return ``pcm`` as mono float32 in [-1, 1] (integer PCM is rescaled)."""
-    data = np.asarray(pcm)
-    if data.ndim > 1:
-        data = data.mean(axis=1)
-    if np.issubdtype(data.dtype, np.integer):
-        return (data.astype(np.float32) / float(np.iinfo(data.dtype).max)).ravel()
-    return data.astype(np.float32, copy=False).ravel()
-
-
-def select_speech_window(pcm: np.ndarray, sample_rate: int) -> np.ndarray | None:
-    """Return the highest-energy contiguous window, or ``None`` below 1 s of speech.
-
-    Frames whose RMS clears a noise floor count as speech. The window is
-    :data:`WINDOW_SECONDS` long (always at least 1.5 s); a shorter buffer is
-    used whole.
-    """
-    frame = max(1, int(sample_rate * FRAME_SECONDS))
-    count = len(pcm) // frame
-    if count == 0:
-        return None
-    frames = pcm[: count * frame].reshape(count, frame).astype(np.float64)
-    rms = np.sqrt(np.mean(frames**2, axis=1))
-    p10, p95 = np.percentile(rms, [10, 95])
-    speech = rms > max(ABS_NOISE_FLOOR, 0.1 * p95, min(1.5 * p10, 0.5 * p95))
-    if speech.sum() * frame / sample_rate < MIN_SPEECH_SECONDS:
-        return None
-    width = round(WINDOW_SECONDS / FRAME_SECONDS)
-    if count <= width:
-        return pcm[: count * frame]
-    energy = np.concatenate(([0.0], np.cumsum(np.where(speech, rms**2, 0.0))))
-    start = int(np.argmax(energy[width:] - energy[:-width]))
-    return pcm[start * frame : (start + width) * frame]
-
-
-def _unit(vector) -> np.ndarray | None:
-    data = np.asarray(vector, dtype=np.float64).reshape(-1)
-    norm = float(np.linalg.norm(data))
-    return data / norm if np.isfinite(norm) and norm > 0.0 else None
-
-
-def _active_ops(ops: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
-    undone = {op.get("target_op_id") for op in ops if op.get("op") == "undo"}
-    return [o for o in ops if o.get("op") != "undo" and o.get("op_id") not in undone]
-
-
-def _canonicalizer(ops: Sequence[Mapping[str, object]]) -> Callable[[str], str]:
-    """Follow human merges so a merged-away id compares equal to its target."""
-    redirects = {
-        str(o["from_speaker_id"]): str(o["into_speaker_id"])
-        for o in ops
-        if o.get("op") == "merge"
-    }
-
-    def canon(speaker_id: str) -> str:
-        seen: set[str] = set()
-        while speaker_id in redirects and speaker_id not in seen:
-            seen.add(speaker_id)
-            speaker_id = redirects[speaker_id]
-        return speaker_id
-
-    return canon
 
 
 @dataclass
@@ -207,8 +151,6 @@ class _Cluster:
 
 @dataclass
 class _Session:
-    """Per-recording state; a fresh object per ``begin`` so nothing leaks."""
-
     session_dir: Path
     jobs: queue.Queue
     clusters: dict[str, list[_Cluster]] = field(default_factory=dict)
@@ -223,16 +165,12 @@ class _Session:
 class LiveSpeakerDetector:
     """Owns the embedding child, a worker thread, and per-session state.
 
-    Args:
-        embedder_factory: Builds the embedding backend on the worker thread.
-        library_loader: Returns the owner speaker library (or ``None``).
-        cluster_threshold: Cosine at or above which a window joins a cluster.
-        change_threshold: Confidence needed to contradict a human correction;
-            also the bar for a confident assignment that moves a centroid.
-        on_snapshot: Called after an op is appended (emits ``live_speakers``).
-        on_notice: Called once with a user-facing message when detection stops.
-        queue_size: Hand-off queue bound; overflow is counted, never waited on.
-        stop_timeout: Upper bound for :meth:`end` joining the worker.
+    ``embedder_factory`` builds the backend on the worker thread;
+    ``library_loader`` returns the owner speaker library or ``None``;
+    ``cluster_threshold``/``change_threshold`` are the join and override
+    cosine bars; ``split_enabled`` toggles mid-line split ops;
+    ``on_snapshot``/``on_notice`` are the UI hooks; ``queue_size`` bounds the
+    hand-off queue and ``stop_timeout`` bounds :meth:`end`.
     """
 
     def __init__(
@@ -242,6 +180,7 @@ class LiveSpeakerDetector:
         library_loader: Callable[[], object] = load_owner_library,
         cluster_threshold: float = 0.55,
         change_threshold: float = 0.70,
+        split_enabled: bool = True,
         on_snapshot: Callable[[], object] | None = None,
         on_notice: Callable[[str], object] | None = None,
         queue_size: int = QUEUE_SIZE,
@@ -250,6 +189,7 @@ class LiveSpeakerDetector:
         self._embedder_factory, self._library_loader = embedder_factory, library_loader
         self._cluster_threshold = cluster_threshold
         self._change_threshold = change_threshold
+        self._split_enabled = split_enabled
         self._on_snapshot, self._on_notice = on_snapshot, on_notice
         self._queue_size, self._stop_timeout = queue_size, stop_timeout
         self._lock = threading.Lock()
@@ -261,7 +201,6 @@ class LiveSpeakerDetector:
         self.embeddings = 0
 
     def begin(self, session_dir: Path | str) -> None:
-        """Start detection for one recording with fresh per-session state."""
         self.end()
         state = _Session(Path(session_dir), queue.Queue(self._queue_size))
         thread = threading.Thread(
@@ -298,8 +237,7 @@ class LiveSpeakerDetector:
     ) -> bool:
         """Queue one persisted turn's PCM copy without blocking; False if skipped.
 
-        ``words`` (line-relative word spans) is accepted for sub-window change
-        detection and is not used yet.
+        ``words`` are the line-relative ``(start_s, end_s, text)`` spans.
         """
         try:
             with self._lock:
@@ -310,7 +248,7 @@ class LiveSpeakerDetector:
                 if state.jobs.full():
                     self.dropped += 1
                     return False
-            job = (entry_id, source, np.array(pcm, copy=True), int(sample_rate))
+            job = (entry_id, source, np.array(pcm, copy=True), int(sample_rate), words)
             state.jobs.put_nowait(job)
             return True
         except queue.Full:
@@ -380,22 +318,80 @@ class LiveSpeakerDetector:
         return None
 
     def _process(self, state: _Session, job: tuple) -> None:
-        entry_id, source, pcm, rate = job
-        window = select_speech_window(mono_float(pcm), rate)
+        entry_id, source, pcm, rate, words = job
+        audio = mono_float(pcm)
+        window = select_speech_window(audio, rate)
         if rate != SAMPLE_RATE or window is None:
             return
         embedder = self._get_embedder(state)
         if embedder is None:
             return
-        vector = _unit(embedder.embed(window, rate))
+        duration = len(audio) / rate
+        splittable = self._split_enabled and words is not None and len(words) >= 2
+        if splittable and SPLIT_MIN_LINE_SECONDS <= duration < DETECTION_PCM_SECONDS:
+            try:
+                at_words = self._split_changes(embedder, audio, rate, words, duration)
+                if at_words and self._current(state):
+                    self._emit_split(state, job, audio, at_words, embedder)
+                    return
+            except Exception:
+                log.debug("Live speaker split failed", exc_info=True)
+        vector = unit(embedder.embed(window, rate))
         with self._lock:
             self.embeddings += 1
         if vector is None or not self._current(state):
             return
+        self._emit_detect(state, entry_id, source, vector)
+        self._snapshot()
+
+    def _split_changes(self, embedder, audio, rate, words, duration) -> list[int]:
+        """Word gaps where the windowed voice changes, ``[]`` when it is flat."""
+        width, hop = int(SPLIT_WINDOW_SECONDS * rate), int(SPLIT_HOP_SECONDS * rate)
+        count = int((duration - SPLIT_WINDOW_SECONDS) // SPLIT_HOP_SECONDS) + 1
+        budget = float(getattr(embedder, "job_timeout", SPLIT_EMBED_BUDGET_SECONDS))
+        deadline = time.monotonic() + max(0.0, budget)
+        vectors = []
+        for index in range(min(SPLIT_MAX_WINDOWS, count)):
+            if time.monotonic() > deadline:
+                return []
+            start = index * hop
+            vectors.append(embedder.embed(audio[start : start + width], rate))
+            with self._lock:
+                self.embeddings += 1
+        return change_word_indexes(
+            vectors, words, duration, similarity=SPLIT_SIMILARITY
+        )
+
+    def _emit_split(
+        self, state: _Session, job: tuple, audio, at_words, embedder
+    ) -> None:
+        """Append the split op and one detect per sub-entry, then one snapshot."""
+        entry_id, source, _, rate, words = job
+        if not self._current(state):
+            return
+        split = {"op": "split", "entry_id": entry_id, "at_words": at_words}
+        append_op(state.session_dir, split)
+        bounds = [0, *at_words, len(words)]
+        duration = len(audio) / rate
+        for index, sub_id in enumerate(sub_entry_ids(entry_id, at_words)):
+            begin = max(0.0, float(words[bounds[index]][0]))
+            end = min(duration, float(words[bounds[index + 1] - 1][1]))
+            slice_pcm = audio[int(begin * rate) : int(end * rate)]
+            window = select_speech_window(slice_pcm, rate)
+            if window is None or not self._current(state):
+                continue
+            vector = unit(embedder.embed(window, rate))
+            with self._lock:
+                self.embeddings += 1
+            if vector is not None:
+                self._emit_detect(state, sub_id, source, vector)
+        self._snapshot()
+
+    def _emit_detect(self, state: _Session, entry_id: str, source: str, vector) -> None:
         cluster, confidence = self._assign(state, source, vector)
         state.entry_clusters[entry_id] = cluster
-        ops = _active_ops(read_ops(state.session_dir)[0])
-        canon = _canonicalizer(ops)
+        ops = active_ops(read_ops(state.session_dir)[0])
+        canon = canonicalizer(ops)
         self._learn_from_humans(state, ops, canon)
         name = self._library_name(state, cluster)
         speaker_id = cluster.speaker_id or state.name_speakers.get(name or "")
@@ -419,11 +415,14 @@ class LiveSpeakerDetector:
         cluster.speaker_id = speaker_id
         if name:
             state.name_speakers.setdefault(name, speaker_id)
-        if self._on_snapshot is not None:
-            try:
-                self._on_snapshot()
-            except Exception:
-                log.debug("Live speaker snapshot emit skipped", exc_info=True)
+
+    def _snapshot(self) -> None:
+        if self._on_snapshot is None:
+            return
+        try:
+            self._on_snapshot()
+        except Exception:
+            log.debug("Live speaker snapshot emit skipped", exc_info=True)
 
     def _assign(self, state: _Session, source: str, vector: np.ndarray):
         """Nearest-centroid online clustering; only confident hits move centroids."""
@@ -436,7 +435,7 @@ class LiveSpeakerDetector:
         ):
             cluster = clusters[best]
             if sims[best] >= self._change_threshold:
-                merged = _unit(cluster.centroid * cluster.count + vector)
+                merged = unit(cluster.centroid * cluster.count + vector)
                 if merged is not None:
                     cluster.centroid, cluster.count = merged, cluster.count + 1
             return cluster, sims[best]
@@ -460,7 +459,6 @@ class LiveSpeakerDetector:
 
     @staticmethod
     def _human_speaker(state: _Session, ops, source: str) -> str | None:
-        """Speaker of the latest human assign on ``source``, if any."""
         for op in reversed(ops):
             entry = str(op.get("entry_id"))
             if op.get("op") == "assign" and state.entry_sources.get(entry) == source:
@@ -493,9 +491,8 @@ class LiveSpeakerDetector:
 def detector_for_runtime(runtime, cfg) -> LiveSpeakerDetector | None:
     """Build the runtime's detector, or ``None`` (nothing loaded) when disabled.
 
-    The snapshot hook is the runtime's ``live_speaker_op`` handler with a
-    ``snapshot`` op. The notice goes straight to ``emit_status`` so no warning
-    line is ever appended to ``transcript.jsonl``.
+    Snapshots go through ``handle_live_speaker_op``; notices go straight to
+    ``emit_status`` so no warning line reaches ``transcript.jsonl``.
     """
     if not getattr(cfg, "LIVE_SPEAKER_DETECTION", False):
         return None
@@ -508,6 +505,7 @@ def detector_for_runtime(runtime, cfg) -> LiveSpeakerDetector | None:
     return LiveSpeakerDetector(
         cluster_threshold=float(cfg.LIVE_SPEAKER_CLUSTER_THRESHOLD),
         change_threshold=float(cfg.LIVE_SPEAKER_CHANGE_THRESHOLD),
+        split_enabled=bool(cfg.LIVE_SPLIT_ENABLED),
         on_snapshot=snapshot,
         on_notice=lambda message: runtime.emit_status(message, warning=True),
     )

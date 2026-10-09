@@ -15,6 +15,11 @@ import pytest
 from scarecrow.batch_jobs.live_sink import LiveSessionBinder
 from scarecrow.batch_jobs.turn_clock import BatchTurn
 from scarecrow.config import Config
+from scarecrow.live_speaker_changes import (
+    change_word_indexes,
+    find_change_times,
+    snap_to_word_gaps,
+)
 from scarecrow.live_speaker_detection import (
     NOTICE,
     LiveSpeakerDetector,
@@ -59,6 +64,37 @@ class FakeEmbedder:
 
     def close(self):
         self.closed = True
+
+
+class MarkerEmbedder:
+    """Vector A for positive-mean PCM, B for negative-mean PCM (marker stub)."""
+
+    def __init__(self):
+        self.windows: list[int] = []
+        self.closed = False
+
+    def embed(self, pcm, sample_rate):
+        self.windows.append(len(pcm))
+        return unit(0) if float(np.mean(pcm)) > 0.0 else unit(1)
+
+    def close(self):
+        self.closed = True
+
+
+SPLIT_WORDS = (
+    (0.0, 0.5, "we"),
+    (0.6, 1.2, "need"),
+    (1.3, 2.35, "this"),
+    (2.45, 3.0, "then"),
+    (3.1, 4.2, "that"),
+)
+
+
+def marked_pcm(seconds: float, boundary: float = 2.4) -> np.ndarray:
+    """Constant +0.3 before ``boundary``, -0.3 after: the marker stub's input."""
+    pcm = np.full(int(seconds * RATE), -0.3, np.float32)
+    pcm[: int(boundary * RATE)] = 0.3
+    return pcm
 
 
 def detector(embedder, library=None, **kw) -> LiveSpeakerDetector:
@@ -277,6 +313,89 @@ def test_flag_off_builds_nothing():
     assert detector_for_runtime(object(), Config(LIVE_SPEAKER_DETECTION=False)) is None
     det = detector_for_runtime(object(), Config())
     assert isinstance(det, LiveSpeakerDetector) and det._embedder is None
+
+
+def test_split_line_yields_split_and_two_sub_detects(tmp_path):
+    det = detector(MarkerEmbedder())
+    det.begin(tmp_path)
+    assert det.submit("line_1", "mic", marked_pcm(5.0), RATE, SPLIT_WORDS)
+    wait_for(lambda: len(detects(tmp_path)) == 2)
+    det.end()
+    ops = read_ops(tmp_path)[0]
+    splits = [op for op in ops if op["op"] == "split"]
+    assert [op["entry_id"] for op in splits] == ["line_1"]
+    assert splits[0]["at_words"] == [3]
+    sub = detects(tmp_path)
+    assert [op["entry_id"] for op in sub] == ["line_1~1", "line_1~2"]
+    assert sub[0]["speaker_id"] != sub[1]["speaker_id"]
+
+
+def test_single_speaker_line_stays_whole(tmp_path):
+    det = detector(MarkerEmbedder())
+    det.begin(tmp_path)
+    pcm = np.full(5 * RATE, 0.3, np.float32)
+    assert det.submit("line_1", "mic", pcm, RATE, SPLIT_WORDS)
+    wait_for(lambda: len(detects(tmp_path)) == 1)
+    det.end()
+    assert [op["op"] for op in read_ops(tmp_path)[0]] == ["detect"]
+    assert detects(tmp_path)[0]["entry_id"] == "line_1"
+
+
+def test_short_line_is_never_split(tmp_path):
+    det = detector(MarkerEmbedder())
+    det.begin(tmp_path)
+    assert det.submit("line_1", "mic", marked_pcm(2.5, boundary=1.2), RATE, SPLIT_WORDS)
+    wait_for(lambda: len(detects(tmp_path)) == 1)
+    det.end()
+    assert [op["op"] for op in read_ops(tmp_path)[0]] == ["detect"]
+
+
+def test_truncated_pcm_is_never_split(tmp_path):
+    det = detector(MarkerEmbedder())
+    det.begin(tmp_path)
+    words = tuple((i * 7.5, i * 7.5 + 6.0, f"w{i}") for i in range(4))
+    assert det.submit("line_1", "mic", marked_pcm(30.0, boundary=15.0), RATE, words)
+    wait_for(lambda: len(detects(tmp_path)) == 1)
+    det.end()
+    assert [op["op"] for op in read_ops(tmp_path)[0]] == ["detect"]
+
+
+def test_split_disabled_never_splits(tmp_path):
+    det = detector(MarkerEmbedder(), split_enabled=False)
+    det.begin(tmp_path)
+    assert det.submit("line_1", "mic", marked_pcm(5.0), RATE, SPLIT_WORDS)
+    wait_for(lambda: len(detects(tmp_path)) == 1)
+    det.end()
+    assert [op["op"] for op in read_ops(tmp_path)[0]] == ["detect"]
+
+
+def test_change_word_indexes_no_change_is_empty():
+    words = ((0.0, 1.0, "a"), (1.5, 2.5, "b"))
+    assert change_word_indexes([unit(0)] * 6, words, 5.0, similarity=0.9) == []
+
+
+def test_change_word_indexes_snaps_one_change_to_nearest_gap():
+    a, b = unit(0), unit(1)
+    words = ((0.0, 0.9, "a"), (1.0, 1.9, "b"), (2.0, 2.9, "c"), (3.0, 4.0, "d"))
+    vectors = [a, a, a, a, b, b]
+    assert find_change_times(vectors, 5.25, similarity=0.45) == [3.0]
+    assert snap_to_word_gaps([3.0], words) == [3]
+    assert change_word_indexes(vectors, words, 5.25, similarity=0.45) == [3]
+
+
+def test_change_word_indexes_respects_min_side():
+    a, b = unit(0), unit(1)
+    words = ((0.0, 0.4, "a"), (0.5, 1.0, "b"))
+    assert change_word_indexes([a, b, b], words, 2.5, similarity=0.9) == []
+
+
+def test_change_word_indexes_caps_at_three():
+    a, b = unit(0), unit(1)
+    vectors = [a if (index // 2) % 2 == 0 else b for index in range(16)]
+    words = tuple((i * 1.0, i * 1.0 + 0.8, f"w{i}") for i in range(10))
+    at_words = change_word_indexes(vectors, words, 12.0, similarity=0.9)
+    assert 0 < len(at_words) <= 3
+    assert at_words == sorted(set(at_words))
 
 
 def _cached_model() -> bool:
