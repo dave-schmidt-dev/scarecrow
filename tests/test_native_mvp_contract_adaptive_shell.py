@@ -248,7 +248,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         assert '"annotation-\\(category.rawValue)"' in utility_strip
     level_gauge = content_view[
         content_view.index("func levelGauge") : content_view.index(
-            "func inlineAnnotationEditor"
+            "func annotationEditor"
         )
     ]
     # 2026-09-18: the 10pt vertical sliver read as a rendering artifact at Mac
@@ -273,7 +273,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert ".accessibilityValue(" in level_gauge
 
     editor = content_view[
-        content_view.index("func inlineAnnotationEditor") : content_view.index(
+        content_view.index("func annotationEditor") : content_view.index(
             "private func formatElapsed"
         )
     ]

@@ -2254,18 +2254,24 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertTrue(model.isFollowingTranscript)
     }
 
-    func testTranscriptFollowSentinelIgnoresUnsettledProgrammaticScroll() {
-        let now = Date(timeIntervalSinceReferenceDate: 10)
-        XCTAssertFalse(ScarecrowMacContentView.shouldApplyTranscriptFollowSentinel(
-            viewportHeight: 0, programmaticScrollUntil: nil, now: now))
-        XCTAssertFalse(ScarecrowMacContentView.shouldApplyTranscriptFollowSentinel(
-            viewportHeight: 300,
-            programmaticScrollUntil: now.addingTimeInterval(0.5),
-            now: now))
-        XCTAssertTrue(ScarecrowMacContentView.shouldApplyTranscriptFollowSentinel(
-            viewportHeight: 300,
-            programmaticScrollUntil: now.addingTimeInterval(-0.5),
-            now: now))
+    func testFollowLeavesOnlyWhenTheOwnerScrollsAwayFromTheBottom() {
+        typealias F = ScarecrowTranscriptFollow
+        // Appended lines push the sentinel off screen without a user scroll: keep following.
+        XCTAssertTrue(F.next(isFollowing: true, atBottom: false, userIsScrolling: false))
+        // The owner scrolling up leaves follow mode.
+        XCTAssertFalse(F.next(isFollowing: true, atBottom: false, userIsScrolling: true))
+        // Once left, new content (not at bottom, no user scroll) does not re-enter.
+        XCTAssertFalse(F.next(isFollowing: false, atBottom: false, userIsScrolling: false))
+        // Returning to the bottom, by scrolling or otherwise, re-enters.
+        XCTAssertTrue(F.next(isFollowing: false, atBottom: true, userIsScrolling: true))
+        XCTAssertTrue(F.next(isFollowing: false, atBottom: true, userIsScrolling: false))
+    }
+
+    func testBottomDetectionToleratesTheLiveEdgeAndIgnoresUnmeasuredViewport() {
+        typealias F = ScarecrowTranscriptFollow
+        XCTAssertTrue(F.isAtBottom(sentinelMinY: 310, viewportHeight: 300))
+        XCTAssertFalse(F.isAtBottom(sentinelMinY: 400, viewportHeight: 300))
+        XCTAssertTrue(F.isAtBottom(sentinelMinY: 900, viewportHeight: 0))
     }
 
     func testTranscriptFollowStateResetsToTrueOnNewSession() {
@@ -2945,7 +2951,7 @@ final class ScarecrowMacTests: XCTestCase {
 }
 
 @MainActor
-private final class FakeBridge: ScarecrowBridgeServing {
+final class FakeBridge: ScarecrowBridgeServing {
     struct SentCommand { let name: String; let payload: [String: String] }
     struct SentDecision { let request: ScarecrowBridgeDecisionRequest; let value: String; let accepted: Bool; let note: String? }
     var onEvent: ((ScarecrowBridgeEvent) -> Void)?
@@ -3033,7 +3039,7 @@ private final class FakeBridge: ScarecrowBridgeServing {
 }
 
 @MainActor
-private final class FakeMicrophonePermission: ScarecrowMacMicrophonePermissionProviding {
+final class FakeMicrophonePermission: ScarecrowMacMicrophonePermissionProviding {
     private(set) var recordingPermission: ScarecrowMacMicrophonePermissionState
     let requestedState: ScarecrowMacMicrophonePermissionState
     private(set) var requestCount = 0

@@ -220,23 +220,20 @@ extension ScarecrowMacContentView {
         }
     }
 
-    func inlineAnnotationEditor(_ category: ScarecrowMacAnnotationCategory) -> some View {
+    /// The Capture annotation editor, shown in a popover anchored to the
+    /// annotation controls. It closes on a successful save, Close, Esc or a
+    /// click outside; an unsaved draft is kept for the next open.
+    func annotationEditor(_ category: ScarecrowMacAnnotationCategory) -> some View {
         annotationDetail(category)
-            .background(
-                RoundedRectangle(
-                    cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
-                    style: .continuous
-                )
-                .fill(Color.scarecrowSurface)
-            )
-            .overlay(
-                RoundedRectangle(
-                    cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius,
-                    style: .continuous
-                )
-                .strokeBorder(Color.scarecrowBorder, lineWidth: 1)
-            )
             .accessibilityIdentifier("scarecrow.annotation-pane")
+    }
+
+    var annotationPopoverBinding: Binding<Bool> {
+        Binding(
+            get: { annotationPane.selectedCategory != nil },
+            set: { presented in
+                if !presented { annotationPane.close() }
+            })
     }
 
     private func annotationDetail(_ category: ScarecrowMacAnnotationCategory) -> some View {

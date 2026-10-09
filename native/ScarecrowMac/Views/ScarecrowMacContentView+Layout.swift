@@ -239,6 +239,12 @@ extension ScarecrowMacContentView {
             }
         }
         .fixedSize(horizontal: true, vertical: false)
+        .popover(isPresented: annotationPopoverBinding, arrowEdge: .bottom) {
+            if let category = annotationPane.selectedCategory {
+                annotationEditor(category)
+                    .frame(width: 380)
+            }
+        }
     }
 
     var audioControlStrip: some View {

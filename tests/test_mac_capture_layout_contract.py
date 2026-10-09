@@ -116,7 +116,7 @@ def test_pane_open_capture_has_width_driven_reachable_compositions() -> None:
     detail_start = source.index("    private func annotationDetail")
     detail_end = source.index("    private var categoryBinding", detail_start)
     detail = source[detail_start:detail_end]
-    editor_start = source.index("    func inlineAnnotationEditor")
+    editor_start = source.index("    func annotationEditor")
     editor_end = source.index("    private func annotationDetail", editor_start)
     editor = source[editor_start:editor_end]
     assert "annotationDetail(category)" in editor
@@ -349,7 +349,7 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
     utility_end = source.index("    var audioControlStrip", utility_start)
     utility = source[utility_start:utility_end]
     gauge_start = source.index("    func levelGauge")
-    gauge_end = source.index("    func inlineAnnotationEditor", gauge_start)
+    gauge_end = source.index("    func annotationEditor", gauge_start)
     gauge = source[gauge_start:gauge_end]
 
     assert ".scarecrowFont(.caption)" not in utility
@@ -429,7 +429,7 @@ def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
 
     assert "annotationEditorSheet" not in source
     assert ".sheet(item: $annotation" not in source
-    assert "inlineAnnotationEditor" in source
+    assert "annotationEditor" in source
     for identifier in (
         "scarecrow.annotation-pane",
         "scarecrow.annotation-pane.detail",
@@ -480,7 +480,7 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
         in annotation
     )
     assert ".scarecrowFont(ScarecrowFont.body)" in annotation
-    pane_start = source.index("    func inlineAnnotationEditor")
+    pane_start = source.index("    func annotationEditor")
     pane_end = source.index("    private func formatElapsed", pane_start)
     pane = source[pane_start:pane_end]
     assert ".scarecrowFont(.caption)" not in pane
@@ -673,9 +673,9 @@ def test_live_transcript_follow_observes_every_append_revision() -> None:
     assert ".onChange(of: model.transcriptLines.count)" not in transcript
 
 
-def test_annotation_editor_is_docked_outside_transcript_scroll_rows() -> None:
-    """Opening or selecting an annotation leaves the transcript's scroll
-    position alone.
+def test_annotation_editor_is_a_popover_not_a_bottom_pane() -> None:
+    """Metadata controls open in a popover on the annotation strip, never as a
+    transcript-docked pane, and the popover closes on save and on dismissal.
     """
     source = mac_source()
     transcript_start = source.index("    var transcript: some View {")
@@ -683,42 +683,21 @@ def test_annotation_editor_is_docked_outside_transcript_scroll_rows() -> None:
         "    private func scrollTranscriptToLatest", transcript_start
     )
     transcript = source[transcript_start:transcript_end]
+    assert "annotationEditor" not in transcript
+    assert "scarecrow.mac.inlineAnnotationEditor" not in source
 
-    scroll_start = transcript.index("ScrollView {")
-    scroll_content_end = transcript.index(
-        "                    .background(\n"
-        "                        GeometryReader { geometry in\n"
-        "                            Color.clear.preference(\n"
-        "                                key: "
-        "ScarecrowTranscriptViewportHeightKey.self",
-        scroll_start,
-    )
-    scroll_content = transcript[scroll_start:scroll_content_end]
-    assert "transcriptRows" in scroll_content
-    assert "scarecrow.mac.liveTranscript.bottom" in scroll_content
-    assert "inlineAnnotationEditor" not in scroll_content
+    strip_start = source.index("    private var captureAnnotationStrip: some View")
+    strip = source[strip_start : source.index("    var audioControlStrip")]
+    assert ".popover(isPresented: annotationPopoverBinding" in strip
+    assert "annotationEditor(category)" in strip
 
-    dock_start = transcript.index(".safeAreaInset(edge: .bottom", scroll_start)
-    assert "inlineAnnotationEditor(category)" in transcript[dock_start:]
-
-    assert "if let category = annotationPane.selectedCategory" in transcript
-    assert "inlineAnnotationEditor(category)" in transcript
-    assert (
-        re.search(
-            r"\.onChange\(of: annotationPane\.selectedCategory\) \{[^}]*"
-            r"scrollTranscriptToLatest",
-            transcript,
-        )
-        is None
-    )
-    assert (
-        re.search(
-            r"\.onChange\(of: selectedAnnotationID\) \{[^}]*"
-            r"scrollTranscriptToLatest",
-            transcript,
-        )
-        is None
-    )
+    binding_start = source.index("    var annotationPopoverBinding")
+    binding = source[binding_start : source.index("    private func annotationDetail")]
+    assert "annotationPane.selectedCategory != nil" in binding
+    assert "annotationPane.close()" in binding
+    # Successful save closes the pane, and with it the popover.
+    save = source[source.index("    func saveAnnotation") :]
+    assert save.count("annotationPane.close()") >= 2
 
 
 def test_native_audio_popover_uses_one_entry_and_authoritative_owner() -> None:

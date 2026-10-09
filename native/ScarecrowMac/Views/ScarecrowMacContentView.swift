@@ -18,17 +18,6 @@ public struct ScarecrowMacContentView: View {
         "scarecrow.artifact-viewer.footer.done"
     public static let systemAudioPermissionGuidance =
         "macOS requests System Audio Recording when the first tap-backed recording starts."
-    /// Preference callbacks briefly report the transcript sentinel before a
-    /// programmatic scroll has settled. Those frames are not evidence that
-    /// the owner manually scrolled away from the live edge.
-    public static func shouldApplyTranscriptFollowSentinel(
-        viewportHeight: CGFloat,
-        programmaticScrollUntil: Date?,
-        now: Date = Date()
-    ) -> Bool {
-        guard viewportHeight > 0 else { return false }
-        return programmaticScrollUntil.map { $0 <= now } ?? true
-    }
     public static func artifactButtonIdentifier(
         sessionID: String,
         kind: ScarecrowMacRecordingRow.Artifact.Kind
@@ -72,7 +61,9 @@ public struct ScarecrowMacContentView: View {
     /// Layout emits a transient off-screen sentinel while a programmatic
     /// scroll is settling. Ignore that frame so appends do not look like a
     /// manual scroll-away gesture.
-    @State var liveTranscriptProgrammaticScrollUntil: Date?
+    /// True between the transcript scroll view's live-scroll start and end
+    /// notifications, i.e. while the owner (not our scrollTo) is scrolling.
+    @State var liveTranscriptUserIsScrolling = false
     /// The window's actual content width. The root `GeometryReader` receives
     /// the hosting window's proposal before the sidebar, pane, or editor can
     /// contribute an intrinsic width. Start from the minimum supported width
