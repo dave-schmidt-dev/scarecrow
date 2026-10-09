@@ -1,7 +1,10 @@
 """Behavior tests for the automatic native-Mac deployment wrapper."""
 
+import concurrent.futures
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,10 +30,49 @@ def environment(
     cache = checkout / ".build" / "native-ui-derived-data"
     cache.mkdir(parents=True)
     (cache / "retained-sentinel").write_text("existing cache")
-    # Only repository metadata is real; all builds/cache/candidates are synthetic.
+    build_num_script = ROOT / "scripts" / "mac_build_number.py"
+    (checkout / "scripts" / "mac_build_number.py").write_text(
+        build_num_script.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    project = checkout / "native/ScarecrowMVP.xcodeproj/project.pbxproj"
+    project.parent.mkdir(parents=True)
+    project.write_text(
+        "/* Mac Debug */ = {CURRENT_PROJECT_VERSION = 1; MARKETING_VERSION = 0.3.1;};\n"
+        "/* Mac Release */ = {CURRENT_PROJECT_VERSION = 1; "
+        "MARKETING_VERSION = 0.3.1;};\n"
+    )
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+    }
+    real_git = shutil.which(
+        "git", path="/opt/homebrew/bin:/usr/local/bin:" + os.environ["PATH"]
+    )
+    assert real_git is not None
+    for args in (
+        ["init", "-q"],
+        ["add", "scripts", "native"],
+        [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    ):
+        subprocess.run(
+            [real_git, "-C", str(checkout), *args],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
     fake_git = executable(
         tmp_path / "git",
-        f'if [[ "$1" == -C ]]; then shift 2; fi\nexec /usr/bin/git -C "{ROOT}" "$@"\n',
+        "export GIT_CONFIG_NOSYSTEM=1\nexport GIT_CONFIG_GLOBAL=/dev/null\n"
+        f'exec "{real_git}" "$@"\n',
     )
     log = tmp_path / "calls.log"
     fake_build = executable(
@@ -45,7 +87,7 @@ for value in "$@"; do
   previous="$value"
 done
 [[ -f "$cache/retained-sentinel" ]]
-printf 'reuse\n' >> "$cache/build-receipts"
+printf 'reuse\\n' >> "$cache/build-receipts"
 if (({build_exit} == 0)); then mkdir -p "$output/ScarecrowMac.app"; fi
 exit {build_exit}
 """,
@@ -64,13 +106,14 @@ exit {install_exit}
         f"printf 'open %s\\n' \"$*\" >> {log!s}\n",
     )
     return {
-        **os.environ,
+        **{key: value for key, value in os.environ.items() if key != "SCARECROW_DEBUG"},
         "SCARECROW_TEST_WRAPPER": str(wrapper),
         "PATH": str(fake_git.parent) + os.pathsep + os.environ["PATH"],
         "SCARECROW_XCODEBUILD": str(fake_build),
         "SCARECROW_MAC_INSTALLER": str(fake_install),
         "SCARECROW_OPEN": str(fake_open),
         "SCARECROW_MAC_TEMP_PARENT": str(tmp_path),
+        "SCARECROW_APPLICATIONS_DIR": str(tmp_path / "Applications"),
     }
 
 
@@ -91,7 +134,7 @@ def run_wrapper(env: dict[str, str], *args: str) -> subprocess.CompletedProcess[
 def environment_reuse(tmp_path: Path) -> dict[str, str]:
     """Reuse the same synthetic checkout and preexisting build cache."""
     return {
-        **os.environ,
+        **{key: value for key, value in os.environ.items() if key != "SCARECROW_DEBUG"},
         "SCARECROW_TEST_WRAPPER": str(
             tmp_path / "checkout/scripts/build_install_mac_app.sh"
         ),
@@ -100,6 +143,7 @@ def environment_reuse(tmp_path: Path) -> dict[str, str]:
         "SCARECROW_MAC_INSTALLER": str(tmp_path / "installer"),
         "SCARECROW_OPEN": str(tmp_path / "open"),
         "SCARECROW_MAC_TEMP_PARENT": str(tmp_path),
+        "SCARECROW_APPLICATIONS_DIR": str(tmp_path / "Applications"),
     }
 
 
@@ -185,33 +229,42 @@ def test_missing_dependency_fails_before_side_effects(tmp_path: Path) -> None:
 _SYNCHRONIZED_MAC_ROOTS = ("native/ScarecrowMac", "native/ScarecrowShared")
 
 
-def _expected_stamp() -> str:
+def _expected_stamp(checkout: Path) -> str:
     """Recompute the stamp exactly as scripts/build_install_mac_app.sh does."""
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "XDG_CONFIG_HOME": "/dev/null",
+    }
     described = subprocess.run(
         ["git", "describe", "--always", "--long", "--dirty"],
-        cwd=ROOT,
+        cwd=checkout,
         text=True,
         capture_output=True,
         check=True,
+        env=git_env,
     ).stdout.strip()
     untracked = subprocess.run(
         [
             *["git", "ls-files", "--others", "--exclude-standard", "--"],
             *_SYNCHRONIZED_MAC_ROOTS,
         ],
-        cwd=ROOT,
+        cwd=checkout,
         text=True,
         capture_output=True,
         check=True,
+        env=git_env,
     ).stdout.strip()
     return f"{described}+untracked" if untracked else described
 
 
 def test_build_passes_a_git_describe_stamp_to_xcodebuild(tmp_path: Path) -> None:
     """The stamp must reach xcodebuild, which seals it into the signed plist."""
-    expected = _expected_stamp()
+    env = environment(tmp_path)
+    expected = _expected_stamp(tmp_path / "checkout")
 
-    result = run_wrapper(environment(tmp_path))
+    result = run_wrapper(env)
 
     assert result.returncode == 0, result.stderr
     args = (tmp_path / "build-args.log").read_text()
@@ -246,10 +299,8 @@ def test_build_keeps_its_build_directories_inside_the_candidate_root(
 def test_stamp_is_long_and_accounts_for_untracked_synchronized_sources() -> None:
     """Two ways a stamp can name a build it did not come from.
 
-    Asserted against the script text rather than by behaviour: the script
-    derives its repository from ``BASH_SOURCE``, so it always describes this
-    checkout, and the only behavioural test available would have to create an
-    untracked file in the shared working tree.
+    Keep structural guards for long stamps and synchronized roots; the
+    untracked-source branch also runs in an isolated behavior fixture below.
     """
     script = (ROOT / "scripts/build_install_mac_app.sh").read_text(encoding="utf-8")
 
@@ -270,6 +321,8 @@ def test_info_plist_and_project_carry_the_build_stamp_setting() -> None:
     plist = (ROOT / "native/ScarecrowMac-Info.plist").read_text(encoding="utf-8")
     assert "<key>ScarecrowBuildStamp</key>" in plist
     assert "$(SCARECROW_BUILD_STAMP)" in plist
+    assert "<key>CFBundleVersion</key>" in plist
+    assert "<string>$(CURRENT_PROJECT_VERSION)</string>" in plist
 
     project = (ROOT / "native/ScarecrowMVP.xcodeproj/project.pbxproj").read_text(
         encoding="utf-8"
@@ -298,3 +351,178 @@ def test_existing_candidate_like_directory_is_not_removed(tmp_path: Path) -> Non
     assert result.returncode == 0, result.stderr
     assert (retained / "sentinel").read_text() == "owner bytes"
     assert list(tmp_path.glob("scarecrow-mac-install.*")) == [retained]
+
+
+def test_build_passes_current_project_version_to_xcodebuild(tmp_path: Path) -> None:
+    """The reserved numeric build override reaches xcodebuild before signing."""
+    result = run_wrapper(environment(tmp_path))
+
+    assert result.returncode == 0, result.stderr
+    args = (tmp_path / "build-args.log").read_text()
+    assert "CURRENT_PROJECT_VERSION=2" in args
+    assert "mac-deploy.build number=2" in result.stderr
+
+
+def test_successive_builds_increment_build_numbers(tmp_path: Path) -> None:
+    """Successive builds monotonically increment the project build counter."""
+    first = run_wrapper(environment(tmp_path))
+    assert first.returncode == 0, first.stderr
+    assert "CURRENT_PROJECT_VERSION=2" in (tmp_path / "build-args.log").read_text()
+
+    second = run_wrapper(environment_reuse(tmp_path))
+    assert second.returncode == 0, second.stderr
+    second_args = (tmp_path / "build-args.log").read_text().splitlines()
+    assert "CURRENT_PROJECT_VERSION=3" in second_args[-1]
+
+    third = run_wrapper(environment_reuse(tmp_path))
+    assert third.returncode == 0, third.stderr
+    third_args = (tmp_path / "build-args.log").read_text().splitlines()
+    assert "CURRENT_PROJECT_VERSION=4" in third_args[-1]
+
+
+def test_concurrent_build_number_reservations_are_unique(tmp_path: Path) -> None:
+    """Concurrent reservation requests must produce unique sequential integers."""
+    checkout = tmp_path / "checkout"
+    environment(tmp_path)
+    worker_env = {
+        **environment_reuse(tmp_path),
+    }
+    script_path = str(ROOT / "scripts" / "mac_build_number.py")
+
+    def _run_worker(_: int) -> int:
+        proc = subprocess.run(
+            [sys.executable, script_path, "--repo-root", str(checkout)],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=worker_env,
+            timeout=30,
+        )
+        return int(proc.stdout.strip())
+
+    count = 8
+    with concurrent.futures.ThreadPoolExecutor(max_workers=count) as executor:
+        results = list(executor.map(_run_worker, range(count)))
+
+    assert len(results) == count
+    assert len(set(results)) == count, f"Duplicates found: {results}"
+    assert sorted(results) == list(range(2, 2 + count))
+
+
+def test_failed_build_consumes_build_number(tmp_path: Path) -> None:
+    """A failed build attempt consumes its number so subsequent builds advance."""
+    failed = run_wrapper(environment(tmp_path, build_exit=7))
+    assert failed.returncode == 7
+    first_args = (tmp_path / "build-args.log").read_text()
+    assert "CURRENT_PROJECT_VERSION=2" in first_args
+
+    executable(
+        tmp_path / "xcodebuild",
+        f"""printf 'build\\n' >> {tmp_path / "calls.log"!s}
+printf '%s\\n' "$*" >> {tmp_path / "build-args.log"!s}
+previous=''
+for value in "$@"; do
+  case "$value" in CONFIGURATION_BUILD_DIR=*) output="${{value#*=}}";; esac
+  if [[ "$previous" == -derivedDataPath ]]; then cache="$value"; fi
+  previous="$value"
+done
+[[ -f "$cache/retained-sentinel" ]]
+printf 'reuse\\n' >> "$cache/build-receipts"
+mkdir -p "$output/ScarecrowMac.app"
+exit 0
+""",
+    )
+
+    succeeded = run_wrapper(environment_reuse(tmp_path))
+    assert succeeded.returncode == 0, succeeded.stderr
+    second_args = (tmp_path / "build-args.log").read_text().splitlines()
+    assert "CURRENT_PROJECT_VERSION=3" in second_args[-1]
+
+
+def test_corrupt_state_fails_before_build(tmp_path: Path) -> None:
+    """Corrupt state causes early failure before any build side effects."""
+    env = environment(tmp_path)
+    state_file = tmp_path / "checkout/.build/mac_build_number"
+    state_file.write_text("corrupted-not-an-int\n", encoding="utf-8")
+
+    result = run_wrapper(env)
+    assert result.returncode != 0
+    assert "corrupt build state" in result.stderr
+    assert "corrupted-not-an-int" not in result.stderr
+    assert not (tmp_path / "calls.log").exists()
+    assert state_file.read_text(encoding="utf-8") == "corrupted-not-an-int\n"
+    assert_clean(tmp_path)
+
+
+def test_unrequested_numeric_override_cannot_reuse_build_number(tmp_path: Path) -> None:
+    """Old unrequested aliases cannot bypass the monotonic issuer."""
+    env = environment(tmp_path)
+    env["SCARECROW_MAC_BUILD_NUMBER"] = "1"
+
+    result = run_wrapper(env)
+    assert result.returncode == 0, result.stderr
+    args = (tmp_path / "build-args.log").read_text()
+    assert "CURRENT_PROJECT_VERSION=2" in args
+    assert "mac-deploy.build number=2" in result.stderr
+
+    next_res = run_wrapper(environment_reuse(tmp_path))
+    assert next_res.returncode == 0, next_res.stderr
+    next_args = (tmp_path / "build-args.log").read_text().splitlines()
+    assert "CURRENT_PROJECT_VERSION=3" in next_args[-1]
+
+
+def test_installed_and_both_declared_floors(tmp_path: Path) -> None:
+    import plistlib
+
+    env = environment(tmp_path)
+    project = tmp_path / "checkout/native/ScarecrowMVP.xcodeproj/project.pbxproj"
+    text = project.read_text()
+    import re
+
+    text = re.sub(
+        r"(/\* Mac Release \*/ = \{[^}]*?CURRENT_PROJECT_VERSION = )1;",
+        r"\g<1>5;",
+        text,
+    )
+    project.write_text(text)
+    result = run_wrapper(env)
+    assert result.returncode == 0, result.stderr
+    assert "CURRENT_PROJECT_VERSION=6" in (tmp_path / "build-args.log").read_text()
+    info = tmp_path / "Applications/ScarecrowMac.app/Contents/Info.plist"
+    info.parent.mkdir(parents=True)
+    info.write_bytes(plistlib.dumps({"CFBundleVersion": "9"}))
+    result = run_wrapper(env)
+    assert result.returncode == 0, result.stderr
+    assert "CURRENT_PROJECT_VERSION=10" in (tmp_path / "build-args.log").read_text()
+
+
+def test_nonregular_state_and_linked_checkout_rejected(tmp_path: Path) -> None:
+    env = environment(tmp_path)
+    state = tmp_path / "checkout/.build/mac_build_number"
+    state.symlink_to(tmp_path / "owner")
+    result = run_wrapper(env)
+    assert result.returncode != 0
+    assert "corrupt build state" in result.stderr
+    assert not (tmp_path / "calls.log").exists()
+    state.unlink()
+    git_dir = tmp_path / "checkout/.git"
+    git_dir.rename(tmp_path / "saved-git")
+    git_dir.write_text("gitdir: ../saved-git")
+    result = run_wrapper(env)
+    assert result.returncode != 0
+    assert "unsupported noncanonical" in result.stderr
+    assert not (tmp_path / "calls.log").exists()
+
+
+def test_untracked_native_source_changes_stamp(tmp_path: Path) -> None:
+    env = environment(tmp_path)
+    source = tmp_path / "checkout/native/ScarecrowMac/Untracked.swift"
+    source.parent.mkdir(parents=True)
+    source.write_text("// synthetic untracked fixture")
+    expected = _expected_stamp(tmp_path / "checkout")
+    assert expected.endswith("+untracked")
+    result = run_wrapper(env)
+    assert result.returncode == 0, result.stderr
+    assert (
+        f"SCARECROW_BUILD_STAMP={expected}" in (tmp_path / "build-args.log").read_text()
+    )

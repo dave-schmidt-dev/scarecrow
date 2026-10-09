@@ -5,7 +5,9 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 xcodebuild_command="${SCARECROW_XCODEBUILD:-xcodebuild}"
 installer="${SCARECROW_MAC_INSTALLER:-$repo_root/scripts/install_mac_app.sh}"
 open_command="${SCARECROW_OPEN:-open}"
-temp_parent="${SCARECROW_MAC_TEMP_PARENT:-/private/tmp}"
+python_command="${SCARECROW_PYTHON:-python3}"
+temp_parent="${SCARECROW_MAC_TEMP_PARENT:-${TMPDIR:-/tmp}}"
+temp_parent="${temp_parent%/}"
 
 status() { printf 'mac-deploy.%s\n' "$*" >&2; }
 
@@ -14,7 +16,7 @@ if (($# > 0)); then
   exit 2
 fi
 
-for dependency in "$xcodebuild_command" "$installer" "$open_command"; do
+for dependency in "$xcodebuild_command" "$installer" "$open_command" "$python_command"; do
   if [[ "$dependency" == */* ]]; then
     [[ -x "$dependency" ]] || {
       status "error dependency is not executable: $dependency"
@@ -65,6 +67,13 @@ if [[ "$build_stamp" != unknown ]] &&
   build_stamp="$build_stamp+untracked"
 fi
 status "build stamp=$build_stamp"
+build_number_script="$repo_root/scripts/mac_build_number.py"
+build_number="$("$python_command" "$build_number_script" --repo-root "$repo_root")"
+[[ "$build_number" =~ ^[1-9][0-9]*$ ]] || {
+  status "error invalid reserved build number"
+  exit 1
+}
+status "build number=$build_number"
 status 'build start'
 # Reuse the existing worktree build cache; only the signed candidate is temporary.
 # CONFIGURATION_BUILD_DIR places it at the path consumed by the installer.
@@ -74,7 +83,8 @@ status 'build start'
   -configuration Debug \
   -derivedDataPath "$repo_root/.build/native-ui-derived-data" \
   "CONFIGURATION_BUILD_DIR=$candidate_root" \
-  "SCARECROW_BUILD_STAMP=$build_stamp"
+  "SCARECROW_BUILD_STAMP=$build_stamp" \
+  "CURRENT_PROJECT_VERSION=$build_number"
 [[ -d "$candidate" ]] || {
   status 'error build completed without ScarecrowMac.app'
   exit 1

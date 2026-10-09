@@ -153,9 +153,12 @@ uv run --with textual python scripts/live_caption_prototype.py
 
 ### 2.0 output compatibility
 
-Prepared CLI/package **3.1.0** and Mac **0.3.0** identify this candidate; iOS remains
-**0.1.0** and native build numbers remain **1**. Final shipment validation is
-pending for the resulting candidate.
+Prepared CLI/package **3.1.0** and Mac **0.3.1** identify this candidate; iOS remains
+**0.1.0** and its native build number remains **1**. Canonical Mac install builds
+reserve monotonically increasing integer build numbers (`CURRENT_PROJECT_VERSION`,
+consuming the number on each build attempt) with persistent state in `.build/mac_build_number`. Install from the canonical
+checkout; linked worktrees are rejected to prevent duplicate counters.
+Final shipment validation is pending for the resulting candidate.
 
 Schema 1 reads preserve their bytes; accepted mutations write schema 2. Edit
 receipt retries must match the exact original request intent. Original recording
