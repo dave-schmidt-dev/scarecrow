@@ -3,19 +3,39 @@ import Foundation
 import SwiftUI
 import ScarecrowShared
 
+/// Sends one live speaker op; throwing keeps the popover open with the error.
+public typealias ScarecrowSpeakerOpHandler = @MainActor (ScarecrowLiveSpeakerOp) async throws -> Void
+
 /// View model driving the speaker popover's rename, merge, split, and undo actions.
+///
+/// The popover owns this as a `@StateObject`, so typed text survives the row re-rendering on
+/// every live line; `update(...)` refreshes everything except `nameText`.
 @MainActor
 public final class ScarecrowSpeakerPopoverViewModel: ObservableObject {
-    public let turn: ScarecrowSpeakerTurn
+    @Published public private(set) var turn: ScarecrowSpeakerTurn
     @Published public var nameText: String
-    public let otherSpeakers: [ScarecrowLiveSpeaker]
-    public let lastHumanOpID: String?
-    public let newSpeakerID: String?
-    public var onOp: ((ScarecrowLiveSpeakerOp) -> Void)?
+    @Published public private(set) var otherSpeakers: [ScarecrowLiveSpeaker]
+    @Published public private(set) var lastHumanOpID: String?
+    @Published public private(set) var newSpeakerID: String?
+    /// Inline error from the last failed op; the popover stays open while it shows.
+    @Published public private(set) var errorText: String?
+    @Published public private(set) var isSending = false
+    public var onOp: ScarecrowSpeakerOpHandler?
     public var onDismiss: (() -> Void)?
 
-    /// Rename and merge need the speaker's journal id, present once a snapshot arrived.
-    public var isAddressable: Bool { turn.speakerID != nil }
+    /// The journal id, or the runtime's sticky per-source default (`ls:<source>`) before a
+    /// snapshot names the turn. Transcript entries without a source are `mic` in the runtime.
+    public var speakerID: String {
+        if let id = turn.speakerID, !id.isEmpty { return id }
+        let source = turn.source.flatMap { $0.isEmpty ? nil : $0 } ?? "mic"
+        return "ls:\(source)"
+    }
+
+    /// Kept for callers; every turn is addressable through its journal or default id.
+    public var isAddressable: Bool { !speakerID.isEmpty }
+
+    /// Merge targets exclude the turn's own speaker.
+    public var mergeTargets: [ScarecrowLiveSpeaker] { otherSpeakers.filter { $0.id != speakerID } }
 
     public var canUndo: Bool {
         guard let id = lastHumanOpID else { return false }
@@ -27,7 +47,7 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject {
         otherSpeakers: [ScarecrowLiveSpeaker] = [],
         lastHumanOpID: String? = nil,
         newSpeakerID: String? = nil,
-        onOp: ((ScarecrowLiveSpeakerOp) -> Void)? = nil,
+        onOp: ScarecrowSpeakerOpHandler? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.turn = turn
@@ -39,45 +59,83 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject {
         self.onDismiss = onDismiss
     }
 
-    public func saveRename() {
+    /// Adopts the row's latest inputs without touching the text the user is typing.
+    public func update(
+        turn: ScarecrowSpeakerTurn,
+        otherSpeakers: [ScarecrowLiveSpeaker],
+        lastHumanOpID: String?,
+        newSpeakerID: String?,
+        onOp: ScarecrowSpeakerOpHandler?,
+        onDismiss: (() -> Void)?
+    ) {
+        if self.turn != turn { self.turn = turn }
+        if self.otherSpeakers != otherSpeakers { self.otherSpeakers = otherSpeakers }
+        if self.lastHumanOpID != lastHumanOpID { self.lastHumanOpID = lastHumanOpID }
+        if self.newSpeakerID != newSpeakerID { self.newSpeakerID = newSpeakerID }
+        self.onOp = onOp
+        self.onDismiss = onDismiss
+    }
+
+    /// Enter and the Save button both land here; one in-flight save sends exactly one op.
+    public func saveRename() async {
         let trimmed = nameText.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Without a journal id the speaker is not addressable yet; wait for the first snapshot.
-        guard !trimmed.isEmpty, let speakerID = turn.speakerID else { return }
-        onOp?(.label(speakerID: speakerID, name: trimmed))
-        onDismiss?()
+        guard !trimmed.isEmpty else { return }
+        await perform(.label(speakerID: speakerID, name: trimmed))
     }
 
-    public func merge(into targetSpeakerID: String) {
-        guard let speakerID = turn.speakerID else { return }
-        onOp?(.merge(fromSpeakerID: speakerID, intoSpeakerID: targetSpeakerID))
-        onDismiss?()
+    public func merge(into targetSpeakerID: String) async {
+        guard targetSpeakerID != speakerID else { return }
+        await perform(.merge(fromSpeakerID: speakerID, intoSpeakerID: targetSpeakerID))
     }
 
-    public func splitTurn() {
+    public func splitTurn() async {
         guard let newSpeakerID else { return }
-        onOp?(.assign(entryID: turn.id, speakerID: newSpeakerID, scope: .turn))
-        onDismiss?()
+        await perform(.assign(entryID: turn.id, speakerID: newSpeakerID, scope: .turn))
     }
 
-    public func splitFollowing() {
+    public func splitFollowing() async {
         guard let newSpeakerID else { return }
-        onOp?(.assign(entryID: turn.id, speakerID: newSpeakerID, scope: .following))
-        onDismiss?()
+        await perform(.assign(entryID: turn.id, speakerID: newSpeakerID, scope: .following))
     }
 
-    public func undo() {
+    public func undo() async {
         guard let opID = lastHumanOpID, !opID.isEmpty else { return }
-        onOp?(.undo(targetOpID: opID))
-        onDismiss?()
+        await perform(.undo(targetOpID: opID))
+    }
+
+    /// Dismisses only after the op succeeds; a failure stays open with the error inline.
+    private func perform(_ op: ScarecrowLiveSpeakerOp) async {
+        guard !isSending else { return }
+        isSending = true
+        errorText = nil
+        defer { isSending = false }
+        do {
+            try await onOp?(op)
+            onDismiss?()
+        } catch {
+            errorText = error.localizedDescription
+        }
     }
 }
 
 /// Popover anchored to the speaker turn chip offering rename, merge, split, and undo operations.
 public struct ScarecrowSpeakerPopover: View {
-    @ObservedObject public var viewModel: ScarecrowSpeakerPopoverViewModel
+    @StateObject private var viewModel: ScarecrowSpeakerPopoverViewModel
+    private let inputs: Inputs?
+
+    /// Latest row inputs, re-applied to the retained view model on every render.
+    private struct Inputs {
+        let turn: ScarecrowSpeakerTurn
+        let otherSpeakers: [ScarecrowLiveSpeaker]
+        let lastHumanOpID: String?
+        let newSpeakerID: String?
+        let onOp: ScarecrowSpeakerOpHandler?
+        let onDismiss: (() -> Void)?
+    }
 
     public init(viewModel: ScarecrowSpeakerPopoverViewModel) {
-        self.viewModel = viewModel
+        _viewModel = StateObject(wrappedValue: viewModel)
+        inputs = nil
     }
 
     public init(
@@ -85,17 +143,33 @@ public struct ScarecrowSpeakerPopover: View {
         otherSpeakers: [ScarecrowLiveSpeaker] = [],
         lastHumanOpID: String? = nil,
         newSpeakerID: String? = nil,
-        onOp: ((ScarecrowLiveSpeakerOp) -> Void)? = nil,
+        onOp: ScarecrowSpeakerOpHandler? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
-        self.viewModel = ScarecrowSpeakerPopoverViewModel(
+        // StateObject evaluates this once per popover lifetime; later renders go through update.
+        _viewModel = StateObject(wrappedValue: ScarecrowSpeakerPopoverViewModel(
             turn: turn,
             otherSpeakers: otherSpeakers,
             lastHumanOpID: lastHumanOpID,
             newSpeakerID: newSpeakerID,
             onOp: onOp,
             onDismiss: onDismiss
-        )
+        ))
+        inputs = Inputs(
+            turn: turn, otherSpeakers: otherSpeakers, lastHumanOpID: lastHumanOpID,
+            newSpeakerID: newSpeakerID, onOp: onOp, onDismiss: onDismiss)
+    }
+
+    private func applyInputs() {
+        guard let inputs else { return }
+        viewModel.update(
+            turn: inputs.turn, otherSpeakers: inputs.otherSpeakers,
+            lastHumanOpID: inputs.lastHumanOpID, newSpeakerID: inputs.newSpeakerID,
+            onOp: inputs.onOp, onDismiss: inputs.onDismiss)
+    }
+
+    private func save() {
+        Task { await viewModel.saveRename() }
     }
 
     public var body: some View {
@@ -106,14 +180,26 @@ public struct ScarecrowSpeakerPopover: View {
                     .scarecrowFont(ScarecrowFont.label)
                     .foregroundStyle(Color.scarecrowTextSecondary)
 
-                TextField("Speaker name", text: $viewModel.nameText)
-                    .textFieldStyle(.roundedBorder)
-                    .scarecrowFont(ScarecrowFont.body)
-                    .onSubmit {
-                        viewModel.saveRename()
-                    }
-                    .disabled(!viewModel.isAddressable)
-                    .accessibilityIdentifier("scarecrow.speakerPopover.rename")
+                HStack(spacing: ScarecrowDesign.Spacing.s) {
+                    TextField("Speaker name", text: $viewModel.nameText)
+                        .textFieldStyle(.roundedBorder)
+                        .scarecrowFont(ScarecrowFont.body)
+                        .onSubmit(save)
+                        .accessibilityIdentifier("scarecrow.speakerPopover.rename")
+
+                    Button("Save", action: save)
+                        .keyboardShortcut(.defaultAction)
+                        .scarecrowFont(ScarecrowFont.label)
+                        .accessibilityIdentifier("scarecrow.speakerPopover.save")
+                }
+
+                if let errorText = viewModel.errorText {
+                    Text(errorText)
+                        .scarecrowFont(ScarecrowFont.label)
+                        .foregroundStyle(Color.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("scarecrow.speakerPopover.error")
+                }
             }
 
             Divider()
@@ -121,16 +207,16 @@ public struct ScarecrowSpeakerPopover: View {
             // Merge
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                 Menu {
-                    ForEach(viewModel.otherSpeakers) { speaker in
+                    ForEach(viewModel.mergeTargets) { speaker in
                         Button(speaker.name) {
-                            viewModel.merge(into: speaker.id)
+                            Task { await viewModel.merge(into: speaker.id) }
                         }
                     }
                 } label: {
                     Text("Merge into…")
                         .scarecrowFont(ScarecrowFont.label)
                 }
-                .disabled(viewModel.otherSpeakers.isEmpty || !viewModel.isAddressable)
+                .disabled(viewModel.mergeTargets.isEmpty)
                 .accessibilityIdentifier("scarecrow.speakerPopover.merge")
             }
 
@@ -144,13 +230,13 @@ public struct ScarecrowSpeakerPopover: View {
 
                 HStack(spacing: ScarecrowDesign.Spacing.s) {
                     Button("This turn") {
-                        viewModel.splitTurn()
+                        Task { await viewModel.splitTurn() }
                     }
                     .scarecrowFont(ScarecrowFont.label)
                     .accessibilityIdentifier("scarecrow.speakerPopover.splitTurn")
 
                     Button("This and following") {
-                        viewModel.splitFollowing()
+                        Task { await viewModel.splitFollowing() }
                     }
                     .scarecrowFont(ScarecrowFont.label)
                     .accessibilityIdentifier("scarecrow.speakerPopover.splitFollowing")
@@ -162,13 +248,19 @@ public struct ScarecrowSpeakerPopover: View {
 
             // Undo
             Button("Undo last") {
-                viewModel.undo()
+                Task { await viewModel.undo() }
             }
             .scarecrowFont(ScarecrowFont.label)
             .disabled(!viewModel.canUndo)
             .accessibilityIdentifier("scarecrow.speakerPopover.undo")
         }
+        .disabled(viewModel.isSending)
         .padding(ScarecrowDesign.Spacing.m)
         .frame(minWidth: 220)
+        .onAppear(perform: applyInputs)
+        .onChange(of: inputs?.turn) { _, _ in applyInputs() }
+        .onChange(of: inputs?.otherSpeakers) { _, _ in applyInputs() }
+        .onChange(of: inputs?.lastHumanOpID) { _, _ in applyInputs() }
+        .onChange(of: inputs?.newSpeakerID) { _, _ in applyInputs() }
     }
 }

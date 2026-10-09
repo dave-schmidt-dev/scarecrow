@@ -9,7 +9,7 @@ public struct ScarecrowSpeakerTurnRow: View {
     public var otherSpeakers: [ScarecrowLiveSpeaker]
     public var lastHumanOpID: String?
     public var newSpeakerID: String?
-    public var onSpeakerOp: ((ScarecrowLiveSpeakerOp) -> Void)?
+    public var onSpeakerOp: ScarecrowSpeakerOpHandler?
 
     @State private var isPresented = false
 
@@ -19,7 +19,7 @@ public struct ScarecrowSpeakerTurnRow: View {
         otherSpeakers: [ScarecrowLiveSpeaker] = [],
         lastHumanOpID: String? = nil,
         newSpeakerID: String? = nil,
-        onSpeakerOp: ((ScarecrowLiveSpeakerOp) -> Void)? = nil
+        onSpeakerOp: ScarecrowSpeakerOpHandler? = nil
     ) {
         self.turn = turn
         self.onChipTap = onChipTap
@@ -57,9 +57,7 @@ public struct ScarecrowSpeakerTurnRow: View {
                     otherSpeakers: otherSpeakers,
                     lastHumanOpID: lastHumanOpID,
                     newSpeakerID: newSpeakerID,
-                    onOp: { op in
-                        onSpeakerOp?(op)
-                    },
+                    onOp: onSpeakerOp,
                     onDismiss: {
                         isPresented = false
                     }

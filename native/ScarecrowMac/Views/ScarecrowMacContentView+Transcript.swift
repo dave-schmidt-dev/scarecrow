@@ -56,7 +56,7 @@ extension ScarecrowMacContentView {
                                                     .filter { $0.id != turn.speakerID },
                                                 lastHumanOpID: model.lastHumanOpID,
                                                 newSpeakerID: model.liveSpeakers?.nextSpeakerID(),
-                                                onSpeakerOp: { model.performSpeakerOp($0) })
+                                                onSpeakerOp: { _ = try await model.sendSpeakerOp($0) })
                                         case .annotation(let annotation):
                                             HStack(alignment: .top, spacing: Self.transcriptColumnSpacing) {
                                                 annotationTimeCell(annotation)

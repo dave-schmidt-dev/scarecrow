@@ -19,7 +19,8 @@ extension ScarecrowLocalRecorderViewModel {
         liveSpeakers = snapshot
     }
 
-    /// Sends one `live_speaker_op` and adopts the reply snapshot. The UI changes only from snapshots.
+    /// Sends one `live_speaker_op` and adopts the reply snapshot. The UI changes only from snapshots;
+    /// the speaker popover awaits this so a failure keeps it open with the error inline.
     @discardableResult
     public func sendSpeakerOp(_ op: ScarecrowLiveSpeakerOp) async throws -> ScarecrowLiveSpeakers {
         let response = try await bridge.sendDocumentCommand(
@@ -41,13 +42,6 @@ extension ScarecrowLocalRecorderViewModel {
             break
         }
         return snapshot
-    }
-
-    /// Fire-and-forget entry point for the popover; failures surface through the error banner.
-    public func performSpeakerOp(_ op: ScarecrowLiveSpeakerOp) {
-        Task { [weak self] in
-            do { try await self?.sendSpeakerOp(op) } catch { self?.record(error) }
-        }
     }
 
     /// Requests a read-only snapshot once per session, and again after a mirror resync.

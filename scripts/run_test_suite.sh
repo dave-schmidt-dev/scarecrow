@@ -210,6 +210,7 @@ TEST_FILES=(
   tests/test_native_bridge_meter_backlog_postprocessing.py
   tests/test_native_bridge_relaunch_handshake.py
   tests/test_native_bridge_hygiene_and_logging.py
+  tests/test_native_bridge_live_speaker_op.py
   tests/test_mac_tui_parity_contract.py
   tests/test_mac_tui_parity_receipt.py
   tests/test_native_import.py

@@ -8,6 +8,7 @@ private final class PopoverTestFakeBridge: ScarecrowBridgeServing {
     var lastCommandName: String?
     var lastCommandPayload: [String: Any]?
     var documentResponsePayload: [String: Any] = [:]
+    var documentResponseError: String?
 
     func connect() async {}
     func disconnect() {}
@@ -25,9 +26,11 @@ private final class PopoverTestFakeBridge: ScarecrowBridgeServing {
         return ScarecrowRecordingDocumentResponse(
             requestID: requestID,
             command: name,
-            ok: true,
+            ok: documentResponseError == nil,
             state: "recording",
-            payloadData: try JSONSerialization.data(withJSONObject: documentResponsePayload)
+            payloadData: try JSONSerialization.data(withJSONObject: documentResponsePayload),
+            errorCode: documentResponseError == nil ? nil : "invalid_command",
+            error: documentResponseError
         )
     }
 }
@@ -85,7 +88,7 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
     }
 
     /// 2. The Enter/save action sends exactly one label op and dismisses.
-    func testSaveRenameSendsSingleLabelOpAndDismisses() {
+    func testSaveRenameSendsSingleLabelOpAndDismisses() async {
         let turn = ScarecrowSpeakerTurn(
             id: "turn_0",
             elapsed: 1.0,
@@ -107,7 +110,7 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
         )
 
         viewModel.nameText = "Alice"
-        viewModel.saveRename()
+        await viewModel.saveRename()
 
         XCTAssertEqual(receivedOps.count, 1)
         if case let .label(speakerID, name, _, _) = receivedOps[0] {
@@ -157,7 +160,7 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
             onDismiss: { dismissed = true }
         )
         XCTAssertTrue(popoverVM.canUndo)
-        popoverVM.undo()
+        await popoverVM.undo()
 
         XCTAssertTrue(dismissed)
         XCTAssertEqual(undoOps.count, 1)
@@ -290,5 +293,104 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
             ] as [String: Any]
         ]))
         XCTAssertEqual(try XCTUnwrap(model.captureSpeakerTurns).map(\.id), ["line_0"])
+    }
+
+    private func turn(speakerID: String?, source: String?, name: String = "Speaker 2") -> ScarecrowSpeakerTurn {
+        ScarecrowSpeakerTurn(
+            id: "line_1", elapsed: 1.0, source: source, text: "Hi", speakerID: speakerID, speakerName: name)
+    }
+
+    /// A turn shown before the first snapshot still renames, through the runtime's per-source default id.
+    func testRenameWithoutJournalIDLabelsPerSourceDefault() async {
+        var sent: [ScarecrowLiveSpeakerOp] = []
+        var dismissed = false
+        let viewModel = ScarecrowSpeakerPopoverViewModel(
+            turn: turn(speakerID: nil, source: "sys"),
+            onOp: { sent.append($0) },
+            onDismiss: { dismissed = true })
+        viewModel.nameText = "  Alice  "
+        await viewModel.saveRename()
+
+        XCTAssertEqual(sent.count, 1)
+        guard case let .label(speakerID, name, _, _) = sent.first else { return XCTFail("Expected .label") }
+        XCTAssertEqual(speakerID, "ls:sys")
+        XCTAssertEqual(name, "Alice")
+        XCTAssertTrue(dismissed)
+
+        // Transcript entries without a source are `mic` in the runtime.
+        XCTAssertEqual(ScarecrowSpeakerPopoverViewModel(turn: turn(speakerID: nil, source: nil)).speakerID, "ls:mic")
+        XCTAssertEqual(ScarecrowSpeakerPopoverViewModel(turn: turn(speakerID: "ls:3", source: "mic")).speakerID, "ls:3")
+    }
+
+    /// A rejected op keeps the popover open with the error inline; a retry that succeeds dismisses.
+    func testFailedRenameStaysOpenWithInlineError() async {
+        let bridge = PopoverTestFakeBridge()
+        let model = makeModel(bridge: bridge)
+        model.annotationSessionID = "sess_fail"
+        bridge.documentResponseError = "unexpected field for op 'label'"
+        var dismissed = false
+        let viewModel = ScarecrowSpeakerPopoverViewModel(
+            turn: turn(speakerID: nil, source: "mic"),
+            onOp: { _ = try await model.sendSpeakerOp($0) },
+            onDismiss: { dismissed = true })
+        viewModel.nameText = "Alice"
+
+        await viewModel.saveRename()
+        XCTAssertFalse(dismissed)
+        XCTAssertEqual(viewModel.errorText, "unexpected field for op 'label'")
+        XCTAssertEqual(viewModel.nameText, "Alice")
+        XCTAssertFalse(viewModel.isSending)
+        XCTAssertEqual(bridge.lastCommandName, "live_speaker_op")
+        XCTAssertEqual(bridge.lastCommandPayload?["speaker_id"] as? String, "ls:mic")
+
+        bridge.documentResponseError = nil
+        bridge.documentResponsePayload = [
+            "session_id": "sess_fail",
+            "speakers": [["id": "ls:mic", "name": "Alice", "human": true, "color_index": 0]],
+            "assignments": ["line_1": "ls:mic"], "notices": 0, "op_id": "00000000000000000000000000000007"
+        ]
+        await viewModel.saveRename()
+        XCTAssertTrue(dismissed)
+        XCTAssertNil(viewModel.errorText)
+    }
+
+    /// Enter and the default-action Save button can both fire; one in-flight save sends one op.
+    func testConcurrentSavesSendOneOp() async {
+        var sent = 0
+        let viewModel = ScarecrowSpeakerPopoverViewModel(
+            turn: turn(speakerID: "ls:1", source: "mic"),
+            onOp: { _ in
+                sent += 1
+                try await Task.sleep(nanoseconds: 50_000_000)
+            })
+        viewModel.nameText = "Alice"
+        async let first: Void = viewModel.saveRename()
+        async let second: Void = viewModel.saveRename()
+        _ = await (first, second)
+        XCTAssertEqual(sent, 1)
+    }
+
+    /// Live lines re-render the row; refreshed inputs must not reset the name being typed.
+    func testUpdateKeepsTypedNameWhileRefreshingInputs() async {
+        var dismissedBy = ""
+        let viewModel = ScarecrowSpeakerPopoverViewModel(
+            turn: turn(speakerID: nil, source: "mic"),
+            onOp: { _ in }, onDismiss: { dismissedBy = "first" })
+        viewModel.nameText = "Ali"
+
+        let other = ScarecrowLiveSpeaker(id: "ls:sys", name: "Speaker 1", isHuman: false, colorIndex: 1)
+        viewModel.update(
+            turn: turn(speakerID: "ls:mic", source: "mic"), otherSpeakers: [other],
+            lastHumanOpID: "op9", newSpeakerID: "ls:1",
+            onOp: { _ in }, onDismiss: { dismissedBy = "second" })
+
+        XCTAssertEqual(viewModel.nameText, "Ali")
+        XCTAssertEqual(viewModel.speakerID, "ls:mic")
+        XCTAssertEqual(viewModel.mergeTargets.map(\.id), ["ls:sys"])
+        XCTAssertTrue(viewModel.canUndo)
+        XCTAssertEqual(viewModel.newSpeakerID, "ls:1")
+
+        await viewModel.saveRename()
+        XCTAssertEqual(dismissedBy, "second")
     }
 }

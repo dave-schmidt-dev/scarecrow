@@ -243,7 +243,11 @@ class RuntimeCommand:
         payload = dict(raw_payload)
         for key, value in message.items():
             # A bridge envelope is transport metadata, not a probe argument.
-            if name in _STRICT_COMMANDS and key == "protocol":
+            # live_speaker_op validates its payload field-by-field, so the
+            # Mac document envelope's ``protocol`` key must not leak in.
+            if key == "protocol" and (
+                name in _STRICT_COMMANDS or name is CommandName.LIVE_SPEAKER_OP
+            ):
                 continue
             if key not in {
                 "version",
