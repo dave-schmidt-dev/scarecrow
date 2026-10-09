@@ -65,6 +65,27 @@ class NativeBridgeServer(ConnectionMixin):
         self.owner_pids = tuple(pid for pid in owner_pids if pid > 1)
         self._process_is_alive = process_is_alive
         self._runtime_factory = runtime_factory
+        # Transport and shutdown state exist before any runtime is built: building
+        # one (and startup recovery) can emit events into _on_runtime_event.
+        self._stop = threading.Event()
+        self._server: socket.socket | None = None
+        self._connection: socket.socket | None = None
+        self._writer: _SocketWriter | None = None
+        self._client_lock = threading.Lock()
+        self._version: int | None = None
+        self._owner_watchdog: threading.Thread | None = None
+        self._stop_finalizing = threading.Event()
+        # ``stop`` only ends transport service.  ``close`` owns the terminal
+        # runtime/writer/path teardown below, and concurrent callers either
+        # observe that completed teardown or the same explicit cleanup error.
+        self._shutdown_condition = threading.Condition(threading.RLock())
+        self._shutdown_in_progress = False
+        self._shutdown_owner: int | None = None
+        self._shutdown_generation = 0
+        self._shutdown_error: BaseException | None = None
+        self._runtime_shutdown = False
+        self._fully_stopped = False
+        self._serving_thread: int | None = None
         if runtime is not None:
             self.runtime = runtime
             bind_event_sink = getattr(self.runtime, "bind_event_sink", None)
@@ -87,25 +108,6 @@ class NativeBridgeServer(ConnectionMixin):
                 component_processing_owner=processing_owner,
             )
             self.runtime.recover_postprocessing()
-        self._stop = threading.Event()
-        self._server: socket.socket | None = None
-        self._connection: socket.socket | None = None
-        self._writer: _SocketWriter | None = None
-        self._client_lock = threading.Lock()
-        self._version: int | None = None
-        self._owner_watchdog: threading.Thread | None = None
-        self._stop_finalizing = threading.Event()
-        # ``stop`` only ends transport service.  ``close`` owns the terminal
-        # runtime/writer/path teardown below, and concurrent callers either
-        # observe that completed teardown or the same explicit cleanup error.
-        self._shutdown_condition = threading.Condition(threading.RLock())
-        self._shutdown_in_progress = False
-        self._shutdown_owner: int | None = None
-        self._shutdown_generation = 0
-        self._shutdown_error: BaseException | None = None
-        self._runtime_shutdown = False
-        self._fully_stopped = False
-        self._serving_thread: int | None = None
 
     @property
     def endpoint(self) -> str:

@@ -46,6 +46,17 @@ def test_production_bridge_constructs_switch_capable_capture_owner(tmp_path) -> 
     assert capture._input_switcher.__name__ == "_prepare_input_switch"
 
 
+def test_runtime_built_by_the_bridge_may_emit_during_construction(tmp_path) -> None:
+    # Startup recovery emits before the constructor returns; that event used to
+    # hit an unset _shutdown_condition and raise AttributeError in the sink.
+    def factory(sink):
+        sink(object())  # no client yet: the event is dropped, not raised
+        return object()
+
+    server = NativeBridgeServer(tmp_path / "bridge.sock", runtime_factory=factory)
+    assert not server.stopped
+
+
 def test_response_frames_name_the_command_over_the_socket() -> None:
     """Correlation survives serialization, for successes and refusals alike.
 
