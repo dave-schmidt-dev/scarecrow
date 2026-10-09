@@ -243,6 +243,14 @@ The review prompt is injected safely (stdin/stdout are injectable for testing) a
 
 If you'd rather provide explicit name mappings upfront, the old syntax still works: `/sp mic:Dave sys:Mike,Justin` will use those hints as prefill suggestions during review.
 
+### Live speakers in Capture (Mac 0.4.0)
+
+While recording, Capture shows one row per transcribed turn: time, a speaker chip and the text. Click the chip to rename the speaker, merge it into another speaker, split this turn (or this and every following turn) to a new speaker, or undo your last edit. Every edit is appended to `<session>/speaker_ops.jsonl`; the runtime folds that journal into the speakers you see (`scarecrow/live_speaker_labels.py`, command `live_speaker_op`, event `live_speakers`).
+
+Live detection (`scarecrow/live_speaker_detection.py`) embeds the loudest speech window of each turn in a separate child process, clusters voices per source, and labels new voices "Speaker 1, 2, 3". A voice that matches your library at the high tier is named automatically. Your edits always win. "This turn" changes only that turn; after "This and following", new turns follow your correction until detection is confident of a change. Set `SCARECROW_LIVE_SPEAKER_DETECTION=0` to turn detection off; the journal and editing still work.
+
+Limits: one speaker per turn. A turn that contains two voices can only be reassigned as a whole. When post-processing releases the recording, names you set or confirmed are saved to the recording document as human voice overrides; unnamed and library-only speakers stay with post-stop diarization, and a recording with more than 1,000 named entries is not published (a warning is logged).
+
 ### Voice fingerprint library (recurring callers)
 
 Scarecrow can build a persistent library of voice samples so a confirmed speaker in session N is auto-suggested by name in session N+1's review prompt. The library is entirely optional — if the file is absent, live behavior is unchanged.

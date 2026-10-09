@@ -57,6 +57,8 @@ gate_test: tests/test_speaker_review_live_multi_segment.py::test_live_multi_segm
 threshold: 3
 rationale: pyannote renumbers SPEAKER_xx independently per clustering unit (segment, and any pre-chunk), so treating a bare label as a stable identity conflates unrelated speakers — producing wrong names in summaries and, worse, admitting a wrong-person embedding into the voice-fingerprint library (F9/F9b; Tasks 12 + 10b). Prevents the biometric-provenance corruption class. Added 2026-07-17 (Tier B plan, warp review CR-7).
 
+Live speaker labels (Mac 0.4.0) keep this invariant: journal ids are opaque, session-scoped `ls:<n>` values and `SPEAKER_xx` is rejected; human `assign`, `label` and `merge` ops always take precedence over automatic `detect` ops; and live names reach the recording document only after the `.active` marker is released, as human-provenance overrides (INV-5, INV-11).
+
 ### INV-8 — The speaker library never persists non-finite numeric values (NaN/Infinity); `save()` validates and raises on any non-finite threshold or embedding component, and the mutators (`set_thresholds`, `admit`) reject non-finite input.
 area: ["scarecrow/speaker_library.py", "scarecrow/speaker_library/**", "scarecrow/speaker_bootstrap.py", "scarecrow/speaker_bootstrap/**"]
 gate_test: tests/test_speaker_library_validation.py::test_save_rejects_non_finite

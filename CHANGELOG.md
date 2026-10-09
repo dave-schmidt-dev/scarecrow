@@ -6,6 +6,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- Mac 0.4.0: Capture shows a speaker-first live transcript, one row per turn. Click a speaker chip to rename that speaker, merge it into another, split this turn or this and following turns to a new speaker, or undo the last edit. Edits are journaled per recording and survive an app restart.
+- Mac 0.4.0: Live speaker detection is on by default. New voices appear as "Speaker 1, 2, 3"; a voice that matches your trained library at the high tier is named automatically, and your edits always win. Set `SCARECROW_LIVE_SPEAKER_DETECTION=0` to turn it off.
+- Mac 0.4.0: When post-processing releases a recording, speaker names you set live are saved to the recording, so Recordings show them. Unnamed and library-only speakers are left to post-stop diarization.
 - Native functional pipeline qualification with synthetic hardware/model seams, real archive writers and VAD/source routing; regression controls reject swapped transcript labels and retain incomplete evidence on mic/system writer-close failure.
 - Optional loopback Ollama and LM Studio summarizer adapters bound to a pinned compatibility contract (fail closed if it is missing): literal-loopback endpoint policy, GET-only transcript-free discovery, per-attempt immutable request snapshots, bounded timeout/cancel/malformed handling, and a Models "Local model service" section. The embedded backend remains the default.
 - Shadow-only live speaker and echo suggestions on the shared isolated voice inference child: bounded live scheduler with visible backlog/device/failure state, read-only never-applied candidates with history, activation gate and rollback digests, and "Suggestion — not applied" markers in the Mac views.
@@ -45,6 +48,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   still required before purge.
 
 ### Fixed
+- Mac 0.4.0: Mac test runs no longer read the installed app's Nearby pairing Keychain item, which hung headless tests and raised a Keychain prompt.
 - Mac 0.3.3: The Name editor saves on Enter, closes after saving, has no New button, and the name appears in the Capture header; the duplicate [NAME] transcript line is gone; the empty app include/exclude picker is replaced by "App filtering isn't available yet. Scarecrow records all system audio."
 - Mac 0.3.3: Stop and summarize no longer fails with repeated "machine projection exceeds byte budget" errors on longer recordings; system-audio span envelopes are coalesced, the live projection update is atomic and bounded, and live-mirror failures are logged once instead of blocking finalization and rename.
 - Mac 0.3.2: Native recorder startup now provides actionable reconnect guidance and records bounded, content-free diagnostics.
