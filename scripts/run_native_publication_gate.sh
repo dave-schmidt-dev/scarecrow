@@ -5,6 +5,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="$ROOT/.venv/bin/python"
 ZERO_OID="0000000000000000000000000000000000000000"
 
+# A hook inherits repo-local git variables (GIT_DIR, GIT_INDEX_FILE, ...);
+# test fixtures that create their own repos would otherwise write into this one.
+cd "$ROOT"
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+
 progress() {
   echo "[publication-gate] $*" >&2
 }
