@@ -414,6 +414,7 @@ TEST_FILES=(
   tests/test_live_speaker_split.py
   tests/test_live_speaker_detection.py
   tests/test_live_summary.py
+  tests/test_live_summary_child.py
   tests/test_native_runtime_live_speakers.py
 )
 

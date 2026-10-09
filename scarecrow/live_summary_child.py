@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import multiprocessing
 import os
+import time
 import warnings
 from pathlib import Path
 
@@ -77,10 +78,17 @@ class SpawnedChild:
 
     def generate(self, system_prompt: str, user_content: str, *, timeout: float) -> str:
         """Request one completion; raise on child error or timeout."""
+        deadline = time.monotonic() + timeout
         self._conn.send(("generate", system_prompt, user_content))
-        if not self._conn.poll(timeout):
-            raise TimeoutError("live summary child did not answer in time")
-        status, value = self._conn.recv()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._conn.poll(remaining):
+                raise TimeoutError("live summary child did not answer in time")
+            message = self._conn.recv()
+            # The child announces a finished model load once, before any answer.
+            if message != ("ready",):
+                break
+        status, value = message
         if status != "ok":
             raise RuntimeError(f"live summary child failed: {value}")
         return str(value)
