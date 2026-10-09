@@ -76,6 +76,7 @@ public struct ScarecrowSpeakerTurnRow: View {
                 .scarecrowFont(.caption.monospaced())
                 .foregroundStyle(Self.sourceColor(turn.source))
                 .opacity(showsSpeakerLabel ? 1 : 0)
+                .accessibilityHidden(!showsSpeakerLabel)
 
             Text(turn.text)
                 .scarecrowFont(ScarecrowFont.body)

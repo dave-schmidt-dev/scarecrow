@@ -200,5 +200,7 @@ final class ScarecrowSpeakerTurnTests: XCTestCase {
         XCTAssertFalse(turn("c", "ls:2", "Speaker 2", "sys").continues(first))
         XCTAssertFalse(turn("d", "ls:1", "Speaker 1", "mic").continues(first))
         XCTAssertTrue(turn("e", nil, "Speaker 1", "sys").continues(turn("f", nil, "Speaker 1", "sys")))
+        XCTAssertFalse(turn("g", nil, "Speaker 1", "sys").continues(first))
+        XCTAssertFalse(first.continues(turn("h", nil, "Speaker 1", "sys")))
     }
 }

@@ -32,8 +32,11 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
     /// so Capture shows the speaker chip and source tag only once per run.
     public func continues(_ previous: ScarecrowSpeakerTurn?) -> Bool {
         guard let previous, previous.source == source else { return false }
-        if let id = speakerID, let previousID = previous.speakerID { return id == previousID }
-        return previous.speakerName == speakerName
+        switch (speakerID, previous.speakerID) {
+        case let (id?, previousID?): return id == previousID
+        case (nil, nil): return previous.speakerName == speakerName
+        default: return false
+        }
     }
 
     /// Pure builder projecting live mirror entries into speaker turns.
