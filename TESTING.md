@@ -45,6 +45,9 @@ uv run vulture scarecrow/ vulture_whitelist.py --min-confidence=80 --ignore-name
 ```
 
 Fast checks (ruff + vulture) run in the pre-commit hook; the full suite runs pre-push.
+Both hooks are headless. Screen-seizing verification (XCUITest, real-HID UI automation,
+screen capture) runs only at a major milestone (a release, an owner-qualification install,
+or a walkthrough), never per phase, commit, or push (README "Milestone verification", INV-12).
 
 The `sensitive-content` pre-commit and pre-push hooks enforce the repository
 content boundary. They reject recording/transcript/session/log fixture paths
