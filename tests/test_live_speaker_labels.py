@@ -1,0 +1,242 @@
+"""Tests for live speaker label journal, pure fold, and snapshot generation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from scarecrow.live_speaker_labels import (
+    LiveSpeakerState,
+    append_op,
+    fold,
+    next_speaker_id,
+    read_ops,
+    snapshot,
+    validate_op,
+)
+
+
+def test_fixture_ops_validate() -> None:
+    fixture_path = Path("tests/fixtures/live_speaker_ops.json")
+    assert fixture_path.exists()
+    ops = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert len(ops) == 6
+    for op in ops:
+        validated = validate_op(op)
+        assert validated["op"] == op["op"]
+
+
+def test_validation_rejects_malformed_and_cluster_labels() -> None:
+    with pytest.raises(ValueError):
+        validate_op(
+            {
+                "op": "detect",
+                "speaker_id": "SPEAKER_00",
+                "entry_id": "e1",
+                "confidence": 0.5,
+            }
+        )
+    with pytest.raises(ValueError):
+        validate_op({"op": "label", "speaker_id": "ls:1", "name": "x" * 81})
+    with pytest.raises(ValueError):
+        validate_op(
+            {"op": "merge", "from_speaker_id": "ls:1", "into_speaker_id": "ls:1"}
+        )
+    with pytest.raises(ValueError):
+        validate_op({"op": "unknown"})
+
+
+def test_journal_append_read_and_skipped_corrupt_line(tmp_path: Path) -> None:
+    op = {"op": "label", "speaker_id": "ls:1", "name": "Alice"}
+    written = append_op(tmp_path, op)
+    assert written["op_id"]
+    assert written["ts"]
+
+    # Append a corrupt / truncated line directly
+    with open(tmp_path / "speaker_ops.jsonl", "a", encoding="utf-8") as handle:
+        handle.write('{"op":"detect", "truncated"\n')
+
+    ops, skipped = read_ops(tmp_path)
+    assert len(ops) == 1
+    assert ops[0]["name"] == "Alice"
+    assert skipped == 1
+
+
+def test_first_appearance_defaults_are_speaker_1_then_speaker_2() -> None:
+    entries = [("line_0", "mic"), ("line_1", "sys")]
+    state = fold([], entries)
+    assert state.assignments["line_0"] == "ls:1"
+    assert state.assignments["line_1"] == "ls:2"
+    assert state.speakers["ls:1"]["name"] == "Speaker 1"
+    assert state.speakers["ls:2"]["name"] == "Speaker 2"
+    assert state.speakers["ls:1"]["color_index"] == 0
+    assert state.speakers["ls:2"]["color_index"] == 1
+    assert not state.speakers["ls:1"]["human"]
+    assert not state.speakers["ls:2"]["human"]
+
+
+def test_sticky_default_follows_last_correction_for_later_turns_of_source() -> None:
+    entries = [("line_0", "mic"), ("line_1", "mic"), ("line_2", "mic")]
+    ops = [
+        {
+            "op": "assign",
+            "op_id": "1",
+            "entry_id": "line_0",
+            "speaker_id": "ls:2",
+            "scope": "turn",
+        }
+    ]
+    state = fold(ops, entries)
+    assert state.assignments["line_0"] == "ls:2"
+    assert state.assignments["line_1"] == "ls:2"
+    assert state.assignments["line_2"] == "ls:2"
+
+
+def test_assign_scope_following_reassigns_only_later_entries_of_same_old_speaker() -> (
+    None
+):
+    entries = [
+        ("line_0", "mic"),
+        ("line_1", "sys"),
+        ("line_2", "mic"),
+        ("line_3", "mic"),
+    ]
+    ops = [
+        {
+            "op": "assign",
+            "op_id": "1",
+            "entry_id": "line_2",
+            "speaker_id": "ls:3",
+            "scope": "following",
+        }
+    ]
+    state = fold(ops, entries)
+    assert state.assignments["line_0"] == "ls:1"
+    assert state.assignments["line_1"] == "ls:2"
+    assert state.assignments["line_2"] == "ls:3"
+    assert state.assignments["line_3"] == "ls:3"
+
+
+def test_later_detect_cannot_override_human_assign_nor_labeled() -> None:
+    entries = [("line_0", "mic"), ("line_1", "mic")]
+    ops = [
+        {
+            "op": "assign",
+            "op_id": "1",
+            "entry_id": "line_0",
+            "speaker_id": "ls:2",
+            "scope": "turn",
+        },
+        {
+            "op": "label",
+            "op_id": "2",
+            "speaker_id": "ls:2",
+            "name": "Alice",
+        },
+        {
+            "op": "detect",
+            "op_id": "3",
+            "entry_id": "line_0",
+            "speaker_id": "ls:3",
+            "confidence": 0.9,
+        },
+        {
+            "op": "detect",
+            "op_id": "4",
+            "entry_id": "line_1",
+            "speaker_id": "ls:4",
+            "confidence": 0.9,
+        },
+    ]
+    state = fold(ops, entries)
+    assert state.assignments["line_0"] == "ls:2"
+    assert state.assignments["line_1"] == "ls:2"
+    assert state.speakers["ls:2"]["name"] == "Alice"
+    assert state.speakers["ls:2"]["human"] is True
+
+
+def test_undo_restores_prior_speaker() -> None:
+    entries = [("line_0", "mic")]
+    ops = [
+        {
+            "op": "assign",
+            "op_id": "op1",
+            "entry_id": "line_0",
+            "speaker_id": "ls:2",
+            "scope": "turn",
+        },
+        {
+            "op": "undo",
+            "op_id": "op2",
+            "target_op_id": "op1",
+        },
+    ]
+    state = fold(ops, entries)
+    assert state.assignments["line_0"] == "ls:1"
+
+
+def test_chained_merges_resolve_to_final_target() -> None:
+    entries = [("line_0", "mic"), ("line_1", "mic"), ("line_2", "mic")]
+    ops = [
+        {
+            "op": "assign",
+            "op_id": "1",
+            "entry_id": "line_0",
+            "speaker_id": "ls:1",
+            "scope": "turn",
+        },
+        {
+            "op": "assign",
+            "op_id": "2",
+            "entry_id": "line_1",
+            "speaker_id": "ls:2",
+            "scope": "turn",
+        },
+        {
+            "op": "assign",
+            "op_id": "3",
+            "entry_id": "line_2",
+            "speaker_id": "ls:3",
+            "scope": "turn",
+        },
+        {
+            "op": "merge",
+            "op_id": "4",
+            "from_speaker_id": "ls:1",
+            "into_speaker_id": "ls:2",
+        },
+        {
+            "op": "merge",
+            "op_id": "5",
+            "from_speaker_id": "ls:2",
+            "into_speaker_id": "ls:3",
+        },
+    ]
+    state = fold(ops, entries)
+    assert state.assignments["line_0"] == "ls:3"
+    assert state.assignments["line_1"] == "ls:3"
+    assert state.assignments["line_2"] == "ls:3"
+    assert state.speakers["ls:3"]["human"] is True
+
+
+def test_next_speaker_id_allocates_sequential_ids() -> None:
+    assert next_speaker_id([]) == "ls:1"
+    ops = [
+        {"speaker_id": "ls:1"},
+        {"into_speaker_id": "ls:3"},
+        {"from_speaker_id": "ls:2"},
+    ]
+    assert next_speaker_id(ops) == "ls:4"
+
+
+def test_snapshot_truncation_when_over_budget() -> None:
+    speakers = {"ls:1": {"name": "Speaker 1", "human": False, "color_index": 0}}
+    assignments = {f"line_{i}": "ls:1" for i in range(100)}
+    state = LiveSpeakerState(speakers=speakers, assignments=assignments, notices=0)
+
+    snap = snapshot(state, max_bytes=300)
+    assert snap.get("truncated") is True
+    assert len(snap["assignments"]) < 100
+    assert "line_99" in snap["assignments"]

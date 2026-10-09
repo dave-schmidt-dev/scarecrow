@@ -92,6 +92,7 @@ class CommandName(StrEnum):
     RECORDING_VOICE_REFERENCE = "recording_voice_reference"
     HEARTBEAT = "heartbeat"
     RECOVER = "recover"
+    LIVE_SPEAKER_OP = "live_speaker_op"
 
 
 VOICE_CLIP_COMMANDS = frozenset(
@@ -144,6 +145,7 @@ class EventName(StrEnum):
     LIFECYCLE = "lifecycle"
     PIPELINE_FINISHED = "pipeline_finished"
     RECORDING_LIVE = "recording_live"
+    LIVE_SPEAKERS = "live_speakers"
 
 
 COMPONENT_COMMANDS = frozenset(

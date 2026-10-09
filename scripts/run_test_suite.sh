@@ -406,6 +406,8 @@ TEST_FILES=(
   tests/test_local_model_connections.py
   tests/test_service_summarizer.py
   tests/test_service_job_snapshots.py
+  tests/test_live_speaker_labels.py
+  tests/test_native_runtime_live_speakers.py
 )
 
 if [ -n "${SCARECROW_TEST_FILES+x}" ]; then
