@@ -28,6 +28,16 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+def document_entry_id(turn_id: str) -> str:
+    """Document entry id (``line_<index>``) of the mirrored line ``line-<index>``.
+
+    The mirror replays every ``transcript.jsonl`` line from the start, so the
+    live count at append equals the line's file index, which is exactly what
+    ``recording_document_io.parse_source_entries`` names ``line_<index>``.
+    """
+    return "line_" + turn_id.removeprefix("line-")
+
+
 class PersistedEvents:
     """Bounded index from persisted transcript events to their live turn ids."""
 
@@ -68,9 +78,10 @@ class LiveTurnSink:
         live: LiveRecording,
         persisted: PersistedEvents,
         observer: Callable[[BatchTurn, str], object] | None = None,
+        detector=None,
     ) -> None:
         self._publisher, self._live, self._persisted = publisher, live, persisted
-        self._observer = observer
+        self._observer, self._detector = observer, detector
         self._lock = threading.Lock()
 
     def __call__(self, turn: BatchTurn) -> dict:
@@ -95,6 +106,16 @@ class LiveTurnSink:
                     self._observer(turn, turn_id)
                 except Exception:
                     log.exception("live turn observer failed")
+            if self._detector is not None and turn.pcm is not None:
+                try:  # non-blocking hand-off; detection never fails a turn
+                    self._detector.submit(
+                        document_entry_id(turn_id),
+                        turn.source,
+                        turn.pcm,
+                        turn.sample_rate,
+                    )
+                except Exception:
+                    log.debug("live speaker hand-off failed", exc_info=True)
             return result
 
 
@@ -109,9 +130,11 @@ class LiveSessionBinder:
         self,
         publisher: LivePublisher,
         observer_factory: Callable[[LiveRecording], Callable | None] | None = None,
+        detector=None,
     ) -> None:
         self._publisher = publisher
         self._observer_factory = observer_factory
+        self.detector = detector  # LiveSpeakerDetector, or None when disabled
         self._persisted = PersistedEvents()
         self._sink: LiveTurnSink | None = None
         self._live: LiveRecording | None = None
@@ -125,8 +148,15 @@ class LiveSessionBinder:
         self._publisher.attach(live, address)
         self._live, self._session, self._diverged = live, session, False
         observer = self._observer_factory(live) if self._observer_factory else None
-        self._sink = LiveTurnSink(self._publisher, live, self._persisted, observer)
+        self._sink = LiveTurnSink(
+            self._publisher, live, self._persisted, observer, self.detector
+        )
         session.observe_events(self._mirror)
+        if self.detector is not None:
+            try:
+                self.detector.begin(session.session_dir)
+            except Exception:
+                log.warning("Live speaker detection did not start", exc_info=True)
 
     @property
     def live_recording_id(self) -> str | None:
@@ -145,6 +175,8 @@ class LiveSessionBinder:
         self._session = self._live = self._sink = None
         # Line ids are per recording; a later recording must never adopt them.
         self._persisted.clear()
+        if self.detector is not None:
+            self.detector.end()  # bounded; never raises
 
     def _mirror(self, event: dict, raw: bytes) -> None:
         """Append one persisted line (called under the session write lock)."""

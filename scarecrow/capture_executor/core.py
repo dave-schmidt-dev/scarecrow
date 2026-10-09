@@ -236,8 +236,10 @@ class HeadlessCaptureExecutor(
         publisher = getattr(runtime, "live_publisher", None)
         if publisher is not None:
             from scarecrow.batch_jobs.live_sink import LiveSessionBinder
+            from scarecrow.live_speaker_detection import detector_for_runtime as det
 
-            self.live_turn_sink = LiveSessionBinder(publisher)
+            detector = det(runtime, self._default_cfg())
+            self.live_turn_sink = LiveSessionBinder(publisher, detector=detector)
 
     @property
     def session(self):
@@ -484,4 +486,8 @@ class HeadlessCaptureExecutor(
 
     def discard(self) -> object:
         """Stop without transcribing, then move the session to ``.discarded``."""
-        return self._run_terminal("discard", self._discard_impl)
+        try:
+            return self._run_terminal("discard", self._discard_impl)
+        finally:  # discard never ends the binder; stop detection's child here
+            if (detector := getattr(self.live_turn_sink, "detector", None)) is not None:
+                detector.end()

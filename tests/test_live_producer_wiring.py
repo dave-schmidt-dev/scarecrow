@@ -358,3 +358,62 @@ def test_client_reconnect_triggers_live_resync():
         server.close()
         thread.join(timeout=1.0)
         path.unlink(missing_ok=True)
+
+
+class RecordingDetector:
+    """Detector double: records hand-offs and lifecycle calls."""
+
+    def __init__(self):
+        self.calls, self.lifecycle = [], []
+
+    def begin(self, session_dir):
+        self.lifecycle.append(("begin", session_dir))
+
+    def end(self):
+        self.lifecycle.append(("end",))
+
+    def submit(self, entry_id, source, pcm, sample_rate):
+        self.calls.append((entry_id, source, len(pcm), sample_rate))
+        return True
+
+
+def test_executor_attaches_live_speaker_detector_by_flag(tmp_path):
+    from scarecrow.live_speaker_detection import LiveSpeakerDetector
+
+    owner = HeadlessCaptureExecutor()
+    RuntimeCoordinator(capture=owner, recordings_root=tmp_path)
+    assert isinstance(owner.live_turn_sink.detector, LiveSpeakerDetector)
+    off = HeadlessCaptureExecutor(cfg=Config(LIVE_SPEAKER_DETECTION=False))
+    RuntimeCoordinator(capture=off, recordings_root=tmp_path / "off")
+    assert off.live_turn_sink.detector is None
+
+
+def test_persisted_turn_pcm_reaches_detector_with_document_entry_id(tmp_path):
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    det = RecordingDetector()
+    binder = LiveSessionBinder(runtime.live_publisher, detector=det)
+    session = Session(base_dir=tmp_path)
+    rid = session.session_dir.name
+    binder.begin(rid, rid, session)
+    assert det.lifecycle == [("end",), ("begin", session.session_dir)]
+    core = core_with(
+        binder,
+        lambda text, elapsed, **kw: session.append_event(
+            transcript_event(text, elapsed, kw.get("source", "mic"))
+        ),
+    )
+    mic = Cap(rid=rid)
+    mic.feed(0)
+    mic.feed(160)
+    core._boundary_drain_unconditional(mic, None, 3)
+    finish(core)
+    session.force_flush()
+    doc = RecordingDocumentStore(tmp_path).load_document(rid)
+    (entry,) = [e for e in doc.entries if e.entry_type == "transcript"]
+    assert det.calls == [(entry.entry_id, "mic", 320, RATE)]
+    assert core._jobs.published == {} or all(
+        t.pcm is None for t in core._jobs.published.values()
+    )
+    binder.end()
+    assert det.lifecycle[-1] == ("end",)
+    session.finalize()

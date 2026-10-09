@@ -9,7 +9,7 @@ explicit as spans whose positions are null with a reason and evidence kind.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from scarecrow.source_sample_clock import ClockContext, ClockEnvelope, canonical_digest
@@ -19,16 +19,30 @@ ELAPSED_ONLY_REASON = "submission carried no source span map"
 ELAPSED_ONLY_EVIDENCE = "elapsed_only_unknown"
 TRANSITION_REASON = "segment/epoch transition without verified clock offset"
 TRANSITION_EVIDENCE = "unverified_transition"
+DETECTION_PCM_SECONDS = 30  # PCM retained per job for live speaker detection
 
 
 @dataclass(frozen=True, slots=True)
 class BatchTurn:
-    """One transcription result paired with the span map frozen at submission."""
+    """One transcription result paired with the span map frozen at submission.
+
+    ``pcm`` is the job's submitted audio tail (live speaker detection only); it
+    never takes part in equality and is absent on flush/terminal turns.
+    """
 
     source: str
     text: str
     elapsed: int
     span_map: FrozenSpanMap | None
+    pcm: Any = field(default=None, compare=False, repr=False)
+    sample_rate: int = field(default=0, compare=False, repr=False)
+
+
+def detection_pcm(audio: Any, sample_rate: int) -> Any:
+    """The last :data:`DETECTION_PCM_SECONDS` of ``audio`` (a view, no copy)."""
+    if audio is None:
+        return None
+    return audio[-DETECTION_PCM_SECONDS * max(1, sample_rate) :]
 
 
 def gap_envelope(

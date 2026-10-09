@@ -119,6 +119,7 @@ class _CallbacksMixin:
             generation = self._generation_value
             spans = getattr(self._result_token, "spans", None)
             job_token = getattr(self._result_token, "job_token", None)
+            pcm = getattr(self._result_token, "pcm", None)
 
         def deliver(text, elapsed):
             with self._delivery_condition:
@@ -137,7 +138,7 @@ class _CallbacksMixin:
                         self._jobs.published[job_token] = BatchTurn(
                             source, text, elapsed, spans
                         )
-                self._publish_turn(source, text, elapsed, spans)
+                self._publish_turn(source, text, elapsed, spans, pcm=pcm)
             except BaseException as exc:
                 with self._delivery_condition:
                     self._delivery_errors.append(exc)
@@ -165,12 +166,20 @@ class _CallbacksMixin:
                 )
 
     def _publish_turn(
-        self, source: str, text: str, elapsed: int, spans=None, *, strict=False
+        self,
+        source: str,
+        text: str,
+        elapsed: int,
+        spans=None,
+        *,
+        strict=False,
+        pcm=None,
     ) -> None:
         """Hand the completed turn and its frozen span map to the live sink.
 
         ``spans`` is passed explicitly by the shutdown flush (which runs on the
         caller's thread); worker results read the span map frozen with the job.
+        ``pcm`` (worker results only) feeds live speaker detection.
         """
         if self._jobs.terminal_error is not None:
             if strict:
@@ -184,7 +193,7 @@ class _CallbacksMixin:
         if spans is None:
             spans = getattr(self._result_token, "spans", None)
         try:
-            sink(BatchTurn(source, text, elapsed, spans))
+            sink(BatchTurn(source, text, elapsed, spans, pcm, self._sample_rate()))
         except Exception as exc:
             msg = str(exc) or type(exc).__name__
             with self._delivery_condition:

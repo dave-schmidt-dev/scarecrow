@@ -1,0 +1,356 @@
+"""Live speaker detection: clustering, naming, human-wins gate, failure, wiring."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import threading
+import time
+import wave
+
+import numpy as np
+import pytest
+
+from scarecrow.batch_jobs.live_sink import LiveSessionBinder
+from scarecrow.batch_jobs.turn_clock import BatchTurn
+from scarecrow.config import Config
+from scarecrow.live_speaker_detection import (
+    NOTICE,
+    LiveSpeakerDetector,
+    ProcessEmbedder,
+    detector_for_runtime,
+    select_speech_window,
+)
+from scarecrow.live_speaker_labels import append_op, fold, read_ops
+from scarecrow.native_runtime import RuntimeCoordinator
+from scarecrow.recording_document_io import load_source_entries
+from scarecrow.session import Session
+from scarecrow.speaker_library import SampleMeta, SpeakerLibrary, migrate_library
+from scarecrow.speaker_library.primitives import EMBEDDING_MODEL_ID
+
+RATE = 16000
+
+
+def tone(seconds: float, amp: float = 0.3) -> np.ndarray:
+    t = np.arange(int(seconds * RATE)) / RATE
+    return (amp * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+
+
+def unit(index: int, dim: int = 256) -> np.ndarray:
+    vec = np.zeros(dim)
+    vec[index] = 1.0
+    return vec
+
+
+class FakeEmbedder:
+    """Returns scripted vectors in submission order; records window lengths."""
+
+    def __init__(self, vectors, gate: threading.Event | None = None):
+        self.vectors, self.gate = list(vectors), gate
+        self.windows: list[int] = []
+        self.closed = False
+
+    def embed(self, pcm, sample_rate):
+        if self.gate is not None:
+            self.gate.wait(5)
+        self.windows.append(len(pcm))
+        return self.vectors.pop(0)
+
+    def close(self):
+        self.closed = True
+
+
+def detector(embedder, library=None, **kw) -> LiveSpeakerDetector:
+    return LiveSpeakerDetector(
+        embedder_factory=lambda: embedder, library_loader=lambda: library, **kw
+    )
+
+
+def wait_for(predicate, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.005)
+
+
+def detects(path) -> list[dict]:
+    return [op for op in read_ops(path)[0] if op["op"] == "detect"]
+
+
+def run(det, path, items, expected_embeddings, expected_ops=None):
+    det.begin(path)
+    for entry_id, pcm in items:
+        assert det.submit(entry_id, "mic", pcm, RATE)
+    wait_for(lambda: det.embeddings >= expected_embeddings)
+    want = expected_embeddings if expected_ops is None else expected_ops
+    wait_for(lambda: len(detects(path)) >= want)
+
+
+def library_with(tmp_path, name: str, vector: np.ndarray) -> SpeakerLibrary:
+    path = tmp_path / "known_speakers.json"
+    lib = SpeakerLibrary.load(path)
+    meta = SampleMeta(
+        "2026-01-01_00-00-00", "2026-01-01", 10.0, None, lib.embedding_model
+    )
+    assert lib.admit(name, vector, meta).ok
+    lib.save()
+    return SpeakerLibrary.load(path)
+
+
+def test_orthogonal_embeddings_yield_two_clusters(tmp_path):
+    det = detector(FakeEmbedder([unit(0), unit(1), unit(0)]))
+    run(
+        det,
+        tmp_path,
+        [("line_1", tone(2)), ("line_2", tone(2)), ("line_3", tone(2))],
+        3,
+    )
+    det.end()
+    ops = detects(tmp_path)
+    ids = [op["speaker_id"] for op in ops]
+    assert ids[0] != ids[1] and ids[2] == ids[0]
+    assert all(i.startswith("ls:") and "SPEAKER_" not in i for i in ids)
+    assert ops[2]["confidence"] == pytest.approx(1.0)
+    assert all("name" not in op for op in ops)
+
+
+def test_high_tier_library_match_names_the_speaker(tmp_path):
+    lib = library_with(tmp_path, "Alice", unit(3))
+    det = detector(FakeEmbedder([unit(3)]), library=lib)
+    run(det, tmp_path, [("line_1", tone(2))], 1)
+    det.end()
+    (op,) = detects(tmp_path)
+    assert op["name"] == "Alice"
+
+
+def test_schema_two_library_yields_no_name(tmp_path):
+    library_with(tmp_path, "Alice", unit(3))
+    migrate_library(tmp_path / "known_speakers.json")
+    lib = SpeakerLibrary.load(tmp_path / "known_speakers.json")
+    assert lib.schema_version == 2 and lib.embedding_model == EMBEDDING_MODEL_ID
+    det = detector(FakeEmbedder([unit(3)]), library=lib)
+    run(det, tmp_path, [("line_1", tone(2))], 1)
+    det.end()
+    (op,) = detects(tmp_path)
+    assert "name" not in op
+
+
+def test_below_change_threshold_detect_leaves_human_correction(tmp_path):
+    det = detector(FakeEmbedder([unit(0), unit(1), unit(1)]))
+    run(det, tmp_path, [("line_1", tone(2))], 1)
+    append_op(
+        tmp_path,
+        {"op": "assign", "entry_id": "line_1", "speaker_id": "ls:9", "scope": "turn"},
+    )
+    assert det.submit("line_2", "mic", tone(2), RATE)  # new voice: below bar
+    wait_for(lambda: det.embeddings == 2)
+    assert det.submit("line_3", "mic", tone(2), RATE)  # same voice again: 1.0
+    wait_for(lambda: len(detects(tmp_path)) == 2)
+    det.end()
+    ops = read_ops(tmp_path)[0]
+    assert [op["entry_id"] for op in detects(tmp_path)] == ["line_1", "line_3"]
+    entries = [("line_1", "mic"), ("line_2", "mic"), ("line_3", "mic")]
+    state = fold(ops, entries)
+    assert state.assignments["line_2"] == "ls:9"  # human correction unchanged
+    assert state.assignments["line_3"] != "ls:9"  # confident detect may move
+
+
+def test_under_one_second_of_speech_yields_no_embedding(tmp_path):
+    embedder = FakeEmbedder([unit(0)])
+    det = detector(embedder)
+    short = np.concatenate([tone(0.8), np.zeros(RATE * 2, np.float32)])
+    run(det, tmp_path, [("line_1", short), ("line_2", tone(2))], 1)
+    det.end()
+    assert embedder.windows == [2 * RATE]
+    assert [op["entry_id"] for op in detects(tmp_path)] == ["line_2"]
+
+
+def test_window_is_the_loudest_region(tmp_path):
+    pcm = np.concatenate([tone(5, 0.05), tone(6, 0.5), tone(5, 0.05)])
+    window = select_speech_window(pcm, RATE)
+    assert len(window) == 6 * RATE
+    assert float(np.abs(window).max()) == pytest.approx(0.5, abs=1e-3)
+    assert select_speech_window(np.zeros(RATE * 3, np.float32), RATE) is None
+
+
+def test_full_queue_counts_drops_without_blocking(tmp_path):
+    gate = threading.Event()
+    det = detector(FakeEmbedder([unit(0)] * 8, gate), queue_size=4)
+    det.begin(tmp_path)
+    assert det.submit("line_0", "mic", tone(2), RATE)
+    wait_for(lambda: det._session.jobs.empty())  # worker holds job 0 at the gate
+    started = time.monotonic()
+    results = [det.submit(f"line_{i}", "mic", tone(2), RATE) for i in range(1, 7)]
+    assert time.monotonic() - started < 0.5
+    assert results == [True] * 4 + [False] * 2
+    assert det.dropped == 2
+    gate.set()
+    det.end()
+
+
+def bound_binder(tmp_path, det):
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    binder = LiveSessionBinder(runtime.live_publisher, detector=det)
+    session = Session(base_dir=tmp_path)
+    rid = session.session_dir.name
+    binder.begin(rid, rid, session)
+    return binder, session
+
+
+def persist_turn(binder, session, text, elapsed, pcm):
+    event = {
+        "type": "transcript",
+        "elapsed": elapsed,
+        "timestamp": "2026-10-02T01:02:03",
+        "text": text,
+        "source": "mic",
+    }
+    assert session.append_event(event)
+    return binder(BatchTurn("mic", text, elapsed, None, pcm, RATE))
+
+
+def test_crashing_embedder_keeps_every_line_and_notices_once(tmp_path):
+    class Crashing(FakeEmbedder):
+        def embed(self, pcm, sample_rate):
+            raise RuntimeError("child died")
+
+    notices: list[str] = []
+    embedder = Crashing([])
+    det = detector(embedder, on_notice=notices.append)
+    binder, session = bound_binder(tmp_path, det)
+    for i in range(3):
+        persist_turn(binder, session, f"turn {i}", i, tone(2))
+    wait_for(lambda: notices)
+    persist_turn(binder, session, "turn 3", 3, tone(2))  # after the failure
+    session.force_flush()
+    _, entries = load_source_entries(session.session_dir)
+    assert [e.text for e in entries if e.entry_type == "transcript"] == [
+        "turn 0",
+        "turn 1",
+        "turn 2",
+        "turn 3",
+    ]
+    binder.end()  # must not raise
+    det.end()
+    assert notices == [NOTICE] and embedder.closed
+    assert detects(session.session_dir) == []
+    session.finalize()
+
+
+def test_detect_entry_id_is_the_document_entry_id(tmp_path):
+    snapshots: list[int] = []
+    det = detector(FakeEmbedder([unit(0)]), on_snapshot=lambda: snapshots.append(1))
+    binder, session = bound_binder(tmp_path, det)
+    persist_turn(binder, session, "hello", 1, tone(2))
+    wait_for(lambda: len(detects(session.session_dir)) == 1)
+    session.force_flush()
+    _, entries = load_source_entries(session.session_dir)
+    (transcript,) = [e for e in entries if e.entry_type == "transcript"]
+    assert detects(session.session_dir)[0]["entry_id"] == transcript.entry_id
+    assert snapshots == [1]
+    binder.end()
+    session.finalize()
+
+
+def test_state_resets_between_sessions(tmp_path):
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    det = detector(FakeEmbedder([unit(0), unit(0)]))
+    run(det, first, [("line_1", tone(2))], 1)
+    det.end()
+    assert det._session is None
+    run(det, second, [("line_1", tone(2))], 2, expected_ops=1)
+    det.end()
+    (op,) = detects(second)
+    assert op["speaker_id"] == "ls:1"
+    assert op["confidence"] < 0.7  # new cluster, not a match to the old session
+
+
+def test_flag_off_builds_nothing():
+    assert detector_for_runtime(object(), Config(LIVE_SPEAKER_DETECTION=False)) is None
+    det = detector_for_runtime(object(), Config())
+    assert isinstance(det, LiveSpeakerDetector) and det._embedder is None
+
+
+def _cached_model() -> bool:
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        return isinstance(
+            try_to_load_from_cache(EMBEDDING_MODEL_ID, "pytorch_model.bin"), str
+        )
+    except Exception:
+        return False
+
+
+def _say(tmp_path, voice: str, text: str) -> np.ndarray:
+    aiff, wav = tmp_path / f"{voice}.aiff", tmp_path / f"{voice}.wav"
+    subprocess.run(["say", "-v", voice, "-o", str(aiff), text], check=True)
+    subprocess.run(
+        ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", str(aiff), str(wav)],
+        check=True,
+    )
+    with wave.open(str(wav)) as handle:
+        raw = handle.readframes(handle.getnframes())
+    return np.frombuffer(raw, np.int16).astype(np.float32) / 32767.0
+
+
+@pytest.mark.skipif(
+    not os.environ.get("SCARECROW_HOST_TESTS")
+    or not _cached_model()
+    or not (shutil.which("say") and shutil.which("afconvert")),
+    reason="host-only: needs SCARECROW_HOST_TESTS, the cached model, and say",
+)
+def test_host_real_pcm_embeds_with_cached_model(tmp_path):
+    text = "The quick brown fox jumps over the lazy dog near the river bank."
+    a, b = _say(tmp_path, "Samantha", text), _say(tmp_path, "Daniel", text)
+    a2 = _say(tmp_path, "Samantha", "Please call Stella and ask her to bring things.")
+    embedder = ProcessEmbedder()
+    try:
+        vectors = [
+            embedder.embed(select_speech_window(x, RATE), RATE) for x in (a, a2, b)
+        ]
+    finally:
+        started = time.monotonic()
+        embedder.close()
+        assert time.monotonic() - started < 3.0
+    units = [v / np.linalg.norm(v) for v in vectors]
+    same, cross = float(units[0] @ units[1]), float(units[0] @ units[2])
+    print(f"same-voice cosine={same:.3f} cross-voice cosine={cross:.3f}")
+    assert all(v.shape == (256,) and np.isfinite(v).all() for v in vectors)
+    assert same > cross
+
+
+def test_session_dir_renamed_at_stop_is_quiet(tmp_path):
+    notices: list[str] = []
+    gone = tmp_path / "renamed-away"
+    det = detector(FakeEmbedder([unit(0)]), on_notice=notices.append)
+    det.begin(gone)  # the directory no longer exists at the old path
+    assert det.submit("line_1", "mic", tone(2), RATE)
+    wait_for(lambda: det.embeddings == 1)
+    time.sleep(0.05)  # let the worker reach the journal append
+    det.end()
+    assert notices == [] and not gone.exists()
+
+
+def test_runtime_factory_hooks_emit_snapshot_and_notice(tmp_path):
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    assert callable(getattr(runtime, "handle_live_speaker_op", None))
+
+    class FakeRuntime:
+        def __init__(self):
+            self.calls = []
+
+        def handle_live_speaker_op(self, payload):
+            self.calls.append(payload)
+
+        def emit_status(self, message, **kw):
+            self.calls.append((message, kw))
+
+    fake = FakeRuntime()
+    det = detector_for_runtime(fake, Config())
+    det._on_snapshot()
+    det._on_notice(NOTICE)
+    assert fake.calls == [{"op": "snapshot"}, (NOTICE, {"warning": True})]

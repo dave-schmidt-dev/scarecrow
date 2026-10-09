@@ -215,6 +215,7 @@ TEST_FILES=(
   tests/test_native_import.py
   tests/test_recording_document.py
   tests/test_recording_voice_assignments.py
+  tests/test_live_speaker_publication.py
   tests/test_speaker_assignment_consumers.py
   tests/test_legacy_speaker_membership.py
   tests/test_recording_projection_parity.py
@@ -407,6 +408,7 @@ TEST_FILES=(
   tests/test_service_summarizer.py
   tests/test_service_job_snapshots.py
   tests/test_live_speaker_labels.py
+  tests/test_live_speaker_detection.py
   tests/test_native_runtime_live_speakers.py
 )
 

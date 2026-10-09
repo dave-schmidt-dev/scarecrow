@@ -395,6 +395,20 @@ class Config:
     DIARIZATION_MODEL: str = "pyannote/speaker-diarization-3.1"
     DIARIZATION_DEVICE: str = "mps"  # MPS default; CPU fallback on failure
 
+    # Live speaker detection while recording (scarecrow/live_speaker_detection).
+    # Cluster bar = speaker library DEFAULT_T_LOW (0.55): the library's floor for
+    # "plausibly the same voice". Change bar = DEFAULT_T_HIGH (0.70): the same
+    # confidence the library needs to auto-name, required before a detection may
+    # contradict a human correction or move a cluster centroid.
+    LIVE_SPEAKER_DETECTION: bool = field(
+        default_factory=lambda: (
+            os.environ.get("SCARECROW_LIVE_SPEAKER_DETECTION", "true").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
+    )
+    LIVE_SPEAKER_CLUSTER_THRESHOLD: float = 0.55
+    LIVE_SPEAKER_CHANGE_THRESHOLD: float = 0.70
+
     # PDF report generation on session end (Task 5)
     PDF_REPORT_ENABLED: bool = field(
         default_factory=lambda: _parse_pdf_report_enabled(

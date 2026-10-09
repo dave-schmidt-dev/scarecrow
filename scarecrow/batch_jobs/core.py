@@ -35,7 +35,7 @@ from .state import (
     log,
 )
 from .terminal import _TerminalMixin
-from .turn_clock import freeze_job_spans
+from .turn_clock import detection_pcm, freeze_job_spans
 
 
 class _BatchCoordinatorCore(
@@ -348,6 +348,7 @@ class _BatchCoordinatorCore(
         self._result_token.value = token
         self._result_token.spans = spans
         self._result_token.job_token = job_token
+        self._result_token.pcm = detection_pcm(audio, self._sample_rate())
         try:
             queue_wait = max(0.0, self._monotonic() - queued_at)
             if queue_wait >= _SLOW_STT_QUEUE:
@@ -363,6 +364,7 @@ class _BatchCoordinatorCore(
             self._result_token.value = None
             self._result_token.spans = None
             self._result_token.job_token = None
+            self._result_token.pcm = None
             if is_probe:
                 self._settle_breaker_probe()
 
