@@ -671,6 +671,17 @@ def test_live_summary_snapshot_reemits_sidecar(tmp_path: Path) -> None:
         assert len(emitted) == 1
         assert emitted[0].payload["sections"]["overview"] == "hello"
         assert emitted[0].payload["session_id"] == str(directory)
+        other = tmp_path / "other"
+        other.mkdir()
+        (other / "live_summary.json").write_text(json.dumps(document), encoding="utf-8")
+        foreign = coordinator.dispatch(
+            RuntimeCommand(
+                name=CommandName.LIVE_SUMMARY_SNAPSHOT,
+                request_id="req-foreign",
+                payload={"session_id": str(other)},
+            )
+        )
+        assert foreign.ok is False
         (directory / "live_summary.json").unlink()
         response = coordinator.dispatch(command)
         assert response.payload == {"ok": True, "revision": 0}

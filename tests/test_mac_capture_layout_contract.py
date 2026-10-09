@@ -775,3 +775,23 @@ def test_speaker_popover_file_and_identifiers() -> None:
     src = p.read_text(encoding="utf-8")
     for k in ("rename", "merge", "splitTurn", "splitFollowing", "undo"):
         assert f"scarecrow.speakerPopover.{k}" in src
+
+
+def test_live_summary_panel_is_capture_only_and_identified() -> None:
+    """The live summary rides the Capture destination path and nowhere else."""
+    source = mac_source()
+    assert "case .capture: captureDestination" in source
+    assert source.count("captureDestination") == 2
+    destination = source[source.index("    var captureDestination: some View") :]
+    destination = destination[: destination.index("    var captureUtilityStrip")]
+    assert "liveSummaryTrailingColumn" in destination
+    assert source.count("liveSummaryTrailingColumn") == 2
+    views = Path(__file__).resolve().parents[1] / "native" / "ScarecrowMac" / "Views"
+    panel = (views / "ScarecrowLiveSummaryPanel.swift").read_text(encoding="utf-8")
+    assert "ScarecrowLiveSummaryPanel(" in panel
+    assert "NSCursor.resizeLeftRight" in panel
+    assert "scarecrow.liveSummary.panel" in panel
+    assert "scarecrow.liveSummary.toggle" in panel
+    assert "scarecrow.liveSummary.section.\\(key)" in panel
+    assert '"live_summary_snapshot"' in source
+    assert source.count('@AppStorage("ScarecrowMacLiveSummary') == 2

@@ -27,8 +27,8 @@ def handle_live_summary_snapshot(
 
     Args:
         coordinator: The active RuntimeCoordinator or CommandRouter instance.
-        payload: Command payload; an optional ``session_id`` names a session,
-            otherwise the active capture session is used.
+        payload: Command payload; an optional ``session_id`` must name the
+            active capture session, which is used when it is omitted.
 
     Returns:
         ``{ok: True, revision: <int>}``. An absent sidecar returns revision 0
@@ -43,13 +43,20 @@ def handle_live_summary_snapshot(
         raw = payload.get("session_id")
         if isinstance(raw, str) and raw.strip():
             session_id = raw.strip()
-    if not session_id:
-        session_id = str(coordinator._capture_session_id() or "")
-    if not session_id:
+    active = str(coordinator._capture_session_id() or "")
+    if not active:
         raise RuntimeCommandError(
             RuntimeErrorCode.INVALID_STATE,
             "no active capture session for live summary snapshot",
         )
+    # Only the live session's sidecar is served; a caller-named path must not
+    # turn the snapshot into a read of an arbitrary directory.
+    if session_id and session_id != active:
+        raise RuntimeCommandError(
+            RuntimeErrorCode.INVALID_STATE,
+            "live summary snapshot names a session that is not live",
+        )
+    session_id = active
     path = Path(session_id) / SIDECAR_FILENAME
     if not path.exists():
         return {"ok": True, "revision": 0}

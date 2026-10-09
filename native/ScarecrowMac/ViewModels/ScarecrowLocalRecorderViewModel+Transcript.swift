@@ -112,6 +112,8 @@ extension ScarecrowLocalRecorderViewModel {
         requestedAnnotationEpoch = nil
         appliedAnnotationRevision = 0
         annotationSessionID = nil
+        liveSummary = nil
+        liveSummarySnapshotRequestedSession = nil
         pendingAutomaticAnnotationEpoch = nil
         pendingAutomaticInputEpoch = nil
         requestedAutomaticAnnotationEpoch = nil
@@ -143,10 +145,15 @@ extension ScarecrowLocalRecorderViewModel {
         if let live = event.liveUpdate {
             applyLive(live)
             requestSpeakerSnapshot(force: live.kind == .resync)
+            requestLiveSummarySnapshot(force: live.kind == .resync)
             return
         }
         if let liveSpeakers = event.liveSpeakers {
             applyLiveSpeakers(liveSpeakers)
+            return
+        }
+        if let liveSummary = event.liveSummary {
+            applyLiveSummary(liveSummary)
             return
         }
         if consumeCaptureReply(event) { return }
@@ -188,6 +195,10 @@ extension ScarecrowLocalRecorderViewModel {
                 applyAnnotationSnapshot(event)
             }
         } else if let live = event.annotationSessionID, !live.isEmpty {
+            if annotationSessionID != live {
+                liveSummary = nil
+                liveSummarySnapshotRequestedSession = nil
+            }
             annotationSessionID = live
         }
         if runtimeState == .recording && previousState != .recording {

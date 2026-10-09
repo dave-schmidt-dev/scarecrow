@@ -120,6 +120,7 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let captureSnapshot: ScarecrowCaptureSnapshot?
     public let liveUpdate: ScarecrowLiveUpdate?
     public let liveSpeakers: ScarecrowLiveSpeakers?
+    public let liveSummary: ScarecrowLiveSummary?
     public let recoveryKind: String?
     public let recoveryCount: Int?
 
@@ -155,11 +156,13 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         captureSnapshot: ScarecrowCaptureSnapshot? = nil,
         liveUpdate: ScarecrowLiveUpdate? = nil,
         liveSpeakers: ScarecrowLiveSpeakers? = nil,
+        liveSummary: ScarecrowLiveSummary? = nil,
         recoveryKind: String? = nil,
         recoveryCount: Int? = nil
     ) {
         self.liveUpdate = liveUpdate
         self.liveSpeakers = liveSpeakers
+        self.liveSummary = liveSummary
         self.name = name
         self.state = state
         self.text = text

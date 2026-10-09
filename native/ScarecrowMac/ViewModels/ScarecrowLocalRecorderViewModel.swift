@@ -159,10 +159,14 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     var liveResyncRequestLog: [String] = []
     /// Latest live speaker journal snapshot for the active session.
     @Published public internal(set) var liveSpeakers: ScarecrowLiveSpeakers?
+    /// Latest live summary revision for the active session.
+    @Published public internal(set) var liveSummary: ScarecrowLiveSummary?
     /// Op id of the last human speaker edit; the target of Undo.
     @Published public internal(set) var lastHumanOpID: String?
     /// Session whose snapshot was already requested, so a failing request is not repeated per delta.
     var speakerSnapshotRequestedSession: String?
+    /// Session whose summary snapshot was already requested, so a failing request is not repeated per delta.
+    var liveSummarySnapshotRequestedSession: String?
 
     let bridge: any ScarecrowBridgeServing
     let microphonePermission: any ScarecrowMacMicrophonePermissionProviding

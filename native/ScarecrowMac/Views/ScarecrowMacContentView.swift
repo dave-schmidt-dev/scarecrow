@@ -79,6 +79,12 @@ public struct ScarecrowMacContentView: View {
     /// The last width that showed labels, restored when the toggle leaves the rail.
     @AppStorage("ScarecrowMacSidebarLabeledWidth")
     var labeledSidebarWidth: Double = Double(ScarecrowMacContentView.sidebarWidth)
+    /// The live summary's persisted width and collapsed choice. Both are
+    /// resolved against the room Capture has left on every draw.
+    @AppStorage("ScarecrowMacLiveSummaryWidth")
+    var storedLiveSummaryWidth: Double = 320
+    @AppStorage("ScarecrowMacLiveSummaryCollapsed")
+    var isLiveSummaryCollapsed = false
     @State var sidebarDragStartWidth: CGFloat?
     /// The live width while a drag is in flight. A drag must not read the
     /// snapped width: `resolvedSidebarWidth(stored:)` collapses to the rail the
@@ -114,11 +120,36 @@ public struct ScarecrowMacContentView: View {
             : ScarecrowMacContentView.trafficLightInset + 30
     }
 
-    /// The capture controls use the width left after the optional sidebar.
+    /// The live summary's drawn width, after the persisted width, the
+    /// collapsed choice and Capture's floor are all applied.
+    var effectiveLiveSummaryWidth: CGFloat {
+        Self.liveSummaryPanelWidth(
+            windowWidth: captureContentWidth,
+            sidebarWidth: resolvedSidebarWidth + 1,
+            stored: CGFloat(storedLiveSummaryWidth),
+            collapsed: isLiveSummaryCollapsed)
+    }
+
+    /// True when the summary shows its rail: explicitly collapsed, or when no
+    /// room remains for even its minimum width.
+    var isLiveSummaryRail: Bool {
+        isLiveSummaryCollapsed || effectiveLiveSummaryWidth <= Self.liveSummaryRailWidth
+    }
+
+    /// The widest the summary may be dragged while it is expanded.
+    var liveSummaryMaximumAvailableWidth: CGFloat {
+        Self.liveSummaryPanelMaximumWidth(
+            windowWidth: captureContentWidth,
+            sidebarWidth: resolvedSidebarWidth + 1)
+    }
+
+    /// The capture controls use the width left after the sidebar and the
+    /// live summary; other destinations never reserve the panel.
     var captureLayout: CaptureLayout {
         Self.captureLayout(
             windowWidth: captureContentWidth,
-            sidebarWidth: resolvedSidebarWidth + 1)
+            sidebarWidth: resolvedSidebarWidth + 1,
+            panelWidth: (selection ?? .capture) == .capture ? effectiveLiveSummaryWidth : 0)
     }
 
     public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
@@ -174,7 +205,7 @@ public struct ScarecrowMacContentView: View {
 
                     Group {
                         switch selection ?? .capture {
-                        case .capture: captureScreen
+                        case .capture: captureDestination
                         case .recordings: recordingsScreen
                         case .inputs: settingsScreen
                         case .connections: settingsScreen

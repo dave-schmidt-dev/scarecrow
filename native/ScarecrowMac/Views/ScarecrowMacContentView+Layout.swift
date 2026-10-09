@@ -149,6 +149,15 @@ extension ScarecrowMacContentView {
         .accessibilityIdentifier(destination.pageIdentifier)
     }
 
+    /// Capture keeps the live summary on its trailing edge; other destinations
+    /// never compose it.
+    var captureDestination: some View {
+        HStack(spacing: 0) {
+            captureScreen
+            liveSummaryTrailingColumn
+        }
+    }
+
     var captureUtilityStrip: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: ScarecrowDesign.Spacing.s) {
@@ -280,15 +289,76 @@ extension ScarecrowMacContentView {
 
     static let horizontalCaptureControlsMinimumWidth: CGFloat = 840
 
+    /// One annotation category button's minimum width; the strip cannot lay
+    /// out below five of these plus the gaps between them.
+    static let captureAnnotationButtonMinimumWidth: CGFloat = 64
+
+    /// Capture's floor, derived from the annotation strip's fixed geometry:
+    /// five 64pt category buttons plus the 8pt gaps between them. The live
+    /// summary yields to its rail rather than pushing the strip below this.
+    static let captureMinimumWidth: CGFloat =
+        CGFloat(ScarecrowMacAnnotationCategory.allCases.count)
+            * captureAnnotationButtonMinimumWidth
+            + CGFloat(ScarecrowMacAnnotationCategory.allCases.count - 1)
+            * CGFloat(ScarecrowDesign.Spacing.s)
+
+    /// The rail the summary collapses to when hidden or out of room.
+    static let liveSummaryRailWidth: CGFloat = 28
+    /// The draggable divider between the workspace and the summary.
+    static let liveSummaryHandleWidth: CGFloat = 8
+    static let liveSummaryMinimumWidth: CGFloat = 260
+    static let liveSummaryMaximumWidth: CGFloat = 520
+    static let liveSummaryDefaultWidth: CGFloat = 320
+
     public static func captureLayout(
         windowWidth: CGFloat,
         sidebarWidth: CGFloat
     ) -> CaptureLayout {
+        captureLayout(windowWidth: windowWidth, sidebarWidth: sidebarWidth, panelWidth: 0)
+    }
+
+    public static func captureLayout(
+        windowWidth: CGFloat,
+        sidebarWidth: CGFloat,
+        panelWidth: CGFloat
+    ) -> CaptureLayout {
         let workspaceWidth = max(0, windowWidth - sidebarWidth)
-        return CaptureLayout(
+        return captureLayout(workspaceWidth: max(0, workspaceWidth - panelWidth))
+    }
+
+    private static func captureLayout(workspaceWidth: CGFloat) -> CaptureLayout {
+        CaptureLayout(
             controlsComposition: workspaceWidth < horizontalCaptureControlsMinimumWidth
                 ? .stacked
                 : .horizontal)
+    }
+
+    /// Resolves the persisted summary width against the room Capture can
+    /// spare. The summary shows its rail when collapsed or when even the
+    /// minimum width would push the workspace below `captureMinimumWidth`.
+    public static func liveSummaryPanelWidth(
+        windowWidth: CGFloat,
+        sidebarWidth: CGFloat,
+        stored: CGFloat,
+        collapsed: Bool
+    ) -> CGFloat {
+        guard !collapsed else { return liveSummaryRailWidth }
+        let available = liveSummaryAvailableWidth(windowWidth: windowWidth, sidebarWidth: sidebarWidth)
+        guard available >= liveSummaryMinimumWidth else { return liveSummaryRailWidth }
+        return min(max(stored, liveSummaryMinimumWidth), min(liveSummaryMaximumWidth, available))
+    }
+
+    /// The widest the summary may be dragged while expanded. The rail is the
+    /// only presentation when no room remains.
+    static func liveSummaryPanelMaximumWidth(windowWidth: CGFloat, sidebarWidth: CGFloat) -> CGFloat {
+        let available = liveSummaryAvailableWidth(windowWidth: windowWidth, sidebarWidth: sidebarWidth)
+        return min(liveSummaryMaximumWidth, max(liveSummaryMinimumWidth, available))
+    }
+
+    /// Workspace left for the summary after the sidebar divider, its own drag
+    /// handle and Capture's floor are accounted for.
+    private static func liveSummaryAvailableWidth(windowWidth: CGFloat, sidebarWidth: CGFloat) -> CGFloat {
+        windowWidth - sidebarWidth - 1 - liveSummaryHandleWidth - captureMinimumWidth
     }
 
     /// Use the host's width proposal as the sole composition input. Child
