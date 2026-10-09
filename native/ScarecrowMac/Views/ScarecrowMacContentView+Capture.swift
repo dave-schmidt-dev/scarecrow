@@ -173,6 +173,16 @@ extension ScarecrowMacContentView {
                 .accessibilityIdentifier(destination.navigationIdentifier)
             }
             Spacer(minLength: 0)
+            Text(Self.versionLabel(info: Bundle.main.infoDictionary))
+                .scarecrowFont(.caption)
+                .foregroundStyle(Color.scarecrowTextSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(maxWidth: .infinity, alignment: showsSidebarLabels ? .leading : .center)
+                .padding(.horizontal, showsSidebarLabels ? 12 : 0)
+                .textSelection(.enabled)
+                .accessibilityLabel("Version \(Self.versionLabel(info: Bundle.main.infoDictionary))")
+                .accessibilityIdentifier("scarecrow.sidebar.version")
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 12)

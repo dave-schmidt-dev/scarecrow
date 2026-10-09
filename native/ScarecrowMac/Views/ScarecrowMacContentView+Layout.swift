@@ -311,6 +311,13 @@ extension ScarecrowMacContentView {
         return min(max(lastLabeled, sidebarLabelThreshold), sidebarMaxWidth)
     }
 
+    /// "0.4.1 (7)" from a bundle's Info.plist, so a walkthrough names the build under test.
+    static func versionLabel(info: [String: Any]?) -> String {
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        guard let build = info?["CFBundleVersion"] as? String, !build.isEmpty else { return version }
+        return "\(version) (\(build))"
+    }
+
     /// Width of the transcript's time column. Sized for "H:MM:SS" in the
     /// monospaced caption face, which is the widest label it ever holds.
     static let transcriptTimeColumnWidth: CGFloat = 62

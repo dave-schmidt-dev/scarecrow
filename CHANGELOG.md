@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- Mac 0.4.1: The sidebar shows the app version and build number.
 - Mac 0.4.0: Capture shows a speaker-first live transcript, one row per turn. Click a speaker chip to rename that speaker, merge it into another, split this turn or this and following turns to a new speaker, or undo the last edit. Edits are journaled per recording and survive an app restart.
 - Mac 0.4.0: Live speaker detection is on by default. New voices appear as "Speaker 1, 2, 3"; a voice that matches your trained library at the high tier is named automatically, and your edits always win. Set `SCARECROW_LIVE_SPEAKER_DETECTION=0` to turn it off.
 - Mac 0.4.0: When post-processing releases a recording, speaker names you set live are saved to the recording, so Recordings show them. Unnamed and library-only speakers are left to post-stop diarization.
@@ -49,6 +50,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   still required before purge.
 
 ### Fixed
+- Mac 0.4.1: Renaming a live speaker now saves. The rename and snapshot requests were rejected because the Mac's request envelope leaked into the speaker change. Enter or Save saves, the typed name survives new lines, and a failed save stays open with the error.
+- Mac 0.4.1: The live transcript stays where you scroll until you return to the bottom or use the jump-to-latest arrow.
+- Mac 0.4.1: Recording details open in a popover that closes on save; save confirmations clear after 6 seconds; the sidebar button switches between icons and labels instead of hiding the sidebar.
 - Mac 0.4.0: Mac test runs no longer read the installed app's Nearby pairing Keychain item, which hung headless tests and raised a Keychain prompt.
 - Mac 0.3.3: The Name editor saves on Enter, closes after saving, has no New button, and the name appears in the Capture header; the duplicate [NAME] transcript line is gone; the empty app include/exclude picker is replaced by "App filtering isn't available yet. Scarecrow records all system audio."
 - Mac 0.3.3: Stop and summarize no longer fails with repeated "machine projection exceeds byte budget" errors on longer recordings; system-audio span envelopes are coalesced, the live projection update is atomic and bounded, and live-mirror failures are logged once instead of blocking finalization and rename.
