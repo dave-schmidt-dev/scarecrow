@@ -44,7 +44,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// Admission is pending before the runtime can publish Processing.
     @Published public internal(set) var isCheckingLegacyRecording = false
     @Published public internal(set) var pipelineFinishedRevision = 0
-    @Published public internal(set) var annotationNotice: String?
+    @Published public internal(set) var annotationNotice: String? {
+        didSet { annotationNoticeClearTask?.cancel() }
+    }
+    /// How long a success notice stays before clearing itself. Injectable for tests.
+    var annotationNoticeClearDelay: Duration = .seconds(6)
+    var annotationNoticeClearTask: Task<Void, Never>?
     @Published public internal(set) var annotationNoticeIsError = false
     @Published public internal(set) var isAnnotationMutationInFlight = false
     @Published public internal(set) var annotationMutationLabel: String?

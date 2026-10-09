@@ -74,8 +74,7 @@ extension ScarecrowLocalRecorderViewModel {
                 if category == .name {
                     sessionName = payloadValue
                 }
-                annotationNoticeIsError = false
-                annotationNotice = "\(category.title) saved."
+                showAnnotationSuccessNotice("\(category.title) saved.")
                 onSuccess(annotation)
             } catch {
                 if requestEpoch == annotationEpoch {
@@ -84,6 +83,19 @@ extension ScarecrowLocalRecorderViewModel {
                 }
                 record(error)
             }
+        }
+    }
+
+    /// Shows a success notice and clears it after `annotationNoticeClearDelay`.
+    /// Any later notice assignment (including `nil`) cancels the pending clear.
+    func showAnnotationSuccessNotice(_ text: String) {
+        annotationNoticeIsError = false
+        annotationNotice = text
+        let delay = annotationNoticeClearDelay
+        annotationNoticeClearTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.annotationNotice = nil
         }
     }
 
@@ -126,8 +138,7 @@ extension ScarecrowLocalRecorderViewModel {
                 if annotation.command == "name" {
                     sessionName = value
                 }
-                annotationNoticeIsError = false
-                annotationNotice = "\(annotation.categoryTitle) updated."
+                showAnnotationSuccessNotice("\(annotation.categoryTitle) updated.")
                 onSuccess(updated)
             } catch {
                 if requestEpoch == annotationEpoch {
@@ -158,8 +169,7 @@ extension ScarecrowLocalRecorderViewModel {
                 if annotation.command == "name" {
                     sessionName = ""
                 }
-                annotationNoticeIsError = false
-                annotationNotice = "\(annotation.categoryTitle) deleted."
+                showAnnotationSuccessNotice("\(annotation.categoryTitle) deleted.")
                 onSuccess()
             } catch {
                 annotationNoticeIsError = true
