@@ -95,14 +95,16 @@ extension ScarecrowMacContentView {
                         liveTranscriptViewportHeight = height
                     }
                     .onChange(of: liveTranscriptBottomSentinelFrame) { _, frame in
-                        // The sentinel is a 1pt marker just past the last row. Its
-                        // top edge lands inside the viewport only when the owner
-                        // is at (or very near) the live edge.
-                        guard Self.shouldApplyTranscriptFollowSentinel(
-                            viewportHeight: liveTranscriptViewportHeight,
-                            programmaticScrollUntil: liveTranscriptProgrammaticScrollUntil,
-                            now: Date()) else { return }
-                        model.setIsFollowingTranscript(frame.minY < liveTranscriptViewportHeight + 24)
+                        updateTranscriptFollow(sentinelMinY: frame.minY)
+                    }
+                    .onReceive(NotificationCenter.default.publisher(
+                        for: NSScrollView.willStartLiveScrollNotification)) { _ in
+                        liveTranscriptUserIsScrolling = true
+                    }
+                    .onReceive(NotificationCenter.default.publisher(
+                        for: NSScrollView.didEndLiveScrollNotification)) { _ in
+                        liveTranscriptUserIsScrolling = false
+                        updateTranscriptFollow(sentinelMinY: liveTranscriptBottomSentinelFrame.minY)
                     }
                     .onChange(of: model.transcriptAppendRevision) { _, newRevision in
                         model.recordTranscriptAppendRevisionObserved(
@@ -161,10 +163,6 @@ extension ScarecrowMacContentView {
                                 .buttonStyle(.plain)
                                 .accessibilityIdentifier("scarecrow.mac.liveTranscript.jumpToLatest")
                             }
-                            if let category = annotationPane.selectedCategory {
-                                inlineAnnotationEditor(category)
-                                    .id("scarecrow.mac.inlineAnnotationEditor")
-                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .trailing)
                     }
@@ -175,8 +173,15 @@ extension ScarecrowMacContentView {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func updateTranscriptFollow(sentinelMinY: CGFloat) {
+        model.setIsFollowingTranscript(ScarecrowTranscriptFollow.next(
+            isFollowing: model.isFollowingTranscript,
+            atBottom: ScarecrowTranscriptFollow.isAtBottom(
+                sentinelMinY: sentinelMinY, viewportHeight: liveTranscriptViewportHeight),
+            userIsScrolling: liveTranscriptUserIsScrolling))
+    }
+
     private func scrollTranscriptToLatest(_ proxy: ScrollViewProxy) {
-        liveTranscriptProgrammaticScrollUntil = Date().addingTimeInterval(0.5)
         proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
     }
 
