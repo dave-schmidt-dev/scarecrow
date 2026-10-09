@@ -279,6 +279,9 @@ class TeardownMixin:
         self, session, batch, mic, system, elapsed: int, deadline=None
     ) -> object:
         """Commit session completion only after sources and batch prove closure."""
+        # Kill the live summary child before finalizing/renaming and before any
+        # post-processing begins; end() never writes summary.md.
+        self._end_live_summary()
         self._teardown_sources(deadline, retire=False)
         self._terminate_batch(batch, mic, system, deadline, flush=True)
         if self._transcriber is not None:

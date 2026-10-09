@@ -51,6 +51,32 @@ def _parse_summarizer_backend(value: str) -> str:
     return normalized
 
 
+def _default_summarizer_gguf_path() -> Path:
+    """The post-stop summarizer's default repaired Gemma 4 26B on disk.
+
+    Mirrors ``summarizer._resolve_standard_gguf`` (root overridable via
+    ``LOCAL_MODELS_DIR``) without requiring the file to exist yet; the live
+    summary child reports a clear status when the GGUF is absent.
+    """
+    models_root = Path(
+        os.path.expanduser(
+            os.environ.get("LOCAL_MODELS_DIR") or str(Path.home() / "models")
+        )
+    )
+    filename = os.environ.get(
+        "SCARECROW_SUMMARIZER_GGUF_STD_FILENAME",
+        "gemma-4-26B_q4_0-it-2026-07-15-repaired.gguf",
+    )
+    return models_root / "gemma-4-repaired" / filename
+
+
+def _parse_live_summary_gguf(value: str | None) -> Path:
+    """Resolve SCARECROW_LIVE_SUMMARY_GGUF, defaulting to the summarizer GGUF."""
+    if not value:
+        return _default_summarizer_gguf_path()
+    return Path(value).expanduser()
+
+
 def _parse_service_endpoint(value: str | None) -> str | None:
     """Validate an optional literal-loopback service origin (unset: adapter default)."""
     if not value:
@@ -408,6 +434,22 @@ class Config:
     )
     LIVE_SPEAKER_CLUSTER_THRESHOLD: float = 0.55
     LIVE_SPEAKER_CHANGE_THRESHOLD: float = 0.70
+
+    # Live running summary while recording (scarecrow/live_summary). Default
+    # on; the literal "0" (or false/no/off) disables it. The GGUF defaults to
+    # the post-stop summarizer's repaired Gemma 4 26B on disk (see
+    # _default_summarizer_gguf_path); the post-stop summary stays authoritative.
+    LIVE_SUMMARY: bool = field(
+        default_factory=lambda: (
+            os.environ.get("SCARECROW_LIVE_SUMMARY", "true").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
+    )
+    LIVE_SUMMARY_GGUF: Path = field(
+        default_factory=lambda: _parse_live_summary_gguf(
+            os.environ.get("SCARECROW_LIVE_SUMMARY_GGUF")
+        )
+    )
 
     # PDF report generation on session end (Task 5)
     PDF_REPORT_ENABLED: bool = field(

@@ -124,6 +124,7 @@ def test_structural_budgets_fail_closed() -> None:
         "archive_operations",
         "live_publication",
         "live_speakers",
+        "live_summary_handler",
         "voice_inference",
         "voice_management",
     ):

@@ -93,6 +93,7 @@ class CommandName(StrEnum):
     HEARTBEAT = "heartbeat"
     RECOVER = "recover"
     LIVE_SPEAKER_OP = "live_speaker_op"
+    LIVE_SUMMARY_SNAPSHOT = "live_summary_snapshot"
 
 
 VOICE_CLIP_COMMANDS = frozenset(
@@ -146,6 +147,7 @@ class EventName(StrEnum):
     PIPELINE_FINISHED = "pipeline_finished"
     RECORDING_LIVE = "recording_live"
     LIVE_SPEAKERS = "live_speakers"
+    LIVE_SUMMARY = "live_summary"
 
 
 COMPONENT_COMMANDS = frozenset(
@@ -243,10 +245,13 @@ class RuntimeCommand:
         payload = dict(raw_payload)
         for key, value in message.items():
             # A bridge envelope is transport metadata, not a probe argument.
-            # live_speaker_op validates its payload field-by-field, so the
-            # Mac document envelope's ``protocol`` key must not leak in.
+            # live_speaker_op/live_summary_snapshot validate their payload
+            # field-by-field, so the Mac document envelope's ``protocol`` key
+            # must not leak in.
             if key == "protocol" and (
-                name in _STRICT_COMMANDS or name is CommandName.LIVE_SPEAKER_OP
+                name in _STRICT_COMMANDS
+                or name
+                in {CommandName.LIVE_SPEAKER_OP, CommandName.LIVE_SUMMARY_SNAPSHOT}
             ):
                 continue
             if key not in {

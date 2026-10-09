@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -127,6 +128,9 @@ class Transcriber:
         self._cfg = cfg or _config_module.config
         self._ready = False
         self._consecutive_failures = 0
+        # In-flight batch counter read by the live summary's admission poll.
+        self._pending_batches = 0
+        self._pending_lock = threading.Lock()
         # False until a daemon call has completed, so the first call may
         # include a model load and gets STT_WARMUP_DEADLINE.
         self._warmed = False
@@ -232,6 +236,40 @@ class Transcriber:
         max_retries: int | None = None,
     ) -> str | None:
         """Run parakeet on a drained recorder buffer.
+
+        Counts the call in :meth:`pending_batches` for the whole in-flight
+        window so the live summary scheduler can yield the GPU while STT is
+        busy. Semantics are otherwise those of :meth:`_transcribe_batch`.
+        """
+        with self._pending_lock:
+            self._pending_batches += 1
+        try:
+            return self._transcribe_batch(
+                audio,
+                batch_elapsed,
+                source=source,
+                emit_callback=emit_callback,
+                max_retries=max_retries,
+            )
+        finally:
+            with self._pending_lock:
+                self._pending_batches -= 1
+
+    def pending_batches(self) -> int:
+        """Number of batch transcriptions currently in flight (thread-safe)."""
+        with self._pending_lock:
+            return self._pending_batches
+
+    def _transcribe_batch(
+        self,
+        audio: np.ndarray,
+        batch_elapsed: int,
+        *,
+        source: str = "mic",
+        emit_callback: bool = True,
+        max_retries: int | None = None,
+    ) -> str | None:
+        """Implementation of :meth:`transcribe_batch` (see its docstring).
 
         Returns the transcribed text, empty string if nothing was recognized,
         or None on error. Retries up to max_retries times before giving up

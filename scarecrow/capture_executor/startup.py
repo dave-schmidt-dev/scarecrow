@@ -40,6 +40,7 @@ class StartupMixin:
             try:
                 self._session = self._make_session(payload)
                 self._register_session_address(self._session)
+                self._begin_live_summary()
                 self._assert_hardware_open_admitted()
                 self._audio_recorder = self._make_recorder(self._session)
                 self._assert_hardware_open_admitted()
@@ -171,6 +172,7 @@ class StartupMixin:
             except Exception as cleanup_error:
                 error.add_note(f"Startup transcript cleanup failed: {cleanup_error!r}")
                 retained = True
+        self._end_live_summary()
         retained = retained or bool(self._resource_graph.quarantined())
         if not retained and self._session is not None:
             try:

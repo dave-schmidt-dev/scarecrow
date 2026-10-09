@@ -24,6 +24,9 @@ _OVERRIDE_ENV_VARS = (
     "SCARECROW_SUMMARIZER_MLX_MODEL_ID",
     "SCARECROW_PDF_RENDER_TIMEOUT_SECONDS",
     "SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR",
+    "SCARECROW_LIVE_SUMMARY",
+    "SCARECROW_LIVE_SUMMARY_GGUF",
+    "LOCAL_MODELS_DIR",
 )
 
 
@@ -397,6 +400,57 @@ def test_aec_residual_tail_ms_rejects_bad_values(
     monkeypatch.setenv("SCARECROW_AEC_RESIDUAL_TAIL_MS", value)
     with pytest.raises(ValueError, match="SCARECROW_AEC_RESIDUAL_TAIL_MS must be"):
         Config()
+
+
+# ---------------------------------------------------------------------------
+# Task 1.1 — live summary flags
+# ---------------------------------------------------------------------------
+
+
+def test_live_summary_default_enabled() -> None:
+    """No env var -> the running live summary is on."""
+    assert Config().LIVE_SUMMARY is True
+
+
+@pytest.mark.parametrize("value", ["0", "false", "no", "off"])
+def test_live_summary_env_var_disables(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """SCARECROW_LIVE_SUMMARY="0" (and friends) disables the running summary."""
+    monkeypatch.setenv("SCARECROW_LIVE_SUMMARY", value)
+    assert Config().LIVE_SUMMARY is False
+
+
+def test_live_summary_env_var_enables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SCARECROW_LIVE_SUMMARY", "1")
+    assert Config().LIVE_SUMMARY is True
+
+
+def test_live_summary_gguf_default_reuses_summarizer_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Default GGUF is the post-stop summarizer's repaired Gemma 4 26B on disk."""
+    monkeypatch.setenv("LOCAL_MODELS_DIR", str(tmp_path))
+    cfg = Config()
+    assert (
+        tmp_path / "gemma-4-repaired" / cfg.SUMMARIZER_GGUF_STD_FILENAME
+    ) == cfg.LIVE_SUMMARY_GGUF
+    assert "gemma-4-26B" in cfg.LIVE_SUMMARY_GGUF.name
+
+
+def test_live_summary_gguf_env_var_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    override = tmp_path / "custom.gguf"
+    monkeypatch.setenv("SCARECROW_LIVE_SUMMARY_GGUF", str(override))
+    assert override == Config().LIVE_SUMMARY_GGUF
+
+
+def test_live_summary_gguf_env_var_expands_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SCARECROW_LIVE_SUMMARY_GGUF", "~/custom-live.gguf")
+    assert Path.home() / "custom-live.gguf" == Config().LIVE_SUMMARY_GGUF
 
 
 def test_service_settings_default_off_and_loopback_validated(

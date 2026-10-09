@@ -256,6 +256,7 @@ class LiveSpeakerDetector:
         self._session: _Session | None = None
         self._thread: threading.Thread | None = None
         self._embedder = None
+        self._in_flight = 0
         self.dropped = 0
         self.embeddings = 0
 
@@ -314,18 +315,38 @@ class LiveSpeakerDetector:
             log.debug("Live speaker submit skipped", exc_info=True)
             return False
 
+    def busy(self) -> bool:
+        """True while a submitted turn is queued or being processed.
+
+        ``_run`` takes a job off ``state.jobs`` before processing it, so an
+        empty queue alone does not mean idle; the in-flight count closes that
+        window for the live summary's admission poll.
+        """
+        with self._lock:
+            state = self._session
+            if state is None:
+                return False
+            if self._in_flight > 0:
+                return True
+        return not state.jobs.empty()
+
     def _current(self, state: _Session) -> bool:
         with self._lock:
             return self._session is state and not state.failed
 
     def _run(self, state: _Session) -> None:
         while (job := state.jobs.get()) is not None and self._current(state):
+            with self._lock:
+                self._in_flight += 1
             try:
                 self._process(state, job)
             except Exception as exc:
                 if self._current(state):
                     self._fail(state, exc)
                 return
+            finally:
+                with self._lock:
+                    self._in_flight -= 1
 
     def _fail(self, state: _Session, exc: BaseException) -> None:
         with self._lock:

@@ -18,6 +18,7 @@ from scarecrow.aec_recovery import (
 from scarecrow.capture_factories import CaptureFactories
 from scarecrow.capture_resources import ResourceState
 from scarecrow.runtime_protocol import (
+    EventName,
     RuntimeErrorCode,
 )
 
@@ -136,6 +137,9 @@ class HeadlessCaptureExecutor(
         # LiveSessionBinder (on_turn target), injected by bind_runtime with the
         # runtime's LivePublisher; None means no live publication.
         self.live_turn_sink = None
+        # LiveSummaryScheduler, built by bind_runtime when the live summary
+        # flag is on; None means no running summary for this executor.
+        self.live_summary_scheduler = None
         self._session = None
         self._audio_recorder = None
         self._sys_capture = None
@@ -237,9 +241,51 @@ class HeadlessCaptureExecutor(
         if publisher is not None:
             from scarecrow.batch_jobs.live_sink import LiveSessionBinder
             from scarecrow.live_speaker_detection import detector_for_runtime as det
+            from scarecrow.live_summary import LiveSummaryScheduler
 
-            detector = det(runtime, self._default_cfg())
+            cfg = self._default_cfg()
+            detector = det(runtime, cfg)
             self.live_turn_sink = LiveSessionBinder(publisher, detector=detector)
+            if getattr(cfg, "LIVE_SUMMARY", False):
+                self.live_summary_scheduler = LiveSummaryScheduler(
+                    gguf_path=cfg.LIVE_SUMMARY_GGUF,
+                    detector=detector,
+                    transcriber=self._transcriber,
+                )
+
+    def _begin_live_summary(self) -> None:
+        """Start the running summary for the session being opened."""
+        scheduler = self.live_summary_scheduler
+        session = self._session
+        if scheduler is None or session is None:
+            return
+        try:
+            scheduler.begin(
+                session.session_dir, lambda payload: self._emit_live_summary(payload)
+            )
+        except Exception:
+            log.warning("Live summary did not start", exc_info=True)
+
+    def _emit_live_summary(self, payload: dict) -> None:
+        """Publish one scheduler payload on the runtime's bounded event lane."""
+        runtime = self._runtime
+        emit = getattr(runtime, "_emit", None)
+        if not callable(emit):
+            return
+        try:
+            emit(EventName.LIVE_SUMMARY, **payload)
+        except Exception:
+            log.debug("Live summary emit skipped", exc_info=True)
+
+    def _end_live_summary(self) -> None:
+        """Stop the running summary; never raises into capture teardown."""
+        scheduler = self.live_summary_scheduler
+        if scheduler is None:
+            return
+        try:
+            scheduler.end()
+        except Exception:
+            log.warning("Live summary teardown failed", exc_info=True)
 
     @property
     def session(self):
@@ -491,3 +537,4 @@ class HeadlessCaptureExecutor(
         finally:  # discard never ends the binder; stop detection's child here
             if (detector := getattr(self.live_turn_sink, "detector", None)) is not None:
                 detector.end()
+            self._end_live_summary()
