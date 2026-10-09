@@ -4,6 +4,13 @@ import XCTest
 
 @MainActor
 final class ScarecrowNearbyStatusTests: XCTestCase {
+    func testDefaultKeychainUnderXCTestNeverPersists() throws {
+        // A persisted read would hit the installed app's Keychain item and prompt.
+        let first = try ScarecrowMacNearbyViewModel.defaultKeychain().loadOrCreateIdentity()
+        let second = try ScarecrowMacNearbyViewModel.defaultKeychain().loadOrCreateIdentity()
+        XCTAssertNotEqual(first.installID, second.installID)
+    }
+
     func testReceivingFailureRetainsPhoneRetryAndReleasesFolderChange() throws {
         let suite = "ScarecrowNearbyStatus.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

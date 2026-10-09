@@ -5,7 +5,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import SwiftUI
-import ScarecrowShared
+@_spi(Testing) import ScarecrowShared
 
 @MainActor
 public final class ScarecrowMacNearbyViewModel: ObservableObject {
@@ -27,7 +27,7 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
     private var foregroundEligible = false
 
     public init(
-        keychain: ScarecrowNearbyKeychain = .init(service: "com.zerodelta.scarecrow.mac.nearby"),
+        keychain: ScarecrowNearbyKeychain = ScarecrowMacNearbyViewModel.defaultKeychain(),
         recordingsDirectory: URL? = nil,
         onRecordingCommitted: @escaping @MainActor @Sendable () -> Void = {}
     ) {
@@ -36,6 +36,17 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
         self.recordingsDirectory = (recordingsDirectory ?? ScarecrowMacLibraryLocation.resolve()).standardizedFileURL
         self.onRecordingCommitted = onRecordingCommitted
         refreshPairState()
+    }
+
+    /// The app's pairing Keychain. Under XCTest it is an in-memory store, so a
+    /// test host never reads the installed app's item and triggers an access prompt.
+    nonisolated public static func defaultKeychain(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> ScarecrowNearbyKeychain {
+        let service = "com.zerodelta.scarecrow.mac.nearby"
+        guard environment["XCTestConfigurationFilePath"] != nil || NSClassFromString("XCTestCase") != nil
+        else { return .init(service: service) }
+        return .init(service: "\(service).xctest", defaults: .standard, useVolatileStore: true)
     }
 
     public func setForegroundEligible(_ eligible: Bool) {
