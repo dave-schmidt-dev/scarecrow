@@ -298,9 +298,11 @@ extension ScarecrowMacContentView {
         return min(max(stored, sidebarRailWidth), sidebarMaxWidth)
     }
 
-    /// Inline annotations do not change the user's sidebar preference.
-    static func showsSidebar(expanded: Bool) -> Bool {
-        return expanded
+    /// Width the header toggle moves to: the rail when labels show, otherwise
+    /// the last labeled width (never narrower than the label threshold).
+    static func toggledSidebarWidth(current: CGFloat, lastLabeled: CGFloat) -> CGFloat {
+        if current >= sidebarLabelThreshold { return sidebarRailWidth }
+        return min(max(lastLabeled, sidebarLabelThreshold), sidebarMaxWidth)
     }
 
     /// Width of the transcript's time column. Sized for "H:MM:SS" in the

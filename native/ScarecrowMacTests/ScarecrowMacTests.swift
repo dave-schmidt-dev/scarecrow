@@ -3120,9 +3120,15 @@ final class ScarecrowCaptureSidebarCollapseTests: XCTestCase {
             .horizontal)
     }
 
-    func testInlineAnnotationLeavesSidebarVisibilityUnderUserControl() {
-        XCTAssertTrue(ScarecrowMacContentView.showsSidebar(expanded: true))
-        XCTAssertFalse(ScarecrowMacContentView.showsSidebar(expanded: false))
+    func testSidebarToggleSwitchesBetweenRailAndLabeledWidthNeverHiding() {
+        let rail = ScarecrowMacContentView.sidebarRailWidth
+        XCTAssertEqual(ScarecrowMacContentView.toggledSidebarWidth(current: 208, lastLabeled: 208), rail)
+        XCTAssertEqual(ScarecrowMacContentView.toggledSidebarWidth(current: rail, lastLabeled: 190), 190)
+        XCTAssertEqual(ScarecrowMacContentView.toggledSidebarWidth(current: rail, lastLabeled: 10),
+                       ScarecrowMacContentView.sidebarLabelThreshold)
+        XCTAssertEqual(ScarecrowMacContentView.toggledSidebarWidth(current: rail, lastLabeled: 900),
+                       ScarecrowMacContentView.sidebarMaxWidth)
+        XCTAssertEqual(ScarecrowMacContentView.resolvedSidebarWidth(stored: 100), rail)
     }
 
     func testTimelineMergesTranscriptBucketsAndSavedAnnotationsWithEqualTimeOrderAndEmptyFlagRendering() {

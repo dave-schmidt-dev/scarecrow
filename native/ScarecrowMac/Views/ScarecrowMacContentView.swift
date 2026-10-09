@@ -80,15 +80,14 @@ public struct ScarecrowMacContentView: View {
     @State var captureContentWidth: CGFloat = 720
     @AppStorage(ScarecrowMacTextSize.userDefaultsKey)
     var textSizeRawValue = ScarecrowMacTextSize.defaultChoice.rawValue
-    /// Collapsed by default and remembered across launches. Reclaiming the
-    /// sidebar's width is what the capture screen was given when the split view
-    /// came out; the toggle makes that a choice again rather than a removal.
-    @AppStorage("ScarecrowMacSidebarExpanded")
-    var sidebarExpanded = false
-    /// Remembered across launches like the expanded flag. Dragging the divider
-    /// writes this; below the label threshold it resolves to the icon rail.
+    /// The sidebar is always visible. Its stored width is remembered across
+    /// launches; below the label threshold it resolves to the icon rail.
+    /// Dragging the divider and the header toggle both write it.
     @AppStorage("ScarecrowMacSidebarWidth")
-    var storedSidebarWidth: Double = 208
+    var storedSidebarWidth: Double = Double(ScarecrowMacContentView.sidebarRailWidth)
+    /// The last width that showed labels, restored when the toggle leaves the rail.
+    @AppStorage("ScarecrowMacSidebarLabeledWidth")
+    var labeledSidebarWidth: Double = Double(ScarecrowMacContentView.sidebarWidth)
     @State var sidebarDragStartWidth: CGFloat?
     /// The live width while a drag is in flight. A drag must not read the
     /// snapped width: `resolvedSidebarWidth(stored:)` collapses to the rail the
@@ -119,20 +118,16 @@ public struct ScarecrowMacContentView: View {
     /// the collapsed geometry and its divider hides -- the same treatment the
     /// fully hidden sidebar already uses, so no border jogs against the rail.
     var sidebarHeaderColumnWidth: CGFloat {
-        showsSidebar && showsSidebarLabels
+        showsSidebarLabels
             ? resolvedSidebarWidth
             : ScarecrowMacContentView.trafficLightInset + 30
-    }
-
-    var showsSidebar: Bool {
-        Self.showsSidebar(expanded: sidebarExpanded)
     }
 
     /// The capture controls use the width left after the optional sidebar.
     var captureLayout: CaptureLayout {
         Self.captureLayout(
             windowWidth: captureContentWidth,
-            sidebarWidth: showsSidebar ? resolvedSidebarWidth + 1 : 0)
+            sidebarWidth: resolvedSidebarWidth + 1)
     }
 
     public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
@@ -184,14 +179,7 @@ public struct ScarecrowMacContentView: View {
                             .overlay(sidebarResizeHandle)
                     }
                     .frame(width: resolvedSidebarWidth + 1)
-                    .offset(x: showsSidebar ? 0 : -resolvedSidebarWidth)
-                    .frame(
-                        width: showsSidebar ? resolvedSidebarWidth + 1 : 0,
-                        alignment: .leading)
                     .clipped()
-                    .opacity(showsSidebar ? 1 : 0)
-                    .allowsHitTesting(showsSidebar)
-                    .accessibilityHidden(!showsSidebar)
 
                     Group {
                         switch selection ?? .capture {
@@ -204,7 +192,7 @@ public struct ScarecrowMacContentView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .animation(.easeInOut(duration: 0.22), value: showsSidebar)
+                .animation(.easeInOut(duration: 0.22), value: resolvedSidebarWidth)
             }
             // Keep every destination inside the hosting window's proposal.
             // Without this boundary, a fixed annotation pane or editor can

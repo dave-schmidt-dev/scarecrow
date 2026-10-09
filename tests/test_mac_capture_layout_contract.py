@@ -102,7 +102,7 @@ def test_pane_open_capture_has_width_driven_reachable_compositions() -> None:
     )
     assert "max(0, windowProposal)" in source
     assert "windowWidth: captureContentWidth" in source
-    assert "sidebarWidth: showsSidebar ? resolvedSidebarWidth + 1 : 0" in source
+    assert "sidebarWidth: resolvedSidebarWidth + 1" in source
     assert "workspaceWidth = max(0, windowWidth - sidebarWidth)" in layout
     assert "workspaceWidth < horizontalCaptureControlsMinimumWidth" in layout
     assert "paneComposition" not in layout
@@ -199,7 +199,6 @@ def test_sidebar_resize_cursor_is_balanced() -> None:
     handle_start = source.index("    var sidebarResizeHandle: some View")
     handle = source[handle_start:helper_start]
     # Every path that ends a hover releases the cursor, not just the exit event.
-    assert ".onChange(of: showsSidebar)" in handle
     assert ".onDisappear { setSidebarHandleCursor(active: false) }" in handle
     assert "NSCursor" not in handle
 
@@ -264,7 +263,10 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     # sidebar width instead of riding the sidebar's right edge.
     assert "width: sidebarHeaderColumnWidth, alignment: .leading" in switcher
     assert "ScarecrowMacContentView.trafficLightInset + 30" in source
-    assert ".animation(.easeInOut(duration: 0.22), value: showsSidebar)" in switcher
+    assert (
+        ".animation(.easeInOut(duration: 0.22), value: resolvedSidebarWidth)"
+        in switcher
+    )
     assert ".padding(.horizontal, 16)" not in switcher
     assert ".padding(.top, -" not in source
     assert "List(ScarecrowDesign.Destination.allCases" not in source
@@ -272,8 +274,8 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     # The sidebar itself: collapsed by default so the capture screen keeps the
     # width it was given when the split view came out, remembered across
     # launches, and reachable from a toggle in the header.
-    assert '@AppStorage("ScarecrowMacSidebarExpanded")' in source
-    assert "var sidebarExpanded = false" in source
+    assert '@AppStorage("ScarecrowMacSidebarLabeledWidth")' in source
+    assert "sidebarExpanded" not in source
     assert "static let sidebarWidth: CGFloat = 208" in source
     sidebar_start = source.index("    var destinationSidebar: some View")
     sidebar_end = source.index("    private var currentDestination:")
@@ -284,7 +286,9 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert 'accessibilityIdentifier("scarecrow.sidebar")' in sidebar
     toggle_start = source.index("    private var sidebarToggle: some View")
     toggle = source[toggle_start : source.index("    var destinationSidebar")]
-    assert "sidebarExpanded.toggle()" in toggle
+    assert "toggledSidebarWidth(" in toggle
+    assert "Collapse to icons" in toggle
+    assert "Show sidebar labels" in toggle
     assert 'accessibilityIdentifier("scarecrow.header.sidebarToggle")' in toggle
     shell = source[
         source.index("    public var body: some View {") : source.index(
@@ -292,15 +296,11 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
             source.index("    public var body: some View {"),
         )
     ]
-    assert "if sidebarExpanded {" not in shell
     assert "destinationSidebar" in shell
     assert ".frame(width: resolvedSidebarWidth + 1)" in shell
-    assert "width: showsSidebar ? resolvedSidebarWidth + 1 : 0" in shell
-    assert ".offset(x: showsSidebar ? 0 : -resolvedSidebarWidth)" in shell
-    assert ".accessibilityHidden(!showsSidebar)" in shell
-    # Inline annotations do not change the user's sidebar choice.
-    assert "var showsSidebar: Bool {" in source
-    assert "static func showsSidebar(" in source
+    # The sidebar is never hidden; the toggle only switches rail and labels.
+    assert not re.search(r"\bshowsSidebar\b", source)
+    assert "static func toggledSidebarWidth(" in source
     assert "static let annotationPaneCollapseThreshold" not in source
     assert "ViewThatFits(in: .horizontal)" in source
     assert "VStack(spacing: ScarecrowDesign.Spacing.s)" in source

@@ -15,7 +15,7 @@ extension ScarecrowMacContentView {
                 sidebarToggle
                 Spacer(minLength: 0)
             }
-            .padding(.trailing, showsSidebar ? 10 : 0)
+            .padding(.trailing, 10)
             .frame(width: sidebarHeaderColumnWidth, alignment: .leading)
 
             HStack(spacing: ScarecrowDesign.Spacing.m) {
@@ -51,15 +51,16 @@ extension ScarecrowMacContentView {
                 .fill(Color.scarecrowBorder)
                 .frame(width: 1)
                 .offset(x: sidebarHeaderColumnWidth)
-                .opacity(showsSidebar && showsSidebarLabels ? 1 : 0)
+                .opacity(showsSidebarLabels ? 1 : 0)
         }
         .overlay(alignment: .bottom) {
             Rectangle().fill(Color.scarecrowBorder).frame(height: 1)
         }
-        .animation(.easeInOut(duration: 0.22), value: showsSidebar)
+        .animation(.easeInOut(duration: 0.22), value: resolvedSidebarWidth)
     }
 
-    /// Opens and closes the destination sidebar.
+    /// Switches the destination sidebar between the icon rail and labeled width.
+    /// It never hides the sidebar.
     ///
     /// The window runs with a hidden title bar and no toolbar -- an empty
     /// toolbar band was rejected once already, and hiding the band takes the
@@ -67,7 +68,12 @@ extension ScarecrowMacContentView {
     /// expanded sidebar header or beside the brand when collapsed.
     private var sidebarToggle: some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.22)) { sidebarExpanded.toggle() }
+            withAnimation(.easeInOut(duration: 0.22)) {
+                let current = resolvedSidebarWidth
+                if showsSidebarLabels { labeledSidebarWidth = Double(current) }
+                storedSidebarWidth = Double(Self.toggledSidebarWidth(
+                    current: current, lastLabeled: CGFloat(labeledSidebarWidth)))
+            }
         } label: {
             Image(systemName: "sidebar.leading")
                 .scarecrowFont(.system(.title2, design: .default, weight: .semibold))
@@ -77,8 +83,8 @@ extension ScarecrowMacContentView {
         }
         .offset(y: Self.trafficLightControlOffset)
         .buttonStyle(.plain)
-        .help(sidebarExpanded ? "Hide the sidebar" : "Show the sidebar")
-        .accessibilityLabel(sidebarExpanded ? "Hide sidebar" : "Show sidebar")
+        .help(showsSidebarLabels ? "Collapse to icons" : "Show sidebar labels")
+        .accessibilityLabel(showsSidebarLabels ? "Collapse to icons" : "Show sidebar labels")
         .accessibilityIdentifier("scarecrow.header.sidebarToggle")
     }
 
@@ -93,9 +99,6 @@ extension ScarecrowMacContentView {
             .onHover { inside in
                 setSidebarHandleCursor(active: inside)
             }
-            .onChange(of: showsSidebar) { _, visible in
-                if !visible { setSidebarHandleCursor(active: false) }
-            }
             .onDisappear { setSidebarHandleCursor(active: false) }
             .gesture(
                 DragGesture(minimumDistance: 1, coordinateSpace: .global)
@@ -109,6 +112,7 @@ extension ScarecrowMacContentView {
                     .onEnded { _ in
                         let finished = sidebarDragWidth ?? resolvedSidebarWidth
                         sidebarDragStartWidth = nil
+                        if finished >= Self.sidebarLabelThreshold { labeledSidebarWidth = Double(finished) }
                         withAnimation(.easeInOut(duration: 0.16)) {
                             storedSidebarWidth = Double(
                                 finished < Self.sidebarLabelThreshold
