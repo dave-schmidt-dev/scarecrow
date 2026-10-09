@@ -183,7 +183,7 @@ public enum ScarecrowBridgeFrameParser {
         "recording_summary_list", "recording_summary_read",
         "voice_clip_open", "voice_clip_page", "voice_clip_cancel",
         "voice_inference_submit", "voice_inference_status", "voice_inference_cancel",
-        "voice_inference_stop", "recording_voice_reference"
+        "voice_inference_stop", "recording_voice_reference", "live_speaker_op"
     ]
 
     public static func hello(ownerToken: String? = nil) throws -> Data {
@@ -409,6 +409,7 @@ public enum ScarecrowBridgeFrameParser {
         let processingSkipped = payload["processing_skipped"] as? Bool
         let discarded = payload["discarded"] as? Bool
         let liveUpdate = name == "recording_live" ? try ScarecrowLiveUpdate.decode(payload) : nil
+        let liveSpeakers = name == "live_speakers" ? try ScarecrowLiveSpeakers.decode(payload) : nil
         let recoveryKind = payload["recovery_kind"] as? String
         let recoveryCount = recoveryKind == "legacy"
             ? recordingWireInteger(payload["recovery_count"]).flatMap { $0 > 0 ? $0 : nil }
@@ -432,6 +433,7 @@ public enum ScarecrowBridgeFrameParser {
             timestamp: date(object["timestamp"]),
             sessionStartedAt: date(payload["started_at"]),
             liveUpdate: liveUpdate,
+            liveSpeakers: liveSpeakers,
             recoveryKind: recoveryKind,
             recoveryCount: recoveryCount)
     }

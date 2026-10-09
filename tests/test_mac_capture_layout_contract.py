@@ -787,3 +787,12 @@ def test_speaker_turn_row_has_chip_identifier() -> None:
     assert turn_row_file.exists()
     content = turn_row_file.read_text(encoding="utf-8")
     assert "scarecrow.capture.speakerChip" in content
+
+
+def test_speaker_popover_file_and_identifiers() -> None:
+    views = Path(__file__).resolve().parents[1] / "native" / "ScarecrowMac" / "Views"
+    p = views / "ScarecrowSpeakerPopover.swift"
+    assert p.exists()
+    src = p.read_text(encoding="utf-8")
+    for k in ("rename", "merge", "splitTurn", "splitFollowing", "undo"):
+        assert f"scarecrow.speakerPopover.{k}" in src

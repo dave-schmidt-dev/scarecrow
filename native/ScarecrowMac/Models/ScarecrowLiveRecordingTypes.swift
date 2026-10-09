@@ -280,3 +280,149 @@ public struct ScarecrowLiveMirror: Equatable, Sendable {
         return .applied
     }
 }
+
+/// One live speaker entity in a session snapshot.
+public struct ScarecrowLiveSpeaker: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let isHuman: Bool
+    public let colorIndex: Int
+
+    public init(id: String, name: String, isHuman: Bool, colorIndex: Int) {
+        self.id = id
+        self.name = name
+        self.isHuman = isHuman
+        self.colorIndex = colorIndex
+    }
+
+    public static func decode(_ dict: [String: Any]) throws -> ScarecrowLiveSpeaker {
+        guard let id = dict["id"] as? String, !id.isEmpty,
+              let name = dict["name"] as? String,
+              let human = dict["human"] as? Bool,
+              let colorIndex = (dict["color_index"] as? NSNumber)?.intValue else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        return ScarecrowLiveSpeaker(id: id, name: name, isHuman: human, colorIndex: colorIndex)
+    }
+}
+
+/// Decoded live speakers snapshot payload emitted by live_speakers events and live_speaker_op responses.
+public struct ScarecrowLiveSpeakers: Equatable, Sendable {
+    public let sessionID: String?
+    public let speakers: [ScarecrowLiveSpeaker]
+    public let assignments: [String: String]
+    public let notices: Int
+    public let isTruncated: Bool
+    public let opID: String?
+
+    public init(
+        sessionID: String? = nil,
+        speakers: [ScarecrowLiveSpeaker],
+        assignments: [String: String],
+        notices: Int = 0,
+        isTruncated: Bool = false,
+        opID: String? = nil
+    ) {
+        self.sessionID = sessionID
+        self.speakers = speakers
+        self.assignments = assignments
+        self.notices = notices
+        self.isTruncated = isTruncated
+        self.opID = opID
+    }
+
+    public static func decode(_ payload: [String: Any]) throws -> ScarecrowLiveSpeakers {
+        guard let rawSpeakers = payload["speakers"] as? [[String: Any]],
+              let rawAssignments = payload["assignments"] as? [String: String] else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        let speakers = try rawSpeakers.map(ScarecrowLiveSpeaker.decode)
+        let notices = (payload["notices"] as? NSNumber)?.intValue ?? 0
+        let truncated = (payload["truncated"] as? Bool) ?? false
+        let sessionID = payload["session_id"] as? String
+        let opID = payload["op_id"] as? String
+        return ScarecrowLiveSpeakers(
+            sessionID: sessionID,
+            speakers: speakers,
+            assignments: rawAssignments,
+            notices: notices,
+            isTruncated: truncated,
+            opID: opID
+        )
+    }
+
+    /// Allocate the next opaque live speaker ID ("ls:<n>").
+    public func nextSpeakerID() -> String {
+        var maxN = 0
+        for speaker in speakers {
+            if speaker.id.hasPrefix("ls:"), let num = Int(speaker.id.dropFirst(3)) {
+                maxN = max(maxN, num)
+            }
+        }
+        for (_, sid) in assignments {
+            if sid.hasPrefix("ls:"), let num = Int(sid.dropFirst(3)) {
+                maxN = max(maxN, num)
+            }
+        }
+        return "ls:\(maxN + 1)"
+    }
+}
+
+/// Client operation targeting the live speaker journal across the bridge.
+public enum ScarecrowLiveSpeakerOp: Equatable, Sendable {
+    public enum SplitScope: String, Equatable, Sendable {
+        case turn
+        case following
+    }
+
+    case detect(entryID: String, speakerID: String, name: String?, confidence: Double, opID: String? = nil, ts: Double? = nil)
+    case label(speakerID: String, name: String, opID: String? = nil, ts: Double? = nil)
+    case assign(entryID: String, speakerID: String, scope: SplitScope, opID: String? = nil, ts: Double? = nil)
+    case merge(fromSpeakerID: String, intoSpeakerID: String, opID: String? = nil, ts: Double? = nil)
+    case undo(targetOpID: String, opID: String? = nil, ts: Double? = nil)
+    case snapshot(opID: String? = nil, ts: Double? = nil)
+
+    public func encoded() -> [String: Any] {
+        var dict: [String: Any] = [:]
+        switch self {
+        case let .detect(entryID, speakerID, name, confidence, opID, ts):
+            dict["op"] = "detect"
+            if let opID { dict["op_id"] = opID }
+            if let ts { dict["ts"] = ts }
+            dict["entry_id"] = entryID
+            dict["speaker_id"] = speakerID
+            if let name { dict["name"] = name }
+            dict["confidence"] = confidence
+        case let .label(speakerID, name, opID, ts):
+            dict["op"] = "label"
+            if let opID { dict["op_id"] = opID }
+            if let ts { dict["ts"] = ts }
+            dict["speaker_id"] = speakerID
+            dict["name"] = name
+        case let .assign(entryID, speakerID, scope, opID, ts):
+            dict["op"] = "assign"
+            if let opID { dict["op_id"] = opID }
+            if let ts { dict["ts"] = ts }
+            dict["entry_id"] = entryID
+            dict["speaker_id"] = speakerID
+            dict["scope"] = scope.rawValue
+        case let .merge(fromSpeakerID, intoSpeakerID, opID, ts):
+            dict["op"] = "merge"
+            if let opID { dict["op_id"] = opID }
+            if let ts { dict["ts"] = ts }
+            dict["from_speaker_id"] = fromSpeakerID
+            dict["into_speaker_id"] = intoSpeakerID
+        case let .undo(targetOpID, opID, ts):
+            dict["op"] = "undo"
+            if let opID { dict["op_id"] = opID }
+            if let ts { dict["ts"] = ts }
+            dict["target_op_id"] = targetOpID
+        case let .snapshot(opID, ts):
+            dict["op"] = "snapshot"
+            if let opID { dict["op_id"] = opID }
+            if let ts { dict["ts"] = ts }
+        }
+        return dict
+    }
+}
+

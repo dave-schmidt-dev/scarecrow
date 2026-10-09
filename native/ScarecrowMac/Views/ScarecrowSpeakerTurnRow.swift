@@ -6,10 +6,27 @@ import ScarecrowShared
 public struct ScarecrowSpeakerTurnRow: View {
     public let turn: ScarecrowSpeakerTurn
     public var onChipTap: () -> Void
+    public var otherSpeakers: [ScarecrowLiveSpeaker]
+    public var lastHumanOpID: String?
+    public var newSpeakerID: String?
+    public var onSpeakerOp: ((ScarecrowLiveSpeakerOp) -> Void)?
 
-    public init(turn: ScarecrowSpeakerTurn, onChipTap: @escaping () -> Void = {}) {
+    @State private var isPresented = false
+
+    public init(
+        turn: ScarecrowSpeakerTurn,
+        onChipTap: @escaping () -> Void = {},
+        otherSpeakers: [ScarecrowLiveSpeaker] = [],
+        lastHumanOpID: String? = nil,
+        newSpeakerID: String? = nil,
+        onSpeakerOp: ((ScarecrowLiveSpeakerOp) -> Void)? = nil
+    ) {
         self.turn = turn
         self.onChipTap = onChipTap
+        self.otherSpeakers = otherSpeakers
+        self.lastHumanOpID = lastHumanOpID
+        self.newSpeakerID = newSpeakerID
+        self.onSpeakerOp = onSpeakerOp
     }
 
     public var body: some View {
@@ -18,7 +35,10 @@ public struct ScarecrowSpeakerTurnRow: View {
                 .scarecrowFont(.caption.monospaced())
                 .foregroundStyle(Color.scarecrowTextSecondary)
 
-            Button(action: onChipTap) {
+            Button(action: {
+                onChipTap()
+                isPresented = true
+            }) {
                 Text(turn.speakerName)
                     .scarecrowFont(.caption.weight(.medium))
                     .foregroundStyle(Self.speakerColor(turn.speakerName))
@@ -31,6 +51,20 @@ public struct ScarecrowSpeakerTurnRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("scarecrow.capture.speakerChip")
+            .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+                ScarecrowSpeakerPopover(
+                    turn: turn,
+                    otherSpeakers: otherSpeakers,
+                    lastHumanOpID: lastHumanOpID,
+                    newSpeakerID: newSpeakerID,
+                    onOp: { op in
+                        onSpeakerOp?(op)
+                    },
+                    onDismiss: {
+                        isPresented = false
+                    }
+                )
+            }
 
             Text(Self.sourceLabel(turn.source))
                 .scarecrowFont(.caption.monospaced())

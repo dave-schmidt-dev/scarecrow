@@ -142,6 +142,11 @@ extension ScarecrowLocalRecorderViewModel {
     func apply(event: ScarecrowBridgeEvent) {
         if let live = event.liveUpdate {
             applyLive(live)
+            requestSpeakerSnapshot(force: live.kind == .resync)
+            return
+        }
+        if let liveSpeakers = event.liveSpeakers {
+            applyLiveSpeakers(liveSpeakers)
             return
         }
         if consumeCaptureReply(event) { return }
@@ -379,7 +384,7 @@ extension ScarecrowLocalRecorderViewModel {
     /// Returns nil when no mirror uniquely matches the current session, signalling lane fallback.
     public var captureSpeakerTurns: [ScarecrowSpeakerTurn]? {
         guard let mirror = captureLiveMirror else { return nil }
-        return ScarecrowSpeakerTurn.turns(from: mirror.orderedEntries)
+        return ScarecrowSpeakerTurn.turns(from: mirror.orderedEntries, journalAssignments: liveSpeakerTurnMap)
     }
 
     func record(_ error: Error) {

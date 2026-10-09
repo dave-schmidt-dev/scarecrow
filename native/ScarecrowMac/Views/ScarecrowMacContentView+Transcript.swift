@@ -50,7 +50,13 @@ extension ScarecrowMacContentView {
                                     ForEach(captureTimelineItems(turns: turns, annotations: model.savedAnnotations)) { item in
                                         switch item {
                                         case .turn(let turn):
-                                            ScarecrowSpeakerTurnRow(turn: turn)
+                                            ScarecrowSpeakerTurnRow(
+                                                turn: turn,
+                                                otherSpeakers: (model.liveSpeakers?.speakers ?? [])
+                                                    .filter { $0.id != turn.speakerID },
+                                                lastHumanOpID: model.lastHumanOpID,
+                                                newSpeakerID: model.liveSpeakers?.nextSpeakerID(),
+                                                onSpeakerOp: { model.performSpeakerOp($0) })
                                         case .annotation(let annotation):
                                             HStack(alignment: .top, spacing: Self.transcriptColumnSpacing) {
                                                 annotationTimeCell(annotation)

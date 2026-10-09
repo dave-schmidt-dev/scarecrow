@@ -35,7 +35,8 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
     /// labels ("Speaker 1", "Speaker 2", ...), customizable via the optional `speakers` map.
     public static func turns(
         from entries: [ScarecrowLiveEntry],
-        speakers: [String: String] = [:]
+        speakers: [String: String] = [:],
+        journalAssignments: [String: (speakerID: String, name: String)] = [:]
     ) -> [ScarecrowSpeakerTurn] {
         var turns: [ScarecrowSpeakerTurn] = []
         turns.reserveCapacity(entries.count)
@@ -51,13 +52,20 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
             let rawSpeaker = entry.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
             let speakerID: String?
             let speakerName: String
+            let isHumanLabel: Bool
 
-            if let raw = rawSpeaker, !raw.isEmpty {
+            if let journal = journalAssignments[entry.entryID] {
+                speakerID = journal.speakerID
+                speakerName = journal.name
+                isHumanLabel = true
+            } else if let raw = rawSpeaker, !raw.isEmpty {
                 speakerID = raw
                 speakerName = speakers[raw] ?? raw
+                isHumanLabel = false
             } else if let mapped = speakers[sourceKey], !mapped.isEmpty {
                 speakerID = mapped
                 speakerName = mapped
+                isHumanLabel = false
             } else {
                 // A default number is spent only when a default is actually shown.
                 let name = stickySourceMap[sourceKey] ?? "Speaker \(nextSpeakerIndex)"
@@ -67,6 +75,7 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
                 }
                 speakerID = nil
                 speakerName = name
+                isHumanLabel = false
             }
 
             turns.append(
@@ -77,7 +86,7 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
                     text: entry.text ?? "",
                     speakerID: speakerID,
                     speakerName: speakerName,
-                    isHumanLabel: false
+                    isHumanLabel: isHumanLabel
                 )
             )
         }
