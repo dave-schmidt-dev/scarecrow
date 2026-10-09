@@ -32,7 +32,7 @@ def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
     source = mac_source()
     capture = capture_section(source)
     transcript_start = source.index("    var transcript: some View {")
-    transcript_end = source.index("    private var transcriptColumnHeader")
+    transcript_end = source.index("    private func scrollTranscriptToLatest")
     transcript = source[transcript_start:transcript_end]
 
     assert "GeometryReader" not in capture
@@ -131,7 +131,7 @@ def test_mac_controls_and_stacks_use_scarecrow_tokens() -> None:
     assert not re.search(r"\.buttonStyle\(\.(?:bordered|borderedProminent)\)", source)
 
     transcript_start = source.index('Text("LIVE TRANSCRIPT")')
-    transcript_end = source.index("if !model.transcriptLines.isEmpty", transcript_start)
+    transcript_end = source.index("ZStack(alignment: .bottom)", transcript_start)
     transcript_heading = source[transcript_start:transcript_end]
     assert ".scarecrowFont(ScarecrowFont.label)" in transcript_heading
     assert ".foregroundStyle(Color.scarecrowTextPrimary)" in transcript_heading
@@ -631,7 +631,7 @@ def test_live_transcript_pane_is_unframed_and_full_width() -> None:
     source = mac_source()
 
     transcript_start = source.index("    var transcript: some View {")
-    transcript_end = source.index("    private var transcriptColumnHeader")
+    transcript_end = source.index("    private func scrollTranscriptToLatest")
     transcript = source[transcript_start:transcript_end]
 
     # Live transcript is unframed: no ScarecrowSessionCard wrapping it.
@@ -662,7 +662,7 @@ def test_live_transcript_follow_observes_every_append_revision() -> None:
     source = mac_source()
     transcript_start = source.index("    var transcript: some View {")
     transcript_end = source.index(
-        "    private var transcriptColumnHeader", transcript_start
+        "    private func scrollTranscriptToLatest", transcript_start
     )
     transcript = source[transcript_start:transcript_end]
 
@@ -680,7 +680,7 @@ def test_annotation_editor_is_docked_outside_transcript_scroll_rows() -> None:
     source = mac_source()
     transcript_start = source.index("    var transcript: some View {")
     transcript_end = source.index(
-        "    private var transcriptColumnHeader", transcript_start
+        "    private func scrollTranscriptToLatest", transcript_start
     )
     transcript = source[transcript_start:transcript_end]
 
@@ -773,3 +773,17 @@ def test_legacy_recovery_admission_progress_is_visible_before_runtime_processing
     )
     assert "runtimeState == .processing" not in admission
     assert "model.runtimeState == .processing" in source[end : end + 120]
+
+
+def test_speaker_turn_row_has_chip_identifier() -> None:
+    """Speaker turn row exists and carries speaker chip accessibility identifier."""
+    turn_row_file = (
+        Path(__file__).resolve().parents[1]
+        / "native"
+        / "ScarecrowMac"
+        / "Views"
+        / "ScarecrowSpeakerTurnRow.swift"
+    )
+    assert turn_row_file.exists()
+    content = turn_row_file.read_text(encoding="utf-8")
+    assert "scarecrow.capture.speakerChip" in content

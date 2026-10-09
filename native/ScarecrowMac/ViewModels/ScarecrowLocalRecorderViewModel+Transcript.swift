@@ -367,6 +367,21 @@ extension ScarecrowLocalRecorderViewModel {
         }
     }
 
+    /// Current live mirror uniquely matching the active recording session ID, if any.
+    public var captureLiveMirror: ScarecrowLiveMirror? {
+        guard let sessionID = annotationSessionID, !sessionID.isEmpty else { return nil }
+        let matches = liveMirrors.values.filter { $0.address == sessionID || $0.recordingID == sessionID }
+        guard matches.count == 1 else { return nil }
+        return matches.first
+    }
+
+    /// Projected speaker turns for the active recording from its live mirror.
+    /// Returns nil when no mirror uniquely matches the current session, signalling lane fallback.
+    public var captureSpeakerTurns: [ScarecrowSpeakerTurn]? {
+        guard let mirror = captureLiveMirror else { return nil }
+        return ScarecrowSpeakerTurn.turns(from: mirror.orderedEntries)
+    }
+
     func record(_ error: Error) {
         errorMessage = error.localizedDescription
     }

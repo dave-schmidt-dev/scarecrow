@@ -259,70 +259,25 @@ def test_mac_decision_card_renders_markdown_prompt_and_tasks() -> None:
 
 
 def test_mac_transcript_is_a_four_column_time_aligned_table() -> None:
-    """A late first mic batch must render beside its recording timestamp.
-
-    The 2026-09-06 owner test exposed the failure in independent prose streams:
-    a mic line captured near the end of playback appeared at the top of the mic
-    column. Shared rows preserve the actual time relationship across lanes.
-    """
+    """Capture transcript renders speaker turns without column header."""
     mac = mac_source()
-    pane = mac[
-        mac.index("static let transcriptTimeColumnWidth") : mac.index(
-            "    private func transcriptLaneForeground"
-        )
-    ]
-    assert "Grid(" in pane
-    assert "GridRow" in pane
-    assert "containerRelativeFrame(" not in pane
-    assert "transcriptTimeCell(row)" in pane
-    assert "transcriptLaneCell(row.microphone, lane: .microphone)" in pane
-    assert "transcriptLaneCell(row.events, lane: .event)" in pane
-    assert "transcriptLaneCell(row.system, lane: .system)" in pane
-    order = [pane.index(f"row.{name}") for name in ("microphone", "events", "system")]
-    assert order == sorted(order)
-    assert "ScarecrowTranscriptBucket.elapsedLabel(row.startElapsed)" in pane
-    assert "ScarecrowTranscriptBucket.clockLabel(" in pane
-    assert ".fixedSize(horizontal: false, vertical: true)" in pane
-    # No per-line card: padding and bubbles are what broke the vertical flow.
-    assert ".padding(.vertical, 5)" not in pane
-    assert "transcriptLaneBackground" not in pane
-    # Scoped to row rendering: the pane's only rounded shape is the
-    # jump-to-latest control, which is an overlay and not a per-line card.
-    rows = pane[pane.index("Grid(") :]
-    assert "RoundedRectangle" not in rows
-    assert pane.count("RoundedRectangle") == pane[
-        pane.index("scarecrow.mac.liveTranscript.jumpToLatest") - 2000 : pane.index(
-            "scarecrow.mac.liveTranscript.jumpToLatest"
-        )
-    ].count("RoundedRectangle")
-    # The prefix survives where there is no column position to read.
-    assert "Text(line.displayText)" not in pane
-    assert ".displayText)" in pane
+    transcript_start = mac.index("    var transcript: some View {")
+    transcript_end = mac.index("    private func scrollTranscriptToLatest")
+    transcript = mac[transcript_start:transcript_end]
+    assert "ScarecrowSpeakerTurnRow(turn: turn)" in transcript
+    assert 'Text("MIC")' not in transcript
+    assert 'Text("SYSTEM")' not in transcript
+    assert 'Text("SYS AUDIO")' not in transcript
 
 
 def test_mac_transcript_gives_the_speech_lanes_the_width() -> None:
-    """The system-message column is a gutter, not a third speech lane.
-
-    From the owner's live 2026-09-04 run: four equal columns gave the gutter --
-    empty for most of a session -- the same width as the speech lanes, so the
-    captured audio wrapped early beside blank pane. The TUI this mirrors is
-    ``Time width=8`` fixed with ``Mic`` and ``Sys`` at ``ratio=1``.
-    """
+    """Lane fallback is reachable only when no live mirror exists."""
     mac = mac_source()
-    pane = mac[
-        mac.index("static let transcriptTimeColumnWidth") : mac.index(
-            "    private func transcriptLaneForeground"
-        )
-    ]
-    assert "static let transcriptEventColumnWidth: CGFloat = 168" in pane
-    cell = pane[pane.index("private func transcriptLaneCell") :]
-    assert (
-        "maxWidth: lane == .event ? Self.transcriptEventColumnWidth : .infinity" in cell
-    )
-    header = pane[pane.index("private var transcriptColumnHeader") :]
-    assert (
-        ".frame(width: Self.transcriptEventColumnWidth, alignment: .leading)" in header
-    )
+    transcript_start = mac.index("    var transcript: some View {")
+    transcript_end = mac.index("    private func scrollTranscriptToLatest")
+    transcript = mac[transcript_start:transcript_end]
+    assert "if let turns = model.captureSpeakerTurns" in transcript
+    assert "transcriptRows" in transcript
 
 
 def test_mac_capture_ring_is_pause_primary_with_no_standalone_stop() -> None:

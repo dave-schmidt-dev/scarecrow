@@ -477,6 +477,66 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
         return text
     }
 
+    func testLiveMirrorTranscriptRendersWithTwoSources() throws {
+        let bridge = CaptureFakeBridge()
+        let model = CaptureFakeBridge.model(bridge)
+        model.annotationSessionID = "/r/session-live"
+        let update = try ScarecrowLiveUpdate.decode([
+            "kind": "delta",
+            "recording_id": "rec-live",
+            "address": "/r/session-live",
+            "seq": 1,
+            "generation": 0,
+            "count": 2,
+            "prefix_digest": "p1",
+            "base_count": 0,
+            "base_prefix_digest": "p0",
+            "status": "accepted",
+            "suppressed": [],
+            "delta": [
+                "base_projection_digest": NSNull(),
+                "projection_digest": "d1",
+                "changed": [
+                    [
+                        "entry_id": "turn-mic",
+                        "entry_type": "transcript",
+                        "text": "Spoken on microphone",
+                        "source": "mic",
+                        "elapsed": 1.5,
+                        "is_deleted": false
+                    ],
+                    [
+                        "entry_id": "turn-sys",
+                        "entry_type": "transcript",
+                        "text": "Spoken on system audio",
+                        "source": "sys",
+                        "elapsed": 3.2,
+                        "is_deleted": false
+                    ]
+                ],
+                "removed": [],
+                "truncated": false,
+            ] as [String: Any],
+        ])
+        model.apply(event: .init(name: "recording_live", state: nil, text: nil, source: nil, micLevel: nil,
+                                 systemLevel: nil, elapsed: nil, decision: nil, liveUpdate: update))
+        let turns = try XCTUnwrap(model.captureSpeakerTurns)
+        XCTAssertEqual(turns.count, 2)
+        XCTAssertEqual(turns[0].speakerName, "Speaker 1")
+        XCTAssertEqual(turns[0].source, "mic")
+        XCTAssertEqual(turns[1].speakerName, "Speaker 2")
+        XCTAssertEqual(turns[1].source, "sys")
+
+        // Render the rows directly: a default ScarecrowMacContentView reads the
+        // real Keychain and blocks headless runs on an access prompt.
+        let host = NSHostingView(rootView: VStack { ForEach(turns) { ScarecrowSpeakerTurnRow(turn: $0) } })
+        host.frame = NSRect(x: 0, y: 0, width: 800, height: 200)
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+    }
+
     private func descendants(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap { descendants($0) }
     }

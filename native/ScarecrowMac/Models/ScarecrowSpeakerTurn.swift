@@ -1,0 +1,87 @@
+import Foundation
+
+/// Value type representing one speaker turn rendered in Capture's live transcript.
+public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let elapsed: Double?
+    public let source: String?
+    public let text: String
+    public let speakerID: String?
+    public let speakerName: String
+    public let isHumanLabel: Bool
+
+    public init(
+        id: String,
+        elapsed: Double?,
+        source: String?,
+        text: String,
+        speakerID: String?,
+        speakerName: String,
+        isHumanLabel: Bool = false
+    ) {
+        self.id = id
+        self.elapsed = elapsed
+        self.source = source
+        self.text = text
+        self.speakerID = speakerID
+        self.speakerName = speakerName
+        self.isHumanLabel = isHumanLabel
+    }
+
+    /// Pure builder projecting live mirror entries into speaker turns.
+    ///
+    /// Preserves mirror order; excludes deleted and non-transcript entries. Explicit non-empty
+    /// speaker fields take precedence; otherwise sources receive sticky first-appearance default
+    /// labels ("Speaker 1", "Speaker 2", ...), customizable via the optional `speakers` map.
+    public static func turns(
+        from entries: [ScarecrowLiveEntry],
+        speakers: [String: String] = [:]
+    ) -> [ScarecrowSpeakerTurn] {
+        var turns: [ScarecrowSpeakerTurn] = []
+        turns.reserveCapacity(entries.count)
+
+        var stickySourceMap: [String: String] = [:]
+        var nextSpeakerIndex = 1
+
+        for entry in entries {
+            if entry.isDeleted { continue }
+            if let entryType = entry.entryType, entryType != "transcript" { continue }
+
+            let sourceKey = entry.source ?? ""
+            let rawSpeaker = entry.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let speakerID: String?
+            let speakerName: String
+
+            if let raw = rawSpeaker, !raw.isEmpty {
+                speakerID = raw
+                speakerName = speakers[raw] ?? raw
+            } else if let mapped = speakers[sourceKey], !mapped.isEmpty {
+                speakerID = mapped
+                speakerName = mapped
+            } else {
+                // A default number is spent only when a default is actually shown.
+                let name = stickySourceMap[sourceKey] ?? "Speaker \(nextSpeakerIndex)"
+                if stickySourceMap[sourceKey] == nil {
+                    stickySourceMap[sourceKey] = name
+                    nextSpeakerIndex += 1
+                }
+                speakerID = nil
+                speakerName = name
+            }
+
+            turns.append(
+                ScarecrowSpeakerTurn(
+                    id: entry.entryID,
+                    elapsed: entry.elapsed,
+                    source: entry.source,
+                    text: entry.text ?? "",
+                    speakerID: speakerID,
+                    speakerName: speakerName,
+                    isHumanLabel: false
+                )
+            )
+        }
+
+        return turns
+    }
+}

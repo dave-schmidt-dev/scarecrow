@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 /// One canonical projection entry carried by a `recording_live` delta. The
 /// native client never recomputes projection fields; it stores exactly what the
@@ -6,11 +7,33 @@ import Foundation
 public struct ScarecrowLiveEntry: Equatable, Sendable {
     public let entryID: String
     public let entryType: String?
+    public let source: String?
+    public let elapsed: Double?
     public let text: String?
     public let speaker: String?
     public let isDeleted: Bool
     /// Canonical JSON of the whole entry, so unmodelled fields still compare exactly.
     public let canonicalJSON: Data
+
+    public init(
+        entryID: String,
+        entryType: String? = nil,
+        source: String? = nil,
+        elapsed: Double? = nil,
+        text: String? = nil,
+        speaker: String? = nil,
+        isDeleted: Bool = false,
+        canonicalJSON: Data = Data()
+    ) {
+        self.entryID = entryID
+        self.entryType = entryType
+        self.source = source
+        self.elapsed = elapsed
+        self.text = text
+        self.speaker = speaker
+        self.isDeleted = isDeleted
+        self.canonicalJSON = canonicalJSON
+    }
 }
 
 public struct ScarecrowLiveDelta: Equatable, Sendable {
@@ -87,14 +110,22 @@ public struct ScarecrowLiveUpdate: Equatable, Sendable {
                      changed: try changed.map(decodeEntry), removed: removed, truncated: truncated)
     }
 
+    private static func decodeElapsed(_ value: Any?) -> Double? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        return number.doubleValue
+    }
+
     /// Strict canonical entry decode shared by deltas and resync documents.
     static func decodeEntry(_ item: [String: Any]) throws -> ScarecrowLiveEntry {
         guard let id = item["entry_id"] as? String,
               let isDeleted = recordingWireBoolean(item["is_deleted"]),
               let json = try? JSONSerialization.data(withJSONObject: item, options: [.sortedKeys])
         else { throw ScarecrowBridgeClientError.invalidFrame }
-        return .init(entryID: id, entryType: item["entry_type"] as? String, text: item["text"] as? String,
-                     speaker: item["speaker"] as? String, isDeleted: isDeleted, canonicalJSON: json)
+        let source = item["source"] as? String
+        let elapsed = decodeElapsed(item["elapsed"])
+        return .init(entryID: id, entryType: item["entry_type"] as? String, source: source, elapsed: elapsed,
+                     text: item["text"] as? String, speaker: item["speaker"] as? String, isDeleted: isDeleted,
+                     canonicalJSON: json)
     }
 }
 

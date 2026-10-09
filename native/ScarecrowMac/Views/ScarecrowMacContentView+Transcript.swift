@@ -36,17 +36,32 @@ extension ScarecrowMacContentView {
                 .foregroundStyle(Color.scarecrowTextPrimary)
             liveSyncNoticeView
             liveSuggestionNoticeView
-            if !model.transcriptLines.isEmpty || !model.savedAnnotations.isEmpty {
-                transcriptColumnHeader
-            }
             ZStack(alignment: .bottom) {
-                if model.transcriptLines.isEmpty && model.savedAnnotations.isEmpty && annotationPane.selectedCategory == nil {
+                let hasMirrorTurns = model.captureSpeakerTurns.map { !$0.isEmpty }
+                let isTranscriptEmpty = (hasMirrorTurns ?? !model.transcriptLines.isEmpty) == false
+                if isTranscriptEmpty && model.savedAnnotations.isEmpty && annotationPane.selectedCategory == nil {
                     transcriptEmptyState
                 }
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                            transcriptRows
+                            if let turns = model.captureSpeakerTurns {
+                                LazyVStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+                                    ForEach(captureTimelineItems(turns: turns, annotations: model.savedAnnotations)) { item in
+                                        switch item {
+                                        case .turn(let turn):
+                                            ScarecrowSpeakerTurnRow(turn: turn)
+                                        case .annotation(let annotation):
+                                            HStack(alignment: .top, spacing: Self.transcriptColumnSpacing) {
+                                                annotationTimeCell(annotation)
+                                                annotationRowCell(annotation)
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                transcriptRows
+                            }
                         }
                         .accessibilityIdentifier("live-transcript")
                         Color.clear
@@ -91,6 +106,11 @@ extension ScarecrowMacContentView {
                             scrollTranscriptToLatest(proxy)
                         }
                     }
+                    .onChange(of: model.liveMirrors) { _, _ in
+                        if model.isFollowingTranscript {
+                            scrollTranscriptToLatest(proxy)
+                        }
+                    }
                     .onChange(of: model.savedAnnotations.count) { _, _ in
                         if model.isFollowingTranscript {
                             scrollTranscriptToLatest(proxy)
@@ -103,7 +123,9 @@ extension ScarecrowMacContentView {
                     }
                     .safeAreaInset(edge: .bottom, spacing: ScarecrowDesign.Spacing.m) {
                         VStack(alignment: .trailing, spacing: ScarecrowDesign.Spacing.s) {
-                            if !model.isFollowingTranscript && (!model.transcriptLines.isEmpty || !model.savedAnnotations.isEmpty) {
+                            let hasContent = (model.captureSpeakerTurns.map { !$0.isEmpty } ?? !model.transcriptLines.isEmpty)
+                                || !model.savedAnnotations.isEmpty
+                            if !model.isFollowingTranscript && hasContent {
                                 Button {
                                     model.jumpToLatestTranscript()
                                 } label: {
@@ -176,19 +198,48 @@ extension ScarecrowMacContentView {
         .accessibilityIdentifier("scarecrow.mac.liveTranscript.emptyState")
     }
 
-    /// Names the four columns. The textual "[MIC] " prefix is gone from the rows,
-    /// so the header is what identifies which column is which.
-    private var transcriptColumnHeader: some View {
-        HStack(alignment: .bottom, spacing: Self.transcriptColumnSpacing) {
-            Text("TIME").frame(width: Self.transcriptTimeColumnWidth, alignment: .leading)
-            Text("MIC").frame(maxWidth: .infinity, alignment: .leading)
-            Text("SYSTEM")
-                .frame(width: Self.transcriptEventColumnWidth, alignment: .leading)
-            Text("SYS AUDIO").frame(maxWidth: .infinity, alignment: .leading)
+    private enum CaptureTimelineItem: Identifiable {
+        case turn(ScarecrowSpeakerTurn)
+        case annotation(ScarecrowMacSavedAnnotation)
+
+        var id: String {
+            switch self {
+            case .turn(let turn): return turn.id
+            case .annotation(let annotation): return "annotation-\(annotation.id.uuidString)"
+            }
         }
-        .scarecrowFont(ScarecrowFont.eyebrow)
-        .foregroundStyle(Color.scarecrowTextMuted)
-        .accessibilityHidden(true)
+    }
+
+    private func captureTimelineItems(
+        turns: [ScarecrowSpeakerTurn],
+        annotations: [ScarecrowMacSavedAnnotation]
+    ) -> [CaptureTimelineItem] {
+        let sortedAnnotations = annotations.enumerated().sorted { first, second in
+            if first.element.elapsed != second.element.elapsed {
+                return first.element.elapsed < second.element.elapsed
+            }
+            return first.offset < second.offset
+        }.map(\.element)
+
+        var items: [CaptureTimelineItem] = []
+        items.reserveCapacity(turns.count + sortedAnnotations.count)
+        var annIndex = 0
+
+        for turn in turns {
+            let turnElapsed = turn.elapsed ?? 0
+            while annIndex < sortedAnnotations.count && sortedAnnotations[annIndex].elapsed < turnElapsed {
+                items.append(.annotation(sortedAnnotations[annIndex]))
+                annIndex += 1
+            }
+            items.append(.turn(turn))
+        }
+
+        while annIndex < sortedAnnotations.count {
+            items.append(.annotation(sortedAnnotations[annIndex]))
+            annIndex += 1
+        }
+
+        return items
     }
 
     /// Stacked elapsed recording time over wall-clock time, as the TUI shows it.
