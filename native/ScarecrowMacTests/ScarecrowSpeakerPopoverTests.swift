@@ -271,4 +271,24 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
         XCTAssertEqual(updatedTurns[0].speakerID, "ls:1")
         XCTAssertTrue(updatedTurns[0].isHumanLabel)
     }
+
+    /// The runtime's session id is the full session path while the mirror's address is its folder name.
+    func testFullPathSessionIDMatchesMirrorFolderAddress() throws {
+        let model = makeModel(bridge: PopoverTestFakeBridge())
+        model.annotationSessionID = "/Users/someone/recordings/2026-10-09_10-00-00_call"
+        model.applyLive(try ScarecrowLiveUpdate.decode([
+            "kind": "delta", "recording_id": "rec-stable-1", "address": "2026-10-09_10-00-00_call",
+            "seq": 1, "generation": 0, "count": 1, "prefix_digest": "p1", "base_count": 0,
+            "base_prefix_digest": "p0", "status": "accepted", "suppressed": [],
+            "delta": [
+                "base_projection_digest": NSNull(), "projection_digest": "d1",
+                "changed": [[
+                    "entry_id": "line_0", "entry_type": "transcript", "source": "mic",
+                    "elapsed": 1.0, "text": "Hello", "is_deleted": false
+                ] as [String: Any]],
+                "removed": [] as [String], "truncated": false
+            ] as [String: Any]
+        ]))
+        XCTAssertEqual(try XCTUnwrap(model.captureSpeakerTurns).map(\.id), ["line_0"])
+    }
 }

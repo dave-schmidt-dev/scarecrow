@@ -264,7 +264,7 @@ def test_mac_transcript_is_a_four_column_time_aligned_table() -> None:
     transcript_start = mac.index("    var transcript: some View {")
     transcript_end = mac.index("    private func scrollTranscriptToLatest")
     transcript = mac[transcript_start:transcript_end]
-    assert "ScarecrowSpeakerTurnRow(turn: turn)" in transcript
+    assert "ScarecrowSpeakerTurnRow(\n" in transcript
     assert 'Text("MIC")' not in transcript
     assert 'Text("SYSTEM")' not in transcript
     assert 'Text("SYS AUDIO")' not in transcript

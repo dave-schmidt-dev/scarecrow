@@ -109,11 +109,13 @@ class ProcessEmbedder:
         return np.asarray(self._receive(self._timeouts[1])[1], dtype=np.float64)
 
     def close(self, timeout: float = 2.0) -> None:
-        """Stop the child: polite stop, then terminate, then kill, all bounded."""
+        """Stop the child: terminate, then kill, both bounded.
+
+        No polite stop message: a send can block while an unread embed request
+        fills the pipe, which would hang Stop.
+        """
         with contextlib.suppress(Exception):
-            self._conn.send(("stop",))
-        with contextlib.suppress(Exception):
-            for stop in (lambda: None, self._proc.terminate, self._proc.kill):
+            for stop in (self._proc.terminate, self._proc.kill):
                 if self._proc.is_alive():
                     stop()
                     self._proc.join(timeout / 3)

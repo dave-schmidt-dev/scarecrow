@@ -141,7 +141,12 @@ def test_below_change_threshold_detect_leaves_human_correction(tmp_path):
     run(det, tmp_path, [("line_1", tone(2))], 1)
     append_op(
         tmp_path,
-        {"op": "assign", "entry_id": "line_1", "speaker_id": "ls:9", "scope": "turn"},
+        {
+            "op": "assign",
+            "entry_id": "line_1",
+            "speaker_id": "ls:9",
+            "scope": "following",
+        },
     )
     assert det.submit("line_2", "mic", tone(2), RATE)  # new voice: below bar
     wait_for(lambda: det.embeddings == 2)

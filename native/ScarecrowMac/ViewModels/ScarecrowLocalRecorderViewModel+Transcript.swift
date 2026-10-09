@@ -375,7 +375,11 @@ extension ScarecrowLocalRecorderViewModel {
     /// Current live mirror uniquely matching the active recording session ID, if any.
     public var captureLiveMirror: ScarecrowLiveMirror? {
         guard let sessionID = annotationSessionID, !sessionID.isEmpty else { return nil }
-        let matches = liveMirrors.values.filter { $0.address == sessionID || $0.recordingID == sessionID }
+        // The runtime's session id is the full session path; a mirror's address is its folder name.
+        let folder = URL(fileURLWithPath: sessionID).lastPathComponent
+        let matches = liveMirrors.values.filter {
+            $0.address == sessionID || $0.recordingID == sessionID || $0.address == folder
+        }
         guard matches.count == 1 else { return nil }
         return matches.first
     }

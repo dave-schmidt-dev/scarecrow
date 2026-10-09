@@ -64,8 +64,8 @@ JOURNAL = [
     ),
     # Human label plus assign on sys.
     _op("l1", op="label", speaker_id="ls:60", name="Human Hana"),
-    _op("a1", op="assign", entry_id="line_1200", speaker_id="ls:60", scope="turn"),
-    _op("a2", op="assign", entry_id="line_1700", speaker_id="ls:70", scope="turn"),
+    _op("a1", op="assign", entry_id="line_1200", speaker_id="ls:60", scope="following"),
+    _op("a2", op="assign", entry_id="line_1700", speaker_id="ls:70", scope="following"),
 ]
 
 
@@ -229,8 +229,14 @@ def test_oversized_publication_is_skipped_and_later_edits_still_work(tmp_path, c
     store, session = _seed(tmp_path)
     ops = [
         _op("l", op="label", speaker_id="ls:60", name="Human Hana"),
-        _op("a", op="assign", entry_id="line_0", speaker_id="ls:60", scope="turn"),
-        _op("b", op="assign", entry_id="line_1000", speaker_id="ls:60", scope="turn"),
+        _op("a", op="assign", entry_id="line_0", speaker_id="ls:60", scope="following"),
+        _op(
+            "b",
+            op="assign",
+            entry_id="line_1000",
+            speaker_id="ls:60",
+            scope="following",
+        ),
     ]
     (session / JOURNAL_FILENAME).write_text("".join(json.dumps(o) + "\n" for o in ops))
     revision = store.load_document(SESSION).revision

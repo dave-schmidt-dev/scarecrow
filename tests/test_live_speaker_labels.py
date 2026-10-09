@@ -67,17 +67,43 @@ def test_journal_append_read_and_skipped_corrupt_line(tmp_path: Path) -> None:
 def test_first_appearance_defaults_are_speaker_1_then_speaker_2() -> None:
     entries = [("line_0", "mic"), ("line_1", "sys")]
     state = fold([], entries)
-    assert state.assignments["line_0"] == "ls:1"
-    assert state.assignments["line_1"] == "ls:2"
-    assert state.speakers["ls:1"]["name"] == "Speaker 1"
-    assert state.speakers["ls:2"]["name"] == "Speaker 2"
-    assert state.speakers["ls:1"]["color_index"] == 0
-    assert state.speakers["ls:2"]["color_index"] == 1
-    assert not state.speakers["ls:1"]["human"]
-    assert not state.speakers["ls:2"]["human"]
+    assert state.assignments["line_0"] == "ls:mic"
+    assert state.assignments["line_1"] == "ls:sys"
+    assert state.speakers["ls:mic"]["name"] == "Speaker 1"
+    assert state.speakers["ls:sys"]["name"] == "Speaker 2"
+    assert state.speakers["ls:mic"]["color_index"] == 0
+    assert state.speakers["ls:sys"]["color_index"] == 1
+    assert not state.speakers["ls:mic"]["human"]
+    assert not state.speakers["ls:sys"]["human"]
 
 
-def test_sticky_default_follows_last_correction_for_later_turns_of_source() -> None:
+def test_renaming_a_default_speaker_keeps_its_turns() -> None:
+    entries = [("line_0", "mic"), ("line_1", "mic")]
+    ops = [{"op": "label", "op_id": "1", "speaker_id": "ls:mic", "name": "Alice"}]
+    state = fold(ops, entries)
+    assert state.assignments == {"line_0": "ls:mic", "line_1": "ls:mic"}
+    assert state.speakers["ls:mic"]["name"] == "Alice"
+    assert state.speakers["ls:mic"]["human"] is True
+
+
+def test_earlier_detection_survives_a_later_label_of_that_speaker() -> None:
+    entries = [("line_0", "mic")]
+    ops = [
+        {
+            "op": "detect",
+            "op_id": "1",
+            "entry_id": "line_0",
+            "speaker_id": "ls:9",
+            "confidence": 0.8,
+        },
+        {"op": "label", "op_id": "2", "speaker_id": "ls:9", "name": "Alice"},
+    ]
+    state = fold(ops, entries)
+    assert state.assignments["line_0"] == "ls:9"
+    assert state.speakers["ls:9"]["name"] == "Alice"
+
+
+def test_turn_scope_changes_only_that_turn() -> None:
     entries = [("line_0", "mic"), ("line_1", "mic"), ("line_2", "mic")]
     ops = [
         {
@@ -90,8 +116,41 @@ def test_sticky_default_follows_last_correction_for_later_turns_of_source() -> N
     ]
     state = fold(ops, entries)
     assert state.assignments["line_0"] == "ls:2"
+    assert state.assignments["line_1"] == "ls:mic"
+    assert state.assignments["line_2"] == "ls:mic"
+
+
+def test_following_scope_is_sticky_but_a_later_detection_may_change_a_follower() -> (
+    None
+):
+    entries = [("line_0", "mic"), ("line_1", "mic"), ("line_2", "mic")]
+    ops = [
+        {
+            "op": "assign",
+            "op_id": "1",
+            "entry_id": "line_0",
+            "speaker_id": "ls:2",
+            "scope": "following",
+        },
+        {
+            "op": "detect",
+            "op_id": "2",
+            "entry_id": "line_2",
+            "speaker_id": "ls:3",
+            "confidence": 0.9,
+        },
+        {
+            "op": "detect",
+            "op_id": "3",
+            "entry_id": "line_0",
+            "speaker_id": "ls:3",
+            "confidence": 0.9,
+        },
+    ]
+    state = fold(ops, entries)
+    assert state.assignments["line_0"] == "ls:2"  # the clicked turn is pinned
     assert state.assignments["line_1"] == "ls:2"
-    assert state.assignments["line_2"] == "ls:2"
+    assert state.assignments["line_2"] == "ls:3"
 
 
 def test_assign_scope_following_reassigns_only_later_entries_of_same_old_speaker() -> (
@@ -113,8 +172,8 @@ def test_assign_scope_following_reassigns_only_later_entries_of_same_old_speaker
         }
     ]
     state = fold(ops, entries)
-    assert state.assignments["line_0"] == "ls:1"
-    assert state.assignments["line_1"] == "ls:2"
+    assert state.assignments["line_0"] == "ls:mic"
+    assert state.assignments["line_1"] == "ls:sys"
     assert state.assignments["line_2"] == "ls:3"
     assert state.assignments["line_3"] == "ls:3"
 
@@ -152,7 +211,8 @@ def test_later_detect_cannot_override_human_assign_nor_labeled() -> None:
     ]
     state = fold(ops, entries)
     assert state.assignments["line_0"] == "ls:2"
-    assert state.assignments["line_1"] == "ls:2"
+    # "This turn" does not pin the next turn, so its detection applies.
+    assert state.assignments["line_1"] == "ls:4"
     assert state.speakers["ls:2"]["name"] == "Alice"
     assert state.speakers["ls:2"]["human"] is True
 
@@ -174,7 +234,7 @@ def test_undo_restores_prior_speaker() -> None:
         },
     ]
     state = fold(ops, entries)
-    assert state.assignments["line_0"] == "ls:1"
+    assert state.assignments["line_0"] == "ls:mic"
 
 
 def test_chained_merges_resolve_to_final_target() -> None:

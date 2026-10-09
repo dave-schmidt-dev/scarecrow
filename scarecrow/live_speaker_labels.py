@@ -142,6 +142,11 @@ def read_ops(session_dir: Path | str) -> tuple[list[dict[str, object]], int]:
     return valid_ops, skipped
 
 
+def default_speaker_id(source: str) -> str:
+    """Sticky default speaker id of ``source`` (``ls:mic``, ``ls:sys``)."""
+    return f"ls:{source}"
+
+
 def next_speaker_id(ops: Sequence[Mapping[str, object]]) -> str:
     """Allocate the next opaque live speaker id ls:<n>."""
     max_n, pattern = 0, re.compile(r"^ls:(\d+)$")
@@ -219,28 +224,12 @@ def fold(
             if isinstance(name, str) and name:
                 detect_names[sid] = name
 
+    # One sticky default per source. Its id names the source, so it is stable
+    # across folds and never collides with allocated numeric ``ls:<n>`` ids;
+    # a human op that names it (rename, merge) keeps addressing the same turns.
     assignments, human_assigned, detected_entries = {}, set(), set()
-    last_by_src, d_count = {}, 0
-    used_sids = {
-        canon(str(op[k]))
-        for op in active_ops
-        for k in ("speaker_id", "from_speaker_id", "into_speaker_id")
-        if k in op
-    }
-
-    def next_default() -> str:
-        nonlocal d_count
-        while True:
-            d_count += 1
-            cand = f"ls:{d_count}"
-            if cand not in used_sids:
-                used_sids.add(cand)
-                return cand
-
     for eid, src in entry_list:
-        if src not in last_by_src:
-            last_by_src[src] = next_default()
-        assignments[eid] = last_by_src[src]
+        assignments[eid] = canon(default_speaker_id(src))
 
     entry_src = dict(entry_list)
 
@@ -254,14 +243,19 @@ def fold(
                     break
                 assignments[ek] = spk
 
+    # Confirmation applies from the human op onward: an earlier detection into a
+    # speaker the user later names keeps its turns.
+    confirmed_so_far: set[str] = set()
     for op in active_ops:
         ot = op.get("op")
-        if ot == "detect":
+        if ot == "label":
+            confirmed_so_far.add(canon(str(op["speaker_id"])))
+        elif ot == "detect":
             eid = str(op.get("entry_id", ""))
             if eid in assignments and eid not in human_assigned:
                 t_spk = canon(str(op.get("speaker_id", "")))
                 cur_spk = assignments[eid]
-                if cur_spk not in human_confirmed and t_spk not in human_confirmed:
+                if cur_spk not in confirmed_so_far and t_spk not in confirmed_so_far:
                     assignments[eid] = t_spk
                     detected_entries.add(eid)
                     update_sticky(eid, t_spk, entry_src.get(eid, "mic"))
@@ -273,20 +267,24 @@ def fold(
                 assignments[eid] = t_spk
                 human_assigned.add(eid)
                 detected_entries.discard(eid)
-                update_sticky(eid, t_spk, entry_src.get(eid, "mic"))
                 if op.get("scope") == "following":
+                    # Later turns follow the correction without being pinned, so a
+                    # confident later detection can still change them.
                     found = False
                     for ek, _ in entry_list:
                         if ek == eid:
                             found = True
-                        elif found and assignments.get(ek) == old_spk:
+                        elif (
+                            found
+                            and ek not in human_assigned
+                            and assignments.get(ek) == old_spk
+                        ):
                             assignments[ek] = t_spk
-                            human_assigned.add(ek)
                             detected_entries.discard(ek)
-                            update_sticky(ek, t_spk, entry_src.get(ek, "mic"))
         elif ot == "merge":
             f_spk = canon(str(op.get("from_speaker_id", "")))
             i_spk = canon(str(op.get("into_speaker_id", "")))
+            confirmed_so_far.add(i_spk)
             for k, v in list(assignments.items()):
                 if v == f_spk:
                     assignments[k] = i_spk

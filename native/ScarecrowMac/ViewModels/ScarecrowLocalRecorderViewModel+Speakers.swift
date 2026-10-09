@@ -30,6 +30,8 @@ extension ScarecrowLocalRecorderViewModel {
         }
         let snapshot = try ScarecrowLiveSpeakers.decode(response.payloadDictionary)
         applyLiveSpeakers(snapshot)
+        // A late reply from another session must not become this session's Undo target.
+        guard liveSpeakers == snapshot else { return snapshot }
         switch op {
         case .label, .assign, .merge:
             if let opID = snapshot.opID, !opID.isEmpty { lastHumanOpID = opID }
