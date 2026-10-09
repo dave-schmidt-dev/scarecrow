@@ -14,6 +14,7 @@ from scarecrow.live_speaker_labels import (
     next_speaker_id,
     read_ops,
     snapshot,
+    speaker_entries,
     validate_op,
 )
 
@@ -300,3 +301,39 @@ def test_snapshot_truncation_when_over_budget() -> None:
     assert snap.get("truncated") is True
     assert len(snap["assignments"]) < 100
     assert "line_99" in snap["assignments"]
+
+
+def test_notes_never_spend_a_default_speaker_number(tmp_path):
+    """A [NAME] note between lines must not become a hidden "Speaker 2"."""
+    from scarecrow.recording_document_io import load_source_entries
+
+    events = [
+        {"type": "transcript", "text": "a", "source": "sys", "elapsed": 0},
+        {
+            "type": "note",
+            "tag": "NAME",
+            "text": "Podcast",
+            "annotation_id": "x",
+            "source": "mac",
+            "elapsed": 13,
+        },
+        {"type": "transcript", "text": "b", "source": "sys", "elapsed": 20},
+    ]
+    (tmp_path / "transcript.jsonl").write_text(
+        "".join(json.dumps(e) + "\n" for e in events)
+    )
+    _, entries = load_source_entries(tmp_path)
+    spoken = speaker_entries(entries)
+    assert [eid for eid, _ in spoken] == ["line_0", "line_2"]
+    ops = [
+        {
+            "op": "detect",
+            "op_id": "1",
+            "ts": 1.0,
+            "entry_id": "line_2",
+            "speaker_id": "ls:1",
+            "confidence": 0.9,
+        }
+    ]
+    names = {sid: v["name"] for sid, v in fold(ops, spoken).speakers.items()}
+    assert names == {"ls:sys": "Speaker 1", "ls:1": "Speaker 2"}

@@ -49,9 +49,10 @@ extension ScarecrowMacContentView {
                                 LazyVStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                                     ForEach(captureTimelineItems(turns: turns, annotations: model.savedAnnotations)) { item in
                                         switch item {
-                                        case .turn(let turn):
+                                        case .turn(let turn, let continues):
                                             ScarecrowSpeakerTurnRow(
                                                 turn: turn,
+                                                isContinuation: continues,
                                                 otherSpeakers: (model.liveSpeakers?.speakers ?? [])
                                                     .filter { $0.id != turn.speakerID },
                                                 lastHumanOpID: model.lastHumanOpID,
@@ -210,12 +211,12 @@ extension ScarecrowMacContentView {
     }
 
     private enum CaptureTimelineItem: Identifiable {
-        case turn(ScarecrowSpeakerTurn)
+        case turn(ScarecrowSpeakerTurn, continues: Bool)
         case annotation(ScarecrowMacSavedAnnotation)
 
         var id: String {
             switch self {
-            case .turn(let turn): return turn.id
+            case .turn(let turn, _): return turn.id
             case .annotation(let annotation): return "annotation-\(annotation.id.uuidString)"
             }
         }
@@ -242,7 +243,10 @@ extension ScarecrowMacContentView {
                 items.append(.annotation(sortedAnnotations[annIndex]))
                 annIndex += 1
             }
-            items.append(.turn(turn))
+            // An annotation between two lines starts a new run.
+            var previous: ScarecrowSpeakerTurn?
+            if case .turn(let last, _) = items.last { previous = last }
+            items.append(.turn(turn, continues: turn.continues(previous)))
         }
 
         while annIndex < sortedAnnotations.count {

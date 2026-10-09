@@ -224,21 +224,23 @@ public struct ScarecrowSpeakerPopover: View {
 
             // Split
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                Text("SPLIT")
+                Text("WRONG SPEAKER? MOVE TO A NEW ONE")
                     .scarecrowFont(ScarecrowFont.label)
                     .foregroundStyle(Color.scarecrowTextSecondary)
 
                 HStack(spacing: ScarecrowDesign.Spacing.s) {
-                    Button("This turn") {
+                    Button("This line") {
                         Task { await viewModel.splitTurn() }
                     }
                     .scarecrowFont(ScarecrowFont.label)
+                    .help("Give only this line to a new speaker")
                     .accessibilityIdentifier("scarecrow.speakerPopover.splitTurn")
 
-                    Button("This and following") {
+                    Button("This line onward") {
                         Task { await viewModel.splitFollowing() }
                     }
                     .scarecrowFont(ScarecrowFont.label)
+                    .help("Give this line and the lines after it to a new speaker")
                     .accessibilityIdentifier("scarecrow.speakerPopover.splitFollowing")
                 }
                 .disabled(viewModel.newSpeakerID == nil)

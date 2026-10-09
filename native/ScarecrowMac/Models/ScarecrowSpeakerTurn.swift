@@ -28,6 +28,14 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
         self.isHumanLabel = isHumanLabel
     }
 
+    /// True when this turn continues `previous`: same speaker on the same source,
+    /// so Capture shows the speaker chip and source tag only once per run.
+    public func continues(_ previous: ScarecrowSpeakerTurn?) -> Bool {
+        guard let previous, previous.source == source else { return false }
+        if let id = speakerID, let previousID = previous.speakerID { return id == previousID }
+        return previous.speakerName == speakerName
+    }
+
     /// Pure builder projecting live mirror entries into speaker turns.
     ///
     /// Preserves mirror order; excludes deleted and non-transcript entries. Explicit non-empty

@@ -189,4 +189,16 @@ final class ScarecrowSpeakerTurnTests: XCTestCase {
         XCTAssertEqual(turns[2].speakerName, "Interviewee")
         XCTAssertEqual(turns[2].speakerID, "SPEAKER_00")
     }
+
+    func testContinuationNeedsSameSpeakerAndSource() {
+        func turn(_ id: String, _ speakerID: String?, _ name: String, _ source: String) -> ScarecrowSpeakerTurn {
+            ScarecrowSpeakerTurn(id: id, elapsed: 0, source: source, text: "", speakerID: speakerID, speakerName: name)
+        }
+        let first = turn("a", "ls:1", "Speaker 1", "sys")
+        XCTAssertFalse(first.continues(nil))
+        XCTAssertTrue(turn("b", "ls:1", "Speaker 1", "sys").continues(first))
+        XCTAssertFalse(turn("c", "ls:2", "Speaker 2", "sys").continues(first))
+        XCTAssertFalse(turn("d", "ls:1", "Speaker 1", "mic").continues(first))
+        XCTAssertTrue(turn("e", nil, "Speaker 1", "sys").continues(turn("f", nil, "Speaker 1", "sys")))
+    }
 }

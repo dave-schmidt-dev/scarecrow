@@ -16,6 +16,7 @@ from scarecrow.live_speaker_labels import (
     fold,
     read_ops,
     snapshot,
+    speaker_entries,
     validate_op,
 )
 from scarecrow.recording_document_io import load_source_entries
@@ -88,7 +89,8 @@ def handle_live_speaker_op(
 
     appended_op_id: object = None
     entries = _read_session_entries(session_path)
-    known_entry_ids = {e.entry_id for e in entries}
+    spoken = speaker_entries(entries)
+    known_entry_ids = {eid for eid, _ in spoken}
 
     if op_type != "snapshot":
         try:
@@ -117,8 +119,7 @@ def handle_live_speaker_op(
             ) from exc
 
     ops, skipped = read_ops(session_path)
-    ordered_entries = [(e.entry_id, e.source) for e in entries]
-    speaker_state = fold(ops, ordered_entries)
+    speaker_state = fold(ops, spoken)
     if skipped:
         speaker_state = LiveSpeakerState(
             speakers=speaker_state.speakers,

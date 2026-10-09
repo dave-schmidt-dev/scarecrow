@@ -10,11 +10,16 @@ public struct ScarecrowSpeakerTurnRow: View {
     public var lastHumanOpID: String?
     public var newSpeakerID: String?
     public var onSpeakerOp: ScarecrowSpeakerOpHandler?
+    /// A continuation line hides its chip and source tag (kept for alignment)
+    /// until hovered, so a run of one speaker reads as one block.
+    public var isContinuation: Bool
 
     @State private var isPresented = false
+    @State private var isHovering = false
 
     public init(
         turn: ScarecrowSpeakerTurn,
+        isContinuation: Bool = false,
         onChipTap: @escaping () -> Void = {},
         otherSpeakers: [ScarecrowLiveSpeaker] = [],
         lastHumanOpID: String? = nil,
@@ -22,6 +27,7 @@ public struct ScarecrowSpeakerTurnRow: View {
         onSpeakerOp: ScarecrowSpeakerOpHandler? = nil
     ) {
         self.turn = turn
+        self.isContinuation = isContinuation
         self.onChipTap = onChipTap
         self.otherSpeakers = otherSpeakers
         self.lastHumanOpID = lastHumanOpID
@@ -50,6 +56,8 @@ public struct ScarecrowSpeakerTurnRow: View {
                     )
             }
             .buttonStyle(.plain)
+            .opacity(showsSpeakerLabel ? 1 : 0)
+            .accessibilityHidden(!showsSpeakerLabel)
             .accessibilityIdentifier("scarecrow.capture.speakerChip")
             .popover(isPresented: $isPresented, arrowEdge: .bottom) {
                 ScarecrowSpeakerPopover(
@@ -67,6 +75,7 @@ public struct ScarecrowSpeakerTurnRow: View {
             Text(Self.sourceLabel(turn.source))
                 .scarecrowFont(.caption.monospaced())
                 .foregroundStyle(Self.sourceColor(turn.source))
+                .opacity(showsSpeakerLabel ? 1 : 0)
 
             Text(turn.text)
                 .scarecrowFont(ScarecrowFont.body)
@@ -74,8 +83,12 @@ public struct ScarecrowSpeakerTurnRow: View {
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
         .accessibilityIdentifier("scarecrow.capture.turn.\(turn.id)")
     }
+
+    private var showsSpeakerLabel: Bool { !isContinuation || isHovering || isPresented }
 
     private static func formatElapsed(_ value: Double?) -> String {
         let seconds = max(0, Int(value ?? 0.0))

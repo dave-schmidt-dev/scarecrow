@@ -257,9 +257,9 @@ def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:
     speakers: labeled or merge targets with a real name, or the target of a
     non-undone assign op. Unnamed "Speaker N" defaults are never returned.
     """
-    from .live_speaker_labels import fold
+    from .live_speaker_labels import fold, speaker_entries
 
-    state = fold(ops, [(e.entry_id, e.source) for e in entries])
+    state = fold(ops, speaker_entries(entries))
     undone: set[str] = set()
     for op in reversed(ops):
         if op.get("op") == "undo" and op.get("op_id") not in undone:

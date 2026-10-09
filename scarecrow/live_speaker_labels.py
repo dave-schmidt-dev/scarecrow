@@ -158,6 +158,19 @@ def next_speaker_id(ops: Sequence[Mapping[str, object]]) -> str:
     return f"ls:{max_n + 1}"
 
 
+def speaker_entries(entries: Sequence[object]) -> list[tuple[str, str]]:
+    """``(entry_id, source)`` for spoken entries only.
+
+    Notes and other annotations have no speaker; folding them would spend a
+    default "Speaker N" number on a speaker the transcript never shows.
+    """
+    return [
+        (str(e.entry_id), str(getattr(e, "source", "mic")))
+        for e in entries
+        if getattr(e, "entry_type", "transcript") == "transcript"
+    ]
+
+
 def fold(
     ops: Sequence[Mapping[str, object]],
     entries: Sequence[object],
