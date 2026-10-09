@@ -434,6 +434,14 @@ class Config:
     )
     LIVE_SPEAKER_CLUSTER_THRESHOLD: float = 0.55
     LIVE_SPEAKER_CHANGE_THRESHOLD: float = 0.70
+    # Mid-line speaker splits (scarecrow/live_speaker_detection). Default on;
+    # the literal "0" (or false/no/off) disables split detection and ops.
+    LIVE_SPLIT_ENABLED: bool = field(
+        default_factory=lambda: (
+            os.environ.get("SCARECROW_LIVE_SPLIT", "true").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
+    )
 
     # Live running summary while recording (scarecrow/live_summary). Default
     # on; the literal "0" (or false/no/off) disables it. The GGUF defaults to

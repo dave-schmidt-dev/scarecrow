@@ -14,8 +14,10 @@ import re
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from .live_speaker_split import sub_entry_ids, validate_at_words
 
 JOURNAL_FILENAME = "speaker_ops.jsonl"
 MAX_NAME_LENGTH, MAX_ID_LENGTH = 80, 128
@@ -24,6 +26,8 @@ _OP_KEYS = {
     "label": {"op", "op_id", "ts", "speaker_id", "name"},
     "assign": {"op", "op_id", "ts", "entry_id", "speaker_id", "scope"},
     "merge": {"op", "op_id", "ts", "from_speaker_id", "into_speaker_id"},
+    "split": {"op", "op_id", "ts", "entry_id", "at_words"},
+    "unsplit": {"op", "op_id", "ts", "entry_id"},
     "undo": {"op", "op_id", "ts", "target_op_id"},
     "snapshot": {"op", "op_id", "ts"},
 }
@@ -36,6 +40,7 @@ class LiveSpeakerState:
     speakers: dict[str, dict[str, object]]
     assignments: dict[str, str]
     notices: int = 0
+    splits: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
 
 def _check_str(
@@ -72,6 +77,10 @@ def validate_op(op: Mapping[str, object]) -> dict[str, object]:
 
     if raw_op in {"detect", "assign"}:
         res["entry_id"] = _check_str(op.get("entry_id"), "entry_id")
+    elif raw_op in {"split", "unsplit"}:
+        res["entry_id"] = _check_str(op.get("entry_id"), "entry_id", forbid="~")
+    if raw_op == "split":
+        res["at_words"] = validate_at_words(op.get("at_words"))
     if raw_op in {"detect", "label", "assign"}:
         res["speaker_id"] = _check_str(
             op.get("speaker_id"), "speaker_id", forbid="SPEAKER_"
@@ -198,6 +207,17 @@ def fold(
         op for op in ops if op.get("op_id") not in undone and op.get("op") != "undo"
     ]
 
+    # A human unsplit or following-scoped assign blocks the parent's split
+    # anywhere in the journal, earlier or later; pre-scan so order cannot win.
+    unsplit_parents = {
+        str(op.get("entry_id", "")) for op in active_ops if op.get("op") == "unsplit"
+    }
+    following_parents = {
+        str(op.get("entry_id", ""))
+        for op in active_ops
+        if op.get("op") == "assign" and op.get("scope") == "following"
+    }
+
     redirects: dict[str, str] = {}
     for op in active_ops:
         if op.get("op") == "merge":
@@ -245,6 +265,12 @@ def fold(
         assignments[eid] = canon(default_speaker_id(src))
 
     entry_src = dict(entry_list)
+    splits: dict[str, tuple[int, ...]] = {}
+
+    def target_ids(eid: str) -> list[str]:
+        """Ops naming an effectively split parent apply to every sub-entry."""
+        at_words = splits.get(eid)
+        return [eid] if at_words is None else sub_entry_ids(eid, at_words)
 
     def update_sticky(start_eid: str, spk: str, target_src: str) -> None:
         found = False
@@ -259,33 +285,70 @@ def fold(
     # Confirmation applies from the human op onward: an earlier detection into a
     # speaker the user later names keeps its turns.
     confirmed_so_far: set[str] = set()
+
+    def apply_split(op: Mapping[str, object]) -> None:
+        """Expand the parent in place when every split precondition holds."""
+        eid = str(op.get("entry_id", ""))
+        if eid not in entry_src or eid in splits:
+            return
+        if eid in unsplit_parents or eid in following_parents:
+            return
+        if eid in human_assigned:
+            return
+        cur_spk = assignments.get(eid)
+        if cur_spk is None or cur_spk in confirmed_so_far:
+            return
+        raw_words = op.get("at_words")
+        if not isinstance(raw_words, (list, tuple)) or not raw_words:
+            return
+        at_words = tuple(int(w) for w in raw_words)
+        sub_ids = sub_entry_ids(eid, at_words)
+        src = entry_src[eid]
+        index = next(i for i, (ek, _) in enumerate(entry_list) if ek == eid)
+        entry_list[index : index + 1] = [(sid, src) for sid in sub_ids]
+        was_detected = eid in detected_entries
+        detected_entries.discard(eid)
+        assignments.pop(eid, None)
+        for sid in sub_ids:
+            entry_src[sid] = src
+            assignments[sid] = cur_spk
+            if was_detected:
+                detected_entries.add(sid)
+        splits[eid] = at_words
+
     for op in active_ops:
         ot = op.get("op")
         if ot == "label":
             confirmed_so_far.add(canon(str(op["speaker_id"])))
         elif ot == "detect":
             eid = str(op.get("entry_id", ""))
-            if eid in assignments and eid not in human_assigned:
-                t_spk = canon(str(op.get("speaker_id", "")))
-                cur_spk = assignments[eid]
-                if cur_spk not in confirmed_so_far and t_spk not in confirmed_so_far:
-                    assignments[eid] = t_spk
-                    detected_entries.add(eid)
-                    update_sticky(eid, t_spk, entry_src.get(eid, "mic"))
+            t_spk = canon(str(op.get("speaker_id", "")))
+            for tid in target_ids(eid):
+                if tid in assignments and tid not in human_assigned:
+                    cur_spk = assignments[tid]
+                    if (
+                        cur_spk not in confirmed_so_far
+                        and t_spk not in confirmed_so_far
+                    ):
+                        assignments[tid] = t_spk
+                        detected_entries.add(tid)
+                        update_sticky(tid, t_spk, entry_src.get(tid, "mic"))
         elif ot == "assign":
             eid = str(op.get("entry_id", ""))
-            if eid in assignments:
-                t_spk = canon(str(op.get("speaker_id", "")))
-                old_spk = assignments[eid]
-                assignments[eid] = t_spk
-                human_assigned.add(eid)
-                detected_entries.discard(eid)
+            t_spk = canon(str(op.get("speaker_id", "")))
+            for tid in target_ids(eid):
+                if tid not in assignments:
+                    continue
+                old_spk = assignments[tid]
+                assignments[tid] = t_spk
+                human_assigned.add(tid)
+                detected_entries.discard(tid)
                 if op.get("scope") == "following":
                     # Later turns follow the correction without being pinned, so a
                     # confident later detection can still change them.
                     found = False
                     for ek, _ in entry_list:
-                        if ek == eid:
+                        if ek == tid:
                             found = True
                         elif (
                             found
@@ -301,6 +364,8 @@ def fold(
             for k, v in list(assignments.items()):
                 if v == f_spk:
                     assignments[k] = i_spk
+        elif ot == "split":
+            apply_split(op)
 
     final_assignments = {eid: canon(spk) for eid, spk in assignments.items()}
     spk_order: list[str] = []
@@ -323,7 +388,11 @@ def fold(
         for idx, sid in enumerate(spk_order)
     }
 
-    return LiveSpeakerState(speakers=speakers, assignments=final_assignments)
+    return LiveSpeakerState(
+        speakers=speakers,
+        assignments=final_assignments,
+        splits=splits,
+    )
 
 
 def snapshot(state: LiveSpeakerState, *, max_bytes: int = 65536) -> dict[str, object]:
@@ -337,6 +406,10 @@ def snapshot(state: LiveSpeakerState, *, max_bytes: int = 65536) -> dict[str, ob
         "speakers": spk,
         "assignments": dict(state.assignments),
         "notices": getattr(state, "notices", 0),
+        "splits": {
+            str(parent): list(indexes)
+            for parent, indexes in getattr(state, "splits", {}).items()
+        },
     }
 
     def _size(data: dict[str, object]) -> int:

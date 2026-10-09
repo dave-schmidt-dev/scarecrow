@@ -19,6 +19,7 @@ from scarecrow.live_speaker_labels import (
     speaker_entries,
     validate_op,
 )
+from scarecrow.live_speaker_split import split_parent
 from scarecrow.recording_document_io import load_source_entries
 from scarecrow.runtime_protocol import EventName, RuntimeErrorCode, RuntimeState
 from scarecrow.session.active_marker import session_is_live
@@ -92,6 +93,13 @@ def handle_live_speaker_op(
     spoken = speaker_entries(entries)
     known_entry_ids = {eid for eid, _ in spoken}
 
+    def _known_entry(entry_id: object) -> bool:
+        text = str(entry_id)
+        if text in known_entry_ids:
+            return True
+        parent = split_parent(text)
+        return parent is not None and parent in known_entry_ids
+
     if op_type != "snapshot":
         try:
             validated = validate_op(payload)
@@ -102,7 +110,7 @@ def handle_live_speaker_op(
             ) from exc
 
         entry_id = validated.get("entry_id")
-        if entry_id is not None and entry_id not in known_entry_ids:
+        if entry_id is not None and not _known_entry(entry_id):
             raise RuntimeCommandError(
                 RuntimeErrorCode.INVALID_COMMAND,
                 f"unknown entry_id: {entry_id}",
@@ -125,6 +133,7 @@ def handle_live_speaker_op(
             speakers=speaker_state.speakers,
             assignments=speaker_state.assignments,
             notices=skipped,
+            splits=speaker_state.splits,
         )
 
     snap = snapshot(speaker_state)

@@ -258,6 +258,7 @@ def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:
     non-undone assign op. Unnamed "Speaker N" defaults are never returned.
     """
     from .live_speaker_labels import fold, speaker_entries
+    from .live_speaker_split import sub_entry_ids
 
     state = fold(ops, speaker_entries(entries))
     undone: set[str] = set()
@@ -269,8 +270,15 @@ def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:
         for op in ops
         if op.get("op") == "assign" and op.get("op_id") not in undone
     }
+    # The persisted transcript keeps one entry per line: a split line (parent
+    # and every ``~k`` sub-entry) must never reach entry voice overrides.
+    excluded = set(state.splits)
+    for parent, at_words in state.splits.items():
+        excluded.update(sub_entry_ids(parent, at_words))
     human, detect_only = {}, 0
     for entry_id, speaker_id in state.assignments.items():
+        if entry_id in excluded or "~" in entry_id:
+            continue
         info = state.speakers.get(speaker_id)
         if info is None or info["name"] == f"Speaker {info['color_index'] + 1}":
             continue

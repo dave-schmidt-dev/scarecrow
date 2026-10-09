@@ -217,6 +217,38 @@ def test_failing_publish_never_blocks_completion(tmp_path, monkeypatch, caplog):
     assert len(warnings) == 1
 
 
+def test_split_entries_are_not_published(tmp_path):
+    store, session = _seed(tmp_path)
+    ops = [
+        # Effective split on an untouched sys line, then a human assignment to
+        # one sub-entry: neither the parent nor any ~k id may be published.
+        _op("s", op="split", entry_id="line_1300", at_words=[2]),
+        _op(
+            "a",
+            op="assign",
+            entry_id="line_1300~2",
+            speaker_id="ls:60",
+            scope="turn",
+        ),
+        _op("l", op="label", speaker_id="ls:60", name="Human Hana"),
+        _op(
+            "b",
+            op="assign",
+            entry_id="line_1700",
+            speaker_id="ls:60",
+            scope="turn",
+        ),
+    ]
+    (session / JOURNAL_FILENAME).write_text("".join(json.dumps(o) + "\n" for o in ops))
+    receipt = rva.publish_live_speakers(store, SESSION, session_dir=session)
+    assert receipt is not None
+    overrides = store.load_document(SESSION).entry_voice_overrides
+    assert overrides["line_1700"]["name"] == "Human Hana"
+    assert "line_1300" not in overrides
+    assert "line_1300~1" not in overrides
+    assert "line_1300~2" not in overrides
+
+
 def test_default_named_speakers_are_not_published(tmp_path):
     store, session = _seed(tmp_path)
     detect = _op("d", op="detect", entry_id="line_5", speaker_id="ls:9", confidence=0.5)
