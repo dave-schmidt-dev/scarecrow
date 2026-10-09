@@ -810,6 +810,24 @@ extend the matching regression test in the same change.
 
 Changes that affect **observable behavior** — audio quality, native rendering, hardware/device interaction — are not committed until they have been validated in a live `--debug` hardware session. Hermetic (non-observable) changes commit once the test suite is green. Roadmap and future work live in `TASKS.md`, never in scattered notes or memory files.
 
+### Milestone verification
+
+Screen-seizing verification (XCUITest, real-HID UI automation, screen capture,
+and any receipt that proves such a run happened) runs only at a major
+milestone: before a release, before an owner-qualification install, or for a
+walkthrough. It never runs per phase, commit, or push (**INV-12**). Day-to-day
+work and phase gates use the headless equivalents: the Python suite, the
+model/contract tests, and the native unit/render lanes
+(`native_mvp_gate.py shared|ios|mac|companion`). At the milestone, run the
+small XCUI suite (launch, quit, one or two end-to-end journeys):
+
+```bash
+.venv/bin/python scripts/native_mvp_gate.py mac-ui
+```
+
+See [Native Mac checks and milestone UI gate](#native-mac-checks-and-milestone-ui-gate)
+for its lock and signing requirements.
+
 ### Git hooks
 
 Install the repo hooks after syncing the environment:
@@ -831,6 +849,12 @@ The hooks enforce these repo rules:
 - run `ruff` and `vulture` on pre-commit
 - run the sensitive-content provenance/path gate across every commit and path in the push range
 - run the full Python suite and only the native lanes selected by changed paths on pre-push
+
+Both hooks are headless and never require a screen-seizing run or its receipt;
+those belong to [milestone verification](#milestone-verification). The native
+pre-push lanes run unit/render bundles only; rerun a single lane with
+`.venv/bin/python scripts/native_mvp_gate.py <shared|ios|mac|companion>`.
+`tests/test_hooks_headless_contract.py` pins this.
 
 The sensitive-content gate is a local provenance and path-enforcement check. It
 does not decode audio or semantically determine whether a recording contains

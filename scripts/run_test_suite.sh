@@ -213,6 +213,7 @@ TEST_FILES=(
   tests/test_native_bridge_live_speaker_op.py
   tests/test_mac_tui_parity_contract.py
   tests/test_mac_tui_parity_receipt.py
+  tests/test_hooks_headless_contract.py
   tests/test_native_import.py
   tests/test_recording_document.py
   tests/test_recording_voice_assignments.py

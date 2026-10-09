@@ -6,6 +6,7 @@ Scarecrow uses a native macOS client with a Python recording runtime and residen
 - **Test runner**: Never run `pytest` directly. Use `bash scripts/run_test_suite.sh`. See README.md for why.
 - **Package management**: `uv sync` only. Never `pip install`. Broken venv: `rm -rf .venv && uv sync`.
 - **Editable install**: `uv sync` installs `scarecrow` editable — source edits take effect immediately, no reinstall or rebuild needed.
+- **Screen-seizing verification**: XCUITest (`native_mvp_gate.py mac-ui`), real-HID UI automation, and screen capture run only at a major milestone (release, owner-qualification install, walkthrough). Never per phase, commit, or push; use the headless lanes instead. See README "Milestone verification".
 - **Tasks / roadmap**: See `TASKS.md` for open items and work in progress.
 
 ## Development

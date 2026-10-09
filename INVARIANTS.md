@@ -85,6 +85,12 @@ rationale: Original recording captures, timestamps, and model transcripts must n
 
 Archive shutdown fences prepared sidecar publications under the same lock as atomic rename. `RecordingDocumentStore.close()` returns `false` when a publication syscall already owns that lock and cannot be drained within 0.1 seconds; this is an explicit unknown outcome, never a cancellation receipt. The runtime reports that condition and the finite worker-drain deadline. Clients reconcile the original mutation ID through persisted receipts after reconnecting. Gate regressions: `tests/test_recording_document.py::test_shutdown_fences_prepared_write_before_atomic_publish` and `tests/test_recording_document.py::test_shutdown_reports_already_publishing_outcome_as_unknown`.
 
+### INV-12 — Commit hooks, push hooks, and default/phase gates stay headless: none runs or requires screen-seizing verification (XCUITest, real-HID UI automation, screen capture) or a receipt proving such a run; that verification runs only at a major milestone (release, owner-qualification install, walkthrough).
+area: [".pre-commit-config.yaml", "scripts/setup.py", "scripts/run_native_publication_gate.sh", "scripts/run_test_suite.sh", "scripts/native_mvp_gate.py", "scripts/native_mac_ui_gate.py"]
+gate_test: tests/test_hooks_headless_contract.py
+threshold: 3
+rationale: A screen-seizing run takes over the owner's display and input, so wiring it (or a receipt check that forces one) into every commit or push makes routine work unusable on the owner's machine. Headless unit, model, contract, and render tests carry day-to-day and phase confidence. The small milestone suite (`native_mvp_gate.py mac-ui`: launch, quit, one or two end-to-end journeys) is reachable only through its explicit mode, never through `all` or a hook. Added 2026-10-09 (owner policy change of 2026-10-04).
+
 ### Component observation interface (provisional Task 11.2)
 
 The coordinator uses the injected Task 11.1 ReadinessService and original four-role
