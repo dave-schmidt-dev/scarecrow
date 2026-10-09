@@ -1,0 +1,241 @@
+"""Live journal speaker publication into the canonical recording document."""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from pathlib import Path
+
+from scarecrow import recording_voice_assignments as rva
+from scarecrow.capture_executor.postprocessing import PostprocessingMixin
+from scarecrow.live_speaker_labels import JOURNAL_FILENAME
+from scarecrow.recording_document import MAX_HISTORY_BYTES
+from scarecrow.recording_document_history import (
+    history_bytes,
+)
+from scarecrow.recording_document_projection import project_recording_document
+from scarecrow.recording_document_store import RecordingDocumentStore
+
+SESSION = "2026-10-09_10-00-00_live-speakers"
+N_ENTRIES = 2000
+
+
+def _event(i: int) -> dict:
+    event = {
+        "type": "transcript",
+        "text": f"synthetic line {i}",
+        "speaker": f"orig{i % 3}",
+        "source": "mic" if i < 1000 else "sys",
+        "elapsed": float(i),
+    }
+    if i in (1300, 1301):
+        event.update(run_id="run-A", segment_id="1", cluster_label="SPEAKER_00")
+    return event
+
+
+def _op(op_id: str, **fields) -> dict:
+    return {"op_id": op_id, "ts": 1.0, **fields}
+
+
+JOURNAL = [
+    # Library detect with a name on mic; not human, so deferred (validator).
+    _op(
+        "d1",
+        op="detect",
+        entry_id="line_100",
+        speaker_id="ls:50",
+        confidence=0.9,
+        name="Library Lee",
+    ),
+    # Unnamed detect ends Lee's sticky run; stays a default speaker.
+    _op("d2", op="detect", entry_id="line_500", speaker_id="ls:51", confidence=0.8),
+    # Unnamed detect merged into an unlabeled speaker: human flag, default name.
+    _op("d3", op="detect", entry_id="line_50", speaker_id="ls:80", confidence=0.7),
+    _op("m1", op="merge", from_speaker_id="ls:80", into_speaker_id="ls:81"),
+    # Library-named detect later reached by a human assign: human provenance.
+    _op(
+        "d4",
+        op="detect",
+        entry_id="line_1500",
+        speaker_id="ls:70",
+        confidence=0.9,
+        name="Library Kai",
+    ),
+    # Human label plus assign on sys.
+    _op("l1", op="label", speaker_id="ls:60", name="Human Hana"),
+    _op("a1", op="assign", entry_id="line_1200", speaker_id="ls:60", scope="turn"),
+    _op("a2", op="assign", entry_id="line_1700", speaker_id="ls:70", scope="turn"),
+]
+
+
+def _seed(root: Path) -> tuple[RecordingDocumentStore, Path]:
+    session = root / SESSION
+    session.mkdir()
+    (session / "transcript.jsonl").write_text(
+        "".join(json.dumps(_event(i)) + "\n" for i in range(N_ENTRIES))
+    )
+    (session / JOURNAL_FILENAME).write_text(
+        "".join(json.dumps(op) + "\n" for op in JOURNAL)
+    )
+    return RecordingDocumentStore(root), session
+
+
+def _speakers(store) -> dict[str, str]:
+    projection = project_recording_document(store.load_document(SESSION))
+    return {v["entry_id"]: v["speaker"] for v in projection["entries"]}
+
+
+def _human_override(store, entry_id: str, name: str, mutation_id: str):
+    doc = store.load_document(SESSION)
+    return store.recording_voice_assign(
+        SESSION,
+        run_id="run-A",
+        segment_id="1",
+        source="sys",
+        cluster_label="SPEAKER_00",
+        name=name,
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+        mutation_id=mutation_id,
+        entry_id=entry_id,
+        confirm_whole_entry=True,
+    )
+
+
+def test_publish_after_release_writes_one_bounded_revision(tmp_path):
+    store, session = _seed(tmp_path)
+    transcript_before = (session / "transcript.jsonl").read_bytes()
+    _human_override(store, "line_1300", "Owner Fix", "pre-existing")
+    before = store.load_document(SESSION)
+
+    receipt = rva.publish_live_speakers(store, SESSION, session_dir=session)
+
+    after = store.load_document(SESSION)
+    assert receipt is not None and after.revision == before.revision + 1
+    assert history_bytes(after.history[-1:]) < MAX_HISTORY_BYTES
+    names = _speakers(store)
+    for i in range(1200, 1500):
+        expected = "Owner Fix" if i == 1300 else "Human Hana"
+        assert names[f"line_{i}"] == expected
+    for i in range(1500, N_ENTRIES):
+        assert names[f"line_{i}"] == "Library Kai"
+    # Defaults, merged-unlabeled, and library-only detections keep prior names.
+    for i in range(1200):
+        assert names[f"line_{i}"] == f"orig{i % 3}"
+    overrides = after.entry_voice_overrides
+    assert overrides["line_1300"]["name"] == "Owner Fix"
+    assert overrides["line_1200"]["provenance"] == "human"
+    assert overrides["line_1200"]["action"] == "publish_live_speakers"
+    assert overrides["line_1200"]["remember"] is False
+    assert (session / "transcript.jsonl").read_bytes() == transcript_before
+
+    again = rva.publish_live_speakers(store, SESSION, session_dir=session)
+    assert again.mutation_id == receipt.mutation_id
+    assert store.load_document(SESSION).revision == after.revision
+
+    # A later whole-entry human edit still fits the history byte budget.
+    _human_override(store, "line_1301", "Later Fix", "post-publish")
+    final = store.load_document(SESSION)
+    assert final.revision == after.revision + 1
+    assert _speakers(store)["line_1301"] == "Later Fix"
+
+
+def test_publish_while_active_writes_nothing(tmp_path, caplog):
+    store, session = _seed(tmp_path)
+    (session / ".active").write_text("{}")
+    with caplog.at_level(logging.INFO, logger=rva.__name__):
+        assert rva.publish_live_speakers(store, SESSION, session_dir=session) is None
+    assert store.load_document(SESSION).revision == 0
+    rva.publish_live_speakers_after_release(session, store)
+    assert store.load_document(SESSION).revision == 0
+
+
+def test_missing_or_empty_journal_is_noop(tmp_path):
+    store, session = _seed(tmp_path)
+    (session / JOURNAL_FILENAME).write_text("")
+    assert rva.publish_live_speakers(store, SESSION, session_dir=session) is None
+    (session / JOURNAL_FILENAME).unlink()
+    assert rva.publish_live_speakers(store, SESSION, session_dir=session) is None
+    assert store.load_document(SESSION).revision == 0
+
+
+class _MarkerSession:
+    def __init__(self, session_dir: Path) -> None:
+        self.session_dir = session_dir
+        self.active_marker_path = session_dir / ".active"
+        self.active_marker_path.write_text("{}")
+
+    def release_active_marker(self) -> None:
+        self.active_marker_path.unlink(missing_ok=True)
+
+
+class _Owner(PostprocessingMixin):
+    def __init__(self, session) -> None:
+        self._session = session
+        self._runtime = None
+        self._lock = threading.RLock()
+        self._terminal_condition = threading.Condition()
+        self._terminal_error = None
+        self._post_processing_pending = True
+
+    @property
+    def post_processing_pending(self) -> bool:
+        return self._post_processing_pending
+
+    def _check_terminal_commit(self) -> None:
+        if self._terminal_error is not None:
+            raise self._terminal_error
+
+    def _retain_terminal_failure(self, error) -> None:  # pragma: no cover
+        raise AssertionError(f"unexpected terminal failure: {error!r}")
+
+
+def test_complete_postprocessing_publishes_after_release(tmp_path):
+    store, session = _seed(tmp_path)
+    owner = _Owner(_MarkerSession(session))
+    owner.complete_postprocessing()
+    assert not (session / ".active").exists()
+    assert store.load_document(SESSION).revision == 1
+    assert _speakers(store)["line_1200"] == "Human Hana"
+
+
+def test_failing_publish_never_blocks_completion(tmp_path, monkeypatch, caplog):
+    _store, session = _seed(tmp_path)
+    owner = _Owner(_MarkerSession(session))
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("synthetic publication failure")
+
+    monkeypatch.setattr(rva, "publish_live_speakers", boom)
+    with caplog.at_level(logging.WARNING, logger=rva.__name__):
+        owner.complete_postprocessing()
+    assert not (session / ".active").exists()
+    assert owner._terminal_error is None
+    assert not owner.post_processing_pending
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+
+def test_default_named_speakers_are_not_published(tmp_path):
+    store, session = _seed(tmp_path)
+    detect = _op("d", op="detect", entry_id="line_5", speaker_id="ls:9", confidence=0.5)
+    (session / JOURNAL_FILENAME).write_text(json.dumps(detect) + "\n")
+    assert rva.publish_live_speakers(store, SESSION, session_dir=session) is None
+    assert store.load_document(SESSION).revision == 0
+
+
+def test_oversized_publication_is_skipped_and_later_edits_still_work(tmp_path, caplog):
+    store, session = _seed(tmp_path)
+    ops = [
+        _op("l", op="label", speaker_id="ls:60", name="Human Hana"),
+        _op("a", op="assign", entry_id="line_0", speaker_id="ls:60", scope="turn"),
+        _op("b", op="assign", entry_id="line_1000", speaker_id="ls:60", scope="turn"),
+    ]
+    (session / JOURNAL_FILENAME).write_text("".join(json.dumps(o) + "\n" for o in ops))
+    revision = store.load_document(SESSION).revision
+    with caplog.at_level("WARNING"):
+        assert rva.publish_live_speakers(store, SESSION, session_dir=session) is None
+    assert "exceed" in caplog.text
+    assert store.load_document(SESSION).revision == revision
+    _human_override(store, "line_1301", "Later Fix", "post-publish")

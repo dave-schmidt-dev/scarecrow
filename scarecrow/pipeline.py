@@ -238,6 +238,12 @@ def run_finalized_artifact_pipeline(
         return result
     finally:
         session.release_active_marker()
+        from scarecrow.recording_voice_assignments import (
+            publish_live_speakers_after_release,
+        )
+
+        # The helper skips publication unless the marker release is proven.
+        publish_live_speakers_after_release(session.session_dir)
 
 
 class NativePipelineIncompleteError(RuntimeError):

@@ -33,8 +33,9 @@ class PostprocessingMixin:
         """Release a proven session marker, retaining ownership on failure."""
         self._check_terminal_commit()
         session = self._session
+        released = session is not None and self.post_processing_pending
         try:
-            if session is not None and self.post_processing_pending:
+            if released:
                 session.release_active_marker()
                 marker = getattr(session, "active_marker_path", None)
                 if marker is not None and marker.exists():
@@ -49,6 +50,17 @@ class PostprocessingMixin:
             raise error
         with self._lock:
             self._post_processing_pending = False
+        if released:
+            # Recovery and legacy reprocess also complete here; publication is
+            # best effort and never retains a terminal error.
+            from scarecrow.recording_voice_assignments import (
+                publish_live_speakers_after_release,
+            )
+
+            publish_live_speakers_after_release(
+                session.session_dir,
+                getattr(getattr(self, "_runtime", None), "document_store", None),
+            )
 
     def begin_postprocessing(self, on_complete: Callable[..., object]) -> bool:
         """Start the native post-session pipeline on one owned worker."""

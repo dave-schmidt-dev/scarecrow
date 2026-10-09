@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 from pathlib import Path
 
 from .recording_document import (
@@ -24,6 +26,14 @@ from .recording_summary_selection import (
     reconcile,
     validate_mutation_id,
 )
+
+log = logging.getLogger(__name__)
+
+LIVE_PUBLICATION_ACTION = "publish_live_speakers"
+# Live entries carry no diarization scope; the validator requires non-empty
+# strings. Reference quarantine still matches samples whose meta field is None,
+# but this literal never matches a sample with real run/segment/cluster meta.
+LIVE_SCOPE_PLACEHOLDER = "live"
 
 
 def load_base_evidence(session: Path) -> dict:
@@ -234,3 +244,151 @@ def corrected_origins(projection: dict) -> list[dict]:
         ]
         if v.get("provenance") == "human"
     ]
+
+
+# Keeps a later human voice edit's before/after delta well under MAX_HISTORY_BYTES.
+LIVE_PUBLICATION_MAX_ENTRIES = 1000
+
+
+def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:
+    """Classify folded live speakers per entry as human or library-detected.
+
+    Returns ``({entry_id: name}, detect_only_count)`` for human
+    speakers: labeled or merge targets with a real name, or the target of a
+    non-undone assign op. Unnamed "Speaker N" defaults are never returned.
+    """
+    from .live_speaker_labels import fold
+
+    state = fold(ops, [(e.entry_id, e.source) for e in entries])
+    undone: set[str] = set()
+    for op in reversed(ops):
+        if op.get("op") == "undo" and op.get("op_id") not in undone:
+            undone.add(str(op.get("target_op_id")))
+    assigned = {
+        str(op["speaker_id"])
+        for op in ops
+        if op.get("op") == "assign" and op.get("op_id") not in undone
+    }
+    human, detect_only = {}, 0
+    for entry_id, speaker_id in state.assignments.items():
+        info = state.speakers.get(speaker_id)
+        if info is None or info["name"] == f"Speaker {info['color_index'] + 1}":
+            continue
+        if info["human"] or speaker_id in assigned:
+            human[entry_id] = str(info["name"])
+        else:
+            detect_only += 1
+    return human, detect_only
+
+
+def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
+    """Publish live journal speaker names as guarded entry voice overrides.
+
+    Runs only after the ``.active`` marker is released; a read-only or
+    conflicted document is refused without raising. Existing human entry
+    overrides are never replaced. Library-detected names are classified but
+    not written because the voice metadata validator accepts only human
+    provenance. Returns the receipt, or None when nothing is published.
+    """
+    from .live_speaker_labels import JOURNAL_FILENAME, read_ops
+
+    journal = Path(session_dir) / JOURNAL_FILENAME
+    if not journal.is_file():
+        return None
+    raw = journal.read_bytes()
+    ops, _skipped = read_ops(session_dir)
+    if not ops:
+        return None
+    journal_sha256 = hashlib.sha256(raw).hexdigest()
+    mutation_id = f"live-speakers:{journal_sha256}"
+    validate_mutation_id(mutation_id)
+    session = store.validate_address(recording_id)
+    with store._lock_session(session):
+        doc = store.load_document(recording_id)
+        request_digest = compute_entry_digest(
+            {
+                "action": LIVE_PUBLICATION_ACTION,
+                "recording_id": recording_id,
+                "journal_sha256": journal_sha256,
+                "source_sha256": doc.source_sha256,
+            }
+        )
+        receipt = reconcile(doc, mutation_id, request_digest)
+        if receipt:
+            return receipt
+        require_guards(doc, doc.revision, doc.source_sha256)
+        if doc.is_read_only or doc.has_conflict:
+            log.info("live speaker publication refused: %s", doc.conflict_reason)
+            return None
+        transcript = [e for e in doc.entries if e.entry_type == "transcript"]
+        names, detect_only = _live_publication_names(ops, transcript)
+        if detect_only:
+            log.info("live speaker publication deferred %d detected names", detect_only)
+        corrections = state_at(
+            doc.history_checkpoint, doc.base_revision, doc.history, doc.revision
+        )
+        value = corrections.get(VOICE_KEY, {}).get(
+            "value", {"assignments": {}, "entries": {}}
+        )
+        entries = dict(value["entries"])
+        by_id = {e.entry_id: e for e in transcript}
+        added = 0
+        for entry_id, name in names.items():
+            if entries.get(entry_id, {}).get("provenance") == "human":
+                continue
+            entry = by_id[entry_id]
+            entries[entry_id] = {
+                "recording_id": recording_id,
+                "source_sha256": doc.source_sha256,
+                "run_id": entry.run_id or LIVE_SCOPE_PLACEHOLDER,
+                "segment_id": entry.segment_id or LIVE_SCOPE_PLACEHOLDER,
+                "cluster_label": entry.cluster_label or LIVE_SCOPE_PLACEHOLDER,
+                "remember": False,
+                "confirm_whole_entry": True,
+                "name": name,
+                "provenance": "human",
+                "entry_id": entry_id,
+                "source": entry.source,
+                "action": LIVE_PUBLICATION_ACTION,
+            }
+            added += 1
+        if not added:
+            return None
+        if len(entries) > LIVE_PUBLICATION_MAX_ENTRIES:
+            # Each voice edit stores the whole entries map before and after, so a
+            # larger map would block every later human voice edit on this recording.
+            log.warning(
+                "live speaker publication skipped for %s: %d entry overrides exceed %d",
+                recording_id,
+                len(entries),
+                LIVE_PUBLICATION_MAX_ENTRIES,
+            )
+            return None
+        corrections[VOICE_KEY] = metadata_correction(
+            {"assignments": dict(value["assignments"]), "entries": entries}
+        )
+        return publish_metadata(
+            store,
+            session,
+            doc,
+            corrections,
+            mutation_id,
+            request_digest,
+            LIVE_PUBLICATION_ACTION,
+        )
+
+
+def publish_live_speakers_after_release(session_dir: Path, store=None) -> None:
+    """Best-effort publication after a proven marker release; never raises."""
+    try:
+        session_dir = Path(session_dir)
+        if (session_dir / ".active").exists():
+            return
+        root = getattr(store, "recordings_root", None)
+        if store is None or root != session_dir.parent.resolve():
+            from .recording_document_store import RecordingDocumentStore
+
+            store = RecordingDocumentStore(session_dir.parent)
+        publish_live_speakers(store, session_dir.name, session_dir=session_dir)
+    except Exception as exc:
+        log.warning("live speaker publication failed for %s: %s", session_dir, exc)
