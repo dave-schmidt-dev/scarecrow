@@ -20,6 +20,13 @@ from scarecrow import config as _config_module
 from scarecrow.config import Config
 from scarecrow.runtime import ModelManager
 
+from .transcript_words import (
+    WordSpan,
+    aggregate_words,
+    normalize_words,
+    split_transcription,
+)
+
 log = logging.getLogger(__name__)
 
 _MAX_RETRIES = 2  # total attempts = 3 (1 initial + 2 retries)
@@ -81,11 +88,37 @@ def _policy_for(exc: BaseException) -> tuple[int, bool, str]:
     return _MAX_RETRIES, True, "failed_drops"
 
 
+_SPLIT_UNAVAILABLE = "split_unavailable"
+_SPLIT_UNAVAILABLE_MESSAGE = (
+    "Speaker split needs a newer speech daemon; lines will not split."
+)
+
 BatchCallback = Callable[[str, int], None]
 ErrorCallback = Callable[[str, str], None]
 BusyCallback = Callable[[str], None]
+# Non-fatal warning surfacing (e.g. a speech daemon without token timings).
+WarningCallback = Callable[[str], None]
 # (source, loss bucket, sample count) — see TranscriberBindings.on_loss.
 LossCallback = Callable[[str, str, int], None]
+
+
+class TranscriptionResult(str):
+    """Transcribed text carrying optional word spans.
+
+    ``str``-compatible so every existing caller keeps receiving text; only the
+    batch job path (``with_tokens=True``) inspects :attr:`words`.
+    """
+
+    def __new__(
+        cls, text: str, words: tuple[WordSpan, ...] | None = None
+    ) -> TranscriptionResult:
+        result = super().__new__(cls, text)
+        result.words = words
+        return result
+
+    @property
+    def text(self) -> str:
+        return str(self)
 
 
 @dataclass(slots=True)
@@ -102,6 +135,9 @@ class TranscriberBindings:
     on_batch_result: BatchCallback | None = None
     on_sys_batch_result: BatchCallback | None = None
     on_error: ErrorCallback | None = None
+    # Non-fatal runtime warning (e.g. split_unavailable). Additive: callers
+    # that never bind it keep today's behavior unchanged.
+    on_warning: WarningCallback | None = None
     # Daemon backpressure (PM-3/INV-6): fired with the batch source ("mic"/
     # "sys") whenever a tick is skipped for Busy. Not a failure — but must
     # stay visible rather than vanish as an indistinguishable silent tick.
@@ -137,6 +173,12 @@ class Transcriber:
         # Monotonic instant before which submissions should not re-probe after
         # a DaemonUnavailable. Read by BatchCoordinator; never a hard gate here.
         self.unavailable_until: float = 0.0
+        # Word spans for the in-flight call on this thread; the batch worker
+        # reads them off the worker thread while its callbacks run.
+        self._result_words = threading.local()
+        # Once per recording: an older daemon lacking token timings is warned
+        # about exactly once, not once per batch.
+        self._split_warning_emitted = False
 
     def bind(self, bindings: TranscriberBindings) -> None:
         """Attach UI/runtime callbacks."""
@@ -146,6 +188,7 @@ class Transcriber:
         """Load runtime prerequisites."""
         self._model_manager.prepare()
         self._ready = True
+        self._split_warning_emitted = False
 
     def preload_batch_model(self) -> None:
         """Warm the daemon-resident Parakeet model before the first real batch.
@@ -176,7 +219,9 @@ class Transcriber:
         """Mark the transcriber not ready; it owns no model resources."""
         self._ready = False
 
-    def _transcribe_parakeet(self, audio: np.ndarray) -> str:
+    def _transcribe_parakeet(
+        self, audio: np.ndarray, *, with_tokens: bool = False
+    ) -> str | TranscriptionResult:
         """Run Parakeet TDT via the resident speech daemon (M1: daemon-only).
 
         Never loads a model in this process — the daemon owns it.
@@ -186,16 +231,22 @@ class Transcriber:
         unbounded call is an unbounded occupancy of the single Metal worker.
         The first call after connect gets the wider warm-up allowance because
         it may include a model load.
+
+        With *with_tokens*, the daemon's vocabulary pieces are folded into
+        word spans carried on a :class:`TranscriptionResult`; a daemon that
+        does not report ``tokens`` yields a one-per-recording warning.
         """
         timeout = STT_DEADLINE if self._warmed else STT_WARMUP_DEADLINE
         started = time.monotonic()
+        request = {
+            "sample_rate": self._cfg.SAMPLE_RATE,
+            "model": self._cfg.PARAKEET_MODEL,
+            "timeout": timeout,
+        }
+        if with_tokens:
+            request["with_tokens"] = True
         try:
-            text = client.stt_pcm(
-                audio,
-                sample_rate=self._cfg.SAMPLE_RATE,
-                model=self._cfg.PARAKEET_MODEL,
-                timeout=timeout,
-            )["text"]
+            response = client.stt_pcm(audio, **request)
         finally:
             duration = max(0.0, time.monotonic() - started)
             if duration >= _SLOW_INFERENCE:
@@ -207,7 +258,35 @@ class Transcriber:
         # Only a completed call proves the model is resident; a failure may
         # well have been the load itself, so the allowance must not be spent.
         self._warmed = True
-        return text
+        text = response.get("text", "") if isinstance(response, dict) else ""
+        if not with_tokens:
+            return text
+        if "tokens" not in response:
+            self._warn_split_unavailable()
+            return TranscriptionResult(text, None)
+        words = normalize_words(aggregate_words(text, response.get("tokens")))
+        return TranscriptionResult(text, words)
+
+    def _warn_split_unavailable(self) -> None:
+        """Warn once per recording that word timings are unavailable."""
+        if self._split_warning_emitted:
+            return
+        self._split_warning_emitted = True
+        log.warning("%s: %s", _SPLIT_UNAVAILABLE, _SPLIT_UNAVAILABLE_MESSAGE)
+        if self._bindings.on_warning is not None:
+            self._bindings.on_warning(
+                f"{_SPLIT_UNAVAILABLE}: {_SPLIT_UNAVAILABLE_MESSAGE}"
+            )
+        elif self._bindings.on_error is not None:
+            self._bindings.on_error(_SPLIT_UNAVAILABLE, _SPLIT_UNAVAILABLE_MESSAGE)
+
+    def _set_last_words(self, words: tuple[WordSpan, ...] | None) -> None:
+        self._result_words.value = words
+
+    @property
+    def last_words(self) -> tuple[WordSpan, ...] | None:
+        """Word spans for the call that ran on this thread, if any."""
+        return getattr(self._result_words, "value", None)
 
     # Narrow, closed list of full-transcript hallucination fragments on
     # low-signal audio. Deliberately excludes "two" (a real word, a
@@ -234,26 +313,38 @@ class Transcriber:
         source: str = "mic",
         emit_callback: bool = True,
         max_retries: int | None = None,
+        with_tokens: bool = False,
     ) -> str | None:
         """Run parakeet on a drained recorder buffer.
 
         Counts the call in :meth:`pending_batches` for the whole in-flight
         window so the live summary scheduler can yield the GPU while STT is
         busy. Semantics are otherwise those of :meth:`_transcribe_batch`.
+
+        ``with_tokens=True`` additionally asks the daemon for vocabulary
+        pieces and keeps the folded word spans on the returned
+        :class:`TranscriptionResult` (still a ``str``); the default return
+        type for existing callers is unchanged.
         """
         with self._pending_lock:
             self._pending_batches += 1
         try:
-            return self._transcribe_batch(
+            result = self._transcribe_batch(
                 audio,
                 batch_elapsed,
                 source=source,
                 emit_callback=emit_callback,
                 max_retries=max_retries,
+                with_tokens=with_tokens,
             )
         finally:
             with self._pending_lock:
                 self._pending_batches -= 1
+        if result is None:
+            return None
+        if with_tokens or isinstance(result, str):
+            return result
+        return getattr(result, "text", None)
 
     def pending_batches(self) -> int:
         """Number of batch transcriptions currently in flight (thread-safe)."""
@@ -268,11 +359,13 @@ class Transcriber:
         source: str = "mic",
         emit_callback: bool = True,
         max_retries: int | None = None,
-    ) -> str | None:
+        with_tokens: bool = False,
+    ) -> TranscriptionResult | None:
         """Implementation of :meth:`transcribe_batch` (see its docstring).
 
-        Returns the transcribed text, empty string if nothing was recognized,
-        or None on error. Retries up to max_retries times before giving up
+        Returns a :class:`TranscriptionResult`, an empty result if nothing was
+        recognized, or None on error. Retries up to max_retries times before
+        giving up
         (defaults to _MAX_RETRIES). Pass max_retries=0 to skip retries, e.g.
         during shutdown. The normal executor-driven path still emits the
         callback so the UI updates via call_from_thread.
@@ -300,12 +393,18 @@ class Transcriber:
         bucket = "failed_drops"
         while True:
             try:
-                text = self._transcribe_parakeet(audio)
+                self._set_last_words(None)
+                raw = self._transcribe_parakeet(audio, with_tokens=with_tokens)
+                text, words = split_transcription(raw)
+                text = text or ""
                 # Success — reset failure tracking
                 self._consecutive_failures = 0
                 if text and self._is_hallucination(text):
                     log.debug("Filtered hallucinated STT result")
-                    return ""
+                    return TranscriptionResult("")
+                if not text:
+                    words = None
+                self._set_last_words(words)
                 if text and emit_callback:
                     callback = (
                         self._bindings.on_sys_batch_result
@@ -327,7 +426,7 @@ class Transcriber:
                                     source,
                                     duration,
                                 )
-                return text if text else ""
+                return TranscriptionResult(text, words)
             except _BUSY:
                 # Daemon backpressure — skip this tick without counting a failure
                 # or retrying. Leaves consecutive_failures untouched so the
@@ -341,7 +440,7 @@ class Transcriber:
                 )
                 if self._bindings.on_busy is not None:
                     self._bindings.on_busy(source)
-                return ""
+                return TranscriptionResult("")
             except Exception as exc:
                 policy_retries, counts_toward_breaker, bucket = _policy_for(exc)
                 allowed = min(policy_retries, ceiling)

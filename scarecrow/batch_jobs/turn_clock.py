@@ -36,6 +36,7 @@ class BatchTurn:
     span_map: FrozenSpanMap | None
     pcm: Any = field(default=None, compare=False, repr=False)
     sample_rate: int = field(default=0, compare=False, repr=False)
+    words: Any = field(default=None, compare=False, repr=False)
 
 
 def detection_pcm(audio: Any, sample_rate: int) -> Any:

@@ -108,15 +108,17 @@ class LiveTurnSink:
                     log.exception("live turn observer failed")
             if self._detector is not None and turn.pcm is not None:
                 try:  # non-blocking hand-off; detection never fails a turn
-                    self._detector.submit(
-                        document_entry_id(turn_id),
-                        turn.source,
-                        turn.pcm,
-                        turn.sample_rate,
-                    )
+                    self._submit_detection(document_entry_id(turn_id), turn)
                 except Exception:
                     log.debug("live speaker hand-off failed", exc_info=True)
             return result
+
+    def _submit_detection(self, entry_id: str, turn: BatchTurn) -> None:
+        """Hand one persisted turn to detection; words travel only when present."""
+        extra = {"words": turn.words} if turn.words else {}
+        self._detector.submit(
+            entry_id, turn.source, turn.pcm, turn.sample_rate, **extra
+        )
 
 
 class LiveSessionBinder:

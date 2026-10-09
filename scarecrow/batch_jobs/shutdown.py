@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from scarecrow.source_span_buffer import SourceDrain
+from scarecrow.transcript_words import split_transcription
 
 from .state import log
 from .turn_clock import BatchTurn, freeze_job_spans
@@ -60,6 +61,7 @@ class _ShutdownMixin:
         kwargs = {"emit_callback": False, "max_retries": 0}
         if source == "sys":
             kwargs["source"] = source
+        kwargs.update(self._transcribe_kwargs())
         fn = functools.partial(self._bindings.transcriber.transcribe_batch, **kwargs)
         with self._jobs.lock:
             self._jobs._guard_mutation()
@@ -69,11 +71,25 @@ class _ShutdownMixin:
 
     def _emit_final_turn(self, turn, *, include_ui, strict=False):
         """Persist text once before publishing its matching frozen span map."""
-        self._bindings.on_transcript(
-            turn.text, turn.elapsed, include_ui=include_ui, source=turn.source
-        )
+        if turn.words is None:
+            self._bindings.on_transcript(
+                turn.text, turn.elapsed, include_ui=include_ui, source=turn.source
+            )
+        else:
+            self._bindings.on_transcript(
+                turn.text,
+                turn.elapsed,
+                include_ui=include_ui,
+                source=turn.source,
+                words=turn.words,
+            )
         self._publish_turn(
-            turn.source, turn.text, turn.elapsed, turn.span_map, strict=strict
+            turn.source,
+            turn.text,
+            turn.elapsed,
+            turn.span_map,
+            strict=strict,
+            words=turn.words,
         )
 
     def _flush_final(self, mic, sys_cap, *, include_ui=True) -> None:
@@ -88,7 +104,7 @@ class _ShutdownMixin:
                 if job is None:
                     continue
                 future, source, elapsed, spans = job
-                text = future.result(timeout=30)
+                text, words = split_transcription(future.result(timeout=30))
             except Exception as exc:
                 log.exception("Final %s batch transcription failed", source)
                 if include_ui:
@@ -96,7 +112,8 @@ class _ShutdownMixin:
                 continue
             if text:
                 self._emit_final_turn(
-                    BatchTurn(source, text, elapsed, spans), include_ui=include_ui
+                    BatchTurn(source, text, elapsed, spans, words=words),
+                    include_ui=include_ui,
                 )
 
     def _final_drain(self, cap) -> np.ndarray | None:
@@ -114,7 +131,7 @@ class _ShutdownMixin:
                 return self._spans.unpack(result)[0]
         return cap.drain_buffer()
 
-    def _wait_for_workers(self) -> tuple[bool, list[tuple[str, str, int]]]:
+    def _wait_for_workers(self) -> tuple[bool, list[tuple[str, str, int, object]]]:
         """app.py origin: ``_wait_for_batch_workers`` (1520-1546).
 
         Uses the ``self._elapsed`` fallback default — see the extraction
@@ -122,16 +139,16 @@ class _ShutdownMixin:
         a call argument, so the fallback default is ``0`` instead."""
         self._guard_terminal_mutation()
         timed_out = False
-        captured: list[tuple[str, str, int]] = []
+        captured: list[tuple[str, str, int, object]] = []
         deadline = self._monotonic() + self._WORKER_DRAIN_TIMEOUT
         futures = self._jobs.ordered_futures()
         for future in futures:
             source, elapsed = self._batch_meta.get(future, ("mic", 0))
             remaining = max(0.0, deadline - self._monotonic())
             try:
-                result = future.result(timeout=remaining)
-                if result:
-                    captured.append((result, source, elapsed))
+                text, words = split_transcription(future.result(timeout=remaining))
+                if text:
+                    captured.append((text, source, elapsed, words))
             except FuturesTimeoutError:
                 timed_out = True
                 log.warning(
@@ -206,10 +223,19 @@ class _ShutdownMixin:
         """Fence, wait, and flush final audio as one teardown operation."""
         self._set_ignore_results(True)
         finished, captured = self._wait_for_workers()
-        for text, source, elapsed in captured:
-            self._bindings.on_transcript(
-                text, elapsed, include_ui=include_ui, source=source
-            )
+        for text, source, elapsed, words in captured:
+            if words is None:
+                self._bindings.on_transcript(
+                    text, elapsed, include_ui=include_ui, source=source
+                )
+            else:
+                self._bindings.on_transcript(
+                    text,
+                    elapsed,
+                    include_ui=include_ui,
+                    source=source,
+                    words=words,
+                )
         if finished:
             self._flush_final(mic, sys_cap, include_ui=include_ui)
         return finished

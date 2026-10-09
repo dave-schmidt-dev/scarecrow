@@ -110,6 +110,15 @@ class _CallbacksMixin:
     def _on_sys_batch_result(self, text: str, elapsed: int) -> None:
         self._queue_result("sys", text, elapsed)
 
+    def _current_words(self):
+        """Word spans reported by this job's transcriber call, if any.
+
+        The transcriber publishes them on itself for the duration of the
+        worker-thread call, so the same thread's result callback can carry
+        them into the turn without changing the callback signature.
+        """
+        return getattr(self._bindings.transcriber, "last_words", None) or None
+
     def _queue_result(self, source, text, elapsed) -> None:
         """Fence at actual delivery, including callbacks queued onto the UI."""
         with self._delivery_condition:
@@ -120,6 +129,7 @@ class _CallbacksMixin:
             spans = getattr(self._result_token, "spans", None)
             job_token = getattr(self._result_token, "job_token", None)
             pcm = getattr(self._result_token, "pcm", None)
+            words = self._current_words()
 
         def deliver(text, elapsed):
             with self._delivery_condition:
@@ -132,13 +142,18 @@ class _CallbacksMixin:
                     return
                 self._deliveries_inflight += 1
             try:
-                self._bindings.on_transcript(text, elapsed, source=source)
+                if words is None:
+                    self._bindings.on_transcript(text, elapsed, source=source)
+                else:
+                    self._bindings.on_transcript(
+                        text, elapsed, source=source, words=words
+                    )
                 if job_token is not None:
                     with self._jobs.lock:
                         self._jobs.published[job_token] = BatchTurn(
-                            source, text, elapsed, spans
+                            source, text, elapsed, spans, words=words
                         )
-                self._publish_turn(source, text, elapsed, spans, pcm=pcm)
+                self._publish_turn(source, text, elapsed, spans, pcm=pcm, words=words)
             except BaseException as exc:
                 with self._delivery_condition:
                     self._delivery_errors.append(exc)
@@ -174,6 +189,7 @@ class _CallbacksMixin:
         *,
         strict=False,
         pcm=None,
+        words=None,
     ) -> None:
         """Hand the completed turn and its frozen span map to the live sink.
 
@@ -193,7 +209,9 @@ class _CallbacksMixin:
         if spans is None:
             spans = getattr(self._result_token, "spans", None)
         try:
-            sink(BatchTurn(source, text, elapsed, spans, pcm, self._sample_rate()))
+            sink(
+                BatchTurn(source, text, elapsed, spans, pcm, self._sample_rate(), words)
+            )
         except Exception as exc:
             msg = str(exc) or type(exc).__name__
             with self._delivery_condition:

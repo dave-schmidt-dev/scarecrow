@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import threading
 
+from scarecrow.transcript_words import split_transcription
+
 from .models import BatchTerminalError, BatchTerminalOutcome, BatchTerminalResources
 from .state import log
 from .turn_clock import BatchTurn
@@ -139,11 +141,19 @@ class _TerminalMixin:
         for future in resources.futures:
             source, elapsed = self._jobs.meta.get(future, ("mic", 0))
             try:
-                text = future.result(timeout=max(0.0, deadline - self._monotonic()))
+                text, words = split_transcription(
+                    future.result(timeout=max(0.0, deadline - self._monotonic()))
+                )
                 token = self._jobs.job_tokens.get(future)
                 if text and token not in self._jobs.published:
                     staged.append(
-                        BatchTurn(source, text, elapsed, self._jobs.spans.get(future))
+                        BatchTurn(
+                            source,
+                            text,
+                            elapsed,
+                            self._jobs.spans.get(future),
+                            words=words,
+                        )
                     )
             except BaseException as exc:
                 errors.append(exc)
@@ -178,9 +188,13 @@ class _TerminalMixin:
                         continue
                     self._terminal_final_jobs.append(job)
                     future, source, elapsed, spans = job
-                    text = future.result(timeout=max(0.0, deadline - self._monotonic()))
+                    text, words = split_transcription(
+                        future.result(timeout=max(0.0, deadline - self._monotonic()))
+                    )
                     if text:
-                        staged.append(BatchTurn(source, text, elapsed, spans))
+                        staged.append(
+                            BatchTurn(source, text, elapsed, spans, words=words)
+                        )
             except BaseException as exc:
                 errors.append(exc)
                 completed = completed and all(
@@ -215,17 +229,31 @@ class _TerminalMixin:
                     if self._jobs.terminal_error is not None:
                         return self._terminal_outcome
                     # A failed live publication may follow a successful file write.
-                    self._bindings.on_transcript(
-                        turn.text,
-                        turn.elapsed,
-                        include_ui=include_ui,
-                        source=turn.source,
-                    )
+                    if turn.words is None:
+                        self._bindings.on_transcript(
+                            turn.text,
+                            turn.elapsed,
+                            include_ui=include_ui,
+                            source=turn.source,
+                        )
+                    else:
+                        self._bindings.on_transcript(
+                            turn.text,
+                            turn.elapsed,
+                            include_ui=include_ui,
+                            source=turn.source,
+                            words=turn.words,
+                        )
                     published.append(turn)
                     if self._jobs.terminal_error is not None:
                         return self._terminal_outcome
                     self._publish_turn(
-                        turn.source, turn.text, turn.elapsed, turn.span_map, strict=True
+                        turn.source,
+                        turn.text,
+                        turn.elapsed,
+                        turn.span_map,
+                        strict=True,
+                        words=turn.words,
                     )
                 except BaseException as exc:
                     errors.append(exc)

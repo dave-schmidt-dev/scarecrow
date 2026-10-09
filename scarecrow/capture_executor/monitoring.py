@@ -316,6 +316,9 @@ class MonitoringMixin:
                 on_error=lambda source, message: self._runtime_status(
                     f"{source}: {message}", warning=True
                 ),
+                on_warning=lambda message: self._runtime_status(
+                    str(message), warning=True
+                ),
                 on_busy=lambda source: self._runtime_status(
                     f"{source} transcription queued", warning=True
                 ),
@@ -438,11 +441,14 @@ class MonitoringMixin:
         include_ui: bool = True,
         source: str = "mic",
         session: object | None = None,
+        words: object = None,
     ) -> None:
         """Persist shared live and typed terminal callbacks before publication.
 
         ``include_ui=False`` identifies final transcript delivery; failed
         persistence or terminal proof never advances counts or publication.
+        ``words`` is additive per-line speaker-split timing evidence and is
+        only written when present, so older lines stay byte-identical.
         """
         if not text or self._terminal_done or self._terminal_error is not None:
             return
@@ -492,6 +498,8 @@ class MonitoringMixin:
                     "text": text,
                     "source": source,
                 }
+                if words:
+                    event["words"] = [list(word) for word in words]
                 if session.append_event(event) is False:
                     raise OSError("transcript persistence failed")
             self._check_terminal_commit()

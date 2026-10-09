@@ -139,7 +139,7 @@ def test_transcribe_batch_concurrent_calls_dont_crash() -> None:
     results: list[str | None] = []
     release = threading.Event()
 
-    def slow_transcribe(audio):
+    def slow_transcribe(audio, *, with_tokens=False):
         release.wait(timeout=1)
         return "done"
 
@@ -173,7 +173,7 @@ def test_transcribe_batch_retries_on_failure() -> None:
     """transcribe_batch must retry up to 3 times before giving up."""
     call_count = 0
 
-    def failing_then_success(audio):
+    def failing_then_success(audio, *, with_tokens=False):
         nonlocal call_count
         call_count += 1
         if call_count < 3:
@@ -319,7 +319,7 @@ def test_transcribe_batch_respects_max_retries_zero() -> None:
     """When max_retries=0, transcribe_batch must attempt exactly once and not retry."""
     call_count = 0
 
-    def always_fail(audio):
+    def always_fail(audio, *, with_tokens=False):
         nonlocal call_count
         call_count += 1
         raise RuntimeError("permanent failure")
@@ -452,7 +452,7 @@ def test_batch_passes_audio_directly_at_16khz() -> None:
     t._ready = True
     t._model_manager = MagicMock()
 
-    def fake_transcribe_parakeet(audio):
+    def fake_transcribe_parakeet(audio, *, with_tokens=False):
         captured.append(audio)
         return "hello world"
 
@@ -462,3 +462,54 @@ def test_batch_passes_audio_directly_at_16khz() -> None:
 
     assert len(captured) == 1
     assert len(captured[0]) == 16000
+
+
+def test_transcribe_parakeet_requests_tokens_and_returns_words() -> None:
+    """with_tokens=True asks the daemon for pieces and folds them to words."""
+    tokens = [
+        {"start": 0.0, "end": 0.4, "text": " hel"},
+        {"start": 0.4, "end": 0.7, "text": "lo"},
+    ]
+    calls: list[dict] = []
+
+    def fake_stt(audio, **kwargs):
+        calls.append(kwargs)
+        return {"text": "hello", "tokens": tokens}
+
+    t = Transcriber()
+    t._ready = True
+    t._model_manager = MagicMock()
+
+    with patch("scarecrow.transcriber.client.stt_pcm", side_effect=fake_stt):
+        result = t._transcribe_parakeet(
+            np.zeros(16000, dtype=np.float32), with_tokens=True
+        )
+
+    assert calls[0]["with_tokens"] is True
+    assert result.text == "hello"
+    assert result.words == ((0.0, 0.7, "hello"),)
+
+
+def test_transcribe_batch_with_tokens_drops_words_on_hallucination() -> None:
+    """Hallucination filtering removes the words along with the text."""
+    tokens = [
+        {"start": 0.0, "end": 0.4, "text": " the"},
+        {"start": 0.4, "end": 0.7, "text": " the"},
+        {"start": 0.7, "end": 1.0, "text": " the"},
+    ]
+
+    t = Transcriber()
+    t._ready = True
+    t._model_manager = MagicMock()
+
+    with patch(
+        "scarecrow.transcriber.client.stt_pcm",
+        return_value={"text": "the the the", "tokens": tokens},
+    ):
+        result = t.transcribe_batch(
+            np.zeros(16000, dtype=np.float32), 0, with_tokens=True
+        )
+
+    assert result == ""
+    assert result.words is None
+    assert t.last_words is None

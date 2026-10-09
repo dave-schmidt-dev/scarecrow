@@ -329,6 +329,7 @@ def parse_source_entries(transcript_bytes: bytes):
         compute_entry_digest,
         validate_fields,
     )
+    from .transcript_words import normalize_words
 
     source_sha256 = compute_digest(transcript_bytes)
     try:
@@ -407,6 +408,7 @@ def parse_source_entries(transcript_bytes: bytes):
                 if isinstance(ev.get("cluster_label"), str)
                 else None,
                 membership_proven=ev.get("membership_proven") is True,
+                words=normalize_words(ev.get("words")),
             )
         )
 

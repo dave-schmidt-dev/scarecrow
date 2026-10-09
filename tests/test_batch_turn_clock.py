@@ -66,7 +66,7 @@ class Transcriber:
     def __init__(self):
         self.core = None
 
-    def transcribe_batch(self, audio, elapsed, *, source):
+    def transcribe_batch(self, audio, elapsed, *, source, with_tokens=False):
         self.core._on_result("hello", elapsed, source=source)
         return "hello"
 
@@ -202,7 +202,14 @@ def test_changed_span_map_digest_is_rejected():
 
 class FlushTranscriber(Transcriber):
     def transcribe_batch(
-        self, audio, elapsed, *, emit_callback, max_retries, source="mic"
+        self,
+        audio,
+        elapsed,
+        *,
+        emit_callback,
+        max_retries,
+        source="mic",
+        with_tokens=False,
     ):
         return "tail"
 

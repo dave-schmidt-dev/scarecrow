@@ -14,6 +14,7 @@ from pathlib import Path
 from .runtime_protocol import (
     budget_document_response_payload as budget_document_response_payload,
 )
+from .transcript_words import normalize_words
 
 DOCUMENT_VERSION = 2
 RECORDING_DOCUMENT_FILENAME = "recording_document.json"
@@ -280,6 +281,7 @@ class RecordingEntry:
     segment_id: str = "unknown"
     cluster_label: str | None = None
     membership_proven: bool = False
+    words: tuple[tuple[float, float, str], ...] | None = None
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -309,6 +311,8 @@ class RecordingEntry:
             payload["tag"] = self.tag
         if self.is_sidecar_addition:
             payload["is_sidecar_addition"] = True
+        if self.words is not None:
+            payload["words"] = [list(word) for word in self.words]
         return payload
 
     @property
@@ -340,11 +344,12 @@ class RecordingEntry:
             },
         )
         return cls(
+            words=normalize_words(data.get("words")),
             **{
                 key: value
                 for key, value in data.items()
-                if key in cls.__dataclass_fields__
-            }
+                if key in cls.__dataclass_fields__ and key != "words"
+            },
         )
 
 

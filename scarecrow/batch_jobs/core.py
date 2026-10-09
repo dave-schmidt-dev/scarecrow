@@ -6,6 +6,7 @@ composed from its mixins and BatchDrainPolicyMixin.
 from __future__ import annotations
 
 import functools
+import inspect
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import ClassVar
@@ -326,6 +327,23 @@ class _BatchCoordinatorCore(
             not queued.done() for queued in queue
         )
 
+    def _transcribe_kwargs(self) -> dict[str, bool]:
+        """Job kwargs enabling word timings when the transcriber supports it.
+
+        Duck-typed test transcribers predate ``with_tokens``; only pass the
+        kwarg when the callable explicitly declares it, so the legacy
+        ``transcribe_batch(audio, elapsed, source=...)`` contract keeps
+        working for every existing double.
+        """
+        method = getattr(self._bindings.transcriber, "transcribe_batch", None)
+        if method is None:
+            return {}
+        try:
+            parameters = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            return {}
+        return {"with_tokens": True} if "with_tokens" in parameters else {}
+
     def _run_batch(
         self,
         token: int,
@@ -358,7 +376,7 @@ class _BatchCoordinatorCore(
                     queue_wait,
                 )
             return self._bindings.transcriber.transcribe_batch(
-                audio, elapsed, source=source
+                audio, elapsed, source=source, **self._transcribe_kwargs()
             )
         finally:
             self._result_token.value = None

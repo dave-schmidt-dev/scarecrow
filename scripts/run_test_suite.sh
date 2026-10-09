@@ -276,6 +276,7 @@ TEST_FILES=(
   tests/test_session_pipeline_segments.py
   tests/test_segments.py
   tests/test_transcriber.py
+  tests/test_transcript_words.py
   tests/test_batching.py
   tests/test_batch_policy.py
   tests/test_batch_jobs.py

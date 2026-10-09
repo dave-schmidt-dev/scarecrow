@@ -293,8 +293,14 @@ class LiveSpeakerDetector:
         except Exception:
             log.warning("Live speaker detection teardown failed", exc_info=True)
 
-    def submit(self, entry_id: str, source: str, pcm, sample_rate: int) -> bool:
-        """Queue one persisted turn's PCM copy without blocking; False if skipped."""
+    def submit(
+        self, entry_id: str, source: str, pcm, sample_rate: int, words=None
+    ) -> bool:
+        """Queue one persisted turn's PCM copy without blocking; False if skipped.
+
+        ``words`` (line-relative word spans) is accepted for sub-window change
+        detection and is not used yet.
+        """
         try:
             with self._lock:
                 state = self._session
