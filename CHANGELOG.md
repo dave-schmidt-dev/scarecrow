@@ -45,6 +45,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   still required before purge.
 
 ### Fixed
+- Mac 0.3.2: Native recorder startup now provides actionable reconnect guidance and records bounded, content-free diagnostics.
 - Native Mac version and build identity: prepared Mac 0.3.1 for corrective builds while keeping iOS (0.1.0) and Python (3.1.0) marketing versions unchanged; reserved monotonically increasing integer build numbers for canonical macOS install builds with persistent project-contained state; linked worktree installs fail explicitly.
 - Interrupted legacy recordings can be reviewed in the Mac app under Needs recovery and reprocessed after explicit confirmation; protected or unavailable reasons remain visible, and old pending decisions are not resumed.
 - Confirmed legacy reprocessing shows checking progress during admission and prevents repeated recovery, Start and recordings-folder changes until admission succeeds or fails.

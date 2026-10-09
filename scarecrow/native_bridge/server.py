@@ -30,7 +30,7 @@ from .framing import (
     _process_is_alive,
     default_socket_path,
 )
-from .logging_setup import log
+from .logging_setup import _emit_startup_phase, log
 from .writer import _SocketWriter
 
 
@@ -136,6 +136,7 @@ class NativeBridgeServer(ConnectionMixin):
             self.socket_path.unlink(missing_ok=True)
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
+                _emit_startup_phase("worker_socket_bind")
                 server.bind(str(self.socket_path))
                 os.chmod(self.socket_path, 0o600)
                 server.listen(1)
@@ -143,6 +144,7 @@ class NativeBridgeServer(ConnectionMixin):
                 if self._stop.is_set():
                     raise RuntimeError("bridge cannot start after shutdown begins")
                 self._server = server
+                _emit_startup_phase("worker_socket_bound")
                 if self.owner_pids:
                     watchdog = threading.Thread(
                         target=self._watch_owners,

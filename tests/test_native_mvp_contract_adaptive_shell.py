@@ -306,6 +306,36 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     ]
     assert 'Button("Retry") { model.retryConnection() }' in recovery
 
+    annotations = (
+        ROOT
+        / "native"
+        / "ScarecrowMac"
+        / "ViewModels"
+        / "ScarecrowLocalRecorderViewModel+Annotations.swift"
+    ).read_text()
+    connection_recovery = annotations[
+        annotations.index("func apply(connection:") : annotations.index(
+            "/// Runtime states in which a capture session"
+        )
+    ]
+    terminal_recovery = annotations[
+        annotations.index("func applyRuntimeState") : annotations.index(
+            "/// Replaces the local annotation list"
+        )
+    ]
+    expected_degraded_copy = (
+        f'"Recorder isn{chr(0x2019)}t available. Select Retry to reconnect."'
+    )
+    assert expected_degraded_copy in annotations
+    assert ": Self.connectionDegradedCopy" in connection_recovery
+    assert "errorMessage = reason" not in connection_recovery
+    assert (
+        "ScarecrowLog.shared.warning(ScarecrowLogCategory.bridge, reason)"
+        in connection_recovery
+    )
+    assert "errorMessage = Self.connectionDegradedCopy" in terminal_recovery
+    assert "errorMessage = reason" not in terminal_recovery
+
     summary = content_view[
         content_view.index("private var recordingsSettingsCard") : content_view.index(
             "var recorderRecovery"

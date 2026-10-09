@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import Any
 
 from .framing import DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_WINDOW, default_socket_path
-from .logging_setup import _configure_bridge_logging, _debug_requested, log
+from .logging_setup import (
+    _configure_bridge_logging,
+    _debug_requested,
+    _emit_startup_phase,
+    log,
+)
 from .server import NativeBridgeServer
 
 # Allow the existing capture terminal budget plus process-cleanup margin.
@@ -136,6 +141,7 @@ class BridgeSupervisor:
         started: list[float] = []
         while not self._stop.is_set():
             try:
+                _emit_startup_phase("supervisor_worker_launch")
                 self.process = self._process_factory(
                     self.command,
                     env=self.env,
@@ -211,6 +217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args(argv)
     debug = _debug_requested(args.debug)
+    _emit_startup_phase("bridge_log_configuring")
     _configure_bridge_logging(worker=args.worker, debug=debug)
     socket_path = args.socket or default_socket_path()
     owner_pids = list(args.owner_pid)
@@ -220,7 +227,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.worker:
         from scarecrow.config import config
 
+        _emit_startup_phase("worker_permission_repair")
         _restrict_recording_permissions(config.DEFAULT_RECORDINGS_DIR)
+        _emit_startup_phase("worker_runtime_recovery")
         server = NativeBridgeServer(
             socket_path,
             owner_token=args.owner_token,

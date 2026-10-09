@@ -10,6 +10,29 @@ from pathlib import Path
 
 log = logging.getLogger("scarecrow.native_bridge")
 
+_STARTUP_PHASES = frozenset(
+    {
+        "bridge_log_configuring",
+        "supervisor_worker_launch",
+        "worker_permission_repair",
+        "worker_runtime_recovery",
+        "worker_socket_bind",
+        "worker_socket_bound",
+    }
+)
+
+
+def _emit_startup_phase(phase: object) -> bool:
+    """Write one allowlisted, content-free startup phase to inherited stderr."""
+    if not isinstance(phase, str) or phase not in _STARTUP_PHASES:
+        return False
+    try:
+        os.write(2, f"SCARECROW_STARTUP phase={phase}\n".encode("ascii"))
+    except OSError:
+        # Startup diagnostics must never turn a closed pipe into a startup error.
+        return False
+    return True
+
 
 def _bridge_log_path(*, worker: bool) -> Path:
     """Project-local log for one bridge process.

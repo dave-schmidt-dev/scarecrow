@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import socket
 import threading
 import time
@@ -210,3 +211,75 @@ def test_configure_bridge_logging_survives_an_unwritable_location(
     assert (
         native_bridge_module._configure_bridge_logging(worker=True, debug=False) is None
     )
+
+
+def test_startup_phase_diagnostics_are_static_and_nonfatal(monkeypatch) -> None:
+    writes = []
+
+    def capture_write(descriptor: int, payload: bytes) -> int:
+        writes.append((descriptor, payload))
+        return len(payload)
+
+    monkeypatch.setattr(native_bridge_module.logging_setup.os, "write", capture_write)
+    assert native_bridge_module.logging_setup._emit_startup_phase(
+        "worker_permission_repair"
+    )
+    assert writes == [(2, b"SCARECROW_STARTUP phase=worker_permission_repair\n")]
+    writes.clear()
+    assert not native_bridge_module.logging_setup._emit_startup_phase(
+        "worker_permission_repair owner=Dave /private/secret"
+    )
+    assert not native_bridge_module.logging_setup._emit_startup_phase(["owner data"])
+    assert writes == []
+
+    def closed_stderr(_descriptor: int, _payload: bytes) -> int:
+        raise OSError("closed pipe details are not diagnostic content")
+
+    monkeypatch.setattr(native_bridge_module.logging_setup.os, "write", closed_stderr)
+    assert not native_bridge_module.logging_setup._emit_startup_phase(
+        "worker_socket_bound"
+    )
+
+    supervisor = (
+        Path(__file__).parents[1] / "scarecrow/native_bridge/supervisor.py"
+    ).read_text()
+    server = (
+        Path(__file__).parents[1] / "scarecrow/native_bridge/server.py"
+    ).read_text()
+    assert supervisor.index('"bridge_log_configuring"') < supervisor.index(
+        "_configure_bridge_logging(worker=args.worker"
+    )
+    assert supervisor.index('"worker_permission_repair"') < supervisor.index(
+        "_restrict_recording_permissions(config.DEFAULT_RECORDINGS_DIR)"
+    )
+    assert supervisor.index('"worker_runtime_recovery"') < supervisor.index(
+        "server = NativeBridgeServer("
+    )
+    assert server.index('"worker_socket_bind"') < server.index(
+        "server.bind(str(self.socket_path))"
+    )
+    assert server.index('"worker_socket_bound"') > server.index("server.listen(1)")
+
+
+def test_native_startup_phase_allowlist_matches_python() -> None:
+    """Native and Python recognize the same literal startup phase names."""
+    native_source = (
+        Path(__file__).parents[1]
+        / "native/ScarecrowMac/ScarecrowBridgeStartupDiagnostics.swift"
+    ).read_text()
+    match = re.search(
+        r"private static let startupPhases: Set<String> = \[\n(?P<body>.*?)\n    \]",
+        native_source,
+        re.DOTALL,
+    )
+    assert match is not None, "startup phases must remain a static Swift list"
+    entries = [
+        line.strip() for line in match.group("body").splitlines() if line.strip()
+    ]
+    phases = []
+    for entry in entries:
+        literal = re.fullmatch(r'"([a-z][a-z0-9_]*)",?', entry)
+        assert literal is not None, f"phase entry must be a string literal: {entry!r}"
+        phases.append(literal.group(1))
+    assert len(phases) == len(set(phases)), "native startup phases must be unique"
+    assert set(phases) == native_bridge_module.logging_setup._STARTUP_PHASES

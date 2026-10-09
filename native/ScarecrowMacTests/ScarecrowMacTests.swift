@@ -999,7 +999,7 @@ final class ScarecrowMacTests: XCTestCase {
             name: "state", state: .stopped, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
 
-        XCTAssertEqual(model.errorMessage, "venv missing")
+        XCTAssertEqual(model.errorMessage, "Recorder isn’t available. Select Retry to reconnect.")
     }
 
     func testTerminalTransitionRestoresConnectionDegradedReasonAfterSessionWarning() {
@@ -1015,7 +1015,7 @@ final class ScarecrowMacTests: XCTestCase {
             name: "state", state: .stopped, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
 
-        XCTAssertEqual(model.errorMessage, "venv missing")
+        XCTAssertEqual(model.errorMessage, "Recorder isn’t available. Select Retry to reconnect.")
     }
 
     /// A new session never inherits telemetry, even when no terminal event arrived.

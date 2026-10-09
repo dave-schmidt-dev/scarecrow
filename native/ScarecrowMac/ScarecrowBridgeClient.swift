@@ -49,14 +49,26 @@ public struct ScarecrowBridgeLifecycleDependencies {
             endpointExists: FileManager.default.fileExists(atPath:),
             launch: { executable, arguments, environment in
                 let process = Process()
+                let stdout = Pipe()
+                let stderr = Pipe()
+                let diagnostics = ScarecrowBridgeStartupDiagnostics(
+                    stdout: stdout.fileHandleForReading,
+                    stderr: stderr.fileHandleForReading)
                 process.executableURL = URL(fileURLWithPath: executable)
                 process.arguments = arguments
                 process.environment = environment
                 process.standardInput = FileHandle.nullDevice
-                process.standardOutput = FileHandle.nullDevice
-                process.standardError = FileHandle.nullDevice
-                try process.run()
-                return ScarecrowBridgeProcess(process)
+                process.standardOutput = stdout
+                process.standardError = stderr
+                process.terminationHandler = { _ in diagnostics.finish() }
+                do {
+                    try process.run()
+                    diagnostics.start()
+                    return ScarecrowBridgeProcess(process, diagnostics: diagnostics)
+                } catch {
+                    diagnostics.close()
+                    throw error
+                }
             },
             connect: ScarecrowBridgeSocketTransport.connect,
             sleep: { interval in try? await Task.sleep(for: .seconds(max(0, interval))) })
@@ -78,7 +90,12 @@ enum ScarecrowBridgeSocketAddress {
 @MainActor
 private final class ScarecrowBridgeProcess: ScarecrowBridgeOwnedChild {
     private let process: Process
-    init(_ process: Process) { self.process = process }
+    // Retains both nonblocking readers for the full lifetime of this owned Process.
+    private let diagnostics: ScarecrowBridgeStartupDiagnostics
+    init(_ process: Process, diagnostics: ScarecrowBridgeStartupDiagnostics) {
+        self.process = process
+        self.diagnostics = diagnostics
+    }
     var isRunning: Bool { process.isRunning }
     var exitStatus: Int32? { process.isRunning ? nil : process.terminationStatus }
     func terminate() { if process.isRunning { process.terminate() } }
@@ -529,6 +546,9 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
                 documentCapability = ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: acknowledgement).contains("recording_documents")
                 componentTransport.negotiated(Set(ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: acknowledgement)))
                 onConnectionState?(.connected)
+                ScarecrowLog.shared.info(
+                    ScarecrowLogCategory.bridge,
+                    "recorder_startup phase=client_ready")
                 componentTransport.publish(.connected)
                 onEvent?(.init(
                     name: "capabilities", state: nil, text: nil, source: nil,

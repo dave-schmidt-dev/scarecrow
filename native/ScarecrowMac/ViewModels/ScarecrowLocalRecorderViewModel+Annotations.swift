@@ -8,6 +8,9 @@ import SwiftUI
 import ScarecrowShared
 
 extension ScarecrowLocalRecorderViewModel {
+    private static let connectionDegradedCopy =
+        "Recorder isn’t available. Select Retry to reconnect."
+
     func submitAnnotation(_ kind: ScarecrowMacAnnotationCategory) {
         let draft: String
         switch kind {
@@ -290,7 +293,7 @@ extension ScarecrowLocalRecorderViewModel {
             isRetrying = false
             errorMessage = recorderSessionInterrupted
                 ? "Recorder session interrupted — recover it from Recordings."
-                : reason
+                : Self.connectionDegradedCopy
             ScarecrowLog.shared.warning(ScarecrowLogCategory.bridge, reason)
         }
     }
@@ -380,8 +383,8 @@ extension ScarecrowLocalRecorderViewModel {
             // attached to the next idle capture card. Connection degradation
             // is independent state and remains visible until the bridge
             // reports recovery.
-            if case .degraded(let reason) = connectionState {
-                errorMessage = reason
+            if case .degraded = connectionState {
+                errorMessage = Self.connectionDegradedCopy
                 return
             }
             errorMessage = nil
