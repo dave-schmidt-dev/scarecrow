@@ -268,7 +268,7 @@ extension ScarecrowMacContentView {
 
                 Spacer()
 
-                if selected != nil {
+                if selected != nil, category != .name {
                     Button {
                         beginNewAnnotation(category)
                     } label: {
@@ -329,6 +329,13 @@ extension ScarecrowMacContentView {
                     .textFieldStyle(.roundedBorder)
                     .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
                     .accessibilityIdentifier("scarecrow.annotation-pane.editor")
+                    .onSubmit {
+                        guard model.canAnnotate,
+                              !model.isAnnotationMutationInFlight,
+                              !isEmpty
+                        else { return }
+                        saveAnnotation(category, selected: selected)
+                    }
             } else {
                 TextEditor(text: $annotationDraft)
                     .scarecrowFont(ScarecrowFont.body)
@@ -402,10 +409,17 @@ extension ScarecrowMacContentView {
             showsInactiveAnnotationAlert = true
             return
         }
+        if category == .name, let existing = model.savedAnnotations.first(where: { $0.command == "name" }) {
+            selectAnnotation(existing)
+            return
+        }
         let reopeningDraft = annotationPane.selectedCategory == nil && draftCategory == category
         annotationPane.open(category)
         guard !reopeningDraft else { return }
         beginNewAnnotation(category)
+        if category == .name, !model.effectiveSessionName.isEmpty {
+            annotationDraft = model.effectiveSessionName
+        }
     }
 
     private func beginNewAnnotation(_ category: ScarecrowMacAnnotationCategory? = nil) {
@@ -424,17 +438,24 @@ extension ScarecrowMacContentView {
         annotationDraft = annotation.text
     }
 
-    private func saveAnnotation(
+    func saveAnnotation(
         _ category: ScarecrowMacAnnotationCategory,
-        selected: ScarecrowMacSavedAnnotation?
+        selected: ScarecrowMacSavedAnnotation? = nil
     ) {
-        if let selected {
-            model.updateAnnotation(selected, text: annotationDraft) { updated in
-                selectAnnotation(updated)
+        let target = selected ?? (category == .name ? model.savedAnnotations.first(where: { $0.command == "name" }) : nil)
+        if let target {
+            model.updateAnnotation(target, text: annotationDraft) { _ in
+                annotationPane.close()
+                selectedAnnotationID = nil
+                draftCategory = nil
+                annotationDraft = ""
             }
         } else {
-            model.createAnnotation(category, text: annotationDraft) { annotation in
-                selectAnnotation(annotation)
+            model.createAnnotation(category, text: annotationDraft) { _ in
+                annotationPane.close()
+                selectedAnnotationID = nil
+                draftCategory = nil
+                annotationDraft = ""
             }
         }
     }

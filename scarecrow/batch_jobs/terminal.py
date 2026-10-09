@@ -6,6 +6,7 @@ import math
 import threading
 
 from .models import BatchTerminalError, BatchTerminalOutcome, BatchTerminalResources
+from .state import log
 from .turn_clock import BatchTurn
 
 
@@ -23,6 +24,7 @@ class _TerminalMixin:
         self._terminal_final_jobs = []
         self._deliveries_inflight = 0
         self._delivery_errors = []
+        self._live_sink_errors = {}
 
     def _guard_terminal_mutation(self) -> None:
         if self._jobs.terminal_error is not None:
@@ -129,6 +131,10 @@ class _TerminalMixin:
             deliveries_done = self._deliveries_inflight == 0
             errors.extend(self._delivery_errors)
             published.extend(self._jobs.published.values())
+            live_sink_errors = dict(getattr(self, "_live_sink_errors", {}))
+        for msg, count in live_sink_errors.items():
+            if count > 1:
+                log.warning("Live turn sink failure summary: %s (x%d)", msg, count)
         completed = True
         for future in resources.futures:
             source, elapsed = self._jobs.meta.get(future, ("mic", 0))

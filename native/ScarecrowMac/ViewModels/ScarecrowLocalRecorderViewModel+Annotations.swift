@@ -43,6 +43,10 @@ extension ScarecrowLocalRecorderViewModel {
         guard runtimeState == .recording || runtimeState == .paused else { return }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty || category.flagsMomentWhenEmpty else { return }
+        if category == .name, let existing = savedAnnotations.first(where: { $0.command == "name" }) {
+            updateAnnotation(existing, text: text, onSuccess: onSuccess)
+            return
+        }
         guard beginAnnotationMutation(label: "Saving…") else { return }
         annotationNotice = nil
         let payloadValue = value.isEmpty ? "" : value
@@ -67,6 +71,9 @@ extension ScarecrowLocalRecorderViewModel {
                     return
                 }
                 savedAnnotations.append(annotation)
+                if category == .name {
+                    sessionName = payloadValue
+                }
                 annotationNoticeIsError = false
                 annotationNotice = "\(category.title) saved."
                 onSuccess(annotation)
@@ -116,6 +123,9 @@ extension ScarecrowLocalRecorderViewModel {
                     return
                 }
                 savedAnnotations[index] = updated
+                if annotation.command == "name" {
+                    sessionName = value
+                }
                 annotationNoticeIsError = false
                 annotationNotice = "\(annotation.categoryTitle) updated."
                 onSuccess(updated)
@@ -145,6 +155,9 @@ extension ScarecrowLocalRecorderViewModel {
                     "source": annotation.source,
                 ])
                 savedAnnotations.removeAll { $0.id == annotation.id }
+                if annotation.command == "name" {
+                    sessionName = ""
+                }
                 annotationNoticeIsError = false
                 annotationNotice = "\(annotation.categoryTitle) deleted."
                 onSuccess()
@@ -426,6 +439,7 @@ extension ScarecrowLocalRecorderViewModel {
         }
         annotationSessionID = event.annotationSessionID ?? annotationSessionID
         appliedAnnotationRevision = revision
+        let hadSavedName = savedAnnotations.contains { $0.command == "name" }
         savedAnnotations = annotations.compactMap { item in
             // An id the client cannot parse cannot be targeted by a later
             // edit or delete, so it is dropped rather than shown as editable.
@@ -434,6 +448,22 @@ extension ScarecrowLocalRecorderViewModel {
                 id: id, command: item.command, text: item.text,
                 elapsed: item.elapsed, source: item.source)
         }
+        if let nameAnnotation = savedAnnotations.first(where: { $0.command == "name" }) {
+            sessionName = nameAnnotation.text
+        } else if hadSavedName {
+            // Another client deleted the Name; the header must not keep it.
+            sessionName = ""
+        }
+        purgeDuplicateAnnotationEvents()
+    }
+
+    public var effectiveSessionName: String {
+        if let annotation = savedAnnotations.first(where: { $0.command == "name" }) {
+            let trimmed = annotation.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        let trimmed = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed
     }
 
     /// Seconds of transcript history retained in memory: the 125-bucket,

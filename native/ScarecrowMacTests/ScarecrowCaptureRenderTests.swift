@@ -65,14 +65,15 @@ final class CaptureFakeBridge: ScarecrowBridgeServing {
     }
     static func snapshot(revision: Int = 0, generation: Int? = 41, gain: String = "normal",
                          applied: Double? = 1, device: Int = 7, inventoryRevision: Int = 1,
-                         routingMode: String = "all") throws -> ScarecrowCaptureSnapshot {
+                         routingMode: String = "all", emptyInventory: Bool = false) throws -> ScarecrowCaptureSnapshot {
         let payload: [String: Any] = [
             "preferences": ["schema_version": 1, "revision": revision, "routing_mode": routingMode,
                             "include_bundle_ids": ["test.synthetic.absent"], "exclude_bundle_ids": [],
                             "mic_gain": gain, "sys_gain": "normal"],
             "inventory": ["availability": "available", "revision": inventoryRevision, "generation": 1,
-                          "apps": [["bundle_id": "com.zerodelta.scarecrow.mac", "selectable": false],
-                                   ["bundle_id": "test.synthetic.music", "running": true, "output_active": true, "selectable": true]]],
+                          "apps": emptyInventory ? [] : [
+                              ["bundle_id": "com.zerodelta.scarecrow.mac", "selectable": false],
+                              ["bundle_id": "test.synthetic.music", "running": true, "output_active": true, "selectable": true]]],
             "capture_generation": generation as Any? ?? NSNull(), "active_device_id": device,
             "gain": ["mic": ["state": "applied", "applied": applied as Any? ?? NSNull()]],
             "mute": ["mic": ["applied": false], "sys": ["applied": false]],
@@ -118,14 +119,20 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
                 let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
                 host.cacheDisplay(in: host.bounds, to: bitmap)
                 let displayed = displayedAudioText(in: host)
-                XCTAssertTrue(displayed.contains(mode == "unavailable"
-                    ? "Saved app preference unavailable" : "Saved preference: \(expected)"),
-                              "Mounted Audio AX strings: \(displayed)")
+                if mode == "unavailable" {
+                    XCTAssertTrue(displayed.contains("App filtering isn't available yet. Scarecrow records all system audio."),
+                                  "Mounted Audio AX strings: \(displayed)")
+                    XCTAssertFalse(displayed.contains("Saved app preference unavailable"))
+                    XCTAssertFalse(displayed.contains("Saved preferences only. Runtime filtering unsupported; applied routing and source timing unavailable."))
+                } else {
+                    XCTAssertTrue(displayed.contains("Saved preference: \(expected)"),
+                                  "Mounted Audio AX strings: \(displayed)")
+                    XCTAssertTrue(displayed.contains(
+                        "Saved preferences only. Runtime filtering unsupported; applied routing and source timing unavailable."))
+                }
                 XCTAssertTrue(displayed.contains(
                     "Microphone permission: \(permission.label). Level meters show detected sound."),
                               "Mounted Audio AX strings: \(displayed)")
-                XCTAssertTrue(displayed.contains(
-                    "Saved preferences only. Runtime filtering unsupported; applied routing and source timing unavailable."))
                 XCTAssertNil(model.captureSnapshot?.routing?.applied)
                 XCTAssertTrue(bridge.calls.isEmpty)
             }

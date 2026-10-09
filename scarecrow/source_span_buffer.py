@@ -192,17 +192,54 @@ def unknown_span(frame_count: int, sample_rate: int, channels: int) -> SourceSpa
     )
 
 
+def _is_unknown_envelope(envelope: ClockEnvelope) -> bool:
+    return envelope.evidence_kind == "legacy_unknown" or (
+        envelope.archive_sample_start is None
+        and envelope.monotonic_start_ns is None
+        and envelope.monotonic_end_ns is None
+        and envelope.availability == "unavailable"
+    )
+
+
+def coalesce_unknown_envelopes(
+    envelopes: tuple[ClockEnvelope, ...],
+) -> tuple[ClockEnvelope, ...]:
+    """Coalesce consecutive unknown-span envelopes that share the same context."""
+    if len(envelopes) <= 1:
+        return envelopes
+    merged: list[ClockEnvelope] = []
+    for env in envelopes:
+        if (
+            merged
+            and _is_unknown_envelope(merged[-1])
+            and _is_unknown_envelope(env)
+            and merged[-1].context == env.context
+            and merged[-1].evidence_kind == env.evidence_kind
+            and merged[-1].availability == env.availability
+            and merged[-1].unknown_reason == env.unknown_reason
+        ):
+            prev = merged[-1]
+            prev_samples = prev.sample_count or 0
+            curr_samples = env.sample_count or 0
+            merged[-1] = replace(prev, sample_count=prev_samples + curr_samples)
+        else:
+            merged.append(env)
+    return tuple(merged)
+
+
 def normalize_legacy(envelopes: tuple[ClockEnvelope, ...]) -> tuple[ClockEnvelope, ...]:
     """Bind unknown PCM to a supplied batch identity while keeping positions null."""
     known_context = next(
         (e.context for e in envelopes if e.evidence_kind != "legacy_unknown"), None
     )
-    if known_context is None:
-        return envelopes
-    return tuple(
-        replace(e, context=known_context) if e.evidence_kind == "legacy_unknown" else e
-        for e in envelopes
-    )
+    if known_context is not None:
+        envelopes = tuple(
+            replace(e, context=known_context)
+            if e.evidence_kind == "legacy_unknown"
+            else e
+            for e in envelopes
+        )
+    return coalesce_unknown_envelopes(envelopes)
 
 
 def source_drain(

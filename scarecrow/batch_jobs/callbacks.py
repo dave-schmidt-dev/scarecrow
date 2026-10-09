@@ -186,11 +186,14 @@ class _CallbacksMixin:
         try:
             sink(BatchTurn(source, text, elapsed, spans))
         except Exception as exc:
-            if strict:
-                raise
+            msg = str(exc) or type(exc).__name__
             with self._delivery_condition:
-                self._delivery_errors.append(exc)
-            log.exception("Live turn sink failed for %s", source)
+                if not hasattr(self, "_live_sink_errors"):
+                    self._live_sink_errors = {}
+                count = self._live_sink_errors.get(msg, 0) + 1
+                self._live_sink_errors[msg] = count
+            if count == 1:
+                log.warning("Live turn sink failed for %s: %s (count=1)", source, exc)
 
     def _warn_rotation_guard(self, site: str) -> None:
         """CV-2 tripwire fired: a teardown worker owns the recorders right

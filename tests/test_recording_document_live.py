@@ -353,3 +353,102 @@ def test_human_unhide_of_machine_hidden_entry_is_protected(tmp_path):
     assert live.project()["visibility"]["line_0"] is True
     archive = project_recording_document(store.load_document(RID))
     assert live.project()["visibility_digest"] == archive["visibility_digest"]
+
+
+def test_realistic_sys_stream_120_turns():
+    import numpy as np
+
+    from scarecrow.audio_util import ChunkBuffer
+    from scarecrow.batch_jobs.turn_clock import span_map_for_recording
+
+    buffer = ChunkBuffer(48000, 48000, input_format="float32")
+    live = fill(120, machine=MachineStream(recording_id=RID))
+    chunk = np.zeros(1024, dtype=np.float32)
+    for turn_idx in range(120):
+        for _ in range(240):
+            buffer.append(chunk, 0.0)
+        drain = buffer.drain_buffer_with_spans()
+        assert drain is not None
+        assert len(drain.span_map.spans) == 1
+        wire_map = span_map_for_recording(drain.span_map, RID)
+        wire_size = len(json.dumps(wire_map).encode())
+        assert wire_size <= 1024
+        turn_id = f"t{turn_idx}"
+        receipt = live.machine_update(turn_id, {"span_map": wire_map}, generation=0)
+        assert receipt.suppressed == ()
+    assert live.machine.revision == 240
+
+
+def test_long_session_5800_turns_bounded_checkpoint():
+    from scarecrow.batch_jobs.turn_clock import span_map_for_recording
+    from scarecrow.recording_machine_projection import _size
+    from scarecrow.source_span_buffer import FrozenSpanMap, unknown_span
+
+    stream = MachineStream(recording_id=RID)
+    wire_map = span_map_for_recording(
+        FrozenSpanMap(unknown_span(1024, 48000, 1).envelopes), RID
+    )
+    for i in range(5800):
+        stream.update(f"t{i}", {"span_map": wire_map, "text": f"turn {i}"})
+    assert stream.revision == 5800
+    assert len(stream.deltas) > 0
+    assert _size(stream.checkpoint) + stream._delta_size <= stream.max_bytes
+    state = stream.to_state()
+    replayed = MachineStream.replay(state, recording_id=RID)
+    assert replayed.effective() == stream.effective()
+
+
+def test_forced_over_budget_update_is_atomic():
+    import copy
+
+    from scarecrow.recording_document import DocumentCapacityError
+
+    stream = MachineStream(recording_id=RID)
+    stream.update("t1", {"text": "hello"})
+    rev_before = stream.revision
+    deltas_before = copy.deepcopy(stream.deltas)
+    effective_before = stream.effective()
+    checkpoint_before = copy.deepcopy(stream.checkpoint)
+
+    huge_text = "x" * (stream.max_bytes + 1000)
+    with pytest.raises(DocumentCapacityError):
+        stream.update("t2", {"text": huge_text})
+
+    assert stream.revision == rev_before
+    assert stream.deltas == deltas_before
+    assert stream.effective() == effective_before
+    assert stream.checkpoint == checkpoint_before
+
+    stream.update("t3", {"text": "world"})
+    assert stream.revision == rev_before + 1
+    assert stream.effective()["t3"]["text"] == "world"
+
+
+def test_span_map_pruning_keeps_live_and_replayed_state_equal():
+    from scarecrow.batch_jobs.turn_clock import span_map_for_recording
+    from scarecrow.recording_document import DocumentCapacityError
+    from scarecrow.source_span_buffer import FrozenSpanMap, unknown_span
+
+    maps = [
+        span_map_for_recording(
+            FrozenSpanMap(unknown_span(1024 * (n + 1), 48000, 1).envelopes), RID
+        )
+        for n in range(3)
+    ]
+    stream = MachineStream(recording_id=RID, delta_bytes=1500, max_bytes=4000)
+    pruned_with_newer_delta = False
+    for i in range(400):
+        turn = f"t{i % 7}"
+        fields = {"span_map": maps[i % 3]} if i % 2 else {"text": f"turn {i}"}
+        try:
+            stream.update(turn, fields)
+        except DocumentCapacityError:
+            continue
+        replayed = MachineStream.replay(stream.to_state(), recording_id=RID)
+        assert replayed.effective() == stream.effective(), i
+        pruned_with_newer_delta |= any(
+            "span_map" not in stream.checkpoint.get(d["turn_id"], {})
+            and "span_map" in d["fields"]
+            for d in stream.deltas
+        )
+    assert pruned_with_newer_delta

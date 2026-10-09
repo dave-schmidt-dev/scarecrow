@@ -39,6 +39,14 @@ extension ScarecrowLocalRecorderViewModel {
         }
         return apps
     }
+    public var isAppInventoryAvailable: Bool {
+        guard supportsCapturePreferences,
+              let inventory = captureSnapshot?.inventory,
+              inventory.availability == "available"
+        else { return false }
+        // An available but empty inventory offers nothing to pick.
+        return !(inventory.apps ?? []).isEmpty
+    }
     public var captureInventoryLabel: String {
         guard supportsCapturePreferences else { return "App routing preferences unavailable on this recorder" }
         guard let inventory = captureSnapshot?.inventory else { return "App inventory unavailable" }

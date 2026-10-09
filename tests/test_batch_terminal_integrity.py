@@ -332,14 +332,9 @@ def test_publication_failure_preserves_explicit_already_written_partial_proof():
     cap, transcripts, _ = coordinator()
     error = OSError("synthetic live publication failure")
     cap._impl._bindings.on_turn = lambda turn: (_ for _ in ()).throw(error)
-    with pytest.raises(BatchTerminalError) as caught:
-        terminate(cap, FakeRecorder(drain_buffer_result=AUDIO))
-    outcome = caught.value.outcome
-    assert error in outcome.errors and len(outcome.already_published) == 1
+    outcome = terminate(cap, FakeRecorder(drain_buffer_result=AUDIO))
+    assert outcome.ok and len(outcome.already_published) == 1
     assert outcome.executor_terminated and len(transcripts) == 1
-    with pytest.raises(BatchTerminalError) as replay:
-        terminate(cap)
-    assert replay.value.outcome is outcome and len(transcripts) == 1
     clean_owned(cap._impl)
 
 
@@ -482,3 +477,46 @@ def test_missing_transcriber_does_not_claim_a_tail_was_drained():
         terminate(cap, recorder)
     assert not caught.value.outcome.final_tails_drained
     assert recorder.drain_buffer_calls == 0
+
+
+def test_live_sink_failure_does_not_produce_batch_terminal_error_at_terminate(tmp_path):
+    from tests.test_source_clock_feed import feed, recorder, write_all
+
+    def exploding_sink(turn):
+        raise RuntimeError("simulated live mirror projection overflow")
+
+    cap, transcripts, _ = coordinator()
+    cap._impl._bindings.on_turn = exploding_sink
+    mic = recorder(tmp_path)
+    feed(mic)
+    feed(mic)
+    write_all(mic)
+    outcome = terminate(cap, mic)
+    assert outcome.ok
+    assert len(outcome.errors) == 0
+    assert len(transcripts) == 1
+
+
+def test_duplicate_terminal_errors_render_once_with_count():
+    from scarecrow.batch_jobs.models import BatchTerminalOutcome
+
+    err1 = ValueError("overflow error")
+    err2 = ValueError("overflow error")
+    err3 = ValueError("overflow error")
+    err4 = RuntimeError("overflow error")
+    err5 = RuntimeError("key error")
+    outcome = BatchTerminalOutcome(
+        jobs_completed=False,
+        final_tails_drained=False,
+        executor_terminated=False,
+        deliveries_terminated=False,
+        deadline_exceeded=False,
+        errors=[err1, err2, err3, err4, err5],
+    )
+    bte = BatchTerminalError(outcome)
+    msg = str(bte)
+    assert "overflow error (x3)" in msg
+    assert "key error" in msg
+    assert msg == (
+        "Batch terminal failure: overflow error (x3); overflow error; key error"
+    )

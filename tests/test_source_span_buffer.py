@@ -216,3 +216,63 @@ def test_resource_format_changes_with_same_identity_reject_even_partial():
         )
         with pytest.raises(ValueError, match="mismatch"):
             FrozenSpanMap((first, new))
+
+
+def test_unknown_chunks_drain_to_one_envelope_and_differing_contexts_not_merged():
+    buffer = ChunkBuffer(48000, 48000, input_format="float32")
+    chunk = np.zeros(1024, dtype=np.float32)
+    for _ in range(240):
+        buffer.append(chunk, 0.5)
+    drained = buffer.drain_buffer_with_spans()
+    assert drained is not None
+    assert len(drained.span_map.spans) == 1
+    assert drained.span_map.spans[0].sample_count == 240 * 1024
+    validate_span_map(drained.span_map.to_dict())
+
+    # Differing contexts are not merged
+    from scarecrow.source_span_buffer import coalesce_unknown_envelopes
+
+    ctx1 = ClockContext(
+        "unknown",
+        0,
+        "unknown",
+        "unknown",
+        "unknown",
+        "unknown",
+        16000,
+        ("channel-0",),
+        "0" * 64,
+        None,
+        None,
+        "unknown",
+    )
+    ctx2 = ClockContext(
+        "unknown",
+        0,
+        "unknown",
+        "unknown",
+        "unknown",
+        "unknown",
+        48000,
+        ("channel-0",),
+        "0" * 64,
+        None,
+        None,
+        "unknown",
+    )
+    env1 = ClockEnvelope(
+        ctx1,
+        1024,
+        unknown_reason="legacy chunk has no source spans",
+        evidence_kind="legacy_unknown",
+    )
+    env2 = ClockEnvelope(
+        ctx2,
+        1024,
+        unknown_reason="legacy chunk has no source spans",
+        evidence_kind="legacy_unknown",
+    )
+    coalesced = coalesce_unknown_envelopes((env1, env2))
+    assert len(coalesced) == 2
+    assert coalesced[0] == env1
+    assert coalesced[1] == env2

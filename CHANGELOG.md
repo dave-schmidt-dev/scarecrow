@@ -45,6 +45,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   still required before purge.
 
 ### Fixed
+- Mac 0.3.3: The Name editor saves on Enter, closes after saving, has no New button, and the name appears in the Capture header; the duplicate [NAME] transcript line is gone; the empty app include/exclude picker is replaced by "App filtering isn't available yet. Scarecrow records all system audio."
+- Mac 0.3.3: Stop and summarize no longer fails with repeated "machine projection exceeds byte budget" errors on longer recordings; system-audio span envelopes are coalesced, the live projection update is atomic and bounded, and live-mirror failures are logged once instead of blocking finalization and rename.
 - Mac 0.3.2: Native recorder startup now provides actionable reconnect guidance and records bounded, content-free diagnostics.
 - Native Mac version and build identity: prepared Mac 0.3.1 for corrective builds while keeping iOS (0.1.0) and Python (3.1.0) marketing versions unchanged; reserved monotonically increasing integer build numbers for canonical macOS install builds with persistent project-contained state; linked worktree installs fail explicitly.
 - Interrupted legacy recordings can be reviewed in the Mac app under Needs recovery and reprocessed after explicit confirmation; protected or unavailable reasons remain visible, and old pending decisions are not resumed.

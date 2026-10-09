@@ -206,22 +206,67 @@ class MachineStream:
         fields = {k: v for k, v in fields.items() if current.get(k) != v}
         if not fields:
             return self.revision
-        delta = {"revision": self.revision + 1, "turn_id": turn_id, "fields": fields}
-        self.revision += 1
-        self.deltas.append(delta)
-        self._delta_size += _size(delta)
-        self._effective.setdefault(turn_id, {}).update(copy.deepcopy(fields))
-        self._compact()
-        return self.revision
 
-    def _compact(self) -> None:
-        while self.deltas and self._delta_size > self.delta_budget:
-            oldest = self.deltas.pop(0)
-            self.checkpoint.setdefault(oldest["turn_id"], {}).update(oldest["fields"])
-            self.compacted_revision = oldest["revision"]
-            self._delta_size -= _size(oldest)
-        if _size(self.checkpoint) + self._delta_size > self.max_bytes:
+        next_revision = self.revision + 1
+        delta = {"revision": next_revision, "turn_id": turn_id, "fields": fields}
+        delta_sz = _size(delta)
+
+        # Stage candidate state without mutating self
+        candidate_deltas = [*self.deltas, delta]
+        candidate_delta_size = self._delta_size + delta_sz
+        candidate_checkpoint = {k: dict(v) for k, v in self.checkpoint.items()}
+        candidate_compacted_revision = self.compacted_revision
+        candidate_effective = {k: dict(v) for k, v in self._effective.items()}
+        candidate_effective.setdefault(turn_id, {}).update(copy.deepcopy(fields))
+
+        # Compact deltas exceeding budget into candidate checkpoint
+        while candidate_deltas and candidate_delta_size > self.delta_budget:
+            oldest = candidate_deltas.pop(0)
+            candidate_checkpoint.setdefault(oldest["turn_id"], {}).update(
+                oldest["fields"]
+            )
+            candidate_compacted_revision = oldest["revision"]
+            candidate_delta_size -= _size(oldest)
+
+        # Bound checkpoint growth: prune span_map from oldest checkpoint turns
+        # if exceeding max_bytes
+        if _size(candidate_checkpoint) + candidate_delta_size > self.max_bytes:
+            for ck_turn_id in list(candidate_checkpoint.keys()):
+                if "span_map" in candidate_checkpoint[ck_turn_id]:
+                    del candidate_checkpoint[ck_turn_id]["span_map"]
+                    if not candidate_checkpoint[ck_turn_id]:
+                        del candidate_checkpoint[ck_turn_id]
+                    # A retained delta re-supplies span_map on replay, so the
+                    # live effective value must survive to keep them equal.
+                    if (
+                        ck_turn_id in candidate_effective
+                        and "span_map" in candidate_effective[ck_turn_id]
+                        and not any(
+                            d["turn_id"] == ck_turn_id and "span_map" in d["fields"]
+                            for d in candidate_deltas
+                        )
+                    ):
+                        del candidate_effective[ck_turn_id]["span_map"]
+                        if not candidate_effective[ck_turn_id]:
+                            del candidate_effective[ck_turn_id]
+                    if (
+                        _size(candidate_checkpoint) + candidate_delta_size
+                        <= self.max_bytes
+                    ):
+                        break
+
+        # Check total byte budget atomically
+        if _size(candidate_checkpoint) + candidate_delta_size > self.max_bytes:
             raise DocumentCapacityError("machine projection exceeds byte budget")
+
+        # Commit candidate state
+        self.revision = next_revision
+        self.deltas = candidate_deltas
+        self._delta_size = candidate_delta_size
+        self.checkpoint = candidate_checkpoint
+        self.compacted_revision = candidate_compacted_revision
+        self._effective = candidate_effective
+        return self.revision
 
     def effective(self) -> dict[str, dict]:
         """Detached latest machine fields by turn id."""

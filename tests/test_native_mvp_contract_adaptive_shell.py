@@ -283,10 +283,34 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         assert required in editor
     for command in (
         "model.createAnnotation(category, text: annotationDraft)",
-        "model.updateAnnotation(selected, text: annotationDraft)",
+        "model.updateAnnotation(target, text: annotationDraft)",
         "model.deleteAnnotation(annotation)",
     ):
         assert command in editor
+
+    # Owner Start test 2026-10-09: Enter saves, save closes the pane, Name is
+    # single-valued (no New), the name shows in the Capture header, and the
+    # empty app picker is replaced by an honest notice.
+    assert ".onSubmit {" in editor
+    assert "if selected != nil, category != .name {" in editor
+    assert editor.count("annotationPane.close()") >= 2
+    native = ROOT / "native/ScarecrowMac"
+    layout = (native / "Views/ScarecrowMacContentView+Layout.swift").read_text()
+    assert "Text(model.effectiveSessionName)" in layout
+    assert '"scarecrow.capture.name"' in layout
+    audio = (native / "Views/ScarecrowMacContentView+AudioControls.swift").read_text()
+    assert "if model.isAppInventoryAvailable {" in audio
+    assert (
+        "App filtering isn't available yet. Scarecrow records all system audio."
+        in audio
+    )
+    transcript_vm = (
+        native / "ViewModels/ScarecrowLocalRecorderViewModel+Transcript.swift"
+    ).read_text()
+    assert (
+        "guard !isDuplicateSavedAnnotation(lane: lane, text: text) else { return }"
+        in transcript_vm
+    )
 
     # The speakers syntax remains instructional only. An empty draft is never
     # seeded with the example and therefore cannot appear as a saved item.

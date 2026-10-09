@@ -202,5 +202,15 @@ class BatchTerminalError(RuntimeError):
 
     def __init__(self, outcome: BatchTerminalOutcome) -> None:
         self.outcome = outcome
-        detail = "; ".join(str(error) for error in outcome.errors)
+        counts: dict[tuple[type, str], int] = {}
+        for error in outcome.errors:
+            key = (type(error), str(error))
+            counts[key] = counts.get(key, 0) + 1
+        parts = []
+        for (_err_type, msg), count in counts.items():
+            if count > 1:
+                parts.append(f"{msg} (x{count})")
+            else:
+                parts.append(msg)
+        detail = "; ".join(parts)
         super().__init__(f"Batch terminal failure: {detail or 'deadline exceeded'}")

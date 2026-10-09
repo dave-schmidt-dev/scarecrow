@@ -235,11 +235,13 @@ extension ScarecrowLocalRecorderViewModel {
                 ageMs = -1
             }
             if let text = event.text {
+                let lane = ScarecrowTranscriptLane(source: event.source)
+                guard !isDuplicateSavedAnnotation(lane: lane, text: text) else { return }
                 recordUnobservedTranscriptEvent(timestamp: event.timestamp)
                 latestTranscriptEventTimestamp = event.timestamp
                 appendTranscriptLine(
                     .init(
-                        lane: .init(source: event.source),
+                        lane: lane,
                         text: text,
                         elapsed: event.elapsed ?? self.elapsed))
             }
@@ -343,6 +345,25 @@ extension ScarecrowLocalRecorderViewModel {
            let count = event.recoveryCount, count > 0, let message = event.text {
             let notice = ScarecrowLegacyRecoveryNotice(count: count, message: message)
             if legacyRecoveryNotice != notice { legacyRecoveryNotice = notice }
+        }
+    }
+
+    func isDuplicateSavedAnnotation(lane: ScarecrowTranscriptLane, text: String) -> Bool {
+        guard lane == .event else { return false }
+        if text.hasPrefix("[NAME]") {
+            return true
+        }
+        return savedAnnotations.contains { annotation in
+            annotation.displayLine == text
+        }
+    }
+
+    func purgeDuplicateAnnotationEvents() {
+        transcriptLines.removeAll { isDuplicateSavedAnnotation(lane: $0.lane, text: $0.text) }
+        for index in transcriptRows.indices {
+            transcriptRows[index].events.removeAll {
+                self.isDuplicateSavedAnnotation(lane: .event, text: $0)
+            }
         }
     }
 

@@ -177,7 +177,15 @@ extension ScarecrowMacContentView {
                     gain: model.systemGain, source: "sys")
             }
             Divider().frame(height: 48)
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                if !model.effectiveSessionName.isEmpty {
+                    Text(model.effectiveSessionName)
+                        .scarecrowFont(.system(.headline, design: .default, weight: .semibold))
+                        .foregroundStyle(Color.scarecrowTextPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .accessibilityIdentifier("scarecrow.capture.name")
+                }
                 ScarecrowMacCaptureElapsedView(telemetry: model.telemetry)
                 ScarecrowMacCaptureWordCountView(telemetry: model.telemetry)
             }

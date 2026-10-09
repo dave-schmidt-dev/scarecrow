@@ -41,33 +41,39 @@ struct ScarecrowCaptureAudioPopover: View {
                     channel("Microphone", source: "mic")
                     channel("System", source: "sys")
                     Divider()
-                    Text("Remembered app routing").scarecrowFont(.headline)
-                    notice("Saved preferences only. Runtime filtering unsupported; applied routing and source timing unavailable.", id: "scarecrow.audio.routing.unsupported")
-                    HStack {
-                        action("Include", id: "mode.include", enabled: model.canEditCapturePreferences) {
-                            model.selectRoutingMode(.include)
-                        }
-                        action("Exclude", id: "mode.exclude", enabled: model.canEditCapturePreferences) {
-                            model.selectRoutingMode(.exclude)
-                        }
-                    }
-                    notice(savedRoutingPreferenceLabel, id: "scarecrow.audio.saved-routing")
-                    notice(model.captureInventoryLabel, id: "scarecrow.audio.inventory", font: .callout,
-                           textColor: NSColor(Color.scarecrowTextPrimary))
-                    ForEach(model.captureApps) { app in
-                        let mode = model.desiredRoutingMode == .all ? ScarecrowCaptureRoutingMode.exclude : model.desiredRoutingMode
-                        let selected = model.selectedCaptureApps(mode: mode).contains(app.bundleID)
-                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                            action((selected ? "✓ " : "") + app.bundleID, id: "app.\(app.bundleID)",
-                                   enabled: model.canEditCapturePreferences && (app.isSelectable || selected)
-                                    && app.bundleID != "com.zerodelta.scarecrow.mac") {
-                                model.selectCaptureApp(app, selected: !selected)
+                    if model.isAppInventoryAvailable {
+                        Text("Remembered app routing").scarecrowFont(.headline)
+                        notice("Saved preferences only. Runtime filtering unsupported; applied routing and source timing unavailable.", id: "scarecrow.audio.routing.unsupported")
+                        HStack {
+                            action("Include", id: "mode.include", enabled: model.canEditCapturePreferences) {
+                                model.selectRoutingMode(.include)
                             }
-                            Text(appLabel(app)).scarecrowFont(.caption).fixedSize(horizontal: false, vertical: true)
+                            action("Exclude", id: "mode.exclude", enabled: model.canEditCapturePreferences) {
+                                model.selectRoutingMode(.exclude)
+                            }
                         }
+                        notice(savedRoutingPreferenceLabel, id: "scarecrow.audio.saved-routing")
+                        notice(model.captureInventoryLabel, id: "scarecrow.audio.inventory", font: .callout,
+                               textColor: NSColor(Color.scarecrowTextPrimary))
+                        ForEach(model.captureApps) { app in
+                            let mode = model.desiredRoutingMode == .all ? ScarecrowCaptureRoutingMode.exclude : model.desiredRoutingMode
+                            let selected = model.selectedCaptureApps(mode: mode).contains(app.bundleID)
+                            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                                action((selected ? "✓ " : "") + app.bundleID, id: "app.\(app.bundleID)",
+                                       enabled: model.canEditCapturePreferences && (app.isSelectable || selected)
+                                        && app.bundleID != "com.zerodelta.scarecrow.mac") {
+                                    model.selectCaptureApp(app, selected: !selected)
+                                }
+                                Text(appLabel(app)).scarecrowFont(.caption).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        notice("Saved exclusions are not applied during capture.", id: "scarecrow.audio.self-exclusion")
+                        notice("Physical microphone can still hear speakers. Saved app preferences do not filter capture.", id: "scarecrow.audio.physical-mic-warning")
+                    } else {
+                        notice("App filtering isn't available yet. Scarecrow records all system audio.",
+                               id: "scarecrow.capture.app-filtering-unavailable", font: .callout,
+                               textColor: NSColor(Color.scarecrowTextSecondary))
                     }
-                    notice("Saved exclusions are not applied during capture.", id: "scarecrow.audio.self-exclusion")
-                    notice("Physical microphone can still hear speakers. Saved app preferences do not filter capture.", id: "scarecrow.audio.physical-mic-warning")
                     notice("Microphone permission: \(model.microphonePermissionState.label). Level meters show detected sound.",
                            id: "scarecrow.audio.permission")
                     if let notice = model.captureNotice { Text(notice).foregroundStyle(Color.scarecrowWarning) }
