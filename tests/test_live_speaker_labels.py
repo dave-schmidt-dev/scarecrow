@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,19 @@ def test_fixture_ops_validate() -> None:
     for op in ops:
         validated = validate_op(op)
         assert validated["op"] == op["op"]
+
+
+def test_mac_embedded_fixture_matches_json() -> None:
+    """The Mac test embeds this fixture to avoid a TCC prompt; keep them identical."""
+    swift = Path(
+        "native/ScarecrowMacTests/ScarecrowSpeakerPopoverTests.swift"
+    ).read_text(encoding="utf-8")
+    match = re.search(r'liveSpeakerOpsFixture = #"(.*?)"#', swift)
+    assert match is not None
+    fixture = json.loads(
+        Path("tests/fixtures/live_speaker_ops.json").read_text(encoding="utf-8")
+    )
+    assert json.loads(match.group(1)) == fixture
 
 
 def test_validation_rejects_malformed_and_cluster_labels() -> None:

@@ -37,6 +37,8 @@ private final class PopoverTestFakeBridge: ScarecrowBridgeServing {
 
 @MainActor
 final class ScarecrowSpeakerPopoverTests: XCTestCase {
+    static let liveSpeakerOpsFixture = #"[{"op":"detect","op_id":"00000000000000000000000000000001","ts":1700000001.0,"entry_id":"line_0","speaker_id":"ls:1","name":"Alice","confidence":0.95},{"op":"label","op_id":"00000000000000000000000000000002","ts":1700000002.0,"speaker_id":"ls:1","name":"Bob"},{"op":"assign","op_id":"00000000000000000000000000000003","ts":1700000003.0,"entry_id":"line_1","speaker_id":"ls:2","scope":"following"},{"op":"merge","op_id":"00000000000000000000000000000004","ts":1700000004.0,"from_speaker_id":"ls:2","into_speaker_id":"ls:1"},{"op":"undo","op_id":"00000000000000000000000000000005","ts":1700000005.0,"target_op_id":"00000000000000000000000000000003"},{"op":"snapshot","op_id":"00000000000000000000000000000006","ts":1700000006.0}]"#
+
     private func makeModel(bridge: PopoverTestFakeBridge) -> ScarecrowLocalRecorderViewModel {
         let model = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: CaptureFakePermission())
         model.connectionState = .connected
@@ -46,14 +48,10 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
 
     /// 1. Every encoded op equals corresponding entry in tests/fixtures/live_speaker_ops.json (ignoring server-assigned op_id/ts).
     func testEncodedOpsMatchFixture() throws {
-        let testFileURL = URL(fileURLWithPath: #filePath)
-        let fixtureURL = testFileURL
-            .deletingLastPathComponent() // ScarecrowMacTests
-            .deletingLastPathComponent() // native
-            .deletingLastPathComponent() // root
-            .appendingPathComponent("tests/fixtures/live_speaker_ops.json")
-
-        let data = try Data(contentsOf: fixtureURL)
+        // Embedded copy of tests/fixtures/live_speaker_ops.json (kept identical by
+        // tests/test_live_speaker_labels.py): reading ~/Documents from the test host
+        // triggers a TCC Documents-folder prompt that blocks headless gates.
+        let data = Data(Self.liveSpeakerOpsFixture.utf8)
         guard let fixtureArray = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             XCTFail("Could not parse fixture JSON array")
             return
