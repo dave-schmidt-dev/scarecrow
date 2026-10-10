@@ -298,4 +298,10 @@ final class ScarecrowLiveSummaryTests: XCTestCase {
                 stored: 100, collapsed: false),
             ScarecrowMacContentView.liveSummaryMinimumWidth)
     }
+
+    func testSpokenElapsedNamesEachNonzeroUnit() {
+        XCTAssertEqual(ScarecrowLiveSummary.spokenElapsed(0), "0 seconds")
+        XCTAssertEqual(ScarecrowLiveSummary.spokenElapsed(125), "2 minutes 5 seconds")
+        XCTAssertEqual(ScarecrowLiveSummary.spokenElapsed(3660), "1 hour 1 minute")
+    }
 }

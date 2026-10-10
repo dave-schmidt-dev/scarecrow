@@ -105,12 +105,68 @@ struct ScarecrowLiveSummaryPanel: View {
                 userIsScrolling = false
                 updateFollow()
             }
-            .onChange(of: model.liveSummary?.revision) { _, _ in
+            .onChange(of: revisionKey) { _, _ in
                 if isFollowing {
                     proxy.scrollTo(Self.bottomID, anchor: .bottom)
                 }
             }
+            .onChange(of: isFollowing) { _, following in
+                if following {
+                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                }
+            }
+            .onChange(of: model.liveSummary?.sessionID) { _, _ in
+                isFollowing = true
+            }
+            .onAppear {
+                if isFollowing {
+                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: ScarecrowDesign.Spacing.m) {
+                if !isFollowing && model.liveSummary != nil {
+                    jumpToLatestButton
+                        .padding(.trailing, ScarecrowDesign.Spacing.m)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
         }
+    }
+
+    /// Session and revision together, so a new session's first revision still
+    /// scrolls even when its number repeats.
+    private var revisionKey: String? {
+        model.liveSummary.map { "\($0.sessionID)#\($0.revision)" }
+    }
+
+    /// Same chrome as the transcript's "Jump to latest" control.
+    private var jumpToLatestButton: some View {
+        Button {
+            isFollowing = true
+        } label: {
+            HStack(spacing: ScarecrowDesign.Spacing.xs) {
+                Image(systemName: "arrow.down")
+                Text("Jump to latest")
+            }
+            .scarecrowFont(ScarecrowFont.label)
+            .padding(.horizontal, ScarecrowDesign.Spacing.m)
+            .padding(.vertical, ScarecrowDesign.Spacing.s)
+            .background(
+                RoundedRectangle(
+                    cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius, style: .continuous
+                )
+                .fill(Color.scarecrowSurface)
+                .overlay(
+                    RoundedRectangle(
+                        cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius, style: .continuous
+                    )
+                    .strokeBorder(Color.scarecrowBorder)
+                )
+            )
+            .foregroundStyle(Color.scarecrowTextPrimary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("scarecrow.liveSummary.jumpToLatest")
     }
 
     private func updateFollow() {
@@ -126,6 +182,7 @@ struct ScarecrowLiveSummaryPanel: View {
             Text("Summary")
                 .scarecrowFont(.headline)
                 .foregroundStyle(Color.scarecrowTextPrimary)
+                .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
             updatedLabel
             toggleButton
@@ -239,12 +296,14 @@ struct ScarecrowLiveSummaryPanel: View {
                 Text(title)
                     .scarecrowFont(ScarecrowFont.label)
                     .foregroundStyle(Color.scarecrowTextPrimary)
+                    .accessibilityAddTraits(.isHeader)
                 // Lists only grow by appending, so the index is a stable identity.
                 ForEach(items.indices, id: \.self) { index in
                     itemRow(items[index], showsTime: labelled.contains(index))
                 }
             }
             .accessibilityElement(children: .contain)
+            .accessibilityLabel(title)
             .accessibilityIdentifier("scarecrow.liveSummary.section.\(key)")
         }
     }
@@ -252,17 +311,18 @@ struct ScarecrowLiveSummaryPanel: View {
     /// A bulleted item, preceded by a small elapsed-time label when it starts a
     /// new stretch of the meeting.
     private func itemRow(_ item: ScarecrowLiveSummaryItem, showsTime: Bool) -> some View {
-        let time = showsTime ? item.t.map(ScarecrowLiveSummary.formatElapsed) : nil
+        let t = showsTime ? item.t : nil
+        let time = t.map(ScarecrowLiveSummary.formatElapsed)
         return VStack(alignment: .leading, spacing: 0) {
             if let time {
                 Text(time)
-                    .scarecrowFont(.caption)
-                    .monospacedDigit()
+                    .scarecrowFont(ScarecrowFont.caption.monospacedDigit())
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .padding(.top, ScarecrowDesign.Spacing.xs)
             }
             HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
                 Text("•")
+                    .scarecrowFont(ScarecrowFont.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 Text(item.text)
                     .scarecrowFont(ScarecrowFont.body)
@@ -271,7 +331,9 @@ struct ScarecrowLiveSummaryPanel: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(time.map { "At \($0): \(item.text)" } ?? item.text)
+        .accessibilityLabel(
+            t.map { "\(ScarecrowLiveSummary.spokenElapsed($0)) into the recording: \(item.text)" }
+                ?? item.text)
     }
 
     @ViewBuilder

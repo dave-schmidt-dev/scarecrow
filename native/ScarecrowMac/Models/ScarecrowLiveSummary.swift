@@ -105,4 +105,14 @@ public struct ScarecrowLiveSummary: Equatable, Sendable {
         if hours > 0 { return String(format: "%d:%02d:%02d", hours, minutes, secs) }
         return String(format: "%d:%02d", minutes, secs)
     }
+
+    /// Elapsed time for VoiceOver, such as "1 hour 2 minutes 5 seconds", so a
+    /// label like 2:05 is not read as a time of day.
+    public static func spokenElapsed(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds))
+        let parts = [(total / 3600, "hour"), ((total % 3600) / 60, "minute"), (total % 60, "second")]
+            .filter { $0.0 > 0 }
+            .map { "\($0.0) \($0.1)\($0.0 == 1 ? "" : "s")" }
+        return parts.isEmpty ? "0 seconds" : parts.joined(separator: " ")
+    }
 }
