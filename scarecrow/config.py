@@ -70,10 +70,15 @@ def _default_summarizer_gguf_path() -> Path:
     return models_root / "gemma-4-repaired" / filename
 
 
+# Selected by benchmarks/live_summary_cadence.py (see its results.json):
+# the 26B missed the STT-lag bar, so the largest passing model is the 12B.
+LIVE_SUMMARY_GGUF_FILENAME = "gemma-4-12b-it-qat-q4_0-2026-07-15-repaired.gguf"
+
+
 def _parse_live_summary_gguf(value: str | None) -> Path:
-    """Resolve SCARECROW_LIVE_SUMMARY_GGUF, defaulting to the summarizer GGUF."""
+    """Resolve SCARECROW_LIVE_SUMMARY_GGUF, defaulting to the benchmarked 12B GGUF."""
     if not value:
-        return _default_summarizer_gguf_path()
+        return _default_summarizer_gguf_path().with_name(LIVE_SUMMARY_GGUF_FILENAME)
     return Path(value).expanduser()
 
 

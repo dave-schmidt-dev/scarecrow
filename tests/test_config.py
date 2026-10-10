@@ -426,16 +426,17 @@ def test_live_summary_env_var_enables(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Config().LIVE_SUMMARY is True
 
 
-def test_live_summary_gguf_default_reuses_summarizer_path(
+def test_live_summary_gguf_default_is_benchmarked_12b(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Default GGUF is the post-stop summarizer's repaired Gemma 4 26B on disk."""
+    """Default live GGUF is the 12B selected by benchmarks/live_summary_cadence.py."""
     monkeypatch.setenv("LOCAL_MODELS_DIR", str(tmp_path))
     cfg = Config()
     assert (
-        tmp_path / "gemma-4-repaired" / cfg.SUMMARIZER_GGUF_STD_FILENAME
+        tmp_path
+        / "gemma-4-repaired"
+        / "gemma-4-12b-it-qat-q4_0-2026-07-15-repaired.gguf"
     ) == cfg.LIVE_SUMMARY_GGUF
-    assert "gemma-4-26B" in cfg.LIVE_SUMMARY_GGUF.name
 
 
 def test_live_summary_gguf_env_var_override(
