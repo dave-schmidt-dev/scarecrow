@@ -1,6 +1,19 @@
 import Foundation
 import CoreFoundation
 
+/// One word timing carried by a transcript entry, as `[start_s, end_s, text]`.
+public struct ScarecrowLiveWord: Equatable, Sendable {
+    public let start: Double
+    public let end: Double
+    public let text: String
+
+    public init(start: Double, end: Double, text: String) {
+        self.start = start
+        self.end = end
+        self.text = text
+    }
+}
+
 /// One canonical projection entry carried by a `recording_live` delta. The
 /// native client never recomputes projection fields; it stores exactly what the
 /// runtime published (human-protected text/speaker/visibility included).
@@ -10,6 +23,8 @@ public struct ScarecrowLiveEntry: Equatable, Sendable {
     public let source: String?
     public let elapsed: Double?
     public let text: String?
+    /// Line-relative word timings; joined with single spaces they equal `text`.
+    public let words: [ScarecrowLiveWord]?
     public let speaker: String?
     public let isDeleted: Bool
     /// Canonical JSON of the whole entry, so unmodelled fields still compare exactly.
@@ -21,6 +36,7 @@ public struct ScarecrowLiveEntry: Equatable, Sendable {
         source: String? = nil,
         elapsed: Double? = nil,
         text: String? = nil,
+        words: [ScarecrowLiveWord]? = nil,
         speaker: String? = nil,
         isDeleted: Bool = false,
         canonicalJSON: Data = Data()
@@ -30,6 +46,7 @@ public struct ScarecrowLiveEntry: Equatable, Sendable {
         self.source = source
         self.elapsed = elapsed
         self.text = text
+        self.words = words
         self.speaker = speaker
         self.isDeleted = isDeleted
         self.canonicalJSON = canonicalJSON
@@ -124,8 +141,22 @@ public struct ScarecrowLiveUpdate: Equatable, Sendable {
         let source = item["source"] as? String
         let elapsed = decodeElapsed(item["elapsed"])
         return .init(entryID: id, entryType: item["entry_type"] as? String, source: source, elapsed: elapsed,
-                     text: item["text"] as? String, speaker: item["speaker"] as? String, isDeleted: isDeleted,
-                     canonicalJSON: json)
+                     text: item["text"] as? String, words: decodeWords(item["words"]),
+                     speaker: item["speaker"] as? String, isDeleted: isDeleted, canonicalJSON: json)
+    }
+
+    /// Lenient word-timing decode: absent or malformed word arrays read as nil.
+    private static func decodeWords(_ value: Any?) -> [ScarecrowLiveWord]? {
+        guard let raw = value as? [Any] else { return nil }
+        var words: [ScarecrowLiveWord] = []
+        words.reserveCapacity(raw.count)
+        for item in raw {
+            guard let triple = item as? [Any], triple.count == 3,
+                  let start = decodeElapsed(triple[0]), let end = decodeElapsed(triple[1]),
+                  let text = triple[2] as? String else { return nil }
+            words.append(ScarecrowLiveWord(start: start, end: end, text: text))
+        }
+        return words
     }
 }
 
@@ -311,6 +342,8 @@ public struct ScarecrowLiveSpeakers: Equatable, Sendable {
     public let sessionID: String?
     public let speakers: [ScarecrowLiveSpeaker]
     public let assignments: [String: String]
+    /// Word indexes at which each parent entry is split into `~k` sub-entries.
+    public let splits: [String: [Int]]
     public let notices: Int
     public let isTruncated: Bool
     public let opID: String?
@@ -319,6 +352,7 @@ public struct ScarecrowLiveSpeakers: Equatable, Sendable {
         sessionID: String? = nil,
         speakers: [ScarecrowLiveSpeaker],
         assignments: [String: String],
+        splits: [String: [Int]] = [:],
         notices: Int = 0,
         isTruncated: Bool = false,
         opID: String? = nil
@@ -326,6 +360,7 @@ public struct ScarecrowLiveSpeakers: Equatable, Sendable {
         self.sessionID = sessionID
         self.speakers = speakers
         self.assignments = assignments
+        self.splits = splits
         self.notices = notices
         self.isTruncated = isTruncated
         self.opID = opID
@@ -345,10 +380,32 @@ public struct ScarecrowLiveSpeakers: Equatable, Sendable {
             sessionID: sessionID,
             speakers: speakers,
             assignments: rawAssignments,
+            splits: decodeSplits(payload["splits"]),
             notices: notices,
             isTruncated: truncated,
             opID: opID
         )
+    }
+
+    /// Lenient split decode: a key with any non-integer index is dropped entirely.
+    private static func decodeSplits(_ value: Any?) -> [String: [Int]] {
+        guard let raw = value as? [String: Any] else { return [:] }
+        var splits: [String: [Int]] = [:]
+        for (entryID, entrySplits) in raw {
+            guard let items = entrySplits as? [Any] else { continue }
+            var indexes: [Int] = []
+            indexes.reserveCapacity(items.count)
+            var isValid = true
+            for item in items {
+                guard let number = item as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                    isValid = false
+                    break
+                }
+                indexes.append(number.intValue)
+            }
+            if isValid { splits[entryID] = indexes }
+        }
+        return splits
     }
 
     /// Allocate the next opaque live speaker ID ("ls:<n>").
@@ -378,6 +435,7 @@ public enum ScarecrowLiveSpeakerOp: Equatable, Sendable {
     case detect(entryID: String, speakerID: String, name: String?, confidence: Double, opID: String? = nil, ts: Double? = nil)
     case label(speakerID: String, name: String, opID: String? = nil, ts: Double? = nil)
     case assign(entryID: String, speakerID: String, scope: SplitScope, opID: String? = nil, ts: Double? = nil)
+    case unsplit(entryID: String, opID: String? = nil, ts: Double? = nil)
     case merge(fromSpeakerID: String, intoSpeakerID: String, opID: String? = nil, ts: Double? = nil)
     case undo(targetOpID: String, opID: String? = nil, ts: Double? = nil)
     case snapshot(opID: String? = nil, ts: Double? = nil)
@@ -406,6 +464,11 @@ public enum ScarecrowLiveSpeakerOp: Equatable, Sendable {
             dict["entry_id"] = entryID
             dict["speaker_id"] = speakerID
             dict["scope"] = scope.rawValue
+        case let .unsplit(entryID, opID, ts):
+            dict["op"] = "unsplit"
+            if let opID { dict["op_id"] = opID }
+            if let ts { dict["ts"] = ts }
+            dict["entry_id"] = entryID
         case let .merge(fromSpeakerID, intoSpeakerID, opID, ts):
             dict["op"] = "merge"
             if let opID { dict["op_id"] = opID }

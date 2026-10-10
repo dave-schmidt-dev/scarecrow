@@ -399,7 +399,10 @@ extension ScarecrowLocalRecorderViewModel {
     /// Returns nil when no mirror uniquely matches the current session, signalling lane fallback.
     public var captureSpeakerTurns: [ScarecrowSpeakerTurn]? {
         guard let mirror = captureLiveMirror else { return nil }
-        return ScarecrowSpeakerTurn.turns(from: mirror.orderedEntries, journalAssignments: liveSpeakerTurnMap)
+        return ScarecrowSpeakerTurn.turns(
+            from: mirror.orderedEntries,
+            journalAssignments: liveSpeakerTurnMap,
+            splits: liveSpeakerSplits)
     }
 
     func record(_ error: Error) {

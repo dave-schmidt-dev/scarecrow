@@ -98,6 +98,17 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject {
         await perform(.assign(entryID: turn.id, speakerID: newSpeakerID, scope: .following))
     }
 
+    /// True for a split segment below the first, which can rejoin its parent line.
+    public var canJoinWithLineAbove: Bool {
+        guard let parentEntryID = turn.parentEntryID else { return false }
+        return turn.id != "\(parentEntryID)~1"
+    }
+
+    public func joinWithLineAbove() async {
+        guard let parentEntryID = turn.parentEntryID else { return }
+        await perform(.unsplit(entryID: parentEntryID))
+    }
+
     public func undo() async {
         guard let opID = lastHumanOpID, !opID.isEmpty else { return }
         await perform(.undo(targetOpID: opID))
@@ -244,6 +255,15 @@ public struct ScarecrowSpeakerPopover: View {
                     .accessibilityIdentifier("scarecrow.speakerPopover.splitFollowing")
                 }
                 .disabled(viewModel.newSpeakerID == nil)
+
+                if viewModel.canJoinWithLineAbove {
+                    Button("Join with line above") {
+                        Task { await viewModel.joinWithLineAbove() }
+                    }
+                    .scarecrowFont(ScarecrowFont.label)
+                    .help("Merge this part back into one line")
+                    .accessibilityIdentifier("scarecrow.speakerPopover.joinLine")
+                }
             }
 
             Divider()

@@ -9,6 +9,8 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
     public let speakerID: String?
     public let speakerName: String
     public let isHumanLabel: Bool
+    /// The whole transcript line this row was split from, or nil for whole lines.
+    public let parentEntryID: String?
 
     public init(
         id: String,
@@ -17,7 +19,8 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
         text: String,
         speakerID: String?,
         speakerName: String,
-        isHumanLabel: Bool = false
+        isHumanLabel: Bool = false,
+        parentEntryID: String? = nil
     ) {
         self.id = id
         self.elapsed = elapsed
@@ -26,6 +29,7 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
         self.speakerID = speakerID
         self.speakerName = speakerName
         self.isHumanLabel = isHumanLabel
+        self.parentEntryID = parentEntryID
     }
 
     /// True when this turn continues `previous`: same speaker on the same source,
@@ -44,10 +48,12 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
     /// Preserves mirror order; excludes deleted and non-transcript entries. Explicit non-empty
     /// speaker fields take precedence; otherwise sources receive sticky first-appearance default
     /// labels ("Speaker 1", "Speaker 2", ...), customizable via the optional `speakers` map.
+    /// An entry named by `splits` expands into one `~k` turn per word segment.
     public static func turns(
         from entries: [ScarecrowLiveEntry],
         speakers: [String: String] = [:],
-        journalAssignments: [String: (speakerID: String, name: String)] = [:]
+        journalAssignments: [String: (speakerID: String, name: String)] = [:],
+        splits: [String: [Int]] = [:]
     ) -> [ScarecrowSpeakerTurn] {
         var turns: [ScarecrowSpeakerTurn] = []
         turns.reserveCapacity(entries.count)
@@ -55,53 +61,89 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
         var stickySourceMap: [String: String] = [:]
         var nextSpeakerIndex = 1
 
+        /// Journal-first fallback chain shared by whole lines and split segments.
+        func resolveSpeaker(
+            journalEntryID: String,
+            rawSpeaker: String?,
+            sourceKey: String
+        ) -> (id: String?, name: String, isHuman: Bool) {
+            if let journal = journalAssignments[journalEntryID] {
+                return (journal.speakerID, journal.name, true)
+            }
+            if let raw = rawSpeaker, !raw.isEmpty {
+                return (raw, speakers[raw] ?? raw, false)
+            }
+            if let mapped = speakers[sourceKey], !mapped.isEmpty {
+                return (mapped, mapped, false)
+            }
+            // A default number is spent only when a default is actually shown.
+            let name = stickySourceMap[sourceKey] ?? "Speaker \(nextSpeakerIndex)"
+            if stickySourceMap[sourceKey] == nil {
+                stickySourceMap[sourceKey] = name
+                nextSpeakerIndex += 1
+            }
+            return (nil, name, false)
+        }
+
         for entry in entries {
             if entry.isDeleted { continue }
             if let entryType = entry.entryType, entryType != "transcript" { continue }
 
             let sourceKey = entry.source ?? ""
             let rawSpeaker = entry.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let speakerID: String?
-            let speakerName: String
-            let isHumanLabel: Bool
 
-            if let journal = journalAssignments[entry.entryID] {
-                speakerID = journal.speakerID
-                speakerName = journal.name
-                isHumanLabel = true
-            } else if let raw = rawSpeaker, !raw.isEmpty {
-                speakerID = raw
-                speakerName = speakers[raw] ?? raw
-                isHumanLabel = false
-            } else if let mapped = speakers[sourceKey], !mapped.isEmpty {
-                speakerID = mapped
-                speakerName = mapped
-                isHumanLabel = false
-            } else {
-                // A default number is spent only when a default is actually shown.
-                let name = stickySourceMap[sourceKey] ?? "Speaker \(nextSpeakerIndex)"
-                if stickySourceMap[sourceKey] == nil {
-                    stickySourceMap[sourceKey] = name
-                    nextSpeakerIndex += 1
-                }
-                speakerID = nil
-                speakerName = name
-                isHumanLabel = false
+            guard let boundaries = splitBoundaries(for: entry, splits: splits) else {
+                let resolved = resolveSpeaker(
+                    journalEntryID: entry.entryID, rawSpeaker: rawSpeaker, sourceKey: sourceKey)
+                turns.append(
+                    ScarecrowSpeakerTurn(
+                        id: entry.entryID,
+                        elapsed: entry.elapsed,
+                        source: entry.source,
+                        text: entry.text ?? "",
+                        speakerID: resolved.id,
+                        speakerName: resolved.name,
+                        isHumanLabel: resolved.isHuman
+                    )
+                )
+                continue
             }
 
-            turns.append(
-                ScarecrowSpeakerTurn(
-                    id: entry.entryID,
-                    elapsed: entry.elapsed,
-                    source: entry.source,
-                    text: entry.text ?? "",
-                    speakerID: speakerID,
-                    speakerName: speakerName,
-                    isHumanLabel: isHumanLabel
+            let words = entry.words ?? []
+            var start = 0
+            for (offset, end) in (boundaries + [words.count]).enumerated() {
+                let segment = words[start..<end]
+                let id = "\(entry.entryID)~\(offset + 1)"
+                let resolved = resolveSpeaker(
+                    journalEntryID: id, rawSpeaker: rawSpeaker, sourceKey: sourceKey)
+                turns.append(
+                    ScarecrowSpeakerTurn(
+                        id: id,
+                        elapsed: entry.elapsed.map { $0 + (segment.first?.start ?? 0) },
+                        source: entry.source,
+                        text: segment.map(\.text).joined(separator: " "),
+                        speakerID: resolved.id,
+                        speakerName: resolved.name,
+                        isHumanLabel: resolved.isHuman,
+                        parentEntryID: entry.entryID
+                    )
                 )
-            )
+                start = end
+            }
         }
 
         return turns
+    }
+
+    /// Valid split indexes for `entry`, or nil when the line must render whole.
+    private static func splitBoundaries(
+        for entry: ScarecrowLiveEntry,
+        splits: [String: [Int]]
+    ) -> [Int]? {
+        guard let boundaries = splits[entry.entryID], !boundaries.isEmpty,
+              let words = entry.words, !words.isEmpty else { return nil }
+        guard boundaries.allSatisfy({ $0 >= 1 && $0 < words.count }) else { return nil }
+        guard zip(boundaries, boundaries.dropFirst()).allSatisfy({ $0.0 < $0.1 }) else { return nil }
+        return boundaries
     }
 }

@@ -203,4 +203,226 @@ final class ScarecrowSpeakerTurnTests: XCTestCase {
         XCTAssertFalse(turn("g", nil, "Speaker 1", "sys").continues(first))
         XCTAssertFalse(first.continues(turn("h", nil, "Speaker 1", "sys")))
     }
+
+    private func word(_ start: Double, _ end: Double, _ text: String) -> ScarecrowLiveWord {
+        ScarecrowLiveWord(start: start, end: end, text: text)
+    }
+
+    private func splitEntry(words: [ScarecrowLiveWord], elapsed: Double? = 10.0) -> ScarecrowLiveEntry {
+        ScarecrowLiveEntry(
+            entryID: "line_3",
+            entryType: "transcript",
+            source: "mic",
+            elapsed: elapsed,
+            text: words.map(\.text).joined(separator: " "),
+            words: words
+        )
+    }
+
+    func testSplitEntryWithWordsRendersSubTurns() {
+        let entry = splitEntry(words: [
+            word(0.1, 0.4, "Hello"),
+            word(0.4, 0.8, "there"),
+            word(0.8, 1.1, "general"),
+            word(1.1, 1.5, "Kenobi")
+        ])
+        let turns = ScarecrowSpeakerTurn.turns(
+            from: [entry],
+            journalAssignments: [
+                "line_3~1": (speakerID: "ls:1", name: "Alice"),
+                "line_3~2": (speakerID: "ls:2", name: "Bob")
+            ],
+            splits: ["line_3": [2]]
+        )
+
+        XCTAssertEqual(turns.count, 2)
+        XCTAssertEqual(turns.map(\.id), ["line_3~1", "line_3~2"])
+        XCTAssertEqual(turns.map(\.parentEntryID), ["line_3", "line_3"])
+        XCTAssertEqual(turns[0].text, "Hello there")
+        XCTAssertEqual(turns[1].text, "general Kenobi")
+        XCTAssertEqual(turns[0].elapsed, 10.1)
+        XCTAssertEqual(turns[1].elapsed, 10.8)
+        XCTAssertEqual(turns[0].speakerID, "ls:1")
+        XCTAssertEqual(turns[0].speakerName, "Alice")
+        XCTAssertTrue(turns[0].isHumanLabel)
+        XCTAssertEqual(turns[1].speakerID, "ls:2")
+        XCTAssertEqual(turns[1].speakerName, "Bob")
+    }
+
+    func testSplitEntryWithTwoBoundariesRendersThreeSubTurns() {
+        let entry = splitEntry(words: [
+            word(0.0, 0.5, "One"),
+            word(0.5, 1.0, "two"),
+            word(1.0, 1.5, "three"),
+            word(1.5, 2.0, "four"),
+            word(2.0, 2.5, "five")
+        ])
+        let turns = ScarecrowSpeakerTurn.turns(from: [entry], splits: ["line_3": [2, 4]])
+
+        XCTAssertEqual(turns.map(\.id), ["line_3~1", "line_3~2", "line_3~3"])
+        XCTAssertEqual(turns.map(\.text), ["One two", "three four", "five"])
+        XCTAssertEqual(turns.map(\.elapsed), [10.0, 11.0, 12.0])
+        XCTAssertEqual(turns.map(\.parentEntryID), ["line_3", "line_3", "line_3"])
+    }
+
+    func testSplitEntryFallsBackToParentSpeakerAndNilElapsed() {
+        let entry = ScarecrowLiveEntry(
+            entryID: "line_3",
+            entryType: "transcript",
+            source: "mic",
+            elapsed: nil,
+            text: "Alpha beta",
+            words: [word(0.2, 0.6, "Alpha"), word(0.6, 1.0, "beta")],
+            speaker: "SPEAKER_00"
+        )
+        let turns = ScarecrowSpeakerTurn.turns(
+            from: [entry],
+            speakers: ["SPEAKER_00": "Vendor"],
+            splits: ["line_3": [1]]
+        )
+
+        XCTAssertEqual(turns.count, 2)
+        XCTAssertNil(turns[0].elapsed)
+        XCTAssertNil(turns[1].elapsed)
+        XCTAssertEqual(turns[0].speakerID, "SPEAKER_00")
+        XCTAssertEqual(turns[0].speakerName, "Vendor")
+        XCTAssertEqual(turns[1].speakerID, "SPEAKER_00")
+        XCTAssertEqual(turns[1].speakerName, "Vendor")
+    }
+
+    func testSplitWithoutWordsRendersWholeLine() {
+        let entry = ScarecrowLiveEntry(
+            entryID: "line_3",
+            entryType: "transcript",
+            source: "mic",
+            elapsed: 4.0,
+            text: "No word timings"
+        )
+        let turns = ScarecrowSpeakerTurn.turns(from: [entry], splits: ["line_3": [2]])
+
+        XCTAssertEqual(turns.count, 1)
+        XCTAssertEqual(turns[0].id, "line_3")
+        XCTAssertNil(turns[0].parentEntryID)
+        XCTAssertEqual(turns[0].text, "No word timings")
+    }
+
+    func testSplitOutOfRangeIndexRendersWholeLine() {
+        let entry = splitEntry(words: [word(0.0, 0.5, "Two"), word(0.5, 1.0, "words")])
+        let turns = ScarecrowSpeakerTurn.turns(from: [entry], splits: ["line_3": [2]])
+
+        XCTAssertEqual(turns.count, 1)
+        XCTAssertEqual(turns[0].id, "line_3")
+        XCTAssertNil(turns[0].parentEntryID)
+        XCTAssertEqual(turns[0].text, "Two words")
+    }
+
+    func testUnsplitOpEncodesEntryID() {
+        let encoded = ScarecrowLiveSpeakerOp.unsplit(entryID: "line_3").encoded()
+        XCTAssertEqual(encoded["op"] as? String, "unsplit")
+        XCTAssertEqual(encoded["entry_id"] as? String, "line_3")
+        XCTAssertNil(encoded["op_id"])
+        XCTAssertNil(encoded["ts"])
+
+        let stamped = ScarecrowLiveSpeakerOp.unsplit(entryID: "line_9", opID: "op-1", ts: 1.5).encoded()
+        XCTAssertEqual(stamped["op_id"] as? String, "op-1")
+        XCTAssertEqual(stamped["ts"] as? Double, 1.5)
+        XCTAssertEqual(stamped["entry_id"] as? String, "line_9")
+    }
+
+    func testWordsDecodeLeniently() throws {
+        let raw: [String: Any] = [
+            "entry_id": "line_3",
+            "is_deleted": false,
+            "words": [[0.0, 0.5, "Hello"], [0.5, 1.0, "there"]]
+        ]
+        let entry = try ScarecrowLiveUpdate.decodeEntry(raw)
+        XCTAssertEqual(entry.words, [word(0.0, 0.5, "Hello"), word(0.5, 1.0, "there")])
+        XCTAssertNil(entry.text)
+
+        let malformed: [String: Any] = [
+            "entry_id": "line_4",
+            "is_deleted": false,
+            "words": [["not a word"]]
+        ]
+        XCTAssertNil(try ScarecrowLiveUpdate.decodeEntry(malformed).words)
+
+        let absent: [String: Any] = ["entry_id": "line_5", "is_deleted": false]
+        XCTAssertNil(try ScarecrowLiveUpdate.decodeEntry(absent).words)
+    }
+
+    func testSplitsDecodeLeniently() throws {
+        let snapshot = try ScarecrowLiveSpeakers.decode([
+            "speakers": [] as [[String: Any]],
+            "assignments": ["line_3~1": "ls:1"],
+            "splits": ["line_3": [2, 5]]
+        ])
+        XCTAssertEqual(snapshot.splits, ["line_3": [2, 5]])
+
+        let withoutSplits = try ScarecrowLiveSpeakers.decode([
+            "speakers": [] as [[String: Any]],
+            "assignments": [:]
+        ])
+        XCTAssertEqual(withoutSplits.splits, [:])
+
+        let malformed = try ScarecrowLiveSpeakers.decode([
+            "speakers": [] as [[String: Any]],
+            "assignments": [:],
+            "splits": ["line_3": [2, "x"], "line_4": [1]]
+        ])
+        XCTAssertEqual(malformed.splits, ["line_4": [1]])
+    }
+}
+
+@MainActor
+final class ScarecrowSpeakerJoinLineTests: XCTestCase {
+    func testJoinActionEmitsUnsplitForSubTurn() async {
+        let turn = ScarecrowSpeakerTurn(
+            id: "line_3~2",
+            elapsed: 4.0,
+            source: "mic",
+            text: "second half",
+            speakerID: "ls:2",
+            speakerName: "Bob",
+            parentEntryID: "line_3"
+        )
+        var receivedOps: [ScarecrowLiveSpeakerOp] = []
+        var dismissed = false
+        let viewModel = ScarecrowSpeakerPopoverViewModel(
+            turn: turn,
+            onOp: { receivedOps.append($0) },
+            onDismiss: { dismissed = true })
+
+        XCTAssertTrue(viewModel.canJoinWithLineAbove)
+        await viewModel.joinWithLineAbove()
+
+        XCTAssertEqual(receivedOps.count, 1)
+        guard case let .unsplit(entryID, _, _) = receivedOps[0] else {
+            return XCTFail("Expected .unsplit op")
+        }
+        XCTAssertEqual(entryID, "line_3")
+        XCTAssertTrue(dismissed)
+    }
+
+    func testJoinIsHiddenForFirstSubTurnAndWholeLines() {
+        let first = ScarecrowSpeakerTurn(
+            id: "line_3~1",
+            elapsed: 4.0,
+            source: "mic",
+            text: "first half",
+            speakerID: "ls:1",
+            speakerName: "Alice",
+            parentEntryID: "line_3"
+        )
+        XCTAssertFalse(ScarecrowSpeakerPopoverViewModel(turn: first).canJoinWithLineAbove)
+
+        let whole = ScarecrowSpeakerTurn(
+            id: "line_3",
+            elapsed: 4.0,
+            source: "mic",
+            text: "whole",
+            speakerID: "ls:1",
+            speakerName: "Alice"
+        )
+        XCTAssertFalse(ScarecrowSpeakerPopoverViewModel(turn: whole).canJoinWithLineAbove)
+    }
 }
