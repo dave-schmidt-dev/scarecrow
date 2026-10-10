@@ -87,10 +87,47 @@ final class ScarecrowLiveSummaryTests: XCTestCase {
             ] as [String: Any],
         ])
         XCTAssertEqual(mixed.overview, "Scope agreed.")
-        XCTAssertEqual(mixed.keyPoints, ["One", "Two"])
-        XCTAssertEqual(mixed.decisions, ["Ship Friday"])
+        XCTAssertEqual(mixed.keyPoints, [.init("One"), .init("Two")])
+        XCTAssertEqual(mixed.decisions, [.init("Ship Friday")])
         XCTAssertTrue(mixed.actionItems.isEmpty)
         XCTAssertTrue(mixed.openQuestions.isEmpty)
+    }
+
+    func testDecodeSchemaTwoItemsKeepTheirTimeAndDropMalformedOnes() throws {
+        let summary = try ScarecrowLiveSummary.decode([
+            "session_id": "s3",
+            "revision": 5,
+            "updated_at": 1_700_000_200,
+            "sections": [
+                "overview": "",
+                "key_points": [
+                    ["text": "Budget agreed", "t": 75.5],
+                    ["text": "No time"],
+                    ["t": 9],
+                    ["text": "Flag time", "t": true],
+                    "Legacy string",
+                ] as [Any],
+            ] as [String: Any],
+        ])
+        XCTAssertEqual(summary.keyPoints, [
+            .init("Budget agreed", t: 75.5),
+            .init("No time"),
+            .init("Flag time"),
+            .init("Legacy string"),
+        ])
+    }
+
+    func testTimeLabelsAppearAtMostEveryTwoMinutesPerSection() {
+        let items = [0, 30, 130, 200, 260].map { ScarecrowLiveSummaryItem("x", t: Double($0)) }
+        XCTAssertEqual(ScarecrowLiveSummary.labelIndexes(items), [0, 2, 4])
+        let unstamped = [ScarecrowLiveSummaryItem("a"), .init("b", t: 500)]
+        XCTAssertEqual(ScarecrowLiveSummary.labelIndexes(unstamped), [1])
+    }
+
+    func testElapsedFormatsMinutesThenHours() {
+        XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(59), "0:59")
+        XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(754), "12:34")
+        XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(3725), "1:02:05")
     }
 
     func testDecodeRejectsMissingIdentityAndTimestamp() {
