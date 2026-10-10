@@ -59,6 +59,8 @@ rationale: pyannote renumbers SPEAKER_xx independently per clustering unit (segm
 
 Live speaker labels (Mac 0.4.0) keep this invariant: journal ids are opaque, session-scoped `ls:<n>` values and `SPEAKER_xx` is rejected; human `assign`, `label` and `merge` ops always take precedence over automatic `detect` ops; and live names reach the recording document only after the `.active` marker is released, as human-provenance overrides (INV-5, INV-11).
 
+Live line splits (Mac 0.5.0) keep this invariant: a `split` op only divides one journal entry into session-scoped `<entry>~k` sub-entries, a human assign, unsplit or confirmed speaker on the parent always suppresses an automatic split, and split sub-entries are never published to the recording document. The live summary sidecar `<session>/live_summary.json` is a separate, replaceable preview: it never modifies transcript, audio or summary artifacts (INV-11), and post-stop summarization stays authoritative.
+
 ### INV-8 — The speaker library never persists non-finite numeric values (NaN/Infinity); `save()` validates and raises on any non-finite threshold or embedding component, and the mutators (`set_thresholds`, `admit`) reject non-finite input.
 area: ["scarecrow/speaker_library.py", "scarecrow/speaker_library/**", "scarecrow/speaker_bootstrap.py", "scarecrow/speaker_bootstrap/**"]
 gate_test: tests/test_speaker_library_validation.py::test_save_rejects_non_finite

@@ -249,7 +249,15 @@ While recording, Capture shows one row per transcribed turn: time, a speaker chi
 
 Live detection (`scarecrow/live_speaker_detection.py`) embeds the loudest speech window of each turn in a separate child process, clusters voices per source, and labels new voices "Speaker 1, 2, 3". A voice that matches your library at the high tier is named automatically. Your edits always win. "This turn" changes only that turn; after "This and following", new turns follow your correction until detection is confident of a change. Set `SCARECROW_LIVE_SPEAKER_DETECTION=0` to turn detection off; the journal and editing still work.
 
-Limits: one speaker per turn. A turn that contains two voices can only be reassigned as a whole. When post-processing releases the recording, names you set or confirmed are saved to the recording document as human voice overrides; unnamed and library-only speakers stay with post-stop diarization, and a recording with more than 1,000 named entries is not published (a warning is logged).
+Mid-line speaker changes (Mac 0.5.0): when detection hears the voice change inside a line, for example one person ending "got a lot better this year" and another answering "it did", it splits the line at the nearest word boundary into separate rows (`line_n~1`, `line_n~2`, ...), up to three changes per line. Each part has its own speaker chip; "Rejoin original line" on a later part undoes the split. Splitting needs STT word timings and lines between 3 and 30 seconds. A line you have already assigned or confirmed is never split. Set `SCARECROW_LIVE_SPLIT=0` to turn splitting off. Split parts stay live-only: they are not published to the recording document.
+
+When post-processing releases the recording, names you set or confirmed are saved to the recording document as human voice overrides; unnamed and library-only speakers stay with post-stop diarization, and a recording with more than 1,000 named entries is not published (a warning is logged).
+
+### Live summary in Capture (Mac 0.5.0)
+
+While recording, a resizable panel on the right of Capture shows a running summary with Overview, Key points, Decisions, Action items and Open questions. Drag its edge to resize it (260 to 520 points) or collapse it to a rail; both choices persist. It refreshes about every 30 seconds once there are new words, after 75 new words, and right away when you change Context, Notes or Tasks. Speaker names, your notes and your tasks are folded in.
+
+A local Gemma GGUF (`SCARECROW_LIVE_SUMMARY_GGUF`; the default is chosen by `benchmarks/live_summary_cadence.py`) runs in a low-priority child process. It is paused whenever transcription or speaker detection has work, and a refresh paused for more than 60 seconds is abandoned. The panel is a live preview, saved to `<session>/live_summary.json` (event `live_summary`); the post-stop summary is still generated as before and remains the authoritative one. Set `SCARECROW_LIVE_SUMMARY=0` to turn it off.
 
 ### Voice fingerprint library (recurring callers)
 

@@ -6,6 +6,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- Mac 0.5.0: Capture has a resizable, collapsible live summary panel on the right (Overview, Key points, Decisions, Action items, Open questions). It refreshes about every 30 seconds or 75 new words, and right away when Context, Notes or Tasks change, using a local model that pauses whenever transcription or speaker detection is busy. The post-stop summary is unchanged. Set `SCARECROW_LIVE_SUMMARY=0` to turn it off.
+- Mac 0.5.0: A live line splits into separate rows when the speaker changes mid-line, so each part gets its own speaker. "Rejoin original line" undoes a split. Set `SCARECROW_LIVE_SPLIT=0` to turn it off.
+- Transcript events carry per-word timings from speech-to-text when the speech daemon provides them.
 - Mac 0.4.1: The sidebar shows the app version and build number.
 - Mac 0.4.0: Capture shows a speaker-first live transcript, one row per turn. Click a speaker chip to rename that speaker, merge it into another, split this turn or this and following turns to a new speaker, or undo the last edit. Edits are journaled per recording and survive an app restart.
 - Mac 0.4.0: Live speaker detection is on by default. New voices appear as "Speaker 1, 2, 3"; a voice that matches your trained library at the high tier is named automatically, and your edits always win. Set `SCARECROW_LIVE_SPEAKER_DETECTION=0` to turn it off.
