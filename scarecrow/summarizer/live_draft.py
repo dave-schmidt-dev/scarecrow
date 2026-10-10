@@ -74,7 +74,7 @@ def _render_item(item: object, schema: int) -> str | None:
         if not isinstance(text, str) or not text.strip():
             return None
         t = item.get("t")
-        if t is not None and isinstance(t, (int, float)) and not isinstance(t, bool):
+        if isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t):
             return f"- {_fmt_stamp(t)} {text.strip()}"
         return f"- {text.strip()}"
     # Schema 1: plain string items

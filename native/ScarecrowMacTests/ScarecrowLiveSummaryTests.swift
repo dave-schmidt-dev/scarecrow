@@ -304,4 +304,19 @@ final class ScarecrowLiveSummaryTests: XCTestCase {
         XCTAssertEqual(ScarecrowLiveSummary.spokenElapsed(125), "2 minutes 5 seconds")
         XCTAssertEqual(ScarecrowLiveSummary.spokenElapsed(3660), "1 hour 1 minute")
     }
+
+    func testNonFiniteTimesAreDroppedAndNeverTrap() throws {
+        let summary = try ScarecrowLiveSummary.decode([
+            "session_id": "s", "revision": 1, "updated_at": 0,
+            "sections": ["key_points": [
+                ["text": "nan", "t": Double.nan],
+                ["text": "inf", "t": Double.infinity],
+                ["text": "negative", "t": -3.0],
+            ]],
+        ])
+        XCTAssertEqual(summary.keyPoints.map(\.t), [nil, nil, nil])
+        XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(.infinity), "0:00")
+        XCTAssertEqual(ScarecrowLiveSummary.spokenElapsed(.nan), "0 seconds")
+        XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(1e30), "99:59:59")
+    }
 }

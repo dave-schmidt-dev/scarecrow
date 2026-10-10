@@ -391,3 +391,12 @@ def test_assign_above_rebuild_ceiling_reports_attribution_may_lag(
         assert events[1]["status"] == "attribution_may_lag"
     finally:
         scheduler.end()
+
+
+def test_non_finite_or_bool_elapsed_stamps_zero() -> None:
+    from scarecrow.live_summary import _finite_elapsed
+
+    for bad in (float("nan"), float("inf"), -float("inf"), True, -5, "12", None):
+        assert _finite_elapsed(bad) == 0.0
+    assert _finite_elapsed(75) == 75.0
+    assert _finite_elapsed(12.5) == 12.5

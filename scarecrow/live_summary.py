@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import signal
 import tempfile
@@ -62,6 +63,15 @@ STATUS_ANNOTATIONS_UNAVAILABLE = "annotations_unavailable"
 STATUS_ATTRIBUTION_MAY_LAG = "attribution_may_lag"
 _ANNOTATION_TYPES = frozenset({"note", "annotation_update", "annotation_delete"})
 EmitCallback = Callable[[dict[str, object]], object]
+
+
+def _finite_elapsed(value: object) -> float:
+    """Return a transcript event's elapsed seconds, or 0.0 when it is not a
+    finite non-negative number (JSON allows NaN and Infinity; bool is an int)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    stamp = float(value)
+    return stamp if math.isfinite(stamp) and stamp >= 0 else 0.0
 
 
 class LiveSummaryScheduler:
@@ -225,7 +235,7 @@ class LiveSummaryScheduler:
                     source = str(event.get("source", "mic"))
                     entry_id = f"line_{index}"
                     elapsed = event.get("elapsed")
-                    stamp = float(elapsed) if isinstance(elapsed, (int, float)) else 0.0
+                    stamp = _finite_elapsed(elapsed)
                     line = _Line(entry_id, source, text, stamp)
                     self._entries.append((entry_id, source))
                     self._all_lines.append(line)

@@ -223,6 +223,22 @@ def test_malformed_schema2_items_skipped(tmp_path: Path) -> None:
     assert "not a dict" not in draft
 
 
+def test_non_finite_stamps_render_without_a_time(tmp_path: Path) -> None:
+    data = {
+        "schema": 2,
+        "sections": {
+            "key_points": [
+                {"text": "Nan point.", "t": float("nan")},
+                {"text": "Inf point.", "t": float("inf")},
+            ],
+        },
+    }
+    _write_sidecar(tmp_path, data)
+    draft = load_live_draft(tmp_path)
+    assert "- Nan point." in draft
+    assert "- Inf point." in draft
+
+
 # ---------------------------------------------------------------------------
 # Admission: no live_draft -> no "live_draft" key; same digest as explicit ""
 # ---------------------------------------------------------------------------
