@@ -207,7 +207,7 @@ public struct ScarecrowSpeakerPopover: View {
                 if let errorText = viewModel.errorText {
                     Text(errorText)
                         .scarecrowFont(ScarecrowFont.label)
-                        .foregroundStyle(Color.red)
+                        .foregroundStyle(Color.scarecrowError)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("scarecrow.speakerPopover.error")
                 }
@@ -255,15 +255,18 @@ public struct ScarecrowSpeakerPopover: View {
                     .accessibilityIdentifier("scarecrow.speakerPopover.splitFollowing")
                 }
                 .disabled(viewModel.newSpeakerID == nil)
+            }
 
-                if viewModel.canJoinWithLineAbove {
-                    Button("Join with line above") {
-                        Task { await viewModel.joinWithLineAbove() }
-                    }
-                    .scarecrowFont(ScarecrowFont.label)
-                    .help("Merge this part back into one line")
-                    .accessibilityIdentifier("scarecrow.speakerPopover.joinLine")
+            if viewModel.canJoinWithLineAbove {
+                Divider()
+
+                // Line structure
+                Button("Rejoin original line") {
+                    Task { await viewModel.joinWithLineAbove() }
                 }
+                .scarecrowFont(ScarecrowFont.label)
+                .help("Undo the automatic split and show all parts of this line as one line again")
+                .accessibilityIdentifier("scarecrow.speakerPopover.joinLine")
             }
 
             Divider()

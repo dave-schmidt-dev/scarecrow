@@ -158,6 +158,12 @@ struct ScarecrowLiveSummaryPanel: View {
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("scarecrow.liveSummary.empty")
+            } else {
+                Text("The live summary starts when you record.")
+                    .scarecrowFont(.callout)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("scarecrow.liveSummary.idle")
             }
         }
     }

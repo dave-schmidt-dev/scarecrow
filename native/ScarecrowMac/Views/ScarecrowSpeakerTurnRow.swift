@@ -89,7 +89,10 @@ public struct ScarecrowSpeakerTurnRow: View {
         .accessibilityIdentifier("scarecrow.capture.turn.\(turn.id)")
     }
 
-    private var showsSpeakerLabel: Bool { !isContinuation || isHovering || isPresented }
+    /// Split segments always show their chip: it is the only way to reach Rejoin.
+    private var showsSpeakerLabel: Bool {
+        !isContinuation || turn.parentEntryID != nil || isHovering || isPresented
+    }
 
     private static func formatElapsed(_ value: Double?) -> String {
         let seconds = max(0, Int(value ?? 0.0))
