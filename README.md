@@ -253,11 +253,15 @@ Mid-line speaker changes (Mac 0.5.0): when detection hears the voice change insi
 
 When post-processing releases the recording, names you set or confirmed are saved to the recording document as human voice overrides; unnamed and library-only speakers stay with post-stop diarization, and a recording with more than 1,000 named entries is not published (a warning is logged).
 
-### Live summary in Capture (Mac 0.5.0)
+### Live summary in Capture (Mac 0.5.1)
 
 While recording, a resizable panel on the right of Capture shows a running summary with Overview, Key points, Decisions, Action items and Open questions. Drag its edge to resize it (260 to 520 points) or collapse it to a rail; both choices persist. It refreshes about every 30 seconds once there are new words, after 75 new words, and right away when you change Context, Notes or Tasks. Speaker names, your notes and your tasks are folded in.
 
 A local Gemma GGUF (`SCARECROW_LIVE_SUMMARY_GGUF`; the default is chosen by `benchmarks/live_summary_cadence.py`) runs in a low-priority child process. It is paused whenever transcription or speaker detection has work, and a refresh paused for more than 60 seconds is abandoned. The panel is a live preview, saved to `<session>/live_summary.json` (event `live_summary`); the post-stop summary is still generated as before and remains the authoritative one. Set `SCARECROW_LIVE_SUMMARY=0` to turn it off.
+
+Refreshes are append-only (Mac 0.5.1): the model sees the current summary read-only plus the new lines, each stamped `[m:ss]`, and returns only new items, which Scarecrow stamps with the batch's elapsed time and appends, dropping exact duplicates. A full rewrite from the transcript happens only after you reassign or rejoin a line's speaker; renames and merges resolve without a model call. The Context, Notes and Tasks pass runs only when they change. After each refresh the next one waits at least twice that refresh's active time (time paused for transcription does not count). The sidecar is schema 2 (`{"text", "t"}` items). The panel shows a time label at most every two minutes per section and follows the bottom like the transcript.
+
+After you stop, the post-stop summary receives the final live summary as a labeled "Live notes draft" (`scarecrow/summarizer/live_draft.py`). It keeps every draft point the transcript supports with its time stamp, adds nuance and missed decisions, tasks and questions, and adds a "Corrected from live notes" line only when it corrected a draft point. The draft is part of the stored summary request, so request inspection shows it. A missing, empty, malformed or oversized (over 24,000 characters) sidecar means no draft and the same request as before.
 
 ### Voice fingerprint library (recurring callers)
 

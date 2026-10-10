@@ -6,6 +6,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- Mac 0.5.1: The live summary is append-only. Each refresh adds only new critical points (decisions, commitments, open questions, key facts) instead of rewriting everything. It rewrites in full only when you reassign or rejoin a line's speaker, and folds in Context, Notes and Tasks only when they change. A refresh waits at least twice as long as the previous one took, so the GPU stays free for transcription.
+- Mac 0.5.1: Live summary items carry the recording time they came from. The panel shows a time label at most every two minutes per section and follows new content like the transcript, pausing when you scroll up.
+- Mac 0.5.1: The post-stop summary starts from the final live summary as a labeled draft. It keeps every point the transcript supports, adds nuance and anything missed, and the transcript wins on any disagreement, with a "Corrected from live notes" line when a draft point changed. Without a usable live summary it behaves as before.
 - Mac 0.5.0: Capture has a resizable, collapsible live summary panel on the right (Overview, Key points, Decisions, Action items, Open questions). It refreshes about every 30 seconds or 75 new words, and right away when Context, Notes or Tasks change, using a local model that pauses whenever transcription or speaker detection is busy. The post-stop summary is unchanged. Set `SCARECROW_LIVE_SUMMARY=0` to turn it off.
 - Mac 0.5.0: A live line splits into separate rows when the speaker changes mid-line, so each part gets its own speaker. "Rejoin original line" undoes a split. Set `SCARECROW_LIVE_SPLIT=0` to turn it off.
 - Transcript events carry per-word timings from speech-to-text when the speech daemon provides them.
