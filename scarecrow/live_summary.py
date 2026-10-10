@@ -26,13 +26,18 @@ from scarecrow.annotations import active_annotations
 from scarecrow.live_speaker_labels import LiveSpeakerState, fold, read_ops
 from scarecrow.live_summary_child import SpawnedChild
 from scarecrow.live_summary_sections import (
+    PASS_A_REWRITE_SYSTEM,
     PASS_A_SYSTEM,
     PASS_B_SYSTEM,
     _build_pass_a_prompt,
     _build_pass_b_prompt,
     _Line,
     _substitute_names,
+    append_new_items,
+    merge_added,
+    parse_new_items,
     parse_sections,
+    stamp_sections,
 )
 
 log = logging.getLogger(__name__)
@@ -47,6 +52,9 @@ POLL_INTERVAL_SECONDS = 0.1
 SUSPEND_ABANDON_SECONDS = 60.0
 MAX_REBUILD_WORDS = 8000
 CHILD_JOB_TIMEOUT = 600.0
+# The next pass waits twice the last pass's active (unsuspended) duration.
+DUTY_FACTOR = 2.0
+SIDECAR_SCHEMA = 2
 
 STATUS_OK = "ok"
 STATUS_INVALID_OUTPUT = "invalid_output"
@@ -103,14 +111,15 @@ class LiveSummaryScheduler:
         self._abandoned_current = self._annotation_dirty = self._pass_a_stale = False
         self._session_dir = self._emit_callback = self._thread = self._worker = None
         self._child = self._stopped_since = None
-        self._stored_state = self._display_source = None
+        self._stored_state = self._display_source = self._annotated = None
         self._speaker_signature = None
         self._pending_lines, self._all_lines, self._entries = [], [], []
         self._annotation_events, self._speaker_ops = [], []
         self._included_entries = set()
         self._stop_event = threading.Event()
         self._status = STATUS_OK
-        self._last_refresh = 0.0
+        self._last_refresh = self._next_allowed = self._suspended_total = 0.0
+        self._annotations_seen = "[]"
 
     @property
     def revision(self) -> int:
@@ -215,10 +224,13 @@ class LiveSummaryScheduler:
                     text = event["text"]
                     source = str(event.get("source", "mic"))
                     entry_id = f"line_{index}"
+                    elapsed = event.get("elapsed")
+                    stamp = float(elapsed) if isinstance(elapsed, (int, float)) else 0.0
+                    line = _Line(entry_id, source, text, stamp)
                     self._entries.append((entry_id, source))
-                    self._all_lines.append(_Line(entry_id, source, text))
+                    self._all_lines.append(line)
                     if text.strip():
-                        self._pending_lines.append(_Line(entry_id, source, text))
+                        self._pending_lines.append(line)
                         count = len(text.split())
                         self._pending_words += count
                         self._total_words += count
@@ -247,8 +259,12 @@ class LiveSummaryScheduler:
             new_ops, self._seen_ops = ops[self._seen_ops :], len(ops)
             self._speaker_ops = ops
             included = set(self._included_entries)
+            # A human reassignment or rejoin of an included line changes who
+            # said what, so the stored summary is rewritten; automatic detect
+            # and split ops never are.
             if any(
-                op.get("op") == "assign" and str(op.get("entry_id")) in included
+                op.get("op") in {"assign", "unsplit"}
+                and str(op.get("entry_id")) in included
                 for op in new_ops
             ):
                 self._pass_a_stale = True
@@ -287,7 +303,13 @@ class LiveSummaryScheduler:
             stopped_since = self._stopped_since
             abandoned = self._abandoned_current
             generation, session_dir = self._generation, self._session_dir
-        if child is None or not in_flight or session_dir is None:
+        if child is None or session_dir is None:
+            return
+        if not in_flight:
+            # A child stopped while idle is resumed once STT and detection are
+            # quiet, so its idle stop never counts against the next refresh.
+            if stopped and not self._busy():
+                self._resume(child, stopped_since)
             return
         expired = (
             stopped
@@ -308,13 +330,28 @@ class LiveSummaryScheduler:
                 # so the child is killed; the next refresh spawns a fresh one.
                 self._drop_child(child)
             elif not self._busy():
-                self._signal(child.pid, signal.SIGCONT)
-                with self._lock:
-                    self._child_stopped, self._stopped_since = False, None
+                self._resume(child, stopped_since)
         elif self._busy() and not abandoned:
             self._signal(child.pid, signal.SIGSTOP)
             with self._lock:
                 self._child_stopped, self._stopped_since = True, self._clock()
+
+    def _resume(self, child, stopped_since: float | None) -> None:
+        """SIGCONT ``child`` and bank its suspension, unless it was dropped."""
+        with self._lock:
+            if self._child is not child or self._stopped_since != stopped_since:
+                return
+            if stopped_since is not None:
+                self._suspended_total += self._clock() - stopped_since
+            self._child_stopped, self._stopped_since = False, None
+        self._signal(child.pid, signal.SIGCONT)
+
+    def _suspended_now(self) -> float:
+        """Banked suspended seconds plus any open suspension (lock held)."""
+        open_stop = self._stopped_since
+        return self._suspended_total + (
+            self._clock() - open_stop if open_stop is not None else 0.0
+        )
 
     def _drop_child(self, child) -> None:
         """Kill and forget ``child`` so the next refresh spawns a fresh one.
@@ -326,6 +363,8 @@ class LiveSummaryScheduler:
             if self._child is not child:
                 return
             self._child = None
+            if self._stopped_since is not None:
+                self._suspended_total += self._clock() - self._stopped_since
             self._child_stopped, self._stopped_since = False, None
         self._signal(child.pid, signal.SIGKILL)
         with contextlib.suppress(Exception):
@@ -343,6 +382,8 @@ class LiveSummaryScheduler:
             pending = bool(self._pending_lines)
             if stored is None and not pending:
                 self._annotation_dirty = False
+                return False
+            if self._clock() < self._next_allowed:
                 return False
             if pending and (
                 self._pending_words >= self._word_trigger
@@ -366,12 +407,17 @@ class LiveSummaryScheduler:
         worker.start()
 
     def _execute_refresh(self, generation: int) -> None:
+        with self._lock:
+            started, suspended = self._clock(), self._suspended_now()
         try:
             self._refresh_once(generation)
         except Exception:
             log.warning("Live summary refresh failed", exc_info=True)
         finally:
             with self._lock:
+                ended = self._clock()
+                active = (ended - started) - (self._suspended_now() - suspended)
+                self._next_allowed = ended + DUTY_FACTOR * max(0.0, active)
                 if self._generation == generation:
                     self._in_flight = False
                     self._abandoned_current = False
@@ -384,24 +430,46 @@ class LiveSummaryScheduler:
             stale = self._pass_a_stale
             lag = stale and self._total_words > self._max_rebuild_words
             self._pass_a_stale = False
-        if stale and not lag:
-            with self._lock:
-                prompt_lines = list(self._all_lines)
-            prompt_state, need_pass_a = None, True
-        elif stored is None and not pending:
+            all_lines = list(self._all_lines)
+        rewrite = stale and not lag
+        if rewrite:
+            if not self._run_pass_a(generation, stored, all_lines, rewrite=True):
+                return
+        elif pending:
+            if not self._run_pass_a(generation, stored, pending, rewrite=False):
+                return
+        elif stored is None:
             with self._lock:
                 self._annotation_dirty = False
             return
-        elif pending:
-            prompt_state, prompt_lines, need_pass_a = stored, pending, True
-        else:
-            prompt_state, prompt_lines, need_pass_a = stored, [], False
-        if need_pass_a and not self._run_pass_a(generation, prompt_state, prompt_lines):
-            return
+        self._update_display(generation, rewrote=rewrite, lag=lag)
+
+    def _update_display(self, generation: int, *, rewrote: bool, lag: bool) -> None:
+        """Publish the display; pass B runs only when annotations changed.
+
+        With no active annotations the display is the stored state. Items that
+        pass A appended were already merged into an existing pass B display.
+        """
         with self._lock:
-            stored = self._stored_state
-        if stored is not None:
-            self._run_pass_b(generation, lag=lag)
+            stored, display = self._stored_state, self._annotated
+            events, seen = list(self._annotation_events), self._annotations_seen
+        if stored is None or self._abandoned_generation == generation:
+            return
+        try:
+            annotations = active_annotations(events)
+        except Exception:
+            log.warning("Live summary annotation projection failed", exc_info=True)
+            annotations = []
+        projection = json.dumps(annotations, sort_keys=True, ensure_ascii=False)
+        status = STATUS_ATTRIBUTION_MAY_LAG if lag else STATUS_OK
+        if not annotations:
+            with self._lock:
+                self._annotations_seen, self._annotated = projection, None
+            self._publish(stored, stored, status)
+        elif rewrote or projection != seen or display is None:
+            self._run_pass_b(generation, annotations, projection, status)
+        else:
+            self._publish(display, stored, status)
 
     def _child_handle(self) -> object | None:
         with self._lock:
@@ -435,14 +503,19 @@ class LiveSummaryScheduler:
         generation: int,
         state: Mapping[str, object] | None,
         lines: Sequence[_Line],
+        *,
+        rewrite: bool,
     ) -> bool:
         child = self._child_handle()
         if child is None:
             self._publish_stored(STATUS_INVALID_OUTPUT)
             return False
-        prompt = _build_pass_a_prompt(state, lines, self._speaker_ids())
+        system = PASS_A_REWRITE_SYSTEM if rewrite else PASS_A_SYSTEM
+        prompt = _build_pass_a_prompt(
+            state, lines, self._speaker_ids(), rewrite=rewrite
+        )
         try:
-            raw = child.generate(PASS_A_SYSTEM, prompt, timeout=self._child_timeout)
+            raw = child.generate(system, prompt, timeout=self._child_timeout)
         except Exception as exc:
             self._drop_child(child)
             if self._abandoned_generation != generation:
@@ -452,34 +525,54 @@ class LiveSummaryScheduler:
         if self._abandoned_generation == generation:
             log.info("Discarding abandoned live summary pass A result")
             return False
-        parsed = parse_sections(raw)
+        parsed = parse_sections(raw) if rewrite else parse_new_items(raw)
         if parsed is None:
             log.warning("Live summary pass A returned invalid output")
             self._publish_stored(STATUS_INVALID_OUTPUT)
             return False
+        sent = {line.entry_id for line in lines}
         with self._lock:
-            self._stored_state = parsed
-            self._included_entries |= {line.entry_id for line in lines}
-            self._pending_lines.clear()
-            self._pending_words = 0
+            if rewrite:
+                fallback = lines[-1].elapsed if lines else 0.0
+                self._stored_state = stamp_sections(
+                    parsed, self._stored_state, fallback
+                )
+            else:
+                batch_t = lines[0].elapsed if lines else 0.0
+                self._stored_state, added = append_new_items(
+                    self._stored_state, parsed, batch_t
+                )
+                if self._annotated is not None:
+                    self._annotated = merge_added(self._annotated, added)
+            self._included_entries |= sent
+            # Lines read while the model ran stay pending for the next pass.
+            self._pending_lines = [
+                line for line in self._pending_lines if line.entry_id not in sent
+            ]
+            self._pending_words = sum(
+                len(line.text.split()) for line in self._pending_lines
+            )
         return True
 
-    def _run_pass_b(self, generation: int, *, lag: bool = False) -> None:
+    def _run_pass_b(
+        self,
+        generation: int,
+        annotations: list[Mapping[str, object]],
+        projection: str,
+        status: str,
+    ) -> None:
         with self._lock:
             stored = self._stored_state
+            fallback = self._all_lines[-1].elapsed if self._all_lines else 0.0
         if stored is None or (self._abandoned_generation == generation):
             return
+        with self._lock:
+            # Cleared until this pass succeeds, so any failure retries pass B.
+            self._annotated = None
         child = self._child_handle()
         if child is None:
             self._publish_stored(STATUS_ANNOTATIONS_UNAVAILABLE)
             return
-        with self._lock:
-            events = list(self._annotation_events)
-        try:
-            annotations = active_annotations(events)
-        except Exception:
-            log.warning("Live summary annotation projection failed", exc_info=True)
-            annotations = []
         prompt = _build_pass_b_prompt(stored, annotations)
         try:
             raw = child.generate(PASS_B_SYSTEM, prompt, timeout=self._child_timeout)
@@ -497,8 +590,10 @@ class LiveSummaryScheduler:
             log.warning("Live summary pass B returned invalid output")
             self._publish_stored(STATUS_ANNOTATIONS_UNAVAILABLE)
             return
-        status = STATUS_ATTRIBUTION_MAY_LAG if lag else STATUS_OK
-        self._publish(parsed, stored, status)
+        display = stamp_sections(parsed, stored, fallback)
+        with self._lock:
+            self._annotations_seen, self._annotated = projection, display
+        self._publish(display, stored, status)
 
     def _fold(self, ops, entries) -> LiveSpeakerState:
         try:
@@ -558,6 +653,7 @@ class LiveSummaryScheduler:
             self._revision += 1
             revision, emit = self._revision, self._emit_callback
         document = {
+            "schema": SIDECAR_SCHEMA,
             "revision": revision,
             "updated_at": updated_at,
             "status": status,
@@ -588,6 +684,7 @@ class LiveSummaryScheduler:
                 emit(
                     {
                         "session_id": str(session_dir),
+                        "schema": SIDECAR_SCHEMA,
                         "revision": revision,
                         "updated_at": updated_at,
                         "status": status,

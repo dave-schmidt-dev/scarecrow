@@ -22,6 +22,7 @@ import numpy as np
 from scarecrow.live_speaker_detection import LiveSpeakerDetector
 from scarecrow.live_speaker_labels import append_op
 from scarecrow.live_summary import (
+    PASS_A_REWRITE_SYSTEM,
     PASS_A_SYSTEM,
     PASS_B_SYSTEM,
     REFRESH_INTERVAL_SECONDS,
@@ -49,6 +50,17 @@ def words(count: int) -> str:
 def sections(overview: str) -> dict[str, object]:
     return {
         "overview": overview,
+        "key_points": [],
+        "decisions": [],
+        "action_items": [],
+        "open_questions": [],
+    }
+
+
+def batch(overview_add: str) -> dict[str, object]:
+    """An append-contract pass A answer carrying only an overview sentence."""
+    return {
+        "overview_add": overview_add,
         "key_points": [],
         "decisions": [],
         "action_items": [],
@@ -231,6 +243,10 @@ def pass_a_prompts(child: FakeChild) -> list[str]:
     return [text for system, text in child.prompts if system == PASS_A_SYSTEM]
 
 
+def rewrite_prompts(child: FakeChild) -> list[str]:
+    return [text for system, text in child.prompts if system == PASS_A_REWRITE_SYSTEM]
+
+
 def pass_b_prompts(child: FakeChild) -> list[str]:
     return [text for system, text in child.prompts if system == PASS_B_SYSTEM]
 
@@ -257,7 +273,7 @@ def test_constants_match_owner_contract() -> None:
 
 def test_refresh_after_word_threshold(tmp_path: Path) -> None:
     directory = make_session(tmp_path)
-    summary = json.dumps(sections("first"))
+    summary = json.dumps(batch("first"))
     child = FakeChild([summary, summary])
     scheduler, _ = scheduler_for(child)
     events: list = []
@@ -274,7 +290,7 @@ def test_refresh_after_word_threshold(tmp_path: Path) -> None:
 
 def test_refresh_after_interval_with_new_words(tmp_path: Path) -> None:
     directory = make_session(tmp_path)
-    summary = json.dumps(sections("interval"))
+    summary = json.dumps(batch("interval"))
     child = FakeChild([summary, summary])
     scheduler, _ = scheduler_for(child, refresh_interval=0.15)
     events: list = []
@@ -410,14 +426,14 @@ def test_refresh_abandoned_after_suspend_limit(tmp_path: Path) -> None:
         transcriber.pending = 1
         wait_for(lambda: scheduler.abandoned == 1)
         # The abandoned child is killed, never resumed while STT is busy.
-        assert signals.count((child.pid, signal.SIGKILL)) == 1
+        wait_for(lambda: signals.count((child.pid, signal.SIGKILL)) == 1)
         assert signals.count((child.pid, signal.SIGCONT)) == 0
         assert child.closed
         transcriber.pending = 0
         wait_for(lambda: events)  # a fresh child serves the next refresh
         assert len(events) == 1
         assert scheduler.revision == 1
-        assert len(fresh.prompts) == 2  # pass A + pass B on the fresh child
+        assert len(fresh.prompts) == 1  # pass A only: no annotations, no pass B
     finally:
         scheduler.end()
 
@@ -459,8 +475,7 @@ def test_invalid_output_keeps_stored_sections(tmp_path: Path) -> None:
     directory = make_session(tmp_path)
     child = FakeChild(
         [
-            json.dumps(sections("PASS_A_ONE")),
-            json.dumps(sections("PASS_B_MARK")),
+            json.dumps(batch("PASS_A_ONE")),
             "not json at all",
         ]
     )
@@ -471,12 +486,11 @@ def test_invalid_output_keeps_stored_sections(tmp_path: Path) -> None:
         append_event(directory, transcript_event(words(75)))
         wait_for(lambda: events)
         assert events[0]["status"] == "ok"
-        assert events[0]["sections"]["overview"] == "PASS_B_MARK"
+        assert events[0]["sections"]["overview"] == "PASS_A_ONE"
         append_event(directory, transcript_event(words(75)))
         wait_for(lambda: len(events) == 2)
         assert events[1]["status"] == "invalid_output"
         assert events[1]["sections"]["overview"] == "PASS_A_ONE"
-        assert "PASS_B_MARK" not in json.dumps(events[1]["sections"])
         document = sidecar(directory)
         assert document["status"] == "invalid_output"
         assert document["stored_state"]["overview"] == "PASS_A_ONE"
@@ -508,6 +522,7 @@ def test_sidecar_written_atomically(tmp_path: Path, monkeypatch) -> None:
         assert not list(directory.glob(".live_summary-*"))
         document = sidecar(directory)
         assert set(document) == {
+            "schema",
             "revision",
             "updated_at",
             "status",
@@ -550,7 +565,7 @@ def test_pass_a_prompt_excludes_annotations_and_names(tmp_path: Path) -> None:
 def test_label_op_renames_display_without_model_call(tmp_path: Path) -> None:
     directory = make_session(tmp_path)
     overview = "Talked with [S:ls:mic] about the plan"
-    child = FakeChild([json.dumps(sections(overview)), json.dumps(sections(overview))])
+    child = FakeChild([json.dumps(batch(overview))])
     scheduler, _ = scheduler_for(child)
     events: list = []
     start(scheduler, directory, events)
@@ -592,23 +607,21 @@ def test_assign_on_included_entry_rebuilds_pass_a(tmp_path: Path) -> None:
         )
         append_event(directory, transcript_event(words(75), source="sys"))
         wait_for(lambda: len(events) == 2)
-        prompts = pass_a_prompts(child)
-        assert len(prompts) == 2
-        assert "alpha bravo charlie" in prompts[1]  # full-transcript rebuild
-        assert "[S:ls:9] alpha bravo charlie" in prompts[1]
+        assert len(pass_a_prompts(child)) == 1
+        prompts = rewrite_prompts(child)
+        assert len(prompts) == 1  # one full-transcript rebuild
+        assert "[0:00] [S:ls:9] alpha bravo charlie" in prompts[0]
     finally:
         scheduler.end()
 
 
-def test_failed_pass_b_after_task_delete_displays_pass_a(tmp_path: Path) -> None:
+def test_deleting_last_annotation_displays_stored_without_model_call(
+    tmp_path: Path,
+) -> None:
     directory = make_session(tmp_path)
     append_event(directory, note_event("TASK_DELETE_ME"))
     child = FakeChild(
-        [
-            json.dumps(sections("TRANSCRIPT_ONLY")),
-            json.dumps(sections("WITH_TASK")),
-            RuntimeError("pass B unavailable"),
-        ]
+        [json.dumps(batch("TRANSCRIPT_ONLY")), json.dumps(sections("WITH_TASK"))]
     )
     scheduler, _ = scheduler_for(child)
     events: list = []
@@ -617,12 +630,13 @@ def test_failed_pass_b_after_task_delete_displays_pass_a(tmp_path: Path) -> None
         append_event(directory, transcript_event(words(75)))
         wait_for(lambda: events)
         assert events[0]["sections"]["overview"] == "WITH_TASK"
+        model_calls = len(child.prompts)
         append_event(directory, delete_event())
         wait_for(lambda: len(events) == 2)
-        assert events[1]["status"] == "annotations_unavailable"
+        assert len(child.prompts) == model_calls
+        assert events[1]["status"] == "ok"
         assert events[1]["sections"]["overview"] == "TRANSCRIPT_ONLY"
         assert "TASK_DELETE_ME" not in json.dumps(events[1]["sections"])
-        assert "TASK_DELETE_ME" not in pass_b_prompts(child)[-1]
         assert "TASK_DELETE_ME" not in json.dumps(sidecar(directory)["stored_state"])
     finally:
         scheduler.end()
