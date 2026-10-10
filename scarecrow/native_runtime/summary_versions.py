@@ -127,6 +127,8 @@ class SummaryVersionsMixin:
                     != selection.receipt.owner_id
                 ):
                     raise ValueError("qualified_existing_owner_required")
+                from scarecrow.summarizer.live_draft import load_live_draft
+
                 admission = admit_generation(
                     self.document_store,
                     recording_id,
@@ -136,6 +138,7 @@ class SummaryVersionsMixin:
                     context_budget=payload.get("context_budget"),
                     context=payload.get("context", ""),
                     task_guidance=payload.get("task_guidance", ""),
+                    live_draft=load_live_draft(session),
                     template=self.component_template_snapshot(),
                 )
                 result = {

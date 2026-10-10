@@ -365,6 +365,7 @@ def review_version(
             context_budget=value["context_budget"],
             context=value["context"],
             task_guidance=value["task_guidance"],
+            live_draft=value.get("live_draft", ""),
         )
         persist_admission(store, child)
         outcome = generate_summary_version(

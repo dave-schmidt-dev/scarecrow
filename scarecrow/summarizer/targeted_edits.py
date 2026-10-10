@@ -34,6 +34,7 @@ def admit_targeted_edit(
     context_budget,
     context="",
     task_guidance="",
+    live_draft="",
 ) -> GenerationAdmission:
     """Freeze parent identity, every feedback round, context and guarded input."""
     if (
@@ -51,6 +52,7 @@ def admit_targeted_edit(
         context_budget=context_budget,
         context=context,
         task_guidance=task_guidance,
+        live_draft=live_draft,
     ).to_dict()
     text, parent = freeze_parent(store.validate_address(recording_id), parent_path)
     body, footer = _split_summary_footer(text)

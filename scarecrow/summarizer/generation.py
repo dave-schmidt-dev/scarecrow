@@ -83,6 +83,7 @@ def admit_generation(
     context_budget: int | None,
     context: str = "",
     task_guidance: str = "",
+    live_draft: str = "",
     template: str | None = None,
 ) -> GenerationAdmission:
     """Freeze the actual guarded projection, raw source and explicit guidance.
@@ -115,7 +116,11 @@ def admit_generation(
     prompts = []
     for part in parts:
         system, user, _ = _build_prompt(
-            part, frozen_context=context, task_guidance=task_guidance, template=template
+            part,
+            frozen_context=context,
+            task_guidance=task_guidance,
+            live_draft=live_draft,
+            template=template,
         )
         if user.strip():
             prompts.append({"system": system, "user": user})
@@ -135,6 +140,7 @@ def admit_generation(
         _SYNTHESIS_PROMPT
         + ("\n\nPermanent context:\n" + context if context else "")
         + ("\n\nTask guidance:\n" + task_guidance if task_guidance else "")
+        + ("\n\n" + live_draft if live_draft else "")
     )
     prompts, context_plan = plan_prompts(
         prompts,
@@ -143,25 +149,24 @@ def admit_generation(
         output_budget=frozen_job.generation.output_budget,
         chars_per_token=frozen_job.generation.chars_per_token,
     )
-    return GenerationAdmission(
-        canonical(
-            {
-                "admission_id": admission_id,
-                "recording_id": recording_id,
-                "expected_revision": expected_revision,
-                "snapshot": projection,
-                "events": events,
-                "job": frozen_job.to_payload(),
-                "context_budget": context_budget,
-                "context": context,
-                "task_guidance": task_guidance,
-                "template": template,
-                "prompts": prompts,
-                "context_plan": context_plan,
-                "synthesis_prompt": synthesis_prompt,
-            }
-        )
-    )
+    value = {
+        "admission_id": admission_id,
+        "recording_id": recording_id,
+        "expected_revision": expected_revision,
+        "snapshot": projection,
+        "events": events,
+        "job": frozen_job.to_payload(),
+        "context_budget": context_budget,
+        "context": context,
+        "task_guidance": task_guidance,
+        "template": template,
+        "prompts": prompts,
+        "context_plan": context_plan,
+        "synthesis_prompt": synthesis_prompt,
+    }
+    if live_draft:
+        value["live_draft"] = live_draft
+    return GenerationAdmission(canonical(value))
 
 
 def _journal(session: Path, admission_id: str) -> RequestJournal:

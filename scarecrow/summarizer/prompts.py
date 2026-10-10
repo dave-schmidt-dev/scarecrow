@@ -164,6 +164,7 @@ def _build_prompt(
     *,
     frozen_context: str | None = None,
     task_guidance: str = "",
+    live_draft: str = "",
     template: str | None = None,
 ) -> tuple[str, str, int]:
     """Build a summary prompt from active transcript semantics only."""
@@ -266,6 +267,8 @@ def _build_prompt(
     )
     if task_guidance:
         system_prompt += "\n\nTask guidance:\n" + task_guidance
+    if live_draft:
+        system_prompt += "\n\n" + live_draft
 
     if context_items:
         context_block = "\n\nBackground context provided by the user:\n" + "\n".join(

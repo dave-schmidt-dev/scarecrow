@@ -116,6 +116,7 @@ def prepare_pipeline_admission(
     skip_summary=False,
     context=None,
     task_guidance=None,
+    live_draft=None,
     context_budget=None,
     n_segments=None,
     sys_audio_enabled=False,
@@ -142,6 +143,7 @@ def prepare_pipeline_admission(
         )
     if store.validate_address(recording_id) != session.session_dir.resolve():
         raise ValueError("recording_address_mismatch")
+    from scarecrow.summarizer.live_draft import load_live_draft
     from scarecrow.summarizer.prompts import (
         _load_permanent_context,
         _validated_task_guidance,
@@ -151,6 +153,8 @@ def prepare_pipeline_admission(
         context = _load_permanent_context()
     if task_guidance is None:
         task_guidance = _validated_task_guidance(session.session_dir)
+    if live_draft is None:
+        live_draft = load_live_draft(session.session_dir)
     revision = store.load_document(recording_id).revision
     admission = admit_generation(
         store,
@@ -161,6 +165,7 @@ def prepare_pipeline_admission(
         context_budget=context_budget,
         context=context,
         task_guidance=task_guidance,
+        live_draft=live_draft,
         template=template,
     )
     reference = persist_admission(store, admission)

@@ -405,6 +405,7 @@ TEST_FILES=(
   tests/test_native_summary_versions.py
   tests/test_summary_templates.py
   tests/test_summary_context_plan.py
+  tests/test_summary_live_draft.py
   tests/test_summary_snapshot_paging.py
   tests/test_release_blockers.py
   tests/test_local_model_connections.py
