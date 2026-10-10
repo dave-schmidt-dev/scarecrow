@@ -39,3 +39,13 @@ def test_ready_without_answer_times_out() -> None:
     child.send(("ready",))
     with pytest.raises(TimeoutError):
         handle.generate("system", "user", timeout=0.2)
+
+
+def test_context_fits_a_full_rebuild() -> None:
+    """A MAX_REBUILD_WORDS rebuild, stored state and output fit the child context."""
+    from scarecrow.live_summary import MAX_REBUILD_WORDS
+    from scarecrow.live_summary_child import CHILD_CONTEXT, CHILD_MAX_TOKENS
+
+    rebuild_tokens = int(MAX_REBUILD_WORDS * 1.4)
+    overhead = 2000  # stored state JSON and prompt template
+    assert rebuild_tokens + overhead + CHILD_MAX_TOKENS <= CHILD_CONTEXT

@@ -17,7 +17,8 @@ from pathlib import Path
 CHILD_THREADS = 2
 CHILD_BATCH = 64
 CHILD_UBATCH = 64
-CHILD_CONTEXT = 8192
+# Room for a full MAX_REBUILD_WORDS rebuild (~1.4 tokens/word) plus state and output.
+CHILD_CONTEXT = 16384
 CHILD_MAX_TOKENS = 2048
 
 
