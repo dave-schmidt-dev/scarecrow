@@ -15,18 +15,25 @@ import contextlib
 import json
 import logging
 import os
-import re
 import signal
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
 from scarecrow.annotations import active_annotations
 from scarecrow.live_speaker_labels import LiveSpeakerState, fold, read_ops
 from scarecrow.live_summary_child import SpawnedChild
+from scarecrow.live_summary_sections import (
+    PASS_A_SYSTEM,
+    PASS_B_SYSTEM,
+    _build_pass_a_prompt,
+    _build_pass_b_prompt,
+    _Line,
+    _substitute_names,
+    parse_sections,
+)
 
 log = logging.getLogger(__name__)
 
@@ -45,156 +52,15 @@ STATUS_OK = "ok"
 STATUS_INVALID_OUTPUT = "invalid_output"
 STATUS_ANNOTATIONS_UNAVAILABLE = "annotations_unavailable"
 STATUS_ATTRIBUTION_MAY_LAG = "attribution_may_lag"
-
-_PLACEHOLDER = re.compile(r"\[S:([^\]]+)\]")
 _ANNOTATION_TYPES = frozenset({"note", "annotation_update", "annotation_delete"})
-_LIST_KEYS = ("key_points", "decisions", "action_items", "open_questions")
-_EMPTY_SECTIONS: dict[str, object] = {
-    "overview": "",
-    "key_points": [],
-    "decisions": [],
-    "action_items": [],
-    "open_questions": [],
-}
-
-PASS_A_SYSTEM = (
-    "You maintain a running summary of a live meeting transcript. Return ONLY a JSON "
-    "object with keys overview (string), key_points, decisions, action_items and "
-    "open_questions (each a list of strings). Keep speaker markers such as [S:ls:3] "
-    "exactly as written; never invent speaker names."
-)
-PASS_B_SYSTEM = (
-    "You update a running meeting summary with operator annotations. You are given the "
-    "transcript-only summary JSON and the current annotations. Return ONLY the same "
-    "JSON shape (overview, key_points, decisions, action_items, open_questions), "
-    "incorporating the annotations. Keep speaker markers such as [S:ls:3] exactly as "
-    "written."
-)
-PASS_A_TEMPLATE = (
-    "Existing transcript-only summary JSON:\n{state}\n\n"
-    "New transcript lines (speaker marker + text):\n{transcript}\n\n"
-    "Return the updated JSON summary."
-)
-PASS_B_TEMPLATE = (
-    "Transcript-only summary JSON:\n{state}\n\n"
-    "Current annotations:\n{annotations}\n\n"
-    "Return the annotation-aware JSON summary."
-)
-
 EmitCallback = Callable[[dict[str, object]], object]
-
-
-def parse_sections(raw: str | None) -> dict[str, object] | None:
-    """Parse the strict live-summary JSON contract, or ``None`` when invalid."""
-    if not isinstance(raw, str):
-        return None
-    text = re.sub(r"^```[A-Za-z]*\s*", "", raw.strip())
-    text = re.sub(r"\s*```$", "", text)
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        return None
-    try:
-        data = json.loads(text[start : end + 1])
-    except (json.JSONDecodeError, ValueError):
-        return None
-    if not isinstance(data, dict) or not isinstance(data.get("overview"), str):
-        return None
-    for key in _LIST_KEYS:
-        value = data.get(key)
-        if not isinstance(value, list) or any(not isinstance(x, str) for x in value):
-            return None
-    return {
-        "overview": data["overview"],
-        **{key: list(data[key]) for key in _LIST_KEYS},
-    }
-
-
-def _replace_placeholders(
-    text: str, names: Mapping[str, str], canonical: Callable[[str], str]
-) -> str:
-    """Replace ``[S:<id>]`` markers with the current fold display names."""
-
-    def resolve(match: re.Match[str]) -> str:
-        sid = match.group(1)
-        return names.get(canonical(sid)) or names.get(sid) or match.group(0)
-
-    return _PLACEHOLDER.sub(resolve, text)
-
-
-def _substitute_names(
-    sections: object, names: Mapping[str, str], canonical: Callable[[str], str]
-) -> dict[str, object]:
-    """Apply name substitution to every string in a section object."""
-    if not isinstance(sections, Mapping):
-        return dict(_EMPTY_SECTIONS)
-    result: dict[str, object] = {}
-    for key, value in sections.items():
-        if isinstance(value, str):
-            result[key] = _replace_placeholders(value, names, canonical)
-        elif isinstance(value, list):
-            result[key] = [
-                _replace_placeholders(item, names, canonical)
-                if isinstance(item, str)
-                else item
-                for item in value
-            ]
-        else:
-            result[key] = value
-    return result
-
-
-@dataclass(frozen=True, slots=True)
-class _Line:
-    """One transcript line already anchored to its document entry id."""
-
-    entry_id: str
-    source: str
-    text: str
-
-
-def _build_pass_a_prompt(
-    state: Mapping[str, object] | None,
-    lines: Sequence[_Line],
-    speaker_ids: Mapping[str, str],
-) -> str:
-    """Transcript-only prompt; takes no annotation argument by construction."""
-    transcript = "\n".join(
-        f"[S:{speaker_ids.get(line.entry_id, 'unknown')}] {line.text}" for line in lines
-    )
-    state_text = json.dumps(state, ensure_ascii=False) if state else "{}"
-    return PASS_A_TEMPLATE.format(state=state_text, transcript=transcript)
-
-
-def _build_pass_b_prompt(
-    state: Mapping[str, object], annotations: Sequence[Mapping[str, object]]
-) -> str:
-    """Annotation-aware prompt from stored pass A state and annotations."""
-    return PASS_B_TEMPLATE.format(
-        state=json.dumps(state, ensure_ascii=False),
-        annotations=json.dumps(list(annotations), ensure_ascii=False),
-    )
 
 
 class LiveSummaryScheduler:
     """Own the live summary timer thread and its generation child.
 
-    The timer thread tails ``transcript.jsonl``, polls the busy signals of the
-    detector and transcriber every ``poll_interval`` seconds, and starts at
-    most one refresh worker. A refresh runs two passes: pass A over transcript
-    state and lines (stored), then pass B over pass A plus the annotation
-    projection (displayed only).
-
-    Args:
-        gguf_path: GGUF file the child loads once per recording.
-        detector: Optional handle exposing ``busy()``.
-        transcriber: Optional handle exposing ``pending_batches()``.
-        spawn_fn: Builds the generation child (tests inject a fake).
-        signal_fn: Sends a signal to a child pid (tests inject a recorder).
-        refresh_interval: Seconds between timer-driven refreshes with new words.
-        word_trigger: New transcript words that force an immediate refresh.
-        poll_interval: Busy/admission poll cadence.
-        suspend_limit: Seconds suspended after which a refresh is abandoned.
-        max_rebuild_words: Full pass A rebuild ceiling after an assign op.
+    It tails the transcript, polls admission signals, and runs stored and
+    annotation-aware summary passes in a low-priority child.
     """
 
     def __init__(
