@@ -51,13 +51,8 @@ def mono_float(pcm) -> np.ndarray:
     return data.astype(np.float32, copy=False).ravel()
 
 
-def select_speech_window(pcm: np.ndarray, sample_rate: int) -> np.ndarray | None:
-    """Return the highest-energy contiguous window, or ``None`` below 1 s speech.
-
-    Frames whose RMS clears a noise floor count as speech. The window is
-    :data:`WINDOW_SECONDS` long (always at least 1.5 s); a shorter buffer is
-    used whole.
-    """
+def _speech_frames(pcm: np.ndarray, sample_rate: int):
+    """``(frame, count, rms, speech)`` per 20 ms frame, ``None`` below one frame."""
     frame = max(1, int(sample_rate * FRAME_SECONDS))
     count = len(pcm) // frame
     if count == 0:
@@ -66,6 +61,26 @@ def select_speech_window(pcm: np.ndarray, sample_rate: int) -> np.ndarray | None
     rms = np.sqrt(np.mean(frames**2, axis=1))
     p10, p95 = np.percentile(rms, [10, 95])
     speech = rms > max(ABS_NOISE_FLOOR, 0.1 * p95, min(1.5 * p10, 0.5 * p95))
+    return frame, count, rms, speech
+
+
+def speech_seconds(pcm: np.ndarray, sample_rate: int) -> float:
+    """Seconds of ``pcm`` whose frames clear the speech noise floor."""
+    found = _speech_frames(pcm, sample_rate)
+    return 0.0 if found is None else float(found[3].sum()) * found[0] / sample_rate
+
+
+def select_speech_window(pcm: np.ndarray, sample_rate: int) -> np.ndarray | None:
+    """Return the highest-energy contiguous window, or ``None`` below 1 s speech.
+
+    Frames whose RMS clears a noise floor count as speech. The window is
+    :data:`WINDOW_SECONDS` long (always at least 1.5 s); a shorter buffer is
+    used whole.
+    """
+    found = _speech_frames(pcm, sample_rate)
+    if found is None:
+        return None
+    frame, count, rms, speech = found
     if speech.sum() * frame / sample_rate < MIN_SPEECH_SECONDS:
         return None
     width = round(WINDOW_SECONDS / FRAME_SECONDS)

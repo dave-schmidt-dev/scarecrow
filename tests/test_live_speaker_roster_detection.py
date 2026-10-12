@@ -1,0 +1,511 @@
+"""Roster-mode live speaker detection: clusters, binds, inheritance, picks.
+
+Synthetic members only: A speaks on the mic, B and C on the system source.
+Vectors come from ``FakeEmbedder``; jobs run through ``_process`` on the test
+thread so every assertion sees a settled journal.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+import scarecrow.live_speaker_roster_detection as roster_detection
+from scarecrow.live_speaker_labels import (
+    append_op,
+    fold,
+    journal_transaction,
+    read_ops,
+)
+from scarecrow.live_speaker_roster import current_members, roster_op_from_names
+from scarecrow.live_speaker_roster_detection import roster_pick
+from scarecrow.native_runtime.live_speakers import handle_live_speaker_op
+from scarecrow.speaker_library import SpeakerLibrary
+from tests.test_live_speaker_detection import (
+    RATE,
+    FakeEmbedder,
+    detector,
+    library_with,
+    tone,
+    unit,
+    varied_voice,
+    wait_for,
+)
+from tests.test_native_runtime_live_speakers import _setup_live_session
+
+A, B, C = "ls:1", "ls:2", "ls:3"
+MEMBER = {"A": A, "B": B, "C": C}
+BASE = {"A": 0, "B": 1, "C": 2}
+ROSTER = [("A", "mic"), ("B", "sys"), ("C", "sys")]
+MIXED = (unit(1) + unit(2)) / np.sqrt(2.0)  # equally close to B and C
+
+
+@dataclass
+class Item:
+    entry_id: str
+    source: str
+    voice: str
+    kind: str
+    pcm: np.ndarray
+    words: list | None
+    vector: np.ndarray | None
+
+
+def words(count: int) -> list[tuple[float, float, str]]:
+    return [(0.3 * i, 0.3 * i + 0.2, f"w{i}") for i in range(count)]
+
+
+def build_script(count: int, seed: int = 7) -> list[Item]:
+    """A on mic; B and C alternate on sys with C first; mixed line kinds."""
+    rng = random.Random(seed)
+    items, sys_voice = [], "C"
+    for i in range(count):
+        mic = i % 3 == 0
+        if not mic and i > 1 and rng.random() < 0.35:
+            sys_voice = "B" if sys_voice == "C" else "C"
+        voice = "A" if mic else sys_voice
+        kind = "normal"
+        if i >= 12:
+            if i % 17 == 5:
+                kind = "one_word"
+            elif i % 23 == 7:
+                kind = "brief"
+            elif i % 29 == 11 and not mic:
+                kind = "mixed"
+            elif i == 43 and not mic:
+                kind = "silent"
+        base = BASE[voice]
+        vector = unit(base)
+        if kind == "normal" and i >= 12 and rng.random() < 0.5:
+            vector = varied_voice(base, 10 + rng.randrange(40))
+        pcm, line_words = tone(2), words(6)
+        if kind == "normal" and i % 31 == 13:
+            pcm = tone(4)  # long enough that open-set detection would probe splits
+        if kind == "one_word":
+            line_words = words(1)
+        elif kind == "brief":
+            pcm, line_words = tone(1.2), (words(4) if i % 2 else None)
+        elif kind == "mixed":
+            vector = MIXED
+        elif kind == "silent":
+            pcm = np.concatenate([tone(0.8), np.zeros(2 * RATE, np.float32)])
+            vector = None  # under 1 s of speech: never embedded
+        items.append(
+            Item(f"line_{i:03d}", "mic" if mic else "sys", voice, kind, pcm,
+                 line_words, vector)
+        )  # fmt: skip
+    return items
+
+
+class Rig:
+    """A detector on a roster journal, fed synchronously."""
+
+    def __init__(self, tmp_path, items, *, library=None, roster=True, **kw):
+        self.path, self.items = tmp_path, items
+        self.entries = [(item.entry_id, item.source) for item in items]
+        vectors = [item.vector for item in items if item.vector is not None]
+        self.embedder = FakeEmbedder(vectors)
+        self.det = detector(self.embedder, library=library, **kw)
+        if roster:
+            self.set_roster(ROSTER)
+        self.det.begin(tmp_path)
+        self.state = self.det._session
+        self.fed = 0
+
+    def set_roster(self, names):
+        ops = read_ops(self.path)[0]
+        op = roster_op_from_names(names, ops)
+        append_op(self.path, op, entries=self.entries)
+        return op
+
+    def feed(self, upto=None):
+        stop = len(self.items) if upto is None else upto
+        for item in self.items[self.fed : stop]:
+            self.state.entry_sources[item.entry_id] = item.source
+            job = (item.entry_id, item.source, item.pcm, RATE, item.words)
+            self.det._process(self.state, job)
+        self.fed = stop
+
+    def ops(self):
+        return read_ops(self.path)[0]
+
+    def fold(self):
+        return fold(self.ops(), self.entries[: self.fed])
+
+    def detects(self):
+        return [op for op in self.ops() if op["op"] == "detect"]
+
+    def pick(self, entry_id, member):
+        """Mirror the runtime's assign handling: voice-wide bind, else line-only."""
+        coordinator = SimpleNamespace(
+            capture=SimpleNamespace(live_turn_sink=SimpleNamespace(detector=self.det))
+        )
+        op = {"op": "assign", "entry_id": entry_id, "speaker_id": member}
+        op["scope"] = "turn"
+        with journal_transaction(self.path) as tx:
+            kwargs = {"entries": self.entries, "transaction": tx}
+            written = roster_pick(coordinator, self.path, op, self.entries, tx)
+            return written or append_op(self.path, op, **kwargs)
+
+    def close(self):
+        self.det.end()
+
+
+def truth_ok(rig, items):
+    state = rig.fold()
+    return [
+        item.entry_id
+        for item in items
+        if item.kind == "normal"
+        and state.assignments[item.entry_id] != MEMBER[item.voice]
+    ]
+
+
+@pytest.fixture
+def rig(tmp_path):
+    made = []
+
+    def build(items, **kw):
+        made.append(Rig(tmp_path, items, **kw))
+        return made[-1]
+
+    yield build
+    for each in made:
+        each.close()
+
+
+def preroster_label(tmp_path, items):
+    """One open-set label of the sys default that the old gate would honor."""
+    entries = [(item.entry_id, item.source) for item in items]
+    append_op(
+        tmp_path,
+        {"op": "label", "speaker_id": "ls:sys", "name": "Guest"},
+        entries=entries,
+    )
+
+
+@pytest.mark.parametrize("library", ["none", "empty"])
+def test_script_resolves_every_entry_to_a_member(tmp_path, rig, library):
+    items = build_script(330)
+    preroster_label(tmp_path, items)
+    lib = SpeakerLibrary.load(tmp_path / "empty.json") if library == "empty" else None
+    r = rig(items, library=lib)
+    r.feed()
+    ops = r.ops()
+    state = r.fold()
+    assert len(state.assignments) == len(items)
+    assert set(state.assignments.values()) <= {A, B, C}  # 100% members
+    assert list(state.speakers) == [A, B, C]
+    assert all(
+        info["roster"] and not info["provisional"] for info in state.speakers.values()
+    )
+    text = json.dumps(ops)
+    assert "ls:unknown" not in text and "provisional" not in text
+    assert "promotion" not in text
+    assert state.human_entries == frozenset()
+    assert not [o for o in ops if o["op"] in {"split", "unsplit"}]
+    embedded = [i for i in items if i.vector is not None]
+    assert len(r.embedder.windows) == len(embedded)  # one embed per line, no probe
+    assert any(len(i.pcm) == 4 * RATE for i in embedded)
+    detects = {op["entry_id"]: op for op in r.detects()}
+    assert set(detects) == {i.entry_id for i in items if i.kind != "silent"}
+    clusters = {}
+    for item in items:
+        if item.entry_id in detects:
+            clusters.setdefault(item.source, set()).add(
+                detects[item.entry_id]["cluster"]
+            )
+    assert len(clusters["mic"]) == 1 and len(clusters["sys"]) == 2
+    binds = {op["cluster"]: op["member"] for op in ops if op["op"] == "bind"}
+    assert all(op["by"] == "auto" for op in ops if op["op"] == "bind")
+    # C spoke first on sys and no library evidence: roster order binds it to B.
+    assert binds == {"c:mic:1": A, "c:sys:1": B, "c:sys:2": C}
+
+
+def test_short_and_low_margin_lines_inherit_the_previous_cluster(tmp_path, rig):
+    items = build_script(330)
+    r = rig(items)
+    r.feed()
+    last: dict[str, str] = {}
+    checked = set()
+    kind = {item.entry_id: item for item in items}
+    for op in r.detects():
+        item = kind[op["entry_id"]]
+        if item.kind in {"one_word", "brief", "mixed"}:
+            assert op["cluster"] == last[item.source], item.entry_id
+            checked.add(item.kind)
+        last[item.source] = op["cluster"]
+    assert checked == {"one_word", "brief", "mixed"}
+    # the silent line has no detect; the fold falls back to the previous member
+    silent = next(i for i in items if i.kind == "silent")
+    previous = items[items.index(silent) - 2]  # previous sys line
+    state = r.fold()
+    assert state.assignments[silent.entry_id] == state.assignments[previous.entry_id]
+
+
+def test_one_pick_flips_a_swapped_voice_earlier_and_later(tmp_path, rig):
+    items = build_script(370)
+    r = rig(items)
+    r.feed(330)
+    before = truth_ok(r, items[:330])
+    assert len({i.voice for i in items[:330] if i.source == "sys"}) == 2
+    assert before  # swapped: B and C lines are mislabeled
+    first_c = next(i for i in items if i.voice == "C")
+    written = r.pick(first_c.entry_id, C)
+    assert written["op"] == "bind" and written["by"] == "human"
+    assert written["entry_id"] == first_c.entry_id and written["member"] == C
+    assert truth_ok(r, items[:330]) == []  # every earlier line of both voices
+    state = r.fold()
+    assert state.human_entries == {first_c.entry_id}
+    rebinds = [o for o in r.ops() if o["op"] == "bind" and o["by"] == "auto"]
+    assert {o["member"] for o in rebinds if o["cluster"] == "c:sys:2"} == {C, B}
+    r.feed()
+    assert truth_ok(r, items) == []  # and every later line
+    fresh = [o for o in r.detects() if o["entry_id"] > items[329].entry_id]
+    by_id = {i.entry_id: i for i in items}
+    assert all(
+        o["speaker_id"] == MEMBER[by_id[o["entry_id"]].voice]
+        for o in fresh
+        if by_id[o["entry_id"]].kind == "normal"
+    )
+    assert r.fold().human_entries == {first_c.entry_id}
+
+
+def test_line_only_pick_seeds_a_pinned_cluster_from_its_vector(tmp_path, rig):
+    items = build_script(40)
+    stray = np.zeros(256)  # cosine 0.45 to B's cluster: below the join bar
+    stray[1], stray[60] = 0.45, np.sqrt(1 - 0.45**2)
+    extra = [
+        Item("line_500", "sys", "B", "normal", tone(2), words(6), stray),
+        Item("line_501", "sys", "B", "normal", tone(2), words(6), stray),
+        Item("line_502", "sys", "B", "normal", tone(2), words(6), stray),
+    ]
+    r = rig(items + extra)
+    r.feed(40)
+    r.feed(41)  # line_500: at capacity, forced into the nearest sys cluster
+    forced = r.detects()[-1]
+    assert forced["entry_id"] == "line_500"
+    assert forced["cluster"] in {"c:sys:1", "c:sys:2"}
+    assert len([c for c in r.state.roster.clusters["sys"] if c.pin is None]) == 2
+    written = r.pick("line_500", B)  # cos to its cluster is 0: line only
+    assert written["op"] == "assign" and written["scope"] == "turn"
+    assert not [o for o in r.ops() if o["op"] == "bind" and o["by"] == "human"]
+    r.feed(42)  # line_501 joins the pinned cluster seeded from line_500
+    pinned = r.detects()[-1]
+    assert pinned["cluster"] == "sys:pin:line_500" and pinned["speaker_id"] == B
+    state = r.fold()
+    assert state.assignments["line_500"] == B and state.assignments["line_501"] == B
+    assert state.human_entries == {"line_500"}  # only the picked line is human
+    undo = {"op": "undo", "target_op_id": written["op_id"]}
+    append_op(tmp_path, undo, entries=r.entries)
+    r.feed(43)  # the pin goes with the assign: line_502 is a forced join again
+    assert r.detects()[-1]["cluster"] in {"c:sys:1", "c:sys:2"}
+    assert not [c for c in r.state.roster.clusters["sys"] if c.pin]
+
+
+def test_picks_on_inherited_lines_stay_line_only(tmp_path, rig):
+    items = build_script(40)
+    one_word = Item("line_600", "sys", "C", "one_word", tone(2), words(1), unit(2))
+    mixed = Item("line_601", "sys", "C", "mixed", tone(2), words(6), MIXED)
+    r = rig([*items, one_word, mixed])
+    r.feed(40)
+    r.feed(42)
+    cache = r.state.roster.vectors
+    assert not cache["line_600"].reliable and not cache["line_601"].reliable
+    for entry_id in ("line_600", "line_601"):
+        written = r.pick(entry_id, B)
+        assert written["op"] == "assign"  # no voice-wide bind from a guessed cluster
+    r.feed(42)
+    assert not [o for o in r.ops() if o["op"] == "bind" and o["by"] == "human"]
+    assert not [c for c in r.state.roster.clusters["sys"] if c.pin]
+
+
+def test_learning_ignores_auto_binds_and_detects(tmp_path, rig):
+    items = build_script(80)
+    r = rig(items)
+    r.feed(40)
+    sys_lines = [i for i in items[:40] if i.source == "sys" and i.kind == "normal"]
+    target, control = sys_lines[-1], sys_lines[-2]
+    cached = r.state.roster.vectors[target.entry_id]
+    # Journal evidence that is not human: an auto bind carrying the entry, and a
+    # detect naming another member. Neither may seed or move a cluster.
+    for op in (
+        {"op": "bind", "source": "sys", "cluster": cached.cluster, "member": A,
+         "by": "auto", "entry_id": target.entry_id},
+        {"op": "detect", "entry_id": target.entry_id, "speaker_id": A,
+         "confidence": 0.99, "cluster": cached.cluster},
+    ):  # fmt: skip
+        append_op(tmp_path, op, entries=r.entries)
+    assert r.fold().human_entries == frozenset()
+    centroids = {c.key: c.centroid.copy() for c in r.state.roster.clusters["sys"]}
+    r.feed(50)
+    assert [c.key for c in r.state.roster.clusters["sys"]] == list(centroids)
+    assert all(
+        np.allclose(c.centroid, centroids[c.key])
+        for c in r.state.roster.clusters["sys"]
+    )
+    # control: a human line-only assign on another cached line does seed a pin
+    append_op(
+        tmp_path,
+        {
+            "op": "assign",
+            "entry_id": control.entry_id,
+            "speaker_id": B,
+            "scope": "turn",
+        },
+        entries=r.entries,
+    )
+    r.feed(60)
+    pins = [c.key for c in r.state.roster.clusters["sys"] if c.pin]
+    assert pins == [f"sys:pin:{control.entry_id}"]
+
+
+def test_library_evidence_orders_new_clusters_and_none_tier_is_ignored(tmp_path, rig):
+    items = build_script(60)
+    lib = library_with(tmp_path, "C", unit(2))
+    r = rig(items, library=lib)
+    r.feed()
+    binds = {o["cluster"]: o["member"] for o in r.ops() if o["op"] == "bind"}
+    assert binds["c:sys:1"] == C  # C spoke first and the library knows C
+    assert binds["c:sys:2"] == B
+    assert truth_ok(r, items) == []
+    noise = tmp_path / "noise"
+    noise.mkdir()
+    other = library_with(noise, "B", unit(99))  # B scores 0 against both voices
+    rig2 = Rig(noise, build_script(60), library=other)
+    rig2.feed()
+    try:
+        binds2 = {o["cluster"]: o["member"] for o in rig2.ops() if o["op"] == "bind"}
+        assert binds2["c:sys:1"] == B  # none-tier match gives no evidence
+    finally:
+        rig2.close()
+
+
+def test_roster_edit_rebinds_the_voices_of_a_removed_member(tmp_path, rig):
+    items = build_script(80)
+    r = rig(items)
+    r.feed(60)
+    old = r.fold().assignments
+    r.set_roster([("A", "mic"), ("B", "sys"), ("D", "sys")])  # C leaves, D joins
+    ids = {m["name"]: m["id"] for m in current_members(r.ops())}
+    assert ids["A"] not in {A, B, C}
+    r.feed()
+    state = r.fold()
+    assert set(state.assignments.values()) <= set(ids.values())
+    assert list(state.speakers) == list(ids.values())
+    rebinds = [o for o in r.ops() if o["op"] == "bind" and o["member"] == ids["D"]]
+    assert rebinds, "the voice bound to C was rebound to the new member"
+    later = [o for o in r.detects() if o["entry_id"] >= items[60].entry_id]
+    assert later and {o["speaker_id"] for o in later} <= set(ids.values())
+    renamed = {e: s for e, s in old.items() if s in {A, B}}
+    assert all(
+        state.assignments[e] == ids["A" if s == A else "B"] for e, s in renamed.items()
+    )
+
+
+def test_without_a_roster_detection_stays_open_set(tmp_path, rig):
+    items = build_script(30)
+    r = rig(items, roster=False, split_enabled=False)
+    r.feed()
+    assert r.state.roster is None
+    ops = r.ops()
+    assert not [o for o in ops if o["op"] in {"bind", "roster"}]
+    assert all("cluster" not in op for op in r.detects())
+
+
+def test_an_undone_roster_returns_detection_to_open_set(tmp_path, rig):
+    items = build_script(30)
+    r = rig(items)
+    r.feed(10)
+    roster = next(o for o in r.ops() if o["op"] == "roster")
+    append_op(
+        tmp_path, {"op": "undo", "target_op_id": roster["op_id"]}, entries=r.entries
+    )
+    r.feed(20)
+    late = [o for o in r.detects() if o["entry_id"] >= items[10].entry_id]
+    assert late and all("cluster" not in o for o in late)
+    assert not current_members(r.ops())
+
+
+def test_vector_cache_is_bounded(tmp_path, rig, monkeypatch):
+    monkeypatch.setattr(roster_detection, "VECTOR_CACHE_SIZE", 8)
+    items = build_script(40)
+    r = rig(items)
+    r.feed()
+    cache = r.state.roster.vectors
+    assert len(cache) == 8
+    assert list(cache)[-1] == next(
+        i.entry_id for i in reversed(items) if i.kind != "silent"
+    )
+
+
+def test_worker_thread_path_writes_roster_detects(tmp_path):
+    items = build_script(12)
+    entries = [(i.entry_id, i.source) for i in items]
+    vectors = [i.vector for i in items if i.vector is not None]
+    append_op(tmp_path, roster_op_from_names(ROSTER, []), entries=entries)
+    det = detector(FakeEmbedder(vectors), queue_size=32)
+    det.begin(tmp_path)
+    for item in items:
+        assert det.submit(item.entry_id, item.source, item.pcm, RATE, item.words)
+    wait_for(
+        lambda: len([o for o in read_ops(tmp_path)[0] if o["op"] == "detect"]) == 12
+    )
+    det.end()
+    state = fold(read_ops(tmp_path)[0], entries)
+    assert set(state.assignments.values()) <= {A, B, C}
+
+
+def test_runtime_assign_in_roster_mode_journals_a_voice_bind(tmp_path):
+    session_dir, coordinator = _setup_live_session(tmp_path, entry_count=12)
+    items = [
+        Item(f"line_{i}", "mic" if i % 2 == 0 else "sys", "A" if i % 2 == 0 else "C",
+             "normal", tone(2), words(6), unit(0 if i % 2 == 0 else 2))
+        for i in range(12)
+    ]  # fmt: skip
+    det = detector(FakeEmbedder([i.vector for i in items]), queue_size=16)
+    coordinator.capture.live_turn_sink = SimpleNamespace(detector=det)
+    try:
+        members = [
+            {"id": A, "name": "A", "home": "mic"},
+            {"id": B, "name": "B", "home": "sys"},
+            {"id": C, "name": "C", "home": "sys"},
+        ]
+        handle_live_speaker_op(coordinator, {"op": "roster", "members": members})
+        det.begin(session_dir)
+        for item in items:
+            det.submit(item.entry_id, item.source, item.pcm, RATE, item.words)
+        wait_for(
+            lambda: (
+                len([o for o in read_ops(session_dir)[0] if o["op"] == "detect"]) == 12
+            )
+        )
+        wait_for(lambda: not det.busy())
+        before = handle_live_speaker_op(coordinator, {"op": "snapshot"})
+        assert before["assignments"]["line_1"] == B  # lone sys voice took B
+        picked = handle_live_speaker_op(
+            coordinator,
+            {"op": "assign", "entry_id": "line_1", "speaker_id": C, "scope": "turn"},
+        )
+        ops = read_ops(session_dir)[0]
+        assert [o["op"] for o in ops if o["op"] in {"assign", "bind"}].count(
+            "assign"
+        ) == 0
+        human = [o for o in ops if o["op"] == "bind" and o["by"] == "human"]
+        assert [o["op_id"] for o in human] == [picked["op_id"]]
+        assert all(picked["assignments"][f"line_{i}"] == C for i in (1, 3, 5, 7, 9, 11))
+        # without a detector the same pick is the plain line-only assign
+        coordinator.capture.live_turn_sink = None
+        handle_live_speaker_op(
+            coordinator,
+            {"op": "assign", "entry_id": "line_0", "speaker_id": B, "scope": "turn"},
+        )
+        assert read_ops(session_dir)[0][-1]["op"] == "assign"
+    finally:
+        det.end()
+        coordinator.shutdown()

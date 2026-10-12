@@ -27,6 +27,7 @@ from scarecrow.live_speaker_roster import (
     current_members,
     roster_op_from_names,
 )
+from scarecrow.live_speaker_roster_detection import roster_pick
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.runtime_protocol import EventName, RuntimeErrorCode, RuntimeState
 from scarecrow.session.active_marker import session_is_live
@@ -144,7 +145,12 @@ def handle_live_speaker_op(
             ):
                 raise ValueError("create_new is supported only for assignment")
             if op_type != "snapshot":
-                written = append_op(
+                written = None
+                if op_type == "assign" and not create_new:  # roster-mode pick
+                    written = roster_pick(
+                        coordinator, session_path, operation, spoken, transaction
+                    )
+                written = written or append_op(
                     session_path,
                     operation,
                     entries=spoken,

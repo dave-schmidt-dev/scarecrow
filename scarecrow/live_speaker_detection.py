@@ -41,6 +41,12 @@ from scarecrow.live_speaker_provisional import (
     PROVISIONAL_MATCH_THRESHOLD,
     ProvisionalPool,
 )
+from scarecrow.live_speaker_roster import current_members
+from scarecrow.live_speaker_roster_detection import (
+    RosterState,
+    emit_roster_detect,
+    is_short,
+)
 from scarecrow.live_speaker_split import sub_entry_ids
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.speaker_library.primitives import EMBEDDING_MODEL_ID
@@ -168,6 +174,7 @@ class _Session:
     library: object | None = None
     library_loaded: bool = False
     failed: bool = False
+    roster: RosterState | None = None  # closed-set classifier state
 
 
 class LiveSpeakerDetector:
@@ -335,7 +342,10 @@ class LiveSpeakerDetector:
         if embedder is None:
             return
         duration = len(audio) / rate
-        splittable = self._split_enabled and words is not None and len(words) >= 2
+        roster = bool(current_members(read_ops(state.session_dir)[0]))
+        splittable = (
+            not roster and self._split_enabled and words is not None and len(words) >= 2
+        )
         if splittable and SPLIT_MIN_LINE_SECONDS <= duration < DETECTION_PCM_SECONDS:
             try:
                 at_words = self._split_changes(embedder, audio, rate, words, duration)
@@ -349,8 +359,46 @@ class LiveSpeakerDetector:
             self.embeddings += 1
         if vector is None or not self._current(state):
             return
-        self._emit_detect(state, entry_id, source, vector)
+        short = is_short(words, audio, rate)
+        if not (roster and self._emit_roster(state, entry_id, source, vector, short)):
+            self._emit_detect(state, entry_id, source, vector)
         self._snapshot()
+
+    def _emit_roster(self, state: _Session, entry_id, source, vector, short) -> bool:
+        """Closed-set detect; False when the roster ended and open-set applies."""
+        state.entry_sources[entry_id] = source
+        state.roster = state.roster or RosterState(
+            self._cluster_threshold, self._change_threshold
+        )
+        try:
+            return emit_roster_detect(
+                state.roster,
+                state.session_dir,
+                list(state.entry_sources.items()),
+                entry_id,
+                source,
+                vector,
+                short=short,
+                library=self._usable_library(state),
+            )
+        except RecordingDocumentError as exc:
+            log.warning(
+                "Live speaker roster evidence deferred (%s)", type(exc).__name__
+            )
+        except ValueError:
+            log.debug("Live speaker roster evidence admission rejected")
+        except OSError:
+            if state.session_dir.is_dir():
+                raise
+        return True
+
+    def roster_state(self, session_dir: Path | str) -> RosterState | None:
+        """Roster-mode state of the running session in ``session_dir``, if any."""
+        with self._lock:
+            state = self._session
+        if state is None or Path(session_dir).resolve() != state.session_dir.resolve():
+            return None
+        return state.roster
 
     def _split_changes(self, embedder, audio, rate, words, duration) -> list[int]:
         """Word gaps where the windowed voice changes, ``[]`` when it is flat."""
@@ -677,11 +725,12 @@ class LiveSpeakerDetector:
                 return str(op["speaker_id"])
         return None
 
-    def _library_name(self, state: _Session, cluster: _Cluster) -> str | None:
-        """Owner-library name for a ``high`` tier match of the centroid only."""
-        try:
-            if not state.library_loaded:
-                state.library_loaded, library = True, self._library_loader()
+    def _usable_library(self, state: _Session):
+        """The owner library once loaded when it fits the embedding model."""
+        if not state.library_loaded:
+            state.library_loaded = True
+            try:
+                library = self._library_loader()
                 usable = (
                     library is not None
                     and library.available
@@ -689,7 +738,14 @@ class LiveSpeakerDetector:
                     and library.embedding_model == EMBEDDING_MODEL_ID
                 )
                 state.library = library if usable else None
-            if state.library is None:
+            except Exception:
+                log.debug("Live speaker library load failed", exc_info=True)
+        return state.library
+
+    def _library_name(self, state: _Session, cluster: _Cluster) -> str | None:
+        """Owner-library name for a ``high`` tier match of the centroid only."""
+        try:
+            if self._usable_library(state) is None:
                 return None
             matches = state.library.match(cluster.centroid)
         except Exception:

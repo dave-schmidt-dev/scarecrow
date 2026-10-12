@@ -1,0 +1,366 @@
+"""Roster-mode speaker classification for the live detector.
+
+While the journal holds an active ``roster`` op the speaker set is closed (see
+``live_speaker_roster``). Detection then skips the split probe, the human gate,
+the provisional pool, promotion and ``ls:unknown``, and clusters each source
+into voices instead:
+
+* A vector joins its source's nearest cluster at ``join`` cosine (0.55) or
+  more; a cluster's centroid adapts to vectors at ``change`` (0.70) or more.
+  A source holds at most one cluster per pool member: the members whose home is
+  that source or ``any``, or the whole roster when none match. Beyond that the
+  vector is forced into the nearest cluster.
+* A new cluster gets an auto ``bind`` to the best library match among the
+  pool members no cluster of the source holds yet (library evidence is
+  optional and may be empty), else the next such member in roster order.
+* Every entry gets a ``detect`` with the cluster key and the cluster's
+  currently bound member. A line with fewer than 3 words, under 1.5 s of speech
+  or a top-two cluster margin under 0.05 inherits the previous same-source
+  entry's cluster instead of joining or creating by vector.
+
+Bindings are never cached: each transaction re-derives them from the reconciled
+journal (latest human bind, else latest auto bind, superseded member ids mapped
+by name), so a roster edit rebuilds them and a cluster whose member left the
+roster is rebound. Clusters learn labels only from human provenance
+(``LiveSpeakerState.human_entries``): a line-only human ``assign`` seeds a
+pinned cluster from that line's cached vector; auto binds and detects never
+teach a cluster anything.
+
+The detector is the only writer of cluster state. :func:`roster_pick` only reads
+it, to turn a member pick into a voice-wide human ``bind`` (decision 3). A line
+that inherited its cluster has no vector evidence for it, so a pick on it stays
+line-only and never seeds a pinned cluster.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter, OrderedDict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import NamedTuple
+
+import numpy as np
+
+from .live_speaker_changes import active_ops, speech_seconds, unit
+from .live_speaker_labels import append_op, fold, journal_transaction, read_ops
+from .live_speaker_roster import active_members, members_of
+
+VECTOR_CACHE_SIZE = 2000
+MIN_WORDS = 3
+MIN_SPEECH_SECONDS = 1.5
+MIN_MARGIN = 0.05
+_KEY = re.compile(r"^c:(?:mic|sys):(\d+)$")
+
+
+class CachedVector(NamedTuple):
+    """One roster-mode entry: its source, cluster key, vector and trust."""
+
+    source: str
+    cluster: str
+    vector: np.ndarray
+    reliable: bool  # False for inherited lines: no vector chose their cluster
+
+
+@dataclass
+class RosterCluster:
+    """One voice of a source; ``pin`` is the seed entry of a pinned cluster."""
+
+    key: str
+    centroid: np.ndarray
+    count: int = 1
+    pin: str | None = None
+
+
+@dataclass
+class RosterState:
+    """Per-session roster-mode state: clusters, vector cache, inheritance."""
+
+    join: float
+    change: float
+    clusters: dict[str, list[RosterCluster]] = field(default_factory=dict)
+    vectors: OrderedDict[str, CachedVector] = field(default_factory=OrderedDict)
+    last_cluster: dict[str, str] = field(default_factory=dict)
+    issued: dict[str, int] = field(default_factory=dict)
+    scanned: bool = False
+
+
+def is_short(words: Sequence | None, audio: np.ndarray, rate: int) -> bool:
+    """True when a line is too short to trust its voice vector."""
+    few_words = words is not None and len(words) < MIN_WORDS
+    return few_words or speech_seconds(audio, rate) < MIN_SPEECH_SECONDS
+
+
+def pool_for(members: Sequence[Mapping[str, str]], source: str):
+    """Members a source can hold: home matches, else the whole roster."""
+    return [m for m in members if m["home"] in (source, "any")] or list(members)
+
+
+def member_resolver(active: Sequence[Mapping[str, object]], members):
+    """Map a member id of any roster op to the current member with its name."""
+    by_name = {m["name"].casefold(): m["id"] for m in members}
+    historic: dict[str, str] = {}
+    for op in active:
+        if op.get("op") == "roster":
+            historic.update({m["id"]: m["name"].casefold() for m in members_of(op)})
+    return lambda raw: by_name.get(historic.get(str(raw), ""))
+
+
+def current_bindings(active, resolve) -> dict[tuple[str, str], tuple[str, str]]:
+    """``(source, cluster) -> (member, by)``: latest human bind, else latest auto."""
+    human: dict[tuple[str, str], str] = {}
+    auto: dict[tuple[str, str], str] = {}
+    for op in active:
+        member = resolve(op.get("member")) if op.get("op") == "bind" else None
+        if member is not None:
+            key = (str(op.get("source")), str(op.get("cluster")))
+            (human if op.get("by") == "human" else auto)[key] = member
+    return {
+        **{key: (member, "auto") for key, member in auto.items()},
+        **{key: (member, "human") for key, member in human.items()},
+    }
+
+
+def _choose_member(pool, load: Counter, vector, library) -> str:
+    """Best library match among unbound pool members, else the first unbound."""
+    free = [m for m in pool if not load[m["id"]]]
+    if not free:  # over capacity: least loaded keeps every member in play
+        low = min(load[m["id"]] for m in pool)
+        free = [m for m in pool if load[m["id"]] == low]
+    if library is not None:
+        names = {m["name"].casefold(): m["id"] for m in free}
+        try:
+            matches = library.match(vector)
+        except Exception:
+            matches = []
+        for match in matches:  # best score first
+            if match.tier != "none" and str(match.name).casefold() in names:
+                return names[str(match.name).casefold()]
+    return free[0]["id"]
+
+
+def _auto_bind(source: str, key: str, member: str) -> dict[str, object]:
+    return {
+        "op": "bind",
+        "source": source,
+        "cluster": key,
+        "member": member,
+        "by": "auto",
+    }
+
+
+def _sync_pins(rs: RosterState, ops, active, entries) -> dict[str, str]:
+    """Seed or drop pinned clusters from human provenance; ``key -> member``.
+
+    A pinned cluster lives exactly while its seed line is a human entry (a
+    line-only ``assign``), so undoing the assign removes it. It is seeded from
+    the line's cached vector when that vector is reliable, and its member is the
+    seed line's folded speaker.
+    """
+    assigned = {str(op["entry_id"]) for op in active if op.get("op") == "assign"}
+    if not assigned and not any(c.pin for cs in rs.clusters.values() for c in cs):
+        return {}
+    state = fold(ops, entries)
+    human = assigned & state.human_entries
+    for clusters in rs.clusters.values():
+        clusters[:] = [c for c in clusters if c.pin is None or c.pin in human]
+    have = {c.pin for cs in rs.clusters.values() for c in cs if c.pin}
+    for entry_id, _ in entries:
+        cached = rs.vectors.get(entry_id)
+        if entry_id in human and entry_id not in have and cached and cached.reliable:
+            rs.clusters.setdefault(cached.source, []).append(
+                RosterCluster(
+                    f"{cached.source}:pin:{entry_id}",
+                    cached.vector.copy(),
+                    pin=entry_id,
+                )
+            )
+    return {
+        c.key: state.assignments[c.pin]
+        for clusters in rs.clusters.values()
+        for c in clusters
+        if c.pin
+    }
+
+
+def _seed_issued(rs: RosterState, ops) -> None:
+    """Never reuse a cluster key the journal already names."""
+    for op in ops:
+        found = _KEY.match(str(op.get("cluster", "")))
+        if found and op.get("source", "") in ("mic", "sys"):
+            source = str(op["source"])
+            rs.issued[source] = max(rs.issued.get(source, 0), int(found.group(1)))
+    rs.scanned = True
+
+
+def _load(source: str, clusters, bindings) -> Counter:
+    """How many of ``source``'s regular clusters each member is bound to."""
+    return Counter(
+        bindings[(source, c.key)][0]
+        for c in clusters
+        if c.pin is None and (source, c.key) in bindings
+    )
+
+
+def _plan(rs: RosterState, source: str, vector, short: bool, capacity: int):
+    """``(target, confidence, adapt, inherited)``; no target opens a cluster."""
+    clusters = rs.clusters.setdefault(source, [])
+    sims = [float(np.dot(c.centroid, vector)) for c in clusters]
+    ranked = sorted(range(len(sims)), key=sims.__getitem__, reverse=True)
+    margin = sims[ranked[0]] - sims[ranked[1]] if len(sims) > 1 else float("inf")
+    previous = next((c for c in clusters if c.key == rs.last_cluster.get(source)), None)
+    if previous is not None and (short or margin < MIN_MARGIN):
+        return previous, sims[clusters.index(previous)], False, True
+    regular = sum(1 for c in clusters if c.pin is None)
+    if ranked and (sims[ranked[0]] >= rs.join or regular >= capacity):
+        best = sims[ranked[0]]
+        return clusters[ranked[0]], best, best >= rs.change, False
+    return None, 1.0, False, False
+
+
+def emit_roster_detect(
+    rs: RosterState,
+    session_dir: Path,
+    entries: list[tuple[str, str]],
+    entry_id: str,
+    source: str,
+    vector: np.ndarray,
+    *,
+    short: bool,
+    library,
+) -> bool:
+    """Journal one entry's bind (when it opens a cluster) and ``detect``.
+
+    Returns False, writing nothing, when no roster is active so the caller can
+    take the open-set path. In-memory state changes only after the journal
+    accepted every op; journal errors propagate to the caller.
+    """
+    with journal_transaction(session_dir) as tx:
+        ops = read_ops(session_dir)[0]
+        active = active_ops(ops)
+        members = active_members(active)
+        if not members:
+            return False
+        if not rs.scanned:
+            _seed_issued(rs, ops)
+        bindings = current_bindings(active, member_resolver(active, members))
+        pins = _sync_pins(rs, ops, active, entries)
+
+        def write(op: dict[str, object]) -> None:
+            append_op(session_dir, op, entries=entries, transaction=tx)
+
+        for home, found in rs.clusters.items():  # voices of a member who left
+            load = _load(home, found, bindings)
+            for cluster in (c for c in found if c.pin is None):
+                if (home, cluster.key) not in bindings:
+                    pool = pool_for(members, home)
+                    member = _choose_member(pool, load, cluster.centroid, library)
+                    write(_auto_bind(home, cluster.key, member))
+                    bindings[(home, cluster.key)] = (member, "auto")
+                    load[member] += 1
+
+        pool = pool_for(members, source)
+        target, confidence, adapt, inherited = _plan(
+            rs, source, vector, short, len(pool)
+        )
+        if target is None:
+            key = f"c:{source}:{rs.issued.get(source, 0) + 1}"
+            load = _load(source, rs.clusters[source], bindings)
+            owner = _choose_member(pool, load, vector, library)
+            write(_auto_bind(source, key, owner))
+        else:
+            key = target.key
+            bound = bindings.get((source, key))
+            owner = bound[0] if bound else pins.get(key, pool[0]["id"])
+        write(
+            {
+                "op": "detect",
+                "entry_id": entry_id,
+                "speaker_id": owner,
+                "confidence": round(min(1.0, max(0.0, confidence)), 4),
+                "cluster": key,
+            }
+        )
+        if target is None:
+            rs.clusters[source].append(RosterCluster(key, vector.copy()))
+            rs.issued[source] = rs.issued.get(source, 0) + 1
+        elif (
+            adapt
+            and (merged := unit(target.centroid * target.count + vector)) is not None
+        ):
+            target.centroid, target.count = merged, target.count + 1
+        rs.last_cluster[source] = key
+        rs.vectors[entry_id] = CachedVector(source, key, vector, not inherited)
+        rs.vectors.move_to_end(entry_id)
+        while len(rs.vectors) > VECTOR_CACHE_SIZE:
+            rs.vectors.popitem(last=False)
+    return True
+
+
+def _roster_state(coordinator, session_dir) -> RosterState | None:
+    """The live detector's roster state for ``session_dir``, if one is running."""
+    sink = getattr(getattr(coordinator, "capture", None), "live_turn_sink", None)
+    getter = getattr(getattr(sink, "detector", None), "roster_state", None)
+    return getter(session_dir) if callable(getter) else None
+
+
+def roster_pick(
+    coordinator,
+    session_dir: Path,
+    operation: Mapping[str, object],
+    entries,
+    transaction,
+) -> dict[str, object] | None:
+    """Voice-wide human ``bind`` for a member pick on a matching line.
+
+    Called inside the caller's journal transaction for an ``assign`` with
+    ``scope: turn``. When the picked line's cached vector sits within the join
+    cosine of its cluster centroid, journals ``bind {source, cluster, member,
+    by: human, entry_id}`` (relabeling every earlier and later line of that
+    voice) and returns it; another cluster of the source bound to the same
+    member by an auto bind alone is first rebound to the member the picked
+    cluster held. Returns ``None`` (the caller journals the line-only
+    ``assign``; the detector then seeds a pinned cluster) when no roster is
+    active, the detector or the line's vector is unavailable, the line inherited
+    its cluster (short or ambiguous, so no vector placed it), or the vector
+    does not match its cluster.
+    """
+    if operation.get("op") != "assign" or operation.get("scope") != "turn":
+        return None
+    rs = _roster_state(coordinator, session_dir)
+    cached = rs.vectors.get(str(operation.get("entry_id"))) if rs else None
+    if rs is None or cached is None or not cached.reliable:
+        return None
+    active = active_ops(read_ops(session_dir)[0])
+    members = active_members(active)
+    member = operation.get("speaker_id")
+    if member not in {m["id"] for m in members}:
+        return None
+    cluster = next(
+        (c for c in rs.clusters.get(cached.source, ()) if c.key == cached.cluster),
+        None,
+    )
+    if cluster is None or float(np.dot(cluster.centroid, cached.vector)) < rs.join:
+        return None
+    bindings = current_bindings(active, member_resolver(active, members))
+    held = bindings.get((cached.source, cluster.key))
+    displaced = [
+        other.key
+        for other in rs.clusters.get(cached.source, ())
+        if other.pin is None
+        and other.key != cluster.key
+        and bindings.get((cached.source, other.key)) == (member, "auto")
+    ]
+    for key in displaced if held is not None and held[0] != member else ():
+        rebind = _auto_bind(cached.source, key, held[0])
+        append_op(session_dir, rebind, entries=entries, transaction=transaction)
+    human = {
+        "op": "bind",
+        "source": cached.source,
+        "cluster": cluster.key,
+        "member": member,
+        "by": "human",
+        "entry_id": operation["entry_id"],
+    }
+    return append_op(session_dir, human, entries=entries, transaction=transaction)
