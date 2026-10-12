@@ -579,6 +579,7 @@ class LiveSummaryAnnotationMixin:
                 f"Transcript-only summary (read-only):\n{recent_context(stored)}\n\n"
                 f"Current annotation:\n{annotation_json}",
                 output_schema(annotation=True),
+                kind="annotation",
             )
             with self._lock:
                 record["status"] = "running"

@@ -24,6 +24,7 @@ from scarecrow.live_summary_labels import (
     _speaker_label_ids,
     append_reject_record,
 )
+from scarecrow.live_summary_lifecycle import DROP_EXCHANGE_FAILED, DROP_STRUCTURAL
 from scarecrow.live_summary_sections import (
     _LIST_KEYS,
     _PLACEHOLDER,
@@ -473,38 +474,43 @@ class LiveSummaryRequestMixin:
                 )
             if not self._valid_generation(generation):
                 return None, "deferred", child
-            if formatting:
-                self._format_transport_failures = 0
-            else:
-                self._transport_failures = 0
+            self._transport_succeeded(request.kind)
             return raw, "content", child
         except StructuralError:
-            self._drop_child(child)
+            self._drop_child(child, reason=DROP_STRUCTURAL, kind=request.kind)
             if formatting:
                 self._format_unavailable = True
             else:
                 self._child_failed = True
             return None, "structural", child
-        except Exception:
+        except Exception as exc:
             valid = self._valid_generation(generation)
-            self._drop_child(child)  # a late reply must never answer a later job
+            # A late reply must never answer a later job.
+            self._drop_child(
+                child,
+                reason=DROP_EXCHANGE_FAILED,
+                kind=request.kind,
+                error=type(exc).__name__,
+            )
             if valid:
                 if formatting:
                     self._format_next = max(
                         self._format_next, self._clock() + BACKOFF_SECONDS
                     )
-                    self._format_transport_failures += 1
-                    if self._format_transport_failures >= MAX_TRANSPORT_ATTEMPTS:
-                        self._format_unavailable = True
-                        return None, "structural", child
                 else:
                     self._next_allowed = max(
                         self._next_allowed, self._clock() + BACKOFF_SECONDS
                     )
-                    self._transport_failures += 1
-                    if self._transport_failures >= MAX_TRANSPORT_ATTEMPTS:
+                # Each kind spends its own budget, so a pass A success can never
+                # keep a failing note, context or format request reloading the
+                # child forever.
+                failures = self._count_transport_failure(request.kind)
+                if failures >= MAX_TRANSPORT_ATTEMPTS:
+                    if formatting:
+                        self._format_unavailable = True
+                    else:
                         self._child_failed = True
-                        return None, "structural", child
+                    return None, "structural", child
             return None, "deferred", child
 
     def _quarantine(self, lines) -> None:

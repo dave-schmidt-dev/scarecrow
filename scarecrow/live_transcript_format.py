@@ -194,7 +194,6 @@ class LiveTranscriptFormatMixin:
         self._format_slot = False
         self._format_warnings = set()
         self._format_unavailable = False
-        self._format_transport_failures = 0
         self._job_kind = None
         self._job_id = 0
 

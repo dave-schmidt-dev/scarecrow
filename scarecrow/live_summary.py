@@ -27,6 +27,11 @@ from scarecrow.live_speaker_labels import LiveSpeakerState, fold, read_ops
 from scarecrow.live_summary_activity import LiveSummaryActivityMixin
 from scarecrow.live_summary_annotations import LiveSummaryAnnotationMixin
 from scarecrow.live_summary_child import SpawnedChild
+from scarecrow.live_summary_lifecycle import (
+    DROP_RESUME_FAILED,
+    DROP_SUSPEND_ABANDONED,
+    LiveSummaryLifecycleMixin,
+)
 from scarecrow.live_summary_requests import LiveSummaryRequestMixin
 from scarecrow.live_summary_sections import (
     PASS_A_SYSTEM as PASS_A_SYSTEM,
@@ -94,6 +99,7 @@ def _finite_elapsed(value: object) -> float:
 
 
 class LiveSummaryScheduler(
+    LiveSummaryLifecycleMixin,
     LiveSummaryRequestMixin,
     LiveSummaryAnnotationMixin,
     LiveSummaryActivityMixin,
@@ -172,7 +178,8 @@ class LiveSummaryScheduler(
         self._last_pass_a_name_map = None
         self._warnings = set()
         self._summary_gaps = []
-        self._content_failures = self._transport_failures = 0
+        self._content_failures = 0
+        self._reset_lifecycle()
         self._failure_anchor = None
         self._last_rejection, self._rejection_streak = None, 0
         self._projection_signature = None
@@ -418,7 +425,7 @@ class LiveSummaryScheduler(
                 # Resuming would let the abandoned generation compete with STT,
                 # so the child is killed; the next refresh spawns a fresh one.
                 self._set_activity(None)
-                self._drop_child(child)
+                self._drop_child(child, reason=DROP_SUSPEND_ABANDONED)
             elif not self._busy():
                 self._resume(child, stopped_since)
         elif self._busy() and not abandoned:
@@ -434,7 +441,7 @@ class LiveSummaryScheduler(
                 return
             if not self._signal(child.pid, signal.SIGCONT):
                 self._set_activity(None)
-                self._drop_child(child)
+                self._drop_child(child, reason=DROP_RESUME_FAILED)
                 return
             if stopped_since is not None:
                 self._suspended_total += self._clock() - stopped_since
@@ -448,23 +455,6 @@ class LiveSummaryScheduler(
         return self._suspended_total + (
             self._clock() - open_stop if open_stop is not None else 0.0
         )
-
-    def _drop_child(self, child) -> None:
-        """Kill and forget ``child`` so the next refresh spawns a fresh one.
-
-        Used after an abandoned suspension and after a failed exchange, where a
-        late reply could otherwise be read as the answer to the next request.
-        """
-        with self._lock:
-            if self._child is not child:
-                return
-            self._child = None
-            if self._stopped_since is not None:
-                self._suspended_total += self._clock() - self._stopped_since
-            self._child_stopped, self._stopped_since = False, None
-        self._signal(child.pid, signal.SIGKILL)
-        with contextlib.suppress(Exception):
-            child.close()
 
     def _signal(self, pid: int, sig: int) -> bool:
         try:

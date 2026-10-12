@@ -160,7 +160,7 @@ def test_continuously_due_summaries_have_finite_format_slots_one_child(tmp_path)
     assert child.kinds == ["summary", "format"] * 4
     assert scheduler._child is child
     assert any(event["windows"] for event in emitted)
-    assert scheduler._transport_failures == scheduler._content_failures == 0
+    assert not scheduler._transport_failures and scheduler._content_failures == 0
 
 
 def test_human_edit_during_inference_and_stop_fence_late_output(tmp_path):
@@ -224,7 +224,7 @@ def test_content_retries_and_transport_budgets_are_independent(tmp_path):
     assert scheduler._format_candidate() is None
     assert len(child.kinds) == MAX_ATTEMPTS
     assert emitted[-1]["warnings"] == ["transcript_format_unavailable"]
-    assert scheduler._content_failures == scheduler._transport_failures == 0
+    assert scheduler._content_failures == 0 and not scheduler._transport_failures
     assert MAX_TRANSPORT_ATTEMPTS == 3
 
 
