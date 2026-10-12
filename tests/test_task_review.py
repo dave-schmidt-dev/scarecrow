@@ -334,6 +334,65 @@ def test_refine_tasks_rejects_output_without_task_lines(monkeypatch) -> None:
         )
 
 
+def test_refine_tasks_rejects_none_when_tasks_exist(monkeypatch) -> None:
+    class _NoneBackend:
+        name = "fake"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            return " none ", 5
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "scarecrow.summarizer._create_backend", lambda *a, **k: _NoneBackend()
+    )
+    with pytest.raises(
+        ValueError, match="refinement returned no tasks; keeping the original list"
+    ):
+        _refine_tasks_with_feedback(
+            [
+                {"text": "Send recap", "normalized": "send recap", "sources": ["x"]},
+                {
+                    "text": "Review contract",
+                    "normalized": "review contract",
+                    "sources": ["x"],
+                },
+            ],
+            ["remove both"],
+            print_fn=lambda *a, **k: None,
+        )
+
+
+def test_refine_tasks_returns_empty_for_none_without_tasks(monkeypatch) -> None:
+    class _NoneBackend:
+        name = "fake"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            return "NONE", 5
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "scarecrow.summarizer._create_backend", lambda *a, **k: _NoneBackend()
+    )
+    assert (
+        _refine_tasks_with_feedback(
+            [],
+            ["remove all tasks"],
+            print_fn=lambda *a, **k: None,
+        )
+        == []
+    )
+
+
 def test_trailing_task_tag_is_stripped_from_candidates(tmp_path: Path) -> None:
     _write_transcript(
         tmp_path,
