@@ -251,9 +251,13 @@ def test_source_priors(members, mic, sys) -> None:
 
 def test_roster_detect_bypasses_the_open_set_confirmation_gate() -> None:
     entries = [("e1", "sys"), ("e2", "sys")]
-    pre = [label("ls:sys", "Zed", "l1"), detect("e1", B, "d1")]
-    # open-set: the labeled default speaker confirms ls:sys and drops the detect
-    assert who(pre, entries)["e1"] == "ls:sys"
+    pre = [
+        detect("e1", "ls:9", "d0"),
+        label("ls:9", "Zed", "l1"),
+        detect("e1", B, "d1"),
+    ]
+    # open-set: a line detected before its speaker was named keeps that speaker
+    assert who(pre, entries)["e1"] == "ls:9"
     got = who([*pre, roster()], entries)
     assert got["e1"] == B
     assert got["e2"] == B  # nothing else known: inherits, then source prior

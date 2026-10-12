@@ -514,7 +514,9 @@ def fold(
         if eid in human_assigned:
             return
         cur_spk = assignments.get(eid)
-        if cur_spk is None or cur_spk in confirmed_so_far:
+        # As for detections, only a detected line on a named speaker is
+        # evidence; a placeholder on a named default can still split.
+        if cur_spk is None or (cur_spk in confirmed_so_far and eid in detected_entries):
             return
         raw_words = op.get("at_words")
         if not isinstance(raw_words, (list, tuple)) or not raw_words:

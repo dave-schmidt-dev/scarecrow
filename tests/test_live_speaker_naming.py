@@ -97,6 +97,18 @@ def test_a_line_detected_before_its_speaker_was_named_keeps_that_speaker() -> No
     assert state.assignments["line_2"] == "ls:2"  # only a sticky carry-over
 
 
+def test_a_placeholder_line_on_a_named_default_can_still_split() -> None:
+    entries = [("line_1", "sys"), ("line_2", "sys")]
+    split = {"op": "split", "entry_id": "line_1", "at_words": [1]}
+    named = [label("ls:sys", "A")]
+    labels.validate_current(labels.validate_op(split), named, entries)  # admitted
+    ops = [*named, split, detect("line_1~1", "ls:1"), detect("line_1~2", "ls:2")]
+    state = fold(ops, entries)
+    assert state.splits == {"line_1": (1,)}
+    assert state.assignments["line_1~1"] == "ls:1"
+    assert state.assignments["line_1~2"] == "ls:2"
+
+
 def test_numbered_voices_show_their_number_and_defaults_their_source() -> None:
     entries = [("m", "mic"), ("s", "sys"), ("a", "mic"), ("b", "sys"), ("c", "sys")]
     ops = [detect("a", "ls:1"), detect("b", "ls:2"), detect("c", "ls:3")]

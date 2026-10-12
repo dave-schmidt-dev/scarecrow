@@ -164,12 +164,13 @@ def test_split_on_following_anchor_is_ignored_after_or_before() -> None:
 
 def test_split_on_human_labeled_speaker_is_ignored() -> None:
     ops = [
-        _op("l", op="label", speaker_id="ls:mic", name="Alice"),
+        _op("d", op="detect", entry_id=SPLIT_ENTRY, speaker_id="ls:1", confidence=1),
+        _op("l", op="label", speaker_id="ls:1", name="Alice"),
         _op("s", op="split", entry_id=SPLIT_ENTRY, at_words=[2]),
     ]
     state = fold(ops, [(SPLIT_ENTRY, "mic")])
     assert state.splits == {}
-    assert state.assignments == {SPLIT_ENTRY: "ls:mic"}
+    assert state.assignments == {SPLIT_ENTRY: "ls:1"}
 
 
 def test_split_after_label_of_other_speaker_still_applies() -> None:
