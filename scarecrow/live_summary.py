@@ -32,6 +32,9 @@ from scarecrow.live_summary_sections import (
     PASS_A_SYSTEM as PASS_A_SYSTEM,
 )
 from scarecrow.live_summary_sections import (
+    PASS_A_SYSTEM_UNATTRIBUTED as PASS_A_SYSTEM_UNATTRIBUTED,
+)
+from scarecrow.live_summary_sections import (
     PASS_B_SYSTEM as PASS_B_SYSTEM,
 )
 from scarecrow.live_summary_sections import (
@@ -64,6 +67,21 @@ STATUS_ANNOTATIONS_UNAVAILABLE = "annotations_unavailable"
 STATUS_ATTRIBUTION_MAY_LAG = "attribution_may_lag"
 _ANNOTATION_TYPES = frozenset({"note", "annotation_update", "annotation_delete"})
 EmitCallback = Callable[[dict[str, object]], object]
+
+
+def _is_automatic_library_name(info: Mapping) -> bool:
+    """True for a roster name that came only from a high-tier voice-library match.
+
+    The detector writes a ``detect`` op ``name`` only for a ``high`` tier library
+    match of a cluster centroid, so a non-default, non-human, non-provisional
+    speaker carries exactly that evidence. Human labels are handled separately and
+    always override this name in the fold.
+    """
+    return (
+        info.get("human") is not True
+        and info.get("default") is False
+        and bool(str(info.get("name", "")).strip())
+    )
 
 
 def _finite_elapsed(value: object) -> float:
@@ -156,6 +174,7 @@ class LiveSummaryScheduler(
         self._summary_gaps = []
         self._content_failures = self._transport_failures = 0
         self._failure_anchor = None
+        self._last_rejection, self._rejection_streak = None, 0
         self._projection_signature = None
         self._projection_speakers = {}
         self._projection_parents = {}
@@ -684,7 +703,7 @@ class LiveSummaryScheduler(
             str(sid): str(info.get("name", sid))
             for sid, info in state.speakers.items()
             if isinstance(info, Mapping)
-            and info.get("human") is True
             and info.get("provisional") is not True
+            and (info.get("human") is True or _is_automatic_library_name(info))
         }
         return names, canonicalizer(active_ops(ops))

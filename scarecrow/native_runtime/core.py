@@ -45,7 +45,7 @@ from scarecrow.runtime_protocol import (
     _request_id,
 )
 
-from .archive_operations import dispatch_archive_operation
+from .archive_operations import dispatch_archive_operation, is_read_only_snapshot
 from .capture_controls import RuntimeCaptureControlsMixin
 from .command_router import CommandRouterMixin
 from .component_configuration import configure_components
@@ -290,7 +290,7 @@ class RuntimeCoordinator(
         requested_id = operation_id or str(parsed.payload.get("operation_id", ""))
         requested_id = requested_id or parsed.request_id
 
-        if parsed.name in ARCHIVE_COMMANDS:
+        if parsed.name in ARCHIVE_COMMANDS or is_read_only_snapshot(parsed):
             return dispatch_archive_operation(
                 self,
                 parsed,

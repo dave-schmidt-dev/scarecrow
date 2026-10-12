@@ -27,7 +27,10 @@ extension ScarecrowMacContentView {
                         Text("No task candidates were provided.")
                             .foregroundStyle(Color.scarecrowTextSecondary)
                     }
-                    Text("Replacement tasks, one per line")
+                    Text("Corrections for the tasks")
+                        .scarecrowFont(.caption)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                    Text("Describe what to change; the model will revise the list.")
                         .scarecrowFont(.caption)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                     TextEditor(text: $model.decisionText)
@@ -35,7 +38,7 @@ extension ScarecrowMacContentView {
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.scarecrowTextSecondary.opacity(0.3)))
                     HStack {
                         Button("Accept") { model.acceptTasks() }
-                        Button("Replace Tasks") { model.replaceTasks() }
+                        Button("Apply Corrections") { model.replaceTasks() }
                     }.buttonStyle(ScarecrowMacActionButtonStyle())
                 } else if request.kind.caseInsensitiveCompare("speaker") == .orderedSame {
                     if let suggestion = request.suggestion {

@@ -400,9 +400,11 @@ extension ScarecrowLocalRecorderViewModel {
     public var captureLiveMirror: ScarecrowLiveMirror? {
         guard let sessionID = annotationSessionID, !sessionID.isEmpty else { return nil }
         // The runtime's session id is the full session path; a mirror's address is its folder name.
+        // After the stop-time rename the mirror is rebound to the new folder, so the old address is stale.
         let folder = URL(fileURLWithPath: sessionID).lastPathComponent
         let matches = liveMirrors.values.filter {
             $0.address == sessionID || $0.recordingID == sessionID || $0.address == folder
+                || $0.isStale(address: sessionID) || $0.isStale(address: folder)
         }
         guard matches.count == 1 else { return nil }
         return matches.first

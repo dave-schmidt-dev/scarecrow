@@ -17,20 +17,28 @@ _EMPTY_SECTIONS: dict[str, object] = {
     "open_questions": [],
 }
 
-_STYLE = (
+_STYLE_CORE = (
     "Critical points only: decisions, commitments and action items with their "
     "owner, open questions, and key facts. Skip greetings, logistics, small talk "
     "and play-by-play. Exclude commentary, minor examples, rhetorical points, and "
     "repeated or paraphrased facts already represented. Include only material "
     "key facts, decisions, commitments/actions, and unresolved questions. All-empty "
     "output is valid when nothing material is new. Do not drop commitments or "
-    "questions to limit the count. Use the supplied speaker ID/name map only. "
+    "questions to limit the count. "
+)
+_STYLE_ATTRIBUTION = (
+    "Use the supplied speaker ID/name map only. "
     "When transcript evidence supports a speaker, prefix the item with that "
     "speaker's exact [S:id] marker so the app can render the current name. "
     "Never guess a speaker or write an inferred name; omit attribution when "
     "the evidence is unclear."
 )
-PASS_A_SYSTEM = (
+_STYLE_UNATTRIBUTED = (
+    "No speaker identities are known: do not attribute items to a speaker and "
+    "never write [S:...] markers, speaker names or speaker labels."
+)
+_STYLE = _STYLE_CORE + _STYLE_ATTRIBUTION
+_PASS_A_BASE = (
     "You maintain a running summary of a live meeting. You get the current summary "
     "(read-only), active CONTEXT notes, and only the new transcript lines. CONTEXT "
     "is background for interpreting the transcript; never summarize a note or say "
@@ -41,9 +49,14 @@ PASS_A_SYSTEM = (
     "nothing new). Never rewrite or remove existing items. Return plain item text "
     "without Markdown bullets or timestamp prefixes; the runtime owns stamps. "
     "Each list has at most 3 items, each at most 240 characters; overview_add is "
-    "at most 240 characters. Never put a supplied speaker name in summary text; "
+    "at most 240 characters. "
+)
+PASS_A_SYSTEM = (
+    _PASS_A_BASE + "Never put a supplied speaker name in summary text; "
     "use the exact [S:id] marker for supported speaker attribution. " + _STYLE
 )
+# Used when no speaker has a name yet: no marker is offered or requested.
+PASS_A_SYSTEM_UNATTRIBUTED = _PASS_A_BASE + _STYLE_CORE + _STYLE_UNATTRIBUTED
 PASS_B_SYSTEM = (
     "You fold operator notes and tasks into a running meeting summary. Return ONLY "
     "JSON with overview, key_points, decisions, action_items, open_questions. "
@@ -323,19 +336,30 @@ def _build_pass_a_prompt(
     speaker_names: Mapping[str, str] | None = None,
     context_notes: Sequence[Mapping[str, str]] = (),
 ) -> str:
-    """Include bounded history, current labels/context, and only new lines."""
+    """Include bounded history, current labels/context, and only new lines.
+
+    A speaker marker is rendered only for a speaker present in the name map; with
+    no mapped speaker the prompt carries no marker and no (empty) speaker map.
+    """
+    names = dict(speaker_names or {})
+
+    def marker(line: _Line) -> str:
+        speaker = speaker_ids.get(line.entry_id, "unknown")
+        return f"[S:{speaker}] " if speaker in names else ""
+
     transcript = "\n".join(
-        f"[{format_stamp(line.elapsed)}] "
-        f"[S:{speaker_ids.get(line.entry_id, 'unknown')}] {line.text}"
-        for line in lines
+        f"[{format_stamp(line.elapsed)}] {marker(line)}{line.text}" for line in lines
     )
     summary_text = _render_stored_summary(state) if state else "(empty)"
-    names = dict(speaker_names or {})
     contexts = list(context_notes)
+    speaker_map = (
+        f"Current speaker ID/name map (operator-provided labels only):\n{names}\n\n"
+        if names
+        else ""
+    )
     return (
         f"Current summary (read-only):\n{summary_text}\n\n"
-        "Current speaker ID/name map (operator-provided labels only):\n"
-        f"{names}\n\n"
+        f"{speaker_map}"
         "Active CONTEXT notes (background only; do not summarize as note content):\n"
         f"{contexts}\n\n"
         f"New transcript lines:\n{transcript}\n\n"
@@ -346,6 +370,7 @@ def _build_pass_a_prompt(
 __all__ = [
     "CONTEXT_REBASE_SYSTEM",
     "PASS_A_SYSTEM",
+    "PASS_A_SYSTEM_UNATTRIBUTED",
     "PASS_B_SYSTEM",
     "_EMPTY_SECTIONS",
     "_LIST_KEYS",

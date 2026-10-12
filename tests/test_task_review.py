@@ -197,20 +197,155 @@ def test_typed_task_review_rejection_raises_pipeline_incomplete_error(
         )
 
 
-def test_typed_task_review_uses_newline_replacement_note(tmp_path: Path) -> None:
-    summary = tmp_path / "summary.md"
-    summary.write_text("## Summary\n\nDraft.\n", encoding="utf-8")
-
+def _replace_decision(note: str):
     def replace(_kind, _prompt, **_kwargs):
-        return DecisionResult(
-            "task-review",
-            DecisionKind.TASK,
-            "replace",
-            note="First replacement\nSecond replacement",
+        return DecisionResult("task-review", DecisionKind.TASK, "replace", note=note)
+
+    return replace
+
+
+def _draft_summary(tmp_path: Path) -> Path:
+    summary = tmp_path / "summary.md"
+    summary.write_text(
+        "## Summary\n\nDraft.\n\n## Action Items\n- [ ] Send recap\n"
+        "- [ ] Review contract\n",
+        encoding="utf-8",
+    )
+    return summary
+
+
+def test_typed_task_review_replace_note_is_applied_by_refiner(
+    tmp_path: Path,
+) -> None:
+    """The replace note is free-form corrections for the LLM, not the new list."""
+    summary = _draft_summary(tmp_path)
+    calls: list[tuple[list[str], list[str]]] = []
+
+    def fake_refine(tasks, feedback_lines, *, print_fn):
+        calls.append(([t["text"] for t in tasks], list(feedback_lines)))
+        return [
+            {"text": "Send recap to Dave", "normalized": "x", "sources": ["reviewed"]}
+        ]
+
+    assert review_tasks_with_decision(
+        tmp_path,
+        summary,
+        request_decision=_replace_decision("1 should go to Dave\ndrop 2"),
+        refine=fake_refine,
+    )
+    assert calls == [
+        (["Send recap", "Review contract"], ["1 should go to Dave", "drop 2"])
+    ]
+    assert load_reviewed_tasks(tmp_path) == ["Send recap to Dave"]
+    content = summary.read_text(encoding="utf-8")
+    assert "- [ ] Send recap to Dave" in content
+    assert "drop 2" not in content
+    assert "Review contract" not in content
+
+
+def test_typed_task_review_replace_failure_keeps_candidates_and_warns(
+    tmp_path: Path,
+) -> None:
+    summary = _draft_summary(tmp_path)
+    warnings: list[str] = []
+
+    def failing_refine(*_args, **_kwargs):
+        raise RuntimeError("no model available")
+
+    assert review_tasks_with_decision(
+        tmp_path,
+        summary,
+        request_decision=_replace_decision("drop everything"),
+        refine=failing_refine,
+        warn=warnings.append,
+    )
+    assert load_reviewed_tasks(tmp_path) == ["Send recap", "Review contract"]
+    assert len(warnings) == 1
+    assert "kept the original 2 task(s)" in warnings[0]
+    assert "drop everything" not in summary.read_text(encoding="utf-8")
+
+
+def test_typed_task_review_replace_without_model_keeps_candidates(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """With the real refiner and no loadable backend, nothing is dropped."""
+    summary = _draft_summary(tmp_path)
+
+    def no_backend(*_args, **_kwargs):
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr("scarecrow.summarizer._create_backend", no_backend)
+    warnings: list[str] = []
+    assert review_tasks_with_decision(
+        tmp_path,
+        summary,
+        request_decision=_replace_decision("rename 1"),
+        warn=warnings.append,
+    )
+    assert load_reviewed_tasks(tmp_path) == ["Send recap", "Review contract"]
+    assert warnings
+
+
+def test_typed_task_review_replace_requires_text(tmp_path: Path) -> None:
+    summary = _draft_summary(tmp_path)
+    with pytest.raises(NativePipelineIncompleteError, match="requires text"):
+        review_tasks_with_decision(
+            tmp_path, summary, request_decision=_replace_decision("  \n ")
         )
 
-    assert review_tasks_with_decision(tmp_path, summary, request_decision=replace)
-    assert load_reviewed_tasks(tmp_path) == ["First replacement", "Second replacement"]
+
+def test_typed_task_review_replace_removing_all_tasks_warns(tmp_path: Path) -> None:
+    summary = _draft_summary(tmp_path)
+    warnings: list[str] = []
+    assert review_tasks_with_decision(
+        tmp_path,
+        summary,
+        request_decision=_replace_decision("drop all"),
+        refine=lambda *_a, **_k: [],
+        warn=warnings.append,
+    )
+    assert load_reviewed_tasks(tmp_path) == []
+    assert warnings and "removed all 2 task(s)" in warnings[0]
+
+
+def test_refine_tasks_rejects_output_without_task_lines(monkeypatch) -> None:
+    """Prose from the model must raise, not silently empty the task list."""
+
+    class _ProseBackend:
+        name = "fake"
+
+        def load(self) -> None:
+            return None
+
+        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+            return "Sure, I updated your tasks.", 5
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "scarecrow.summarizer._create_backend", lambda *a, **k: _ProseBackend()
+    )
+    with pytest.raises(ValueError, match="no task lines"):
+        _refine_tasks_with_feedback(
+            [{"text": "Send recap", "normalized": "send recap", "sources": ["x"]}],
+            ["rename 1"],
+            print_fn=lambda *a, **k: None,
+        )
+
+
+def test_trailing_task_tag_is_stripped_from_candidates(tmp_path: Path) -> None:
+    _write_transcript(
+        tmp_path,
+        [{"type": "note", "tag": "TASK", "text": "Send recap [TASK]"}],
+    )
+    summary = tmp_path / "summary.md"
+    summary.write_text(
+        "## Action Items\n- [ ] Review contract [TASK]\n- [ ] Keep [TASK] inside\n",
+        encoding="utf-8",
+    )
+    texts = [item["text"] for item in collect_task_candidates(tmp_path, summary)]
+    assert texts == ["Send recap", "Review contract", "Keep [TASK] inside"]
 
 
 def test_refine_tasks_with_feedback_injects_permanent_context(

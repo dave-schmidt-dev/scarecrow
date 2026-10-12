@@ -10,6 +10,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.recording_document_projection import project_events
@@ -73,6 +74,57 @@ class GenerationOutcome:
     code: str
 
 
+def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
+    """Name events from the session's live speaker journal (``speaker_ops.jsonl``).
+
+    Process otherwise sees only human voice overrides and Process-time
+    diarization, so speakers the live system identified (from the voice
+    library or by human label) would be summarized by role. Events with a
+    human voice override are left alone; a live human name sets ``speaker``; a
+    library-matched (automatic) name sets ``speaker`` plus ``speaker_auto``
+    only where no speaker exists. A missing or unusable journal is a no-op.
+    """
+    from scarecrow.live_speaker_labels import JOURNAL_FILENAME, read_ops
+    from scarecrow.recording_voice_assignments import live_entry_names
+
+    if not (session / JOURNAL_FILENAME).is_file():
+        return events
+    try:
+        ops, _skipped = read_ops(session)
+        entries = [
+            SimpleNamespace(
+                entry_id=v["entry_id"],
+                source=v.get("source") or "mic",
+                entry_type=v["entry_type"],
+            )
+            for v in projection["entries"]
+        ]
+        names = live_entry_names(ops, entries) if ops else {}
+    except Exception:
+        log.warning("live speaker names unavailable for summary", exc_info=True)
+        return events
+    if not names:
+        return events
+    entry_ids = {
+        v["source_digest"]: v["entry_id"]
+        for v in projection["entries"]
+        if v.get("source_digest")
+    }
+    result = []
+    for event in events:
+        hit = names.get(entry_ids.get(event.get("_source_entry_digest")))
+        keep = event.get("type") != "transcript" or event.get("_human_voice_override")
+        if hit is None or keep:
+            result.append(event)
+        elif not hit[1]:
+            result.append({**event, "speaker": hit[0]})
+        elif event.get("speaker"):
+            result.append(event)
+        else:
+            result.append({**event, "speaker": hit[0], "speaker_auto": True})
+    return result
+
+
 def admit_generation(
     store,
     recording_id: str,
@@ -108,8 +160,12 @@ def admit_generation(
     raw = transcript.read_bytes()
     if digest(raw) != projection["source_digest"]:
         raise ValueError("source_drift")
-    events = project_events(
-        [json.loads(line) for line in raw.splitlines() if line], projection
+    events = overlay_live_speakers(
+        project_events(
+            [json.loads(line) for line in raw.splitlines() if line], projection
+        ),
+        projection,
+        session,
     )
     n_segments = 1 + sum(e.get("type") == "segment_boundary" for e in events)
     parts = _extract_segment_events(events, n_segments)

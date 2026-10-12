@@ -41,7 +41,7 @@ public struct ScarecrowSpeakerTurnRow: View {
     public var body: some View {
         ScarecrowTranscriptRowLayout {
             HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
-                Text(Self.formatElapsed(turn.elapsed))
+                Text(Self.elapsedLabel(turn.elapsed))
                     .scarecrowFont(.caption.monospaced())
                     .foregroundStyle(Color.scarecrowTextSecondary)
 
@@ -101,9 +101,9 @@ public struct ScarecrowSpeakerTurnRow: View {
         !isContinuation || turn.parentEntryID != nil || isHovering || isPresented
     }
 
-    private static func formatElapsed(_ value: Double?) -> String {
-        let seconds = max(0, Int(value ?? 0.0))
-        return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+    /// Shared by turn and block rows: `MM:SS`, or `H:MM:SS` past an hour.
+    static func elapsedLabel(_ value: Double?) -> String {
+        ScarecrowTranscriptBucket.elapsedLabel(value ?? 0)
     }
 
     static func speakerColor(_ speaker: String) -> Color {

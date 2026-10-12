@@ -1,0 +1,249 @@
+"""Live journal speaker names reach the post-stop summary prompt (synthetic data)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from scarecrow.live_speaker_labels import JOURNAL_FILENAME
+from scarecrow.recording_voice_assignments import live_entry_names
+from scarecrow.summarizer.generation import admit_generation, generate_summary_version
+from scarecrow.summarizer.prompts import (
+    _SYNTHESIS_PROMPT,
+    _SYSTEM_PROMPT_TEMPLATE,
+    _build_prompt,
+)
+from tests.test_summary_requests import (
+    ExistingOwner,
+    FakeCompletion,
+    fake_pdf,
+    synthetic,
+)
+
+_TEXTS = [
+    "I will draft the agenda.",
+    "Let us reconnect Tuesday at 3 PM Eastern.",
+    "Provisional voice line.",
+    "Human labelled line.",
+    "Owner corrected line.",
+    "Split line one two three four.",
+    "Unnamed detected line.",
+    "Raw diarized line.",
+]
+_SOURCES = ["mic"] + ["sys"] * 7
+
+
+def _op(op_id: str, **fields) -> dict:
+    return {"op_id": op_id, "ts": 1.0, **fields}
+
+
+def _detect(op_id: str, line: int, speaker: str, name: str | None = None, **extra):
+    fields = {
+        "op": "detect",
+        "entry_id": f"line_{line}",
+        "speaker_id": speaker,
+        "confidence": 0.9,
+        **extra,
+    }
+    if name:
+        fields["name"] = name
+    return _op(op_id, **fields)
+
+
+JOURNAL = [
+    _detect("d1", 1, "ls:50", "Library Lee"),
+    _detect("d2", 2, "ls:51", "Provisional Pat", provisional=True),
+    _detect("d3", 3, "ls:52", "Library Kai"),
+    _detect("d4", 4, "ls:53", "Library Max"),
+    _detect("d5", 5, "ls:54", "Library Split"),
+    _op("s1", op="split", entry_id="line_5", at_words=[2]),
+    _detect("d6", 6, "ls:55"),
+    _detect("d7", 7, "ls:56", "Library Quinn"),
+    # A later human label confirms ls:52 only; it never reaches later detections.
+    _op("l1", op="label", speaker_id="ls:52", name="Human Hana"),
+]
+
+
+class _Entry:
+    def __init__(self, entry_id: str, source: str):
+        self.entry_id, self.source, self.entry_type = entry_id, source, "transcript"
+
+
+def _entries() -> list[_Entry]:
+    return [_Entry(f"line_{i}", s) for i, s in enumerate(_SOURCES)]
+
+
+def _events() -> list[dict]:
+    events = []
+    for i, (text, source) in enumerate(zip(_TEXTS, _SOURCES, strict=True)):
+        event = {"type": "transcript", "text": text, "source": source, "elapsed": i}
+        if i == 4:
+            event.update(run_id="run-A", segment_id="1", cluster_label="SPEAKER_00")
+        if i == 7:
+            event["speaker"] = "Diarized Dana"
+        events.append(event)
+    return events
+
+
+def _seed(root: Path, *, journal: bool = True):
+    store, session, job = synthetic(root)
+    (session / "transcript.jsonl").write_text(
+        "".join(json.dumps(e) + "\n" for e in _events())
+    )
+    if journal:
+        (session / JOURNAL_FILENAME).write_text(
+            "".join(json.dumps(op) + "\n" for op in JOURNAL)
+        )
+    return store, session, job
+
+
+def _admit(store, job, revision: int = 0, admission_id: str = "live-names"):
+    return admit_generation(
+        store,
+        "synthetic",
+        revision,
+        job,
+        admission_id=admission_id,
+        context_budget=8192,
+    )
+
+
+def _lines(admission) -> dict[str, dict]:
+    return {
+        e["text"]: e
+        for e in admission.to_dict()["events"]
+        if e.get("type") == "transcript"
+    }
+
+
+def test_automatic_versus_human_classification():
+    names = live_entry_names(JOURNAL, _entries())
+    assert names["line_1"] == ("Library Lee", True)
+    assert names["line_3"] == ("Human Hana", False)
+    assert names["line_4"] == ("Library Max", True)
+    assert names["line_7"] == ("Library Quinn", True)
+
+
+def test_default_provisional_and_split_lines_are_unnamed():
+    names = live_entry_names(JOURNAL, _entries())
+    assert "line_0" not in names  # default mic speaker
+    assert "line_2" not in names  # provisional detection
+    assert "line_6" not in names  # unnamed detection stays a default speaker
+    assert not any(k == "line_5" or "~" in k for k in names)  # split line
+
+
+def test_assigned_library_name_is_human():
+    ops = [
+        *JOURNAL,
+        _op("a1", op="assign", entry_id="line_6", speaker_id="ls:50", scope="turn"),
+    ]
+    assert live_entry_names(ops, _entries())["line_6"] == ("Library Lee", False)
+
+
+def test_admission_events_carry_names_and_auto_flag(tmp_path):
+    store, _session, job = _seed(tmp_path)
+    lines = _lines(_admit(store, job))
+    lee = lines[_TEXTS[1]]
+    assert (lee["speaker"], lee["speaker_auto"]) == ("Library Lee", True)
+    hana = lines[_TEXTS[3]]
+    assert hana["speaker"] == "Human Hana" and "speaker_auto" not in hana
+    for text in (_TEXTS[0], _TEXTS[2], _TEXTS[5], _TEXTS[6]):
+        assert "speaker" not in lines[text], text
+
+
+def test_automatic_name_never_replaces_existing_speaker(tmp_path):
+    store, _session, job = _seed(tmp_path)
+    dana = _lines(_admit(store, job))[_TEXTS[7]]
+    assert dana["speaker"] == "Diarized Dana" and "speaker_auto" not in dana
+
+
+def test_human_voice_override_wins(tmp_path):
+    store, _session, job = _seed(tmp_path)
+    doc = store.load_document("synthetic")
+    receipt = store.recording_voice_assign(
+        "synthetic",
+        run_id="run-A",
+        segment_id="1",
+        source="sys",
+        cluster_label="SPEAKER_00",
+        name="Owner Fix",
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+        mutation_id="owner-fix",
+        entry_id="line_4",
+        confirm_whole_entry=True,
+    )
+    assert receipt is not None
+    revision = store.load_document("synthetic").revision
+    line = _lines(_admit(store, job, revision))[_TEXTS[4]]
+    assert line["speaker"] == "Owner Fix" and "speaker_auto" not in line
+
+
+def test_missing_journal_is_a_noop(tmp_path):
+    store, _session, job = _seed(tmp_path, journal=False)
+    lines = _lines(_admit(store, job))
+    assert [e.get("speaker") for e in lines.values()].count(None) == 7
+    assert lines[_TEXTS[7]]["speaker"] == "Diarized Dana"
+    assert not any("speaker_auto" in e for e in lines.values())
+
+
+def test_corrupt_journal_does_not_block_admission(tmp_path):
+    store, session, job = _seed(tmp_path, journal=False)
+    (session / JOURNAL_FILENAME).write_text("{not json\n[1]\n")
+    assert not any("speaker_auto" in e for e in _lines(_admit(store, job)).values())
+
+
+def test_admission_is_deterministic_and_prompt_has_names(tmp_path):
+    store, _session, job = _seed(tmp_path)
+    first = _admit(store, job)
+    again = _admit(store, job)
+    assert first.canonical_json == again.canonical_json
+    prompt = first.to_dict()["prompts"][0]
+    assert f"[Library Lee]: {_TEXTS[1]}" in prompt["user"]
+    assert "unconfirmed" in prompt["system"]
+
+
+def test_prompt_adds_auto_names_line_only_for_automatic_speakers():
+    auto = {"type": "transcript", "text": "x", "speaker": "Lee", "speaker_auto": True}
+    human = {"type": "transcript", "text": "y", "speaker": "Hana"}
+    with_auto, _, _ = _build_prompt([auto, human], frozen_context="")
+    without, _, _ = _build_prompt([human], frozen_context="")
+    plain, _, _ = _build_prompt(
+        [{"type": "transcript", "text": "z", "speaker_auto": True}], frozen_context=""
+    )
+    marker = "matched by voice from the speaker library and are unconfirmed"
+    assert marker in with_auto
+    assert "unless the transcript contradicts them" in with_auto
+    assert marker not in without and marker not in plain
+
+
+@pytest.mark.parametrize("prompt", [_SYSTEM_PROMPT_TEMPLATE, _SYNTHESIS_PROMPT])
+def test_action_item_instructions_cover_owners_and_follow_ups(prompt):
+    action = prompt.split("## Action Items", 1)[1]
+    assert "(Name)" in action
+    assert "follow-up" in action and "time zone" in action
+
+
+def test_task_instructions_forbid_literal_task_tag():
+    assert "`- [ ] (Name) task`" in _SYSTEM_PROMPT_TEMPLATE
+    assert "never output the literal [TASK] tag" in _SYSTEM_PROMPT_TEMPLATE
+    assert "owner" in _SYSTEM_PROMPT_TEMPLATE
+
+
+def test_named_admission_publishes_and_selection_resolves(tmp_path):
+    store, _session, job = _seed(tmp_path)
+    owner = ExistingOwner(FakeCompletion())
+    admission = _admit(store, job)
+    outcome = generate_summary_version(
+        store, admission, owner=owner, select=True, pdf_adapter=fake_pdf
+    )
+    assert outcome.selection == "selected"
+    request = owner.llm.calls[0]["messages"]
+    assert f"[Library Lee]: {_TEXTS[1]}" in request[1]["content"]
+    assert "unconfirmed" in request[0]["content"]
+    doc = store.load_document("synthetic")  # resolves the selected bundle bytes
+    assert doc.summary_selection["version_id"] == "live-names"
+    assert doc.summary_text
+    assert store.snapshot_for_job("synthetic", doc.revision).selected_summary_version_id

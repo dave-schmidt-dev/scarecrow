@@ -294,6 +294,36 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(model.captureSpeakerTurns).map(\.id), ["line_0"])
     }
 
+    /// After the stop-time rename the mirror is rebound to the new folder; the old address is stale.
+    /// The old session id must still resolve the mirror, or Capture falls back to the lane grid.
+    func testSpeakerTurnsSurviveStopTimeRebind() throws {
+        let model = makeModel(bridge: PopoverTestFakeBridge())
+        let oldFolder = "2026-10-09_10-00-00_call"
+        model.annotationSessionID = "/Users/someone/recordings/\(oldFolder)"
+        model.applyLive(try ScarecrowLiveUpdate.decode([
+            "kind": "delta", "recording_id": "rec-stable-1", "address": oldFolder,
+            "seq": 1, "generation": 0, "count": 1, "prefix_digest": "p1", "base_count": 0,
+            "base_prefix_digest": "p0", "status": "accepted", "suppressed": [],
+            "delta": [
+                "base_projection_digest": NSNull(), "projection_digest": "d1",
+                "changed": [[
+                    "entry_id": "line_0", "entry_type": "transcript", "source": "mic",
+                    "elapsed": 1.0, "text": "Hello", "is_deleted": false
+                ] as [String: Any]],
+                "removed": [] as [String], "truncated": false
+            ] as [String: Any]
+        ]))
+        XCTAssertNotNil(model.captureSpeakerTurns)
+        model.applyLive(try ScarecrowLiveUpdate.decode([
+            "kind": "rebind", "recording_id": "rec-stable-1", "address": "2026-10-09_10-00-00_renamed-call",
+            "seq": 2, "generation": 0
+        ]))
+        XCTAssertEqual(try XCTUnwrap(model.captureSpeakerTurns).map(\.id), ["line_0"])
+        XCTAssertEqual(model.captureLiveMirror?.address, "2026-10-09_10-00-00_renamed-call")
+        model.annotationSessionID = "/Users/someone/recordings/2026-10-09_10-00-00_renamed-call"
+        XCTAssertEqual(try XCTUnwrap(model.captureSpeakerTurns).map(\.id), ["line_0"])
+    }
+
     private func turn(speakerID: String?, source: String?, name: String = "Speaker 2") -> ScarecrowSpeakerTurn {
         ScarecrowSpeakerTurn(
             id: "line_1", elapsed: 1.0, source: source, text: "Hi", speakerID: speakerID, speakerName: name)

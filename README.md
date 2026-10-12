@@ -258,7 +258,7 @@ For ordinary live detection (Mac 0.5.2), a one-off novel voice remains **Unident
 
 Mid-line speaker changes (Mac 0.5.0): when detection hears the voice change inside a line, for example one person ending "got a lot better this year" and another answering "it did", it splits the line at the nearest word boundary into separate rows (`line_n~1`, `line_n~2`, ...), up to three changes per line. Each part has its own speaker chip; "Rejoin original line" on a later part undoes the split. Splitting needs STT word timings and lines between 3 and 30 seconds. A line you have already assigned or confirmed is never split. Set `SCARECROW_LIVE_SPLIT=0` to turn splitting off. Split parts stay live-only: they are not published to the recording document.
 
-When post-processing releases the recording, names you set or confirmed are saved to the recording document as human voice overrides; unnamed and library-only speakers stay with post-stop diarization, and a recording with more than 1,000 named entries is not published (a warning is logged).
+When post-processing releases the recording, names you set or confirmed are saved to the recording document as human voice overrides; unnamed and library-only speakers stay with post-stop diarization for the recording document (since Mac 0.5.3 the post-stop summary still uses live library-matched names, marked unconfirmed in its prompt), and a recording with more than 1,000 named entries is not published (a warning is logged).
 
 ### Live summary and display punctuation in Capture (Mac 0.5.2)
 

@@ -24,7 +24,7 @@ struct ScarecrowSpeakerBlockRow: View {
     private var paragraph: some View {
         ScarecrowTranscriptRowLayout {
             HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
-                Text(ScarecrowLiveSummary.formatElapsed(block.first.elapsed ?? 0))
+                Text(ScarecrowSpeakerTurnRow.elapsedLabel(block.first.elapsed))
                     .scarecrowFont(.caption.monospaced())
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 Button { if let onEditSpeaker { onEditSpeaker(block.turns) } else { editsPresented = true } } label: {

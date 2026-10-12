@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -25,6 +26,8 @@ from scarecrow.live_summary_sections import (
     speaker_name_map,
 )
 
+log = logging.getLogger(__name__)
+
 INPUT_BYTES = 4096
 CONTEXT_BYTES = 2048
 NOTE_BYTES = 2048
@@ -35,6 +38,11 @@ MAX_LINES = 16
 MAX_CONTENT_ATTEMPTS = 3
 MAX_TRANSPORT_ATTEMPTS = 3
 BACKOFF_SECONDS = 1.0
+MAX_SYSTEMATIC_BACKOFF_SECONDS = 30.0
+# Valid JSON that fails validation says nothing about the batch's transcript text,
+# so shrinking or quarantining the batch cannot cure it.
+SYSTEMATIC_REJECTIONS = frozenset({"invalid_section_shape", "invalid_speaker_label"})
+WARNING_VALIDATION_REJECTED = "summary_validation_rejected"
 SEED_FILENAME = "live_summary_seed.json"
 
 _UNSUPPORTED_SPEAKER_LABEL = re.compile(
@@ -67,16 +75,27 @@ def _speaker_label_ids(label: str, speaker_names: Mapping[str, str]) -> list[str
     ]
 
 
+def _strip_unmapped_markers(text: str, speaker_ids: set[str]) -> str:
+    """Drop ``[S:id]`` markers for unmapped speakers and keep the summary text."""
+    stripped = _PLACEHOLDER.sub(
+        lambda match: match.group(0) if match.group(1) in speaker_ids else "", text
+    )
+    stripped = re.sub(r"[ \t]{2,}", " ", stripped).strip()
+    return re.sub(r"^:\s*", "", stripped)
+
+
 def _canonicalize_pass_a_text(text: str, speaker_ids: set[str], speaker_names):
-    """Validate markers and convert a unique explicit name label to its ID."""
+    """Validate markers and convert a unique explicit name label to its ID.
+
+    A marker for a speaker outside the name map cannot be rendered, so it is
+    removed (the item text stays) instead of invalidating the whole batch.
+    """
+    if any(identity not in speaker_ids for identity in _PLACEHOLDER.findall(text)):
+        text = _strip_unmapped_markers(text, speaker_ids)
     marker_ids = _PLACEHOLDER.findall(text)
     _, leading_ids = _strip_leading_speaker_prefix(text)
     if marker_ids:
-        if (
-            marker_ids != leading_ids
-            or len(set(marker_ids)) != len(marker_ids)
-            or any(identity not in speaker_ids for identity in marker_ids)
-        ):
+        if marker_ids != leading_ids or len(set(marker_ids)) != len(marker_ids):
             return None
         return text
 
@@ -310,19 +329,25 @@ def parse_context_rebase_output(
     return result
 
 
-def parse_output(
+def diagnose_output(
     raw: object,
     *,
     annotation: bool = False,
     metadata=None,
     speaker_ids: set[str] | None = None,
     speaker_names: Mapping[str, str] | None = None,
-) -> dict | None:
-    """Independently validate exact JSON, duplicate keys, caps and truncation."""
-    if not isinstance(raw, str) or len(raw.encode("utf-8")) > OUTPUT_BYTES:
-        return None
+) -> tuple[dict | None, str | None]:
+    """Validate a model reply; return ``(value, None)`` or ``(None, category)``.
+
+    The category names the actual rejection (never generated content) so a log or
+    the scheduler can tell a systematic validator mismatch from a poison batch.
+    """
+    if not isinstance(raw, str):
+        return None, "non_string"
+    if len(raw.encode("utf-8")) > OUTPUT_BYTES:
+        return None, "output_too_large"
     if (metadata or {}).get("finish_reason") == "length":
-        return None
+        return None, "truncated_output"
 
     def unique(pairs):
         result = {}
@@ -335,42 +360,57 @@ def parse_output(
     try:
         value = json.loads(raw, object_pairs_hook=unique)
     except (ValueError, TypeError):
-        return None
+        has_object = raw.find("{") >= 0 and raw.rfind("}") > raw.find("{")
+        return None, "malformed_json" if has_object else "missing_json_object"
     schema = output_schema(annotation=annotation)
     if not isinstance(value, dict) or set(value) != set(schema["required"]):
-        return None
+        return None, "missing_section_keys"
     overview = "overview" if annotation else "overview_add"
+    shape = "invalid_section_shape"
     if not isinstance(value[overview], str) or len(value[overview]) > ITEM_CHARS:
-        return None
+        return None, shape
     for key in _LIST_KEYS:
         items = value[key]
         if not isinstance(items, list) or len(items) > ITEMS_PER_SECTION:
-            return None
+            return None, shape
         if any(not isinstance(item, str) or len(item) > ITEM_CHARS for item in items):
-            return None
+            return None, shape
     if speaker_ids is not None:
-        text_values = [value[overview]] + [
-            item for key in _LIST_KEYS for item in value[key]
-        ]
-        for index, text in enumerate(text_values):
-            canonical = _canonicalize_pass_a_text(
-                text,
-                speaker_ids,
-                speaker_names or {},
-            )
-            if canonical is None:
-                return None
-            if canonical != text:
-                if index == 0:
-                    value[overview] = canonical
-                else:
-                    offset = index - 1
-                    for key in _LIST_KEYS:
-                        if offset < len(value[key]):
-                            value[key][offset] = canonical
-                            break
-                        offset -= len(value[key])
-    return value
+        value[overview] = _canonical_or_none(
+            value[overview], speaker_ids, speaker_names
+        )
+        for key in _LIST_KEYS:
+            value[key] = [
+                _canonical_or_none(item, speaker_ids, speaker_names)
+                for item in value[key]
+            ]
+        if value[overview] is None or any(
+            item is None for key in _LIST_KEYS for item in value[key]
+        ):
+            return None, "invalid_speaker_label"
+    return value, None
+
+
+def _canonical_or_none(text: str, speaker_ids: set[str], speaker_names):
+    return _canonicalize_pass_a_text(text, speaker_ids, speaker_names or {})
+
+
+def parse_output(
+    raw: object,
+    *,
+    annotation: bool = False,
+    metadata=None,
+    speaker_ids: set[str] | None = None,
+    speaker_names: Mapping[str, str] | None = None,
+) -> dict | None:
+    """Independently validate exact JSON, duplicate keys, caps and truncation."""
+    return diagnose_output(
+        raw,
+        annotation=annotation,
+        metadata=metadata,
+        speaker_ids=speaker_ids,
+        speaker_names=speaker_names,
+    )[0]
 
 
 def clip_bytes(text: str, limit: int) -> str:
@@ -555,6 +595,45 @@ class LiveSummaryRequestMixin:
         )
         self._content_failures = 0
         self._failure_anchor = None
+        self._last_rejection, self._rejection_streak = None, 0
+
+    def _log_rejection(self, pass_name, raw, child, category: str) -> None:
+        """Log the true rejection category and size, never generated content."""
+        metadata = getattr(child, "last_completion_metadata", None) or {}
+        log.warning(
+            "Live summary pass %s invalid output: category=%s output_length=%s "
+            "finish_reason=%s",
+            pass_name,
+            category,
+            len(raw) if isinstance(raw, str) else 0,
+            metadata.get("finish_reason"),
+        )
+
+    def _record_rejection(self, anchor, category: str, selected) -> None:
+        """Shrink and quarantine only for batch-dependent rejections.
+
+        A validation rejection that repeats across shrink levels cannot be cured by
+        a smaller batch, so it stops shrinking, raises a typed warning and keeps
+        every transcript line pending with an escalating backoff.
+        """
+        self._warnings.add("invalid_output")
+        self._failure_anchor = anchor
+        systematic = category in SYSTEMATIC_REJECTIONS
+        if systematic and self._last_rejection == category:
+            self._rejection_streak += 1
+            self._warnings.add(WARNING_VALIDATION_REJECTED)
+            delay = min(
+                MAX_SYSTEMATIC_BACKOFF_SECONDS,
+                BACKOFF_SECONDS * 2 ** min(self._rejection_streak, 6),
+            )
+        else:
+            self._rejection_streak = 0
+            self._content_failures += 1
+            delay = BACKOFF_SECONDS * self._content_failures
+        self._last_rejection = category
+        self._next_allowed = max(self._next_allowed, self._clock() + delay)
+        if self._content_failures >= MAX_CONTENT_ATTEMPTS and not systematic:
+            self._quarantine(selected)
 
     def _run_pass_a(self, generation, state, lines) -> bool:
         from scarecrow.live_summary_annotations import (
@@ -563,6 +642,7 @@ class LiveSummaryRequestMixin:
         )
         from scarecrow.live_summary_sections import (
             PASS_A_SYSTEM,
+            PASS_A_SYSTEM_UNATTRIBUTED,
             _build_pass_a_prompt,
             append_new_items,
         )
@@ -572,6 +652,7 @@ class LiveSummaryRequestMixin:
             if self._failure_anchor is not None and anchor != self._failure_anchor:
                 self._content_failures = 0
                 self._failure_anchor = None
+                self._last_rejection, self._rejection_streak = None, 0
             selected = select_batch(lines, self._content_failures)
             if not selected:
                 self._quarantine(lines[:1])
@@ -592,7 +673,7 @@ class LiveSummaryRequestMixin:
         # This context is only a finite read-only dedupe hint, never the history.
         context = {"overview": recent_context(state), **{key: [] for key in _LIST_KEYS}}
         request = Request(
-            PASS_A_SYSTEM,
+            PASS_A_SYSTEM if speaker_names else PASS_A_SYSTEM_UNATTRIBUTED,
             _build_pass_a_prompt(
                 context,
                 selected,
@@ -603,7 +684,7 @@ class LiveSummaryRequestMixin:
             output_schema(),
         )
         raw, outcome, child = self._exchange(request, generation)
-        parsed = parse_output(
+        parsed, category = diagnose_output(
             raw,
             metadata=getattr(child, "last_completion_metadata", {}),
             speaker_ids=set(speaker_names),
@@ -619,16 +700,8 @@ class LiveSummaryRequestMixin:
                 self._warnings.add("invalid_output")
                 return False
             if parsed is None:
-                self._warnings.add("invalid_output")
-                self._failure_anchor = anchor
-                self._content_failures += 1
-                self._next_allowed = max(
-                    self._next_allowed,
-                    self._clock() + BACKOFF_SECONDS * self._content_failures,
-                )
-                self._log_invalid_output("A", raw, child, append=True)
-                if self._content_failures >= MAX_CONTENT_ATTEMPTS:
-                    self._quarantine(selected)
+                self._log_rejection("A", raw, child, category or "unknown")
+                self._record_rejection(anchor, category or "unknown", selected)
                 return False
             current = {line.entry_id: line for line in self._pending_lines}
             if any(current.get(line.entry_id) != line for line in selected):
@@ -655,7 +728,9 @@ class LiveSummaryRequestMixin:
             had_history = self._stored_state is not None
             self._content_failures = 0
             self._failure_anchor = None
+            self._last_rejection, self._rejection_streak = None, 0
             self._warnings.discard("invalid_output")
+            self._warnings.discard(WARNING_VALIDATION_REJECTED)
             stored, _ = append_new_items(
                 self._stored_state, parsed, selected[0].elapsed
             )

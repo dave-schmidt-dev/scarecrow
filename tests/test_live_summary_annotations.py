@@ -5,6 +5,7 @@ import re
 from copy import deepcopy
 
 from scarecrow.live_speaker_labels import append_op
+from scarecrow.live_summary_annotations import compose
 from scarecrow.live_summary_context import (
     CONTEXT_REBASE_INPUT_BYTES,
     fit_context_rebase_chunks,
@@ -654,3 +655,21 @@ def test_long_overview_rebase_covers_all_segments_and_preserves_live_suffix(tmp_
         float(index) for index in range(12)
     ]
     assert events[-1]["sections"]["overview"].startswith("AP, Matt:")
+
+
+def test_compose_does_not_repeat_an_echoed_overview_sentence():
+    stored = {"overview": "Kickoff with the team.  Budget was approved."}
+    echo = {
+        "n": {
+            "sections": {
+                "overview": "kickoff with the team. budget   was approved. "
+                "A new vendor was added.",
+            }
+        }
+    }
+    assert compose(stored, echo)["overview"] == (
+        "Kickoff with the team.  Budget was approved. A new vendor was added."
+    )
+    again = {"m": {"sections": {"overview": "Budget was approved."}}}
+    assert compose(stored, again)["overview"] == stored["overview"]
+    assert compose({"overview": ""}, again)["overview"] == "Budget was approved."

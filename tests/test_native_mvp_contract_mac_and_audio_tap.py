@@ -272,7 +272,7 @@ def test_mac_transcript_preserves_time_and_original_entries_in_speaker_blocks() 
         "captureTimelineItems(turns: turns, annotations: model.savedAnnotations)"
         in transcript
     )
-    assert "Text(ScarecrowLiveSummary.formatElapsed(block.first.elapsed ?? 0))" in mac
+    assert "Text(ScarecrowSpeakerTurnRow.elapsedLabel(block.first.elapsed))" in mac
     assert "ForEach(block.turns) { turn in" in mac
     assert "ScarecrowSpeakerTurnRow(" in mac
     assert 'Text("MIC")' not in transcript

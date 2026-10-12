@@ -8,6 +8,7 @@ document awaiter recognises.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -17,6 +18,7 @@ from pathlib import Path
 
 import psutil
 
+from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.native_bridge import (
     BRIDGE_PROTOCOL,
     BRIDGE_VERSION,
@@ -61,14 +63,19 @@ def _live_session(root: Path) -> Path:
     return session_dir
 
 
-def _send(client: socket.socket, request_id: str, payload: dict) -> dict:
+def _send(
+    client: socket.socket,
+    request_id: str,
+    payload: dict,
+    command: str = "live_speaker_op",
+) -> dict:
     client.sendall(
         encode_frame(
             {
                 "protocol": BRIDGE_PROTOCOL,
                 "version": BRIDGE_VERSION,
                 "type": "command",
-                "command": "live_speaker_op",
+                "command": command,
                 "request_id": request_id,
                 "payload": payload,
             }
@@ -141,3 +148,90 @@ def test_label_frame_over_bridge_appends_journal_op_and_replies(tmp_path: Path) 
         ("label", "ls:mic", "Alice")
     ]
     assert journal[0]["op_id"] == reply["payload"]["op_id"]
+
+
+@contextlib.contextmanager
+def _bridge_client(tmp_path: Path):
+    """Serve a live-session runtime over a real bridge socket; yield the pieces."""
+    session_dir = _live_session(tmp_path)
+    runtime = RuntimeCoordinator(
+        capture=_LiveCapture(str(session_dir)), recordings_root=tmp_path
+    )
+    runtime._state = RuntimeState.RECORDING
+    path = Path("/tmp") / f"scarecrow-test-{time.time_ns()}.sock"
+    server = NativeBridgeServer(
+        path, runtime=runtime, handshake_timeout=1.0, idle_timeout=2.0
+    )
+    server.start()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(2.0)
+    client.connect(str(path))
+    try:
+        client.sendall(
+            encode_frame(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "versions": [BRIDGE_VERSION],
+                    "type": "hello",
+                }
+            )
+        )
+        assert recv_frame(client)["type"] == "hello_ack"
+        yield runtime, client
+    finally:
+        client.close()
+        server.close()
+        thread.join(timeout=1.0)
+        path.unlink(missing_ok=True)
+
+
+def test_read_only_snapshots_are_served_while_command_lease_is_busy(
+    tmp_path: Path,
+) -> None:
+    """Both snapshot requests sent at recording start must succeed.
+
+    The Mac sends ``live_speaker_op`` (snapshot) and ``live_summary_snapshot``
+    in one tick; neither may lose a race for the single COMMAND lease.
+    """
+    release = threading.Event()
+    with _bridge_client(tmp_path) as (runtime, client):
+        handle = runtime.lifecycle.dispatch_operation(
+            OperationKind.COMMAND, lambda _token: release.wait(5.0)
+        )
+        try:
+            assert runtime.lifecycle.active is not None
+            snap = _send(client, "snap-1", {"op": "snapshot"})
+            summary = _send(client, "sum-1", {}, command="live_summary_snapshot")
+        finally:
+            release.set()
+            handle.wait(timeout=2.0)
+
+    assert snap["command"] == "live_speaker_op"
+    assert snap["ok"] is True, snap
+    assert summary["command"] == "live_summary_snapshot"
+    assert summary["ok"] is True, summary
+
+
+def test_busy_rejection_reply_carries_the_wire_command_name(tmp_path: Path) -> None:
+    """A lease rejection names the command the peer sent, not the op kind."""
+    release = threading.Event()
+    with _bridge_client(tmp_path) as (runtime, client):
+        handle = runtime.lifecycle.dispatch_operation(
+            OperationKind.COMMAND, lambda _token: release.wait(5.0)
+        )
+        try:
+            reply = _send(
+                client,
+                "label-1",
+                {"op": "label", "speaker_id": "ls:mic", "name": "Alice"},
+            )
+        finally:
+            release.set()
+            handle.wait(timeout=2.0)
+
+    assert reply["ok"] is False
+    assert reply["error_code"] == "busy"
+    assert reply["command"] == "live_speaker_op"
+    assert reply["request_id"] == "label-1"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sys
 from collections.abc import Callable
@@ -14,7 +15,15 @@ from scarecrow import config
 from scarecrow.annotations import project_annotations
 from scarecrow.pipeline import NativePipelineIncompleteError
 
+log = logging.getLogger(__name__)
+
 TASK_REVIEW_FILENAME = "task_review.json"
+_TASK_TAG_RE = re.compile(r"\s*\[TASK\]\s*$", re.IGNORECASE)
+
+
+def _strip_task_tag(text: str) -> str:
+    """Drop a trailing literal ``[TASK]`` tag the capture layer may leave behind."""
+    return _TASK_TAG_RE.sub("", text).strip()
 
 
 def task_review_path(session_dir: Path) -> Path:
@@ -123,13 +132,54 @@ def rewrite_summary_action_items(summary_path: Path, tasks: list[str]) -> None:
     summary_path.write_text(summary_text, encoding="utf-8")
 
 
+def _apply_replace_note(
+    candidates: list[dict[str, Any]],
+    note: str,
+    *,
+    refine: Callable[..., list[dict[str, Any]]],
+    warn: Callable[[str], None],
+) -> list[str]:
+    """Apply a free-form correction note to *candidates* through the LLM refiner.
+
+    The note is free text, not a task list.  Any refinement failure keeps the
+    original candidates and warns, so a correction never drops tasks silently.
+    """
+    feedback = [line.strip() for line in note.splitlines() if line.strip()]
+    if not feedback:
+        raise NativePipelineIncompleteError("task replacement requires text")
+    original = [str(item["text"]) for item in candidates]
+    try:
+        refined = refine(
+            candidates, feedback, print_fn=lambda *a, **k: log.debug("task refine")
+        )
+    except Exception as exc:
+        warn(
+            f"Task corrections could not be applied ({type(exc).__name__}); "
+            f"kept the original {len(original)} task(s)."
+        )
+        return original
+    tasks = [_strip_task_tag(str(item["text"])) for item in refined]
+    tasks = [task for task in tasks if task]
+    if original and not tasks:
+        warn(f"Task corrections removed all {len(original)} task(s).")
+    return tasks
+
+
 def review_tasks_with_decision(
     session_dir: Path,
     summary_path: Path,
     *,
     request_decision,
+    refine: Callable[..., list[dict[str, Any]]] | None = None,
+    warn: Callable[[str], None] | None = None,
 ) -> bool:
-    """Review tasks through the typed bridge decision surface."""
+    """Review tasks through the typed bridge decision surface.
+
+    A ``replace`` decision carries free-form corrections in its note; they are
+    applied by the same LLM refiner the terminal review uses (*refine*), never
+    taken verbatim as the new task list.  Refinement failure keeps the original
+    candidates and reports through *warn* (default: the module logger).
+    """
     candidates = collect_task_candidates(session_dir, summary_path)
     result = request_decision(
         "task",
@@ -143,21 +193,27 @@ def review_tasks_with_decision(
     if not result.accepted:
         raise NativePipelineIncompleteError("task review was not accepted")
     value = result.value
+    tasks: list[str] | None = None
     if isinstance(value, dict):
         raw_tasks = value.get("tasks")
     elif isinstance(value, list):
         raw_tasks = value
     elif str(value).casefold() == "replace":
-        raw_tasks = result.note.splitlines() if result.note else []
-        if not any(str(item).strip() for item in raw_tasks):
-            raise NativePipelineIncompleteError("task replacement requires text")
+        raw_tasks = None
+        tasks = _apply_replace_note(
+            candidates,
+            result.note or "",
+            refine=refine or _refine_tasks_with_feedback,
+            warn=warn or log.warning,
+        )
     else:
         raw_tasks = None
-    tasks = (
-        [str(item).strip() for item in raw_tasks if str(item).strip()]
-        if isinstance(raw_tasks, list)
-        else [str(item["text"]) for item in candidates]
-    )
+    if tasks is None:
+        tasks = (
+            [str(item).strip() for item in raw_tasks if str(item).strip()]
+            if isinstance(raw_tasks, list)
+            else [str(item["text"]) for item in candidates]
+        )
     rewrite_summary_action_items(summary_path, tasks)
     save_task_review(
         session_dir,
@@ -265,6 +321,9 @@ def _refine_tasks_with_feedback(
                 "sources": ["reviewed"],
             }
         )
+
+    if not revised:
+        raise ValueError("refinement output contained no task lines")
 
     deduped: dict[str, dict[str, Any]] = {}
     for item in revised:
@@ -415,7 +474,7 @@ def _extract_action_item_details(summary_md: Path) -> list[dict[str, str]]:
             stripped = line.strip()
             if not stripped.startswith("- ["):
                 continue
-            item_text = re.sub(r"^- \[[ xX]\]\s*", "", stripped).strip()
+            item_text = _strip_task_tag(re.sub(r"^- \[[ xX]\]\s*", "", stripped))
             items.append(
                 {
                     "text": item_text,
@@ -451,7 +510,7 @@ def _extract_explicit_task_notes(session_dir: Path) -> list[dict[str, str]]:
             continue
         if event.get("tag", "").upper() != "TASK":
             continue
-        text = event.get("text", "").strip()
+        text = _strip_task_tag(event.get("text", ""))
         if not text:
             continue
         items.append({"text": text, "normalized": _normalize_action_item(text)})

@@ -209,6 +209,40 @@ def test_slow_capture_submit_logs_bounded_timing_metadata(caplog) -> None:
     assert "window_elapsed=2" in caplog.text
     assert "live_elapsed=12" in caplog.text
     assert "audio_seconds=" in caplog.text
+    # Net of the window's own 1000-sample (0.0625 s) length: 12.0 - 0.0625.
+    assert "capture_to_submit=11.938s" in caplog.text
+
+
+def test_capture_to_submit_excludes_the_windows_own_audio_length(caplog) -> None:
+    """A 5 s window submitted promptly after its capture is not slow buffering."""
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    rate = coordinator._impl._sample_rate()
+    window = np.full(5 * rate, 0.1, dtype=np.float32)
+    clock = iter((10.0, 10.2))
+    coordinator._impl._monotonic = lambda: next(clock)
+    coordinator._impl._note_live_elapsed(15)
+
+    with caplog.at_level("WARNING", logger="scarecrow.batch_jobs"):
+        # Window stamped 5 s behind live: raw delay is 5.2 s, net is 0.2 s.
+        coordinator._impl._observe_submission("mic", window, 10)
+
+    assert "Slow capture buffering before STT submit" not in caplog.text
+
+
+def test_capture_to_submit_still_warns_on_real_buffering_delay(caplog) -> None:
+    bindings, *_ = _bindings()
+    coordinator = BatchCoordinator(bindings)
+    rate = coordinator._impl._sample_rate()
+    window = np.full(5 * rate, 0.1, dtype=np.float32)
+    clock = iter((10.0, 11.5))
+    coordinator._impl._monotonic = lambda: next(clock)
+    coordinator._impl._note_live_elapsed(15)
+
+    with caplog.at_level("WARNING", logger="scarecrow.batch_jobs"):
+        coordinator._impl._observe_submission("mic", window, 10)
+
+    assert "capture_to_submit=1.500s" in caplog.text
 
 
 def test_fast_capture_submit_does_not_warn(caplog) -> None:

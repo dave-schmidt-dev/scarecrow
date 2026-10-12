@@ -157,9 +157,10 @@ def test_ordinary_refresh_sends_only_new_stamped_lines(tmp_path: Path) -> None:
         append_event(directory, line("LATER " + words(75), 95.0))
         wait_for(lambda: len(events) == 2)
         prompts = pass_a_prompts(child)
-        assert "[0:12] [S:ls:mic] EARLY" in prompts[0]
+        assert "[0:12] EARLY" in prompts[0]  # no mapped speaker, so no marker
         assert "EARLY" not in prompts[1]  # earlier lines are not resent
-        assert "[1:35] [S:ls:mic] LATER" in prompts[1]
+        assert "[1:35] LATER" in prompts[1]
+        assert "[S:" not in prompts[1]
         assert "- [0:12] FIRST_POINT" in prompts[1]  # read-only summary
         document = sidecar(directory)
         assert document["schema"] == 2

@@ -154,14 +154,19 @@ class _BatchCoordinatorCore(
         """Notify the optional observer without changing job admission."""
         submitted_at = self._monotonic()
         live_elapsed = self._live_elapsed
+        audio_seconds = len(audio) / max(1, self._sample_rate())
         capture_to_submit = 0.0
         if self._poll_started_at is not None and live_elapsed is not None:
+            # Wall time from the window's capture stamp to submission includes
+            # the window's own audio length (the audio cannot be submitted
+            # before it has all been recorded). Subtract it so the metric is
+            # the buffering delay beyond that, which is what the warning means.
             capture_to_submit = max(
                 0.0,
                 submitted_at
-                - (self._poll_started_at - max(0.0, float(live_elapsed - elapsed))),
+                - (self._poll_started_at - max(0.0, float(live_elapsed - elapsed)))
+                - audio_seconds,
             )
-        audio_seconds = len(audio) / max(1, self._sample_rate())
         if capture_to_submit >= _SLOW_CAPTURE_SUBMIT:
             log.warning(
                 "Slow capture buffering before STT submit: source=%s "

@@ -28,6 +28,14 @@ from .writer import _SocketWriter
 _UNBOUND_WRITER = object()
 
 
+def _wire_identity(frame: Mapping[str, object]) -> tuple[str, str]:
+    """Return the ``(command, request_id)`` a peer used, for reply correlation."""
+    raw = frame.get("command", frame.get("name", ""))
+    command = raw.strip()[:64] if isinstance(raw, str) else ""
+    request_id = frame.get("request_id", frame.get("id", ""))
+    return command, str(request_id) if request_id not in (None, "") else ""
+
+
 class ConnectionMixin:
     """
     NativeBridgeServer's per-connection serve loop, frame dispatch, and event fan-out.
@@ -222,11 +230,12 @@ class ConnectionMixin:
             if command in VOICE_CLIP_COMMANDS:
                 with self._shutdown_condition:
                     writer = self._writer
+                wire = _wire_identity(frame)
                 self.runtime.dispatch_operation(
                     frame,
                     voice_clip_owner=voice_clip_owner,
                     on_complete=lambda outcome: self._send_operation_outcome(
-                        outcome, writer
+                        outcome, writer, wire=wire
                     ),
                 )
                 return True
@@ -239,10 +248,11 @@ class ConnectionMixin:
                 # after this connection has been replaced.
                 with self._shutdown_condition:
                     writer = self._writer
+                wire = _wire_identity(frame)
                 dispatch_operation(
                     frame,
                     on_complete=lambda outcome: self._complete_command_operation(
-                        outcome, writer
+                        outcome, writer, wire=wire
                     ),
                 )
             else:
@@ -309,11 +319,21 @@ class ConnectionMixin:
             }
         )
 
-    def _send_operation_outcome(self, outcome, writer=_UNBOUND_WRITER) -> None:
+    def _send_operation_outcome(
+        self,
+        outcome,
+        writer=_UNBOUND_WRITER,
+        *,
+        wire: tuple[str, str] | None = None,
+    ) -> None:
         """Publish to the captured writer; retain legacy direct-callback support.
 
         Explicit None stays unbound and cannot route a late result to a newly
         connected writer. Bridge admissions always pass their captured writer.
+        ``wire`` is the request's ``(command, request_id)`` as the peer sent
+        it: an admission rejection (for example a busy lease) carries no
+        response, and the peer matches the reply on the wire command name, not
+        on the internal operation kind.
         """
         if writer is _UNBOUND_WRITER:
             with self._shutdown_condition:
@@ -337,14 +357,15 @@ class ConnectionMixin:
                 self._stop.set()
             return
         cmd = getattr(getattr(outcome, "kind", None), "value", "")
+        wire_command, wire_request_id = wire or ("", "")
         self._send_to_writer(
             writer,
             {
                 "protocol": BRIDGE_PROTOCOL,
                 "version": self._version or BRIDGE_VERSION,
                 "type": "response",
-                "request_id": getattr(outcome, "operation_id", ""),
-                "command": cmd,
+                "request_id": wire_request_id or getattr(outcome, "operation_id", ""),
+                "command": wire_command or cmd,
                 "ok": False,
                 "state": self.runtime.state.value,
                 "payload": {},
@@ -360,14 +381,18 @@ class ConnectionMixin:
                 ),
                 "error": getattr(outcome, "error", None) or "operation failed",
             },
-            is_archive=cmd in archive_names,
+            is_archive=(wire_command or cmd) in archive_names,
         )
 
     def _complete_command_operation(
-        self, outcome, writer: _SocketWriter | None
+        self,
+        outcome,
+        writer: _SocketWriter | None,
+        *,
+        wire: tuple[str, str] | None = None,
     ) -> None:
         """Reply on the admitted connection, then replay its selected decisions."""
-        self._send_operation_outcome(outcome, writer)
+        self._send_operation_outcome(outcome, writer, wire=wire)
         response = getattr(outcome, "response", None)
         payload = getattr(response, "payload", None)
         if (

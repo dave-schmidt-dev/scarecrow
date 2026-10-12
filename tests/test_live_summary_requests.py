@@ -15,12 +15,18 @@ from scarecrow.live_summary_requests import (
     MAX_TRANSPORT_ATTEMPTS,
     bounded_seed,
     context_rebase_schema,
+    diagnose_output,
     output_schema,
     parse_context_rebase_output,
     parse_output,
     select_batch,
 )
-from scarecrow.live_summary_sections import _Line
+from scarecrow.live_summary_sections import (
+    PASS_A_SYSTEM,
+    PASS_A_SYSTEM_UNATTRIBUTED,
+    _build_pass_a_prompt,
+    _Line,
+)
 from tests.test_live_summary import FakeChild, batch, sections
 from tests.test_live_summary_activity import bound
 
@@ -209,13 +215,11 @@ def test_context_rebase_schema_and_parser_keep_identity_contract():
         )
         is None
     )
-    assert (
-        parse_output(
-            json.dumps(batch("[S:ls:unknown] Unsupported speaker.")),
-            speaker_ids={"ls:mic"},
-        )
-        is None
-    )
+    # An unmapped marker cannot render, so it is stripped and the text kept.
+    assert parse_output(
+        json.dumps(batch("[S:ls:unknown] Unsupported speaker.")),
+        speaker_ids={"ls:mic"},
+    ) == batch("Unsupported speaker.")
     ordinary_name = batch("AP discusses the event.")
     assert (
         parse_output(
@@ -256,14 +260,11 @@ def test_pass_a_parser_checks_names_after_removing_known_markers(speaker_id, nam
     ) == batch(f"[S:{speaker_id}]: discussed the event.")
 
     unknown_marker = batch("[S:ls:unknown] discusses the event.")
-    assert (
-        parse_output(
-            json.dumps(unknown_marker),
-            speaker_ids=speaker_ids,
-            speaker_names=speaker_names,
-        )
-        is None
-    )
+    assert parse_output(
+        json.dumps(unknown_marker),
+        speaker_ids=speaker_ids,
+        speaker_names=speaker_names,
+    ) == batch("discusses the event.")
 
 
 @pytest.mark.parametrize("word", ["Will", "May", "Mark"])
@@ -459,3 +460,146 @@ def test_human_edit_resets_poison_attempts_for_replaced_pending_content(tmp_path
     assert scheduler._content_failures == 1
     assert scheduler._summary_gaps == []
     assert not child.closed
+
+
+def test_empty_speaker_map_accepts_markers_and_strips_them():
+    value = {
+        **batch("[S:ls:1] opened [S:ls:2] the call"),
+        "key_points": ["[S:ls:1]: Ship Friday.", "[S:ls:2] Budget agreed [S:ls:3]"],
+        "decisions": ["[S:ls:9]"],
+    }
+    parsed = parse_output(json.dumps(value), speaker_ids=set(), speaker_names={})
+    assert parsed["overview_add"] == "opened the call"
+    assert parsed["key_points"] == ["Ship Friday.", "Budget agreed"]
+    assert parsed["decisions"] == [""]
+    assert parse_output(json.dumps(batch("[S:ls:1] kept")), speaker_ids=set()) == batch(
+        "kept"
+    )
+
+
+def test_mapped_marker_survives_while_unmapped_marker_is_stripped():
+    names = {"ls:1": "Alice"}
+    value = batch("")
+    value["key_points"] = ["[S:ls:1] Ship Friday.", "[S:ls:7] [S:ls:1] Ship Monday."]
+    parsed = parse_output(
+        json.dumps(value), speaker_ids=set(names), speaker_names=names
+    )
+    assert parsed["key_points"] == ["[S:ls:1] Ship Friday.", "[S:ls:1] Ship Monday."]
+
+
+def test_diagnose_output_reports_the_true_rejection_category():
+    ok = json.dumps(batch(""))
+    assert diagnose_output(None) == (None, "non_string")
+    assert diagnose_output("no json here")[1] == "missing_json_object"
+    assert diagnose_output("{broken}")[1] == "malformed_json"
+    assert diagnose_output(json.dumps({"a": 1}))[1] == "missing_section_keys"
+    assert diagnose_output(ok, metadata={"finish_reason": "length"})[1] == (
+        "truncated_output"
+    )
+    long = json.dumps({**batch(""), "key_points": ["x" * 241]})
+    assert diagnose_output(long)[1] == "invalid_section_shape"
+    labelled = json.dumps(batch("Speaker 1: said something"))
+    assert diagnose_output(labelled, speaker_ids=set()) == (
+        None,
+        "invalid_speaker_label",
+    )
+    assert diagnose_output(ok, speaker_ids=set())[1] is None
+
+
+def test_pass_a_prompt_renders_markers_only_for_mapped_speakers():
+    lines = [_Line("a", "mic", "hello there", 1), _Line("b", "sys", "reply", 2)]
+    speakers = {"a": "ls:1", "b": "ls:2"}
+    unmapped = _build_pass_a_prompt(None, lines, speakers, {})
+    assert "[S:" not in unmapped and "speaker ID/name map" not in unmapped
+    mapped = _build_pass_a_prompt(None, lines, speakers, {"ls:1": "Alice"})
+    assert "[S:ls:1] hello there" in mapped
+    assert "[S:ls:2]" not in mapped and "reply" in mapped
+    assert "[S:id]" in PASS_A_SYSTEM
+    assert "[S:id]" not in PASS_A_SYSTEM_UNATTRIBUTED
+    assert "never write [S:...] markers" in PASS_A_SYSTEM_UNATTRIBUTED
+
+
+def test_systematic_rejection_stops_shrinking_and_quarantines_nothing(tmp_path):
+    # Valid JSON that fails validation (a bare speaker label) with no speaker map.
+    bad = json.dumps(batch("Speaker 1: said something"))
+    child = FakeChild([bad] * 12)
+    scheduler, clock, _, _, events = bound(tmp_path, child)
+    scheduler._pending_lines = [
+        _Line(f"line_{n}", "mic", "word " * 60, n) for n in range(10)
+    ]
+    scheduler._entries = [
+        (line.entry_id, line.source) for line in scheduler._pending_lines
+    ]
+    lengths = []
+    for _ in range(8):
+        scheduler._refresh_once(scheduler._generation)
+        lengths.append(len(child.prompts[-1][1]))
+        clock.advance(60)
+    assert lengths[0] > lengths[1] == lengths[-1]
+    assert scheduler._content_failures == 1
+    assert scheduler._summary_gaps == []
+    assert len(scheduler._pending_lines) == 10
+    assert {"invalid_output", "summary_validation_rejected"} <= set(
+        events[-1]["warnings"]
+    )
+    assert "summary_gap" not in events[-1]["warnings"]
+    child.responses = [json.dumps(batch("Recovered"))]
+    scheduler._refresh_once(scheduler._generation)
+    assert scheduler._stored_state["overview"] == "Recovered"
+    assert "summary_validation_rejected" not in scheduler._warnings
+    assert scheduler._rejection_streak == 0 and scheduler._last_rejection is None
+
+
+def test_unmapped_marker_output_is_accepted_end_to_end(tmp_path):
+    marked = batch("[S:ls:mic] opened the call")
+    marked["key_points"] = ["[S:ls:mic] Ship Friday."]
+    child = FakeChild([json.dumps(marked)])
+    scheduler, _, _, _, _ = bound(tmp_path, child)
+    scheduler._pending_lines = [_Line("line_0", "mic", "new words", 4)]
+    scheduler._entries = [("line_0", "mic")]
+    scheduler._refresh_once(scheduler._generation)
+    assert scheduler._stored_state["overview"] == "opened the call"
+    assert scheduler._stored_state["key_points"][0]["text"] == "Ship Friday."
+    assert child.prompts[0][0] == PASS_A_SYSTEM_UNATTRIBUTED
+    assert "invalid_output" not in scheduler._warnings
+
+
+def _detect(speaker_id, name=None, **extra):
+    op = {"op": "detect", "entry_id": "line_0", "speaker_id": speaker_id}
+    op.update(confidence=1.0, **extra)
+    if name:
+        op["name"] = name
+    return op
+
+
+def test_name_index_admits_only_high_tier_automatic_and_human_names(tmp_path):
+    scheduler, _, _, _, _ = bound(tmp_path)
+    scheduler._entries = [("line_0", "mic"), ("line_1", "sys"), ("line_2", "sys")]
+    scheduler._speaker_ops = [
+        _detect("ls:1", "Alice"),  # high-tier library name
+        {**_detect("ls:2", "Provisional"), "provisional": True},
+        {**_detect("ls:3"), "entry_id": "line_1"},  # low tier: never named
+        {**_detect("ls:4", "Auto"), "entry_id": "line_2"},
+        {"op": "label", "speaker_id": "ls:4", "name": "Human Label"},
+    ]
+    names, _ = scheduler._name_index()
+    assert names == {"ls:1": "Alice", "ls:4": "Human Label"}
+
+
+def test_automatic_library_speaker_appears_by_name(tmp_path):
+    marked = batch("")
+    marked["key_points"] = ["[S:ls:1] Ship Friday.", "[S:ls:mic] Stripped."]
+    child = FakeChild([json.dumps(marked)])
+    scheduler, _, _, _, events = bound(tmp_path, child)
+    scheduler._entries = [("line_0", "mic")]
+    scheduler._speaker_ops = [_detect("ls:1", "Alice")]
+    scheduler._pending_lines = [_Line("line_0", "mic", "new words", 4)]
+    scheduler._refresh_once(scheduler._generation)
+    system, prompt = child.prompts[0]
+    assert system == PASS_A_SYSTEM
+    assert "[S:ls:1] new words" in prompt and "Alice" in prompt
+    points = [item["text"] for item in scheduler._stored_state["key_points"]]
+    assert points == ["[S:ls:1] Ship Friday.", "Stripped."]
+    shown = json.dumps(events[-1])
+    assert "Alice Ship Friday." in shown and "[S:" not in shown
+    assert "invalid_output" not in scheduler._warnings

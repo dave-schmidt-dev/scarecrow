@@ -33,6 +33,9 @@ _MAX_RETRIES = 2  # total attempts = 3 (1 initial + 2 retries)
 _RETRY_DELAY = 0.5  # seconds between retries
 _SLOW_INFERENCE = 1.0
 _SLOW_RESULT_CALLBACK = 0.25
+# A mic window whose whole transcript is one token spoken in under this many
+# seconds is a click/breath/cough artifact, not speech. Needs word timings.
+_MIC_MIN_SINGLE_TOKEN_SECONDS = 0.15
 
 # Bounded STT deadlines (task 1.5 contract, reports/functionality-recovery-
 # contract.md §3.1). ``client.stt_pcm``'s own default is 600 s, which is ~3400x
@@ -305,6 +308,23 @@ class Transcriber:
         normalized = text.strip().strip(".,!?").strip().lower()
         return normalized in Transcriber._HALLUCINATION_BLACKLIST
 
+    @staticmethod
+    def _is_tiny_mic_token(
+        source: str, text: str, words: tuple[WordSpan, ...] | None
+    ) -> bool:
+        """True for a mic window that is one token shorter than 0.15 s.
+
+        Uses the word timings the STT result already carries, so it only
+        applies when they are present (``with_tokens=True``). System audio is
+        never gated, and a multi-word reply always passes.
+        """
+        if source != "mic" or not words or len(words) != 1:
+            return False
+        if len(text.split()) != 1:
+            return False
+        # Millisecond rounding keeps a nominal 0.150 s span out of float noise.
+        return round(words[0].end - words[0].start, 3) < _MIC_MIN_SINGLE_TOKEN_SECONDS
+
     def transcribe_batch(
         self,
         audio: np.ndarray,
@@ -401,6 +421,12 @@ class Transcriber:
                 self._consecutive_failures = 0
                 if text and self._is_hallucination(text):
                     log.debug("Filtered hallucinated STT result")
+                    return TranscriptionResult("")
+                if text and self._is_tiny_mic_token(source, text, words):
+                    log.debug(
+                        "Dropped tiny single-token mic window: duration=%.3fs",
+                        words[0].end - words[0].start,
+                    )
                     return TranscriptionResult("")
                 if not text:
                     words = None

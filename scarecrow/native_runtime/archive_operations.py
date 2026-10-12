@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from concurrent.futures import Future
 
+from scarecrow.capture_executor import RuntimeCommandError
 from scarecrow.capture_lifecycle import (
     OperationHandle,
     OperationKind,
@@ -12,15 +13,54 @@ from scarecrow.capture_lifecycle import (
     OperationState,
     OperationToken,
 )
-from scarecrow.runtime_protocol import RuntimeErrorCode, RuntimeResponse
+from scarecrow.runtime_protocol import CommandName, RuntimeErrorCode, RuntimeResponse
 
 from .primitives import log
+
+
+def is_read_only_snapshot(parsed) -> bool:
+    """Return True for snapshot reads that never mutate or need the capture lease.
+
+    ``live_summary_snapshot`` re-emits a persisted sidecar. ``live_speaker_op``
+    qualifies only for ``op == "snapshot"``: every other op appends to the
+    speaker journal and stays on the exclusive lifecycle lane.
+    """
+    if parsed.name is CommandName.LIVE_SUMMARY_SNAPSHOT:
+        return True
+    return (
+        parsed.name is CommandName.LIVE_SPEAKER_OP
+        and parsed.payload.get("op") == "snapshot"
+    )
+
+
+def _execute(runtime, parsed) -> RuntimeResponse:
+    """Run one off-lease command: an archive command or a read-only snapshot."""
+    if not is_read_only_snapshot(parsed):
+        return runtime.dispatch_archive_command(parsed)
+    try:
+        payload = runtime._dispatch_validated(parsed)
+    except RuntimeCommandError as exc:
+        return RuntimeResponse(
+            parsed.request_id,
+            False,
+            runtime.state,
+            error_code=exc.code,
+            error=str(exc),
+            command=parsed.name.value,
+        )
+    return RuntimeResponse(
+        parsed.request_id,
+        True,
+        runtime.state,
+        payload=payload,
+        command=parsed.name.value,
+    )
 
 
 def dispatch_archive_operation(
     runtime, parsed, requested_id, *, deadline=None, on_complete=None, inline=False
 ) -> OperationHandle:
-    """Admit archive work without acquiring or altering the capture lifecycle lane."""
+    """Admit archive or read-only snapshot work without the capture lifecycle lane."""
     now = time.monotonic()
     rel_deadline = deadline if deadline is not None else 30.0
     abs_deadline = now + rel_deadline
@@ -105,7 +145,7 @@ def dispatch_archive_operation(
                     error="archive deadline expired before execution",
                 )
             else:
-                response = runtime.dispatch_archive_command(parsed)
+                response = _execute(runtime, parsed)
             outcome = OperationOutcome(
                 operation_id=requested_id,
                 generation=0,

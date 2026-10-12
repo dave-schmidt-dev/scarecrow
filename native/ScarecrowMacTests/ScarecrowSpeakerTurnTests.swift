@@ -21,8 +21,40 @@ final class ScarecrowSpeakerTurnTests: XCTestCase {
         XCTAssertEqual(ScarecrowSpeakerBlock.group([first, turn("line_2", "changed", speaker: "s2")]).count, 2)
         XCTAssertEqual(ScarecrowSpeakerBlock.group([first, turn("line_2", "system", source: "sys")]).count, 2)
         let split = turn("line_2~1", "split", parent: "line_2")
-        XCTAssertEqual(ScarecrowSpeakerBlock.group([first, split, second]).count, 3)
+        XCTAssertEqual(ScarecrowSpeakerBlock.group([first, split, second]).count, 1,
+                       "Split pieces from the same speaker and source merge into the run")
+        XCTAssertEqual(ScarecrowSpeakerBlock.group([first, split, second])[0].turns.map(\.id),
+                       ["line_1", "line_2~1", "line_2"])
         XCTAssertEqual(ScarecrowSpeakerBlock.group([first, second]).count, 1, "Rejoin rebuilds the display run")
+    }
+
+    /// A continuing speaker's split pieces form one row; a different speaker or source still breaks it.
+    func testSplitPiecesOfContinuingSpeakerMergeIntoOneBlock() {
+        func piece(_ id: String, _ text: String, speaker: String = "s1", source: String = "mic",
+                   parent: String? = "line_1") -> ScarecrowSpeakerTurn {
+            .init(id: id, elapsed: 10, source: source, text: text, speakerID: speaker,
+                  speakerName: speaker, parentEntryID: parent)
+        }
+        let pieces = [piece("line_1~1", "One."), piece("line_1~2", "Two."), piece("line_1~3", "Three.")]
+        let blocks = ScarecrowSpeakerBlock.group(pieces)
+        XCTAssertEqual(blocks.count, 1)
+        XCTAssertEqual(blocks[0].text, "One. Two. Three.")
+        XCTAssertEqual(blocks[0].turns.map(\.parentEntryID), ["line_1", "line_1", "line_1"],
+                       "Every split piece stays an editable original turn, so Rejoin is reachable")
+        XCTAssertEqual(ScarecrowSpeakerBlock.group([pieces[0], piece("line_1~2", "Two.", speaker: "s2"), pieces[2]]).count, 3)
+        XCTAssertEqual(ScarecrowSpeakerBlock.group([pieces[0], piece("line_1~2", "Two.", source: "sys")]).count, 2)
+        XCTAssertEqual(ScarecrowSpeakerBlock.group(pieces, breaksBefore: ["line_1~2"]).count, 2)
+    }
+
+    /// Turn and block rows share one elapsed label: MM:SS, H:MM:SS from one hour.
+    func testTurnAndBlockRowsShareElapsedLabel() {
+        XCTAssertEqual(ScarecrowSpeakerTurnRow.elapsedLabel(nil), "00:00")
+        XCTAssertEqual(ScarecrowSpeakerTurnRow.elapsedLabel(65), "01:05")
+        XCTAssertEqual(ScarecrowSpeakerTurnRow.elapsedLabel(3599), "59:59")
+        XCTAssertEqual(ScarecrowSpeakerTurnRow.elapsedLabel(3661), "1:01:01")
+        for value in [0.0, 5, 65, 3599, 3600, 3661, 36_000] {
+            XCTAssertEqual(ScarecrowSpeakerTurnRow.elapsedLabel(value), ScarecrowTranscriptBucket.elapsedLabel(value))
+        }
     }
 
     func testInterveningMirrorDividerBreaksDisplayBlock() {

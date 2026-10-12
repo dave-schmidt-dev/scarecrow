@@ -424,7 +424,7 @@ extension ScarecrowLocalRecorderViewModel {
         guard let request = pendingDecision, request.kind.caseInsensitiveCompare("task") == .orderedSame else { return }
         let replacement = decisionText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !replacement.isEmpty else {
-            errorMessage = "Enter replacement tasks before applying changes."
+            errorMessage = "Enter corrections before applying them."
             return
         }
         submitDecision(request, value: "replace", accepted: true, note: replacement)

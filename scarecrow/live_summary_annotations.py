@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from copy import deepcopy
 
@@ -67,6 +68,29 @@ def _context_revisions(current: Mapping[str, tuple[str, dict]]) -> dict:
     }
 
 
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+")
+
+
+def _sentence_key(sentence: str) -> str:
+    return " ".join(sentence.split()).casefold()
+
+
+def _append_overview(base: str, addition: str) -> str:
+    """Append only the sentences of ``addition`` that ``base`` does not contain.
+
+    Pass B can echo the transcript overview it was shown; sentences are compared
+    with whitespace and case normalized so the echo is not shown twice.
+    """
+    seen = {_sentence_key(part) for part in _SENTENCE_BREAK.split(base) if part.strip()}
+    fresh = []
+    for part in _SENTENCE_BREAK.split(addition.strip()):
+        key = _sentence_key(part)
+        if key and key not in seen:
+            seen.add(key)
+            fresh.append(part.strip())
+    return " ".join([base, *fresh]).strip()
+
+
 def compose(stored: Mapping | None, overlays: Mapping) -> dict:
     """Rebuild display from immutable transcript history plus independent notes."""
     result = {
@@ -79,7 +103,7 @@ def compose(stored: Mapping | None, overlays: Mapping) -> dict:
             continue
         overview = str(contribution.get("overview", ""))
         if overview:
-            result["overview"] = f"{result['overview']} {overview}".strip()
+            result["overview"] = _append_overview(result["overview"], overview)
         for key in _LIST_KEYS:
             result[key].extend(contribution.get(key, []) or [])
     return result

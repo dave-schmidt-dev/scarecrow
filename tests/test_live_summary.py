@@ -23,6 +23,7 @@ from scarecrow.live_speaker_detection import LiveSpeakerDetector
 from scarecrow.live_speaker_labels import append_op
 from scarecrow.live_summary import (
     PASS_A_SYSTEM,
+    PASS_A_SYSTEM_UNATTRIBUTED,
     PASS_B_SYSTEM,
     REFRESH_INTERVAL_SECONDS,
     SUSPEND_ABANDON_SECONDS,
@@ -244,7 +245,11 @@ def sidecar(directory: Path) -> dict:
 
 
 def pass_a_prompts(child: FakeChild) -> list[str]:
-    return [text for system, text in child.prompts if system == PASS_A_SYSTEM]
+    return [
+        text
+        for system, text in child.prompts
+        if system in (PASS_A_SYSTEM, PASS_A_SYSTEM_UNATTRIBUTED)
+    ]
 
 
 def rewrite_prompts(child: FakeChild) -> list[str]:

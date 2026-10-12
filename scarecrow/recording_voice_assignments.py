@@ -250,19 +250,21 @@ def corrected_origins(projection: dict) -> list[dict]:
 LIVE_PUBLICATION_MAX_ENTRIES = 1000
 
 
-def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:
-    """Classify folded live speakers per entry as human or library-detected.
+def live_entry_names(ops: list[dict], entries) -> dict[str, tuple[str, bool]]:
+    """Fold live journal ops into ``{entry_id: (name, automatic)}`` per entry.
 
-    Returns ``({entry_id: name}, detect_only_count)`` for human
-    speakers: labeled or merge targets with a real name, or the target of a
-    non-undone assign op. Unnamed "Speaker N" defaults are never returned.
+    ``automatic`` is True for names the live system matched from the speaker
+    library without any human label, merge or assign; False for human
+    speakers (labeled or merge targets with a real name, or the target of a
+    non-undone assign op). Unnamed "Speaker N" defaults, provisional
+    speakers, and split lines (parent and every ``~k`` sub-entry) are never
+    returned.
     """
+    from .live_speaker_changes import active_ops, canonicalizer
     from .live_speaker_labels import fold, speaker_entries
     from .live_speaker_split import sub_entry_ids
 
     state = fold(ops, speaker_entries(entries))
-    from .live_speaker_changes import active_ops, canonicalizer
-
     effective = active_ops(ops)
     canon = canonicalizer(effective)
     assigned = {
@@ -273,18 +275,28 @@ def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:
     excluded = set(state.splits)
     for parent, at_words in state.splits.items():
         excluded.update(sub_entry_ids(parent, at_words))
-    human, detect_only = {}, 0
+    names: dict[str, tuple[str, bool]] = {}
     for entry_id, speaker_id in state.assignments.items():
         if entry_id in excluded or "~" in entry_id:
             continue
         info = state.speakers.get(speaker_id)
         if info is None or info.get("default") or info.get("provisional"):
             continue
-        if info["human"] or speaker_id in assigned:
-            human[entry_id] = str(info["name"])
-        else:
-            detect_only += 1
-    return human, detect_only
+        human = bool(info["human"]) or speaker_id in assigned
+        names[entry_id] = (str(info["name"]), not human)
+    return names
+
+
+def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:
+    """Split :func:`live_entry_names` into human names and a detect-only count.
+
+    The voice metadata validator accepts only human provenance, so the
+    publication path writes ``{entry_id: name}`` for human speakers and merely
+    counts the library-detected ones.
+    """
+    names = live_entry_names(ops, entries)
+    human = {k: name for k, (name, auto) in names.items() if not auto}
+    return human, len(names) - len(human)
 
 
 def publish_live_speakers(store, recording_id: str, *, session_dir: Path):

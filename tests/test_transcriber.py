@@ -513,3 +513,79 @@ def test_transcribe_batch_with_tokens_drops_words_on_hallucination() -> None:
     assert result == ""
     assert result.words is None
     assert t.last_words is None
+
+
+def _tiny_token_transcriber(text: str, tokens: list[dict]):
+    t = Transcriber()
+    t._ready = True
+    t._model_manager = MagicMock()
+    results: dict[str, list] = {"mic": [], "sys": []}
+    t.bind(
+        TranscriberBindings(
+            on_batch_result=lambda text, _elapsed: results["mic"].append(text),
+            on_sys_batch_result=lambda text, _elapsed: results["sys"].append(text),
+        )
+    )
+    patcher = patch(
+        "scarecrow.transcriber.client.stt_pcm",
+        return_value={"text": text, "tokens": tokens},
+    )
+    return t, results, patcher
+
+
+def test_mic_single_token_under_150ms_is_dropped(caplog) -> None:
+    tokens = [{"start": 2.0, "end": 2.1, "text": " Okay"}]
+    t, results, patcher = _tiny_token_transcriber("Okay", tokens)
+
+    with patcher, caplog.at_level("DEBUG", logger="scarecrow.transcriber"):
+        result = t.transcribe_batch(
+            np.zeros(16000, dtype=np.float32), 0, source="mic", with_tokens=True
+        )
+
+    assert result == ""
+    assert result.words is None
+    assert results["mic"] == []
+    assert "duration=0.100s" in caplog.text
+    assert "Okay" not in caplog.text
+
+
+def test_mic_single_token_at_or_above_150ms_passes() -> None:
+    tokens = [{"start": 2.0, "end": 2.15, "text": " Okay"}]
+    t, results, patcher = _tiny_token_transcriber("Okay", tokens)
+
+    with patcher:
+        result = t.transcribe_batch(
+            np.zeros(16000, dtype=np.float32), 0, source="mic", with_tokens=True
+        )
+
+    assert result == "Okay"
+    assert results["mic"] == ["Okay"]
+
+
+def test_mic_multi_word_reply_with_short_words_passes() -> None:
+    tokens = [
+        {"start": 0.0, "end": 0.05, "text": " I"},
+        {"start": 0.05, "end": 0.1, "text": " see"},
+    ]
+    t, results, patcher = _tiny_token_transcriber("I see", tokens)
+
+    with patcher:
+        result = t.transcribe_batch(
+            np.zeros(16000, dtype=np.float32), 0, source="mic", with_tokens=True
+        )
+
+    assert result == "I see"
+    assert results["mic"] == ["I see"]
+
+
+def test_system_audio_single_short_token_is_not_gated() -> None:
+    tokens = [{"start": 2.0, "end": 2.1, "text": " Okay"}]
+    t, results, patcher = _tiny_token_transcriber("Okay", tokens)
+
+    with patcher:
+        result = t.transcribe_batch(
+            np.zeros(16000, dtype=np.float32), 0, source="sys", with_tokens=True
+        )
+
+    assert result == "Okay"
+    assert results["sys"] == ["Okay"]

@@ -164,8 +164,10 @@ public struct ScarecrowSpeakerBlock: Identifiable, Equatable, Sendable {
     public init(_ turn: ScarecrowSpeakerTurn) { turns = [turn] }
     private init(turns: [ScarecrowSpeakerTurn]) { self.turns = turns }
 
+    /// Split pieces merge like whole lines: Rejoin stays reachable because the block's
+    /// editor lists every original turn, including each split piece.
     public func canAppend(_ turn: ScarecrowSpeakerTurn) -> Bool {
-        guard let last = turns.last, last.parentEntryID == nil, turn.parentEntryID == nil else { return false }
+        guard let last = turns.last else { return false }
         return turn.continues(last)
     }
     public func appending(_ turn: ScarecrowSpeakerTurn) -> Self { Self(turns: turns + [turn]) }

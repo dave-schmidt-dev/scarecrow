@@ -5,6 +5,15 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+- Mac 0.5.3: The live summary no longer rejects every refresh when speakers were named only by the voice library. Library-matched names now appear in live notes, unknown speaker markers are dropped instead of failing the batch, a repeated validation failure backs off without hiding transcript, and a repeated overview sentence is shown once.
+- Mac 0.5.3: The post-stop summary names speakers the live system identified, including voice-library matches, which the prompt treats as unconfirmed. Action items carry an owner prefix when the transcript states one, always include scheduled follow-up calls with day, time and time zone, and no longer show a literal `[TASK]` tag.
+- Mac 0.5.3: The task decision box takes free-form corrections ("Apply Corrections") that the model applies to the task list; if revision fails, the original tasks are kept and a warning is logged.
+- Mac 0.5.3: The "command operation is active" banner no longer appears at recording start: read-only speaker and summary snapshots no longer compete for the command lease, and busy replies name the real command.
+- Mac 0.5.3: Capture keeps the speaker transcript after Stop when the recording folder is renamed, instead of falling back to the mic/system lanes.
+- Mac 0.5.3: Split pieces of the same continuing speaker render as one row, and every speaker row uses one elapsed-time format.
+- Mac 0.5.3: A single sub-0.15 s microphone token is dropped before transcription output, and the slow-capture warning no longer counts the window's own length.
+
 ### Changed
 - Mac 0.5.2: iOS uses shared dark tokens (`#17191c` background, `#232529` surface, neutral text/borders, gold actions and coral recording); the dark UI stripe and Mac/iOS launcher icons use the charcoal `#17191c` field while preserving the textured tan artwork. Gold action accents are unchanged; the coral recording accent is lightly tuned to `#db7059` for 4.732:1 contrast on the surface.
 - Mac 0.5.2: Capture groups consecutive speaker turns, keeps original edits stable while detections arrive, and gives transcript and summary independent follow controls. Summary resizing and collapsed updates remain visible at narrow widths; annotation Enter saves only after success and Shift+Enter adds a line.

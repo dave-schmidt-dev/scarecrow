@@ -135,7 +135,7 @@ def test_recovery_reply_replays_only_native_recovered_result(tmp_path: Path) -> 
     server._writer = writer
     sent = []
     replayed = []
-    server._send_operation_outcome = lambda outcome, captured: sent.append(
+    server._send_operation_outcome = lambda outcome, captured, **_wire: sent.append(
         (outcome, captured)
     )
     runtime.drain_events = lambda: []

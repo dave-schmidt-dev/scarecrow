@@ -27,12 +27,18 @@ _SYSTEM_PROMPT_TEMPLATE = (
     "- {key_points_guidance}\n\n"
     "## Action Items\n"
     "- [ ] Each action item as a Markdown checkbox.\n"
-    "Include every [TASK] entry verbatim, plus any commitments or follow-ups "
+    "Prefix an item with its owner in parentheses, `- [ ] (Name) task`, when the "
+    "transcript attributes it to a named speaker or someone explicitly takes it "
+    "on; leave the prefix off when no owner is stated.\n"
+    "Include every [TASK] entry (copy its text verbatim, but never output the "
+    "literal [TASK] tag), plus any commitments or follow-ups "
     'from the conversation (e.g. "I\'ll send that over", "we need to update '
-    'the docs"). Omit this section if there are none.\n\n'
+    'the docs"). Always capture a scheduled follow-up meeting or call as an '
+    "action item, including the stated day, time and time zone. "
+    "Omit this section if there are none.\n\n"
     "Tag handling:\n"
     "- [NOTE]: User observations. Weave into Summary or Key Points naturally.\n"
-    "- [TASK]: Copy verbatim into Action Items.\n"
+    "- [TASK]: Copy its text verbatim into Action Items without the [TASK] tag.\n"
     "- [TASK] (moment flagged): Strong signal — promote the surrounding transcript "
     "content into a structured task in Action Items even without an explicit verb.\n"
     "- [CONTEXT]: Spelling hints and background. Use to fix names and terms "
@@ -100,8 +106,10 @@ _SYNTHESIS_PROMPT = (
     "- Include ALL key points from every segment. Do not drop items for brevity.\n\n"
     "## Action Items\n"
     "- [ ] Each action item as a Markdown checkbox.\n"
-    "Include all action items from every segment. Deduplicate exact matches "
-    "but keep distinct items even if similar.\n"
+    "Include all action items from every segment, keeping each owner prefix "
+    "`(Name)` and every scheduled follow-up meeting or call with its day, time "
+    "and time zone. Deduplicate exact matches but keep distinct items even if "
+    "similar.\n"
     "Omit this section if there are none.\n\n"
     "Preserve speaker attribution from per-segment summaries. If the same "
     "person appears with different labels across segments, unify them where "
@@ -173,6 +181,7 @@ def _build_prompt(
     content_parts: list[str] = []
     elapsed_seconds = 0
     has_speaker_labels = False
+    has_auto_speakers = False
 
     for event in events:
         event_type = event.get("type", "")
@@ -198,6 +207,7 @@ def _build_prompt(
             if speaker:
                 content_parts.append(f"[{speaker}]: {text}")
                 has_speaker_labels = True
+                has_auto_speakers = has_auto_speakers or bool(event.get("speaker_auto"))
             else:
                 content_parts.append(text)
 
@@ -257,6 +267,12 @@ def _build_prompt(
             'specific speakers. Write naturally: "Mike proposed X" not '
             '"[Speaker A] proposed X".'
         )
+        if has_auto_speakers:
+            system_prompt += (
+                "\n\nSome speaker names were matched by voice from the speaker "
+                "library and are unconfirmed. Use them for attribution unless the "
+                "transcript contradicts them."
+            )
 
     system_prompt += (
         _permanent_context_block()
