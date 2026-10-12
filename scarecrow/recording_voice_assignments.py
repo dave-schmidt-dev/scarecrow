@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+from typing import NamedTuple
 
 from .recording_document import (
     DocumentReadOnlyError,
@@ -250,21 +251,43 @@ def corrected_origins(projection: dict) -> list[dict]:
 LIVE_PUBLICATION_MAX_ENTRIES = 1000
 
 
-def live_entry_names(ops: list[dict], entries) -> dict[str, tuple[str, bool]]:
-    """Fold live journal ops into ``{entry_id: (name, automatic)}`` per entry.
+class LiveJournalView(NamedTuple):
+    """Names, removed lines and attendees folded from a live speaker journal."""
 
-    ``automatic`` is True for names the live system matched from the speaker
-    library without any human label, merge or assign; False for human
-    speakers (labeled or merge targets with a real name, or the target of a
-    non-undone assign op). Unnamed "Speaker N" defaults, provisional
-    speakers, and split lines (parent and every ``~k`` sub-entry) are never
-    returned.
+    names: dict[str, tuple[str, bool]]
+    excluded: frozenset[str]
+    attendees: tuple[str, ...]  # roster member names in roster order; () is open-set
+
+
+def live_journal_view(ops: list[dict], entries) -> LiveJournalView:
+    """Fold live journal ops into per-entry names, removed lines and attendees.
+
+    Names are ``{entry_id: (name, automatic)}``. ``automatic`` is True for names
+    the live system matched from the speaker library without any human label,
+    merge or assign; False for human speakers (labeled or merge targets with a
+    real name, or the target of a non-undone assign op). Unnamed "Speaker N"
+    defaults, provisional speakers, and split lines (parent and every ``~k``
+    sub-entry) are never returned, nor are removed (``exclude``) lines.
+
+    With a roster every kept line has a member name; only the entries in
+    ``human_entries`` (a human pick of that line) are human, so one pick no
+    longer marks every line of a voice human.
     """
     from .live_speaker_changes import active_ops, canonicalizer
     from .live_speaker_labels import fold, speaker_entries
     from .live_speaker_split import sub_entry_ids
 
     state = fold(ops, speaker_entries(entries))
+    hidden = frozenset(state.excluded)
+    if state.roster:
+        picked = state.human_entries
+        roster_names = {
+            entry_id: (str(state.speakers[member]["name"]), entry_id not in picked)
+            for entry_id, member in state.assignments.items()
+            if entry_id not in hidden and member in state.speakers
+        }
+        attendees = tuple(str(member["name"]) for member in state.roster)
+        return LiveJournalView(roster_names, hidden, attendees)
     effective = active_ops(ops)
     canon = canonicalizer(effective)
     assigned = {
@@ -272,19 +295,24 @@ def live_entry_names(ops: list[dict], entries) -> dict[str, tuple[str, bool]]:
     }
     # The persisted transcript keeps one entry per line: a split line (parent
     # and every ``~k`` sub-entry) must never reach entry voice overrides.
-    excluded = set(state.splits)
+    skipped = set(state.splits) | hidden
     for parent, at_words in state.splits.items():
-        excluded.update(sub_entry_ids(parent, at_words))
+        skipped.update(sub_entry_ids(parent, at_words))
     names: dict[str, tuple[str, bool]] = {}
     for entry_id, speaker_id in state.assignments.items():
-        if entry_id in excluded or "~" in entry_id:
+        if entry_id in skipped or "~" in entry_id:
             continue
         info = state.speakers.get(speaker_id)
         if info is None or info.get("default") or info.get("provisional"):
             continue
         human = bool(info["human"]) or speaker_id in assigned
         names[entry_id] = (str(info["name"]), not human)
-    return names
+    return LiveJournalView(names, hidden, ())
+
+
+def live_entry_names(ops: list[dict], entries) -> dict[str, tuple[str, bool]]:
+    """``{entry_id: (name, automatic)}`` per entry; see :func:`live_journal_view`."""
+    return live_journal_view(ops, entries).names
 
 
 def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:

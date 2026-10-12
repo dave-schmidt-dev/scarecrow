@@ -205,6 +205,19 @@ def excluded_entries(
     return tuple(hidden)
 
 
+def journal_excluded_ids(session_dir) -> frozenset[str]:
+    """Whole-line entry ids hidden by a session journal's live ``exclude`` ops.
+
+    For consumers that hold persisted lines (exports, summaries) rather than a
+    fold; empty without a journal. Split children are not expanded: a
+    persisted transcript keeps one entry per line.
+    """
+    from .live_speaker_changes import active_ops
+    from .live_speaker_labels import read_ops
+
+    return frozenset(excluded_entries(active_ops(read_ops(session_dir)[0]), {}))
+
+
 def source_priors(members: Sequence[Mapping[str, str]]) -> dict[str, str]:
     """Member id each source falls back to: mic -> owner, sys -> first non-owner."""
     ids = [member["id"] for member in members]

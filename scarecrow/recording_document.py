@@ -6,7 +6,7 @@ import base64
 import hashlib
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -657,8 +657,15 @@ class RecordingDocument:
         """Unknown history is never presented as an empty complete audit."""
         return self.correction_state_available
 
-    def get_corrected_transcript_text(self) -> str:
-        """Export non-deleted entries as clean corrected text."""
+    def get_corrected_transcript_text(
+        self, excluded_entry_ids: Collection[str] = ()
+    ) -> str:
+        """Export non-deleted entries as clean corrected text.
+
+        ``excluded_entry_ids`` are lines the owner removed in the live speaker
+        journal; take them from ``live_speaker_roster.journal_excluded_ids``
+        (this module never imports the journal, so there is no import cycle).
+        """
         if not self.correction_state_available:
             raise DocumentReadOnlyError("correction state unavailable; raw text only")
         if self.has_conflict:
@@ -666,7 +673,12 @@ class RecordingDocument:
                 f"cannot export transcript with source hash conflict: "
                 f"{self.conflict_reason or 'source mismatch'}"
             )
-        lines = [e.text for e in self.entries if not e.is_deleted and e.text.strip()]
+        hidden = frozenset(excluded_entry_ids)
+        lines = [
+            e.text
+            for e in self.entries
+            if not e.is_deleted and e.entry_id not in hidden and e.text.strip()
+        ]
         return "\n".join(lines)
 
     def page_entries(

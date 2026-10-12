@@ -408,6 +408,7 @@ TEST_FILES=(
   tests/test_summary_context_plan.py
   tests/test_summary_live_draft.py
   tests/test_summary_live_speaker_names.py
+  tests/test_summary_roster.py
   tests/test_summary_snapshot_paging.py
   tests/test_release_blockers.py
   tests/test_local_model_connections.py

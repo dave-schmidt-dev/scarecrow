@@ -82,10 +82,16 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
     library or by human label) would be summarized by role. Events with a
     human voice override are left alone; a live human name sets ``speaker``; a
     library-matched (automatic) name sets ``speaker`` plus ``speaker_auto``
-    only where no speaker exists. A missing or unusable journal is a no-op.
+    only where no speaker exists. Lines the owner removed are dropped, so they
+    reach neither summary nor tasks.
+
+    With a roster the set is closed: a CONTEXT note lists every attendee in
+    roster order (silent members included) and each roster name sets
+    ``speaker`` over any diarization name, without ``speaker_auto``. A missing
+    or unusable journal is a no-op.
     """
     from scarecrow.live_speaker_labels import JOURNAL_FILENAME, read_ops
-    from scarecrow.recording_voice_assignments import live_entry_names
+    from scarecrow.recording_voice_assignments import live_journal_view
 
     if not (session / JOURNAL_FILENAME).is_file():
         return events
@@ -99,29 +105,46 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
             )
             for v in projection["entries"]
         ]
-        names = live_entry_names(ops, entries) if ops else {}
+        view = live_journal_view(ops, entries) if ops else None
     except Exception:
         log.warning("live speaker names unavailable for summary", exc_info=True)
         return events
-    if not names:
+    if view is None or not (view.names or view.excluded or view.attendees):
         return events
     entry_ids = {
         v["source_digest"]: v["entry_id"]
         for v in projection["entries"]
         if v.get("source_digest")
     }
-    result = []
+    attendees = []
+    if view.attendees:  # a segment boundary starts a new prompt, so repeat it there
+        note = "Attendees: " + ", ".join(view.attendees)
+        attendees = [{"type": "note", "tag": "CONTEXT", "text": note}]
+    result = list(attendees)
     for event in events:
-        hit = names.get(entry_ids.get(event.get("_source_entry_digest")))
-        keep = event.get("type") != "transcript" or event.get("_human_voice_override")
+        is_line = event.get("type") == "transcript"
+        entry_id = entry_ids.get(event.get("_source_entry_digest"))
+        if is_line and entry_id in view.excluded:
+            continue
+        hit = view.names.get(entry_id)
+        keep = not is_line or event.get("_human_voice_override")
         if hit is None or keep:
             result.append(event)
+        elif view.attendees:  # roster names override diarization names
+            result.append(
+                {
+                    **{k: v for k, v in event.items() if k != "speaker_auto"},
+                    "speaker": hit[0],
+                }
+            )
         elif not hit[1]:
             result.append({**event, "speaker": hit[0]})
         elif event.get("speaker"):
             result.append(event)
         else:
             result.append({**event, "speaker": hit[0], "speaker_auto": True})
+        if event.get("type") == "segment_boundary":
+            result.extend(attendees)
     return result
 
 

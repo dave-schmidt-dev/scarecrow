@@ -33,6 +33,7 @@ from scarecrow.live_summary_lifecycle import (
     LiveSummaryLifecycleMixin,
 )
 from scarecrow.live_summary_requests import LiveSummaryRequestMixin
+from scarecrow.live_summary_roster import ATTRIBUTION_MAY_LAG, LiveSummaryRosterMixin
 from scarecrow.live_summary_sections import (
     PASS_A_SYSTEM as PASS_A_SYSTEM,
 )
@@ -69,7 +70,10 @@ SIDECAR_SCHEMA = 2
 STATUS_OK = "ok"
 STATUS_INVALID_OUTPUT = "invalid_output"
 STATUS_ANNOTATIONS_UNAVAILABLE = "annotations_unavailable"
-STATUS_ATTRIBUTION_MAY_LAG = "attribution_may_lag"
+STATUS_ATTRIBUTION_MAY_LAG = ATTRIBUTION_MAY_LAG
+# Journal ops that can rename a speaker or move a summarized line to another one.
+_NAME_OPS = frozenset({"label", "merge", "undo", "roster", "bind", "exclude"})
+_REEMIT_OPS = _NAME_OPS | {"assign", "unsplit"}
 _ANNOTATION_TYPES = frozenset({"note", "annotation_update", "annotation_delete"})
 EmitCallback = Callable[[dict[str, object]], object]
 
@@ -104,6 +108,7 @@ class LiveSummaryScheduler(
     LiveSummaryAnnotationMixin,
     LiveSummaryActivityMixin,
     LiveTranscriptFormatMixin,
+    LiveSummaryRosterMixin,
 ):
     """Own the live summary timer thread and its generation child.
 
@@ -335,7 +340,10 @@ class LiveSummaryScheduler(
         ops, _ = read_ops(session_dir)
         with self._lock:
             new_ops, self._seen_ops = ops[self._seen_ops :], len(ops)
+            self._note_roster_history(new_ops, ops)  # against the journal still held
             self._speaker_ops = ops
+            if any(op.get("op") in {"exclude", "undo"} for op in new_ops):
+                self._refilter_pending(ops)
             self._invalidate_format_windows()
             included = set(self._included_entries)
             # History keeps its original evidence. Reassignment is a persistent
@@ -356,15 +364,12 @@ class LiveSummaryScheduler(
                 if self._stored_state is not None:
                     self._annotation_dirty = True
             if self._stored_state is not None and any(
-                op.get("op") in {"label", "merge", "undo"}
+                op.get("op") in _NAME_OPS
                 or (op.get("op") == "detect" and op.get("name"))
                 for op in new_ops
             ):
                 self._annotation_dirty = True
-        if any(
-            op.get("op") in {"label", "merge", "undo", "assign", "unsplit"}
-            for op in new_ops
-        ):
+        if any(op.get("op") in _REEMIT_OPS for op in new_ops):
             self._reemit_with_names()
 
     def _reemit_with_names(self) -> None:

@@ -61,10 +61,12 @@ def project_document(document, ops: Sequence) -> Projection:
     effective_ops = [op for op in ops if valid_split(op)]
     state = fold(effective_ops, [(entry.entry_id, entry.source) for entry in entries])
     lines, speakers, parents = [], {}, {}
+    hidden = frozenset(state.excluded)  # lines the owner removed; undo restores
     for entry in entries:
         if (
             entry.entry_type != "transcript"
             or entry.is_deleted
+            or entry.entry_id in hidden
             or not entry.text.strip()
         ):
             continue
@@ -85,7 +87,7 @@ def project_document(document, ops: Sequence) -> Projection:
                 segment = words[start:end]
                 identity = f"{entry.entry_id}~{index + 1}"
                 text = " ".join(word[2] for word in segment)
-                if text.strip():
+                if text.strip() and identity not in hidden:
                     lines.append(
                         _Line(
                             identity,
