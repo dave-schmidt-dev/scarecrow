@@ -49,11 +49,39 @@ def completion_metadata(response: object) -> dict[str, object]:
     return metadata
 
 
+def grammar_accepted(lib, model, grammar) -> bool:
+    """Return False when llama.cpp rejects ``grammar`` for ``model``'s vocab.
+
+    llama-cpp-python builds a GBNF string without parsing it; llama.cpp parses it
+    only at generation, and a rejected grammar yields a NULL sampler that crashes
+    ``create_chat_completion``. This makes the same native call first and frees
+    the sampler. Missing private attributes skip the check (returns True).
+
+    Args:
+        lib: The ``llama_cpp`` module (or a fake exposing the same two calls).
+        model: A loaded ``llama_cpp.Llama``; a vocab-only load is enough.
+        grammar: A ``llama_cpp.LlamaGrammar``.
+    """
+    try:
+        vocab = model._model.vocab
+        text = grammar._grammar.encode("utf-8")
+        root = grammar._root.encode("utf-8")
+        init, free = lib.llama_sampler_init_grammar, lib.llama_sampler_free
+    except AttributeError:
+        return True
+    sampler = init(vocab, text, root)
+    if not sampler:
+        return False
+    free(sampler)
+    return True
+
+
 def _child_main(conn, gguf_path: str) -> None:  # pragma: no cover - spawn child
     """Load the GGUF once and serve ``("generate", system, user)`` requests."""
     os.nice(19)
     warnings.filterwarnings("ignore")
     try:
+        import llama_cpp
         from llama_cpp import Llama, LlamaGrammar
 
         model = Llama(
@@ -92,6 +120,8 @@ def _child_main(conn, gguf_path: str) -> None:  # pragma: no cover - spawn child
                         json.dumps(options.get("schema", output_schema())),
                         verbose=False,
                     )
+                if not grammar_accepted(llama_cpp, model, grammar):
+                    raise ValueError("llama.cpp rejected the grammar")
             except Exception:
                 conn.send(("structural", "generation grammar construction failed"))
                 continue

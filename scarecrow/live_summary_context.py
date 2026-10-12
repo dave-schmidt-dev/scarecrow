@@ -21,7 +21,8 @@ CONTEXT_REBASE_CHUNK_ITEMS = 12
 MAX_CONTEXT_REBASE_CHUNKS_PER_REFRESH = 4
 MAX_CONTEXT_REWRITES = CONTEXT_REBASE_CHUNK_ITEMS
 OVERVIEW_SEGMENT_CHARS = 512
-OVERVIEW_REWRITE_CHARS = 2048
+# llama.cpp grammar repetition limit; measured boundary 1000 (llama-cpp-python 0.3.33)
+OVERVIEW_REWRITE_CHARS = 960
 
 _LEADING_SPEAKER_PREFIX = re.compile(
     r"^(?P<markers>(?:\[S:[^\]]+\](?:,\s*)?)+)(?::\s*|\s+|$)"

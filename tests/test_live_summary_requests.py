@@ -395,11 +395,12 @@ def test_context_rebase_canonicalizes_only_matching_leading_speaker_markers():
 
 def test_context_rebase_overview_schema_accepts_bounded_segment_rewrites():
     schema = context_rebase_schema(overview_max_chars=OVERVIEW_REWRITE_CHARS)
-    assert schema["properties"]["overview"]["maxLength"] == 2048
+    assert schema["properties"]["overview"]["maxLength"] == 960
     assert OVERVIEW_SEGMENT_CHARS < OVERVIEW_REWRITE_CHARS
 
     result = {
-        "overview": "é" * 1500,
+        # Multibyte text over the cap in bytes stays valid: the cap counts chars.
+        "overview": "é" * 900,
         "overview_speaker_ids": [],
         "rewrites": [],
     }

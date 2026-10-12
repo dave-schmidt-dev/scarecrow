@@ -431,6 +431,7 @@ TEST_FILES=(
   tests/test_live_summary_append.py
   tests/test_live_summary_activity.py
   tests/test_live_summary_child.py
+  tests/test_live_summary_grammar.py
   tests/test_live_summary_requests.py
   tests/test_live_summary_annotations.py
   tests/test_live_transcript_projection.py
