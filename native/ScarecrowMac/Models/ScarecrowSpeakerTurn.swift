@@ -74,8 +74,9 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
     /// Pure builder projecting live mirror entries into speaker turns.
     ///
     /// Preserves mirror order; excludes deleted and non-transcript entries. Explicit non-empty
-    /// speaker fields take precedence; otherwise sources receive sticky first-appearance default
-    /// labels ("Speaker 1", "Speaker 2", ...), customizable via the optional `speakers` map.
+    /// speaker fields take precedence; otherwise a line is named for its audio source ("Mic
+    /// speaker", "System speaker"; see `defaultName(forSource:)`), customizable via the optional
+    /// `speakers` map.
     /// An entry named by `splits` expands into one `~k` turn per word segment. `colorIndexes`
     /// maps speaker ids to the snapshot badge index, and `excluded` lists lines the owner removed
     /// (a whole line; a single `~k` segment only from a journal written before parts became
@@ -90,9 +91,6 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
     ) -> [ScarecrowSpeakerTurn] {
         var turns: [ScarecrowSpeakerTurn] = []
         turns.reserveCapacity(entries.count)
-
-        var stickySourceMap: [String: String] = [:]
-        var nextSpeakerIndex = 1
 
         /// Journal-first fallback chain shared by whole lines and split segments.
         func resolveSpeaker(
@@ -109,13 +107,7 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
             if let mapped = speakers[sourceKey], !mapped.isEmpty {
                 return (mapped, mapped, false)
             }
-            // A default number is spent only when a default is actually shown.
-            let name = stickySourceMap[sourceKey] ?? "Speaker \(nextSpeakerIndex)"
-            if stickySourceMap[sourceKey] == nil {
-                stickySourceMap[sourceKey] = name
-                nextSpeakerIndex += 1
-            }
-            return (nil, name, false)
+            return (nil, defaultName(forSource: sourceKey), false)
         }
 
         for entry in entries {
@@ -170,6 +162,18 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
         }
 
         return turns
+    }
+
+    /// The name a line shows before the runtime names its speaker, matching the runtime's source
+    /// defaults (`ls:mic` "Mic speaker", `ls:sys` "System speaker"). A line without a source is
+    /// a microphone line in the runtime, so it reads "Mic speaker" too.
+    public static func defaultName(forSource source: String?) -> String {
+        // Same source spellings as ScarecrowLiveSpeakers.priorMember(forSource:).
+        switch source?.lowercased() ?? "" {
+        case "", "mic", "microphone": return "Mic speaker"
+        case "sys", "system": return "System speaker"
+        default: return "Speaker"
+        }
     }
 
     /// Valid split indexes for `entry`, or nil when the line must render whole.

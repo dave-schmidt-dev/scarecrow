@@ -224,7 +224,9 @@ public enum ScarecrowLiveSpeakerOp: Equatable, Sendable {
     case detect(entryID: String, speakerID: String, name: String?, confidence: Double, opID: String? = nil, ts: Double? = nil)
     case label(speakerID: String, name: String, opID: String? = nil, ts: Double? = nil)
     case assign(entryID: String, speakerID: String, scope: SplitScope, opID: String? = nil, ts: Double? = nil)
-    case createAssignment(entryID: String, scope: SplitScope)
+    /// Moves the line (or the line onward) to a new numbered speaker; a non-empty `name`
+    /// labels that new speaker in the same transaction.
+    case createAssignment(entryID: String, scope: SplitScope, name: String? = nil)
     case unsplit(entryID: String, opID: String? = nil, ts: Double? = nil)
     case merge(fromSpeakerID: String, intoSpeakerID: String, opID: String? = nil, ts: Double? = nil)
     case undo(targetOpID: String, opID: String? = nil, ts: Double? = nil)
@@ -256,11 +258,12 @@ public enum ScarecrowLiveSpeakerOp: Equatable, Sendable {
             dict["entry_id"] = entryID
             dict["speaker_id"] = speakerID
             dict["scope"] = scope.rawValue
-        case let .createAssignment(entryID, scope):
+        case let .createAssignment(entryID, scope, name):
             dict["op"] = "assign"
             dict["entry_id"] = entryID
             dict["scope"] = scope.rawValue
             dict["create_new"] = true
+            if let name, !name.isEmpty { dict["name"] = name }
         case let .unsplit(entryID, opID, ts):
             dict["op"] = "unsplit"
             if let opID { dict["op_id"] = opID }

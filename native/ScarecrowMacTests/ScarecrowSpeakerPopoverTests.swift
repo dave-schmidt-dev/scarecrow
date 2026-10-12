@@ -255,7 +255,7 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
 
         let initialTurns = try XCTUnwrap(model.captureSpeakerTurns)
         XCTAssertEqual(initialTurns.count, 1)
-        XCTAssertEqual(initialTurns[0].speakerName, "Speaker 1")
+        XCTAssertEqual(initialTurns[0].speakerName, "Mic speaker")
         XCTAssertNil(initialTurns[0].speakerID)
         XCTAssertFalse(initialTurns[0].isHumanLabel)
 
@@ -347,9 +347,10 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
         viewModel.nameText = "AP"
         await viewModel.saveRename()
         await viewModel.merge(into: "ls:2")
-        XCTAssertTrue(sent.isEmpty, "Provisional identities must not be renamed or merged globally")
+        XCTAssertEqual(sent, [.createAssignment(entryID: "line_1", scope: .turn, name: "AP")],
+                       "A provisional voice is named from this line, never renamed or merged globally")
         await viewModel.assignTurn(to: "ls:2")
-        guard case let .assign(entryID, speakerID, scope, _, _) = sent.first else {
+        guard case let .assign(entryID, speakerID, scope, _, _) = sent.last else {
             return XCTFail("Expected a per-turn assignment")
         }
         XCTAssertEqual(entryID, "line_1")
@@ -413,7 +414,8 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
             turn: ScarecrowSpeakerTurn(id: "entry-mic", elapsed: 1, source: "mic", text: "Hello",
                                        speakerID: source.id, speakerName: source.name),
             otherSpeakers: [source, confirmedTarget], onOp: { sent.append($0) })
-        XCTAssertTrue(viewModel.canRenameSpeakerGlobally)
+        XCTAssertFalse(viewModel.canRenameSpeakerGlobally, "Detection is on: naming is per line")
+        XCTAssertTrue(viewModel.namesVoiceFromThisLine)
         XCTAssertFalse(viewModel.canMergeSpeakerGlobally)
         XCTAssertTrue(viewModel.mergeTargets.isEmpty)
         XCTAssertEqual(viewModel.assignableSpeakers.map(\.id), ["ls:2"])
@@ -553,5 +555,147 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
         XCTAssertNotNil(editor.errorText)
         XCTAssertEqual(model.lastHumanOpID, "previous-good-op")
         XCTAssertNil(model.liveSpeakers)
+    }
+
+    // MARK: Naming a voice from one line
+
+    private static let micDefault = ScarecrowLiveSpeaker(id: "ls:mic", name: "Mic speaker", isHuman: false,
+                                                         colorIndex: 0, isDefault: true)
+    private static let sysDefault = ScarecrowLiveSpeaker(id: "ls:sys", name: "System speaker", isHuman: false,
+                                                         colorIndex: 1, isDefault: true)
+    private static let confirmed = ScarecrowLiveSpeaker(id: "ls:2", name: "Matt", isHuman: true, colorIndex: 2)
+    private static let pending = ScarecrowLiveSpeaker(id: "ls:3", name: "Speaker 3", isHuman: false,
+                                                      colorIndex: 3, isProvisional: true)
+
+    private func editor(
+        _ speakerID: String?, source: String = "sys", speakers: [ScarecrowLiveSpeaker], id: String = "line_1",
+        onOp: ScarecrowSpeakerOpHandler?
+    ) -> ScarecrowSpeakerPopoverViewModel {
+        ScarecrowSpeakerPopoverViewModel(
+            turn: ScarecrowSpeakerTurn(id: id, elapsed: 1, source: source, text: "Hi",
+                                       speakerID: speakerID, speakerName: "System speaker"),
+            otherSpeakers: speakers, onOp: onOp)
+    }
+
+    /// Two people on one audio source must not end up with one name: while detection is on,
+    /// naming a source-default line creates a named voice for that line only.
+    func testSourceDefaultWithDetectionActiveNamesTheVoiceFromThisLine() async {
+        let cases: [(label: String, id: String, source: String, speakers: [ScarecrowLiveSpeaker])] = [
+            ("confirmed voice", "ls:sys", "sys", [Self.micDefault, Self.sysDefault, Self.confirmed]),
+            ("pending voice", "ls:sys", "sys", [Self.micDefault, Self.sysDefault, Self.pending]),
+            ("mic default", "ls:mic", "mic", [Self.micDefault, Self.sysDefault, Self.confirmed]),
+        ]
+        for item in cases {
+            var sent: [ScarecrowLiveSpeakerOp] = []
+            let viewModel = editor(item.id, source: item.source, speakers: item.speakers) { sent.append($0) }
+            XCTAssertTrue(viewModel.isDetectionActive, item.label)
+            XCTAssertTrue(viewModel.namesVoiceFromThisLine, item.label)
+            XCTAssertTrue(viewModel.canNameSpeaker, item.label)
+            XCTAssertFalse(viewModel.canRenameSpeakerGlobally, item.label)
+            XCTAssertFalse(viewModel.canMergeSpeakerGlobally, item.label)
+            viewModel.nameText = "  Alice  "
+            await viewModel.saveRename()
+            XCTAssertEqual(sent, [.createAssignment(entryID: "line_1", scope: .turn, name: "Alice")], item.label)
+        }
+    }
+
+    /// The bridge receives one create-new assign carrying the name, and no source-default label.
+    func testLineNamingReachesTheBridgeAsOneCreateNewAssign() async throws {
+        let bridge = PopoverTestFakeBridge()
+        let model = makeModel(bridge: bridge)
+        model.annotationSessionID = "sess_name"
+        bridge.documentResponsePayload = [
+            "session_id": "sess_name",
+            "speakers": [["id": "ls:4", "name": "Alice", "human": true, "color_index": 4]],
+            "assignments": ["line_1": "ls:4"], "notices": 0, "op_id": "00000000000000000000000000000011"
+        ]
+        var dismissed = false
+        let viewModel = ScarecrowSpeakerPopoverViewModel(
+            turn: ScarecrowSpeakerTurn(id: "line_1", elapsed: 1, source: "sys", text: "Hi",
+                                       speakerID: "ls:sys", speakerName: "System speaker"),
+            otherSpeakers: [Self.sysDefault, Self.confirmed],
+            onOp: { _ = try await model.sendSpeakerOp($0) }, onDismiss: { dismissed = true })
+        viewModel.nameText = "Alice"
+        await viewModel.saveRename()
+        XCTAssertTrue(dismissed)
+        XCTAssertEqual(bridge.lastCommandName, "live_speaker_op")
+        let payload = try XCTUnwrap(bridge.lastCommandPayload)
+        XCTAssertEqual(NSDictionary(dictionary: payload), NSDictionary(dictionary: [
+            "op": "assign", "entry_id": "line_1", "scope": "turn", "create_new": true, "name": "Alice"]))
+        XCTAssertEqual(model.lastHumanOpID, "00000000000000000000000000000011")
+    }
+
+    /// Without detection the source default is the only way to name anyone, so it is renamed.
+    func testSourceDefaultWithoutDetectionStillRenamesTheSource() async {
+        var sent: [ScarecrowLiveSpeakerOp] = []
+        let viewModel = editor("ls:sys", speakers: [Self.micDefault, Self.sysDefault]) { sent.append($0) }
+        XCTAssertFalse(viewModel.isDetectionActive)
+        XCTAssertFalse(viewModel.namesVoiceFromThisLine)
+        XCTAssertTrue(viewModel.canRenameSpeakerGlobally)
+        XCTAssertTrue(viewModel.canNameSpeaker)
+        viewModel.nameText = "Alice"
+        await viewModel.saveRename()
+        XCTAssertEqual(sent, [.label(speakerID: "ls:sys", name: "Alice")])
+    }
+
+    /// Pending, runtime-unknown, client-unidentified and unlisted voices are all named per line.
+    func testProvisionalAndUnidentifiedRowsNameTheVoiceFromThisLine() async {
+        let cases: [(label: String, id: String?, speakers: [ScarecrowLiveSpeaker])] = [
+            ("provisional", "ls:3", [Self.sysDefault, Self.pending]),
+            ("runtime unknown", "ls:unknown:0123456789abcdef0123", [Self.micDefault, Self.sysDefault]),
+            ("truncated snapshot", "unidentified:line_1", [Self.confirmed]),
+            ("unlisted source default", nil, [Self.pending]),
+        ]
+        for item in cases {
+            var sent: [ScarecrowLiveSpeakerOp] = []
+            let viewModel = editor(item.id, speakers: item.speakers) { sent.append($0) }
+            XCTAssertTrue(viewModel.namesVoiceFromThisLine, item.label)
+            XCTAssertTrue(viewModel.canNameSpeaker, item.label)
+            XCTAssertFalse(viewModel.canRenameSpeakerGlobally, item.label)
+            viewModel.nameText = "Alice"
+            await viewModel.saveRename()
+            XCTAssertEqual(sent, [.createAssignment(entryID: "line_1", scope: .turn, name: "Alice")], item.label)
+        }
+    }
+
+    /// A confirmed numbered voice keeps its rename-everywhere Save even while detection is on.
+    func testConfirmedNumberedVoiceStillRenamesEverywhere() async {
+        var sent: [ScarecrowLiveSpeakerOp] = []
+        let viewModel = editor("ls:2", speakers: [Self.sysDefault, Self.confirmed, Self.pending]) { sent.append($0) }
+        XCTAssertFalse(viewModel.namesVoiceFromThisLine)
+        XCTAssertTrue(viewModel.canRenameSpeakerGlobally)
+        viewModel.nameText = "Matthew"
+        await viewModel.saveRename()
+        XCTAssertEqual(sent, [.label(speakerID: "ls:2", name: "Matthew")])
+    }
+
+    /// Roster mode offers no naming, and a line without an id cannot be named from that line.
+    func testRosterModeAndLinesWithoutAnIDSendNoName() async {
+        var sent: [ScarecrowLiveSpeakerOp] = []
+        let member = ScarecrowRosterMember(id: "ls:1", name: "A", home: "sys", colorIndex: 0).asSpeaker
+        let roster = editor("ls:sys", speakers: [member, Self.sysDefault, Self.pending]) { sent.append($0) }
+        XCTAssertTrue(roster.isRosterMode)
+        XCTAssertFalse(roster.namesVoiceFromThisLine)
+        XCTAssertFalse(roster.canNameSpeaker)
+        roster.nameText = "Alice"
+        await roster.saveRename()
+
+        let noID = editor("ls:sys", speakers: [Self.sysDefault, Self.confirmed], id: "") { sent.append($0) }
+        XCTAssertFalse(noID.namesVoiceFromThisLine)
+        XCTAssertFalse(noID.canRenameSpeakerGlobally, "Detection is on, so the source is never renamed")
+        noID.nameText = "Alice"
+        await noID.saveRename()
+        XCTAssertEqual(sent, [])
+    }
+
+    func testCreateAssignmentEncodesNameOnlyWhenSet() {
+        let plain = ScarecrowLiveSpeakerOp.createAssignment(entryID: "line_1", scope: .turn).encoded()
+        XCTAssertEqual(NSDictionary(dictionary: plain), NSDictionary(dictionary: [
+            "op": "assign", "entry_id": "line_1", "scope": "turn", "create_new": true]))
+        let empty = ScarecrowLiveSpeakerOp.createAssignment(entryID: "line_1", scope: .following, name: "")
+        XCTAssertNil(empty.encoded()["name"])
+        let named = ScarecrowLiveSpeakerOp.createAssignment(entryID: "line_1", scope: .turn, name: "Alice")
+        XCTAssertEqual(NSDictionary(dictionary: named.encoded()), NSDictionary(dictionary: [
+            "op": "assign", "entry_id": "line_1", "scope": "turn", "create_new": true, "name": "Alice"]))
     }
 }
