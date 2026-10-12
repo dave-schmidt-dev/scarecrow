@@ -6,6 +6,7 @@ journal, reconciles assignments, and emits bounded bridge events.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -21,14 +22,55 @@ from scarecrow.live_speaker_labels import (
     speaker_entries,
     validate_op,
 )
+from scarecrow.live_speaker_roster import (
+    MAX_ROSTER_MEMBERS,
+    current_members,
+    roster_op_from_names,
+)
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.runtime_protocol import EventName, RuntimeErrorCode, RuntimeState
 from scarecrow.session.active_marker import session_is_live
+
+log = logging.getLogger(__name__)
+
+WARNING_OVER_LIMIT = "participants_over_limit"
+WARNING_ROSTER_UNAVAILABLE = "roster_unavailable"
 
 
 def _read_session_entries(session_path: Path):
     """Read transcript entries through existing document loader."""
     return current_source_entries(session_path)
+
+
+def _roster_op_from_note(
+    session_path: Path, payload: Mapping[str, object]
+) -> tuple[dict[str, object], list[str]]:
+    """Resolve a ``{"op": "roster", "note": text}`` payload to the op to append.
+
+    Must run inside the journal transaction: the fresh ``ls:<n>`` ids come from
+    the journal as read under that lock, so a concurrent detector append cannot
+    take the same id. Returns the full ``roster`` op, or a ``snapshot`` no-op
+    when the member list is unchanged or the note names too many people (then
+    the journal is left untouched and the reply carries the typed warning).
+    """
+    from scarecrow.diarizer.speakers_note import speakers_note_homes
+
+    note = payload.get("note")
+    if not isinstance(note, str) or set(payload) != {"op", "note"}:
+        raise ValueError("roster takes exactly a text note")
+    entries: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for name, home in speakers_note_homes(note):
+        if name.casefold() not in seen:
+            seen.add(name.casefold())
+            entries.append((name, home))
+    if len(entries) > MAX_ROSTER_MEMBERS:
+        return {"op": "snapshot"}, [WARNING_OVER_LIMIT]
+    ops, _ = read_ops(session_path)
+    current = [(m["name"], m["home"]) for m in current_members(ops)]
+    if entries == current:
+        return {"op": "snapshot"}, []
+    return roster_op_from_names(entries, ops), []
 
 
 def handle_live_speaker_op(
@@ -83,10 +125,14 @@ def handle_live_speaker_op(
         )
 
     appended_op_id: object = None
+    warnings: list[str] = []
     try:
         with journal_transaction(session_path) as transaction:
             entries = _read_session_entries(session_path)
             spoken = speaker_entries(entries)
+            if op_type == "roster" and "note" in payload:
+                payload, warnings = _roster_op_from_note(session_path, payload)
+                op_type = str(payload["op"])
             operation = dict(payload)
             create_new = operation.pop("create_new", False)
             if type(create_new) is not bool or (
@@ -120,7 +166,8 @@ def handle_live_speaker_op(
     snap = snapshot(speaker_state)
     coordinator._emit(EventName.LIVE_SPEAKERS, session_id=session_id, **snap)
     # The reply names the appended op so the client can target it with undo.
-    return {**snap, "op_id": appended_op_id, "session_id": session_id}
+    reply = {**snap, "op_id": appended_op_id, "session_id": session_id}
+    return {**reply, "warnings": warnings} if warnings else reply
 
 
 class LiveSpeakersMixin:
@@ -131,3 +178,51 @@ class LiveSpeakersMixin:
     ) -> dict[str, object]:
         """Dispatch a live speaker op command."""
         return handle_live_speaker_op(self, payload)
+
+    def _speakers_notes(self) -> list[tuple[str, str]] | None:
+        """``(annotation_id, text)`` of each active SPEAKERS note, or ``None``."""
+        try:
+            snap = self._call_capture_with("annotation_snapshot")
+        except RuntimeCommandError:
+            return None
+        notes = snap.get("annotations") if isinstance(snap, Mapping) else None
+        return [
+            (str(item.get("annotation_id")), str(item.get("text", "")))
+            for item in notes or ()
+            if isinstance(item, Mapping) and item.get("tag") == "SPEAKERS"
+        ]
+
+    def speakers_note_ids(self) -> frozenset[str]:
+        """Annotation ids of the active SPEAKERS notes (empty when unknown)."""
+        return frozenset(note_id for note_id, _ in self._speakers_notes() or ())
+
+    def sync_roster(
+        self, fallback: str | None = None, result: object = None
+    ) -> dict[str, object]:
+        """Journal one roster op for the latest active SPEAKERS note.
+
+        Called after a speakers note is created, updated or deleted. The note
+        is already durable, so a failure here never fails that command: it is
+        logged (without the names) and returned as a ``roster_unavailable``
+        warning. ``fallback`` stands in for the note when the capture owner
+        cannot list annotations; ``result`` is the owner's reply, whose
+        ``applied: false`` marks an edit that changed nothing.
+
+        Returns reply fields to merge into the command reply: ``{}``, or
+        ``{"warnings": [...]}`` with ``participants_over_limit`` or
+        ``roster_unavailable``.
+        """
+        if isinstance(result, Mapping) and result.get("applied") is False:
+            return {}
+        notes = self._speakers_notes()
+        note = fallback if notes is None else (notes[-1][1] if notes else "")
+        unavailable = {"warnings": [WARNING_ROSTER_UNAVAILABLE]}
+        if note is None:
+            return unavailable
+        try:
+            reply = self.handle_live_speaker_op({"op": "roster", "note": note})
+        except RuntimeCommandError as exc:
+            log.warning("Participants roster not updated (%s)", exc.code.value)
+            return unavailable
+        warnings = reply.get("warnings")
+        return {"warnings": list(warnings)} if warnings else {}

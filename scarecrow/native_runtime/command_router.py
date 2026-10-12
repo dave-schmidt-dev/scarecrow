@@ -317,6 +317,7 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin):
                 raise RuntimeCommandError(
                     RuntimeErrorCode.INVALID_COMMAND, str(exc)
                 ) from exc
+            notes = self.speakers_note_ids()
             if name is CommandName.ANNOTATION_UPDATE:
                 result = self._call_capture_with(
                     "update_annotation",
@@ -332,10 +333,12 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin):
                     operation_id=operation_id,
                     source=source,
                 )
+            roster = self.sync_roster(result=result) if annotation_id in notes else {}
             return {
                 "annotation_id": annotation_id,
                 "operation_id": operation_id,
                 "result": result,
+                **roster,
             }
         if name is CommandName.ANNOTATIONS:
             # Read-only replay for a (re)connecting client. Deliberately NOT
@@ -391,11 +394,13 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin):
             )
             for line in self._annotation_event_lines(name.value, text):
                 self._emit_event_line(line)
+            roster = self.sync_roster(text) if name is CommandName.SPEAKER else {}
             return {
                 "text": text,
                 "source": source,
                 "annotation_id": annotation_id,
                 "result": result,
+                **roster,
             }
         if name is CommandName.SPEAKER_RECALL:
             self._require_state(

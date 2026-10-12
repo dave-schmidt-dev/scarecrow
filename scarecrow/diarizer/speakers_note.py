@@ -56,6 +56,26 @@ def _tokenize_speakers_note(text: str) -> list[str]:
     return tokens
 
 
+def _scan_speakers_note(text: str) -> tuple[list[str], list[str], list[str]]:
+    """Split a note into ``(mic, sys, bare)`` name lists.
+
+    A repeated ``mic:`` or ``sys:`` token replaces the earlier one (last wins);
+    bare names accumulate, minus the conjunctions "and" and "&".
+    """
+    mic: list[str] = []
+    sys_names: list[str] = []
+    bare: list[str] = []
+    for token in _tokenize_speakers_note(text):
+        lower = token.lower()
+        if lower.startswith("mic:"):
+            mic = [n.strip() for n in token[4:].split(",") if n.strip()]
+        elif lower.startswith("sys:"):
+            sys_names = [n.strip() for n in token[4:].split(",") if n.strip()]
+        else:
+            bare.extend(n.strip() for n in token.split(",") if n.strip())
+    return mic, sys_names, [n for n in bare if n.lower() not in ("and", "&")]
+
+
 def parse_speakers_note(text: str) -> SpeakersInfo:
     """Parse a /speakers note text into structured speaker info.
 
@@ -74,29 +94,25 @@ def parse_speakers_note(text: str) -> SpeakersInfo:
     comma; everything else (spaces) is preserved when quoted.  An unbalanced
     quote degrades gracefully to the unquoted whitespace-split behaviour.
     """
-    info = SpeakersInfo()
-    tokens = _tokenize_speakers_note(text)
-    bare_names: list[str] = []
+    mic, sys_names, bare = _scan_speakers_note(text)
+    # Bare names — treat as mic speakers (in-person fallback)
+    return SpeakersInfo(mic_speakers=mic or bare, sys_speakers=sys_names)
 
-    for token in tokens:
-        lower = token.lower()
-        if lower.startswith("mic:"):
-            names = token[4:]
-            info.mic_speakers = [n.strip() for n in names.split(",") if n.strip()]
-        elif lower.startswith("sys:"):
-            names = token[4:]
-            info.sys_speakers = [n.strip() for n in names.split(",") if n.strip()]
-        else:
-            # Bare names — treat as mic speakers (in-person fallback)
-            bare_names.extend(n.strip() for n in token.split(",") if n.strip())
 
-    # Strip conjunctions that aren't real speaker names
-    bare_names = [n for n in bare_names if n.lower() not in ("and", "&")]
+def speakers_note_homes(text: str) -> list[tuple[str, str]]:
+    """Return ``(name, home)`` pairs of a /speakers note, in mic, sys, bare order.
 
-    if bare_names and not info.mic_speakers:
-        info.mic_speakers = bare_names
-
-    return info
+    Unlike :func:`parse_speakers_note`, bare names keep their own ``"any"``
+    home (they are not folded into the mic list) and are kept even when a
+    ``mic:`` token is present. Names under ``mic:`` have home ``"mic"``, names
+    under ``sys:`` home ``"sys"``. Duplicates are not removed here.
+    """
+    mic, sys_names, bare = _scan_speakers_note(text)
+    return [
+        *((name, "mic") for name in mic),
+        *((name, "sys") for name in sys_names),
+        *((name, "any") for name in bare),
+    ]
 
 
 def find_last_speakers_note_text(events: list[dict]) -> str | None:
