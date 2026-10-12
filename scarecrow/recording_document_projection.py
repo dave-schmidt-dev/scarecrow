@@ -15,7 +15,8 @@ from .recording_document import (
 
 VOICE_KEY = "__recording_voices_v1__"
 SUMMARY_KEY = "__selected_summary_v1__"
-METADATA_KEYS = frozenset({VOICE_KEY, SUMMARY_KEY})
+ROSTER_NAMES_KEY = "__recording_roster_names_v1__"
+METADATA_KEYS = frozenset({VOICE_KEY, SUMMARY_KEY, ROSTER_NAMES_KEY})
 
 
 def scope_key(
@@ -60,12 +61,18 @@ def project_recording_document(doc: RecordingDocument) -> dict:
     if doc.has_conflict:
         raise DocumentSourceConflictError("recording projection source conflict")
     mapping = effective_mapping(doc.voice_base, doc.voice_assignments)
+    roster = doc.roster_names.get("members", [])
+    roster_lines = doc.roster_names.get("entries", {})
     fields = []
     for entry in doc.entries:
         value = entry.to_dict()
         display_name = legacy_display_name(entry, doc.voice_evidence, doc.voice_base)
         if display_name is not None:
             value["speaker"] = display_name
+        if entry.entry_id in roster_lines:
+            # An automatic roster guess beats diarization names and loses to
+            # every human decision below.
+            value["speaker"] = roster[roster_lines[entry.entry_id]]
         key = scope_key(
             entry.run_id, entry.segment_id, entry.source, entry.cluster_label or ""
         )
@@ -260,6 +267,24 @@ def validate_projection_metadata(key: str, correction: object) -> None:
     ):
         raise DocumentCorruptError("unsupported recording metadata")
     value = correction["value"]
+    if key == ROSTER_NAMES_KEY:
+        members, lines = value.get("members"), value.get("entries")
+        if (
+            not all(
+                isinstance(value.get(k), str) for k in ("recording_id", "source_sha256")
+            )
+            or not isinstance(members, list)
+            or not all(isinstance(name, str) and name for name in members)
+            or not isinstance(lines, dict)
+            or not all(
+                isinstance(entry_id, str)
+                and type(index) is int
+                and 0 <= index < len(members)
+                for entry_id, index in lines.items()
+            )
+        ):
+            raise DocumentCorruptError("invalid roster name metadata")
+        return
     if key == SUMMARY_KEY:
         if not all(
             isinstance(value.get(k), str) and value[k]

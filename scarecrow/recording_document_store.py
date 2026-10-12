@@ -56,6 +56,7 @@ from .recording_document_mutations import (
 )
 from .recording_document_projection import (
     METADATA_KEYS,
+    ROSTER_NAMES_KEY,
     SUMMARY_KEY,
     VOICE_KEY,
     apply_projection,
@@ -386,9 +387,11 @@ class RecordingDocumentStore:
             voice = corrections.get(VOICE_KEY, {}).get("value", {})
             doc.voice_assignments = voice.get("assignments", {})
             doc.entry_voice_overrides = voice.get("entries", {})
+            doc.roster_names = corrections.get(ROSTER_NAMES_KEY, {}).get("value", {})
             for decision in [
                 *doc.voice_assignments.values(),
                 *doc.entry_voice_overrides.values(),
+                *([doc.roster_names] if doc.roster_names else []),
             ]:
                 if (
                     decision.get("recording_id") != doc.session_id

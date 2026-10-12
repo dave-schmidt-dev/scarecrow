@@ -629,6 +629,7 @@ class RecordingDocument:
     voice_evidence: dict = field(default_factory=dict)
     voice_assignments: dict = field(default_factory=dict)
     entry_voice_overrides: dict = field(default_factory=dict)
+    roster_names: dict = field(default_factory=dict)
     summary_selection: dict = field(default_factory=dict)
 
     def history_metadata(self) -> dict[str, object]:

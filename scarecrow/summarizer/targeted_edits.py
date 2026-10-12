@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from scarecrow.recording_document_projection import project_events
-
 from .footer import _split_summary_footer, log
 from .generation import (
     GenerationAdmission,
@@ -16,6 +14,7 @@ from .generation import (
     admit_generation,
     generate_summary_version,
     publish_admitted_summary,
+    summary_events,
 )
 from .prompts import _targeted_edit_prompt
 from .requests import canonical, digest, safe_id
@@ -267,9 +266,7 @@ def publish_nonmodel_revision(
         "recording_id": recording_id,
         "expected_revision": expected_revision,
         "snapshot": snapshot,
-        "events": project_events(
-            [json.loads(line) for line in raw.splitlines() if line], snapshot
-        ),
+        "events": summary_events(raw, snapshot, session),
         "job": None,
         "origin": origin,
         "parent": parent,

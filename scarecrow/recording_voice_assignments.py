@@ -21,6 +21,7 @@ from .recording_document_projection import (
     project_recording_document,
     scope_key,
 )
+from .recording_live_publication import hide_removed_lines, set_roster_names
 from .recording_summary_selection import (
     metadata_correction,
     publish_metadata,
@@ -315,6 +316,12 @@ def live_entry_names(ops: list[dict], entries) -> dict[str, tuple[str, bool]]:
     return live_journal_view(ops, entries).names
 
 
+def _human_names(names: dict[str, tuple[str, bool]]) -> tuple[dict, int]:
+    """Human ``{entry_id: name}`` plus the count of automatic names left over."""
+    human = {k: name for k, (name, auto) in names.items() if not auto}
+    return human, len(names) - len(human)
+
+
 def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:
     """Split :func:`live_entry_names` into human names and a detect-only count.
 
@@ -322,19 +329,21 @@ def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:
     publication path writes ``{entry_id: name}`` for human speakers and merely
     counts the library-detected ones.
     """
-    names = live_entry_names(ops, entries)
-    human = {k: name for k, (name, auto) in names.items() if not auto}
-    return human, len(names) - len(human)
+    return _human_names(live_entry_names(ops, entries))
 
 
 def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
-    """Publish live journal speaker names as guarded entry voice overrides.
+    """Publish the live journal into the recording document in one mutation.
 
     Runs only after the ``.active`` marker is released; a read-only or
-    conflicted document is refused without raising. Existing human entry
-    overrides are never replaced. Library-detected names are classified but
-    not written because the voice metadata validator accepts only human
-    provenance. Returns the receipt, or None when nothing is published.
+    conflicted document is refused without raising. Human names become guarded
+    entry voice overrides and existing human overrides are never replaced. In
+    open-set mode library-detected names are classified but not written because
+    the voice metadata validator accepts only human provenance. With a roster
+    the automatic member names are written as their own record, and lines the
+    owner removed become document deletions (see ``recording_live_publication``),
+    so no consumer needs the journal. Returns the receipt, or None when nothing
+    changed.
     """
     from .live_speaker_labels import JOURNAL_FILENAME, read_ops
 
@@ -367,8 +376,9 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
             log.info("live speaker publication refused: %s", doc.conflict_reason)
             return None
         transcript = [e for e in doc.entries if e.entry_type == "transcript"]
-        names, detect_only = _live_publication_names(ops, transcript)
-        if detect_only:
+        view = live_journal_view(ops, transcript)
+        names, detect_only = _human_names(view.names)
+        if detect_only and not view.attendees:
             log.info("live speaker publication deferred %d detected names", detect_only)
         corrections = state_at(
             doc.history_checkpoint, doc.base_revision, doc.history, doc.revision
@@ -398,9 +408,7 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
                 "action": LIVE_PUBLICATION_ACTION,
             }
             added += 1
-        if not added:
-            return None
-        if len(entries) > LIVE_PUBLICATION_MAX_ENTRIES:
+        if added and len(entries) > LIVE_PUBLICATION_MAX_ENTRIES:
             # Each voice edit stores the whole entries map before and after, so a
             # larger map would block every later human voice edit on this recording.
             log.warning(
@@ -409,10 +417,16 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
                 len(entries),
                 LIVE_PUBLICATION_MAX_ENTRIES,
             )
+            added = 0
+        removed = hide_removed_lines(corrections, transcript, view.excluded)
+        automatic = {k: n for k, (n, auto) in view.names.items() if auto}
+        named = view.attendees and set_roster_names(corrections, doc, automatic)
+        if not (added or removed or named):
             return None
-        corrections[VOICE_KEY] = metadata_correction(
-            {"assignments": dict(value["assignments"]), "entries": entries}
-        )
+        if added:
+            corrections[VOICE_KEY] = metadata_correction(
+                {"assignments": dict(value["assignments"]), "entries": entries}
+            )
         return publish_metadata(
             store,
             session,

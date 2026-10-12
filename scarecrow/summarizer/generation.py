@@ -148,6 +148,20 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
     return result
 
 
+def summary_events(raw: bytes, projection: dict, session: Path) -> list[dict]:
+    """Effective events every summary version is built from and exported with.
+
+    The recording projection plus the live journal overlay (roster names,
+    attendees note, removed lines). Model generation and human or non-model
+    revisions share this one path, so a correction round never brings back a
+    removed line or drops roster names.
+    """
+    events = [json.loads(line) for line in raw.splitlines() if line]
+    return overlay_live_speakers(
+        project_events(events, projection), projection, session
+    )
+
+
 def admit_generation(
     store,
     recording_id: str,
@@ -183,13 +197,7 @@ def admit_generation(
     raw = transcript.read_bytes()
     if digest(raw) != projection["source_digest"]:
         raise ValueError("source_drift")
-    events = overlay_live_speakers(
-        project_events(
-            [json.loads(line) for line in raw.splitlines() if line], projection
-        ),
-        projection,
-        session,
-    )
+    events = summary_events(raw, projection, session)
     n_segments = 1 + sum(e.get("type") == "segment_boundary" for e in events)
     parts = _extract_segment_events(events, n_segments)
     prompts = []
