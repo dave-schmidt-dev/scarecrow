@@ -21,7 +21,11 @@ from .recording_document_projection import (
     project_recording_document,
     scope_key,
 )
-from .recording_live_publication import hide_removed_lines, set_roster_names
+from .recording_live_publication import (
+    hide_removed_lines,
+    keep_selected_summary_current,
+    set_roster_names,
+)
 from .recording_summary_selection import (
     metadata_correction,
     publish_metadata,
@@ -427,6 +431,7 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
             corrections[VOICE_KEY] = metadata_correction(
                 {"assignments": dict(value["assignments"]), "entries": entries}
             )
+        keep_selected_summary_current(corrections, doc, session)
         return publish_metadata(
             store,
             session,

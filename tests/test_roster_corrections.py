@@ -27,7 +27,11 @@ from scarecrow.recording_document_projection import (
 from scarecrow.recording_document_store import RecordingDocumentStore
 from scarecrow.recording_summary_selection import metadata_correction, publish_metadata
 from scarecrow.summarizer.events import _read_events
-from scarecrow.summarizer.generation import admit_generation, publish_human_revision
+from scarecrow.summarizer.generation import (
+    admit_generation,
+    generate_summary_version,
+    publish_human_revision,
+)
 from scarecrow.summarizer.targeted_edits import (
     admit_targeted_edit,
     apply_targeted_edits,
@@ -38,6 +42,8 @@ from tests.test_summary_roster import (
     A,
     B,
     C,
+    _journal,
+    _op,
     _seed,
     assign,
     detect,
@@ -353,3 +359,142 @@ def test_a_roster_record_from_another_source_is_refused(tmp_path):
     )
     with pytest.raises(DocumentSourceConflictError):
         store.load_document("synthetic")
+
+
+# --------------------------------- the Process summary stays current (item 3)
+
+
+def _select_summary(store, job, admission_id="process") -> str:
+    """What Process does before publication: build and select a journal summary."""
+    admission = admit_generation(
+        store,
+        "synthetic",
+        _revision(store),
+        job,
+        admission_id=admission_id,
+        context_budget=8192,
+    )
+    outcome = generate_summary_version(
+        store,
+        admission,
+        owner=ExistingOwner(FakeCompletion()),
+        select=True,
+        pdf_adapter=fake_pdf,
+    )
+    assert outcome.selection == "selected"
+    return admission_id
+
+
+def _projection(store) -> dict:
+    return project_recording_document(store.load_document("synthetic"))
+
+
+def _owner_edit(store, kind: str) -> None:
+    doc = store.load_document("synthetic")
+    entry = next(e for e in doc.entries if e.entry_id == "line_0")
+    guard = {
+        "expected_revision": doc.revision,
+        "expected_source_sha256": doc.source_sha256,
+    }
+    if kind == "voice":
+        store.recording_voice_assign(
+            "synthetic",
+            run_id="run-A",
+            segment_id="1",
+            source="sys",
+            cluster_label="SPEAKER_00",
+            name="Owner Fix",
+            mutation_id="owner-rename",
+            entry_id="line_2",
+            confirm_whole_entry=True,
+            **guard,
+        )
+        return
+    edit = {
+        "text": "owner edit" if kind == "text" else entry.text,
+        "is_deleted": kind == "delete",
+        "entry_id": "line_0",
+        "expected_digest": entry.source_digest,
+    }
+    store.apply_edits("synthetic", edits=[edit], mutation_id=f"owner-{kind}", **guard)
+
+
+def test_roster_summary_selected_before_publication_stays_current(tmp_path):
+    store, session, job = _seed(tmp_path, PICKED)
+    version = _select_summary(store, job)
+    before = _projection(store)
+    assert before["selected_summary_stale"] is False
+    assert _publish(store, session) is not None
+    after = _projection(store)  # names and the removal changed the input digest
+    assert after["input_digest"] != before["input_digest"]
+    assert after["selected_summary_version_id"] == version
+    assert after["selected_summary_stale"] is False
+    assert store.load_document("synthetic").summary_text is not None  # still resolves
+    assert _publish(store, session).mutation_id  # idempotent, still current
+    assert _projection(store)["selected_summary_stale"] is False
+
+
+@pytest.mark.parametrize("kind", ["text", "delete", "voice"])
+def test_an_owner_edit_after_publication_marks_the_summary_out_of_date(tmp_path, kind):
+    store, session, job = _seed(tmp_path, PICKED)
+    _select_summary(store, job)
+    _publish(store, session)
+    assert _projection(store)["selected_summary_stale"] is False
+    _owner_edit(store, kind)
+    assert _projection(store)["selected_summary_stale"] is True
+
+
+def test_restoring_the_removed_line_marks_the_summary_out_of_date(tmp_path):
+    store, session, job = _seed(tmp_path, PICKED)
+    _select_summary(store, job)
+    _publish(store, session)
+    doc = store.load_document("synthetic")
+    entry = next(e for e in doc.entries if e.entry_id == "line_1")
+    store.apply_edits(
+        "synthetic",
+        edits=[
+            {
+                "entry_id": "line_1",
+                "text": entry.text,
+                "is_deleted": False,
+                "expected_digest": entry.source_digest,
+            }
+        ],
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+        mutation_id="restore",
+    )
+    assert _projection(store)["selected_summary_stale"] is True
+
+
+def test_open_set_human_names_and_removals_keep_the_summary_current(tmp_path):
+    ops = [
+        _op("l1", op="label", speaker_id="ls:60", name="Human Hana"),
+        _op("a1", op="assign", entry_id="line_2", speaker_id="ls:60", scope="turn"),
+        exclude("line_1"),
+    ]
+    store, session, job = _seed(tmp_path, ops)
+    _select_summary(store, job)
+    before = _projection(store)["input_digest"]
+    assert _publish(store, session) is not None
+    after = _projection(store)
+    assert after["input_digest"] != before  # the same false flag existed for names
+    assert after["selected_summary_stale"] is False
+    assert _names(store)["line_2"] == "Human Hana"
+
+
+def test_a_summary_built_from_other_content_is_left_out_of_date(tmp_path):
+    store, session, job = _seed(tmp_path, [])  # the journal was empty at Process time
+    _select_summary(store, job)
+    _journal(session, PICKED)  # ...and only later gained names and a removal
+    _publish(store, session)
+    assert _projection(store)["selected_summary_stale"] is True
+
+
+def test_a_summary_already_out_of_date_stays_out_of_date(tmp_path):
+    store, session, job = _seed(tmp_path, PICKED)
+    _select_summary(store, job)
+    _owner_edit(store, "text")  # changed before the publication
+    assert _projection(store)["selected_summary_stale"] is True
+    _publish(store, session)
+    assert _projection(store)["selected_summary_stale"] is True

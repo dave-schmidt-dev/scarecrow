@@ -128,7 +128,9 @@ def project_recording_document(doc: RecordingDocument) -> dict:
         "selected_summary_version_id": selected.get("version_id"),
         "selected_summary_input_digest": selected.get("input_digest"),
         "selected_summary_stale": bool(
-            selected and selected.get("input_digest") != input_digest
+            selected
+            and selected.get("current_input_digest", selected.get("input_digest"))
+            != input_digest
         ),
         "history_metadata": doc.history_metadata(),
     }
@@ -290,6 +292,8 @@ def validate_projection_metadata(key: str, correction: object) -> None:
             isinstance(value.get(k), str) and value[k]
             for k in ("version_id", "input_digest", "manifest_digest")
         ) or not isinstance(value.get("artifacts"), dict):
+            raise DocumentCorruptError("invalid summary selection metadata")
+        if not isinstance(value.get("current_input_digest", ""), str):
             raise DocumentCorruptError("invalid summary selection metadata")
         return
     if set(value) != {"assignments", "entries"}:
