@@ -94,6 +94,8 @@ public struct ScarecrowSpeakerTurnRow: View {
         .contextMenu {
             if let onRemoveLine {
                 Button { onRemoveLine(turn.id) } label: { Label("Remove line", systemImage: "minus.circle") }
+                    .disabled(!turn.canRemoveLine)
+                    .help(removeLineHelp)
             }
         }
         .accessibilityIdentifier("scarecrow.capture.turn.\(turn.id)")
@@ -109,10 +111,16 @@ public struct ScarecrowSpeakerTurnRow: View {
                     .background(Color.scarecrowBackground.opacity(0.9), in: Circle())
             }
             .buttonStyle(.plain)
-            .help("Remove line")
+            .disabled(!turn.canRemoveLine)
+            .help(removeLineHelp)
             .accessibilityLabel("Remove line")
             .accessibilityIdentifier("scarecrow.capture.removeLine")
         }
+    }
+
+    /// A split part explains how to remove it; a whole line keeps the short action name.
+    private var removeLineHelp: String {
+        turn.canRemoveLine ? "Remove line" : ScarecrowSpeakerTurn.rejoinToRemoveHelp
     }
 
     /// Split segments always show their chip: it is the only way to reach Rejoin.

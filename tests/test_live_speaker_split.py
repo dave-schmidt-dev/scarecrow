@@ -13,9 +13,11 @@ from scarecrow.config import Config
 from scarecrow.live_speaker_labels import (
     LiveSpeakerState,
     fold,
+    read_ops,
     snapshot,
     validate_op,
 )
+from scarecrow.live_speaker_roster import check_admission
 from scarecrow.live_speaker_split import split_parent
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.runtime_protocol import (
@@ -420,3 +422,68 @@ def test_runtime_accepts_sub_entry_and_rejects_unknown_parent(tmp_path: Path) ->
         assert events[-1].payload["splits"] == {SPLIT_ENTRY: [2]}
     finally:
         coordinator.shutdown()
+
+
+def _dispatch_exclude(coordinator: RuntimeCoordinator, entry_id: str, request_id: str):
+    return coordinator.dispatch(
+        RuntimeCommand(
+            name=CommandName.LIVE_SPEAKER_OP,
+            request_id=request_id,
+            payload={"op": "exclude", "entry_id": entry_id},
+        )
+    )
+
+
+def test_exclude_refuses_a_split_part_and_the_parent_hides_every_part(
+    tmp_path: Path,
+) -> None:
+    session_dir, coordinator = _setup_live_session(tmp_path)
+    try:
+        split = RuntimeCommand(
+            name=CommandName.LIVE_SPEAKER_OP,
+            request_id="req_split",
+            payload={"op": "split", "entry_id": SPLIT_ENTRY, "at_words": [2]},
+        )
+        assert coordinator.dispatch(split).ok is True
+        coordinator.drain_events()
+
+        for part in ("line_3~1", "line_3~2"):
+            refused = _dispatch_exclude(coordinator, part, f"req_{part}")
+            assert refused.ok is False
+            assert refused.error_code == RuntimeErrorCode.INVALID_COMMAND
+            assert "Rejoin the line to remove it" in refused.error
+        journal = [
+            json.loads(line)
+            for line in (session_dir / "speaker_ops.jsonl").read_text().splitlines()
+        ]
+        assert [op["op"] for op in journal] == ["split"]
+        assert not [
+            e for e in coordinator.drain_events() if e.name is EventName.LIVE_SPEAKERS
+        ]
+
+        removed = _dispatch_exclude(coordinator, SPLIT_ENTRY, "req_parent")
+        assert removed.ok is True
+        assert removed.payload["excluded"] == [SPLIT_ENTRY, "line_3~1", "line_3~2"]
+    finally:
+        coordinator.shutdown()
+
+
+def test_a_journaled_split_part_exclude_still_reads_and_folds(tmp_path: Path) -> None:
+    """Admission refuses new child excludes; an older journal stays readable."""
+    (tmp_path / "speaker_ops.jsonl").write_text(
+        "".join(
+            json.dumps(op) + "\n"
+            for op in (
+                _op("s", op="split", entry_id=SPLIT_ENTRY, at_words=[2]),
+                _op("x", op="exclude", entry_id="line_3~2"),
+            )
+        ),
+        encoding="utf-8",
+    )
+    ops, skipped = read_ops(tmp_path)
+    assert (len(ops), skipped) == (2, 0)
+    state = fold(ops, [(SPLIT_ENTRY, "mic")])
+    assert state.excluded == ("line_3~2",)
+    with pytest.raises(ValueError, match="Rejoin the line to remove it"):
+        check_admission({"op": "exclude", "entry_id": "line_3~2"}, state, ops)
+    check_admission({"op": "exclude", "entry_id": SPLIT_ENTRY}, state, ops)

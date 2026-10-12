@@ -66,9 +66,11 @@ extension ScarecrowLocalRecorderViewModel {
     }
 
     /// Removes one transcript line from the live view; Undo in the notice brings it back.
-    /// A failure is reported in the recorder error area and nothing is hidden.
+    /// A failure is reported in the recorder error area and nothing is hidden. A split part is
+    /// never sent: the finished recording only knows whole lines, so the owner rejoins it first.
     public func removeLine(_ entryID: String) async {
-        guard !entryID.isEmpty, !removingEntryIDs.contains(entryID),
+        guard !entryID.isEmpty, ScarecrowSpeakerTurn.splitParentID(of: entryID) == nil,
+              !removingEntryIDs.contains(entryID),
               !liveExcludedEntries.contains(entryID) else { return }
         removingEntryIDs.insert(entryID)
         defer { removingEntryIDs.remove(entryID) }

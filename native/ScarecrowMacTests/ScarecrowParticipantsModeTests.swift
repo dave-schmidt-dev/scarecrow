@@ -348,6 +348,56 @@ final class ScarecrowParticipantsModeTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(model.captureSpeakerTurns).count, 0)
     }
 
+    func testSplitPartCannotBeRemovedAndItsPopoverSendsNothing() async throws {
+        XCTAssertTrue(turn("line_5").canRemoveLine)
+        XCTAssertFalse(turn("line_5~1", parent: "line_5").canRemoveLine)
+        XCTAssertFalse(turn("line_5~2", parent: "line_5").canRemoveLine)
+        XCTAssertEqual(ScarecrowSpeakerTurn.rejoinToRemoveHelp, "Rejoin the line to remove it")
+
+        let members = try ScarecrowLiveSpeakers.decode(Self.snapshotPayload(sessionID: sessionID)).pickerSpeakers
+        for (label, speakers) in [("open-set", [ScarecrowLiveSpeaker]()), ("roster", members)] {
+            var ops: [ScarecrowLiveSpeakerOp] = []
+            let part = ScarecrowSpeakerPopoverViewModel(
+                turn: turn("line_5~2", parent: "line_5"), otherSpeakers: speakers,
+                onOp: { ops.append($0) }, onDismiss: {})
+            XCTAssertFalse(part.canRemoveLine, label)
+            await part.removeLine()
+            XCTAssertEqual(ops, [], label)
+
+            let whole = ScarecrowSpeakerPopoverViewModel(
+                turn: turn("line_5"), otherSpeakers: speakers, onOp: { ops.append($0) }, onDismiss: {})
+            XCTAssertTrue(whole.canRemoveLine, label)
+            await whole.removeLine()
+            XCTAssertEqual(ops, [.exclude(entryID: "line_5")], label)
+        }
+    }
+
+    func testSplitPartIdsAreRecognisedLikeTheRuntime() {
+        for (id, parent) in [("line_1~1", "line_1"), ("line_1~4", "line_1")] {
+            XCTAssertEqual(ScarecrowSpeakerTurn.splitParentID(of: id), parent, id)
+        }
+        for id in ["line_1", "line_1~0", "line_1~5", "line_1~", "~1", "line_1~a", "line_1~-1", "line_1~٣", "a~b~2", ""] {
+            XCTAssertNil(ScarecrowSpeakerTurn.splitParentID(of: id), id)
+        }
+    }
+
+    func testRemoveLineNeverSendsASplitPartButStillRemovesTheWholeLine() async throws {
+        let bridge = RosterScriptBridge(sessionID: sessionID)
+        let model = makeModel(bridge)
+        try mount(model, [("line_0", "mic", "One", nil), ("line_1", "sys", "Two", nil)])
+        try roster(model)
+
+        await model.removeLine("line_1~2")
+        await model.removeLine("line_1~1")
+        XCTAssertEqual(bridge.ops.count, 0, "A split part is never journaled as an exclude")
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.removedLines, [])
+
+        await model.removeLine("line_1")
+        XCTAssertEqual(bridge.ops.compactMap { $0["entry_id"] as? String }, ["line_1"])
+        XCTAssertEqual(model.liveExcludedEntries, ["line_1"])
+    }
+
     func testExcludedSegmentAndWholeLineLeaveTheTurnsAndBlocks() {
         let words: [ScarecrowLiveWord] = [("One", 0.0), ("two", 0.5), ("three", 1.0), ("four", 1.5)]
             .map { ScarecrowLiveWord(start: $0.1, end: $0.1 + 0.4, text: $0.0) }

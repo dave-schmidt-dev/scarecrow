@@ -156,8 +156,9 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
         await perform(.unsplit(entryID: parentEntryID))
     }
 
-    /// Any line, in either mode, can be removed from the transcript; Undo brings it back.
-    public var canRemoveLine: Bool { !turn.id.isEmpty }
+    /// Any whole line, in either mode, can be removed from the transcript; Undo brings it back.
+    /// A split part cannot: rejoin the line first (removing the whole line hides every part).
+    public var canRemoveLine: Bool { turn.canRemoveLine }
 
     public func removeLine() async {
         guard canRemoveLine else { return }
@@ -276,7 +277,9 @@ public struct ScarecrowSpeakerPopover: View {
             }
             .scarecrowFont(ScarecrowFont.label)
             .disabled(!viewModel.canRemoveLine)
-            .help("Remove this line from the transcript. Undo brings it back.")
+            .help(viewModel.canRemoveLine
+                  ? "Remove this line from the transcript. Undo brings it back."
+                  : ScarecrowSpeakerTurn.rejoinToRemoveHelp)
             .accessibilityIdentifier("scarecrow.speakerPopover.removeLine")
 
             // Undo

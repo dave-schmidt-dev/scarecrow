@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Mac 0.5.4: Remove line is disabled on a split part of a line ("Rejoin the line to remove it"), and the runtime refuses a new `exclude` of a split part. Removing a part hid it only in the live view, so it reappeared in the finished recording and summary; remove the whole line instead, which hides every part.
 - Mac 0.5.4: The live summary no longer freezes on one bad batch. A rejected item degrades its speaker label instead of failing the whole batch, a batch is tried at most three times and then skipped with a visible warning, and the last 50 rejections are kept in `<session>/live_summary_rejects.jsonl` for diagnosis.
 - Mac 0.5.4: The live summary model no longer reloads about every 40 seconds. Transport failures are counted per kind and every reload is logged with its reason; after three reloads in ten minutes the live summary pauses with a visible warning instead of reloading again.
 - Mac 0.5.4: The Process summary no longer shows "out of date" right after speaker names are published to the recording.

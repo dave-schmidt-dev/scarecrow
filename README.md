@@ -266,7 +266,7 @@ Fill in the Participants note to switch Capture to a closed list of names. Write
 
 With a list in place, every line is labeled with one of those names; there is no "Speaker N" or "Unidentified", and no typing or merging. Pick a name from a line's speaker badge to bind that voice: earlier and later lines from the same voice follow, and Undo restores the voices the pick displaced. Your picks are appended to `<session>/speaker_ops.jsonl` (`roster`, `bind` and `exclude` operations) and always win over detection. Summaries, tasks, the finished recording and exports use the same names, and the post-stop summary lists the attendees. With no list, or more than 12 names (a `participants_over_limit` warning), Capture uses open-set speakers as before.
 
-"Remove line" (hover button or context menu, with Undo) excludes a stray or hallucinated line. Removed lines are left out of summaries, tasks, the finished recording and exports, and are not used to learn voices. When the recording is published they are stored as deleted corrections, restorable from the recording's history.
+"Remove line" (hover button or context menu, with Undo) excludes a stray or hallucinated line. Removed lines are left out of summaries, tasks, the finished recording and exports, and are not used to learn voices. When the recording is published they are stored as deleted corrections, restorable from the recording's history. A line the live view has split into parts cannot be removed one part at a time, because the finished recording only knows whole lines: the part's Remove line is disabled ("Rejoin the line to remove it"), and removing the whole line hides every part.
 
 Each speaker badge has its own color from an eight-color palette.
 

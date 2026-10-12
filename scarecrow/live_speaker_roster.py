@@ -13,6 +13,8 @@ Journaled shapes (``op``, ``op_id`` and ``ts`` as for every journal op):
   carries) to a member; ``entry_id`` is the picked line and is required for
   ``by="human"``.
 * ``exclude``: ``{entry_id}`` hides a transcript line; ``undo`` reverses it.
+  Admission refuses a split child id (``<parent>~<k>``): remove the whole line.
+  A child ``exclude`` already journaled still folds (it hides that part live).
 
 Resolution per entry, strongest first: line-only human ``assign`` to a member,
 latest human ``bind`` of the entry's cluster, latest auto ``bind``, the
@@ -38,6 +40,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple
+
+from .live_speaker_split import split_parent
 
 MAX_ROSTER_MEMBERS = 12
 HOMES = ("mic", "sys", "any")
@@ -189,6 +193,13 @@ def check_admission(op: Mapping[str, object], state, ops) -> None:
     elif kind == "bind":
         if op["member"] not in members:
             raise ValueError("bind requires a current roster member")
+    elif kind == "exclude":
+        # Post-stop consumers hold whole persisted lines and never see a part.
+        if split_parent(op["entry_id"]) is not None:
+            raise ValueError(
+                "A split part cannot be removed on its own. Rejoin the line to "
+                "remove it."
+            )
     elif members and kind in _OPEN_SET_ONLY:
         raise ValueError(f"{kind} is not allowed while a roster is active")
     elif members and kind == "assign" and op["speaker_id"] not in members:

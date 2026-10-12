@@ -40,6 +40,26 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
         self.colorIndex = colorIndex
     }
 
+    /// Tooltip for a Remove line control on a split part, shared by every Remove affordance.
+    public static let rejoinToRemoveHelp = "Rejoin the line to remove it"
+
+    /// Parent line id of a `<parent>~<k>` split-part id (k in 1...4), or nil for a whole line.
+    /// Mirrors `live_speaker_split.split_parent`, which the runtime uses to refuse a part removal.
+    public static func splitParentID(of entryID: String) -> String? {
+        guard let tilde = entryID.firstIndex(of: "~") else { return nil }
+        let parent = entryID[..<tilde]
+        let suffix = entryID[entryID.index(after: tilde)...]
+        guard !parent.isEmpty, !suffix.isEmpty, suffix.allSatisfy({ ("0"..."9").contains($0) }),
+              let part = Int(suffix), (1...4).contains(part) else { return nil }
+        return String(parent)
+    }
+
+    /// A whole line can be removed; a split part cannot, because the finished recording only
+    /// knows whole lines. Rejoin the parts first (the whole line removes every part).
+    public var canRemoveLine: Bool {
+        !id.isEmpty && parentEntryID == nil && Self.splitParentID(of: id) == nil
+    }
+
     /// True when this turn continues `previous`: same speaker on the same source,
     /// so Capture shows the speaker chip and source tag only once per run.
     public func continues(_ previous: ScarecrowSpeakerTurn?) -> Bool {
@@ -58,7 +78,8 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
     /// labels ("Speaker 1", "Speaker 2", ...), customizable via the optional `speakers` map.
     /// An entry named by `splits` expands into one `~k` turn per word segment. `colorIndexes`
     /// maps speaker ids to the snapshot badge index, and `excluded` lists lines the owner removed
-    /// (a whole line or a single `~k` segment); neither appears as a turn.
+    /// (a whole line; a single `~k` segment only from a journal written before parts became
+    /// irremovable); neither appears as a turn.
     public static func turns(
         from entries: [ScarecrowLiveEntry],
         speakers: [String: String] = [:],
