@@ -21,6 +21,13 @@ pre-roster speaker, the previous same-source entry's member, then the source
 prior. Ids of members from superseded roster ops resolve to the current member
 with the same casefolded name, so editing the roster keeps earlier evidence.
 
+A human ``bind`` of a cluster to a member displaces the other clusters of its
+source that an auto ``bind`` holds on that member: they take the member the
+picked cluster held just before (a swap). This is derived by replaying the
+active ``bind`` ops in order (:func:`effective_bindings`), never journaled, so
+undoing the pick restores every voice and a repeated pick of one line cannot
+leave a stale displacement behind.
+
 Provenance: only a line-only human ``assign`` and the ``entry_id`` of the
 latest human ``bind`` of its own cluster are human. Every other entry, even one
 relabeled by a human bind, stays automatic. ``fold`` exposes the human set as
@@ -228,6 +235,40 @@ def source_priors(members: Sequence[Mapping[str, str]]) -> dict[str, str]:
     return {"mic": owner, "sys": guest}
 
 
+def effective_bindings(
+    active: Sequence[Mapping[str, object]],
+    member_for: Callable[[object], str | None],
+) -> dict[tuple[str, str], tuple[str, str, object]]:
+    """``(source, cluster) -> (member, by, entry_id)`` from the active ``bind`` ops.
+
+    A human bind beats any auto bind of its cluster, whenever either was
+    journaled. Replaying in order, a human bind of a cluster to a member the
+    cluster did not hold also moves every other cluster of the source that an
+    auto bind holds on that member to the member the cluster held just before.
+    ``member_for`` maps a bind's member id to a current member, or ``None``.
+    """
+    human: dict[tuple[str, str], tuple[str, object]] = {}
+    auto: dict[tuple[str, str], str] = {}
+    for op in active:
+        member = member_for(op.get("member", "")) if op.get("op") == "bind" else None
+        if member is None:
+            continue
+        key = (str(op.get("source", "")), str(op.get("cluster", "")))
+        if op.get("by") != "human":
+            auto[key] = member
+            continue
+        held = human[key][0] if key in human else auto.get(key)
+        if held is not None and held != member:
+            for other, bound in auto.items():
+                if other[0] == key[0] and other not in human and bound == member:
+                    auto[other] = held  # reassigning a value keeps iteration valid
+        human[key] = (member, op.get("entry_id"))
+    return {
+        **{key: (member, "auto", None) for key, member in auto.items()},
+        **{key: (member, "human", eid) for key, (member, eid) in human.items()},
+    }
+
+
 def fold_roster(
     members: Sequence[Mapping[str, str]],
     active: Sequence[Mapping[str, object]],
@@ -255,11 +296,9 @@ def fold_roster(
     detected: dict[str, str] = {}
     cluster_of: dict[str, str] = {}
     pinned: dict[str, str] = {}
-    human_bind: dict[tuple[str, str], tuple[str, object]] = {}
-    auto_bind: dict[tuple[str, str], str] = {}
     for op in active:
         kind, entry_id = op.get("op"), str(op.get("entry_id", ""))
-        member = member_for(op.get("member" if kind == "bind" else "speaker_id", ""))
+        member = member_for(op.get("speaker_id", ""))
         if kind == "detect":
             if member is not None:
                 detected[entry_id] = member
@@ -267,12 +306,7 @@ def fold_roster(
                 cluster_of[entry_id] = str(op["cluster"])
         elif kind == "assign" and member is not None:
             pinned[entry_id] = member
-        elif kind == "bind" and member is not None:
-            key = (str(op.get("source", "")), str(op.get("cluster", "")))
-            if op.get("by") == "human":
-                human_bind[key] = (member, op.get("entry_id"))
-            else:
-                auto_bind[key] = member
+    bound = effective_bindings(active, member_for)
 
     prior = source_priors(members)
     hidden = set(excluded)
@@ -284,12 +318,10 @@ def fold_roster(
         member = pinned.get(entry_id)
         if member is not None:
             human.add(entry_id)
-        elif key in human_bind:
-            member = human_bind[key][0]
-            if human_bind[key][1] == entry_id:
+        elif key in bound:
+            member, by, picked = bound[key]
+            if by == "human" and picked == entry_id:
                 human.add(entry_id)
-        elif key in auto_bind:
-            member = auto_bind[key]
         else:
             name = old_names.get(old_assignments.get(entry_id, ""), "")
             member = detected.get(entry_id) or by_name.get(name.casefold())

@@ -24,7 +24,9 @@ by name), so a roster edit rebuilds them and a cluster whose member left the
 roster is rebound. Clusters learn labels only from human provenance
 (``LiveSpeakerState.human_entries``): a line-only human ``assign`` seeds a
 pinned cluster from that line's cached vector; auto binds and detects never
-teach a cluster anything.
+teach a cluster anything. A removed line (an active ``exclude``, split children
+included) teaches nothing: it seeds no pin, and one that reaches the detector
+already removed is skipped, so it neither opens a cluster nor moves a centroid.
 
 The detector is the only writer of cluster state. :func:`roster_pick` only reads
 it, to turn a member pick into a voice-wide human ``bind`` (decision 3). A line
@@ -45,7 +47,8 @@ import numpy as np
 
 from .live_speaker_changes import active_ops, speech_seconds, unit
 from .live_speaker_labels import append_op, fold, journal_transaction, read_ops
-from .live_speaker_roster import active_members, members_of
+from .live_speaker_roster import active_members, effective_bindings, members_of
+from .live_speaker_split import split_parent
 
 VECTOR_CACHE_SIZE = 2000
 MIN_WORDS = 3
@@ -108,18 +111,21 @@ def member_resolver(active: Sequence[Mapping[str, object]], members):
 
 
 def current_bindings(active, resolve) -> dict[tuple[str, str], tuple[str, str]]:
-    """``(source, cluster) -> (member, by)``: latest human bind, else latest auto."""
-    human: dict[tuple[str, str], str] = {}
-    auto: dict[tuple[str, str], str] = {}
-    for op in active:
-        member = resolve(op.get("member")) if op.get("op") == "bind" else None
-        if member is not None:
-            key = (str(op.get("source")), str(op.get("cluster")))
-            (human if op.get("by") == "human" else auto)[key] = member
-    return {
-        **{key: (member, "auto") for key, member in auto.items()},
-        **{key: (member, "human") for key, member in human.items()},
-    }
+    """``(source, cluster) -> (member, by)`` as the fold resolves the binds."""
+    found = effective_bindings(active, resolve)
+    return {key: (member, by) for key, (member, by, _) in found.items()}
+
+
+def hidden_entries(active) -> frozenset[str]:
+    """Entry ids targeted by a non-undone ``exclude`` (``active`` is undo-resolved)."""
+    return frozenset(
+        str(op.get("entry_id")) for op in active if op.get("op") == "exclude"
+    )
+
+
+def is_removed(hidden: frozenset[str], entry_id: str) -> bool:
+    """True for an excluded entry or a split child of one."""
+    return entry_id in hidden or split_parent(entry_id) in hidden
 
 
 def _choose_member(pool, load: Counter, vector, library) -> str:
@@ -156,13 +162,14 @@ def _sync_pins(rs: RosterState, ops, active, entries) -> dict[str, str]:
     A pinned cluster lives exactly while its seed line is a human entry (a
     line-only ``assign``), so undoing the assign removes it. It is seeded from
     the line's cached vector when that vector is reliable, and its member is the
-    seed line's folded speaker.
+    seed line's folded speaker. An excluded seed line drops its pin; undoing
+    the exclude seeds it again.
     """
     assigned = {str(op["entry_id"]) for op in active if op.get("op") == "assign"}
     if not assigned and not any(c.pin for cs in rs.clusters.values() for c in cs):
         return {}
     state = fold(ops, entries)
-    human = assigned & state.human_entries
+    human = (assigned & state.human_entries) - set(state.excluded)
     for clusters in rs.clusters.values():
         clusters[:] = [c for c in clusters if c.pin is None or c.pin in human]
     have = {c.pin for cs in rs.clusters.values() for c in cs if c.pin}
@@ -233,8 +240,9 @@ def emit_roster_detect(
     """Journal one entry's bind (when it opens a cluster) and ``detect``.
 
     Returns False, writing nothing, when no roster is active so the caller can
-    take the open-set path. In-memory state changes only after the journal
-    accepted every op; journal errors propagate to the caller.
+    take the open-set path; a line that is already excluded writes nothing
+    either. In-memory state changes only after the journal accepted every op;
+    journal errors propagate to the caller.
     """
     with journal_transaction(session_dir) as tx:
         ops = read_ops(session_dir)[0]
@@ -242,6 +250,8 @@ def emit_roster_detect(
         members = active_members(active)
         if not members:
             return False
+        if is_removed(hidden_entries(active), entry_id):
+            return True  # a removed line is no evidence: no cluster, no centroid
         if not rs.scanned:
             _seed_issued(rs, ops)
         bindings = current_bindings(active, member_resolver(active, members))
@@ -318,9 +328,10 @@ def roster_pick(
     ``scope: turn``. When the picked line's cached vector sits within the join
     cosine of its cluster centroid, journals ``bind {source, cluster, member,
     by: human, entry_id}`` (relabeling every earlier and later line of that
-    voice) and returns it; another cluster of the source bound to the same
-    member by an auto bind alone is first rebound to the member the picked
-    cluster held. Returns ``None`` (the caller journals the line-only
+    voice) and returns it. A voice an auto bind holds on the picked member is
+    displaced to the member the picked voice held; the fold derives that swap
+    from the bind (``effective_bindings``), so undoing the pick restores both.
+    Returns ``None`` (the caller journals the line-only
     ``assign``; the detector then seeds a pinned cluster) when no roster is
     active, the detector or the line's vector is unavailable, the line inherited
     its cluster (short or ambiguous, so no vector placed it), or the vector
@@ -343,18 +354,6 @@ def roster_pick(
     )
     if cluster is None or float(np.dot(cluster.centroid, cached.vector)) < rs.join:
         return None
-    bindings = current_bindings(active, member_resolver(active, members))
-    held = bindings.get((cached.source, cluster.key))
-    displaced = [
-        other.key
-        for other in rs.clusters.get(cached.source, ())
-        if other.pin is None
-        and other.key != cluster.key
-        and bindings.get((cached.source, other.key)) == (member, "auto")
-    ]
-    for key in displaced if held is not None and held[0] != member else ():
-        rebind = _auto_bind(cached.source, key, held[0])
-        append_op(session_dir, rebind, entries=entries, transaction=transaction)
     human = {
         "op": "bind",
         "source": cached.source,

@@ -45,6 +45,8 @@ from scarecrow.live_speaker_roster import current_members
 from scarecrow.live_speaker_roster_detection import (
     RosterState,
     emit_roster_detect,
+    hidden_entries,
+    is_removed,
     is_short,
 )
 from scarecrow.live_speaker_split import sub_entry_ids
@@ -385,6 +387,7 @@ class LiveSpeakerDetector:
             log.warning(
                 "Live speaker roster evidence deferred (%s)", type(exc).__name__
             )
+            self._evidence_notice()
         except ValueError:
             log.debug("Live speaker roster evidence admission rejected")
         except OSError:
@@ -666,14 +669,7 @@ class LiveSpeakerDetector:
                 "Live speaker evidence deferred: source validation unavailable (%s)",
                 type(exc).__name__,
             )
-            if self._on_notice is not None:
-                try:
-                    self._on_notice(
-                        "Speaker evidence unavailable: transcript source could not "
-                        "be validated; recording continues."
-                    )
-                except Exception:
-                    log.debug("Live speaker evidence notice failed", exc_info=True)
+            self._evidence_notice()
         except ValueError:
             restore_unpublished()
             log.debug("Live speaker evidence admission rejected")
@@ -682,6 +678,18 @@ class LiveSpeakerDetector:
             if not state.session_dir.is_dir():
                 return
             raise
+
+    def _evidence_notice(self) -> None:
+        """Tell the owner that speaker evidence could not be journaled."""
+        if self._on_notice is None:
+            return
+        try:
+            self._on_notice(
+                "Speaker evidence unavailable: transcript source could not "
+                "be validated; recording continues."
+            )
+        except Exception:
+            log.debug("Live speaker evidence notice failed", exc_info=True)
 
     def _snapshot(self) -> None:
         if self._on_snapshot is None:
@@ -707,9 +715,13 @@ class LiveSpeakerDetector:
 
     @staticmethod
     def _learn_from_humans(state: _Session, ops, canon) -> None:
-        """A human assign of a detected entry rebinds that entry's cluster."""
+        """A human assign of a detected entry rebinds that entry's cluster.
+
+        An assign on a removed (excluded) line teaches nothing.
+        """
+        hidden = hidden_entries(ops)
         for op in ops:
-            if op.get("op") == "assign":
+            if op.get("op") == "assign" and not is_removed(hidden, str(op["entry_id"])):
                 cluster = state.entry_clusters.get(str(op.get("entry_id")))
                 if cluster is not None:
                     cluster.speaker_id = str(op["speaker_id"])
@@ -719,9 +731,14 @@ class LiveSpeakerDetector:
 
     @staticmethod
     def _human_speaker(state: _Session, ops, source: str) -> str | None:
+        hidden = hidden_entries(ops)
         for op in reversed(ops):
             entry = str(op.get("entry_id"))
-            if op.get("op") == "assign" and state.entry_sources.get(entry) == source:
+            if (
+                op.get("op") == "assign"
+                and state.entry_sources.get(entry) == source
+                and not is_removed(hidden, entry)
+            ):
                 return str(op["speaker_id"])
         return None
 
