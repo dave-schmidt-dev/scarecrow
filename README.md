@@ -258,7 +258,17 @@ For ordinary live detection (Mac 0.5.2), a one-off novel voice remains **Unident
 
 Mid-line speaker changes (Mac 0.5.0): when detection hears the voice change inside a line, for example one person ending "got a lot better this year" and another answering "it did", it splits the line at the nearest word boundary into separate rows (`line_n~1`, `line_n~2`, ...), up to three changes per line. Each part has its own speaker chip; "Rejoin original line" on a later part undoes the split. Splitting needs STT word timings and lines between 3 and 30 seconds. A line you have already assigned or confirmed is never split. Set `SCARECROW_LIVE_SPLIT=0` to turn splitting off. Split parts stay live-only: they are not published to the recording document.
 
-When post-processing releases the recording, names you set or confirmed are saved to the recording document as human voice overrides; unnamed and library-only speakers stay with post-stop diarization for the recording document (since Mac 0.5.3 the post-stop summary still uses live library-matched names, marked unconfirmed in its prompt), and a recording with more than 1,000 named entries is not published (a warning is logged).
+When post-processing releases the recording, names you set or confirmed are saved to the recording document as human voice overrides; unnamed and library-only speakers stay with post-stop diarization for the recording document (since Mac 0.5.3 the post-stop summary still uses live library-matched names, marked unconfirmed in its prompt), and a recording with more than 1,000 named entries is not published (a warning is logged). Since Mac 0.5.4, participant names are saved in a separate roster record of up to 4,000 lines, so that limit no longer drops them.
+
+### Participants mode and line removal in Capture (Mac 0.5.4)
+
+Fill in the Participants note to switch Capture to a closed list of names. Write one name per line, or prefix lines with `mic:` or `sys:` to say which side of the call each person is on; up to 12 names. The list can be entered before Record and is sent once when recording starts. A previous recording's list is offered through "Use recalled names", only into an empty editor and only when you click it.
+
+With a list in place, every line is labeled with one of those names; there is no "Speaker N" or "Unidentified", and no typing or merging. Pick a name from a line's speaker badge to bind that voice: earlier and later lines from the same voice follow, and Undo restores the voices the pick displaced. Your picks are appended to `<session>/speaker_ops.jsonl` (`roster`, `bind` and `exclude` operations) and always win over detection. Summaries, tasks, the finished recording and exports use the same names, and the post-stop summary lists the attendees. With no list, or more than 12 names (a `participants_over_limit` warning), Capture uses open-set speakers as before.
+
+"Remove line" (hover button or context menu, with Undo) excludes a stray or hallucinated line. Removed lines are left out of summaries, tasks, the finished recording and exports, and are not used to learn voices. When the recording is published they are stored as deleted corrections, restorable from the recording's history.
+
+Each speaker badge has its own color from an eight-color palette.
 
 ### Live summary and display punctuation in Capture (Mac 0.5.2)
 

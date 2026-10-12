@@ -428,7 +428,7 @@ def test_public_package_version_and_optional_prototype_dependencies() -> None:
     native_project = (
         root / "native/ScarecrowMVP.xcodeproj/project.pbxproj"
     ).read_text()
-    assert native_project.count("MARKETING_VERSION = 0.5.3;") == 2
+    assert native_project.count("MARKETING_VERSION = 0.5.4;") == 2
     assert native_project.count("MARKETING_VERSION = 0.1.0;") == 2
 
 

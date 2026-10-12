@@ -6,6 +6,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Mac 0.5.4: The live summary no longer freezes on one bad batch. A rejected item degrades its speaker label instead of failing the whole batch, a batch is tried at most three times and then skipped with a visible warning, and the last 50 rejections are kept in `<session>/live_summary_rejects.jsonl` for diagnosis.
+- Mac 0.5.4: The live summary model no longer reloads about every 40 seconds. Transport failures are counted per kind and every reload is logged with its reason; after three reloads in ten minutes the live summary pauses with a visible warning instead of reloading again.
+- Mac 0.5.4: The Process summary no longer shows "out of date" right after speaker names are published to the recording.
+- Mac 0.5.4: Summary corrections keep removed lines out and keep the participant names.
 - Mac 0.5.3: The live summary no longer rejects every refresh when speakers were named only by the voice library. Library-matched names now appear in live notes, unknown speaker markers are dropped instead of failing the batch, a repeated validation failure backs off without hiding transcript, and a repeated overview sentence is shown once.
 - Mac 0.5.3: The post-stop summary names speakers the live system identified, including voice-library matches, which the prompt treats as unconfirmed. Action items carry an owner prefix when the transcript states one, always include scheduled follow-up calls with day, time and time zone, and no longer show a literal `[TASK]` tag.
 - Mac 0.5.3: The task decision box takes free-form corrections ("Apply Corrections") that the model applies to the task list; if revision fails, the original tasks are kept and a warning is logged.
@@ -24,6 +28,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Mac 0.5.2: Unreadable or over-capacity transcript evidence rejects speaker changes without stopping recording or retaining an unpublished voice allocation; retryable concurrent reads have a finite budget.
 
 ### Added
+- Mac 0.5.4: Participants mode. List who is on the call in the Participants note, which you can now fill in before Record: bare names, or `mic:` / `sys:` lines to say which side each person is on, up to 12. Every line is then labeled with one of those names; there is no "Speaker N" or "Unidentified". Picking a name for a line relabels that voice's earlier and later lines, and Undo restores the previous labels. Summaries, tasks, the finished recording and exports use the same names, and the post-stop summary lists the attendees. With no list, or more than 12 names, Capture works as before.
+- Mac 0.5.4: Remove line. Hover a transcript line, or use its context menu, to remove a stray line; Undo brings it back. Removed lines are left out of summaries, tasks, the finished recording and exports, and voices are not learned from them. After Process they can be restored from the recording's history.
+- Mac 0.5.4: Each speaker gets its own badge color from an eight-color palette.
 - Mac 0.5.1: The live summary is append-only. Each refresh adds only new critical points (decisions, commitments, open questions, key facts) instead of rewriting everything. It rewrites in full only when you reassign or rejoin a line's speaker, and folds in Context, Notes and Tasks only when they change. A refresh waits at least twice as long as the previous one took, so the GPU stays free for transcription.
 - Mac 0.5.1: Live summary items carry the recording time they came from. The panel shows a time label at most every two minutes per section and follows new content like the transcript, pausing when you scroll up.
 - Mac 0.5.1: The post-stop summary starts from the final live summary as a labeled draft. It keeps every point the transcript supports, adds nuance and anything missed, and the transcript wins on any disagreement, with a "Corrected from live notes" line when a draft point changed. Without a usable live summary it behaves as before.
