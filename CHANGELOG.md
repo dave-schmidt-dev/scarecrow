@@ -6,6 +6,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Mac 0.5.4: Naming a live speaker no longer pulls other voices under that name. A line that only carried a default or carried-over speaker now moves to a newly detected voice, so a second or third person gets their own row instead of joining the first named speaker. Lines the detector placed on a named speaker stay put.
+- Mac 0.5.4: Naming a line from its speaker menu ("Name this voice") names that line's voice in one step, and the name follows the voice when it is later confirmed. Unnamed voices are numbered from Speaker 1, and lines not yet assigned to a voice show "Mic speaker" or "System speaker".
 - Mac 0.5.4: The live summary no longer crashes its model when speaker names change. The overview rewrite asked for a longer result than the model's output rules allow, which crashed the model and stopped the live summary for the rest of the recording; the rewrite is now shorter, and output rules the model cannot load are refused before generation with a logged reason instead of a crash.
 - Mac 0.5.4: Remove line is disabled on a split part of a line ("Rejoin the line to remove it"), and the runtime refuses a new `exclude` of a split part. Removing a part hid it only in the live view, so it reappeared in the finished recording and summary; remove the whole line instead, which hides every part.
 - Mac 0.5.4: The live summary no longer freezes on one bad batch. A rejected item degrades its speaker label instead of failing the whole batch, a batch is tried at most three times and then skipped with a visible warning, and the last 50 rejections are kept in `<session>/live_summary_rejects.jsonl` for diagnosis.
