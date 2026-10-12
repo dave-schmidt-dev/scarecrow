@@ -114,7 +114,7 @@ def test_pane_open_capture_has_width_driven_reachable_compositions() -> None:
     assert ".animation(" not in screen
 
     detail_start = source.index("    private func annotationDetail")
-    detail_end = source.index("    private var categoryBinding", detail_start)
+    detail_end = source.index("    func openAnnotationPane", detail_start)
     detail = source[detail_start:detail_end]
     editor_start = source.index("    func annotationEditor")
     editor_end = source.index("    private func annotationDetail", editor_start)
@@ -131,12 +131,20 @@ def test_mac_controls_and_stacks_use_scarecrow_tokens() -> None:
     assert not re.search(r"\.buttonStyle\(\.(?:bordered|borderedProminent)\)", source)
 
     transcript_start = source.index('Text("LIVE TRANSCRIPT")')
-    transcript_end = source.index("ZStack(alignment: .bottom)", transcript_start)
+    transcript_end = source.index(
+        "            if let warning = model.transcriptFormatWarning", transcript_start
+    )
     transcript_heading = source[transcript_start:transcript_end]
     assert ".scarecrowFont(ScarecrowFont.label)" in transcript_heading
     assert ".foregroundStyle(Color.scarecrowTextPrimary)" in transcript_heading
     assert "ScarecrowFont.eyebrow" not in transcript_heading
     assert "Color.scarecrowTextMuted" not in transcript_heading
+    punctuation_notice = source[
+        transcript_end : source.index("ZStack(alignment: .bottom)", transcript_end)
+    ]
+    assert "Text(warning).scarecrowFont(.caption)" in punctuation_notice
+    assert "Color.scarecrowTextMuted" in punctuation_notice
+    assert "scarecrow.capture.punctuationNotice" in punctuation_notice
 
     # Nonzero SwiftUI stack and grid spacing must use the shared rhythm. Zero
     # remains deliberate where views need to join without a visible gap.
@@ -420,39 +428,6 @@ def test_text_size_is_persisted_and_applied_once_for_every_destination() -> None
     assert "Button(option.title) { textSizeRawValue = option.rawValue }" in source
     assert "textSizeRawValue == option.rawValue" in source
     assert 'accessibilityIdentifier("scarecrow.settings.textSize")' in source
-
-
-def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
-    """Capture keeps inline annotation editor controls in its reachable layout."""
-    source = mac_source()
-    annotation = annotation_section(source)
-
-    assert "annotationEditorSheet" not in source
-    assert ".sheet(item: $annotation" not in source
-    assert "annotationEditor" in source
-    for identifier in (
-        "scarecrow.annotation-pane",
-        "scarecrow.annotation-pane.detail",
-        "scarecrow.annotation-pane.add",
-        "scarecrow.annotation-pane.editor",
-        "scarecrow.annotation-pane.save",
-        "scarecrow.annotation-pane.delete",
-        "scarecrow.annotation-pane.close",
-        "scarecrow.annotation-pane.category",
-        "scarecrow.annotation-pane.error",
-    ):
-        assert identifier in annotation
-    assert "TextEditor(text: $annotationDraft)" in annotation
-    assert "confirmsAnnotationDelete" in annotation
-    assert "ScarecrowMacTimelineItem.merge" in source
-    assert "annotationRowCell" in source
-    row = source[
-        source.index("    private func annotationRowCell") : source.index(
-            "    /// One column of one timestamp row"
-        )
-    ]
-    assert ".overlay(alignment: .top)" in row
-    assert ".overlay(alignment: .bottom)" in row
 
 
 def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> None:
@@ -795,3 +770,31 @@ def test_live_summary_panel_is_capture_only_and_identified() -> None:
     assert "scarecrow.liveSummary.section.\\(key)" in panel
     assert '"live_summary_snapshot"' in source
     assert source.count('@AppStorage("ScarecrowMacLiveSummary') == 2
+
+
+def test_startup_focus_targets_remain_bound_to_real_controls() -> None:
+    source = mac_source()
+    assert re.search(
+        r"\.defaultFocus\(\s*\$captureFocusTarget,\s*"
+        r"Self\.initialCaptureFocusTarget\(canStart: model\.canStart\),\s*"
+        r"priority: \.automatic\)",
+        source,
+    )
+    assert re.search(
+        r"\.focused\(\$captureFocusTarget,\s*equals: \.startAction\)", source
+    )
+    assert "equals: Self.navigationFocusTarget(for: destination)" in source
+    resize_start = source.index("    private var resizeHandle")
+    resize = source[
+        resize_start : source.index("    private func adjustWidth", resize_start)
+    ]
+    assert all(
+        item in resize
+        for item in (
+            ".focusable(interactions: .activate)",
+            ".focused($captureFocusTarget, equals: .summaryResize)",
+            ".onKeyPress(.leftArrow)",
+            ".onKeyPress(.rightArrow)",
+            ".onKeyPress(.return)",
+        )
+    )

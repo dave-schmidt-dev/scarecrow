@@ -112,6 +112,8 @@ extension ScarecrowLocalRecorderViewModel {
         requestedAnnotationEpoch = nil
         appliedAnnotationRevision = 0
         annotationSessionID = nil
+        resetTranscriptFormat()
+        resetLiveSummaryTransport()
         liveSummary = nil
         liveSummarySnapshotRequestedSession = nil
         pendingAutomaticAnnotationEpoch = nil
@@ -150,6 +152,10 @@ extension ScarecrowLocalRecorderViewModel {
         }
         if let liveSpeakers = event.liveSpeakers {
             applyLiveSpeakers(liveSpeakers)
+            return
+        }
+        if let format = event.transcriptFormat {
+            applyTranscriptFormat(format)
             return
         }
         if let liveSummary = event.liveSummary {
@@ -196,6 +202,8 @@ extension ScarecrowLocalRecorderViewModel {
             }
         } else if let live = event.annotationSessionID, !live.isEmpty {
             if annotationSessionID != live {
+                resetTranscriptFormat()
+                resetLiveSummaryTransport()
                 liveSummary = nil
                 liveSummarySnapshotRequestedSession = nil
             }
@@ -208,10 +216,10 @@ extension ScarecrowLocalRecorderViewModel {
                 refreshAutomaticMetadata(annotations: true, inputDevices: supportsInputSelection)
             }
         }
-        // A response may arrive after the awaiter has already timed out. It is
-        // still useful activity, but only clears the transient timeout banner;
-        // warnings and lifecycle/interruption errors remain visible.
-        if event.success == true { clearTransientRecorderTimeout() }
+        // A late response clears only its matching transient timeout; a
+        // successful command can also clear an uncorrelated transient busy
+        // warning. Validation and lifecycle errors remain visible.
+        if event.success == true { clearTransientRecorderFailure(command: event.responseCommand) }
         telemetry.update(
             micLevel: event.micLevel,
             systemLevel: event.systemLevel,
@@ -341,7 +349,9 @@ extension ScarecrowLocalRecorderViewModel {
         }
         if event.name == "command_error" {
             if event.responseCommand == "pause" { isPausing = false }
-            errorMessage = event.text ?? "The recorder rejected this action."
+            recordCommandFailure(ScarecrowBridgeClientError.commandFailed(
+                event.text ?? "The recorder rejected this action.", code: event.errorCode),
+                command: event.responseCommand)
         }
         // A refused annotation refresh already got a message naming what
         // failed; the bare recorder error would replace it with something the
@@ -355,7 +365,10 @@ extension ScarecrowLocalRecorderViewModel {
             if status != text { status = text }
         }
         if event.name == "warning" || event.name == "error" {
-            if errorMessage != event.text { errorMessage = event.text }
+            if let text = event.text {
+                recordCommandFailure(ScarecrowBridgeClientError.commandFailed(text, code: event.errorCode),
+                                     command: event.responseCommand)
+            }
         }
         if event.name == "warning", event.recoveryKind == "legacy",
            let count = event.recoveryCount, count > 0, let message = event.text {
@@ -399,10 +412,12 @@ extension ScarecrowLocalRecorderViewModel {
     /// Returns nil when no mirror uniquely matches the current session, signalling lane fallback.
     public var captureSpeakerTurns: [ScarecrowSpeakerTurn]? {
         guard let mirror = captureLiveMirror else { return nil }
-        return ScarecrowSpeakerTurn.turns(
+        let raw = ScarecrowSpeakerTurn.turns(
             from: mirror.orderedEntries,
             journalAssignments: liveSpeakerTurnMap,
             splits: liveSpeakerSplits)
+        guard transcriptFormatSession == annotationSessionID else { return raw }
+        return ScarecrowTranscriptFormat.display(raw, cache: transcriptFormatCache)
     }
 
     func record(_ error: Error) {

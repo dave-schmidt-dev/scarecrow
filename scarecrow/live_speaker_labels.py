@@ -7,12 +7,17 @@ recording sessions.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import math
 import os
 import re
+import stat
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +27,17 @@ from .live_speaker_split import sub_entry_ids, validate_at_words
 JOURNAL_FILENAME = "speaker_ops.jsonl"
 MAX_NAME_LENGTH, MAX_ID_LENGTH = 80, 128
 _OP_KEYS = {
-    "detect": {"op", "op_id", "ts", "entry_id", "speaker_id", "name", "confidence"},
+    "detect": {
+        "op",
+        "op_id",
+        "ts",
+        "entry_id",
+        "speaker_id",
+        "name",
+        "confidence",
+        "provisional",
+        "promotion",
+    },
     "label": {"op", "op_id", "ts", "speaker_id", "name"},
     "assign": {"op", "op_id", "ts", "entry_id", "speaker_id", "scope"},
     "merge": {"op", "op_id", "ts", "from_speaker_id", "into_speaker_id"},
@@ -93,6 +108,11 @@ def validate_op(op: Mapping[str, object]) -> dict[str, object]:
         res["confidence"] = float(c)
         if "name" in op:
             res["name"] = _check_str(op["name"], "name", MAX_NAME_LENGTH)
+        for flag in ("provisional", "promotion"):
+            if flag in op:
+                if type(op[flag]) is not bool:
+                    raise ValueError(f"{flag} must be a boolean")
+                res[flag] = op[flag]
     elif raw_op == "label":
         res["name"] = _check_str(op.get("name"), "name", MAX_NAME_LENGTH)
     elif raw_op == "assign":
@@ -114,16 +134,209 @@ def validate_op(op: Mapping[str, object]) -> dict[str, object]:
     return res
 
 
-def append_op(session_dir: Path | str, op: Mapping[str, object]) -> dict[str, object]:
-    """Append one validated op to the session journal with assigned op_id and ts."""
+@contextlib.contextmanager
+def journal_transaction(session_dir: Path | str):
+    """Serialize every writer across threads/processes on the existing journal."""
     path = Path(session_dir) / JOURNAL_FILENAME
-    assigned = {**op, "op_id": uuid.uuid4().hex, "ts": time.time()}
+    with open(path, "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield handle
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+_SOURCE_CACHE = OrderedDict()
+_SOURCE_CACHE_LOCK = threading.RLock()
+
+
+def current_source_entries(session_dir):
+    """Reuse a regular source identity; retry only a concurrently changed read.
+
+    Journal callers hold their transaction throughout validation and append.
+    Two cached sessions bound retained parses; errors always evict the identity.
+    """
+    from .recording_document import DocumentValidationError
+    from .recording_document_io import load_source_entries
+
+    path = Path(session_dir) / "transcript.jsonl"
+    key = str(path.absolute())
+
+    def identity(value):
+        return (
+            value.st_dev,
+            value.st_ino,
+            value.st_size,
+            value.st_mtime_ns,
+            value.st_ctime_ns,
+        )
+
+    with _SOURCE_CACHE_LOCK:
+        for attempt in range(3):
+            directory = descriptor = None
+            try:
+                directory = os.open(
+                    path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                )
+                descriptor = os.open(
+                    path.name,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=directory,
+                )
+                before = os.fstat(descriptor)
+                if not stat.S_ISREG(before.st_mode):
+                    raise DocumentValidationError("source must be a regular file")
+                source_id = identity(before)
+                cached = _SOURCE_CACHE.get(key)
+                if cached is not None and cached[0] == source_id:
+                    entries = cached[1]
+                else:
+                    _SOURCE_CACHE.pop(key, None)
+                    entries = tuple(load_source_entries(Path(session_dir))[1])
+                after = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+                if (
+                    not stat.S_ISREG(after.st_mode)
+                    or identity(after) != source_id
+                    or identity(os.fstat(descriptor)) != source_id
+                ):
+                    raise DocumentValidationError("artifact changed during read")
+                _SOURCE_CACHE[key] = (source_id, entries)
+                _SOURCE_CACHE.move_to_end(key)
+                while len(_SOURCE_CACHE) > 2:
+                    _SOURCE_CACHE.popitem(last=False)
+                return entries
+            except DocumentValidationError as exc:
+                _SOURCE_CACHE.pop(key, None)
+                if str(exc) != "artifact changed during read" or attempt == 2:
+                    raise
+            except OSError as exc:
+                _SOURCE_CACHE.pop(key, None)
+                raise DocumentValidationError(
+                    "source regular-file identity unavailable"
+                ) from exc
+            except Exception:
+                _SOURCE_CACHE.pop(key, None)
+                raise
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
+                if directory is not None:
+                    os.close(directory)
+
+
+def validate_current(op, ops, entries):
+    """Admit an operation against the freshly folded journal without writing."""
+    from .live_speaker_changes import canonicalizer
+
+    state = fold(ops, entries)
+    known = set(state.speakers)
+    canon = canonicalizer(ops)
+    entry = op.get("entry_id")
+    parents = {str(e[0]) for e in entries}
+    if entry is not None and entry not in parents and entry not in state.assignments:
+        raise ValueError(f"unknown entry_id: {entry}")
+    kind = op["op"]
+    if kind in {"label", "assign"}:
+        target = op["speaker_id"]
+        if target not in known or canon(target) != target:
+            raise ValueError("speaker target is unknown or no longer canonical")
+        if kind == "label" and state.speakers[target].get("provisional") is True:
+            raise ValueError("provisional speakers cannot be renamed globally")
+    elif kind == "merge":
+        source, target = op["from_speaker_id"], op["into_speaker_id"]
+        if (
+            source not in known
+            or target not in known
+            or canon(source) != source
+            or canon(target) != target
+            or source == target
+            or source not in state.assignments.values()
+        ):
+            raise ValueError("merge requires two current distinct canonical speakers")
+        if any(
+            state.speakers[sid].get("provisional") is True for sid in (source, target)
+        ):
+            raise ValueError("provisional speakers cannot be merged globally")
+    elif kind == "split":
+        if entry in state.splits:
+            raise ValueError("entry is already split")
+        projected = fold([*ops, op], entries)
+        if entry not in projected.splits:
+            raise ValueError("entry is protected from automatic splitting")
+    elif kind == "unsplit" and entry not in state.splits:
+        raise ValueError("entry is not currently split")
+    elif kind == "undo":
+        if not any(o.get("op_id") == op["target_op_id"] for o in ops):
+            raise ValueError("undo target is unknown")
+    elif kind == "detect":
+        if canon(op["speaker_id"]) != op["speaker_id"]:
+            raise ValueError("detection target is no longer canonical")
+        # Automatic evidence cannot mutate a human protected entry; fold remains
+        # the authority for legitimate historical ops, not admission shortcuts.
+    return state
+
+
+def append_op(
+    session_dir: Path | str,
+    op: Mapping[str, object],
+    *,
+    entries=None,
+    create_new: bool = False,
+    transaction=None,
+) -> dict[str, object]:
+    """Atomically reread, allocate, validate and append a normalized journal op."""
+    if transaction is None:
+        with journal_transaction(session_dir) as handle:
+            return append_op(
+                session_dir,
+                op,
+                entries=entries,
+                create_new=create_new,
+                transaction=handle,
+            )
+    ops, _ = read_ops(session_dir)
+    source_path = Path(session_dir) / "transcript.jsonl"
+    if source_path.exists() or source_path.is_symlink():
+        source_entries = current_source_entries(session_dir)
+        entries = speaker_entries(source_entries)
+        if op.get("op") == "split":
+            current = next(
+                (e for e in source_entries if e.entry_id == op.get("entry_id")), None
+            )
+            boundaries = validate_at_words(op.get("at_words"))
+            if (
+                current is None
+                or not current.words
+                or boundaries[-1] >= len(current.words)
+            ):
+                raise ValueError("split indexes require current word membership")
+    elif entries is None:
+        entries = []
+    assigned = {**op}
+    if create_new:
+        if assigned.get("op") not in {"assign", "detect"} or "speaker_id" in assigned:
+            raise ValueError(
+                "create-new requires assign/detect without an existing target"
+            )
+        assigned["speaker_id"] = next_speaker_id(ops)
+    assigned.update(op_id=uuid.uuid4().hex, ts=time.time())
     validated = validate_op(assigned)
-    line = json.dumps(validated, separators=(",", ":"), ensure_ascii=False) + "\n"
-    with open(path, "a", encoding="utf-8") as handle:
-        handle.write(line)
-        handle.flush()
-        os.fsync(handle.fileno())
+    if create_new and validated["op"] == "assign":
+        # New assignment is the only admission that can introduce a human ID.
+        probe = {
+            "op": "detect",
+            "entry_id": validated["entry_id"],
+            "speaker_id": validated["speaker_id"],
+            "confidence": 0.0,
+        }
+        validate_current(validated, [*ops, probe], entries)
+    else:
+        validate_current(validated, ops, entries)
+    transaction.write(
+        json.dumps(validated, separators=(",", ":"), ensure_ascii=False) + "\n"
+    )
+    transaction.flush()
+    os.fsync(transaction.fileno())
     return validated
 
 
@@ -196,19 +409,10 @@ def fold(
                 (str(it.get("entry_id", "")), str(it.get("source", "mic")))
             )
 
-    undone: set[str] = set()
-    for op in reversed(ops):
-        if op.get("op") == "undo" and op.get("op_id") not in undone:
-            t = op.get("target_op_id")
-            if isinstance(t, str) and t:
-                undone.add(t)
+    from .live_speaker_changes import canonicalizer, reconciled_ops
 
-    active_ops = [
-        op for op in ops if op.get("op_id") not in undone and op.get("op") != "undo"
-    ]
-
-    # A human unsplit or following-scoped assign blocks the parent's split
-    # anywhere in the journal, earlier or later; pre-scan so order cannot win.
+    active_ops = reconciled_ops(ops)
+    canon = canonicalizer(active_ops)
     unsplit_parents = {
         str(op.get("entry_id", "")) for op in active_ops if op.get("op") == "unsplit"
     }
@@ -217,26 +421,6 @@ def fold(
         for op in active_ops
         if op.get("op") == "assign" and op.get("scope") == "following"
     }
-
-    redirects: dict[str, str] = {}
-    for op in active_ops:
-        if op.get("op") == "merge":
-            f_id = str(op.get("from_speaker_id", ""))
-            i_id = str(op.get("into_speaker_id", ""))
-            if f_id and i_id and f_id != i_id:
-                curr, vis = i_id, {f_id}
-                while curr in redirects and curr not in vis:
-                    vis.add(curr)
-                    curr = redirects[curr]
-                if curr not in vis:
-                    redirects[f_id] = i_id
-
-    def canon(sid: str) -> str:
-        curr, vis = sid, set()
-        while curr in redirects and curr not in vis:
-            vis.add(curr)
-            curr = redirects[curr]
-        return curr
 
     human_confirmed: set[str] = set()
     human_labels, detect_names = {}, {}
@@ -285,6 +469,8 @@ def fold(
     # Confirmation applies from the human op onward: an earlier detection into a
     # speaker the user later names keeps its turns.
     confirmed_so_far: set[str] = set()
+    following_protected: set[str] = set()
+    provisional_ids: set[str] = set()
 
     def apply_split(op: Mapping[str, object]) -> None:
         """Expand the parent in place when every split precondition holds."""
@@ -323,16 +509,23 @@ def fold(
         elif ot == "detect":
             eid = str(op.get("entry_id", ""))
             t_spk = canon(str(op.get("speaker_id", "")))
+            if op.get("provisional") is True:
+                provisional_ids.add(t_spk)
+            elif op.get("promotion") is True:
+                provisional_ids.discard(t_spk)
             for tid in target_ids(eid):
                 if tid in assignments and tid not in human_assigned:
                     cur_spk = assignments[tid]
+                    promotion = op.get("promotion") is True
                     if (
                         cur_spk not in confirmed_so_far
-                        and t_spk not in confirmed_so_far
+                        and (not promotion or tid not in following_protected)
+                        and (promotion or t_spk not in confirmed_so_far)
                     ):
                         assignments[tid] = t_spk
                         detected_entries.add(tid)
-                        update_sticky(tid, t_spk, entry_src.get(tid, "mic"))
+                        if not promotion:
+                            update_sticky(tid, t_spk, entry_src.get(tid, "mic"))
         elif ot == "assign":
             eid = str(op.get("entry_id", ""))
             t_spk = canon(str(op.get("speaker_id", "")))
@@ -357,6 +550,7 @@ def fold(
                         ):
                             assignments[ek] = t_spk
                             detected_entries.discard(ek)
+                            following_protected.add(ek)
         elif ot == "merge":
             f_spk = canon(str(op.get("from_speaker_id", "")))
             i_spk = canon(str(op.get("into_speaker_id", "")))
@@ -376,14 +570,35 @@ def fold(
         if k in op
     ]
     for sid in candidates:
-        if sid not in spk_order:
+        # Overflow/unattributed evidence is assignment-only. These IDs are
+        # unique per entry and must not become renameable roster identities.
+        if (
+            not sid.startswith("ls:unknown:") or sid in human_labels
+        ) and sid not in spk_order:
             spk_order.append(sid)
+
+    source_ids = list(
+        dict.fromkeys(default_speaker_id(source) for _, source in entry_list)
+    )
+    source_names = {sid: f"Speaker {index + 1}" for index, sid in enumerate(source_ids)}
+
+    def default_name(sid):
+        numeric = re.fullmatch(r"ls:(\d+)", sid)
+        # Reserve the two existing source defaults. Numeric labels are stable
+        # through roster removal/merging and cannot collide with those defaults.
+        return (
+            f"Speaker {int(numeric[1]) + 2}"
+            if numeric
+            else source_names.get(sid, "Unidentified")
+        )
 
     speakers = {
         sid: {
-            "name": human_labels.get(sid, detect_names.get(sid, f"Speaker {idx + 1}")),
+            "name": human_labels.get(sid, detect_names.get(sid, default_name(sid))),
             "human": sid in human_confirmed,
             "color_index": idx,
+            "default": sid not in human_labels and sid not in detect_names,
+            "provisional": sid in provisional_ids and sid not in human_labels,
         }
         for idx, sid in enumerate(spk_order)
     }
@@ -419,6 +634,11 @@ def snapshot(state: LiveSpeakerState, *, max_bytes: int = 65536) -> dict[str, ob
         return payload
 
     payload["truncated"] = True
+    # Unknown omitted IDs remain explicit Unidentified on clients. Preserve
+    # durable names/IDs as supplied rather than renumbering the remaining tail.
+    payload["assignments"] = {}
+    while _size(payload) > max_bytes and payload["speakers"]:
+        payload["speakers"] = payload["speakers"][1:]
     items = list(state.assignments.items())
     low, high, best = 0, len(items), 0
     while low <= high:

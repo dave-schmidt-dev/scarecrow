@@ -338,6 +338,10 @@ def _setup_live_session(
         {
             "type": "transcript",
             "text": f"Live transcript turn {i}.",
+            "words": [
+                [float(j), float(j + 1), word]
+                for j, word in enumerate(f"Live transcript turn {i}.".split())
+            ],
             "elapsed": float(i),
             "source": "mic" if i % 2 == 0 else "sys",
         }
@@ -382,13 +386,17 @@ def test_runtime_accepts_sub_entry_and_rejects_unknown_parent(tmp_path: Path) ->
             payload={
                 "op": "assign",
                 "entry_id": "line_3~2",
-                "speaker_id": "ls:9",
+                "create_new": True,
                 "scope": "turn",
             },
         )
         resp_assign = coordinator.dispatch(assign)
         assert resp_assign.ok is True
-        assert resp_assign.payload["assignments"]["line_3~2"] == "ls:9"
+        target = resp_assign.payload["assignments"]["line_3~2"]
+        assert target == "ls:1"
+        assert any(
+            speaker["id"] == target for speaker in resp_assign.payload["speakers"]
+        )
 
         unknown = RuntimeCommand(
             name=CommandName.LIVE_SPEAKER_OP,
@@ -396,7 +404,7 @@ def test_runtime_accepts_sub_entry_and_rejects_unknown_parent(tmp_path: Path) ->
             payload={
                 "op": "assign",
                 "entry_id": "line_9~1",
-                "speaker_id": "ls:9",
+                "speaker_id": target,
                 "scope": "turn",
             },
         )

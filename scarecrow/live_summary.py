@@ -17,29 +17,31 @@ import logging
 import math
 import os
 import signal
-import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from scarecrow.annotations import active_annotations
+from scarecrow.live_speaker_changes import active_ops, canonicalizer
 from scarecrow.live_speaker_labels import LiveSpeakerState, fold, read_ops
+from scarecrow.live_summary_activity import LiveSummaryActivityMixin
+from scarecrow.live_summary_annotations import LiveSummaryAnnotationMixin
 from scarecrow.live_summary_child import SpawnedChild
+from scarecrow.live_summary_requests import LiveSummaryRequestMixin
 from scarecrow.live_summary_sections import (
-    PASS_A_REWRITE_SYSTEM,
-    PASS_A_SYSTEM,
-    PASS_B_SYSTEM,
-    _build_pass_a_prompt,
-    _build_pass_b_prompt,
-    _Line,
-    _substitute_names,
-    append_new_items,
-    merge_added,
-    parse_new_items,
-    parse_sections,
-    stamp_sections,
+    PASS_A_SYSTEM as PASS_A_SYSTEM,
 )
+from scarecrow.live_summary_sections import (
+    PASS_B_SYSTEM as PASS_B_SYSTEM,
+)
+from scarecrow.live_summary_sections import (
+    _Line,
+)
+from scarecrow.live_summary_sections import (
+    parse_sections as parse_sections,
+)
+from scarecrow.live_transcript_format import LiveTranscriptFormatMixin
+from scarecrow.live_transcript_projection import project_document
 
 log = logging.getLogger(__name__)
 
@@ -51,7 +53,6 @@ REFRESH_INTERVAL_SECONDS = 30.0
 WORD_TRIGGER = 75
 POLL_INTERVAL_SECONDS = 0.1
 SUSPEND_ABANDON_SECONDS = 60.0
-MAX_REBUILD_WORDS = 8000
 CHILD_JOB_TIMEOUT = 600.0
 # The next pass waits twice the last pass's active (unsuspended) duration.
 DUTY_FACTOR = 2.0
@@ -74,7 +75,12 @@ def _finite_elapsed(value: object) -> float:
     return stamp if math.isfinite(stamp) and stamp >= 0 else 0.0
 
 
-class LiveSummaryScheduler:
+class LiveSummaryScheduler(
+    LiveSummaryRequestMixin,
+    LiveSummaryAnnotationMixin,
+    LiveSummaryActivityMixin,
+    LiveTranscriptFormatMixin,
+):
     """Own the live summary timer thread and its generation child.
 
     It tails the transcript, polls admission signals, and runs stored and
@@ -94,9 +100,12 @@ class LiveSummaryScheduler:
         word_trigger: int = WORD_TRIGGER,
         poll_interval: float = POLL_INTERVAL_SECONDS,
         suspend_limit: float = SUSPEND_ABANDON_SECONDS,
-        max_rebuild_words: int = MAX_REBUILD_WORDS,
         child_timeout: float = CHILD_JOB_TIMEOUT,
+        document_provider: Callable[[Path], object] | None = None,
+        format_emit: EmitCallback | None = None,
     ) -> None:
+        self._format_emit = format_emit
+        self._document_provider = document_provider
         self._gguf_path = Path(gguf_path)
         self._detector = detector
         self._transcriber = transcriber
@@ -107,18 +116,22 @@ class LiveSummaryScheduler:
         self._word_trigger = int(word_trigger)
         self._poll_interval = float(poll_interval)
         self._suspend_limit = float(suspend_limit)
-        self._max_rebuild_words = int(max_rebuild_words)
         self._child_timeout = float(child_timeout)
         self._lock = threading.RLock()
         self._reset_state()
 
     def _reset_state(self) -> None:
         """Clear every per-session field; a fresh object per recording."""
-        self.abandoned = self._generation = self._abandoned_generation = 0
+        self._reset_format()
+        self.abandoned = self._abandoned_generation = 0
+        self._generation = getattr(self, "_generation", 0) + 1
+        self._activity = None
+        self._activity_resume_phase = "inference"
+        self._activity_clock = self._content_updated_at = 0.0
         self._revision = self._offset = self._line_index = 0
         self._pending_words = self._total_words = self._seen_ops = 0
         self._child_failed = self._child_stopped = self._in_flight = False
-        self._abandoned_current = self._annotation_dirty = self._pass_a_stale = False
+        self._abandoned_current = self._annotation_dirty = False
         self._session_dir = self._emit_callback = self._thread = self._worker = None
         self._child = self._stopped_since = None
         self._stored_state = self._display_source = self._annotated = None
@@ -129,7 +142,25 @@ class LiveSummaryScheduler:
         self._stop_event = threading.Event()
         self._status = STATUS_OK
         self._last_refresh = self._next_allowed = self._suspended_total = 0.0
-        self._annotations_seen = "[]"
+        self._overlays = {}
+        self._context_applied_signature = None
+        self._context_applied_evidence_ids = ()
+        self._context_applied_evidence_signature = None
+        self._context_applied_speaker_map = {}
+        self._context_failed_signature = None
+        self._context_failed_evidence_signature = None
+        self._context_failed_evidence_ids = ()
+        self._context_rebase_job = None
+        self._last_pass_a_name_map = None
+        self._warnings = set()
+        self._summary_gaps = []
+        self._content_failures = self._transport_failures = 0
+        self._failure_anchor = None
+        self._projection_signature = None
+        self._projection_speakers = {}
+        self._projection_parents = {}
+        self._projection_ready = True
+        self._projection_retry_at = 0.0
 
     @property
     def revision(self) -> int:
@@ -147,6 +178,7 @@ class LiveSummaryScheduler:
             self._emit_callback = emit
             self._last_refresh = self._clock()
             self._seed_speaker_ops(directory)
+            self._begin_format_cache()
             thread = threading.Thread(
                 target=self._run, name="live-summary", daemon=True
             )
@@ -161,6 +193,11 @@ class LiveSummaryScheduler:
         try:
             self._stop_event.set()
             with self._lock:
+                self._set_activity(None)
+                self._generation += 1
+                self._session_epoch += 1
+                self._job_id += 1
+                self._job_kind = None
                 child, self._child = self._child, None
                 thread, worker = self._thread, self._worker
                 self._thread = self._worker = None
@@ -196,6 +233,7 @@ class LiveSummaryScheduler:
             for step in (
                 self._read_transcript,
                 self._poll_speaker_ops,
+                self._poll_effective_document,
                 self._poll_admission,
                 self._maybe_start_refresh,
             ):
@@ -207,6 +245,7 @@ class LiveSummaryScheduler:
     def _read_transcript(self) -> None:
         with self._lock:
             session_dir, offset = self._session_dir, self._offset
+            generation = self._generation
         if session_dir is None:
             return
         try:
@@ -218,6 +257,8 @@ class LiveSummaryScheduler:
         if (end := data.rfind(b"\n") + 1) == 0:
             return
         with self._lock:
+            if self._session_dir != session_dir or self._generation != generation:
+                return
             self._offset = offset + end
             line_index = self._line_index
             for raw_line in data[:end].splitlines():
@@ -239,7 +280,8 @@ class LiveSummaryScheduler:
                     line = _Line(entry_id, source, text, stamp)
                     self._entries.append((entry_id, source))
                     self._all_lines.append(line)
-                    if text.strip():
+                    self._invalidate_format_windows()
+                    if text.strip() and self._document_provider is None:
                         self._pending_lines.append(line)
                         count = len(text.split())
                         self._pending_words += count
@@ -268,28 +310,42 @@ class LiveSummaryScheduler:
         with self._lock:
             new_ops, self._seen_ops = ops[self._seen_ops :], len(ops)
             self._speaker_ops = ops
+            self._invalidate_format_windows()
             included = set(self._included_entries)
-            # A human reassignment or rejoin of an included line changes who
-            # said what, so the stored summary is rewritten; automatic detect
-            # and split ops never are.
-            if any(
+            # History keeps its original evidence. Reassignment is a persistent
+            # warning until the authoritative post-stop summary replaces it.
+            reassigned_history = any(
                 op.get("op") in {"assign", "unsplit"}
-                and str(op.get("entry_id")) in included
+                and (
+                    str(op.get("entry_id")) in included
+                    or any(
+                        self._projection_parents.get(eid) == str(op.get("entry_id"))
+                        for eid in included
+                    )
+                )
+                for op in new_ops
+            )
+            if reassigned_history:
+                self._warnings.add(STATUS_ATTRIBUTION_MAY_LAG)
+                if self._stored_state is not None:
+                    self._annotation_dirty = True
+            if self._stored_state is not None and any(
+                op.get("op") in {"label", "merge", "undo"}
+                or (op.get("op") == "detect" and op.get("name"))
                 for op in new_ops
             ):
-                self._pass_a_stale = True
-        if any(op.get("op") in {"label", "merge"} for op in new_ops):
+                self._annotation_dirty = True
+        if any(
+            op.get("op") in {"label", "merge", "undo", "assign", "unsplit"}
+            for op in new_ops
+        ):
             self._reemit_with_names()
 
     def _reemit_with_names(self) -> None:
         with self._lock:
-            source, stored, status = (
-                self._display_source,
-                self._stored_state,
-                self._status,
-            )
+            source, stored = self._display_source, self._stored_state
         if source is not None and stored is not None:
-            self._publish(source, stored, status)
+            self._publish(source, stored, self._composed_status())
 
     def _busy(self) -> bool:
         if self._detector is not None:
@@ -306,6 +362,10 @@ class LiveSummaryScheduler:
         return False
 
     def _poll_admission(self) -> None:
+        with self._lock:
+            self._poll_admission_locked()
+
+    def _poll_admission_locked(self) -> None:
         with self._lock:
             child = self._child
             in_flight = self._in_flight
@@ -338,23 +398,30 @@ class LiveSummaryScheduler:
                 )
                 # Resuming would let the abandoned generation compete with STT,
                 # so the child is killed; the next refresh spawns a fresh one.
+                self._set_activity(None)
                 self._drop_child(child)
             elif not self._busy():
                 self._resume(child, stopped_since)
         elif self._busy() and not abandoned:
-            self._signal(child.pid, signal.SIGSTOP)
             with self._lock:
-                self._child_stopped, self._stopped_since = True, self._clock()
+                if self._child is child and self._signal(child.pid, signal.SIGSTOP):
+                    self._child_stopped, self._stopped_since = True, self._clock()
+                    self._set_activity("yielding")
 
     def _resume(self, child, stopped_since: float | None) -> None:
-        """SIGCONT ``child`` and bank its suspension, unless it was dropped."""
+        """Resume and bank suspension only after the child accepted SIGCONT."""
         with self._lock:
             if self._child is not child or self._stopped_since != stopped_since:
+                return
+            if not self._signal(child.pid, signal.SIGCONT):
+                self._set_activity(None)
+                self._drop_child(child)
                 return
             if stopped_since is not None:
                 self._suspended_total += self._clock() - stopped_since
             self._child_stopped, self._stopped_since = False, None
-        self._signal(child.pid, signal.SIGCONT)
+            if self._in_flight:
+                self._set_activity(self._activity_resume_phase)
 
     def _suspended_now(self) -> float:
         """Banked suspended seconds plus any open suspension (lock held)."""
@@ -380,18 +447,23 @@ class LiveSummaryScheduler:
         with contextlib.suppress(Exception):
             child.close()
 
-    def _signal(self, pid: int, sig: int) -> None:
+    def _signal(self, pid: int, sig: int) -> bool:
         try:
             self._signal_fn(pid, sig)
+            return True
         except Exception:
             log.debug("Live summary signal %s to %s failed", sig, pid, exc_info=True)
+            return False
 
     def _trigger_ready(self) -> bool:
         with self._lock:
+            if not self._projection_ready:
+                return False
+            if self._child_failed:
+                return self._annotation_dirty
             stored = self._stored_state
             pending = bool(self._pending_lines)
-            if stored is None and not pending:
-                self._annotation_dirty = False
+            if stored is None and not pending and not self._annotation_dirty:
                 return False
             if self._clock() < self._next_allowed:
                 return False
@@ -400,15 +472,39 @@ class LiveSummaryScheduler:
                 or self._clock() - self._last_refresh >= self._refresh_interval
             ):
                 return True
-            return self._annotation_dirty and stored is not None
+            return self._annotation_dirty
 
     def _maybe_start_refresh(self) -> None:
         with self._lock:
-            if self._in_flight or self._busy() or not self._trigger_ready():
+            self._format_reconcile()
+            if self._in_flight:
+                return
+            candidate = self._format_candidate()
+            summary_due = self._trigger_ready()
+            if candidate is not None and (self._format_slot or not summary_due):
+                if not self._busy():
+                    self._start_format(candidate)
+                elif (
+                    self._activity is None
+                    or self._activity["reason"] != "transcript_punctuation"
+                ):
+                    self._set_activity("yielding", reason="transcript_punctuation")
+                return
+            if not summary_due:
+                return
+            reason = (
+                "updated_notes_tasks" if self._annotation_dirty else "new_conversation"
+            )
+            if self._busy():
+                if self._activity is None or self._activity["reason"] != reason:
+                    self._set_activity("yielding", reason=reason)
                 return
             self._in_flight = True
+            self._job_kind = "summary"
+            self._job_id += 1
             self._generation += 1
             generation = self._generation
+            self._set_activity("preparing", reason=reason)
         worker = threading.Thread(
             target=self._execute_refresh, args=(generation,), daemon=True
         )
@@ -418,6 +514,8 @@ class LiveSummaryScheduler:
 
     def _execute_refresh(self, generation: int) -> None:
         with self._lock:
+            if not self._valid_generation(generation):
+                return
             started, suspended = self._clock(), self._suspended_now()
         try:
             self._refresh_once(generation)
@@ -427,59 +525,103 @@ class LiveSummaryScheduler:
             with self._lock:
                 ended = self._clock()
                 active = (ended - started) - (self._suspended_now() - suspended)
-                self._next_allowed = ended + DUTY_FACTOR * max(0.0, active)
                 if self._generation == generation:
+                    self._format_slot = True
+                    self._job_kind = None
+                    self._next_allowed = max(
+                        self._next_allowed, ended + DUTY_FACTOR * max(0.0, active)
+                    )
+                    self._set_activity(None)
                     self._in_flight = False
                     self._abandoned_current = False
                     self._abandoned_generation = 0
 
     def _refresh_once(self, generation: int) -> None:
         with self._lock:
-            stored = self._stored_state
-            pending = list(self._pending_lines)
-            stale = self._pass_a_stale
-            lag = stale and self._total_words > self._max_rebuild_words
-            self._pass_a_stale = False
-            all_lines = list(self._all_lines)
-        rewrite = stale and not lag
-        if rewrite:
-            if not self._run_pass_a(generation, stored, all_lines, rewrite=True):
+            if not self._valid_generation(generation) or not self._projection_ready:
                 return
-        elif pending:
-            if not self._run_pass_a(generation, stored, pending, rewrite=False):
-                return
-        elif stored is None:
-            with self._lock:
-                self._annotation_dirty = False
+            stored, pending = self._stored_state, list(self._pending_lines)
+        if pending and not self._run_pass_a(generation, stored, pending):
+            # Reconcile edits/deletes even when conversation coverage failed.
+            self._update_display(generation)
             return
-        self._update_display(generation, rewrote=rewrite, lag=lag)
+        self._update_display(generation)
 
-    def _update_display(self, generation: int, *, rewrote: bool, lag: bool) -> None:
-        """Publish the display; pass B runs only when annotations changed.
+    def _poll_effective_document(self) -> None:
+        """Refresh only on source/human journal changes; never read model data."""
+        if self._document_provider is None or self._session_dir is None:
+            return
+        directory, generation = self._session_dir, self._generation
+        if self._clock() < self._projection_retry_at:
+            return
 
-        With no active annotations the display is the stored state. Items that
-        pass A appended were already merged into an existing pass B display.
-        """
-        with self._lock:
-            stored, display = self._stored_state, self._annotated
-            events, seen = list(self._annotation_events), self._annotations_seen
-        if stored is None or self._abandoned_generation == generation:
+        def signature_for():
+            signature = []
+            for name in (
+                TRANSCRIPT_FILENAME,
+                SPEAKER_OPS_FILENAME,
+                "recording_document.json",
+            ):
+                try:
+                    stat = (directory / name).stat()
+                    signature.append((stat.st_mtime_ns, stat.st_size))
+                except OSError:
+                    signature.append(None)
+            return tuple(signature)
+
+        signature = signature_for()
+        if signature == self._projection_signature:
             return
         try:
-            annotations = active_annotations(events)
+            with (directory / TRANSCRIPT_FILENAME).open("rb") as handle:
+                if handle.seek(0, 2):
+                    handle.seek(-1, 2)
+                    if handle.read(1) != b"\n":
+                        raise ValueError("incomplete transcript tail")
+            document = self._document_provider(directory)
+            projection = project_document(document, list(self._speaker_ops))
+            if signature_for() != signature:
+                raise ValueError("effective snapshot changed while reading")
         except Exception:
-            log.warning("Live summary annotation projection failed", exc_info=True)
-            annotations = []
-        projection = json.dumps(annotations, sort_keys=True, ensure_ascii=False)
-        status = STATUS_ATTRIBUTION_MAY_LAG if lag else STATUS_OK
-        if not annotations:
+            # A conflict/partial snapshot is a deferral, never a poison batch.
             with self._lock:
-                self._annotations_seen, self._annotated = projection, None
-            self._publish(stored, stored, status)
-        elif rewrote or projection != seen or display is None:
-            self._run_pass_b(generation, annotations, projection, status)
-        else:
-            self._publish(display, stored, status)
+                if directory != self._session_dir or generation != self._generation:
+                    return
+                self._projection_ready = False
+                self._projection_retry_at = self._clock() + 1.0
+                if "transcript_projection_unavailable" not in self._warnings:
+                    self._warnings.add("transcript_projection_unavailable")
+                    self._set_activity("yielding", reason="speaker_changes")
+            return
+        with self._lock:
+            if directory != self._session_dir or generation != self._generation:
+                return
+            previous = {line.entry_id: line for line in self._all_lines}
+            current = {line.entry_id: line for line in projection.lines}
+            if any(
+                current.get(eid) != previous.get(eid) for eid in self._included_entries
+            ):
+                self._warnings.add(STATUS_ATTRIBUTION_MAY_LAG)
+            self._all_lines = list(projection.lines)
+            self._invalidate_format_windows()
+            self._entries = [(line.entry_id, line.source) for line in projection.lines]
+            self._projection_speakers = projection.speakers
+            self._projection_parents = projection.parents
+            self._pending_lines = [
+                line
+                for line in projection.lines
+                if line.entry_id not in self._included_entries
+            ]
+            self._pending_words = sum(
+                len(line.text.split()) for line in self._pending_lines
+            )
+            self._total_words = sum(len(line.text.split()) for line in projection.lines)
+            self._projection_signature, self._projection_ready = signature, True
+            self._projection_retry_at = 0.0
+            if "transcript_projection_unavailable" in self._warnings:
+                self._warnings.discard("transcript_projection_unavailable")
+                if not self._in_flight:
+                    self._set_activity(None)
 
     def _child_handle(self) -> object | None:
         with self._lock:
@@ -487,123 +629,37 @@ class LiveSummaryScheduler:
                 return self._child
             if self._child_failed or self._session_dir is None:
                 return None
+            generation = self._generation
         try:
             child = self._spawn_fn(self._gguf_path)
         except Exception:
             log.warning("Live summary child did not start", exc_info=True)
             with self._lock:
-                self._child_failed = True
+                if self._valid_generation(generation):
+                    self._child_failed = True
             return None
         with self._lock:
-            if self._session_dir is None:
+            if not self._valid_generation(generation):
                 with contextlib.suppress(Exception):
                     child.close()
                 return None
             self._child = child
         return child
 
-    def _publish_stored(self, status: str) -> None:
+    def _publish_stored(
+        self,
+        status: str,
+        generation: int | None = None,
+        projection: str | None = None,
+    ) -> None:
         """Publish the stored pass A sections under a non-ok status."""
         with self._lock:
+            if generation is not None and not self._valid_generation(generation):
+                return
             stored = self._stored_state
-        self._publish(stored, stored, status)
+            from scarecrow.live_summary_annotations import compose
 
-    def _run_pass_a(
-        self,
-        generation: int,
-        state: Mapping[str, object] | None,
-        lines: Sequence[_Line],
-        *,
-        rewrite: bool,
-    ) -> bool:
-        child = self._child_handle()
-        if child is None:
-            self._publish_stored(STATUS_INVALID_OUTPUT)
-            return False
-        system = PASS_A_REWRITE_SYSTEM if rewrite else PASS_A_SYSTEM
-        prompt = _build_pass_a_prompt(
-            state, lines, self._speaker_ids(), rewrite=rewrite
-        )
-        try:
-            raw = child.generate(system, prompt, timeout=self._child_timeout)
-        except Exception as exc:
-            self._drop_child(child)
-            if self._abandoned_generation != generation:
-                log.warning("Live summary pass A failed: %s", exc)
-                self._publish_stored(STATUS_INVALID_OUTPUT)
-            return False
-        if self._abandoned_generation == generation:
-            log.info("Discarding abandoned live summary pass A result")
-            return False
-        parsed = parse_sections(raw) if rewrite else parse_new_items(raw)
-        if parsed is None:
-            log.warning("Live summary pass A returned invalid output")
-            self._publish_stored(STATUS_INVALID_OUTPUT)
-            return False
-        sent = {line.entry_id for line in lines}
-        with self._lock:
-            if rewrite:
-                fallback = lines[-1].elapsed if lines else 0.0
-                self._stored_state = stamp_sections(
-                    parsed, self._stored_state, fallback
-                )
-            else:
-                batch_t = lines[0].elapsed if lines else 0.0
-                self._stored_state, added = append_new_items(
-                    self._stored_state, parsed, batch_t
-                )
-                if self._annotated is not None:
-                    self._annotated = merge_added(self._annotated, added)
-            self._included_entries |= sent
-            # Lines read while the model ran stay pending for the next pass.
-            self._pending_lines = [
-                line for line in self._pending_lines if line.entry_id not in sent
-            ]
-            self._pending_words = sum(
-                len(line.text.split()) for line in self._pending_lines
-            )
-        return True
-
-    def _run_pass_b(
-        self,
-        generation: int,
-        annotations: list[Mapping[str, object]],
-        projection: str,
-        status: str,
-    ) -> None:
-        with self._lock:
-            stored = self._stored_state
-            fallback = self._all_lines[-1].elapsed if self._all_lines else 0.0
-        if stored is None or (self._abandoned_generation == generation):
-            return
-        with self._lock:
-            # Cleared until this pass succeeds, so any failure retries pass B.
-            self._annotated = None
-        child = self._child_handle()
-        if child is None:
-            self._publish_stored(STATUS_ANNOTATIONS_UNAVAILABLE)
-            return
-        prompt = _build_pass_b_prompt(stored, annotations)
-        try:
-            raw = child.generate(PASS_B_SYSTEM, prompt, timeout=self._child_timeout)
-        except Exception as exc:
-            self._drop_child(child)
-            if self._abandoned_generation != generation:
-                log.warning("Live summary pass B failed: %s", exc)
-                self._publish_stored(STATUS_ANNOTATIONS_UNAVAILABLE)
-            return
-        if self._abandoned_generation == generation:
-            log.info("Discarding abandoned live summary pass B result")
-            return
-        parsed = parse_sections(raw)
-        if parsed is None:
-            log.warning("Live summary pass B returned invalid output")
-            self._publish_stored(STATUS_ANNOTATIONS_UNAVAILABLE)
-            return
-        display = stamp_sections(parsed, stored, fallback)
-        with self._lock:
-            self._annotations_seen, self._annotated = projection, display
-        self._publish(display, stored, status)
+            self._publish(compose(stored, self._overlays), stored, status)
 
     def _fold(self, ops, entries) -> LiveSpeakerState:
         try:
@@ -615,6 +671,8 @@ class LiveSummaryScheduler:
     def _speaker_ids(self) -> dict[str, str]:
         with self._lock:
             entries, ops = list(self._entries), list(self._speaker_ops)
+        if self._document_provider is not None:
+            return dict(self._projection_speakers)
         state = self._fold(ops, entries)
         return {eid: str(state.assignments.get(eid, "unknown")) for eid, _ in entries}
 
@@ -626,80 +684,7 @@ class LiveSummaryScheduler:
             str(sid): str(info.get("name", sid))
             for sid, info in state.speakers.items()
             if isinstance(info, Mapping)
+            and info.get("human") is True
+            and info.get("provisional") is not True
         }
-        redirects = {
-            str(op.get("from_speaker_id")): str(op.get("into_speaker_id"))
-            for op in ops
-            if op.get("op") == "merge"
-        }
-
-        def canonical(sid: str) -> str:
-            seen: set[str] = set()
-            while sid in redirects and sid not in seen:
-                seen.add(sid)
-                sid = redirects[sid]
-            return sid
-
-        return names, canonical
-
-    def _publish(
-        self,
-        sections: Mapping[str, object] | None,
-        stored: Mapping[str, object] | None,
-        status: str,
-    ) -> None:
-        with self._lock:
-            session_dir = self._session_dir
-        if session_dir is None:
-            return
-        names, canonical = self._name_index()
-        display = _substitute_names(sections, names, canonical)
-        updated_at = time.time()
-        with self._lock:
-            self._display_source = dict(sections) if sections is not None else None
-            self._status = status
-            self._annotation_dirty = False
-            self._last_refresh = self._clock()
-            self._revision += 1
-            revision, emit = self._revision, self._emit_callback
-        document = {
-            "schema": SIDECAR_SCHEMA,
-            "revision": revision,
-            "updated_at": updated_at,
-            "status": status,
-            "sections": display,
-            "stored_state": stored if stored is not None else {},
-        }
-        try:
-            fd, temporary = tempfile.mkstemp(
-                dir=session_dir, prefix=".live_summary-", suffix=".tmp"
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(
-                        document, handle, ensure_ascii=False, separators=(",", ":")
-                    )
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(temporary, session_dir / SIDECAR_FILENAME)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(temporary)
-                raise
-        except Exception:
-            log.warning("Live summary sidecar write failed", exc_info=True)
-            return
-        if emit is not None:
-            try:
-                emit(
-                    {
-                        "session_id": str(session_dir),
-                        "schema": SIDECAR_SCHEMA,
-                        "revision": revision,
-                        "updated_at": updated_at,
-                        "status": status,
-                        "sections": display,
-                    }
-                )
-            except Exception:
-                log.warning("Live summary emit failed", exc_info=True)
+        return names, canonicalizer(active_ops(ops))

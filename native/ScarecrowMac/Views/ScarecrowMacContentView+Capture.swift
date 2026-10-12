@@ -168,6 +168,9 @@ extension ScarecrowMacContentView {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .focused(
+                    $captureFocusTarget,
+                    equals: Self.navigationFocusTarget(for: destination))
                 .help(destination.title)
                 .accessibilityLabel(destination.title)
                 .accessibilityIdentifier(destination.navigationIdentifier)
@@ -411,6 +414,7 @@ extension ScarecrowMacContentView {
         .buttonStyle(.plain)
         .disabled(!isEnabled)
         .frame(width: controlDiameter, height: controlDiameter)
+        .focused($captureFocusTarget, equals: .startAction)
         .accessibilityIdentifier(accessibilityIdentifier)
         .accessibilityLabel(accessibilityLabel)
         .animation(

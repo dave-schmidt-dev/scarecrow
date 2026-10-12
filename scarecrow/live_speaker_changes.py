@@ -76,28 +76,73 @@ def select_speech_window(pcm: np.ndarray, sample_rate: int) -> np.ndarray | None
     return pcm[start * frame : (start + width) * frame]
 
 
-def active_ops(ops: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
-    """Ops that are neither undone nor undo records."""
-    undone = {op.get("target_op_id") for op in ops if op.get("op") == "undo"}
+def _undo_effective(ops):
+    undone = set()
+    for op in reversed(ops):
+        if op.get("op") == "undo" and op.get("op_id") not in undone:
+            undone.add(op.get("target_op_id"))
     return [o for o in ops if o.get("op") != "undo" and o.get("op_id") not in undone]
 
 
+def _merge_edges(ops):
+    redirects, known, accepted = {}, {"ls:mic", "ls:sys"}, []
+
+    def canon(sid):
+        while sid in redirects:
+            sid = redirects[sid]
+        return sid
+
+    for op in ops:
+        if op.get("op") in {"detect", "assign", "label"}:
+            known.add(str(op.get("speaker_id", "")))
+        elif op.get("op") == "merge":
+            source, target = (
+                str(op.get("from_speaker_id", "")),
+                str(op.get("into_speaker_id", "")),
+            )
+            if (
+                source not in known
+                or target not in known
+                or source == target
+                or canon(source) != source
+                or canon(target) != target
+            ):
+                continue
+            redirects[source] = target
+        accepted.append(op)
+    return accepted, canon
+
+
+def active_ops(ops: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
+    """Resolve chronological admission and undo, including undo-of-undo.
+
+    A bad old edge never becomes valid merely because its predecessor is later
+    undone; an undo cannot reach a future journal position.
+    """
+    seen, admitted = set(), []
+    for op in ops:
+        kind = op.get("op")
+        if kind == "undo" and op.get("target_op_id") not in seen:
+            continue
+        if kind == "merge":
+            current, _ = _merge_edges(_undo_effective(admitted))
+            extended, _ = _merge_edges([*current, op])
+            if len(extended) == len(current):
+                seen.add(op.get("op_id"))
+                continue
+        admitted.append(op)
+        seen.add(op.get("op_id"))
+    return _merge_edges(_undo_effective(admitted))[0]
+
+
+def reconciled_ops(ops: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
+    """Shared effective operations for folds and name consumers."""
+    return active_ops(ops)
+
+
 def canonicalizer(ops: Sequence[Mapping[str, object]]) -> Callable[[str], str]:
-    """Follow human merges so a merged-away id compares equal to its target."""
-    redirects = {
-        str(o["from_speaker_id"]): str(o["into_speaker_id"])
-        for o in ops
-        if o.get("op") == "merge"
-    }
-
-    def canon(speaker_id: str) -> str:
-        seen: set[str] = set()
-        while speaker_id in redirects and speaker_id not in seen:
-            seen.add(speaker_id)
-            speaker_id = redirects[speaker_id]
-        return speaker_id
-
-    return canon
+    """Resolve the same chronological merge edges used by the reconciliation fold."""
+    return _merge_edges(active_ops(ops))[1]
 
 
 def _mean_unit(vectors: Sequence[np.ndarray]) -> np.ndarray | None:

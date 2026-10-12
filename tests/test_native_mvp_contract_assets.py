@@ -52,15 +52,13 @@ def png_color_type(path: Path) -> int:
 
 
 def deterministic_icon_resize(source: Path, size: int) -> bytes:
-    """Return the canonical ImageMagick PNG resize for an app-icon slot."""
+    """Return the canonical ImageMagick PNG resize for a Mac app-icon slot."""
     result = subprocess.run(
         [
             "magick",
             str(source),
-            "-filter",
-            "Lanczos",
             "-resize",
-            f"{size}x{size}!",
+            f"{size}x{size}",
             "-strip",
             "-define",
             "png:exclude-chunk=date,time",
@@ -72,7 +70,103 @@ def deterministic_icon_resize(source: Path, size: int) -> bytes:
     return result.stdout
 
 
-def test_native_brand_assets_are_owned_and_catalog_complete() -> None:
+def deterministic_launcher_icon(source: Path) -> bytes:
+    """Return the canonical 1024px launcher master derived from the PNG source."""
+    result = subprocess.run(
+        [
+            "magick",
+            str(source),
+            "-resize",
+            "1024x1024^",
+            "-gravity",
+            "center",
+            "-extent",
+            "1024x1024",
+            "-strip",
+            "-define",
+            "png:exclude-chunk=date,time",
+            "png:-",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return result.stdout
+
+
+def deterministic_mac_icon_master(source: Path, directory: Path) -> Path:
+    """Build the rounded 824px icon centered on the Mac catalog's 1024px canvas."""
+    rounded = directory / "mac-rounded.png"
+    master = directory / "mac-master.png"
+    subprocess.run(
+        [
+            "magick",
+            str(source),
+            "-resize",
+            "824x824",
+            "(",
+            "-size",
+            "824x824",
+            "xc:none",
+            "-fill",
+            "white",
+            "-draw",
+            "roundrectangle 0,0 823,823 185,185",
+            ")",
+            "-alpha",
+            "off",
+            "-compose",
+            "CopyOpacity",
+            "-composite",
+            str(rounded),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "magick",
+            "-size",
+            "1024x1024",
+            "xc:none",
+            str(rounded),
+            "-gravity",
+            "center",
+            "-compose",
+            "over",
+            "-composite",
+            str(master),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return master
+
+
+def png_alpha_at(path: Path, x: int, y: int) -> float:
+    """Return one pixel's normalized alpha using the required asset tool."""
+    result = subprocess.run(
+        ["magick", str(path), "-format", f"%[fx:p{{{x},{y}}}.a]", "info:"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return float(result.stdout)
+
+
+def png_rgb_at(path: Path, x: int, y: int) -> tuple[int, int, int]:
+    """Return a decoded RGB pixel from an opaque PNG."""
+    result = subprocess.run(
+        ["magick", str(path), "-format", f"%[pixel:p{{{x},{y}}}]", "info:"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    match = re.fullmatch(r"s?rgb\((\d+),(\d+),(\d+)\)", result.stdout)
+    assert match is not None, f"Unexpected RGB pixel representation: {result.stdout}"
+    return tuple(int(component) for component in match.groups())
+
+
+def test_native_brand_assets_are_owned_and_catalog_complete(tmp_path: Path) -> None:
     """Both clients must compile the approved launcher art and owned UI mark."""
     source = BRAND_SOURCE.read_text()
     wordmark = BRAND_WORDMARK.read_text()
@@ -108,12 +202,23 @@ def test_native_brand_assets_are_owned_and_catalog_complete() -> None:
         assert png_color_type(icon) not in {4, 6}, f"iOS app icon has alpha: {filename}"
         payload = icon.read_bytes()
         assert b"tIME" not in payload and b"date:" not in payload
+    launcher_icon = ios_icon_set / "AppIcon.png"
+    assert launcher_icon.read_bytes() == deterministic_launcher_icon(BRAND_APP_ICON)
+    dark_launcher = ios_icon_set / "AppIcon-dark.png"
+    assert dark_launcher.read_bytes() == launcher_icon.read_bytes()
+    launcher_field = png_rgb_at(launcher_icon, 8, 8)
+    charcoal = (0x17, 0x19, 0x1C)
+    assert all(
+        abs(actual - expected) <= 8
+        for actual, expected in zip(launcher_field, charcoal, strict=True)
+    )
 
     mac_icon_set = MAC_ASSETS / "AppIcon.appiconset"
     mac_contents = json.loads((mac_icon_set / "Contents.json").read_text())
     assert {image["filename"] for image in mac_contents["images"]} == set(
         MAC_APP_ICON_RESIZES
     )
+    mac_master = deterministic_mac_icon_master(IOS_APP_ICON, tmp_path)
     for image in mac_contents["images"]:
         point_size = int(image["size"].split("x", maxsplit=1)[0])
         scale = int(image["scale"].removesuffix("x"))
@@ -121,7 +226,11 @@ def test_native_brand_assets_are_owned_and_catalog_complete() -> None:
         icon = mac_icon_set / image["filename"]
         assert png_dimensions(icon) == (expected, expected)
         assert expected == MAC_APP_ICON_RESIZES[image["filename"]]
-        assert icon.read_bytes() == deterministic_icon_resize(IOS_APP_ICON, expected)
+        assert png_alpha_at(icon, 0, 0) == 0.0, (
+            f"Mac app icon lost rounded inset: {image['filename']}"
+        )
+        assert png_alpha_at(icon, expected // 2, expected // 2) == 1.0
+        assert icon.read_bytes() == deterministic_icon_resize(mac_master, expected)
         payload = icon.read_bytes()
         assert b"tIME" not in payload and b"date:" not in payload
 
@@ -130,7 +239,10 @@ def test_native_brand_assets_are_owned_and_catalog_complete() -> None:
     contents = json.loads((brand_set / "Contents.json").read_text())
     assert contents["properties"]["preserves-vector-representation"] is True
     assert (brand_set / "scarecrow-mark.svg").read_text() == source
-    assert "#d2b48c" in (brand_set / "scarecrow-mark-dark.svg").read_text()
+    dark_mark = (brand_set / "scarecrow-mark-dark.svg").read_text()
+    assert "#d2b48c" in dark_mark
+    assert "#17191c" in dark_mark
+    assert "#1a1511" not in dark_mark
 
     generator = BRAND_GENERATOR.read_text()
     assert 'app_icon="$repo_root/design/brand/scarecrow-app-icon.png"' in generator

@@ -18,7 +18,6 @@ from scarecrow.aec_recovery import (
 from scarecrow.capture_factories import CaptureFactories
 from scarecrow.capture_resources import ResourceState
 from scarecrow.runtime_protocol import (
-    EventName,
     RuntimeErrorCode,
 )
 
@@ -26,6 +25,7 @@ from .aec_recovery import AecRecoveryMixin
 from .base import CaptureExecutor
 from .controls import CaptureControlsMixin
 from .devices import DeviceControlMixin
+from .live_summary import LiveSummaryCaptureMixin
 from .monitoring import MonitoringMixin
 from .postprocessing import PostprocessingMixin
 from .primitives import (
@@ -48,6 +48,7 @@ class HeadlessCaptureExecutor(
     StartupMixin,
     DeviceControlMixin,
     MonitoringMixin,
+    LiveSummaryCaptureMixin,
     RotationMixin,
     TopologyMixin,
     AecRecoveryMixin,
@@ -251,41 +252,13 @@ class HeadlessCaptureExecutor(
                     gguf_path=cfg.LIVE_SUMMARY_GGUF,
                     detector=detector,
                     transcriber=self._transcriber,
+                    format_emit=self._emit_transcript_format,
+                    document_provider=lambda directory: (
+                        runtime.document_store.load_document(
+                            directory.name, _resolve_summary=False
+                        )
+                    ),
                 )
-
-    def _begin_live_summary(self) -> None:
-        """Start the running summary for the session being opened."""
-        scheduler = self.live_summary_scheduler
-        session = self._session
-        if scheduler is None or session is None:
-            return
-        try:
-            scheduler.begin(
-                session.session_dir, lambda payload: self._emit_live_summary(payload)
-            )
-        except Exception:
-            log.warning("Live summary did not start", exc_info=True)
-
-    def _emit_live_summary(self, payload: dict) -> None:
-        """Publish one scheduler payload on the runtime's bounded event lane."""
-        runtime = self._runtime
-        emit = getattr(runtime, "_emit", None)
-        if not callable(emit):
-            return
-        try:
-            emit(EventName.LIVE_SUMMARY, **payload)
-        except Exception:
-            log.debug("Live summary emit skipped", exc_info=True)
-
-    def _end_live_summary(self) -> None:
-        """Stop the running summary; never raises into capture teardown."""
-        scheduler = self.live_summary_scheduler
-        if scheduler is None:
-            return
-        try:
-            scheduler.end()
-        except Exception:
-            log.warning("Live summary teardown failed", exc_info=True)
 
     @property
     def session(self):

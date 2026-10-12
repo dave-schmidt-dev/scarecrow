@@ -412,6 +412,7 @@ public enum ScarecrowBridgeFrameParser {
         let liveUpdate = name == "recording_live" ? try ScarecrowLiveUpdate.decode(payload) : nil
         let liveSpeakers = name == "live_speakers" ? try ScarecrowLiveSpeakers.decode(payload) : nil
         let liveSummary = name == "live_summary" ? try ScarecrowLiveSummary.decode(payload) : nil
+        let transcriptFormat = name == "transcript_format" ? try ScarecrowTranscriptFormat.decode(payload) : nil
         let recoveryKind = payload["recovery_kind"] as? String
         let recoveryCount = recoveryKind == "legacy"
             ? recordingWireInteger(payload["recovery_count"]).flatMap { $0 > 0 ? $0 : nil }
@@ -437,6 +438,7 @@ public enum ScarecrowBridgeFrameParser {
             liveUpdate: liveUpdate,
             liveSpeakers: liveSpeakers,
             liveSummary: liveSummary,
+            transcriptFormat: transcriptFormat,
             recoveryKind: recoveryKind,
             recoveryCount: recoveryCount)
     }

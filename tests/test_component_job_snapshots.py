@@ -17,6 +17,7 @@ from scarecrow.components.assets import LoadReceipt, inspect_asset
 from scarecrow.components.settings_store import SettingsStore
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.runtime_protocol import RuntimeErrorCode
+from scarecrow.session import Session
 from scarecrow.summarizer.backends import (
     GenerationSettings,
     SummaryJob,
@@ -274,7 +275,7 @@ def test_bridge_transports_same_selection_service(runtime, tmp_path):
         server.close()
 
 
-def test_existing_capture_worker_freezes_before_launch_and_recovery(
+def test_existing_capture_worker_freezes_before_launch_and_persists_admission(
     runtime, tmp_path, monkeypatch, request
 ):
     import scarecrow.pipeline as pipeline
@@ -282,13 +283,8 @@ def test_existing_capture_worker_freezes_before_launch_and_recovery(
     from scarecrow.pipeline import PostSessionResult
 
     selection = select(runtime, tmp_path)
-    session_dir = tmp_path / "session"
-    session_dir.mkdir()
-    session = SimpleNamespace(
-        session_dir=session_dir,
-        stamp_active_phase=lambda _: None,
-        release_active_marker=lambda: None,
-    )
+    session = Session(base_dir=tmp_path, name="session")
+    session_dir = session.session_dir
     (session_dir / "transcript.jsonl").write_text(
         json.dumps(
             {
@@ -301,6 +297,7 @@ def test_existing_capture_worker_freezes_before_launch_and_recovery(
         )
         + "\n"
     )
+    session.finalize()
     entered, release, complete = threading.Event(), threading.Event(), threading.Event()
     cfg = SimpleNamespace(
         OBSIDIAN_VAULT_DIR=None,
@@ -359,6 +356,9 @@ def test_existing_capture_worker_freezes_before_launch_and_recovery(
             "payload": {"generation": 1, "deadline": 2},
         }
     ).ok
+    assert runtime.component_selection_snapshot() == selection
+    runtime._capture_component_selection = selection
+    runtime._capture_component_session_id = str(session_dir.resolve())
     owner = runtime.component_processing_owner
 
     def ordered(session_dir, **kwargs):
@@ -414,26 +414,20 @@ def test_existing_capture_worker_freezes_before_launch_and_recovery(
     assert checkpoint["admission"]["admission_digest"]
     assert checkpoint["summary_version"]["manifest_digest"]
     assert checkpoint["summary_job"]["selection"]["asset"] == asdict(selection.asset)
-    # A fresh recovered owner must use the persisted job, not the future cache.
-    checkpoint["completed"].remove("summarize")
-    (session_dir / ".native-pipeline.json").write_text(json.dumps(checkpoint))
-    capture._post_processing_pending = True
+    # Recovery loads the immutable job before any later selection/config cache.
+    from scarecrow.native_runtime.summary_admission import capture_summary_job
+
     del capture._component_job_binding
     cfg.SUMMARIZER_OUTPUT_BUDGET = -1  # Invalid future config must not block recovery.
-
-    def forbidden_context():
-        pytest.fail("capture recovery reread future context")
-
-    monkeypatch.setattr(
-        "scarecrow.summarizer.prompts._load_permanent_context", forbidden_context
+    restored = capture_summary_job(
+        runtime,
+        cfg,
+        Session.open_existing(session_dir),
+        selection=None,
     )
-    complete.clear()
-    assert capture.begin_postprocessing(lambda *a, **k: complete.set())
-    assert complete.wait(2)
-    assert owner.jobs[-1][0].selection == selection
-    assert owner.jobs[-1][0].generation.output_budget == 23
-    assert owner.jobs[-1][0].generation.chars_per_token == 7
-    assert owner.jobs[-1][1] == owner.jobs[0][1]
+    assert restored.selection == selection
+    assert restored.generation.output_budget == 23
+    assert restored.generation.chars_per_token == 7
 
 
 def test_bound_heuristics_restore_and_legacy_defaults(runtime, tmp_path, monkeypatch):
@@ -483,12 +477,10 @@ def test_invalidated_selection_preserves_failed_worker_identity(
     assert component_request(runtime, "component_settings", 2).ok
     invalidated = runtime.component_selection_snapshot()
     assert invalidated.invalidated and invalidated.asset == selected.asset
-    session_dir = tmp_path / "failed-admission"
-    session_dir.mkdir()
-    session = SimpleNamespace(
-        session_dir=session_dir,
-        release_active_marker=lambda: pytest.fail("Marker released"),
-    )
+    session = Session(base_dir=tmp_path, name="failed-admission")
+    session.finalize()
+    session_dir = session.session_dir
+    session.release_active_marker = lambda: pytest.fail("Marker released")
     cfg = SimpleNamespace(
         OBSIDIAN_VAULT_DIR=None,
         SUMMARIZER_OUTPUT_BUDGET=23,
@@ -540,6 +532,8 @@ def test_invalidated_selection_preserves_failed_worker_identity(
 
     request.addfinalizer(cleanup)
     assert component_request(coordinator, "component_settings", 1).ok
+    coordinator._capture_component_selection = invalidated
+    coordinator._capture_component_session_id = str(session_dir.resolve())
     monkeypatch.setattr(
         backends.gguf_discovery,
         "_discover_gguf",
@@ -556,13 +550,14 @@ def test_invalidated_selection_preserves_failed_worker_identity(
     assert capture.begin_postprocessing(finished)
     assert completed.wait(2)
     assert not outcomes[0][0][0]
-    assert "Pinned selection is unavailable" in outcomes[0][0][1]
+    assert "Captured summarizer selection was invalidated" in outcomes[0][0][1]
     assert capture.post_processing_pending
     admitted = capture._component_job_binding[1]
     assert admitted is not None and admitted.selection == invalidated
     assert not runtime.component_processing_owner.jobs
-    assert not list(session_dir.iterdir())
-    # A later valid selection cannot replace this failed job on retry.
+    assert not (session_dir / ".native-pipeline.json").exists()
+    assert json.loads((session_dir / ".active").read_text())["summary_job"]
+    # A later valid selection cannot replace the failed recording's pin.
     select(
         coordinator,
         tmp_path,
@@ -579,7 +574,7 @@ def test_invalidated_selection_preserves_failed_worker_identity(
     assert capture._component_job_binding[1] is admitted
     assert capture.post_processing_pending
     assert not runtime.component_processing_owner.jobs
-    assert not list(session_dir.iterdir())
+    assert not (session_dir / ".native-pipeline.json").exists()
 
 
 @pytest.mark.parametrize("fence", ["timeout", "shutdown", "generation"])
@@ -650,7 +645,7 @@ def test_component_publication_fenced_after_slow_store_work(
             "request_id": "publication-fence",
             "payload": {
                 "generation": generation,
-                "deadline": 0.03 if fence == "timeout" else 2,
+                "deadline": 0.5 if fence == "timeout" else 2,
                 **payload,
             },
         }

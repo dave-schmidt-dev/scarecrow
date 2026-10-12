@@ -242,22 +242,12 @@ extension ScarecrowMacContentView {
         let isEmpty = annotationDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             HStack(alignment: .firstTextBaseline) {
-                Picker("Category", selection: categoryBinding) {
-                    ForEach(ScarecrowMacAnnotationCategory.allCases) { option in
-                        Text(option.title).tag(option)
-                    }
-                }
-                .pickerStyle(.menu)
-                .disabled(model.isAnnotationMutationInFlight)
-                .accessibilityIdentifier("scarecrow.annotation-pane.category")
+                Text(category.title)
+                    .scarecrowFont(ScarecrowFont.label)
+                    .foregroundStyle(Color.scarecrowTextPrimary)
 
                 if let selected {
-                    Text("\(selected.categoryTitle) • \(formatElapsed(selected.elapsed))")
-                        .scarecrowFont(ScarecrowFont.eyebrow)
-                        .foregroundStyle(Color.scarecrowTextSecondary)
-                        .accessibilityIdentifier("scarecrow.annotation-pane.metadata")
-                } else {
-                    Text("New \(category.title.lowercased()) item")
+                    Text(formatElapsed(selected.elapsed))
                         .scarecrowFont(ScarecrowFont.eyebrow)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                         .accessibilityIdentifier("scarecrow.annotation-pane.metadata")
@@ -334,8 +324,15 @@ extension ScarecrowMacContentView {
                         saveAnnotation(category, selected: selected)
                     }
             } else {
-                TextEditor(text: $annotationDraft)
-                    .scarecrowFont(ScarecrowFont.body)
+                ScarecrowAnnotationTextEditor(
+                    text: $annotationDraft,
+                    enabled: model.canAnnotate && !model.isAnnotationMutationInFlight,
+                    label: "\(category.title) editor",
+                    onSubmit: {
+                        guard model.canAnnotate, !model.isAnnotationMutationInFlight,
+                              !annotationDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                        saveAnnotation(category, selected: selected)
+                    })
                     .frame(minHeight: 70, maxHeight: 140)
                     .overlay(alignment: .topLeading) {
                         if isEmpty {
@@ -392,12 +389,6 @@ extension ScarecrowMacContentView {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .accessibilityIdentifier("scarecrow.annotation-pane.detail")
-    }
-
-    private var categoryBinding: Binding<ScarecrowMacAnnotationCategory> {
-        Binding(
-            get: { annotationPane.selectedCategory ?? .notes },
-            set: { openAnnotationPane($0) })
     }
 
     func openAnnotationPane(_ category: ScarecrowMacAnnotationCategory) {

@@ -65,8 +65,8 @@ class NativeBridgeServer(ConnectionMixin):
         self.owner_pids = tuple(pid for pid in owner_pids if pid > 1)
         self._process_is_alive = process_is_alive
         self._runtime_factory = runtime_factory
-        # Transport and shutdown state exist before any runtime is built: building
-        # one (and startup recovery) can emit events into _on_runtime_event.
+        # Transport and shutdown state exist before any runtime is built: a
+        # runtime factory can emit events into _on_runtime_event.
         self._stop = threading.Event()
         self._server: socket.socket | None = None
         self._connection: socket.socket | None = None
@@ -107,7 +107,6 @@ class NativeBridgeServer(ConnectionMixin):
                 component_settings_store=settings,
                 component_processing_owner=processing_owner,
             )
-            self.runtime.recover_postprocessing()
 
     @property
     def endpoint(self) -> str:

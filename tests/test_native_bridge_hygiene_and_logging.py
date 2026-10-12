@@ -17,9 +17,10 @@ from scarecrow.native_bridge import (
     encode_frame,
 )
 from scarecrow.native_runtime import (
+    RuntimeCoordinator,
     ScarecrowHeadlessCaptureOwner,
 )
-from tests._native_bridge_support import recv_frame, recv_until
+from tests._native_bridge_support import _BridgeCapture, recv_frame, recv_until
 from tests.python_source import module_text
 
 
@@ -41,14 +42,55 @@ def test_bridge_source_has_no_terminal_or_editor_access() -> None:
 def test_production_bridge_constructs_switch_capable_capture_owner(tmp_path) -> None:
     server = NativeBridgeServer(tmp_path / "bridge.sock")
     capture = server.runtime.capture
+    assert server.runtime.state.value == "idle"
+    assert capture.session is None
     assert isinstance(capture, ScarecrowHeadlessCaptureOwner)
     assert capture._input_switcher.__self__ is capture
     assert capture._input_switcher.__name__ == "_prepare_input_switch"
 
 
+def test_idle_bridge_accepts_a_new_synthetic_capture(tmp_path) -> None:
+    runtime = RuntimeCoordinator(capture=_BridgeCapture())
+    path = Path("/tmp") / f"scarecrow-idle-{time.time_ns()}.sock"
+    server = NativeBridgeServer(path, runtime=runtime)
+    server.start()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(2.0)
+    client.connect(str(server.socket_path))
+    try:
+        client.sendall(
+            encode_frame(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "versions": [BRIDGE_VERSION],
+                    "type": "hello",
+                }
+            )
+        )
+        assert recv_frame(client)["type"] == "hello_ack"
+        client.sendall(
+            encode_frame(
+                {"type": "command", "command": "start", "request_id": "new-start"}
+            )
+        )
+        started = recv_until(
+            client, lambda frame: frame.get("request_id") == "new-start"
+        )
+        assert started["ok"] is True
+        assert started["state"] == "recording"
+        assert runtime.state.value == "recording"
+    finally:
+        client.close()
+        server.close()
+        thread.join(timeout=1.0)
+        path.unlink(missing_ok=True)
+
+
 def test_runtime_built_by_the_bridge_may_emit_during_construction(tmp_path) -> None:
-    # Startup recovery emits before the constructor returns; that event used to
-    # hit an unset _shutdown_condition and raise AttributeError in the sink.
+    # A runtime factory can emit before the constructor returns; that event used
+    # to hit an unset _shutdown_condition and raise AttributeError in the sink.
     def factory(sink):
         sink(object())  # no client yet: the event is dropped, not raised
         return object()

@@ -11,6 +11,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from dataclasses import asdict
+from pathlib import Path
 
 from scarecrow.capture_executor import RuntimeCommandError
 from scarecrow.capture_lifecycle import (
@@ -46,6 +47,8 @@ class RuntimeComponentsMixin:
         self.component_settings_store = settings
         self.component_processing_owner = owner
         self._component_selection = Selection()
+        self._capture_component_selection = None
+        self._capture_component_session_id = None
         self._component_settings_busy = False
         self._components_lock = threading.RLock()
         self._components_generation = 0
@@ -59,6 +62,36 @@ class RuntimeComponentsMixin:
         """Read the cached immutable reference with no file I/O at admission."""
         with self._components_lock:
             return self._component_selection
+
+    def freeze_capture_component_selection(self, selection, session=None) -> None:
+        """Bind one selection to the session opened by START."""
+        session_dir = getattr(session, "session_dir", None)
+        session_id = (
+            str(Path(session_dir).resolve()) if session_dir is not None else None
+        )
+        with self._lock:
+            self._capture_component_selection = selection
+            self._capture_component_session_id = session_id
+
+    def bind_started_capture_selection(self, selection) -> None:
+        """Bind the START-frozen selection to the capture owner's new session."""
+        capture_session = getattr(self.capture, "session", None)
+        if capture_session is None:
+            capture_session = getattr(self.capture, "_session", None)
+        self.freeze_capture_component_selection(selection, capture_session)
+
+    def capture_component_selection_for(self, session):
+        """Return the START snapshot only to its recording worker."""
+        session_dir = getattr(session, "session_dir", None)
+        if session_dir is None:
+            return None
+        session_id = str(Path(session_dir).resolve())
+        with self._lock:
+            selection = self._capture_component_selection
+            captured_id = self._capture_component_session_id
+        if selection is not None and captured_id != session_id:
+            return None
+        return selection
 
     def component_template_snapshot(self) -> str | None:
         """Return the saved summary template, or ``None`` for the built-in default."""

@@ -22,7 +22,6 @@ import numpy as np
 from scarecrow.live_speaker_detection import LiveSpeakerDetector
 from scarecrow.live_speaker_labels import append_op
 from scarecrow.live_summary import (
-    PASS_A_REWRITE_SYSTEM,
     PASS_A_SYSTEM,
     PASS_B_SYSTEM,
     REFRESH_INTERVAL_SECONDS,
@@ -165,7 +164,7 @@ class FakeChild:
             response = (
                 self.responses.pop(0)
                 if self.responses
-                else json.dumps(sections("running"))
+                else json.dumps(batch("running"))
             )
             if isinstance(response, BaseException):
                 raise response
@@ -232,7 +231,12 @@ def scheduler_for(
 
 
 def start(scheduler: LiveSummaryScheduler, directory: Path, events: list):
-    scheduler.begin(directory, events.append)
+    def content_event(payload):
+        # Existing content assertions ignore transition-only activity snapshots.
+        if payload["revision"] > (events[-1]["revision"] if events else 0):
+            events.append(payload)
+
+    scheduler.begin(directory, content_event)
 
 
 def sidecar(directory: Path) -> dict:
@@ -244,7 +248,9 @@ def pass_a_prompts(child: FakeChild) -> list[str]:
 
 
 def rewrite_prompts(child: FakeChild) -> list[str]:
-    return [text for system, text in child.prompts if system == PASS_A_REWRITE_SYSTEM]
+    return [
+        text for system, text in child.prompts if "Return the full JSON summary" in text
+    ]
 
 
 def pass_b_prompts(child: FakeChild) -> list[str]:
@@ -516,7 +522,9 @@ def test_sidecar_written_atomically(tmp_path: Path, monkeypatch) -> None:
         append_event(directory, transcript_event(words(75)))
         wait_for(lambda: events)
         assert calls
-        source, destination = calls[-1]
+        source, destination = next(
+            (a, b) for a, b in calls if b.name == "live_summary.json"
+        )
         assert source.parent == directory
         assert destination == directory / "live_summary.json"
         assert not list(directory.glob(".live_summary-*"))
@@ -528,6 +536,11 @@ def test_sidecar_written_atomically(tmp_path: Path, monkeypatch) -> None:
             "status",
             "sections",
             "stored_state",
+            "activity",
+            "warnings",
+            "summary_gaps",
+            "annotation_status",
+            "seed_sections",
         }
     finally:
         scheduler.end()
@@ -542,51 +555,49 @@ def test_parse_sections_strict_contract() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_pass_a_prompt_excludes_annotations_and_names(tmp_path: Path) -> None:
+def test_label_op_rebases_existing_summary_attribution(tmp_path: Path) -> None:
     directory = make_session(tmp_path)
-    append_event(directory, note_event("SECRET_TASK_BODY"))
-    append_op(directory, {"op": "label", "speaker_id": "ls:mic", "name": "Alice"})
-    child = FakeChild()
+    overview = "Talked with the speaker about the plan"
+    child = FakeChild(
+        [
+            json.dumps(batch(overview)),
+            json.dumps(
+                {
+                    "overview": "Talked with the speaker about the plan",
+                    "overview_speaker_ids": ["ls:mic"],
+                    "rewrites": [],
+                }
+            ),
+        ]
+    )
     scheduler, _ = scheduler_for(child)
     events: list = []
     start(scheduler, directory, events)
     try:
         append_event(directory, transcript_event(words(75)))
         wait_for(lambda: events)
-        prompts = pass_a_prompts(child)
-        assert prompts
-        assert "SECRET_TASK_BODY" not in prompts[0]
-        assert "Alice" not in prompts[0]
-        assert "[S:ls:mic]" in prompts[0]
-    finally:
-        scheduler.end()
-
-
-def test_label_op_renames_display_without_model_call(tmp_path: Path) -> None:
-    directory = make_session(tmp_path)
-    overview = "Talked with [S:ls:mic] about the plan"
-    child = FakeChild([json.dumps(batch(overview))])
-    scheduler, _ = scheduler_for(child)
-    events: list = []
-    start(scheduler, directory, events)
-    try:
-        append_event(directory, transcript_event(words(75)))
-        wait_for(lambda: events)
-        assert events[0]["sections"]["overview"] == (
-            "Talked with Speaker 1 about the plan"
-        )
+        assert events[0]["sections"]["overview"] == overview
         model_calls = len(child.prompts)
         append_op(directory, {"op": "label", "speaker_id": "ls:mic", "name": "Alice"})
-        wait_for(lambda: len(events) == 2)
-        assert len(child.prompts) == model_calls  # label re-emit, no model call
-        assert events[1]["sections"]["overview"] == ("Talked with Alice about the plan")
+        wait_for(
+            lambda: (
+                len(child.prompts) >= model_calls + 1
+                and events[-1]["sections"]["overview"].startswith("Alice:")
+            )
+        )
+        assert len(child.prompts) == model_calls + 1  # rebase existing attribution
+        assert events[-1]["sections"]["overview"] == (
+            "Alice: Talked with the speaker about the plan"
+        )
         document = sidecar(directory)
-        assert document["stored_state"]["overview"] == overview
+        assert document["stored_state"]["overview"] == (
+            "[S:ls:mic]: Talked with the speaker about the plan"
+        )
     finally:
         scheduler.end()
 
 
-def test_assign_on_included_entry_rebuilds_pass_a(tmp_path: Path) -> None:
+def test_assign_preserves_history_and_sticky_warning(tmp_path: Path) -> None:
     directory = make_session(tmp_path)
     append_event(directory, transcript_event("alpha bravo charlie"))
     child = FakeChild()
@@ -596,21 +607,25 @@ def test_assign_on_included_entry_rebuilds_pass_a(tmp_path: Path) -> None:
     try:
         append_event(directory, transcript_event(words(75)))
         wait_for(lambda: events)
+        prior = sidecar(directory)["stored_state"]
         append_op(
             directory,
             {
                 "op": "assign",
                 "entry_id": "line_0",
-                "speaker_id": "ls:9",
                 "scope": "turn",
             },
+            create_new=True,
         )
+        wait_for(lambda: scheduler._seen_ops == 1)
+        assert sidecar(directory)["stored_state"] == prior
         append_event(directory, transcript_event(words(75), source="sys"))
-        wait_for(lambda: len(events) == 2)
-        assert len(pass_a_prompts(child)) == 1
-        prompts = rewrite_prompts(child)
-        assert len(prompts) == 1  # one full-transcript rebuild
-        assert "[0:00] [S:ls:9] alpha bravo charlie" in prompts[0]
+        wait_for(lambda: len(pass_a_prompts(child)) == 2)
+        wait_for(lambda: not scheduler._in_flight)
+        assert rewrite_prompts(child) == []
+        assert "alpha bravo" not in pass_a_prompts(child)[-1]
+        assert "attribution_may_lag" in sidecar(directory)["warnings"]
+        assert sidecar(directory)["stored_state"] == prior
     finally:
         scheduler.end()
 
@@ -629,7 +644,7 @@ def test_deleting_last_annotation_displays_stored_without_model_call(
     try:
         append_event(directory, transcript_event(words(75)))
         wait_for(lambda: events)
-        assert events[0]["sections"]["overview"] == "WITH_TASK"
+        assert events[0]["sections"]["overview"] == "TRANSCRIPT_ONLY WITH_TASK"
         model_calls = len(child.prompts)
         append_event(directory, delete_event())
         wait_for(lambda: len(events) == 2)

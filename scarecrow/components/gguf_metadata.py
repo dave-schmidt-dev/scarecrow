@@ -14,6 +14,9 @@ from typing import BinaryIO
 
 MAX_HEADER = 64 * 1024 * 1024
 MAX_ITEMS = 100_000
+MAX_ARRAY_ITEMS = 1_000_000
+MAX_ARRAY_VALUES = 2_000_000
+MAX_VALUES = 1_000_000
 # ggml block element counts and byte sizes (ggml-common.h block structures).
 LAYOUTS = {
     0: (1, 4),
@@ -50,6 +53,7 @@ class Reader:
     def __init__(self, stream: BinaryIO):
         self.stream = stream
         self.items = 0
+        self.array_values = 0
 
     def read(self, size: int) -> bytes:
         if size < 0 or self.stream.tell() + size > MAX_HEADER:
@@ -71,9 +75,16 @@ class Reader:
         except UnicodeError as exc:
             raise ValueError("Invalid GGUF UTF-8") from exc
 
-    def value(self, kind: int, depth: int = 0):
-        self.items += 1
-        if self.items > 1_000_000 or depth > 4:
+    def value(self, kind: int, depth: int = 0, *, array_item: bool = False):
+        if array_item:
+            self.array_values += 1
+            if self.array_values > MAX_ARRAY_VALUES:
+                raise ValueError("GGUF array value budget exceeded")
+        else:
+            self.items += 1
+            if self.items > MAX_VALUES:
+                raise ValueError("GGUF value budget exceeded")
+        if depth > 4:
             raise ValueError("GGUF value budget exceeded")
         formats = {
             0: "B",
@@ -99,10 +110,12 @@ class Reader:
             return self.text(MAX_HEADER)
         if kind == 9:
             subtype, count = self.number("I"), self.number("Q")
-            if count > MAX_ITEMS or subtype not in range(13):
+            if count > MAX_ARRAY_ITEMS or subtype not in range(13):
                 raise ValueError("Invalid GGUF array")
+            if count > MAX_ARRAY_VALUES - self.array_values:
+                raise ValueError("GGUF array value budget exceeded")
             for _ in range(count):
-                self.value(subtype, depth + 1)
+                self.value(subtype, depth + 1, array_item=True)
             return None
         raise ValueError("Unknown GGUF metadata type")
 

@@ -298,7 +298,8 @@ public final class ScarecrowBridgeResponseAwaiter {
             item.continuation.resume()
         } else {
             item.continuation.resume(throwing: ScarecrowBridgeClientError.commandFailed(
-                response.message ?? response.errorCode ?? "The recorder rejected this action."))
+                response.message ?? response.errorCode ?? "The recorder rejected this action.",
+                code: response.errorCode))
         }
         return true
     }

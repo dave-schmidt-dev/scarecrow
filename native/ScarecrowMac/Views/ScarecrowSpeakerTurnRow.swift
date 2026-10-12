@@ -10,6 +10,7 @@ public struct ScarecrowSpeakerTurnRow: View {
     public var lastHumanOpID: String?
     public var newSpeakerID: String?
     public var onSpeakerOp: ScarecrowSpeakerOpHandler?
+    public var onEditSpeaker: (@MainActor ([ScarecrowSpeakerTurn]) -> Void)?
     /// A continuation line hides its chip and source tag (kept for alignment)
     /// until hovered, so a run of one speaker reads as one block.
     public var isContinuation: Bool
@@ -24,7 +25,8 @@ public struct ScarecrowSpeakerTurnRow: View {
         otherSpeakers: [ScarecrowLiveSpeaker] = [],
         lastHumanOpID: String? = nil,
         newSpeakerID: String? = nil,
-        onSpeakerOp: ScarecrowSpeakerOpHandler? = nil
+        onSpeakerOp: ScarecrowSpeakerOpHandler? = nil,
+        onEditSpeaker: (@MainActor ([ScarecrowSpeakerTurn]) -> Void)? = nil
     ) {
         self.turn = turn
         self.isContinuation = isContinuation
@@ -33,52 +35,57 @@ public struct ScarecrowSpeakerTurnRow: View {
         self.lastHumanOpID = lastHumanOpID
         self.newSpeakerID = newSpeakerID
         self.onSpeakerOp = onSpeakerOp
+        self.onEditSpeaker = onEditSpeaker
     }
 
     public var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
-            Text(Self.formatElapsed(turn.elapsed))
-                .scarecrowFont(.caption.monospaced())
-                .foregroundStyle(Color.scarecrowTextSecondary)
+        ScarecrowTranscriptRowLayout {
+            HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
+                Text(Self.formatElapsed(turn.elapsed))
+                    .scarecrowFont(.caption.monospaced())
+                    .foregroundStyle(Color.scarecrowTextSecondary)
 
-            Button(action: {
-                onChipTap()
-                isPresented = true
-            }) {
-                Text(turn.speakerName)
-                    .scarecrowFont(.caption.weight(.medium))
-                    .foregroundStyle(Self.speakerColor(turn.speakerName))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        Self.speakerColor(turn.speakerName).opacity(0.12),
-                        in: RoundedRectangle(cornerRadius: 4)
-                    )
-            }
-            .buttonStyle(.plain)
-            .opacity(showsSpeakerLabel ? 1 : 0)
-            .accessibilityHidden(!showsSpeakerLabel)
-            .accessibilityIdentifier("scarecrow.capture.speakerChip")
-            .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-                ScarecrowSpeakerPopover(
-                    turn: turn,
-                    otherSpeakers: otherSpeakers,
-                    lastHumanOpID: lastHumanOpID,
-                    newSpeakerID: newSpeakerID,
-                    onOp: onSpeakerOp,
-                    onDismiss: {
-                        isPresented = false
-                    }
-                )
-            }
-
-            Text(Self.sourceLabel(turn.source))
-                .scarecrowFont(.caption.monospaced())
-                .foregroundStyle(Self.sourceColor(turn.source))
+                Button(action: {
+                    onChipTap()
+                    if let onEditSpeaker { onEditSpeaker([turn]) } else { isPresented = true }
+                }) {
+                    Text(turn.speakerName)
+                        .scarecrowFont(.caption.weight(.medium))
+                        .foregroundStyle(Self.speakerColor(turn.speakerID ?? turn.speakerName))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Self.speakerColor(turn.speakerID ?? turn.speakerName).opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 4)
+                        )
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
                 .opacity(showsSpeakerLabel ? 1 : 0)
                 .accessibilityHidden(!showsSpeakerLabel)
+                .accessibilityLabel(turn.speakerName)
+                .accessibilityIdentifier("scarecrow.capture.speakerChip")
+                .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+                    ScarecrowSpeakerPopover(
+                        turn: turn,
+                        otherSpeakers: otherSpeakers,
+                        lastHumanOpID: lastHumanOpID,
+                        newSpeakerID: newSpeakerID,
+                        onOp: onSpeakerOp,
+                        onDismiss: {
+                            isPresented = false
+                        }
+                    )
+                }
 
-            Text(turn.text)
+                Text(Self.sourceLabel(turn.source))
+                    .scarecrowFont(.caption.monospaced())
+                    .foregroundStyle(Self.sourceColor(turn.source))
+                    .opacity(showsSpeakerLabel ? 1 : 0)
+                    .accessibilityHidden(!showsSpeakerLabel)
+
+            }
+            Text(turn.displayText)
                 .scarecrowFont(ScarecrowFont.body)
                 .foregroundStyle(Color.scarecrowTextPrimary)
                 .multilineTextAlignment(.leading)
@@ -99,17 +106,13 @@ public struct ScarecrowSpeakerTurnRow: View {
         return String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
 
-    private static func speakerColor(_ speaker: String) -> Color {
-        let palette = [
-            Color(red: 0.56, green: 0.73, blue: 0.59),
-            Color(red: 0.82, green: 0.55, blue: 0.52),
-            Color(red: 0.71, green: 0.61, blue: 0.80)
-        ]
+    static func speakerColor(_ speaker: String) -> Color {
+        let palette = Color.scarecrowSpeakerPalette
         let index = speaker.unicodeScalars.reduce(0) { ($0 + Int($1.value)) % palette.count }
         return palette[index]
     }
 
-    private static func sourceLabel(_ source: String?) -> String {
+    static func sourceLabel(_ source: String?) -> String {
         guard let source, !source.isEmpty else { return "MIC" }
         switch ScarecrowTranscriptLane(source: source) {
         case .microphone: return "MIC"
@@ -118,12 +121,42 @@ public struct ScarecrowSpeakerTurnRow: View {
         }
     }
 
-    private static func sourceColor(_ source: String?) -> Color {
-        guard let source, !source.isEmpty else { return Color(red: 0.48, green: 0.65, blue: 0.79) }
+    static func sourceColor(_ source: String?) -> Color {
+        guard let source, !source.isEmpty else { return Color.scarecrowMicrophone }
         switch ScarecrowTranscriptLane(source: source) {
-        case .microphone: return Color(red: 0.48, green: 0.65, blue: 0.79)
+        case .microphone: return Color.scarecrowMicrophone
         case .system: return Color.scarecrowAccent.opacity(0.7)
         case .event: return Color.scarecrowTextMuted
+        }
+    }
+}
+
+/// Narrow paragraphs get the full reading width; roomy panes keep inline labels.
+struct ScarecrowTranscriptRowLayout: Layout {
+    static let inlineMinimumWidth: CGFloat = 640
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 2 else { return .zero }
+        let width = proposal.width ?? Self.inlineMinimumWidth
+        // Reserve the header's intrinsic width so SwiftUI cannot compress the
+        // speaker chip into an ellipsis before the transcript text wraps.
+        let header = subviews[0].sizeThatFits(.unspecified)
+        let stacked = width < Self.inlineMinimumWidth
+        let gap = CGFloat(ScarecrowDesign.Spacing.s)
+        let textWidth = stacked ? width : max(0, width - header.width - gap)
+        let text = subviews[1].sizeThatFits(.init(width: textWidth, height: nil))
+        return .init(width: width, height: stacked ? header.height + gap + text.height : max(header.height, text.height))
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else { return }
+        let header = subviews[0].sizeThatFits(.unspecified)
+        let gap = CGFloat(ScarecrowDesign.Spacing.s)
+        subviews[0].place(at: bounds.origin, proposal: .init(width: header.width, height: header.height))
+        if bounds.width < Self.inlineMinimumWidth {
+            subviews[1].place(at: .init(x: bounds.minX, y: bounds.minY + header.height + gap),
+                              proposal: .init(width: bounds.width, height: nil))
+        } else {
+            subviews[1].place(at: .init(x: bounds.minX + header.width + gap, y: bounds.minY),
+                              proposal: .init(width: max(0, bounds.width - header.width - gap), height: nil))
         }
     }
 }

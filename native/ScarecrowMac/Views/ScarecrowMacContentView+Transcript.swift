@@ -34,6 +34,10 @@ extension ScarecrowMacContentView {
             Text("LIVE TRANSCRIPT")
                 .scarecrowFont(ScarecrowFont.label)
                 .foregroundStyle(Color.scarecrowTextPrimary)
+            if let warning = model.transcriptFormatWarning {
+                Text(warning).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                    .accessibilityIdentifier("scarecrow.capture.punctuationNotice")
+            }
             liveSyncNoticeView
             liveSuggestionNoticeView
             ZStack(alignment: .bottom) {
@@ -49,15 +53,14 @@ extension ScarecrowMacContentView {
                                 LazyVStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                                     ForEach(captureTimelineItems(turns: turns, annotations: model.savedAnnotations)) { item in
                                         switch item {
-                                        case .turn(let turn, let continues):
-                                            ScarecrowSpeakerTurnRow(
-                                                turn: turn,
-                                                isContinuation: continues,
-                                                otherSpeakers: (model.liveSpeakers?.speakers ?? [])
-                                                    .filter { $0.id != turn.speakerID },
+                                        case .block(let block):
+                                            ScarecrowSpeakerBlockRow(
+                                                block: block,
+                                                otherSpeakers: model.liveSpeakers?.speakers ?? [],
                                                 lastHumanOpID: model.lastHumanOpID,
                                                 newSpeakerID: model.liveSpeakers?.nextSpeakerID(),
-                                                onSpeakerOp: { _ = try await model.sendSpeakerOp($0) })
+                                                onSpeakerOp: { _ = try await model.sendSpeakerOp($0) },
+                                                onEditSpeaker: presentSpeakerEditor)
                                         case .annotation(let annotation):
                                             HStack(alignment: .top, spacing: Self.transcriptColumnSpacing) {
                                                 annotationTimeCell(annotation)
@@ -70,6 +73,12 @@ extension ScarecrowMacContentView {
                                 transcriptRows
                             }
                         }
+                        .background(ScarecrowScrollFollowObserver(paneID: "transcript", onProgrammaticScroll: {
+                            liveTranscriptUserIsScrolling = false
+                        }) { scrolling in
+                            liveTranscriptUserIsScrolling = scrolling
+                            updateTranscriptFollow(sentinelMinY: liveTranscriptBottomSentinelFrame.minY)
+                        }.allowsHitTesting(false))
                         .accessibilityIdentifier("live-transcript")
                         Color.clear
                             .frame(height: 1)
@@ -97,15 +106,6 @@ extension ScarecrowMacContentView {
                     }
                     .onChange(of: liveTranscriptBottomSentinelFrame) { _, frame in
                         updateTranscriptFollow(sentinelMinY: frame.minY)
-                    }
-                    .onReceive(NotificationCenter.default.publisher(
-                        for: NSScrollView.willStartLiveScrollNotification)) { _ in
-                        liveTranscriptUserIsScrolling = true
-                    }
-                    .onReceive(NotificationCenter.default.publisher(
-                        for: NSScrollView.didEndLiveScrollNotification)) { _ in
-                        liveTranscriptUserIsScrolling = false
-                        updateTranscriptFollow(sentinelMinY: liveTranscriptBottomSentinelFrame.minY)
                     }
                     .onChange(of: model.transcriptAppendRevision) { _, newRevision in
                         model.recordTranscriptAppendRevisionObserved(
@@ -140,7 +140,6 @@ extension ScarecrowMacContentView {
                                 } label: {
                                     HStack(spacing: ScarecrowDesign.Spacing.xs) {
                                         Image(systemName: "arrow.down")
-                                        Text("Jump to latest")
                                     }
                                     .scarecrowFont(ScarecrowFont.label)
                                     .padding(.horizontal, ScarecrowDesign.Spacing.m)
@@ -162,6 +161,8 @@ extension ScarecrowMacContentView {
                                     .foregroundStyle(Color.scarecrowTextPrimary)
                                 }
                                 .buttonStyle(.plain)
+                                .help("Jump to latest")
+                                .accessibilityLabel("Jump to latest")
                                 .accessibilityIdentifier("scarecrow.mac.liveTranscript.jumpToLatest")
                             }
                         }
@@ -172,6 +173,25 @@ extension ScarecrowMacContentView {
         }
         .padding(.horizontal, ScarecrowDesign.Spacing.m)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .sheet(item: $speakerEditor) { editor in
+            VStack(alignment: .trailing, spacing: ScarecrowDesign.Spacing.m) {
+                ScarecrowSpeakerPopover(viewModel: editor)
+                Button("Cancel") { speakerEditor = nil }.keyboardShortcut(.cancelAction).disabled(editor.isSending)
+            }.padding(ScarecrowDesign.Spacing.m)
+        }
+    }
+
+    private func presentSpeakerEditor(_ turns: [ScarecrowSpeakerTurn]) {
+        guard speakerEditor == nil, let first = turns.first else { return }
+        let session = model.annotationSessionID
+        speakerEditor = ScarecrowSpeakerPopoverViewModel(turn: first,
+            otherSpeakers: model.liveSpeakers?.speakers ?? [], lastHumanOpID: model.lastHumanOpID,
+            onOp: { operation in
+                guard session == model.annotationSessionID else {
+                    throw ScarecrowBridgeClientError.commandFailed("The recording changed. This speaker edit was not saved.", code: "invalid_state")
+                }
+                _ = try await model.sendSpeakerOp(operation)
+            }, onDismiss: { speakerEditor = nil }, originalTurns: turns)
     }
 
     private func updateTranscriptFollow(sentinelMinY: CGFloat) {
@@ -183,7 +203,9 @@ extension ScarecrowMacContentView {
     }
 
     private func scrollTranscriptToLatest(_ proxy: ScrollViewProxy) {
-        proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
+        ScarecrowScrollFollowObserver.scrollProgrammatically(paneID: "transcript") {
+            proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
+        }
     }
 
     /// The resting state of the transcript card. It occupies the full height of
@@ -211,12 +233,12 @@ extension ScarecrowMacContentView {
     }
 
     private enum CaptureTimelineItem: Identifiable {
-        case turn(ScarecrowSpeakerTurn, continues: Bool)
+        case block(ScarecrowSpeakerBlock)
         case annotation(ScarecrowMacSavedAnnotation)
 
         var id: String {
             switch self {
-            case .turn(let turn, _): return turn.id
+            case .block(let block): return block.id
             case .annotation(let annotation): return "annotation-\(annotation.id.uuidString)"
             }
         }
@@ -237,6 +259,7 @@ extension ScarecrowMacContentView {
         items.reserveCapacity(turns.count + sortedAnnotations.count)
         var annIndex = 0
 
+        let breaks = ScarecrowSpeakerBlock.breaksBefore(in: model.captureLiveMirror?.orderedEntries ?? [])
         for turn in turns {
             let turnElapsed = turn.elapsed ?? 0
             while annIndex < sortedAnnotations.count && sortedAnnotations[annIndex].elapsed < turnElapsed {
@@ -244,9 +267,11 @@ extension ScarecrowMacContentView {
                 annIndex += 1
             }
             // An annotation between two lines starts a new run.
-            var previous: ScarecrowSpeakerTurn?
-            if case .turn(let last, _) = items.last { previous = last }
-            items.append(.turn(turn, continues: turn.continues(previous)))
+            if case .block(let last) = items.last, !breaks.contains(turn.id), last.canAppend(turn) {
+                items[items.count - 1] = .block(last.appending(turn))
+            } else {
+                items.append(.block(ScarecrowSpeakerBlock(turn)))
+            }
         }
 
         while annIndex < sortedAnnotations.count {
@@ -286,20 +311,41 @@ extension ScarecrowMacContentView {
     /// Time-bucketed rows keep late-arriving mic and system batches beside the
     /// recording position they belong to. Saved annotations are interleaved as
     /// slim rows spanning the transcript columns.
-    private var transcriptRows: some View {
-        Grid(
-            alignment: .topLeading,
-            horizontalSpacing: Self.transcriptColumnSpacing,
-            verticalSpacing: Self.transcriptRowSpacing
-        ) {
-            ForEach(timelineItems) { item in
-                timelineGridRow(for: item)
+    private var transcriptReadingWidth: CGFloat {
+        captureContentWidth - resolvedSidebarWidth - 1 - effectiveLiveSummaryWidth
+    }
+
+    @ViewBuilder private var transcriptRows: some View {
+        if transcriptReadingWidth < ScarecrowTranscriptRowLayout.inlineMinimumWidth {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+                ForEach(timelineItems) { item in
+                    switch item.content {
+                    case .bucket(let row):
+                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                            transcriptTimeCell(row)
+                            if !row.microphone.isEmpty { transcriptLaneCell(row.microphone, lane: .microphone) }
+                            if !row.events.isEmpty { transcriptLaneCell(row.events, lane: .event) }
+                            if !row.system.isEmpty { transcriptLaneCell(row.system, lane: .system) }
+                        }
+                    case .annotation(let annotation):
+                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                            annotationTimeCell(annotation)
+                            annotationRowCell(annotation)
+                        }
+                    }
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Grid(alignment: .topLeading, horizontalSpacing: Self.transcriptColumnSpacing,
+                 verticalSpacing: Self.transcriptRowSpacing) {
+                ForEach(timelineItems) { item in timelineGridRow(for: item) }
+            }
+            .scarecrowFont(ScarecrowFont.body)
+            .foregroundStyle(Color.scarecrowTextPrimary)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
-        .scarecrowFont(ScarecrowFont.body)
-        .foregroundStyle(Color.scarecrowTextPrimary)
-        .textSelection(.enabled)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
     @ViewBuilder

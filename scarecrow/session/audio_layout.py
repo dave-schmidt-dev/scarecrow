@@ -83,8 +83,8 @@ def durable_wav_capture_layout(session_dir: Path) -> tuple[int, bool] | None:
     """
     mic_segments: set[int] = set()
     sys_segments: set[int] = set()
-    mic_pattern = re.compile(r"audio(?:_seg([2-9][0-9]*))?\.wav\Z")
-    sys_pattern = re.compile(r"audio_sys(?:_seg([2-9][0-9]*))?\.wav\Z")
+    mic_pattern = re.compile(r"audio(?:_seg([1-9][0-9]*))?\.wav\Z")
+    sys_pattern = re.compile(r"audio_sys(?:_seg([1-9][0-9]*))?\.wav\Z")
     try:
         entries = list(session_dir.iterdir())
     except OSError:
@@ -93,10 +93,18 @@ def durable_wav_capture_layout(session_dir: Path) -> tuple[int, bool] | None:
         if not entry.is_file():
             continue
         if match := mic_pattern.fullmatch(entry.name):
-            mic_segments.add(int(match.group(1) or 1))
+            suffix = match.group(1)
+            if suffix is None or (segment := int(suffix)) >= 2:
+                mic_segments.add(segment if suffix is not None else 1)
         elif match := sys_pattern.fullmatch(entry.name):
-            sys_segments.add(int(match.group(1) or 1))
-    if not mic_segments or mic_segments != set(range(1, max(mic_segments) + 1)):
+            suffix = match.group(1)
+            if suffix is None or (segment := int(suffix)) >= 2:
+                sys_segments.add(segment if suffix is not None else 1)
+    ordered_mic_segments = sorted(mic_segments)
+    if not ordered_mic_segments or any(
+        segment != expected
+        for expected, segment in enumerate(ordered_mic_segments, start=1)
+    ):
         return None
     if sys_segments and sys_segments != mic_segments:
         return None
@@ -108,7 +116,7 @@ def durable_wav_capture_layout(session_dir: Path) -> tuple[int, bool] | None:
         name = "audio_sys.wav" if segment == 1 else f"audio_sys_seg{segment}.wav"
         if not wav_is_durably_closed_and_readable(session_dir / name):
             return None
-    return max(mic_segments), bool(sys_segments)
+    return len(ordered_mic_segments), bool(sys_segments)
 
 
 def resolve_audio_path(session_dir: Path, channel: str, segment: int) -> Path | None:

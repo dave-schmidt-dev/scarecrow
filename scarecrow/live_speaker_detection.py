@@ -10,6 +10,8 @@ recording document (INV-7), and the fold lets human ops win.
 from __future__ import annotations
 
 import contextlib
+import copy
+import hashlib
 import logging
 import multiprocessing
 import queue
@@ -34,8 +36,13 @@ from scarecrow.live_speaker_changes import (
     select_speech_window,
     unit,
 )
-from scarecrow.live_speaker_labels import append_op, next_speaker_id, read_ops
+from scarecrow.live_speaker_labels import append_op, journal_transaction, read_ops
+from scarecrow.live_speaker_provisional import (
+    PROVISIONAL_MATCH_THRESHOLD,
+    ProvisionalPool,
+)
 from scarecrow.live_speaker_split import sub_entry_ids
+from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.speaker_library.primitives import EMBEDDING_MODEL_ID
 
 log = logging.getLogger(__name__)
@@ -154,6 +161,7 @@ class _Session:
     session_dir: Path
     jobs: queue.Queue
     clusters: dict[str, list[_Cluster]] = field(default_factory=dict)
+    provisional: ProvisionalPool = field(default_factory=ProvisionalPool)
     entry_sources: dict[str, str] = field(default_factory=dict)
     entry_clusters: dict[str, _Cluster] = field(default_factory=dict)
     name_speakers: dict[str, str] = field(default_factory=dict)
@@ -370,7 +378,13 @@ class LiveSpeakerDetector:
         if not self._current(state):
             return
         split = {"op": "split", "entry_id": entry_id, "at_words": at_words}
-        append_op(state.session_dir, split)
+        try:
+            append_op(
+                state.session_dir, split, entries=list(state.entry_sources.items())
+            )
+        except ValueError:
+            return  # Human correction or a newer split won admission.
+
         bounds = [0, *at_words, len(words)]
         duration = len(audio) / rate
         for index, sub_id in enumerate(sub_entry_ids(entry_id, at_words)):
@@ -384,37 +398,242 @@ class LiveSpeakerDetector:
             with self._lock:
                 self.embeddings += 1
             if vector is not None:
-                self._emit_detect(state, sub_id, source, vector)
+                self._emit_detect(state, sub_id, source, vector, parent=entry_id)
         self._snapshot()
 
-    def _emit_detect(self, state: _Session, entry_id: str, source: str, vector) -> None:
-        cluster, confidence = self._assign(state, source, vector)
-        state.entry_clusters[entry_id] = cluster
-        ops = active_ops(read_ops(state.session_dir)[0])
-        canon = canonicalizer(ops)
-        self._learn_from_humans(state, ops, canon)
-        name = self._library_name(state, cluster)
-        speaker_id = cluster.speaker_id or state.name_speakers.get(name or "")
-        speaker_id = speaker_id or next_speaker_id(ops)
-        human = self._human_speaker(state, ops, source)
-        contradicts = human is not None and canon(human) != canon(speaker_id)
-        if contradicts and confidence < self._change_threshold:
-            return
-        op = {"op": "detect", "entry_id": entry_id, "speaker_id": speaker_id}
-        op["confidence"] = round(min(1.0, max(0.0, confidence)), 4)
-        if name:
-            op["name"] = name
+    def _emit_detect(
+        self, state: _Session, entry_id: str, source: str, vector, *, parent=None
+    ) -> None:
         if not self._current(state):
             return
+        state.entry_sources[entry_id] = source
+        rollback = None
+        admitted = False
+
+        def restore_unpublished():
+            if rollback is None or admitted:
+                return
+            clusters, fields, provisional = rollback
+            state.clusters = clusters
+            state.provisional = provisional
+            for cluster, centroid, count, speaker_id in fields:
+                cluster.centroid, cluster.count, cluster.speaker_id = (
+                    centroid,
+                    count,
+                    speaker_id,
+                )
+
         try:
-            append_op(state.session_dir, op)
+            with journal_transaction(state.session_dir) as transaction:
+                ops = active_ops(read_ops(state.session_dir)[0])
+                canon = canonicalizer(ops)
+                self._learn_from_humans(state, ops, canon)
+                # Snapshot only bounded voice/provisional state, not turn history.
+                rollback = (
+                    {key: list(value) for key, value in state.clusters.items()},
+                    [
+                        (c, c.centroid.copy(), c.count, c.speaker_id)
+                        for values in state.clusters.values()
+                        for c in values
+                    ],
+                    copy.deepcopy(state.provisional),
+                )
+                clusters = state.clusters.setdefault(source, [])
+                cluster, confidence = self._assign(state, source, vector)
+                voice = None
+                new_cluster = False
+                promotion = False
+                provisional = False
+                backfill: list[str] = []
+                name = None
+
+                if cluster is None and len(clusters) < MAX_CLUSTERS_PER_SOURCE:
+                    # Preserve the existing owner-library fast path: a high-tier
+                    # match is independent identity evidence, not novelty guesswork.
+                    library_candidate = _Cluster(vector)
+                    library_name = self._library_name(state, library_candidate)
+                    if library_name:
+                        name = library_name
+                        library_candidate.speaker_id = state.name_speakers.get(name)
+                        cluster = library_candidate
+                        confidence = 1.0
+                        new_cluster = True
+
+                if cluster is None:
+                    evidence_parent = str(parent or entry_id)
+                    voice, stable, confirmed, confidence = state.provisional.observe(
+                        source,
+                        evidence_parent,
+                        entry_id,
+                        vector,
+                        PROVISIONAL_MATCH_THRESHOLD,
+                    )
+                    if voice is None or not stable:
+                        # Unmatched overflow remains unique and assignment-only.
+                        speaker_id = (
+                            "ls:unknown:"
+                            + hashlib.sha256(entry_id.encode()).hexdigest()[:20]
+                        )
+                    else:
+                        speaker_id = voice.speaker_id
+                        promotion = (
+                            confirmed and len(clusters) < MAX_CLUSTERS_PER_SOURCE
+                        )
+                        provisional = stable and not promotion
+                        if promotion:
+                            cluster = _Cluster(
+                                voice.centroid, speaker_id=voice.speaker_id
+                            )
+                            name = self._library_name(state, cluster)
+                            speaker_id = voice.speaker_id or state.name_speakers.get(
+                                name or ""
+                            )
+                            cluster.speaker_id = speaker_id
+                            new_cluster = True
+                            backfill = [
+                                earlier
+                                for earlier in voice.entries
+                                if earlier not in voice.published_entries
+                                and earlier not in voice.suppressed_entries
+                            ]
+                        elif stable:
+                            backfill = [
+                                earlier
+                                for earlier in voice.entries
+                                if earlier not in voice.published_entries
+                                and earlier not in voice.suppressed_entries
+                            ]
+                else:
+                    speaker_id = cluster.speaker_id
+
+                if cluster is not None:
+                    speaker_id = speaker_id or cluster.speaker_id
+                    if not name:
+                        name = self._library_name(state, cluster)
+                    speaker_id = speaker_id or state.name_speakers.get(name or "")
+                if speaker_id is not None:
+                    speaker_id = canon(speaker_id)
+                human = self._human_speaker(state, ops, source)
+                if (
+                    human is not None
+                    and speaker_id != canon(human)
+                    and confidence < self._change_threshold
+                ):
+                    if voice is not None and entry_id in voice.entries:
+                        voice.suppressed_entries.add(entry_id)
+                    return
+                op = {
+                    "op": "detect",
+                    "entry_id": entry_id,
+                    "confidence": round(min(1.0, max(0.0, confidence)), 4),
+                }
+                if speaker_id is not None:
+                    op["speaker_id"] = speaker_id
+                if name:
+                    op["name"] = name
+                if provisional:
+                    op["provisional"] = True
+                elif promotion:
+                    op["promotion"] = True
+                if not self._current(state):
+                    restore_unpublished()
+                    return
+                written = append_op(
+                    state.session_dir,
+                    op,
+                    entries=list(state.entry_sources.items()),
+                    create_new=speaker_id is None,
+                    transaction=transaction,
+                )
+                admitted = True
+                speaker_id = str(written["speaker_id"])
+                if cluster is not None:
+                    if new_cluster:
+                        clusters.append(cluster)
+                    cluster.speaker_id = speaker_id
+                    if not provisional:
+                        state.entry_clusters[entry_id] = cluster
+                if voice is not None and stable:
+                    voice.speaker_id = speaker_id
+                    if entry_id in voice.entries:
+                        voice.published_entries.add(entry_id)
+                    if promotion:
+                        state.provisional.remove(source, voice)
+                        for candidate_entry in voice.entries:
+                            state.entry_clusters[candidate_entry] = cluster
+                        for prior_op in ops:
+                            if (
+                                prior_op.get("op") == "assign"
+                                and prior_op.get("entry_id") in voice.entries
+                            ):
+                                cluster.speaker_id = canon(str(prior_op["speaker_id"]))
+                if name:
+                    state.name_speakers.setdefault(name, speaker_id)
+                partial_backfill = False
+                for earlier in backfill:
+                    if earlier == entry_id:
+                        continue
+                    backfill_op = {**op, "entry_id": earlier, "speaker_id": speaker_id}
+                    if promotion:
+                        backfill_op.pop("provisional", None)
+                        backfill_op["promotion"] = True
+                    else:
+                        backfill_op.pop("promotion", None)
+                        backfill_op["provisional"] = True
+                    try:
+                        append_op(
+                            state.session_dir,
+                            backfill_op,
+                            entries=list(state.entry_sources.items()),
+                            transaction=transaction,
+                        )
+                    except RecordingDocumentError as exc:
+                        partial_backfill = True
+                        log.warning(
+                            "Live speaker backfill source validation rejected (%s)",
+                            type(exc).__name__,
+                        )
+                        continue
+                    except ValueError:
+                        if voice is not None:
+                            voice.published_entries.add(earlier)
+                        continue  # Obsolete split membership is never resurrected.
+                    if voice is not None:
+                        voice.published_entries.add(earlier)
+                    if cluster is not None:
+                        state.entry_clusters[earlier] = cluster
+            if partial_backfill and self._on_notice is not None:
+                try:
+                    self._on_notice(
+                        "Speaker detected; some earlier turns could not be updated "
+                        "because transcript evidence was unavailable."
+                    )
+                except Exception:
+                    log.debug(
+                        "Live speaker partial-backfill notice failed", exc_info=True
+                    )
+        except RecordingDocumentError as exc:
+            restore_unpublished()
+            log.warning(
+                "Live speaker evidence deferred: source validation unavailable (%s)",
+                type(exc).__name__,
+            )
+            if self._on_notice is not None:
+                try:
+                    self._on_notice(
+                        "Speaker evidence unavailable: transcript source could not "
+                        "be validated; recording continues."
+                    )
+                except Exception:
+                    log.debug("Live speaker evidence notice failed", exc_info=True)
+        except ValueError:
+            restore_unpublished()
+            log.debug("Live speaker evidence admission rejected")
         except OSError:
-            if not state.session_dir.is_dir():  # renamed at stop; end() is next
+            restore_unpublished()
+            if not state.session_dir.is_dir():
                 return
             raise
-        cluster.speaker_id = speaker_id
-        if name:
-            state.name_speakers.setdefault(name, speaker_id)
 
     def _snapshot(self) -> None:
         if self._on_snapshot is None:
@@ -425,25 +644,18 @@ class LiveSpeakerDetector:
             log.debug("Live speaker snapshot emit skipped", exc_info=True)
 
     def _assign(self, state: _Session, source: str, vector: np.ndarray):
-        """Nearest-centroid online clustering; only confident hits move centroids."""
+        """Match confirmed clusters; unmatched vectors need corroboration."""
         clusters = state.clusters.setdefault(source, [])
         sims = [float(np.dot(c.centroid, vector)) for c in clusters]
         best = int(np.argmax(sims)) if sims else -1
-        if best >= 0 and (
-            sims[best] >= self._cluster_threshold
-            or len(clusters) >= MAX_CLUSTERS_PER_SOURCE
-        ):
+        if best >= 0 and sims[best] >= self._cluster_threshold:
             cluster = clusters[best]
             if sims[best] >= self._change_threshold:
                 merged = unit(cluster.centroid * cluster.count + vector)
                 if merged is not None:
                     cluster.centroid, cluster.count = merged, cluster.count + 1
             return cluster, sims[best]
-        cluster = _Cluster(vector)
-        clusters.append(cluster)
-        # A new voice is reported at the clustering bar, below the change bar,
-        # so a new cluster alone can never override a human correction.
-        return cluster, min(self._cluster_threshold, self._change_threshold - 1e-3)
+        return None, max(0.0, sims[best]) if best >= 0 else 0.0
 
     @staticmethod
     def _learn_from_humans(state: _Session, ops, canon) -> None:

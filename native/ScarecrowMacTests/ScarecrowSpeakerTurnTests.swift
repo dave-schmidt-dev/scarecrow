@@ -3,6 +3,38 @@ import XCTest
 @testable import ScarecrowMac
 
 final class ScarecrowSpeakerTurnTests: XCTestCase {
+    func testDisplayBlocksPreserveIdentityWordsAndOriginalEditTargets() {
+        func turn(_ id: String, _ text: String, source: String = "mic", speaker: String = "s1",
+                  parent: String? = nil) -> ScarecrowSpeakerTurn {
+            .init(id: id, elapsed: 10, source: source, text: text, speakerID: speaker,
+                  speakerName: speaker, parentEntryID: parent)
+        }
+        let first = turn("line_1", "Hello,")
+        let second = turn("line_2", "  world.  ")
+        let initial = ScarecrowSpeakerBlock.group([first])[0]
+        let appended = ScarecrowSpeakerBlock.group([first, second])[0]
+        XCTAssertEqual(initial.id, appended.id)
+        XCTAssertEqual(appended.text, "Hello, world.")
+        XCTAssertEqual(appended.turns.map(\.id), ["line_1", "line_2"])
+        XCTAssertEqual(appended.turns[1].text, "  world.  ")
+        XCTAssertEqual(ScarecrowSpeakerBlock.group([first, second], breaksBefore: ["line_2"]).count, 2)
+        XCTAssertEqual(ScarecrowSpeakerBlock.group([first, turn("line_2", "changed", speaker: "s2")]).count, 2)
+        XCTAssertEqual(ScarecrowSpeakerBlock.group([first, turn("line_2", "system", source: "sys")]).count, 2)
+        let split = turn("line_2~1", "split", parent: "line_2")
+        XCTAssertEqual(ScarecrowSpeakerBlock.group([first, split, second]).count, 3)
+        XCTAssertEqual(ScarecrowSpeakerBlock.group([first, second]).count, 1, "Rejoin rebuilds the display run")
+    }
+
+    func testInterveningMirrorDividerBreaksDisplayBlock() {
+        let entries = [
+            ScarecrowLiveEntry(entryID: "a", entryType: "transcript", source: "mic", text: "one"),
+            ScarecrowLiveEntry(entryID: "divider", entryType: "pause", text: "pause"),
+            ScarecrowLiveEntry(entryID: "b", entryType: "transcript", source: "mic", text: "two")]
+        let breaks = ScarecrowSpeakerBlock.breaksBefore(in: entries)
+        XCTAssertEqual(breaks, ["b"])
+        XCTAssertEqual(ScarecrowSpeakerBlock.group(ScarecrowSpeakerTurn.turns(from: entries), breaksBefore: breaks).count, 2)
+    }
+
     func testLateSysEntryRendersInEntryOrder() {
         let entry1 = ScarecrowLiveEntry(
             entryID: "mic-1",

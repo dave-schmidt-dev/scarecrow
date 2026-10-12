@@ -8,18 +8,45 @@ batches keep at most one short GPU batch in flight when it stops.
 from __future__ import annotations
 
 import contextlib
+import json
+import logging
 import multiprocessing
 import os
 import time
 import warnings
 from pathlib import Path
 
+log = logging.getLogger(__name__)
+
 CHILD_THREADS = 2
 CHILD_BATCH = 64
 CHILD_UBATCH = 64
-# Room for a full MAX_REBUILD_WORDS rebuild (~1.4 tokens/word) plus state and output.
+# Finite byte-budgeted input, context and output fit even without token estimates.
 CHILD_CONTEXT = 16384
 CHILD_MAX_TOKENS = 2048
+
+
+def completion_metadata(response: object) -> dict[str, object]:
+    """Allowlist completion diagnostics, excluding prompts and generated text."""
+    if not isinstance(response, dict):
+        return {}
+    choices = response.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices else {}
+    if not isinstance(choice, dict):
+        choice = {}
+    reason = choice.get("finish_reason")
+    metadata: dict[str, object] = {
+        "finish_reason": reason
+        if isinstance(reason, str)
+        and reason in {"stop", "length", "content_filter", "tool_calls"}
+        else "unknown"
+    }
+    usage = response.get("usage")
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        value = usage.get(key) if isinstance(usage, dict) else None
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            metadata[key] = min(value, 2147483647)
+    return metadata
 
 
 def _child_main(conn, gguf_path: str) -> None:  # pragma: no cover - spawn child
@@ -27,7 +54,7 @@ def _child_main(conn, gguf_path: str) -> None:  # pragma: no cover - spawn child
     os.nice(19)
     warnings.filterwarnings("ignore")
     try:
-        from llama_cpp import Llama
+        from llama_cpp import Llama, LlamaGrammar
 
         model = Llama(
             model_path=gguf_path,
@@ -51,15 +78,41 @@ def _child_main(conn, gguf_path: str) -> None:  # pragma: no cover - spawn child
         if not message or message[0] != "generate":
             return
         try:
+            from scarecrow.live_summary_requests import output_schema
+
+            options = message[3] if len(message) > 3 else {}
+            try:
+                if options.get("kind") == "format":
+                    exact = options.get("grammar")
+                    if not isinstance(exact, str) or not exact:
+                        raise ValueError("exact-token grammar missing")
+                    grammar = LlamaGrammar.from_string(exact, verbose=False)
+                else:
+                    grammar = LlamaGrammar.from_json_schema(
+                        json.dumps(options.get("schema", output_schema())),
+                        verbose=False,
+                    )
+            except Exception:
+                conn.send(("structural", "generation grammar construction failed"))
+                continue
             response = model.create_chat_completion(
                 messages=[
                     {"role": "system", "content": message[1]},
                     {"role": "user", "content": message[2]},
                 ],
-                max_tokens=CHILD_MAX_TOKENS,
+                max_tokens=min(
+                    CHILD_MAX_TOKENS, options.get("max_tokens", CHILD_MAX_TOKENS)
+                ),
+                grammar=grammar,
                 temperature=0.0,
             )
-            conn.send(("ok", response["choices"][0]["message"]["content"]))
+            conn.send(
+                (
+                    "ok",
+                    response["choices"][0]["message"]["content"],
+                    completion_metadata(response),
+                )
+            )
         except Exception as exc:
             conn.send(("error", f"{type(exc).__name__}: {exc}"))
 
@@ -76,22 +129,62 @@ class SpawnedChild:
         self._proc.start()
         child_conn.close()
         self.pid = int(self._proc.pid)
+        self._ready = False
+        self.on_ready = None
+        self.last_completion_metadata = {}
 
     def generate(self, system_prompt: str, user_content: str, *, timeout: float) -> str:
         """Request one completion; raise on child error or timeout."""
-        deadline = time.monotonic() + timeout
-        self._conn.send(("generate", system_prompt, user_content))
+        return self._exchange(
+            ("generate", system_prompt, user_content), timeout=timeout
+        )
+
+    def generate_request(self, request, *, timeout, active_clock=time.monotonic):
+        """Send explicit grammar/caps; deadline counts active time only."""
+        options = {"schema": request.schema, "max_tokens": request.max_tokens}
+        if request.kind == "format":
+            options.update(kind="format", grammar=request.grammar)
+        return self._exchange(
+            ("generate", request.system, request.prompt, options),
+            timeout=timeout,
+            active_clock=active_clock,
+        )
+
+    def _exchange(self, message, *, timeout, active_clock=time.monotonic):
+        self.last_completion_metadata = {}
+        if getattr(self, "_ready", False) and getattr(self, "on_ready", None):
+            self.on_ready()
+        deadline = active_clock() + timeout
+        self._conn.send(message)
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not self._conn.poll(remaining):
+            remaining = deadline - active_clock()
+            if remaining <= 0:
                 raise TimeoutError("live summary child did not answer in time")
+            if not self._conn.poll(min(remaining, 0.1)):
+                continue
             message = self._conn.recv()
             # The child announces a finished model load once, before any answer.
             if message != ("ready",):
                 break
-        status, value = message
+            self._ready = True
+            if getattr(self, "on_ready", None):
+                self.on_ready()
+        status, value = message[:2]
+        if len(message) > 2 and isinstance(message[2], dict):
+            self.last_completion_metadata = completion_metadata(
+                {
+                    "choices": [{"finish_reason": message[2].get("finish_reason")}],
+                    "usage": message[2],
+                }
+            )
+        if status == "structural":
+            from scarecrow.live_summary_requests import StructuralError
+
+            raise StructuralError("live summary grammar unavailable")
         if status != "ok":
             raise RuntimeError(f"live summary child failed: {value}")
+        self.last_completion_metadata["output_length"] = len(str(value))
+        log.debug("Live summary completion metadata: %s", self.last_completion_metadata)
         return str(value)
 
     def close(self) -> None:

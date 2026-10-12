@@ -8,6 +8,21 @@ import SwiftUI
 import ScarecrowShared
 
 public struct ScarecrowMacContentView: View {
+    enum CaptureFocusTarget: Hashable {
+        case startAction
+        case captureNavigation
+        case otherNavigation(ScarecrowDesign.Destination)
+        case summaryResize
+    }
+
+    static func initialCaptureFocusTarget(canStart: Bool) -> CaptureFocusTarget {
+        canStart ? .startAction : .captureNavigation
+    }
+
+    static func navigationFocusTarget(for destination: ScarecrowDesign.Destination) -> CaptureFocusTarget {
+        destination == .capture ? .captureNavigation : .otherNavigation(destination)
+    }
+
     static let availableDestinations = ScarecrowDesign.Destination.allCases.filter { $0 != .inputs && $0 != .connections }
     /// Exposed for contract tests so both native shells keep one Settings order.
     public static let settingsCards = ScarecrowDesign.settingsCards
@@ -39,6 +54,7 @@ public struct ScarecrowMacContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @State var confirmsDiscard = false
+    @FocusState var captureFocusTarget: CaptureFocusTarget?
     @State var pendingPairingRemoval: ScarecrowPairingRemoval?
     @State var isEditingSummary = false
     @State var selection: ScarecrowDesign.Destination? = .capture
@@ -69,6 +85,7 @@ public struct ScarecrowMacContentView: View {
     /// contribute an intrinsic width. Start from the minimum supported width
     /// so the first frame is conservative until the proposal arrives.
     @State var captureContentWidth: CGFloat = 720
+    @State var speakerEditor: ScarecrowSpeakerPopoverViewModel?
     @AppStorage(ScarecrowMacTextSize.userDefaultsKey)
     var textSizeRawValue = ScarecrowMacTextSize.defaultChoice.rawValue
     /// The sidebar is always visible. Its stored width is remembered across
@@ -245,6 +262,10 @@ public struct ScarecrowMacContentView: View {
         .preferredColorScheme(.dark)
         .scarecrowFont(.body)
         .environment(\.scarecrowTextScale, textSize.scaleFactor)
+        .defaultFocus(
+            $captureFocusTarget,
+            Self.initialCaptureFocusTarget(canStart: model.canStart),
+            priority: .automatic)
         .frame(minWidth: 720, minHeight: 620)
         .task { await model.connect() }
         .onChange(of: scenePhase, initial: true) { _, phase in

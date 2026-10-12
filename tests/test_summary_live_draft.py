@@ -391,3 +391,26 @@ def test_targeted_edit_without_draft_no_live_draft_key(tmp_path: Path) -> None:
     )
     value = child.to_dict()
     assert "live_draft" not in value
+
+
+def test_bounded_seed_survives_large_full_history(tmp_path):
+    """Long sessions keep full disk history and still seed the post-stop model."""
+    from scarecrow.live_summary_requests import bounded_seed
+    from tests.test_live_summary import sections
+
+    state = sections("Long meeting")
+    state["key_points"] = [
+        {"text": f"Point {n}: " + "x" * 230, "t": n} for n in range(2000)
+    ]
+    state["action_items"] = [{"text": "Keep commitment", "t": 5}]
+    full = {"schema": 2, "sections": state}
+    (tmp_path / "live_summary.json").write_text(json.dumps(full))
+    assert (tmp_path / "live_summary.json").stat().st_size > 256 * 1024
+    (tmp_path / "live_summary_seed.json").write_text(
+        json.dumps({"schema": 2, "sections": bounded_seed(state)})
+    )
+    draft = load_live_draft(tmp_path)
+    assert "Keep commitment" in draft
+    assert "Point 1999" in draft
+    assert len(draft) <= 24000
+    assert json.loads((tmp_path / "live_summary.json").read_text()) == full

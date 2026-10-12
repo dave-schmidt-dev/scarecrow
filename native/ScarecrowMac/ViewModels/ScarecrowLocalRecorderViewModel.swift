@@ -9,7 +9,9 @@ import ScarecrowShared
 
 @MainActor
 public final class ScarecrowLocalRecorderViewModel: ObservableObject {
-    @Published public internal(set) var connectionState: ScarecrowBridgeConnectionState = .disconnected
+    @Published public internal(set) var connectionState: ScarecrowBridgeConnectionState = .disconnected {
+        didSet { if connectionState != .connected { resetTranscriptFormat(clearCache: false) } }
+    }
     @Published public internal(set) var runtimeState: ScarecrowBridgeRuntimeState = .idle
     @Published public internal(set) var status = "Preparing local recorder"
     @Published public internal(set) var transcriptLines: [ScarecrowTranscriptLine] = []
@@ -39,7 +41,10 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public var elapsed: Double { telemetry.elapsed }
     public var wordCount: Int { telemetry.wordCount }
     @Published public internal(set) var pendingDecision: ScarecrowBridgeDecisionRequest?
-    @Published public internal(set) var errorMessage: String?
+    @Published public internal(set) var errorMessage: String? {
+        didSet { recorderCommandFailure = nil }
+    }
+    var recorderCommandFailure: ScarecrowRecorderCommandFailure?
     @Published public internal(set) var legacyRecoveryNotice: ScarecrowLegacyRecoveryNotice?
     /// Admission is pending before the runtime can publish Processing.
     @Published public internal(set) var isCheckingLegacyRecording = false
@@ -167,6 +172,22 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     var speakerSnapshotRequestedSession: String?
     /// Session whose summary snapshot was already requested, so a failing request is not repeated per delta.
     var liveSummarySnapshotRequestedSession: String?
+    var liveSummaryAssembly = ScarecrowLiveSummaryAssembly()
+    var liveSummaryPendingActivity: ScarecrowLiveSummary?
+    var liveSummaryPendingUpdatedAt: Date?
+    var liveSummaryAssemblyTimeout: Task<Void, Never>?
+    var liveSummaryRecoveryTask: Task<Void, Never>?
+    var liveSummaryRecoveryKey: String?
+    var liveSummaryRecoveryAttempts = 0
+    @Published var transcriptFormatCache: [String: ScarecrowTranscriptFormat.Window] = [:]
+    @Published var transcriptFormatWarnings: [String] = []
+    @Published var transcriptFormatHasGap = false
+    var transcriptFormatSession: String?
+    var transcriptFormatSequence = 0
+    var transcriptFormatRecoveryTask: Task<Void, Never>?
+    var transcriptFormatRecoveryAttempts = 0
+
+
 
     let bridge: any ScarecrowBridgeServing
     let microphonePermission: any ScarecrowMacMicrophonePermissionProviding

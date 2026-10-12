@@ -2262,9 +2262,9 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertFalse(F.next(isFollowing: true, atBottom: false, userIsScrolling: true))
         // Once left, new content (not at bottom, no user scroll) does not re-enter.
         XCTAssertFalse(F.next(isFollowing: false, atBottom: false, userIsScrolling: false))
-        // Returning to the bottom, by scrolling or otherwise, re-enters.
+        // Only a manual return to the bottom re-enters; layout changes preserve hold.
         XCTAssertTrue(F.next(isFollowing: false, atBottom: true, userIsScrolling: true))
-        XCTAssertTrue(F.next(isFollowing: false, atBottom: true, userIsScrolling: false))
+        XCTAssertFalse(F.next(isFollowing: false, atBottom: true, userIsScrolling: false))
     }
 
     func testBottomDetectionToleratesTheLiveEdgeAndIgnoresUnmeasuredViewport() {

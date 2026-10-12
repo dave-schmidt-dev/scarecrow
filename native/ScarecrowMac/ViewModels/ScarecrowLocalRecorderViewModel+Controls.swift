@@ -216,7 +216,7 @@ extension ScarecrowLocalRecorderViewModel {
                 requestedAnnotationEpoch = epoch
                 do {
                     try await sendAutomaticMetadataCommand("annotations")
-                    clearTransientRecorderTimeout()
+                    clearTransientRecorderFailure(command: "annotations")
                 } catch {
                     // Input inventory is independent and is still attempted below.
                 }
@@ -268,10 +268,9 @@ extension ScarecrowLocalRecorderViewModel {
         guard !startLifecycleLeaseActive else { return }
         do {
             try await sendAutomaticMetadataCommand("input_devices")
-            clearTransientRecorderTimeout()
+            clearTransientRecorderFailure(command: "input_devices")
         } catch {
-            guard error as? ScarecrowBridgeClientError ==
-                    .commandFailed("command operation is active"),
+            guard (error as? ScarecrowBridgeClientError)?.isRecorderBusy == true,
                   !startLifecycleLeaseActive else { return }
             try? await Task.sleep(for: .milliseconds(150))
             guard epoch == annotationEpoch,
@@ -280,7 +279,7 @@ extension ScarecrowLocalRecorderViewModel {
                   supportsInputSelection else { return }
             do {
                 try await sendAutomaticMetadataCommand("input_devices")
-                clearTransientRecorderTimeout()
+                clearTransientRecorderFailure(command: "input_devices")
             } catch {
                 // One retry is the limit for this session epoch.
             }

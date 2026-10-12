@@ -3,6 +3,7 @@
 # reasonably be split; "not refactored yet" is not one. Legacy entries record files already
 # over 800 lines when this rule was adopted: split them when next substantially changed,
 # then delete the entry. Entries record a reason, never a line cap.
+native/ScarecrowMac/ScarecrowBridgeClient.swift legacy 2026-09-25: over 800 lines when the rule was adopted
 native/ScarecrowMacTests/ScarecrowBridgeClientTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
 native/ScarecrowMacTests/ScarecrowMacTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
 native/ScarecrowShared/ScarecrowNearbyProtocol.swift legacy 2026-09-25: over 800 lines when the rule was adopted
@@ -14,3 +15,4 @@ native/ScarecrowiOS/ScarecrowiOS.swift legacy 2026-09-25: over 800 lines when th
 native/ScarecrowiOSTests/ScarecrowOutboxTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
 native/ScarecrowiOSTests/ScarecrowSpeechEngineTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
 native/ScarecrowiOSTests/ScarecrowiOSTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
+docs/mockups/2026-10-01-scarecrow-app.html standalone offline owner-review prototype: inline styles, fixtures, and interactions are kept in one directly openable HTML artifact; splitting would add packaging to each design iteration

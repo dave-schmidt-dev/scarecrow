@@ -207,7 +207,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
             try await wait.value
             XCTFail("server rejection must throw")
         } catch {
-            XCTAssertEqual(error as? ScarecrowBridgeClientError, .commandFailed("not persisted"))
+            XCTAssertEqual(error as? ScarecrowBridgeClientError, .commandFailed("not persisted", code: "write_failed"))
         }
     }
 

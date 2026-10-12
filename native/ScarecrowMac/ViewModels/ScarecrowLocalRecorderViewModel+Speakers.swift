@@ -9,7 +9,18 @@ extension ScarecrowLocalRecorderViewModel {
         guard let snapshot = liveSpeakers, snapshot.sessionID == nil || snapshot.sessionID == annotationSessionID
         else { return [:] }
         let names = Dictionary(snapshot.speakers.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        return snapshot.assignments.mapValues { (speakerID: $0, name: names[$0] ?? $0) }
+        var map = snapshot.assignments.mapValues { (speakerID: $0, name: names[$0] ?? "Unidentified") }
+        if snapshot.isTruncated {
+            for entry in captureLiveMirror?.orderedEntries ?? [] {
+                let ids = snapshot.splits[entry.entryID].map { indexes in
+                    (1...indexes.count + 1).map { "\(entry.entryID)~\($0)" }
+                } ?? [entry.entryID]
+                for id in ids where map[id] == nil {
+                    map[id] = (speakerID: "unidentified:\(id)", name: "Unidentified")
+                }
+            }
+        }
+        return map
     }
 
     /// Journal line splits as `[entryID: [wordIndex]]` for the turn builder.
@@ -30,6 +41,7 @@ extension ScarecrowLocalRecorderViewModel {
     /// the speaker popover awaits this so a failure keeps it open with the error inline.
     @discardableResult
     public func sendSpeakerOp(_ op: ScarecrowLiveSpeakerOp) async throws -> ScarecrowLiveSpeakers {
+        let requestedSession = annotationSessionID
         let response = try await bridge.sendDocumentCommand(
             name: "live_speaker_op", payload: op.encoded(), requestID: UUID().uuidString)
         guard response.ok else {
@@ -37,11 +49,15 @@ extension ScarecrowLocalRecorderViewModel {
                 response.error ?? "The speaker change was not saved.", code: response.errorCode)
         }
         let snapshot = try ScarecrowLiveSpeakers.decode(response.payloadDictionary)
+        guard requestedSession == annotationSessionID,
+              requestedSession == nil || snapshot.sessionID == requestedSession else {
+            throw ScarecrowBridgeClientError.commandFailed("The recording changed before the speaker edit was acknowledged.", code: "invalid_state")
+        }
         applyLiveSpeakers(snapshot)
         // A late reply from another session must not become this session's Undo target.
         guard liveSpeakers == snapshot else { return snapshot }
         switch op {
-        case .label, .assign, .unsplit, .merge:
+        case .label, .assign, .createAssignment, .unsplit, .merge:
             if let opID = snapshot.opID, !opID.isEmpty { lastHumanOpID = opID }
         case .undo:
             lastHumanOpID = nil

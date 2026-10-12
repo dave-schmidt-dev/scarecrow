@@ -205,7 +205,7 @@ extension ScarecrowLocalRecorderViewModel {
             do {
                 try await bridge.send(command: name, payload: payload)
                 guard !isAudio || audioEpoch == captureEpoch else { return }
-                clearTransientRecorderTimeout()
+                clearTransientRecorderFailure(command: name)
                 onSuccess?()
             }
             catch {
@@ -214,14 +214,14 @@ extension ScarecrowLocalRecorderViewModel {
                    error as? ScarecrowBridgeClientError == .commandFailed(
                        "Recorder response timed out.") {
                     if runtimeState == .paused {
-                        clearTransientRecorderTimeout()
+                        clearTransientRecorderTimeout(command: name)
                         return
                     }
                     if runtimeState == .recording {
                         // The bridge timeout abandons only its waiter. The
                         // recorder may still own the Pause operation; keep
                         // the control pending so another tap cannot collide.
-                        record(error)
+                        recordCommandFailure(error, command: name)
                         return
                     }
                 }
@@ -230,17 +230,12 @@ extension ScarecrowLocalRecorderViewModel {
                    runtimeState == .recording,
                    error as? ScarecrowBridgeClientError == .commandFailed(
                        "Recorder response timed out.") {
-                    clearTransientRecorderTimeout()
+                    clearTransientRecorderTimeout(command: name)
                     return
                 }
-                if reportFailure { record(error) }
+                if reportFailure { recordCommandFailure(error, command: name) }
             }
         }
-    }
-
-    func clearTransientRecorderTimeout() {
-        guard errorMessage == "Recorder response timed out." else { return }
-        errorMessage = nil
     }
 
     func apply(connection: ScarecrowBridgeConnectionState) {
@@ -262,6 +257,7 @@ extension ScarecrowLocalRecorderViewModel {
                 ScarecrowLogCategory.bridge,
                 "lifecycle=connected_session_interrupted state=\(runtimeState.rawValue)")
         }
+        if losesConnectedRecorder { resetLiveSummaryTransport() }
         connectionState = connection
         if connection == .connected {
             requestCaptureSnapshot()
@@ -376,7 +372,7 @@ extension ScarecrowLocalRecorderViewModel {
         let previous = runtimeState
         runtimeState = state
         if state != .recording { isPausing = false }
-        if state == .paused { clearTransientRecorderTimeout() }
+        if state == .paused { clearTransientRecorderTimeout(command: "pause") }
         if state == .recording || Self.terminalRuntimeStates.contains(state) {
             isStarting = false
         }

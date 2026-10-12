@@ -48,6 +48,14 @@ def unit(index: int, dim: int = 256) -> np.ndarray:
     return vec
 
 
+def varied_voice(primary: int, variation: int) -> np.ndarray:
+    """Synthetic unit vector with cosine 0.60 to its talker's base vector."""
+    vec = np.zeros(256)
+    vec[primary] = 0.6
+    vec[variation] = 0.8
+    return vec
+
+
 class FakeEmbedder:
     """Returns scripted vectors in submission order; records window lengths."""
 
@@ -115,6 +123,7 @@ def detects(path) -> list[dict]:
 
 
 def run(det, path, items, expected_embeddings, expected_ops=None):
+    det._queue_size = max(det._queue_size, len(items))
     det.begin(path)
     for entry_id, pcm in items:
         assert det.submit(entry_id, "mic", pcm, RATE)
@@ -135,20 +144,113 @@ def library_with(tmp_path, name: str, vector: np.ndarray) -> SpeakerLibrary:
 
 
 def test_orthogonal_embeddings_yield_two_clusters(tmp_path):
-    det = detector(FakeEmbedder([unit(0), unit(1), unit(0)]))
+    det = detector(FakeEmbedder([unit(0), unit(1), unit(0), unit(1), unit(0), unit(1)]))
     run(
         det,
         tmp_path,
-        [("line_1", tone(2)), ("line_2", tone(2)), ("line_3", tone(2))],
-        3,
+        [(f"line_{i}", tone(2)) for i in range(6)],
+        6,
     )
     det.end()
-    ops = detects(tmp_path)
-    ids = [op["speaker_id"] for op in ops]
-    assert ids[0] != ids[1] and ids[2] == ids[0]
-    assert all(i.startswith("ls:") and "SPEAKER_" not in i for i in ids)
-    assert ops[2]["confidence"] == pytest.approx(1.0)
-    assert all("name" not in op for op in ops)
+    ops, _ = read_ops(tmp_path)
+    state = fold(ops, [(f"line_{i}", "mic") for i in range(6)])
+    assignments = state.assignments
+    assert assignments["line_0"] == assignments["line_2"] == assignments["line_4"]
+    assert assignments["line_1"] == assignments["line_3"] == assignments["line_5"]
+    assert assignments["line_0"] != assignments["line_1"]
+    assert all("SPEAKER_" not in sid for sid in state.speakers)
+    assert all("name" not in op for op in detects(tmp_path))
+
+
+def test_short_turn_variation_stabilizes_two_voices_and_promotes_third(tmp_path):
+    vectors = [
+        unit(0),
+        unit(1),
+        varied_voice(0, 10),
+        varied_voice(1, 11),
+        unit(0),
+        unit(1),
+        unit(2),
+        varied_voice(2, 12),
+        unit(2),
+        unit(3),  # one-off outlier remains unattributed
+    ]
+    det = detector(FakeEmbedder([*vectors, unit(0)]))
+    det.begin(tmp_path)
+    active = det._session
+    items = [(f"turn_{i}", tone(1.2)) for i in range(len(vectors))]
+
+    def submit_and_drain(index):
+        entry_id, pcm = items[index]
+        assert det.submit(entry_id, "mic", pcm, RATE)
+        wait_for(
+            lambda: (
+                det.embeddings >= index + 1
+                and active.jobs.empty()
+                and det._in_flight == 0
+            )
+        )
+
+    for index in range(4):
+        submit_and_drain(index)
+    provisional_ops = read_ops(tmp_path)[0]
+    provisional = fold(
+        provisional_ops, [(entry_id, "mic") for entry_id, _ in items[:4]]
+    )
+    voice_a = provisional.assignments["turn_0"]
+    voice_b = provisional.assignments["turn_1"]
+    assert provisional.assignments["turn_2"] == voice_a
+    assert provisional.assignments["turn_3"] == voice_b
+    assert provisional.speakers[voice_a]["name"] == "Speaker 3"
+    assert provisional.speakers[voice_b]["name"] == "Speaker 4"
+    assert provisional.speakers[voice_a]["provisional"] is True
+    assert provisional.speakers[voice_b]["provisional"] is True
+    assert active.clusters.get("mic", []) == []
+
+    for index in range(4, len(vectors)):
+        submit_and_drain(index)
+    ops = read_ops(tmp_path)[0]
+    final = fold(ops, [(entry_id, "mic") for entry_id, _ in items])
+    voice_c = final.assignments["turn_6"]
+    assert final.assignments["turn_4"] == final.assignments["turn_0"]
+    assert final.assignments["turn_5"] == final.assignments["turn_1"]
+    assert final.assignments["turn_8"] == voice_c
+    assert len(active.clusters["mic"]) == 3
+    assert [final.speakers[sid]["name"] for sid in (voice_a, voice_b, voice_c)] == [
+        "Speaker 3",
+        "Speaker 4",
+        "Speaker 5",
+    ]
+    assert all(
+        final.speakers[sid]["provisional"] is False
+        for sid in (voice_a, voice_b, voice_c)
+    )
+    outlier = final.assignments["turn_9"]
+    assert outlier.startswith("ls:unknown:")
+    assert outlier not in final.speakers
+
+    entries = [(entry_id, "mic") for entry_id, _ in items]
+    append_op(
+        tmp_path, {"op": "label", "speaker_id": voice_a, "name": "AP"}, entries=entries
+    )
+    append_op(
+        tmp_path,
+        {"op": "label", "speaker_id": voice_b, "name": "Matt"},
+        entries=entries,
+    )
+    assert det.submit("turn_10", "mic", tone(1.2), RATE)
+    wait_for(
+        lambda: (
+            det.embeddings >= len(vectors) + 1
+            and active.jobs.empty()
+            and det._in_flight == 0
+        )
+    )
+    det.end()
+    renamed = fold(read_ops(tmp_path)[0], [*entries, ("turn_10", "mic")])
+    assert renamed.speakers[voice_a]["name"] == "AP"
+    assert renamed.speakers[voice_a]["human"] is True
+    assert renamed.speakers[voice_b]["name"] == "Matt"
 
 
 def test_high_tier_library_match_names_the_speaker(tmp_path):
@@ -175,26 +277,23 @@ def test_schema_two_library_yields_no_name(tmp_path):
 def test_below_change_threshold_detect_leaves_human_correction(tmp_path):
     det = detector(FakeEmbedder([unit(0), unit(1), unit(1)]))
     run(det, tmp_path, [("line_1", tone(2))], 1)
-    append_op(
+    human = append_op(
         tmp_path,
-        {
-            "op": "assign",
-            "entry_id": "line_1",
-            "speaker_id": "ls:9",
-            "scope": "following",
-        },
-    )
+        {"op": "assign", "entry_id": "line_1", "scope": "following"},
+        entries=[("line_1", "mic")],
+        create_new=True,
+    )["speaker_id"]
     assert det.submit("line_2", "mic", tone(2), RATE)  # new voice: below bar
     wait_for(lambda: det.embeddings == 2)
     assert det.submit("line_3", "mic", tone(2), RATE)  # same voice again: 1.0
-    wait_for(lambda: len(detects(tmp_path)) == 2)
+    wait_for(lambda: len(detects(tmp_path)) >= 2)
     det.end()
     ops = read_ops(tmp_path)[0]
     assert [op["entry_id"] for op in detects(tmp_path)] == ["line_1", "line_3"]
     entries = [("line_1", "mic"), ("line_2", "mic"), ("line_3", "mic")]
     state = fold(ops, entries)
-    assert state.assignments["line_2"] == "ls:9"  # human correction unchanged
-    assert state.assignments["line_3"] != "ls:9"  # confident detect may move
+    assert state.assignments["line_2"] == human  # human correction unchanged
+    assert state.assignments["line_3"] != human  # confident detect may move
 
 
 def test_under_one_second_of_speech_yields_no_embedding(tmp_path):
@@ -304,9 +403,12 @@ def test_state_resets_between_sessions(tmp_path):
     assert det._session is None
     run(det, second, [("line_1", tone(2))], 2, expected_ops=1)
     det.end()
-    (op,) = detects(second)
-    assert op["speaker_id"] == "ls:1"
-    assert op["confidence"] < 0.7  # new cluster, not a match to the old session
+    ops = detects(second)
+    second_state = fold(read_ops(second)[0], [("line_1", "mic")])
+    second_id = second_state.assignments["line_1"]
+    assert second_id.startswith("ls:unknown:")
+    assert second_id not in second_state.speakers
+    assert all(op["entry_id"] == "line_1" for op in ops)
 
 
 def test_flag_off_builds_nothing():

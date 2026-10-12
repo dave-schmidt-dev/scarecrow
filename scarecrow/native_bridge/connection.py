@@ -241,7 +241,7 @@ class ConnectionMixin:
                     writer = self._writer
                 dispatch_operation(
                     frame,
-                    on_complete=lambda outcome: self._send_operation_outcome(
+                    on_complete=lambda outcome: self._complete_command_operation(
                         outcome, writer
                     ),
                 )
@@ -362,6 +362,37 @@ class ConnectionMixin:
             },
             is_archive=cmd in archive_names,
         )
+
+    def _complete_command_operation(
+        self, outcome, writer: _SocketWriter | None
+    ) -> None:
+        """Reply on the admitted connection, then replay its selected decisions."""
+        self._send_operation_outcome(outcome, writer)
+        response = getattr(outcome, "response", None)
+        payload = getattr(response, "payload", None)
+        if (
+            response is None
+            or not getattr(response, "ok", False)
+            or getattr(response, "command", "") != CommandName.RECOVER.value
+            or not isinstance(payload, Mapping)
+            or payload.get("result") != "recovered"
+        ):
+            return
+
+        # A successful explicit recovery has now bound the durable journal to
+        # its selected session. Only the connection that issued it may receive
+        # those requests; events already delivered during worker startup are
+        # drained and excluded to avoid sending a second decision request.
+        with self._shutdown_condition:
+            if writer is None or self._writer is not writer:
+                return
+            buffered_decisions = {
+                request_id
+                for event in self.runtime.drain_events()
+                if event.name is EventName.DECISION_REQUEST
+                and isinstance(request_id := event.payload.get("request_id"), str)
+            }
+            self.runtime.replay_pending_decisions(skip_ids=buffered_decisions)
 
     def _finalize_stop(
         self, frame: Mapping[str, object], writer: _SocketWriter

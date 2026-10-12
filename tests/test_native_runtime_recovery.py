@@ -17,7 +17,7 @@ from scarecrow.native_runtime import (
     RuntimeState,
     ScarecrowHeadlessCaptureOwner,
 )
-from scarecrow.session import Session
+from scarecrow.session import Session, durable_wav_capture_layout
 from tests._native_runtime_support import FakeCapture, command
 
 
@@ -52,6 +52,406 @@ def _write_closed_wav(path: Path) -> None:
         output.setsampwidth(2)
         output.setframerate(16_000)
         output.writeframes(b"\0\0" * 16)
+
+
+@pytest.mark.parametrize("channel", ["mic", "sys"])
+def test_durable_layout_rejects_huge_segment_indices_without_range_allocation(
+    tmp_path: Path, monkeypatch, channel: str
+) -> None:
+    import scarecrow.session.audio_layout as audio_layout
+
+    index = "99999999999999999999"
+    _write_closed_wav(tmp_path / "audio.wav")
+    if channel == "mic":
+        _write_closed_wav(tmp_path / f"audio_seg{index}.wav")
+    else:
+        _write_closed_wav(tmp_path / "audio_sys.wav")
+        _write_closed_wav(tmp_path / f"audio_sys_seg{index}.wav")
+
+    monkeypatch.setattr(
+        audio_layout,
+        "range",
+        lambda *_args: pytest.fail("unexpected numeric-range allocation"),
+        raising=False,
+    )
+    assert durable_wav_capture_layout(tmp_path) is None
+
+
+@pytest.mark.parametrize("channel", ["mic", "sys"])
+def test_durable_layout_accepts_complete_two_digit_segments(
+    tmp_path: Path, channel: str
+) -> None:
+    _write_closed_wav(tmp_path / "audio.wav")
+    for segment in range(2, 11):
+        _write_closed_wav(tmp_path / f"audio_seg{segment}.wav")
+    if channel == "sys":
+        _write_closed_wav(tmp_path / "audio_sys.wav")
+        for segment in range(2, 11):
+            _write_closed_wav(tmp_path / f"audio_sys_seg{segment}.wav")
+
+    assert durable_wav_capture_layout(tmp_path) == (10, channel == "sys")
+
+
+@pytest.mark.parametrize("channel", ["mic", "sys"])
+def test_durable_layout_rejects_gap_before_two_digit_segment(
+    tmp_path: Path, channel: str
+) -> None:
+    mic_segments = range(1, 10) if channel == "mic" else range(1, 12)
+    for segment in mic_segments:
+        name = "audio.wav" if segment == 1 else f"audio_seg{segment}.wav"
+        _write_closed_wav(tmp_path / name)
+    if channel == "mic":
+        _write_closed_wav(tmp_path / "audio_seg11.wav")
+    if channel == "sys":
+        for segment in (*range(1, 10), 11):
+            name = "audio_sys.wav" if segment == 1 else f"audio_sys_seg{segment}.wav"
+            _write_closed_wav(tmp_path / name)
+
+    assert durable_wav_capture_layout(tmp_path) is None
+
+
+def test_same_runtime_recovery_uses_b_marker_and_preserves_a_snapshot(
+    tmp_path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from scarecrow.components.assets import Asset, LoadReceipt
+    from scarecrow.components.gguf_metadata import GGUFMetadata
+    from scarecrow.components.settings_store import Selection
+    from scarecrow.native_runtime.summary_admission import (
+        capture_summary_job,
+        persist_summary_job_snapshot,
+    )
+    from scarecrow.summarizer.backends import GenerationSettings, SummaryJob
+
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    session_a = Session(base_dir=tmp_path, name="capture-a")
+    session_b = Session(base_dir=tmp_path, name="recovery-b")
+
+    def selection(revision: int, stem: str) -> Selection:
+        asset = Asset(
+            str(tmp_path / f"{stem}.gguf"),
+            str(revision) * 64,
+            128,
+            GGUFMetadata("gemma4", stem, 2, None, 1),
+        )
+        receipt = LoadReceipt("synthetic-owner", asset.sha256, "fixture", True)
+        return Selection(revision, asset, receipt)
+
+    selection_a, selection_b = selection(1, "a"), selection(2, "b")
+    runtime.freeze_capture_component_selection(selection_a, session_a)
+    persist_summary_job_snapshot(
+        session_b, SummaryJob(selection_b, GenerationSettings(40))
+    )
+    monkeypatch.setattr(
+        runtime,
+        "component_selection_snapshot",
+        lambda: pytest.fail("recovery consulted mutable component settings"),
+    )
+
+    recovered_selection = runtime.capture_component_selection_for(session_b)
+    assert recovered_selection is None
+    recovered_job = capture_summary_job(
+        runtime,
+        SimpleNamespace(
+            SUMMARIZER_OUTPUT_BUDGET=40,
+            SUMMARIZER_CHARS_PER_TOKEN=4,
+        ),
+        session_b,
+        selection=recovered_selection,
+    )
+
+    assert recovered_job.selection == selection_b
+    assert runtime.capture_component_selection_for(session_a) is selection_a
+    runtime.shutdown()
+
+
+@pytest.mark.parametrize("pinned_marker", [False, True])
+def test_existing_v1_checkpoint_reports_explicit_admission_guard(
+    tmp_path, monkeypatch, caplog, pinned_marker
+) -> None:
+    from types import SimpleNamespace
+
+    from scarecrow.components.assets import Asset, LoadReceipt
+    from scarecrow.components.gguf_metadata import GGUFMetadata
+    from scarecrow.components.settings_store import Selection
+    from scarecrow.config import Config
+    from scarecrow.native_runtime import summary_admission
+    from scarecrow.pipeline import NativePipelineIncompleteError
+    from scarecrow.summarizer.backends import GenerationSettings, SummaryJob
+
+    recordings = tmp_path / "recordings"
+    session = _finalized_protected_session(recordings, n_segments=1)
+    if pinned_marker:
+        asset = Asset(
+            str(tmp_path / "pinned.gguf"),
+            "a" * 64,
+            128,
+            GGUFMetadata("gemma4", "pinned", 2, None, 1),
+        )
+        receipt = LoadReceipt("synthetic-owner", asset.sha256, "fixture", True)
+        job = SummaryJob(Selection(1, asset, receipt), GenerationSettings(40))
+        assert session.update_active_metadata(summary_job=job.to_payload())
+    _mark_not_live(session)
+    control_path = session.session_dir / ".native-processing-control.json"
+    control_path.unlink()
+    transcript_before = session.transcript_path.read_bytes()
+    checkpoint = session.session_dir / ".native-pipeline.json"
+    checkpoint.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "completed": [],
+                "n_segments": 1,
+                "sys_audio_enabled": True,
+                "skip_summary": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("v1 recovery attempted asset discovery, inspection, or pinning")
+
+    monkeypatch.setattr(summary_admission, "inspect_asset", unexpected)
+    monkeypatch.setattr(summary_admission, "persist_summary_job_snapshot", unexpected)
+    monkeypatch.setattr(
+        "scarecrow.summarizer.gguf_discovery._discover_gguf", unexpected
+    )
+    owner = ScarecrowHeadlessCaptureOwner(
+        cfg=Config(DEFAULT_RECORDINGS_DIR=recordings), sys_audio=False
+    )
+    runtime = RuntimeCoordinator(
+        capture=owner,
+        component_processing_owner=SimpleNamespace(owner_id="synthetic-owner"),
+        recordings_root=recordings,
+    )
+    finished = threading.Event()
+    events = []
+    runtime.bind_event_sink(
+        lambda event: (
+            (events.append(event), finished.set())
+            if event.name is EventName.PIPELINE_FINISHED
+            else None
+        )
+    )
+    try:
+        response = runtime.dispatch(
+            command("recover", "v1-recovery", session_dir=session.session_dir.name)
+        )
+        assert response.ok, response
+        assert finished.wait(3)
+        completion = next(
+            event for event in events if event.name is EventName.PIPELINE_FINISHED
+        )
+        assert completion.payload["success"] is False
+        assert completion.payload["error"] == (
+            "legacy pipeline checkpoint requires explicit admission"
+        )
+        assert any(
+            record.exc_info and record.exc_info[0] is NativePipelineIncompleteError
+            for record in caplog.records
+        )
+        assert json.loads(checkpoint.read_bytes())["version"] == 1
+        assert not control_path.exists()
+        assert session.transcript_path.read_bytes() == transcript_before
+        marker = json.loads(session.active_marker_path.read_bytes())
+        assert (marker.get("summary_job") is not None) is pinned_marker
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize(
+    "control_file,auto_recovery,empty_decision_journal",
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+        (False, False, True),
+    ],
+)
+def test_recover_pinned_pre_admission_source_without_synthesizing_v1(
+    tmp_path, monkeypatch, control_file, auto_recovery, empty_decision_journal
+) -> None:
+    from types import SimpleNamespace
+
+    from scarecrow.components.assets import Asset, LoadReceipt
+    from scarecrow.components.gguf_metadata import GGUFMetadata
+    from scarecrow.components.settings_store import Selection
+    from scarecrow.config import Config
+    from scarecrow.decision_runtime import DurableDecisionAdapter
+    from scarecrow.native_runtime import summary_admission, summary_versions
+    from scarecrow.pipeline import PostSessionResult
+    from scarecrow.summarizer.backends import GenerationSettings, SummaryJob
+
+    recordings = tmp_path / "recordings"
+    if control_file:
+        session = _finalized_protected_session(recordings, n_segments=1)
+    else:
+        session = Session(base_dir=recordings)
+        session.finalize()
+        _write_closed_wav(session.audio_path)
+        _write_closed_wav(session.audio_sys_path)
+    checkpoint_path = session.session_dir / ".native-pipeline.json"
+    assert not checkpoint_path.exists()
+    transcript_before = session.transcript_path.read_bytes()
+    control_path = session.session_dir / ".native-processing-control.json"
+    control_before = control_path.read_bytes() if control_file else None
+
+    def selection(revision: int, stem: str) -> Selection:
+        asset = Asset(
+            str(tmp_path / f"{stem}.gguf"),
+            str(revision) * 64,
+            128,
+            GGUFMetadata("gemma4", stem, 2, None, 1),
+        )
+        receipt = LoadReceipt("synthetic-owner", asset.sha256, "fixture", True)
+        return Selection(revision, asset, receipt)
+
+    selection_a = selection(1, "runtime-a")
+    selection_b = selection(2, "pinned-b")
+    pinned_job = SummaryJob(selection_b, GenerationSettings(40))
+    assert session.update_active_metadata(summary_job=pinned_job.to_payload())
+    _mark_not_live(session)
+    marker_before = json.loads(session.active_marker_path.read_bytes())
+
+    owner = ScarecrowHeadlessCaptureOwner(
+        cfg=Config(DEFAULT_RECORDINGS_DIR=recordings), sys_audio=False
+    )
+    recovery_outcomes: list[str | None] = []
+    recover_owner = owner.recover_postprocessing
+
+    def track_recovery(session_name=None):
+        outcome = recover_owner(session_name)
+        recovery_outcomes.append(outcome)
+        return outcome
+
+    monkeypatch.setattr(owner, "recover_postprocessing", track_recovery)
+    decision_adapter = DurableDecisionAdapter()
+    if empty_decision_journal:
+        decision_adapter.bind_session(session.session_dir)
+        assert (session.session_dir / DurableDecisionAdapter.JOURNAL_DIR).is_dir()
+    runtime = RuntimeCoordinator(
+        capture=owner,
+        decision_adapter=decision_adapter,
+        component_processing_owner=SimpleNamespace(owner_id="synthetic-owner"),
+        recordings_root=recordings,
+    )
+    session_a = Session(base_dir=tmp_path / "runtime-a")
+    runtime.freeze_capture_component_selection(selection_a, session_a)
+    monkeypatch.setattr(
+        runtime,
+        "component_selection_snapshot",
+        lambda: pytest.fail("recovery rebound the source from mutable settings"),
+    )
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("pinned recovery attempted discovery or real asset inspection")
+
+    monkeypatch.setattr(summary_admission, "inspect_asset", unexpected)
+    monkeypatch.setattr(
+        "scarecrow.summarizer.gguf_discovery._discover_gguf", unexpected
+    )
+    qualification_started = threading.Event()
+    release_qualification = threading.Event()
+    qualified_on: list[str] = []
+    admitted_on: list[str] = []
+    admission_token = object()
+
+    def qualify(job, _processing_owner, **_kwargs):
+        qualified_on.append(threading.current_thread().name)
+        assert job.selection.asset.path == selection_b.asset.path
+        assert not checkpoint_path.exists()
+        qualification_started.set()
+        assert release_qualification.wait(3)
+        return job
+
+    def prepare(*_args, **_kwargs):
+        admitted_on.append(threading.current_thread().name)
+        assert not checkpoint_path.exists()
+        return admission_token
+
+    monkeypatch.setattr(summary_admission, "qualify_summary_job", qualify)
+    monkeypatch.setattr(summary_versions, "prepare_pipeline_admission", prepare)
+
+    def pipeline(_session, **kwargs):
+        assert kwargs["summary_job"].selection.asset.path == selection_b.asset.path
+        assert kwargs["summary_admission"] is admission_token
+        assert kwargs["legacy_default"] is False
+        assert not checkpoint_path.exists()
+        return PostSessionResult()
+
+    monkeypatch.setattr("scarecrow.pipeline.run_native_post_session_pipeline", pipeline)
+    finished = threading.Event()
+    runtime.bind_event_sink(
+        lambda event: (
+            finished.set() if event.name is EventName.PIPELINE_FINISHED else None
+        )
+    )
+    try:
+        if auto_recovery:
+            assert runtime.recover_postprocessing()
+            assert runtime.start_pending_postprocessing()
+        else:
+            response = runtime.dispatch(
+                command(
+                    "recover", "pinned-recovery", session_dir=session.session_dir.name
+                )
+            )
+            assert response.ok, response
+        assert recovery_outcomes == ["resumable"]
+        assert qualification_started.wait(3)
+        assert not checkpoint_path.exists()
+        recovered_marker = json.loads(session.active_marker_path.read_bytes())
+        assert recovered_marker["summary_job"] == marker_before["summary_job"]
+        assert qualified_on == ["scarecrow-native-post-session"]
+    finally:
+        release_qualification.set()
+        runtime.shutdown()
+
+    assert finished.wait(3)
+    assert admitted_on == ["scarecrow-native-post-session"]
+    assert not checkpoint_path.exists()
+    assert session.transcript_path.read_bytes() == transcript_before
+    if control_before is not None:
+        assert control_path.read_bytes() == control_before
+
+
+@pytest.mark.parametrize("auto_recovery", [False, True])
+def test_malformed_pinned_source_with_empty_decision_journal_stays_protected(
+    tmp_path, auto_recovery
+) -> None:
+    from scarecrow.config import Config
+    from scarecrow.decision_runtime import DurableDecisionAdapter
+
+    recordings = tmp_path / "recordings"
+    session = Session(base_dir=recordings)
+    session.finalize()
+    _write_closed_wav(session.audio_path)
+    _write_closed_wav(session.audio_sys_path)
+    assert session.update_active_metadata(summary_job={"selection": {}})
+    _mark_not_live(session)
+    marker_before = session.active_marker_path.read_bytes()
+    transcript_before = session.transcript_path.read_bytes()
+
+    decision_adapter = DurableDecisionAdapter()
+    decision_adapter.bind_session(session.session_dir)
+    journal = session.session_dir / DurableDecisionAdapter.JOURNAL_DIR
+    assert journal.is_dir()
+
+    owner = ScarecrowHeadlessCaptureOwner(
+        cfg=Config(DEFAULT_RECORDINGS_DIR=recordings), sys_audio=False
+    )
+    outcome = owner.recover_postprocessing(
+        None if auto_recovery else session.session_dir.name
+    )
+
+    assert outcome == "protected"
+    assert "summary source snapshot is malformed" in (owner.recovery_warning or "")
+    assert not (session.session_dir / ".native-pipeline.json").exists()
+    assert session.active_marker_path.read_bytes() == marker_before
+    assert session.transcript_path.read_bytes() == transcript_before
 
 
 def test_recover_interrupted_recording_creates_checkpoint_only_for_closed_wavs(
@@ -188,15 +588,19 @@ def test_recover_command_refuses_with_busy_while_recording() -> None:
 
 
 def test_recover_command_dispatches_targeted_recovery_and_resumes_pipeline() -> None:
+    from types import SimpleNamespace
+
     class RecoveringCapture(FakeCapture):
         def __init__(self) -> None:
             super().__init__()
             self.recovered_with: str | None = None
             self.post_processing_pending = True
             self.recovery_warning = None
+            self.session = None
 
         def recover_postprocessing(self, session_name: str) -> str | None:
             self.recovered_with = session_name
+            self.session = SimpleNamespace(session_dir=Path(session_name))
             return "resumable"
 
         def begin_postprocessing(self, callback) -> bool:
@@ -223,13 +627,40 @@ def test_recover_command_dispatches_targeted_recovery_and_resumes_pipeline() -> 
 def test_processing_control_commands_acknowledge_before_current_stage_exits(
     tmp_path, monkeypatch, command_name, action, final_state
 ) -> None:
+    from types import SimpleNamespace
+
+    from scarecrow.native_runtime import summary_admission, summary_versions
     from scarecrow.pipeline import NativePipelineControlRequestedError
 
     session = Session(base_dir=tmp_path)
+    transcript_before = session.transcript_path.read_bytes()
     owner = ScarecrowHeadlessCaptureOwner(sys_audio=False)
     owner._session = session
     owner._post_processing_pending = True
     runtime = RuntimeCoordinator(capture=owner)
+    synthetic_selection = SimpleNamespace(
+        asset=object(), receipt=object(), invalidated=False, load_verified=True
+    )
+    synthetic_job = SimpleNamespace(selection=synthetic_selection)
+    runtime.component_processing_owner = SimpleNamespace(owner_id="synthetic-test")
+    monkeypatch.setattr(
+        summary_admission,
+        "capture_summary_job",
+        lambda *_args, **_kwargs: synthetic_job,
+    )
+    monkeypatch.setattr(
+        summary_admission, "persist_summary_job_snapshot", lambda *_args: None
+    )
+    monkeypatch.setattr(
+        summary_admission,
+        "qualify_summary_job",
+        lambda job, _owner, **_kwargs: job,
+    )
+    monkeypatch.setattr(
+        summary_versions,
+        "prepare_pipeline_admission",
+        lambda *_args, **_kwargs: object(),
+    )
     runtime._state = RuntimeState.PROCESSING
     runtime._postprocessing_ready = True
     stage_started = threading.Event()
@@ -272,10 +703,12 @@ def test_processing_control_commands_acknowledge_before_current_stage_exits(
     if action == "skip":
         assert session.session_dir.exists()
         assert not session.active_marker_path.exists()
+        assert session.transcript_path.read_bytes() == transcript_before
     else:
         discarded = tmp_path / ".discarded" / session.session_dir.name
         assert discarded.exists()
         assert not (discarded / ".active").exists()
+        assert (discarded / "transcript.jsonl").read_bytes() == transcript_before
 
 
 @pytest.mark.parametrize(

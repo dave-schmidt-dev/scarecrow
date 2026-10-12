@@ -318,12 +318,16 @@ public struct ScarecrowLiveSpeaker: Equatable, Sendable, Identifiable {
     public let name: String
     public let isHuman: Bool
     public let colorIndex: Int
+    public let isDefault: Bool
+    public let isProvisional: Bool
 
-    public init(id: String, name: String, isHuman: Bool, colorIndex: Int) {
+    public init(id: String, name: String, isHuman: Bool, colorIndex: Int, isDefault: Bool = false, isProvisional: Bool = false) {
         self.id = id
         self.name = name
         self.isHuman = isHuman
         self.colorIndex = colorIndex
+        self.isDefault = isDefault
+        self.isProvisional = isProvisional
     }
 
     public static func decode(_ dict: [String: Any]) throws -> ScarecrowLiveSpeaker {
@@ -333,7 +337,8 @@ public struct ScarecrowLiveSpeaker: Equatable, Sendable, Identifiable {
               let colorIndex = (dict["color_index"] as? NSNumber)?.intValue else {
             throw ScarecrowBridgeClientError.invalidFrame
         }
-        return ScarecrowLiveSpeaker(id: id, name: name, isHuman: human, colorIndex: colorIndex)
+        return ScarecrowLiveSpeaker(id: id, name: name, isHuman: human, colorIndex: colorIndex,
+            isDefault: dict["default"] as? Bool ?? false, isProvisional: dict["provisional"] as? Bool ?? false)
     }
 }
 
@@ -435,6 +440,7 @@ public enum ScarecrowLiveSpeakerOp: Equatable, Sendable {
     case detect(entryID: String, speakerID: String, name: String?, confidence: Double, opID: String? = nil, ts: Double? = nil)
     case label(speakerID: String, name: String, opID: String? = nil, ts: Double? = nil)
     case assign(entryID: String, speakerID: String, scope: SplitScope, opID: String? = nil, ts: Double? = nil)
+    case createAssignment(entryID: String, scope: SplitScope)
     case unsplit(entryID: String, opID: String? = nil, ts: Double? = nil)
     case merge(fromSpeakerID: String, intoSpeakerID: String, opID: String? = nil, ts: Double? = nil)
     case undo(targetOpID: String, opID: String? = nil, ts: Double? = nil)
@@ -464,6 +470,11 @@ public enum ScarecrowLiveSpeakerOp: Equatable, Sendable {
             dict["entry_id"] = entryID
             dict["speaker_id"] = speakerID
             dict["scope"] = scope.rawValue
+        case let .createAssignment(entryID, scope):
+            dict["op"] = "assign"
+            dict["entry_id"] = entryID
+            dict["scope"] = scope.rawValue
+            dict["create_new"] = true
         case let .unsplit(entryID, opID, ts):
             dict["op"] = "unsplit"
             if let opID { dict["op_id"] = opID }

@@ -98,6 +98,23 @@ final class CaptureFakeBridge: ScarecrowBridgeServing {
 }
 
 @MainActor
+private struct CaptureSummaryFocusFixture: View {
+    @ObservedObject var model: ScarecrowLocalRecorderViewModel
+    let turn: ScarecrowSpeakerTurn
+    let readingWidth: CGFloat
+    let panelWidth: CGFloat
+    let collapsed: Bool
+    @FocusState private var focusTarget: ScarecrowMacContentView.CaptureFocusTarget?
+    var body: some View {
+        HStack(spacing: 0) {
+            ScarecrowSpeakerTurnRow(turn: turn).frame(width: readingWidth)
+            ScarecrowLiveSummaryPanel(model: model, width: panelWidth, isCollapsed: collapsed,
+                maximumWidth: 520, storedWidth: .constant(320), captureFocusTarget: $focusTarget, onToggle: {})
+        }.background(Color.scarecrowBackground)
+    }
+}
+
+@MainActor
 final class ScarecrowCaptureRenderTests: XCTestCase {
     func testMountedAudioCopyDescribesSavedPreferencesAndPermissionWithoutClaimingAppliedRouting() throws {
         for (mode, expected) in [("all", "all apps"), ("include", "include selected apps"),
@@ -461,7 +478,9 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
         func walk(_ object: NSObject, depth: Int) {
             guard depth < 32, seen.count < 2_000, seen.insert(ObjectIdentifier(object)).inserted else { return }
             for key in ["accessibilityLabel", "accessibilityValue"] {
-                if let string = value(object, key) as? String { text.append(string) }
+                let actual = value(object, key)
+                if let string = actual as? String { text.append(string) }
+                else if let string = actual as? NSAttributedString { text.append(string.string) }
             }
             if let view = object as? NSView {
                 for child in view.subviews { walk(child, depth: depth + 1) }
@@ -472,7 +491,12 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
             for key in ["accessibilityChildren", "accessibilityVisibleChildren", "accessibilityChildrenInNavigationOrder"] {
                 for child in value(object, key) as? [NSObject] ?? [] { walk(child, depth: depth + 1) }
             }
+            if let actual = NSAccessibility.unignoredDescendant(of: object) as? NSObject,
+               actual !== object { walk(actual, depth: depth + 1) }
         }
+        // SwiftUI may ignore NSHostingView; the owned fixture window is its AX entry point.
+        // Never traverse NSApplication or another window.
+        if let window = root.window { walk(window, depth: 0) }
         walk(root, depth: 0)
         return text
     }
@@ -535,6 +559,225 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
         XCTAssertGreaterThan(host.fittingSize.height, 0)
+    }
+
+    func testSpeakerChipNamesRemainWholeInSingleAndParagraphRows() async throws {
+        let model = CaptureFakeBridge.model(CaptureFakeBridge())
+        for (name, speakerID) in [("AP", "ap"), ("Matt Dinniman", "matt")] {
+            let first = ScarecrowSpeakerTurn(id: "named-1", elapsed: 1, source: "sys", text: "First part.",
+                                             speakerID: speakerID, speakerName: name)
+            let second = ScarecrowSpeakerTurn(id: "named-2", elapsed: 2, source: "sys", text: "Second part.",
+                                              speakerID: speakerID, speakerName: name)
+            let block = try XCTUnwrap(ScarecrowSpeakerBlock.group([first, second]).first)
+            XCTAssertEqual(first.speakerName, name)
+            XCTAssertEqual(block.first.speakerName, name)
+            for width: CGFloat in [220, 820, 1_200] {
+                let rows: [(AnyView, String)] = [
+                    (AnyView(ScarecrowSpeakerTurnRow(turn: first)), "single"),
+                    (AnyView(ScarecrowSpeakerBlockRow(block: block, otherSpeakers: [], lastHumanOpID: nil,
+                                                      newSpeakerID: nil, onSpeakerOp: nil)), "paragraph"),
+                ]
+                for (row, kind) in rows {
+                    let host = NSHostingView(rootView: row)
+                    host.frame = .init(x: 0, y: 0, width: width, height: 100)
+                    let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+                    window.isReleasedWhenClosed = false; window.contentView = host
+                    defer { window.contentView = nil; window.close() }
+                    await drainCaptureHost(host)
+                    let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                    host.cacheDisplay(in: host.bounds, to: bitmap)
+                    let chipInk = try XCTUnwrap(NSColor(ScarecrowSpeakerTurnRow.speakerColor(speakerID)).usingColorSpace(.sRGB))
+                    let labelInk = try XCTUnwrap(pixelBounds(bitmap, in: .init(x: 0, y: 0, width: 180, height: 50),
+                                                hostSize: host.bounds.size) {
+                        guard let actual = $0.usingColorSpace(.sRGB) else { return false }
+                        return abs(actual.redComponent - chipInk.redComponent) < 0.08
+                            && abs(actual.greenComponent - chipInk.greenComponent) < 0.08
+                            && abs(actual.blueComponent - chipInk.blueComponent) < 0.08
+                    }, "The full speaker label must draw in the mounted transcript row")
+                    let captionSize = NSFont.preferredFont(forTextStyle: .caption1).pointSize
+                    let expectedTextWidth = (name as NSString).size(
+                        withAttributes: [.font: NSFont.systemFont(ofSize: captionSize, weight: .medium)]).width
+                    XCTAssertGreaterThan(labelInk.width, expectedTextWidth * 0.72,
+                                         "The chip must draw the complete \(name) label")
+                    let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                    let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+                    attachment.name = "speaker-\(speakerID)-\(kind)-\(Int(width))"
+                    attachment.lifetime = .keepAlways
+                    add(attachment)
+                    try retainCapturePNG(host, model: model, width: Int(width),
+                                         scenario: "speaker-\(speakerID)-\(kind)")
+                    print("CAPTURE SPEAKER LABEL INK", speakerID, kind, Int(width), labelInk)
+                }
+            }
+        }
+    }
+
+    func testCaptureSummaryAndParagraphRenderAtNarrowNormalAndMinimumWidths() async throws {
+        for (windowWidth, sidebarWidth, stored): (CGFloat, CGFloat, CGFloat) in [(700, 64, 260), (1200, 208, 320), (700, 208, 320)] {
+            let model = CaptureFakeBridge.model(CaptureFakeBridge())
+            model.liveSummary = .init(sessionID: "synthetic", revision: 1, updatedAt: Date(),
+                                      keyPoints: [.init("A retained summary item", t: 10)])
+            let panelWidth = ScarecrowMacContentView.liveSummaryPanelWidth(
+                windowWidth: windowWidth, sidebarWidth: sidebarWidth, stored: stored, collapsed: false)
+            let collapsed = panelWidth == ScarecrowMacContentView.liveSummaryRailWidth
+            let readingWidth = windowWidth - sidebarWidth - panelWidth
+            XCTAssertGreaterThanOrEqual(readingWidth, ScarecrowMacContentView.captureMinimumWidth)
+            if sidebarWidth == 64 { XCTAssertFalse(collapsed, "Narrow Capture can keep the summary readable") }
+            let turn = ScarecrowSpeakerTurn(id: "original", elapsed: 10, source: "mic",
+                                           text: "A full width paragraph remains readable when the summary is open.",
+                                           speakerID: "speaker", speakerName: "Synthetic speaker")
+            let host = NSHostingView(rootView: CaptureSummaryFocusFixture(
+                model: model, turn: turn, readingWidth: readingWidth,
+                panelWidth: panelWidth, collapsed: collapsed))
+            host.frame = .init(x: 0, y: 0, width: windowWidth - sidebarWidth, height: 500)
+            let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false; window.contentView = host
+            defer { window.contentView = nil; window.close() }
+            await drainCaptureHost(host)
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            XCTAssertEqual(try XCTUnwrap(bitmap.colorAt(x: 1, y: 1)).alphaComponent, 1, accuracy: 0.001,
+                           "Fixture must composite badges against the actual opaque app background")
+            let scenario = "summary-sidebar\(Int(sidebarWidth))-panel\(Int(panelWidth))"
+            try retainCapturePNG(host, model: model, width: Int(windowWidth), scenario: scenario,
+                                 scrollGeometry: [["reading_width": readingWidth, "panel_width": panelWidth,
+                                                   "collapsed": collapsed]])
+            if captureRenderDirectory != nil {
+                let diagnostic = mountedCaptureDiagnostics(host)
+                print("CAPTURE SUMMARY MOUNTED DIAGNOSTIC", Int(windowWidth), scenario, diagnostic)
+            }
+            // The retained pixels establish that offscreen SwiftUI AX omits these
+            // nodes while drawing them. Observe independent bitmap regions instead.
+            let transcriptRegion = CGRect(x: 0, y: 160, width: readingWidth, height: 170)
+            let paragraph = try XCTUnwrap(pixelBounds(bitmap, in: transcriptRegion, hostSize: host.bounds.size) {
+                $0.alphaComponent > 0.95 && min($0.redComponent, $0.greenComponent, $0.blueComponent) > 0.8
+            }, "The actual paragraph must draw in the transcript reading region")
+            XCTAssertGreaterThan(paragraph.width, min(readingWidth * 0.6, 400))
+            let labels = try XCTUnwrap(pixelBounds(bitmap, in: transcriptRegion, hostSize: host.bounds.size) {
+                let components = [$0.redComponent, $0.greenComponent, $0.blueComponent]
+                return $0.alphaComponent > 0.95 && components.max()! > 0.45
+                    && components.max()! - components.min()! > 0.12
+            }, "The actual source/speaker labels must draw")
+            if readingWidth < ScarecrowTranscriptRowLayout.inlineMinimumWidth {
+                XCTAssertGreaterThan(paragraph.minY, labels.maxY + 2, "Narrow paragraph gets the width below its labels")
+            } else {
+                XCTAssertLessThan(abs(paragraph.midY - labels.midY), 8, "Roomy paragraphs remain inline")
+            }
+            let toggle = CGRect(x: host.bounds.width - 28, y: 8, width: 28, height: 28)
+            XCTAssertNotNil(pixelBounds(bitmap, in: toggle, hostSize: host.bounds.size) {
+                $0.alphaComponent > 0.95 && $0.redComponent > 0.45
+            }, "Show/hide chevron must draw in its separate header control region")
+            if collapsed {
+                let cue = CGRect(x: host.bounds.width - 24, y: 34, width: 20, height: 22)
+                let bounds = try XCTUnwrap(pixelBounds(bitmap, in: cue, hostSize: host.bounds.size) {
+                    $0.alphaComponent > 0.95 && $0.redComponent > 0.6 && $0.blueComponent < 0.3
+                }, "Collapsed summary must draw its accent update cue below the toggle")
+                XCTAssertGreaterThan(bounds.width, 4)
+                XCTAssertGreaterThan(bounds.height, 4)
+            } else {
+                let title = CGRect(x: readingWidth + 20, y: 8, width: 100, height: 28)
+                XCTAssertNotNil(pixelBounds(bitmap, in: title, hostSize: host.bounds.size) {
+                    $0.alphaComponent > 0.95 && $0.redComponent > 0.8
+                }, "Summary title must draw without clipping")
+                let recency = CGRect(x: host.bounds.width - (panelWidth <= 300 ? 90 : 145), y: 8,
+                                     width: panelWidth <= 300 ? 60 : 115, height: 28)
+                XCTAssertNotNil(pixelBounds(bitmap, in: recency, hostSize: host.bounds.size) {
+                    $0.alphaComponent > 0.95 && $0.redComponent > 0.45
+                }, "Recency must draw independently of the title and toggle at 260 points")
+                let grip = CGRect(x: readingWidth, y: 220, width: 8, height: 60)
+                let bounds = try XCTUnwrap(pixelBounds(bitmap, in: grip, hostSize: host.bounds.size) {
+                    // Converted sRGB surface red is 0.173; the grip is 0.261.
+                    $0.alphaComponent > 0.95 && $0.redComponent > 0.22
+                }, "Resize grip must be visible in the narrow divider")
+                XCTAssertGreaterThan(bounds.height, 24)
+                XCTAssertLessThanOrEqual(bounds.width, 4)
+                let content = CGRect(x: readingWidth + 20, y: 85, width: panelWidth - 40, height: 36)
+                XCTAssertNotNil(pixelBounds(bitmap, in: content, hostSize: host.bounds.size) {
+                    $0.alphaComponent > 0.95 && $0.redComponent > 0.8
+                }, "Retained summary paragraph must draw in the reading column")
+            }
+        }
+    }
+
+    /// Bounds of actual foreground pixels in a known fixture region (top-left points).
+    private func pixelBounds(_ bitmap: NSBitmapImageRep, in region: CGRect, hostSize: CGSize,
+                             matching: (NSColor) -> Bool) -> CGRect? {
+        let scaleX = CGFloat(bitmap.pixelsWide) / hostSize.width
+        let scaleY = CGFloat(bitmap.pixelsHigh) / hostSize.height
+        let x0 = max(0, Int(region.minX * scaleX)), x1 = min(bitmap.pixelsWide, Int(region.maxX * scaleX))
+        let y0 = max(0, Int(region.minY * scaleY)), y1 = min(bitmap.pixelsHigh, Int(region.maxY * scaleY))
+        guard x1 > x0, y1 > y0 else { return nil }
+        var minX = x1, minY = y1, maxX = -1, maxY = -1
+        for y in y0..<y1 {
+            for x in x0..<x1 {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), matching(color) else { continue }
+                minX = min(minX, x); minY = min(minY, y); maxX = max(maxX, x); maxY = max(maxY, y)
+            }
+        }
+        guard maxX >= minX else { return nil }
+        return CGRect(x: CGFloat(minX) / scaleX, y: CGFloat(minY) / scaleY,
+                      width: CGFloat(maxX - minX + 1) / scaleX, height: CGFloat(maxY - minY + 1) / scaleY)
+    }
+
+    func testSpeakerBadgeContrastOnActualOpaqueCaptureBackground() throws {
+        let background = try XCTUnwrap(NSColor(Color.scarecrowBackground).usingColorSpace(.sRGB))
+        func luminance(_ components: [Double]) -> Double {
+            let values = components.map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+            return values[0] * 0.2126 + values[1] * 0.7152 + values[2] * 0.0722
+        }
+        for token in Color.scarecrowSpeakerPalette {
+            let ink = try XCTUnwrap(NSColor(token).usingColorSpace(.sRGB))
+            let foreground = [Double(ink.redComponent), Double(ink.greenComponent), Double(ink.blueComponent)]
+            let base = [Double(background.redComponent), Double(background.greenComponent), Double(background.blueComponent)]
+            let badge = zip(foreground, base).map { pair in pair.0 * 0.12 + pair.1 * 0.88 }
+            let contrast = (luminance(foreground) + 0.05) / (luminance(badge) + 0.05)
+            XCTAssertGreaterThanOrEqual(contrast, 4.5, "Speaker label must remain readable on its translucent badge")
+        }
+    }
+
+    /// Bounded observations from this fixture only; never expected/source strings.
+    private func mountedCaptureDiagnostics(_ host: NSView) -> [[String: String]] {
+        var seen = Set<ObjectIdentifier>()
+        var rows: [[String: String]] = []
+        func value(_ object: NSObject, _ key: String) -> AnyObject? {
+            let selector = NSSelectorFromString(key)
+            guard object.responds(to: selector) else { return nil }
+            return object.perform(selector)?.takeUnretainedValue()
+        }
+        func walk(_ object: NSObject, depth: Int) {
+            guard depth < 20, rows.count < 100, seen.insert(ObjectIdentifier(object)).inserted else { return }
+            var row = ["class": String(describing: type(of: object))]
+            for key in ["accessibilityRole", "accessibilityIdentifier", "accessibilityLabel", "accessibilityValue"] {
+                if let string = value(object, key) as? String { row[key] = String(string.prefix(200)) }
+            }
+            if let view = object as? NSView {
+                row["frame"] = NSStringFromRect(view.frame)
+                row["hidden"] = String(view.isHidden)
+                for child in view.subviews { walk(child, depth: depth + 1) }
+            }
+            rows.append(row)
+            for key in ["accessibilityChildren", "accessibilityVisibleChildren", "accessibilityChildrenInNavigationOrder"] {
+                for child in value(object, key) as? [NSObject] ?? [] { walk(child, depth: depth + 1) }
+            }
+        }
+        if let window = host.window { walk(window, depth: 0) }
+        walk(host, depth: 0)
+        return rows
+    }
+
+    /// SwiftUI AX construction needs actual AppKit turns, not just Task yields.
+    private func drainCaptureHost(_ host: NSView) async {
+        let deadline = Date().addingTimeInterval(0.25)
+        repeat {
+            settleCaptureHost(host)
+            try? await Task.sleep(for: .milliseconds(5))
+        } while Date() < deadline
+        host.layoutSubtreeIfNeeded()
+    }
+    private func settleCaptureHost(_ host: NSView) {
+        host.layoutSubtreeIfNeeded()
+        host.window?.displayIfNeeded()
+        _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
     }
 
     private func descendants(_ view: NSView) -> [NSView] {

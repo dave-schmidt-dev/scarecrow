@@ -277,7 +277,10 @@ def test_reconnect_replays_one_unresolved_request_without_buffer_duplicate(
 def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
     tmp_path: Path, monkeypatch
 ) -> None:
+    from types import SimpleNamespace
+
     from scarecrow import config as config_module
+    from scarecrow.native_runtime import summary_admission, summary_versions
     from scarecrow.pipeline import PostSessionResult
 
     recordings = tmp_path / "recordings"
@@ -300,10 +303,50 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
     adapter.bind_session(session.session_dir)
     adapter.request(DecisionRequest("task-review", DecisionKind.TASK, "Review tasks"))
     monkeypatch.setattr(config_module.config, "DEFAULT_RECORDINGS_DIR", recordings)
+    marker_before_launch = session.active_marker_path.read_bytes()
+    checkpoint_path = session.session_dir / ".native-pipeline.json"
+    checkpoint_before_launch = checkpoint_path.read_bytes()
+    journal = session.session_dir / DurableDecisionAdapter.JOURNAL_DIR
+
+    def journal_contents() -> dict[str, bytes]:
+        return {
+            str(path.relative_to(journal)): path.read_bytes()
+            for path in journal.rglob("*")
+            if path.is_file()
+        }
+
+    journal_before_launch = journal_contents()
+    # This test covers bridge relaunch and durable decision replay. The v1
+    # checkpoint's production eligibility guard has its own recovery test.
+    synthetic_selection = SimpleNamespace(
+        asset=object(), receipt=object(), invalidated=False, load_verified=True
+    )
+    synthetic_job = SimpleNamespace(selection=synthetic_selection)
+    monkeypatch.setattr(
+        summary_admission,
+        "capture_summary_job",
+        lambda *_args, **_kwargs: synthetic_job,
+    )
+    monkeypatch.setattr(
+        summary_admission, "persist_summary_job_snapshot", lambda *_args: None
+    )
+    monkeypatch.setattr(
+        summary_admission,
+        "qualify_summary_job",
+        lambda job, _owner, **_kwargs: job,
+    )
+    monkeypatch.setattr(
+        summary_versions,
+        "prepare_pipeline_admission",
+        lambda *_args, **_kwargs: object(),
+    )
+
+    pipeline_sessions = []
 
     def resumed_pipeline(_session, *, request_decision, **_kwargs):
         from scarecrow.session import session_is_live
 
+        pipeline_sessions.append(_session.session_dir)
         assert session_is_live(_session.session_dir)
         # A recovered pipeline resumes the summary steps even when the
         # original stop was a quick stop.
@@ -320,7 +363,9 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
     )
     path = Path("/tmp") / f"scarecrow-relaunch-{time.time_ns()}.sock"
     server = NativeBridgeServer(path, idle_timeout=2.0)
-    assert server.runtime.state.value == "processing"
+    assert server.runtime.state.value == "idle"
+    assert server.runtime.capture.session is None
+    assert pipeline_sessions == []
     server.start()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -338,6 +383,31 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
             )
         )
         assert recv_frame(client)["type"] == "hello_ack"
+        with pytest.raises(TimeoutError):
+            client.settimeout(0.15)
+            recv_frame(client)
+        client.settimeout(2.0)
+        assert server.runtime.state.value == "idle"
+        assert server.runtime.capture.session is None
+        assert pipeline_sessions == []
+        assert session.active_marker_path.read_bytes() == marker_before_launch
+        assert checkpoint_path.read_bytes() == checkpoint_before_launch
+        assert journal_contents() == journal_before_launch
+        client.sendall(
+            encode_frame(
+                {
+                    "type": "command",
+                    "command": "recover",
+                    "request_id": "recover-selected-session",
+                    "payload": {"session_dir": session.session_dir.name},
+                }
+            )
+        )
+        recovery = recv_until(
+            client,
+            lambda frame: frame.get("request_id") == "recover-selected-session",
+        )
+        assert recovery["ok"] is True
         request = recv_until(
             client, lambda frame: frame.get("event") == "decision_request"
         )
@@ -360,6 +430,7 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
         )
         assert finished["payload"]["success"] is True
         assert server.runtime.state.value == "stopped"
+        assert pipeline_sessions == [session.session_dir]
         assert not session.active_marker_path.exists()
     finally:
         client.close()

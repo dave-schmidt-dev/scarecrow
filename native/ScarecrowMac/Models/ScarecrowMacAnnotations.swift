@@ -217,8 +217,8 @@ public enum ScarecrowMacAnnotationCategory: String, CaseIterable, Identifiable, 
     /// Placeholder shown while the editor is empty.
     public var prompt: String {
         switch self {
-        case .context: return "Quarterly planning with the platform team…"
-        case .task: return "Send the revised timeline to Mike…"
+        case .context: return "Add background for the summary…"
+        case .task: return "Add an action item…"
         case .speakers: return "Add speaker names…"
         case .notes: return "Note…"
         case .name: return "Session name (optional)"

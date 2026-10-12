@@ -175,6 +175,7 @@ TEST_FILES=(
   tests/test_python_source.py
   tests/test_invariant_coverage.py
   tests/test_mac_capture_layout_contract.py
+  tests/test_mac_annotation_contract.py
   tests/test_recording_library_ui_contract.py
   tests/test_mac_permission_settings_contract.py
   tests/test_native_runtime_liveness.py
@@ -414,9 +415,19 @@ TEST_FILES=(
   tests/test_live_speaker_labels.py
   tests/test_live_speaker_split.py
   tests/test_live_speaker_detection.py
+  tests/test_live_speaker_changes.py
+  tests/test_live_speaker_provisional.py
+  tests/test_live_speaker_authority.py
   tests/test_live_summary.py
   tests/test_live_summary_append.py
+  tests/test_live_summary_activity.py
   tests/test_live_summary_child.py
+  tests/test_live_summary_requests.py
+  tests/test_live_summary_annotations.py
+  tests/test_live_transcript_projection.py
+  tests/test_live_transcript_format.py
+  tests/test_native_runtime_live_summary.py
+  tests/test_live_summary_transport.py
   tests/test_native_runtime_live_speakers.py
 )
 

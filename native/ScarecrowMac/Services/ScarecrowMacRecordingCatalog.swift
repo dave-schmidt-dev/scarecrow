@@ -282,6 +282,35 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         } else if active, markerOwner == "local-capture", markerPhase == nil {
             processingState = hasUnsafeAudio ? .interruptedRecordingManual : .interruptedRecording
             recoveryDisposition = .nativeResume
+        } else if active, markerOwner == "local-capture", markerPhase == "recorded" {
+            let pipelineURL = directory.appendingPathComponent(".native-pipeline.json")
+            let controlURL = directory.appendingPathComponent(".native-processing-control.json")
+            let captureLayout = ScarecrowMacRecoveryCaptureEvidence.durableWAVLayout(in: directory)
+            let hasSafePipelineCheckpoint: Bool
+            let hasSafeProcessingControl: Bool
+            if let captureLayout {
+                hasSafePipelineCheckpoint = !pathExists(pipelineURL)
+                    || ScarecrowMacRecoveryCaptureEvidence.hasValidNativeV2PipelineCheckpoint(
+                        at: pipelineURL, matching: captureLayout)
+                hasSafeProcessingControl = !pathExists(controlURL)
+                    || ScarecrowMacRecoveryCaptureEvidence.hasValidProcessingControl(
+                        at: controlURL, matching: captureLayout)
+            } else {
+                hasSafePipelineCheckpoint = !pathExists(pipelineURL)
+                hasSafeProcessingControl = !pathExists(controlURL)
+            }
+            let completePinnedRecoveryEvidence = !hasUnsafeAudio
+                && captureLayout != nil
+                && isRegularFile(directory.appendingPathComponent("transcript.jsonl"))
+            if Self.hasStructuralPinnedSummaryJob(marker), hasSafePipelineCheckpoint,
+               hasSafeProcessingControl, completePinnedRecoveryEvidence {
+                processingState = .interrupted
+                recoveryDisposition = .nativeResume
+            } else {
+                processingState = .interruptedRecordingManual
+                recoveryDisposition = .unavailable(
+                    reason: "This recorded session lacks safe pinned recovery evidence. Keep its files unchanged.")
+            }
         } else if active, markerOwner == "local-capture", let phase = markerPhase {
             if phase == "awaiting-decision" {
                 processingState = .awaitingDecision
@@ -337,6 +366,23 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             processingPhase: markerPhase,
             recoveryDisposition: recoveryDisposition
         )
+    }
+
+    /// Recognize only the persisted shape of an immutable pre-admission job.
+    /// The runtime remains responsible for validating the complete payload and
+    /// its asset before it accepts a recovery command.
+    private static func hasStructuralPinnedSummaryJob(_ marker: ActiveMarker?) -> Bool {
+        guard let payload = marker?.fields["summary_job"] as? [String: Any],
+              payload.count == 2,
+              let selection = payload["selection"] as? [String: Any],
+              let asset = selection["asset"] as? [String: Any],
+              let path = asset["path"] as? String, !path.isEmpty,
+              asset["sha256"] as? String != nil,
+              asset["size"] is NSNumber,
+              asset["metadata"] as? [String: Any] != nil,
+              let generation = payload["generation"] as? [String: Any],
+              generation["output_budget"] is NSNumber else { return false }
+        return true
     }
 
     private func timestamp(from name: String) -> Date? {

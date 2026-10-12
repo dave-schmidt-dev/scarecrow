@@ -209,6 +209,20 @@ def prepare_legacy_reprocessing(owner, session_name: str, expected_digest: str) 
 
     if session_is_live(directory):
         raise ValueError("recording is still owned by a live process")
+    selection = runtime.component_selection_snapshot()
+    processing_owner = runtime.component_processing_owner
+    receipt = getattr(selection, "receipt", None)
+    if (
+        selection is None
+        or getattr(selection, "asset", None) is None
+        or not getattr(selection, "load_verified", False)
+        or getattr(processing_owner, "owner_id", None)
+        != getattr(receipt, "owner_id", None)
+    ):
+        raise ValueError(
+            "Choose and connect a summarizer in Models before reprocessing"
+        )
+    cfg = owner._default_cfg()
     # The canonical parser checks bounded UTF-8, JSONL objects and entry schemas.
     load_source_entries(directory)
     events = [
@@ -224,9 +238,7 @@ def prepare_legacy_reprocessing(owner, session_name: str, expected_digest: str) 
     session = Session.open_existing(directory)
     from scarecrow.native_runtime.summary_admission import capture_summary_job
 
-    cfg = owner._default_cfg()
-    job = capture_summary_job(runtime, cfg, session)
-    processing_owner = runtime.component_processing_owner
+    job = capture_summary_job(runtime, cfg, session, selection=selection)
     if (
         job is None
         or not job.selection.load_verified

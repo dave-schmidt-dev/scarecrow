@@ -9,9 +9,11 @@ public typealias ScarecrowSpeakerOpHandler = @MainActor (ScarecrowLiveSpeakerOp)
 /// View model driving the speaker popover's rename, merge, split, and undo actions.
 ///
 /// The popover owns this as a `@StateObject`, so typed text survives the row re-rendering on
-/// every live line; `update(...)` refreshes everything except `nameText`.
+/// every live line; source/targets remain frozen while handlers and Undo can refresh.
 @MainActor
-public final class ScarecrowSpeakerPopoverViewModel: ObservableObject {
+public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifiable {
+    public let id = UUID()
+    public let originalTurns: [ScarecrowSpeakerTurn]
     @Published public private(set) var turn: ScarecrowSpeakerTurn
     @Published public var nameText: String
     @Published public private(set) var otherSpeakers: [ScarecrowLiveSpeaker]
@@ -34,8 +36,30 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject {
     /// Kept for callers; every turn is addressable through its journal or default id.
     public var isAddressable: Bool { !speakerID.isEmpty }
 
-    /// Merge targets exclude the turn's own speaker.
-    public var mergeTargets: [ScarecrowLiveSpeaker] { otherSpeakers.filter { $0.id != speakerID } }
+    /// A known source default or confirmed numbered voice may be renamed globally.
+    public var canRenameSpeakerGlobally: Bool {
+        guard let current = otherSpeakers.first(where: { $0.id == speakerID }) else { return false }
+        guard !current.isProvisional else { return false }
+        return Self.isNumberedVoice(current) || Self.isSourceDefault(current)
+    }
+
+    /// Only confirmed numbered voices may be merged globally.
+    public var canMergeSpeakerGlobally: Bool {
+        guard let current = otherSpeakers.first(where: { $0.id == speakerID }) else { return false }
+        return Self.isNumberedVoice(current) && !current.isProvisional
+    }
+
+    /// Merge targets exclude the turn's own speaker and every provisional candidate.
+    public var mergeTargets: [ScarecrowLiveSpeaker] {
+        guard canMergeSpeakerGlobally else { return [] }
+        return otherSpeakers.filter { $0.id != speakerID && Self.isNumberedVoice($0) && !$0.isProvisional }
+    }
+
+    /// A concrete turn can be corrected to any known numbered voice, including a pending candidate.
+    public var assignableSpeakers: [ScarecrowLiveSpeaker] {
+        guard !turn.id.isEmpty else { return [] }
+        return otherSpeakers.filter { $0.id != speakerID && Self.isNumberedVoice($0) }
+    }
 
     public var canUndo: Bool {
         guard let id = lastHumanOpID else { return false }
@@ -48,8 +72,10 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject {
         lastHumanOpID: String? = nil,
         newSpeakerID: String? = nil,
         onOp: ScarecrowSpeakerOpHandler? = nil,
-        onDismiss: (() -> Void)? = nil
+        onDismiss: (() -> Void)? = nil,
+        originalTurns: [ScarecrowSpeakerTurn] = []
     ) {
+        self.originalTurns = originalTurns.isEmpty ? [turn] : originalTurns
         self.turn = turn
         self.nameText = turn.speakerName
         self.otherSpeakers = otherSpeakers
@@ -59,7 +85,7 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject {
         self.onDismiss = onDismiss
     }
 
-    /// Adopts the row's latest inputs without touching the text the user is typing.
+    /// Refreshes handlers and Undo without changing the frozen edit addresses or draft.
     public func update(
         turn: ScarecrowSpeakerTurn,
         otherSpeakers: [ScarecrowLiveSpeaker],
@@ -68,8 +94,7 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject {
         onOp: ScarecrowSpeakerOpHandler?,
         onDismiss: (() -> Void)?
     ) {
-        if self.turn != turn { self.turn = turn }
-        if self.otherSpeakers != otherSpeakers { self.otherSpeakers = otherSpeakers }
+        // Source and merge target identities/names are frozen for this editor lifetime.
         if self.lastHumanOpID != lastHumanOpID { self.lastHumanOpID = lastHumanOpID }
         if self.newSpeakerID != newSpeakerID { self.newSpeakerID = newSpeakerID }
         self.onOp = onOp
@@ -79,23 +104,35 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject {
     /// Enter and the Save button both land here; one in-flight save sends exactly one op.
     public func saveRename() async {
         let trimmed = nameText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard canRenameSpeakerGlobally, !trimmed.isEmpty else { return }
         await perform(.label(speakerID: speakerID, name: trimmed))
     }
 
     public func merge(into targetSpeakerID: String) async {
-        guard targetSpeakerID != speakerID else { return }
+        guard canMergeSpeakerGlobally, mergeTargets.contains(where: { $0.id == targetSpeakerID }) else { return }
         await perform(.merge(fromSpeakerID: speakerID, intoSpeakerID: targetSpeakerID))
     }
 
+    /// Correct one transcript entry without changing the speaker identity globally.
+    public func assignTurn(to targetSpeakerID: String) async {
+        guard assignableSpeakers.contains(where: { $0.id == targetSpeakerID }) else { return }
+        await perform(.assign(entryID: turn.id, speakerID: targetSpeakerID, scope: .turn))
+    }
+
     public func splitTurn() async {
-        guard let newSpeakerID else { return }
-        await perform(.assign(entryID: turn.id, speakerID: newSpeakerID, scope: .turn))
+        await perform(.createAssignment(entryID: turn.id, scope: .turn))
     }
 
     public func splitFollowing() async {
-        guard let newSpeakerID else { return }
-        await perform(.assign(entryID: turn.id, speakerID: newSpeakerID, scope: .following))
+        await perform(.createAssignment(entryID: turn.id, scope: .following))
+    }
+
+    /// Only an explicit owner selection can switch the frozen original edit address.
+    public func selectTurn(_ entryID: String) {
+        guard !isSending, let selected = originalTurns.first(where: { $0.id == entryID }), selected.id != turn.id else { return }
+        turn = selected
+        nameText = selected.speakerName
+        errorText = nil
     }
 
     /// True for a split segment below the first, which can rejoin its parent line.
@@ -121,11 +158,22 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject {
         errorText = nil
         defer { isSending = false }
         do {
-            try await onOp?(op)
+            guard let onOp else { throw NSError(domain: "ScarecrowSpeakerEditor", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Speaker editing is unavailable. Your change has not been saved."]) }
+            try await onOp(op)
             onDismiss?()
         } catch {
             errorText = error.localizedDescription
         }
+    }
+
+    private static func isNumberedVoice(_ speaker: ScarecrowLiveSpeaker) -> Bool {
+        guard speaker.id.hasPrefix("ls:"), let number = Int(speaker.id.dropFirst(3)) else { return false }
+        return number > 0
+    }
+
+    private static func isSourceDefault(_ speaker: ScarecrowLiveSpeaker) -> Bool {
+        speaker.id == "ls:mic" || speaker.id == "ls:sys"
     }
 }
 
@@ -185,50 +233,80 @@ public struct ScarecrowSpeakerPopover: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-            // Rename
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                Text("SPEAKER NAME")
-                    .scarecrowFont(ScarecrowFont.label)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-
-                HStack(spacing: ScarecrowDesign.Spacing.s) {
-                    TextField("Speaker name", text: $viewModel.nameText)
-                        .textFieldStyle(.roundedBorder)
-                        .scarecrowFont(ScarecrowFont.body)
-                        .onSubmit(save)
-                        .accessibilityIdentifier("scarecrow.speakerPopover.rename")
-
-                    Button("Save", action: save)
-                        .keyboardShortcut(.defaultAction)
+            if viewModel.originalTurns.count > 1 {
+                Picker("Original turn", selection: Binding(get: { viewModel.turn.id }, set: { viewModel.selectTurn($0) })) {
+                    ForEach(viewModel.originalTurns) { turn in
+                        Text("\(ScarecrowLiveSummary.formatElapsed(turn.elapsed ?? 0)) · \(turn.text.prefix(60))").tag(turn.id)
+                    }
+                }
+                .accessibilityIdentifier("scarecrow.speakerPopover.originalTurn")
+            }
+            if viewModel.canRenameSpeakerGlobally {
+                // Rename
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                    Text("SPEAKER NAME")
                         .scarecrowFont(ScarecrowFont.label)
-                        .accessibilityIdentifier("scarecrow.speakerPopover.save")
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+
+                    HStack(spacing: ScarecrowDesign.Spacing.s) {
+                        TextField("Speaker name", text: $viewModel.nameText)
+                            .textFieldStyle(.roundedBorder)
+                            .scarecrowFont(ScarecrowFont.body)
+                            .onSubmit(save)
+                            .accessibilityIdentifier("scarecrow.speakerPopover.rename")
+
+                        Button("Save", action: save)
+                            .keyboardShortcut(.defaultAction)
+                            .scarecrowFont(ScarecrowFont.label)
+                            .accessibilityIdentifier("scarecrow.speakerPopover.save")
+                    }
+
+                    if let errorText = viewModel.errorText {
+                        Text(errorText)
+                            .scarecrowFont(ScarecrowFont.label)
+                            .foregroundStyle(Color.scarecrowError)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("scarecrow.speakerPopover.error")
+                    }
                 }
 
-                if let errorText = viewModel.errorText {
-                    Text(errorText)
-                        .scarecrowFont(ScarecrowFont.label)
-                        .foregroundStyle(Color.scarecrowError)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("scarecrow.speakerPopover.error")
+            }
+            if viewModel.canMergeSpeakerGlobally {
+                Divider()
+                // Merge
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                    Menu {
+                        ForEach(viewModel.mergeTargets) { speaker in
+                            Button(speaker.name) {
+                                Task { await viewModel.merge(into: speaker.id) }
+                            }
+                        }
+                    } label: {
+                        Text("Merge into…")
+                            .scarecrowFont(ScarecrowFont.label)
+                    }
+                    .disabled(viewModel.mergeTargets.isEmpty)
+                    .accessibilityIdentifier("scarecrow.speakerPopover.merge")
                 }
             }
-
-            Divider()
-
-            // Merge
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                Menu {
-                    ForEach(viewModel.mergeTargets) { speaker in
-                        Button(speaker.name) {
-                            Task { await viewModel.merge(into: speaker.id) }
-                        }
-                    }
-                } label: {
-                    Text("Merge into…")
+            if !viewModel.canMergeSpeakerGlobally {
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                    Text("ASSIGN THIS TURN")
                         .scarecrowFont(ScarecrowFont.label)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                    Menu {
+                        ForEach(viewModel.assignableSpeakers) { speaker in
+                            Button(speaker.isProvisional ? "\(speaker.name) (pending)" : speaker.name) {
+                                Task { await viewModel.assignTurn(to: speaker.id) }
+                            }
+                        }
+                    } label: {
+                        Text("Assign this turn to…")
+                            .scarecrowFont(ScarecrowFont.label)
+                    }
+                    .disabled(viewModel.assignableSpeakers.isEmpty)
+                    .accessibilityIdentifier("scarecrow.speakerPopover.assign")
                 }
-                .disabled(viewModel.mergeTargets.isEmpty)
-                .accessibilityIdentifier("scarecrow.speakerPopover.merge")
             }
 
             Divider()
@@ -254,7 +332,6 @@ public struct ScarecrowSpeakerPopover: View {
                     .help("Give this line and the lines after it to a new speaker")
                     .accessibilityIdentifier("scarecrow.speakerPopover.splitFollowing")
                 }
-                .disabled(viewModel.newSpeakerID == nil)
             }
 
             if viewModel.canJoinWithLineAbove {

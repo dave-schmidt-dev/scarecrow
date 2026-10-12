@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from scarecrow.capture_executor import RuntimeCommandError
+from scarecrow.live_summary_transport import capacity_error_payload, snapshot_parts
 from scarecrow.runtime_protocol import EventName, RuntimeErrorCode
 
 log = logging.getLogger(__name__)
@@ -57,8 +58,10 @@ def handle_live_summary_snapshot(
             "live summary snapshot names a session that is not live",
         )
     session_id = active
+    _emit_format_snapshot(coordinator, session_id)
     path = Path(session_id) / SIDECAR_FILENAME
     if not path.exists():
+        _emit_current_activity(coordinator, session_id, 0, 0)
         return {"ok": True, "revision": 0}
     try:
         with open(path, encoding="utf-8") as handle:
@@ -77,14 +80,31 @@ def handle_live_summary_snapshot(
         log.warning("Live summary sidecar revision is malformed; using 0")
         revision = 0
     sections = data.get("sections")
-    coordinator._emit(
-        EventName.LIVE_SUMMARY,
-        session_id=session_id,
-        revision=revision,
-        updated_at=data.get("updated_at"),
-        status=data.get("status"),
-        sections=sections if isinstance(sections, dict) else {},
-    )
+    event = {
+        "session_id": session_id,
+        "schema": data.get("schema", 1),
+        "revision": revision,
+        "updated_at": data.get("updated_at"),
+        "status": data.get("status"),
+        "sections": sections if isinstance(sections, dict) else {},
+        "warnings": data.get("warnings", []),
+        "summary_gaps": data.get("summary_gaps", []),
+        "annotation_status": data.get("annotation_status", []),
+        # Persisted content may have been written mid-inference. Only the live
+        # scheduler can truthfully restore activity; stopped snapshots are idle.
+        "activity": None,
+    }
+    try:
+        parts = snapshot_parts(event)
+    except ValueError as exc:
+        coordinator._emit(EventName.LIVE_SUMMARY, **capacity_error_payload(event))
+        raise RuntimeCommandError(
+            RuntimeErrorCode.UNAVAILABLE,
+            "live summary snapshot exceeds transport capacity",
+        ) from exc
+    for part in parts:
+        coordinator._emit(EventName.LIVE_SUMMARY, **part)
+    _emit_current_activity(coordinator, session_id, revision, data.get("updated_at"))
     return {"ok": True, "revision": revision}
 
 
@@ -96,3 +116,46 @@ class LiveSummaryMixin:
     ) -> dict[str, object]:
         """Dispatch a live summary snapshot command."""
         return handle_live_summary_snapshot(self, payload)
+
+
+def _emit_format_snapshot(coordinator, session_id):
+    """Serve a separately bounded display cache via the existing read command."""
+    from scarecrow.live_transcript_format import MAX_CACHE_BYTES, MAX_CACHE_WINDOWS
+
+    path = Path(session_id) / "live_transcript_format.json"
+    if not path.exists():
+        return
+    try:
+        with path.open("rb") as handle:
+            encoded = handle.read(MAX_CACHE_BYTES + 8193)
+        if len(encoded) > MAX_CACHE_BYTES + 8192:
+            raise ValueError("format cache capacity")
+        data = json.loads(encoded)
+        if (
+            not isinstance(data, dict)
+            or data.get("session_id") != session_id
+            or data.get("snapshot") is not True
+            or not isinstance(data.get("windows"), list)
+            or len(data["windows"]) > MAX_CACHE_WINDOWS
+        ):
+            raise ValueError("format cache shape")
+        coordinator._emit(EventName.TRANSCRIPT_FORMAT, **data)
+    except (OSError, ValueError, TypeError):
+        log.warning("Transcript format reconnect cache unavailable")
+
+
+def _emit_current_activity(coordinator, session_id, revision, updated_at):
+    """Overlay scheduler status only on the exact persisted content identity."""
+    scheduler = getattr(
+        getattr(coordinator, "capture", None), "live_summary_scheduler", None
+    )
+    snapshot = getattr(scheduler, "activity_snapshot", None)
+    if not callable(snapshot):
+        return
+    activity = snapshot(session_id)
+    if (
+        activity is not None
+        and activity["revision"] == revision
+        and activity["updated_at"] == updated_at
+    ):
+        coordinator._emit(EventName.LIVE_SUMMARY, **activity)

@@ -6,8 +6,12 @@ import json
 import os
 import tempfile
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
+from scarecrow.components.assets import inspect_asset, verify_with_owner
+from scarecrow.components.settings_store import Selection
+from scarecrow.session import read_active_marker
 from scarecrow.summarizer.backends import (
     GenerationSettings,
     SummaryJob,
@@ -82,23 +86,115 @@ def load_admission(store, recording_id, reference):
     return admission
 
 
-def capture_summary_job(runtime, source_cfg, session):
+_CURRENT_SELECTION = object()
+
+
+def _summary_job_identity(payload):
+    """Compare frozen job identity while allowing qualification to add a receipt."""
+    value = json.loads(canonical(payload))
+    selection = value.get("selection")
+    if isinstance(selection, dict):
+        selection.pop("receipt", None)
+    return canonical(value)
+
+
+def persist_summary_job_snapshot(session, job):
+    """Bind a pre-admission source to the protected recording for safe retry."""
+    checkpoint = session.session_dir / ".native-pipeline.json"
+    if checkpoint.exists():
+        value = json.loads(_read_regular(checkpoint))
+        if (
+            isinstance(value, dict)
+            and value.get("version") == 2
+            and value.get("admission")
+        ):
+            return
+    payload = job.to_payload()
+    raw = canonical(payload)
+    if len(raw) > 65536:
+        raise ValueError("Frozen summary source exceeds capacity")
+    marker = read_active_marker(session.session_dir)
+    if marker is None or marker.get("owner") != "local-capture":
+        raise ValueError("Protected recording marker is unavailable for source pin")
+    existing = marker.get("summary_job")
+    if existing is not None:
+        if _summary_job_identity(existing) != _summary_job_identity(payload):
+            raise ValueError(
+                "Protected recording already pins a different summary source"
+            )
+        return
+    update = getattr(session, "update_active_metadata", None)
+    if not callable(update) or not update(summary_job=payload):
+        raise ValueError("Protected recording could not persist its summary source")
+
+
+def _recovered_summary_job(session):
+    """Restore a source bound before admission, never from mutable settings."""
+    marker = read_active_marker(session.session_dir)
+    payload = marker.get("summary_job") if marker is not None else None
+    if payload is None:
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("selection"), dict):
+        raise ValueError("Persisted summary source snapshot is malformed")
+    if payload["selection"].get("invalidated") is True:
+        raise ValueError(
+            "Persisted summary source was invalidated; select a source again"
+        )
+    try:
+        return SummaryJob.from_payload(payload)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"Persisted summary source is unusable: {exc}") from exc
+
+
+def capture_summary_job(
+    runtime,
+    source_cfg,
+    session,
+    *,
+    selection=_CURRENT_SELECTION,
+    progress=lambda _: None,
+):
     """Recovery job bytes precede future configuration and selection lookup."""
     checkpoint = session.session_dir / ".native-pipeline.json"
     if checkpoint.exists():
         try:
             value = json.loads(_read_regular(checkpoint))
+            if not isinstance(value, dict):
+                raise ValueError("malformed_native_pipeline_checkpoint")
             if value.get("version") == 2 and value.get("admission"):
                 admission = load_admission(
                     runtime.document_store, session.session_dir.name, value["admission"]
                 )
                 return SummaryJob.from_payload(admission.to_dict()["job"])
-        except (OSError, KeyError, TypeError, ValueError):
-            return None
-        return None
-    selection = runtime.component_selection_snapshot()
+            if value.get("version") == 2:
+                raise ValueError("version_2_checkpoint_missing_immutable_admission")
+            if value.get("version") == 1:
+                return None
+            raise ValueError("unsupported_native_pipeline_checkpoint")
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Immutable summary recovery snapshot is unavailable: {exc}"
+            ) from exc
+    recovered = _recovered_summary_job(session)
+    if recovered is not None:
+        return recovered
+    if selection is _CURRENT_SELECTION:
+        selection = runtime.component_selection_snapshot()
+    if selection is None:
+        # Recovery has no live START cache. An unpinned recording may use the
+        # documented production default, but never the mutable selection store.
+        selection = Selection()
     if selection.asset is None and not selection.invalidated:
-        return None
+        from scarecrow.summarizer.gguf_discovery import _discover_gguf
+
+        progress("Resolving the configured production summarizer")
+        path = _discover_gguf(None)
+        if path is None:
+            raise FileNotFoundError(
+                "No configured production summary GGUF is available"
+            )
+        asset = inspect_asset(path, progress=progress)
+        selection = Selection(revision=selection.revision, asset=asset)
     return SummaryJob(
         selection,
         GenerationSettings(
@@ -106,6 +202,32 @@ def capture_summary_job(runtime, source_cfg, session):
             chars_per_token=source_cfg.SUMMARIZER_CHARS_PER_TOKEN,
         ),
     )
+
+
+def qualify_summary_job(job, owner, *, progress=lambda _: None):
+    """Attach an existing owner's receipt to this job's exact frozen asset."""
+    selection = job.selection
+    if selection.invalidated:
+        raise ValueError(
+            "Captured summarizer selection was invalidated; select an asset again"
+        )
+    asset = selection.asset
+    if asset is None:
+        raise ValueError("Captured summarizer asset is unavailable")
+    if selection.receipt is not None:
+        if (
+            selection.receipt.asset_sha256 != asset.sha256
+            or getattr(owner, "owner_id", None) != selection.receipt.owner_id
+        ):
+            raise ValueError("Captured summarizer receipt does not match its owner")
+        progress("Validating captured summarizer asset identity")
+        if inspect_asset(asset.path, progress=progress) != asset:
+            raise ValueError("Captured summarizer asset changed")
+        return job
+    if owner is None:
+        raise ValueError("Processing owner is unavailable to qualify the summarizer")
+    receipt = verify_with_owner(asset, owner, progress)
+    return replace(job, selection=replace(selection, receipt=receipt))
 
 
 def prepare_pipeline_admission(

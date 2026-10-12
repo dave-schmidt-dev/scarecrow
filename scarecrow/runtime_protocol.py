@@ -148,6 +148,7 @@ class EventName(StrEnum):
     RECORDING_LIVE = "recording_live"
     LIVE_SPEAKERS = "live_speakers"
     LIVE_SUMMARY = "live_summary"
+    TRANSCRIPT_FORMAT = "transcript_format"
 
 
 COMPONENT_COMMANDS = frozenset(

@@ -138,6 +138,9 @@ Use the native Recorder for Record, Pause/Resume, source mute controls, notes,
 and Stop. Native lifecycle admission retains failed closure evidence and markers;
 process exit alone is not proof that an archive durably closed. Legacy recording
 artifacts remain available to maintenance commands without automatic migration.
+The native bridge starts idle: launch does not adopt interrupted sessions or
+replay their pending decisions. Their marker and durable decision journal remain
+untouched until you choose an explicit action on that session in Recordings.
 
 ```bash
 scarecrow reprocess <session-dir>
@@ -247,21 +250,40 @@ If you'd rather provide explicit name mappings upfront, the old syntax still wor
 
 While recording, Capture shows one row per transcribed turn: time, a speaker chip and the text. Click the chip to rename the speaker, merge it into another speaker, split this turn (or this and every following turn) to a new speaker, or undo your last edit. Every edit is appended to `<session>/speaker_ops.jsonl`; the runtime folds that journal into the speakers you see (`scarecrow/live_speaker_labels.py`, command `live_speaker_op`, event `live_speakers`).
 
-Live detection (`scarecrow/live_speaker_detection.py`) embeds the loudest speech window of each turn in a separate child process, clusters voices per source, and labels new voices "Speaker 1, 2, 3". A voice that matches your library at the high tier is named automatically. Your edits always win. "This turn" changes only that turn; after "This and following", new turns follow your correction until detection is confident of a change. Set `SCARECROW_LIVE_SPEAKER_DETECTION=0` to turn detection off; the journal and editing still work.
+Default microphone and system identities can be renamed directly. Global merge remains limited to confirmed numbered voices; provisional and unknown identities are not shared rename or merge targets. Per-line assignment remains available.
+
+Live detection (`scarecrow/live_speaker_detection.py`) embeds the loudest speech window of each turn in a separate child process, clusters voices per source with stable ID-based labels. A voice that matches your library at the high tier is named automatically. Your edits always win. "This turn" changes only that turn; after "This and following", new turns follow your correction until detection is confident of a change. Set `SCARECROW_LIVE_SPEAKER_DETECTION=0` to turn detection off; the journal and editing still work.
+
+For ordinary live detection (Mac 0.5.2), a one-off novel voice remains **Unidentified**. A second distinct parent turn gives it a numbered provisional **Speaker N** label; a third can confirm it when confirmed-speaker capacity remains available. A full pool leaves the candidate provisional instead of forcing it onto the closest voice. There is no fixed two-person limit, and confirmed above-threshold matches keep priority. Promotion backfills only its evidence entries, preserving human assignments, labels and merges. All journal writers reconcile/validate/allocate under one session transaction; an open Capture-owned editor freezes its original entry and target identities.
 
 Mid-line speaker changes (Mac 0.5.0): when detection hears the voice change inside a line, for example one person ending "got a lot better this year" and another answering "it did", it splits the line at the nearest word boundary into separate rows (`line_n~1`, `line_n~2`, ...), up to three changes per line. Each part has its own speaker chip; "Rejoin original line" on a later part undoes the split. Splitting needs STT word timings and lines between 3 and 30 seconds. A line you have already assigned or confirmed is never split. Set `SCARECROW_LIVE_SPLIT=0` to turn splitting off. Split parts stay live-only: they are not published to the recording document.
 
 When post-processing releases the recording, names you set or confirmed are saved to the recording document as human voice overrides; unnamed and library-only speakers stay with post-stop diarization, and a recording with more than 1,000 named entries is not published (a warning is logged).
 
-### Live summary in Capture (Mac 0.5.1)
+### Live summary and display punctuation in Capture (Mac 0.5.2)
 
 While recording, a resizable panel on the right of Capture shows a running summary with Overview, Key points, Decisions, Action items and Open questions. Drag its edge to resize it (260 to 520 points) or collapse it to a rail; both choices persist. It refreshes about every 30 seconds once there are new words, after 75 new words, and right away when you change Context, Notes or Tasks. Speaker names, your notes and your tasks are folded in.
 
+Capture leaves initial-focus priority automatic so macOS keyboard-navigation
+preferences can take effect. When the system assigns the default focus, it goes
+to Start when ready or Capture navigation while connecting. With macOS keyboard
+navigation set to All Controls, the summary divider remains a focus stop; arrow
+keys resize it, Return restores its default width, and pointer dragging and its
+VoiceOver adjustable control remain available.
+
 A local Gemma GGUF (`SCARECROW_LIVE_SUMMARY_GGUF`; the default is chosen by `benchmarks/live_summary_cadence.py`) runs in a low-priority child process. It is paused whenever transcription or speaker detection has work, and a refresh paused for more than 60 seconds is abandoned. The panel is a live preview, saved to `<session>/live_summary.json` (event `live_summary`); the post-stop summary is still generated as before and remains the authoritative one. Set `SCARECROW_LIVE_SUMMARY=0` to turn it off.
 
-Refreshes are append-only (Mac 0.5.1): the model sees the current summary read-only plus the new lines, each stamped `[m:ss]`, and returns only new items, which Scarecrow stamps with the batch's elapsed time and appends, dropping exact duplicates. A full rewrite from the transcript happens only after you reassign or rejoin a line's speaker; renames and merges resolve without a model call. The Context, Notes and Tasks pass runs only when they change. After each refresh the next one waits at least twice that refresh's active time (time paused for transcription does not count). The sidecar is schema 2 (`{"text", "t"}` items). The panel shows a time label at most every two minutes per section and follows the bottom like the transcript.
+Ordinary refreshes append bounded critical points to the full retained history. Editing Context rebases the complete accumulated overview and every retained item in bounded chunks. Overview input is split into 512-character segments; each overview chunk uses the rewrite instruction, while item-only chunks use continuation. Combined system and user prompt text is capped at 12 KiB of UTF-8, leaving budget for the output and template; each overview result is capped at 2 KiB. The complete replacement is staged and committed atomically. Item IDs and timestamps remain stable, and speaker identity is stored by ID and projected through current speaker names. Newly appended items remain available during a multi-chunk rebase. A unique mapped speaker name is canonicalized only when it appears as an explicit leading `Name:` attribution; ordinary prose and headings such as “we will ship,” “Decision:” and “Deadline:” remain valid even when a speaker is named Will, May or Mark. Unknown speaker attributions and malformed markers remain rejected. Notes and Tasks keep independent revision-bound contributions, and editing or deleting either removes its older contribution immediately. Human reassignment or rejoining leaves a visible attribution warning; renames and merges resolve from the journal. Three content attempts per batch/note and bounded transport retries preserve good content, expose unavailable coverage and allow later work to proceed. The header shows preparing/inference/yielding, reason and active elapsed time. Activity transitions send bounded status-only frames without rewriting history or seed files; reconnect overlays activity only on matching content identity. Six recent items per section are shown first; older history can be expanded. Each pane owns its follow/scroll state and Jump to latest control.
 
-After you stop, the post-stop summary receives the final live summary as a labeled "Live notes draft" (`scarecrow/summarizer/live_draft.py`). It keeps every draft point the transcript supports with its time stamp, adds nuance and missed decisions, tasks and questions, and adds a "Corrected from live notes" line only when it corrected a draft point. The draft is part of the stored summary request, so request inspection shows it. A missing, empty, malformed or oversized (over 24,000 characters) sidecar means no draft and the same request as before.
+The same resident child also adds display-only punctuation and capitalization to bounded ongoing same-speaker windows, including a single entry and valid split segments. Its exact-token grammar and independent validators preserve every whitespace token, internal apostrophe/hyphen and numeric sign, decimal, grouping or percent. Capitalization changes apply to ASCII letters only; non-ASCII characters remain exact, without Unicode normalization or case expansion. Words and numbers are never corrected. Raw original text and edit addresses remain unchanged. One fair formatting slot after summary cycles, its own duty interval and finite retries keep formatting behind transcription/detection. Failed, oversized or stale windows show original text and an explicit notice.
+
+`transcript_format` has its own per-recording sequence; gaps recover through at most three delayed `live_summary_snapshot` requests. Incremental events and the independent `live_transcript_format.json` reconnect cache stay below the existing 256 KiB bridge cap; at most 128 windows/128 KiB of whole cached windows are retained, with older text falling back to raw. Formatting never enters summary activity documents or advances transcript follow. Window membership is memoized by an explicit transcript/projection/journal revision, so idle polling reuses it; new source text and human text/speaker/split changes invalidate it. Full summary history is transported coherently in bounded parts when needed. An incomplete transfer retains good content and triggers finite recovery.
+
+After Stop, the post-stop summary remains authoritative and receives a bounded recent `live_summary_seed.json` draft; full live history remains in `live_summary.json`. The draft is an evidence hint, not an instruction to preserve unsupported claims. No usable draft means the existing post-stop request. Human/default/provisional speaker metadata stays explicit; default or provisional names are not published as human voice names. Speaker admission reuses only an unchanged regular source file identity and retries a changed-during-read source at most three times. Corrupt/over-capacity sources reject the current operation with an actionable error, preserve unpublished detector state and allow recording to continue.
+
+The post-stop model selection is frozen when Capture starts and applies only to that recording. Processing qualifies and immutably admits that exact asset on a background worker, with visible progress and the original failure reason while Capture commands remain responsive. When no model was selected at Start, post-stop resolution uses the configured Gemma 4 26B summarizer; it does not inherit the separate live-summary model. Recovery of another native recording uses that recording's protected marker selection or the normal default path. Pinned native recovery without a checkpoint reads the marker and audio/control metadata without synthesizing a legacy version-1 checkpoint; existing version-1 checkpoints retain the explicit-admission error. Intentional legacy reprocessing checks for an explicitly qualified selection before transcript/audio validation, default-model discovery or full-file hashing, so it returns promptly when that selection is absent.
+
+Previous build 15 remediation checkpoint: the fresh Mac headless gate passed 584 tests, with 3 existing skips and no failures. Fifteen focused popover tests, nine focused processing files and four focused summary files passed. A fictional-data 12B probe validates Context semantic framing, structured AP/Matt attribution and speaker-marker validation. Consult `.logs/live-walkthrough-2026-10-10/delivery.json` and the remediation receipts under `.logs/owner-build13-repair-2026-10-11/` for candidate-bound gate, review and installation status; actual interview retest remains pending. These synthetic checks do not establish real interview speaker accuracy; GGUF header inspection does not establish a full-file hash or model load.
 
 ### Voice fingerprint library (recurring callers)
 
@@ -327,9 +349,24 @@ established original remains unchanged:
 
 The maintenance CLI reports retirement without capture or eager model loading.
 Native startup observes dependency readiness passively; installed metadata is not
-loaded-runtime proof. Existing recordings-root and speaker-library permissions
-are restricted nonrecursively before worker server construction, with visible
-best-effort failures and unchanged library bytes. Native logs use
+loaded-runtime proof. A dead-owner native session marked `recorded` is eligible
+for Recover in Recordings only with a structurally complete pinned summary job,
+a regular transcript, no unsafe-audio markers, and closed microphone WAV segments
+contiguous from segment 1 with structurally readable RIFF extents and chunks.
+Optional system WAV segments must exactly
+match that layout. The pipeline checkpoint must be absent or an exact recognized
+version-2 pre-step-admission checkpoint in a regular file no larger than 8 MiB.
+Checkpoint or version-1 processing-control metadata must match the WAV-derived
+segment count and system-audio flag; control metadata must have version 1 and an
+`skip` or `discard` action. When both metadata files are absent, recovery derives
+those values from the WAV layout. Version-1 pipeline checkpoints, malformed or
+unreadable WAVs, flac-only or sys-only audio, mismatched segments or metadata,
+invalid pins/checkpoints/controls, unsafe or unreadable markers and live ownership
+remain unavailable with the manual-recovery reason visible. After a successful
+targeted Recover, pending decisions for that session are sent only to the
+requesting live connection. Existing recordings-root and speaker-library
+permissions are restricted nonrecursively before worker server construction,
+with visible best-effort failures and unchanged library bytes. Native logs use
 `.logs/scarecrow.log`; retained maintenance log migration preserves legacy files.
 
 ### Architecture
@@ -372,9 +409,9 @@ recordings/
     task_review.json     # reviewed task list metadata (if reviewed)
 ```
 
-While a session is recording, a `.active` liveness marker (owner PID + the owner's process start time) sits in its directory; during phase-2 post-processing (compress → diarize → summarize → render) it is additionally stamped with the current stage via `Session.stamp_active_phase()`. `cleanup.py` and `report.py` skip any session whose `.active` marker still names the original live process (PID plus matching process start time, so a reused PID cannot protect a crashed session). Unreadable markers fail safe toward protection. On a clean finalize the marker is removed; if phase 2 is interrupted (crash, `kill -9`, power loss) it is left behind with the stage it died in, and Scarecrow surfaces every stale-PID marker it finds at the next launch so a half-processed session isn't lost silently. Running `scarecrow reprocess <session-dir>` explicitly against that legacy session clears the marker on success and retains it on failure. In the Mac app, choose **Review recordings → Needs recovery**, select the interrupted recording, and explicitly confirm **Reprocess**. Reprocessing starts a fresh run; old pending decisions are not resumed. Live or unreadable ownership remains protected, and unavailable recordings keep their reason visible. It is gitignored (`*.active`).
+While a session is recording, a `.active` liveness marker (owner PID + the owner's process start time) sits in its directory; during phase-2 post-processing (compress → diarize → summarize → render) it is additionally stamped with the current stage via `Session.stamp_active_phase()`. `cleanup.py` and `report.py` skip any session whose `.active` marker still names the original live process (PID plus matching process start time, so a reused PID cannot protect a crashed session). Unreadable markers fail safe toward protection. On a clean finalize the marker is removed; if phase 2 is interrupted (crash, `kill -9`, power loss) it is left behind with the stage it died in, and Scarecrow surfaces every stale-PID marker it finds at the next launch so a half-processed session isn't lost silently. Running `scarecrow reprocess <session-dir>` explicitly against that legacy session clears the marker on success and retains it on failure. In the Mac app, use the explicit action shown on the selected row in Recordings. Legacy **Reprocess** starts a fresh run; native **Recover** targets the selected session and can admit and resume its pinned job. Neither runs automatically at launch. Live or unreadable ownership remains protected, and unavailable recordings keep their reason visible. It is gitignored (`*.active`).
 
-After confirmation, the Mac shows checking progress while recovery admission validates the recording. Start, repeated recovery and recordings-folder changes stay unavailable until admission succeeds or fails; a failed admission leaves its reason visible. Synthetic recovery journeys and the final Mac/Shared headless gates pass; phase68 review, shipment and installation remain pending.
+After explicit recovery, the Mac shows checking progress while admission validates the recording. Start, repeated recovery and recordings-folder changes stay unavailable until admission succeeds or fails; a failed admission leaves its reason visible. Candidate-specific integration, review and installation state is recorded in `.logs/live-walkthrough-2026-10-10/delivery.json` and receipts under `.logs/owner-launch-ready-2026-10-11/`. Owner launch and live-recording acceptance remains separate.
 
 **Permissions:** session directories and the recordings root are created owner-only (`0o700`); the speaker library (`known_speakers.json`) and `.logs/scarecrow.log` are created owner-only (`0o600`). New destination Obsidian `Reports/` directories are owner-only (`0o700`), and copied report/summary files are owner-only (`0o600`). Existing vault directory modes are left alone. Startup idempotently re-applies these modes to the recordings root and the speaker library if either already exists from before this hardening landed.
 
@@ -595,7 +632,15 @@ durable catalog and retry state. Nearby transfer uses authenticated paired-peer
 Bonjour with peer-to-peer links, exact durable receipts before purge, relaunch
 cleanup, and CloudKit fallback. The Mac bridge reports heartbeat liveness and a
 single degraded surface. Shared native UI tokens use scalable semantic roles
-and the soil/straw dark scheme.
+and the approved charcoal scheme: backgrounds, surfaces and borders use
+charcoal neutrals with warm neutral text. The gold action accent is unchanged;
+the coral recording accent keeps its role with a slight lightening to `#db7059`
+for 4.732:1 contrast on the surface. iOS uses the same shared dark semantic
+tokens (background `#17191c`, surface `#232529`, neutral text and borders,
+gold actions and coral recording) instead of local brown color literals. The
+dark UI stripe uses the same `#17191c` field. The Mac and iOS launcher icons use
+a charcoal `#17191c` field. They preserve the textured
+tan hat, wheat, collar and stake artwork; flat UI-mark guidance remains unchanged.
 
 Closing the Mac window leaves the recorder running. Clicking the Dock icon
 reopens the window; quitting while recording, paused, or processing asks for
@@ -606,13 +651,19 @@ keeps the runtime in `processing` while an owned worker runs the same ordered
 compression, diarization, speaker review, summary/task review, and HTML/PDF
 pipeline retained from the former recorder. Speaker, summary, and task choices are typed bridge
 requests, not terminal/editor prompts. Unresolved requests are journaled in the
-session, replay once per reconnect with their original IDs, and retain `.active`
-protection until resolution or explicit archive; `pipeline_finished` is a
+session. A fresh bridge process starts without a bound session and replays nothing
+at launch. Explicit native Recover binds the selected session and replays only
+that session's pending requests to the issuing live connection. A same-process
+reconnect can replay unresolved requests from the currently bound session with
+their original IDs. They retain `.active` protection until resolution or explicit
+archive; `pipeline_finished` is a
 separate event from the Stop response. A versioned `.native-pipeline.json`
-records completed post-processing steps. On bridge relaunch, Scarecrow resumes
-only when exactly one valid `local-capture` marker and checkpoint agree; malformed
-or ambiguous recovery candidates fail closed, and already-completed destructive
-steps are not repeated.
+records completed post-processing steps. On bridge relaunch, Scarecrow stays
+idle and does not adopt a session or replay its durable decision journal. Explicit
+Recover for the selected Recordings row resumes only when its marker and either
+the absence of a checkpoint or an exact recognized version-2 pre-step-admission
+checkpoint qualify; malformed, ambiguous and unsupported recovery candidates
+fail closed, and already-completed destructive steps are not repeated.
 
 While that native worker is active, the Mac Capture rail keeps **Skip
 Processing** and **Discard Recording** available through compression,
@@ -689,6 +740,17 @@ dark, and tinted icons, the complete Mac icon matrix, and the in-app brand mark.
 Editable masters and usage rules live in [`design/brand/`](design/brand/).
 
 Each capture creates a sibling `.wav.incomplete` marker before audio starts. The marker remains through interruption, route change, suspension, or crash, and is cleared only after the worker flushes, patches, synchronizes, and closes the WAV. Recovery offers explicit resume, finalize, or discard; no reader may consume an artifact while its marker exists.
+
+Capture groups consecutive turns from the same speaker and source into one
+paragraph; the speaker control exposes each original turn for edits and rejoin.
+Transcript and live notes hold your reading position when you scroll up. Return
+to the bottom or use the bottom arrow (Jump to latest) to follow again.
+The live-summary header shows preparation, generation or yielding to transcription
+and speaker detection, its reason and active elapsed time. Progress survives
+reconnect without replacing prior notes or changing their update time. Live
+notes include only material facts, decisions, commitments and unresolved questions.
+Annotation toolbar buttons choose the category. Return saves a nonempty draft and
+closes after success; Shift-Return inserts a newline. Failed saves retain the draft.
 
 If the native recorder reconnects after a live worker disappears, the live
 transcript and drafts remain on screen with an interruption notice instead of

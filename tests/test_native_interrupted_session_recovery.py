@@ -357,12 +357,64 @@ def explicit_reprocess(runtime, directory, digest):
     )
 
 
+@pytest.mark.parametrize("selection_state", ["empty", "unverified", "wrong-owner"])
+def test_legacy_reprocess_unqualified_selection_fails_before_source_or_audio_validation(
+    tmp_path, monkeypatch, selection_state
+):
+    from dataclasses import replace
+
+    from scarecrow.capture_executor import legacy_reprocessing
+    from scarecrow.components.settings_store import Selection
+    from scarecrow.native_runtime import summary_admission
+
+    owner, runtime, directory, raw_marker, digest = explicit_legacy_fixture(
+        tmp_path, monkeypatch
+    )
+    if selection_state == "empty":
+        runtime._component_selection = Selection()
+    else:
+        selected = runtime.component_selection_snapshot()
+        if selection_state == "unverified":
+            selected = replace(selected, receipt=None)
+        else:
+            receipt = replace(selected.receipt, owner_id="wrong-owner")
+            selected = replace(selected, receipt=receipt)
+        runtime._component_selection = selected
+    transcript_before = (directory / "transcript.jsonl").read_bytes()
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail(
+            "legacy preflight read source, audio, or model data before admission"
+        )
+
+    monkeypatch.setattr(legacy_reprocessing, "load_source_entries", unexpected)
+    monkeypatch.setattr(legacy_reprocessing, "legacy_audio_layout", unexpected)
+    monkeypatch.setattr(summary_admission, "capture_summary_job", unexpected)
+    monkeypatch.setattr(summary_admission, "inspect_asset", unexpected)
+    monkeypatch.setattr(
+        "scarecrow.summarizer.gguf_discovery._discover_gguf", unexpected
+    )
+    try:
+        response = explicit_reprocess(runtime, directory, digest)
+
+        assert not response.ok
+        assert response.error_code is RuntimeErrorCode.UNAVAILABLE
+        assert "Choose and connect a summarizer in Models" in response.error
+        assert owner.session is None and owner._pipeline_thread is None
+        assert (directory / ".active").read_bytes() == raw_marker
+        assert (directory / "transcript.jsonl").read_bytes() == transcript_before
+        assert not (directory / ".native-pipeline.json").exists()
+    finally:
+        runtime.shutdown()
+
+
 @pytest.mark.parametrize("phase", [None, "awaiting-decision"])
 def test_explicit_legacy_reprocess_queues_only_selected_session(
     tmp_path, monkeypatch, phase
 ):
     import threading
 
+    from scarecrow.capture_executor import legacy_reprocessing
     from scarecrow.pipeline import PostSessionResult
 
     owner, runtime, directory, _raw, digest = explicit_legacy_fixture(
@@ -370,6 +422,14 @@ def test_explicit_legacy_reprocess_queues_only_selected_session(
     )
     entered, release = threading.Event(), threading.Event()
     seen = []
+    audio_layout_calls = []
+    original_audio_layout = legacy_reprocessing.legacy_audio_layout
+
+    def track_audio_layout(path):
+        audio_layout_calls.append(path)
+        return original_audio_layout(path)
+
+    monkeypatch.setattr(legacy_reprocessing, "legacy_audio_layout", track_audio_layout)
 
     def pipeline(session, **kwargs):
         seen.append((session.session_dir, kwargs))
@@ -385,6 +445,7 @@ def test_explicit_legacy_reprocess_queues_only_selected_session(
     try:
         response = explicit_reprocess(runtime, directory, digest)
         assert response.ok, response
+        assert audio_layout_calls == [directory]
         assert entered.wait(5)
         assert owner.session.session_dir == directory
         marker = json.loads((directory / ".active").read_bytes())
@@ -530,7 +591,6 @@ def test_explicit_legacy_reprocess_thread_start_failure_restores_original(
             assert owner.session.session_dir == directory
             assert owner.post_processing_pending
             assert (directory / ".active").read_bytes() != raw
-            assert (directory / ".native-pipeline.json").exists()
             if race == "marker":
                 assert (
                     json.loads((directory / ".active").read_bytes())[
@@ -538,6 +598,9 @@ def test_explicit_legacy_reprocess_thread_start_failure_restores_original(
                     ]
                     is True
                 )
+                assert not (directory / ".native-pipeline.json").exists()
+            else:
+                assert (directory / ".native-pipeline.json").exists()
         else:
             assert runtime.state is RuntimeState.IDLE
             assert owner.session is None and owner._pipeline_thread is None
@@ -600,8 +663,7 @@ def test_explicit_legacy_reprocess_runs_actual_qualified_pipeline(
         for name in ["audio.wav", "transcript.jsonl", "summary.md"]
     }
     owner._summary_pdf_adapter = fake_pdf
-    # Only external inference is replaced; admission, pipeline order, version
-    # persistence, real native decisions and marker release execute unchanged.
+    # Only inference is synthetic; admission, decisions, and marker release stay real.
     monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *_a, **_k: False)
     seen_decisions = []
     try:

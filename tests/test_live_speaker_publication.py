@@ -277,3 +277,45 @@ def test_oversized_publication_is_skipped_and_later_edits_still_work(tmp_path, c
     assert "exceed" in caplog.text
     assert store.load_document(SESSION).revision == revision
     _human_override(store, "line_1301", "Later Fix", "post-publish")
+
+
+def test_provisional_named_or_assigned_evidence_is_not_published(tmp_path):
+    store, session = _seed(tmp_path)
+    ops = [
+        _op(
+            "d",
+            op="detect",
+            entry_id="line_100",
+            speaker_id="ls:9",
+            confidence=0.55,
+            provisional=True,
+            name="Not confirmed",
+        ),
+        _op("a", op="assign", entry_id="line_500", speaker_id="ls:9", scope="turn"),
+    ]
+    (session / JOURNAL_FILENAME).write_text(
+        "".join(json.dumps(op) + "\n" for op in ops)
+    )
+    assert rva.publish_live_speakers(store, SESSION, session_dir=session) is None
+    assert store.load_document(SESSION).revision == 0
+
+
+def test_publication_uses_same_chronological_undo_authority():
+    from types import SimpleNamespace
+
+    entries = [SimpleNamespace(entry_id="a", source="mic", entry_type="transcript")]
+    detected = _op(
+        "d",
+        op="detect",
+        entry_id="a",
+        speaker_id="ls:1",
+        confidence=1,
+        name="Library Leo",
+    )
+    assigned = _op("a", op="assign", entry_id="a", speaker_id="ls:1", scope="turn")
+    forward = _op("bad", op="undo", target_op_id="a")
+    undo = _op("u", op="undo", target_op_id="a")
+    restore = _op("r", op="undo", target_op_id="u")
+    for ops in ([detected, forward, assigned], [detected, assigned, undo, restore]):
+        names, _ = rva._live_publication_names(ops, entries)
+        assert names == {"a": "Library Leo"}

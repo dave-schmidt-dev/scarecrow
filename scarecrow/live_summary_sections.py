@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -21,35 +20,71 @@ _EMPTY_SECTIONS: dict[str, object] = {
 _STYLE = (
     "Critical points only: decisions, commitments and action items with their "
     "owner, open questions, and key facts. Skip greetings, logistics, small talk "
-    "and play-by-play. One short sentence per item. Keep speaker markers such as "
-    "[S:ls:3] exactly as written; never invent speaker names."
+    "and play-by-play. Exclude commentary, minor examples, rhetorical points, and "
+    "repeated or paraphrased facts already represented. Include only material "
+    "key facts, decisions, commitments/actions, and unresolved questions. All-empty "
+    "output is valid when nothing material is new. Do not drop commitments or "
+    "questions to limit the count. Use the supplied speaker ID/name map only. "
+    "When transcript evidence supports a speaker, prefix the item with that "
+    "speaker's exact [S:id] marker so the app can render the current name. "
+    "Never guess a speaker or write an inferred name; omit attribution when "
+    "the evidence is unclear."
 )
 PASS_A_SYSTEM = (
     "You maintain a running summary of a live meeting. You get the current summary "
-    "(read-only) and only the new transcript lines. Return ONLY a JSON object with "
+    "(read-only), active CONTEXT notes, and only the new transcript lines. CONTEXT "
+    "is background for interpreting the transcript; never summarize a note or say "
+    "that a note establishes context. Return ONLY a JSON object with "
     "keys overview_add (string: empty unless the topic shifted, at most one "
     "sentence), key_points, decisions, action_items and open_questions (lists of "
     "strings holding only NEW items not already in the summary; empty lists when "
-    "nothing new). " + _STYLE
-)
-PASS_A_REWRITE_SYSTEM = (
-    "You summarize a live meeting transcript whose lines start with [m:ss]. Return "
-    "ONLY a JSON object with keys overview (string), key_points, decisions, "
-    "action_items and open_questions (lists of strings). Start every list item "
-    "with the [m:ss] of the earliest line it comes from. " + _STYLE
+    "nothing new). Never rewrite or remove existing items. Return plain item text "
+    "without Markdown bullets or timestamp prefixes; the runtime owns stamps. "
+    "Each list has at most 3 items, each at most 240 characters; overview_add is "
+    "at most 240 characters. Never put a supplied speaker name in summary text; "
+    "use the exact [S:id] marker for supported speaker attribution. " + _STYLE
 )
 PASS_B_SYSTEM = (
-    "You fold operator notes and tasks into a running meeting summary. You get the "
-    "transcript-only summary, whose items start with [m:ss], and the current "
-    "annotations. Return ONLY a JSON object with keys overview, key_points, "
-    "decisions, action_items and open_questions (lists of strings), keeping each "
-    "item's [m:ss] prefix. " + _STYLE
+    "You fold operator notes and tasks into a running meeting summary. Return ONLY "
+    "JSON with overview, key_points, decisions, action_items, open_questions. "
+    "Each list contains at most 3 short strings (240 characters each). Describe "
+    "only this note's contribution. Do not rewrite, repeat or remove transcript "
+    "items or other notes. TASK means an action item; CONTEXT is background. "
+    "All-empty output is valid. Keep [S:id] markers unchanged. "
+    "No timestamps or bullets."
 )
-
-PASS_B_TEMPLATE = (
-    "Transcript-only summary:\n{state}\n\n"
-    "Current annotations:\n{annotations}\n\n"
-    "Return the annotation-aware JSON summary."
+CONTEXT_REBASE_SYSTEM = (
+    "Rewrite one bounded overview segment from the accumulated summary. The user "
+    "request supplies exactly one segment, not the entire overview, plus at most "
+    "one disjoint group of existing stable-ID items. Apply all supplied CONTEXT "
+    "notes using the provided summary and evidence; do not require the entire raw "
+    "transcript in one request. For any chunk containing an overview segment, "
+    "return ONLY JSON with overview, overview_speaker_ids, and rewrites. Overview "
+    "is a complete replacement for this segment, not an appended note or "
+    "meta-commentary. When CONTEXT meaningfully clarifies the conversation type "
+    "or participant roles, reflect that framing directly in this segment; do not "
+    "leave it unchanged or describe the note. Preserve every fact represented "
+    "in this segment. "
+    "Rewrite every target item only when its meaning or supported attribution "
+    "changes; preserve its section and all "
+    "unreturned history. Select speaker IDs only when supplied evidence supports "
+    "that attribution. Existing leading speaker markers have already been "
+    "separated into speaker_ids; do not copy markers or write names in overview "
+    "or item text. Return known IDs in the matching ID fields so the app can "
+    "render current names. Unknown or ambiguous speakers use no ID. Never "
+    "invent identities. "
+    "Keep every field within the supplied schema limits."
+)
+CONTEXT_REBASE_CONTINUATION_SYSTEM = (
+    "Continue the active bounded context rebase. Apply the same current CONTEXT "
+    "notes and exact speaker ID/name map to this disjoint group of existing "
+    "stable-ID items. Overview segments are processed separately; this item-only "
+    "request contains no overview. Return "
+    "ONLY JSON with rewrites for the supplied target items; do not return or "
+    "change the overview. Rewrite each target only when meaning or supported "
+    "attribution changes. Preserve section and all unreturned history. Use only "
+    "speaker IDs supported by the supplied evidence; never invent identities or "
+    "write names or markers in item text. Keep fields within the schema limits."
 )
 
 
@@ -77,6 +112,27 @@ def parse_stamp_prefix(text: str) -> tuple[float | None, str]:
     return float(t), rest
 
 
+def clean_item_prefix(text: str) -> tuple[float | None, str]:
+    """Remove repeated leading bullets/stamps, retaining the first valid stamp.
+
+    Speaker placeholders and interior bracketed text are never changed.
+    """
+    text = text.strip()
+    first = None
+    while text:
+        bullet = re.match(r"^(?:[-*•]\s+|\d+[.)]\s+)", text)
+        if bullet:
+            text = text[bullet.end() :].lstrip()
+            continue
+        stamp, rest = parse_stamp_prefix(text)
+        if stamp is None:
+            break
+        if first is None:
+            first = stamp
+        text = rest.lstrip()
+    return first, text
+
+
 def normalize_item(text: str) -> str:
     """Lowercase, collapse whitespace, strip surrounding punctuation for dedupe."""
     text = text.lower()
@@ -86,60 +142,10 @@ def normalize_item(text: str) -> str:
 
 
 def parse_sections(raw: str | None) -> dict[str, object] | None:
-    """Parse the strict live-summary JSON contract, or ``None`` when invalid."""
-    if not isinstance(raw, str):
-        return None
-    text = re.sub(r"^```[A-Za-z]*\s*", "", raw.strip())
-    text = re.sub(r"\s*```$", "", text)
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        return None
-    try:
-        data = json.loads(text[start : end + 1])
-    except (json.JSONDecodeError, ValueError):
-        return None
-    if not isinstance(data, dict) or not isinstance(data.get("overview"), str):
-        return None
-    for key in _LIST_KEYS:
-        value = data.get(key)
-        if not isinstance(value, list) or any(not isinstance(x, str) for x in value):
-            return None
-    return {
-        "overview": data["overview"],
-        **{key: list(data[key]) for key in _LIST_KEYS},
-    }
+    """Validate a bounded single-note output with the independent strict parser."""
+    from scarecrow.live_summary_requests import parse_output
 
-
-def parse_new_items(raw: str | None) -> dict[str, object] | None:
-    """Parse the append-contract JSON, or ``None`` when invalid.
-
-    Accepts the same fence/brace tolerance as :func:`parse_sections`.
-    ``overview_add`` may be missing (defaults to ``""``).
-    """
-    if not isinstance(raw, str):
-        return None
-    text = re.sub(r"^```[A-Za-z]*\s*", "", raw.strip())
-    text = re.sub(r"\s*```$", "", text)
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        return None
-    try:
-        data = json.loads(text[start : end + 1])
-    except (json.JSONDecodeError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    overview_add = data.get("overview_add", "")
-    if not isinstance(overview_add, str):
-        return None
-    for key in _LIST_KEYS:
-        value = data.get(key, [])
-        if not isinstance(value, list) or any(not isinstance(x, str) for x in value):
-            return None
-    return {
-        "overview_add": overview_add,
-        **{key: list(data.get(key, [])) for key in _LIST_KEYS},
-    }
+    return parse_output(raw, annotation=True)
 
 
 def _item_text(item: object) -> str:
@@ -197,7 +203,7 @@ def stamp_sections(
         items: list[dict[str, object]] = []
         raw_items = parsed.get(key, [])
         for raw in raw_items if isinstance(raw_items, list) else []:
-            t, rest = parse_stamp_prefix(str(raw).strip())
+            t, rest = clean_item_prefix(str(raw))
             text = rest.strip()
             if not text:
                 continue
@@ -227,7 +233,7 @@ def append_new_items(
         fresh: list[dict[str, object]] = []
         raw_items = new.get(key, [])
         for raw in raw_items if isinstance(raw_items, list) else []:
-            text = parse_stamp_prefix(str(raw).strip())[1].strip()
+            text = clean_item_prefix(str(raw))[1].strip()
             norm = normalize_item(text)
             if not norm or norm in seen:
                 continue
@@ -243,26 +249,6 @@ def append_new_items(
     else:
         base["overview"] = overview
     return base, added
-
-
-def merge_added(
-    display: Mapping[str, object], added: Mapping[str, object]
-) -> dict[str, object]:
-    """Apply items appended to the stored state to a pass B display too."""
-    result = dict(display)
-    for key in _LIST_KEYS:
-        current = list(result.get(key, []) or [])
-        seen = {normalize_item(_item_text(item)) for item in current}
-        extra = added.get(key, [])
-        for item in extra if isinstance(extra, list) else []:
-            if normalize_item(_item_text(item)) not in seen:
-                current.append(item)
-        result[key] = current
-    addition = str(added.get("overview_add", ""))
-    overview = str(result.get("overview", ""))
-    if addition and normalize_item(addition) not in normalize_item(overview):
-        result["overview"] = f"{overview} {addition}".strip()
-    return result
 
 
 def _replace_placeholders(
@@ -307,6 +293,19 @@ def _substitute_names(
     return result
 
 
+def speaker_name_map(
+    names: Mapping[str, str], canonical: Callable[[str], str]
+) -> dict[str, str]:
+    """Return only current fold labels keyed by their canonical speaker IDs."""
+    result: dict[str, str] = {}
+    for speaker_id, raw_name in names.items():
+        name = str(raw_name).strip()
+        if not name or name.casefold() in {"unknown", "unidentified"}:
+            continue
+        result[canonical(str(speaker_id))] = name
+    return result
+
+
 @dataclass(frozen=True, slots=True)
 class _Line:
     """One transcript line already anchored to its document entry id."""
@@ -321,62 +320,47 @@ def _build_pass_a_prompt(
     state: Mapping[str, object] | None,
     lines: Sequence[_Line],
     speaker_ids: Mapping[str, str],
-    *,
-    rewrite: bool = False,
+    speaker_names: Mapping[str, str] | None = None,
+    context_notes: Sequence[Mapping[str, str]] = (),
 ) -> str:
-    """Build the pass A prompt.
-
-    *rewrite=True* sends the full stamped transcript (``PASS_A_REWRITE_SYSTEM``
-    shape).  *rewrite=False* (default) sends only the new lines plus a
-    read-only view of the current summary (``PASS_A_SYSTEM`` shape).
-    """
+    """Include bounded history, current labels/context, and only new lines."""
     transcript = "\n".join(
         f"[{format_stamp(line.elapsed)}] "
         f"[S:{speaker_ids.get(line.entry_id, 'unknown')}] {line.text}"
         for line in lines
     )
-    if rewrite:
-        return f"Transcript lines:\n{transcript}\n\nReturn the full JSON summary."
     summary_text = _render_stored_summary(state) if state else "(empty)"
+    names = dict(speaker_names or {})
+    contexts = list(context_notes)
     return (
         f"Current summary (read-only):\n{summary_text}\n\n"
+        "Current speaker ID/name map (operator-provided labels only):\n"
+        f"{names}\n\n"
+        "Active CONTEXT notes (background only; do not summarize as note content):\n"
+        f"{contexts}\n\n"
         f"New transcript lines:\n{transcript}\n\n"
         "Return only NEW items as JSON."
     )
 
 
-def _build_pass_b_prompt(
-    state: Mapping[str, object], annotations: Sequence[Mapping[str, object]]
-) -> str:
-    """Annotation-aware prompt from stored pass A state and annotations."""
-    summary_text = _render_stored_summary(state)
-    return PASS_B_TEMPLATE.format(
-        state=summary_text,
-        annotations=json.dumps(list(annotations), ensure_ascii=False),
-    )
-
-
 __all__ = [
-    "PASS_A_REWRITE_SYSTEM",
+    "CONTEXT_REBASE_SYSTEM",
     "PASS_A_SYSTEM",
     "PASS_B_SYSTEM",
-    "PASS_B_TEMPLATE",
     "_EMPTY_SECTIONS",
     "_LIST_KEYS",
     "_PLACEHOLDER",
     "_Line",
     "_build_pass_a_prompt",
-    "_build_pass_b_prompt",
     "_item_text",
     "_render_stored_summary",
     "_replace_placeholders",
     "_substitute_names",
     "append_new_items",
     "format_stamp",
-    "merge_added",
     "normalize_item",
-    "parse_new_items",
     "parse_sections",
     "parse_stamp_prefix",
+    "speaker_name_map",
     "stamp_sections",
 ]

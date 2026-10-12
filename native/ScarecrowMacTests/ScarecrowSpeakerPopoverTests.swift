@@ -100,7 +100,8 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
 
         let viewModel = ScarecrowSpeakerPopoverViewModel(
             turn: turn,
-            otherSpeakers: [],
+            otherSpeakers: [ScarecrowLiveSpeaker(id: "ls:1", name: "Speaker 1", isHuman: false,
+                                                 colorIndex: 0, isDefault: true)],
             lastHumanOpID: nil,
             newSpeakerID: "ls:2",
             onOp: { receivedOps.append($0) },
@@ -298,26 +299,131 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
             id: "line_1", elapsed: 1.0, source: source, text: "Hi", speakerID: speakerID, speakerName: name)
     }
 
-    /// A turn shown before the first snapshot still renames, through the runtime's per-source default id.
-    func testRenameWithoutJournalIDLabelsPerSourceDefault() async {
+    /// Defaults and unconfirmed candidates cannot change an identity globally, but remain correctable per entry.
+    func testUnconfirmedTurnsOnlyAllowPerTurnAssignment() async {
+        let known = ScarecrowLiveSpeaker(id: "ls:2", name: "Matt", isHuman: true, colorIndex: 1)
+        let provisional = ScarecrowLiveSpeaker(id: "ls:1", name: "Speaker 1", isHuman: false,
+                                               colorIndex: 0, isDefault: true, isProvisional: true)
         var sent: [ScarecrowLiveSpeakerOp] = []
-        var dismissed = false
         let viewModel = ScarecrowSpeakerPopoverViewModel(
-            turn: turn(speakerID: nil, source: "sys"),
+            turn: turn(speakerID: "ls:1", source: "mic", name: "Speaker 1"),
+            otherSpeakers: [provisional, known],
             onOp: { sent.append($0) },
-            onDismiss: { dismissed = true })
-        viewModel.nameText = "  Alice  "
+            onDismiss: {})
+        XCTAssertFalse(viewModel.canRenameSpeakerGlobally)
+        XCTAssertFalse(viewModel.canMergeSpeakerGlobally)
+        XCTAssertTrue(viewModel.mergeTargets.isEmpty)
+        XCTAssertEqual(viewModel.assignableSpeakers.map(\.id), ["ls:2"])
+        viewModel.nameText = "AP"
         await viewModel.saveRename()
+        await viewModel.merge(into: "ls:2")
+        XCTAssertTrue(sent.isEmpty, "Provisional identities must not be renamed or merged globally")
+        await viewModel.assignTurn(to: "ls:2")
+        guard case let .assign(entryID, speakerID, scope, _, _) = sent.first else {
+            return XCTFail("Expected a per-turn assignment")
+        }
+        XCTAssertEqual(entryID, "line_1")
+        XCTAssertEqual(speakerID, "ls:2")
+        XCTAssertEqual(scope, .turn)
 
-        XCTAssertEqual(sent.count, 1)
-        guard case let .label(speakerID, name, _, _) = sent.first else { return XCTFail("Expected .label") }
-        XCTAssertEqual(speakerID, "ls:sys")
-        XCTAssertEqual(name, "Alice")
-        XCTAssertTrue(dismissed)
+        let unknown = ScarecrowSpeakerPopoverViewModel(
+            turn: turn(speakerID: "unidentified:line_1", source: "sys", name: "Unidentified"),
+            otherSpeakers: [known], onOp: { sent.append($0) })
+        XCTAssertFalse(unknown.canRenameSpeakerGlobally)
+        XCTAssertFalse(unknown.canMergeSpeakerGlobally)
+        unknown.nameText = "AP"
+        await unknown.saveRename()
+        await unknown.assignTurn(to: "ls:2")
+        guard case let .assign(unknownEntry, unknownTarget, unknownScope, _, _) = sent.last else {
+            return XCTFail("Unknown turns must still support per-turn assignment")
+        }
+        XCTAssertEqual(unknownEntry, "line_1")
+        XCTAssertEqual(unknownTarget, "ls:2")
+        XCTAssertEqual(unknownScope, .turn)
 
-        // Transcript entries without a source are `mic` in the runtime.
+        // A pending candidate remains selectable as an explicit per-entry correction target.
+        let pendingTarget = ScarecrowLiveSpeaker(id: "ls:3", name: "Speaker 3", isHuman: false,
+                                                  colorIndex: 2, isDefault: true, isProvisional: true)
+        let unassigned = ScarecrowSpeakerPopoverViewModel(
+            turn: turn(speakerID: nil, source: "sys"), otherSpeakers: [pendingTarget])
+        XCTAssertFalse(unassigned.canRenameSpeakerGlobally)
+        XCTAssertFalse(unassigned.canMergeSpeakerGlobally)
+        XCTAssertEqual(unassigned.assignableSpeakers.map(\.id), ["ls:3"])
         XCTAssertEqual(ScarecrowSpeakerPopoverViewModel(turn: turn(speakerID: nil, source: nil)).speakerID, "ls:mic")
         XCTAssertEqual(ScarecrowSpeakerPopoverViewModel(turn: turn(speakerID: "ls:3", source: "mic")).speakerID, "ls:3")
+    }
+
+    func testKnownSourceDefaultsCanBeRenamedGlobally() async {
+        let defaults = [
+            ScarecrowLiveSpeaker(id: "ls:mic", name: "Speaker 1", isHuman: false,
+                                 colorIndex: 0, isDefault: true),
+            ScarecrowLiveSpeaker(id: "ls:sys", name: "Speaker 2", isHuman: false,
+                                 colorIndex: 1, isDefault: true),
+        ]
+        for source in defaults {
+            var sent: [ScarecrowLiveSpeakerOp] = []
+            let viewModel = ScarecrowSpeakerPopoverViewModel(
+                turn: ScarecrowSpeakerTurn(id: "entry-\(source.id)", elapsed: 1, source: nil,
+                                           text: "Hello", speakerID: source.id, speakerName: source.name),
+                otherSpeakers: [source], onOp: { sent.append($0) })
+            XCTAssertTrue(viewModel.canRenameSpeakerGlobally, source.id)
+            XCTAssertFalse(viewModel.canMergeSpeakerGlobally, source.id)
+            viewModel.nameText = "AP"
+            await viewModel.saveRename()
+            XCTAssertEqual(sent, [.label(speakerID: source.id, name: "AP")])
+        }
+    }
+
+    func testKnownSourceDefaultCannotMergeButKeepsPerTurnCorrection() async {
+        let source = ScarecrowLiveSpeaker(id: "ls:mic", name: "Speaker 1", isHuman: false,
+                                          colorIndex: 0, isDefault: true)
+        let confirmedTarget = ScarecrowLiveSpeaker(id: "ls:2", name: "Matt", isHuman: true, colorIndex: 1)
+        var sent: [ScarecrowLiveSpeakerOp] = []
+        let viewModel = ScarecrowSpeakerPopoverViewModel(
+            turn: ScarecrowSpeakerTurn(id: "entry-mic", elapsed: 1, source: "mic", text: "Hello",
+                                       speakerID: source.id, speakerName: source.name),
+            otherSpeakers: [source, confirmedTarget], onOp: { sent.append($0) })
+        XCTAssertTrue(viewModel.canRenameSpeakerGlobally)
+        XCTAssertFalse(viewModel.canMergeSpeakerGlobally)
+        XCTAssertTrue(viewModel.mergeTargets.isEmpty)
+        XCTAssertEqual(viewModel.assignableSpeakers.map(\.id), ["ls:2"])
+        await viewModel.merge(into: "ls:2")
+        XCTAssertTrue(sent.isEmpty, "Source defaults cannot be merged globally")
+        await viewModel.assignTurn(to: "ls:2")
+        XCTAssertEqual(sent, [.assign(entryID: "entry-mic", speakerID: "ls:2", scope: .turn)])
+    }
+
+    func testDefaultSourceWithoutRosterCannotBeRenamed() async {
+        var sent: [ScarecrowLiveSpeakerOp] = []
+        let viewModel = ScarecrowSpeakerPopoverViewModel(
+            turn: ScarecrowSpeakerTurn(id: "entry-mic", elapsed: 1, source: "mic", text: "Hello",
+                                       speakerID: "ls:mic", speakerName: "Speaker 1"),
+            onOp: { sent.append($0) })
+        XCTAssertFalse(viewModel.canRenameSpeakerGlobally)
+        XCTAssertFalse(viewModel.canMergeSpeakerGlobally)
+        viewModel.nameText = "AP"
+        await viewModel.saveRename()
+        XCTAssertTrue(sent.isEmpty, "The source default must be present in the current roster")
+    }
+
+    func testPromotedNumberedCandidateCanBeRenamedAndMergedGlobally() async {
+        let promoted = ScarecrowLiveSpeaker(id: "ls:1", name: "Speaker 1", isHuman: false,
+                                            colorIndex: 0, isDefault: true, isProvisional: false)
+        let other = ScarecrowLiveSpeaker(id: "ls:2", name: "Matt", isHuman: true, colorIndex: 1)
+        var sent: [ScarecrowLiveSpeakerOp] = []
+        let viewModel = ScarecrowSpeakerPopoverViewModel(
+            turn: turn(speakerID: "ls:1", source: "mic"), otherSpeakers: [promoted, other],
+            onOp: { sent.append($0) })
+        XCTAssertTrue(viewModel.canRenameSpeakerGlobally)
+        XCTAssertTrue(viewModel.canMergeSpeakerGlobally)
+        XCTAssertEqual(viewModel.mergeTargets.map(\.id), ["ls:2"])
+        viewModel.nameText = "AP"
+        await viewModel.saveRename()
+        await viewModel.merge(into: "ls:2")
+        XCTAssertEqual(sent.count, 2)
+        guard case .label = sent[0], case .merge = sent[1] else {
+            return XCTFail("Promoted voice should retain global rename and merge actions")
+        }
     }
 
     /// A rejected op keeps the popover open with the error inline; a retry that succeeds dismisses.
@@ -328,7 +434,9 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
         bridge.documentResponseError = "unexpected field for op 'label'"
         var dismissed = false
         let viewModel = ScarecrowSpeakerPopoverViewModel(
-            turn: turn(speakerID: nil, source: "mic"),
+            turn: turn(speakerID: "ls:1", source: "mic"),
+            otherSpeakers: [ScarecrowLiveSpeaker(id: "ls:1", name: "Speaker 1", isHuman: false,
+                                                 colorIndex: 0, isDefault: true)],
             onOp: { _ = try await model.sendSpeakerOp($0) },
             onDismiss: { dismissed = true })
         viewModel.nameText = "Alice"
@@ -339,13 +447,13 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
         XCTAssertEqual(viewModel.nameText, "Alice")
         XCTAssertFalse(viewModel.isSending)
         XCTAssertEqual(bridge.lastCommandName, "live_speaker_op")
-        XCTAssertEqual(bridge.lastCommandPayload?["speaker_id"] as? String, "ls:mic")
+        XCTAssertEqual(bridge.lastCommandPayload?["speaker_id"] as? String, "ls:1")
 
         bridge.documentResponseError = nil
         bridge.documentResponsePayload = [
             "session_id": "sess_fail",
-            "speakers": [["id": "ls:mic", "name": "Alice", "human": true, "color_index": 0]],
-            "assignments": ["line_1": "ls:mic"], "notices": 0, "op_id": "00000000000000000000000000000007"
+            "speakers": [["id": "ls:1", "name": "Alice", "human": true, "color_index": 0]],
+            "assignments": ["line_1": "ls:1"], "notices": 0, "op_id": "00000000000000000000000000000007"
         ]
         await viewModel.saveRename()
         XCTAssertTrue(dismissed)
@@ -357,6 +465,8 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
         var sent = 0
         let viewModel = ScarecrowSpeakerPopoverViewModel(
             turn: turn(speakerID: "ls:1", source: "mic"),
+            otherSpeakers: [ScarecrowLiveSpeaker(id: "ls:1", name: "Speaker 1", isHuman: false,
+                                                 colorIndex: 0, isDefault: true)],
             onOp: { _ in
                 sent += 1
                 try await Task.sleep(nanoseconds: 50_000_000)
@@ -372,23 +482,46 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
     func testUpdateKeepsTypedNameWhileRefreshingInputs() async {
         var dismissedBy = ""
         let viewModel = ScarecrowSpeakerPopoverViewModel(
-            turn: turn(speakerID: nil, source: "mic"),
+            turn: turn(speakerID: "ls:1", source: "mic"),
+            otherSpeakers: [ScarecrowLiveSpeaker(id: "ls:1", name: "Speaker 1", isHuman: false,
+                                                 colorIndex: 0, isDefault: true)],
             onOp: { _ in }, onDismiss: { dismissedBy = "first" })
         viewModel.nameText = "Ali"
 
-        let other = ScarecrowLiveSpeaker(id: "ls:sys", name: "Speaker 1", isHuman: false, colorIndex: 1)
+        let other = ScarecrowLiveSpeaker(id: "ls:2", name: "Speaker 2", isHuman: false, colorIndex: 1)
         viewModel.update(
-            turn: turn(speakerID: "ls:mic", source: "mic"), otherSpeakers: [other],
+            turn: turn(speakerID: "ls:2", source: "mic"), otherSpeakers: [other],
             lastHumanOpID: "op9", newSpeakerID: "ls:1",
             onOp: { _ in }, onDismiss: { dismissedBy = "second" })
 
         XCTAssertEqual(viewModel.nameText, "Ali")
-        XCTAssertEqual(viewModel.speakerID, "ls:mic")
-        XCTAssertEqual(viewModel.mergeTargets.map(\.id), ["ls:sys"])
+        XCTAssertEqual(viewModel.speakerID, "ls:1")
+        XCTAssertTrue(viewModel.mergeTargets.isEmpty) // Targets are frozen when editing begins.
         XCTAssertTrue(viewModel.canUndo)
         XCTAssertEqual(viewModel.newSpeakerID, "ls:1")
 
         await viewModel.saveRename()
         XCTAssertEqual(dismissedBy, "second")
+    }
+
+    func testWrongSessionAcknowledgementPreservesEditorDraftAndUndo() async {
+        let bridge = PopoverTestFakeBridge()
+        let model = makeModel(bridge: bridge)
+        model.annotationSessionID = "current"
+        model.lastHumanOpID = "previous-good-op"
+        bridge.documentResponsePayload = ["session_id": "previous", "speakers": [],
+            "assignments": [:] as [String: String], "op_id": "late-op"]
+        var dismissed = false
+        let editor = ScarecrowSpeakerPopoverViewModel(turn: turn(speakerID: "ls:1", source: "mic"),
+            otherSpeakers: [ScarecrowLiveSpeaker(id: "ls:1", name: "Speaker 1", isHuman: false,
+                                                 colorIndex: 0, isDefault: true)],
+            onOp: { _ = try await model.sendSpeakerOp($0) }, onDismiss: { dismissed = true })
+        editor.nameText = "Draft"
+        await editor.saveRename()
+        XCTAssertFalse(dismissed)
+        XCTAssertEqual(editor.nameText, "Draft")
+        XCTAssertNotNil(editor.errorText)
+        XCTAssertEqual(model.lastHumanOpID, "previous-good-op")
+        XCTAssertNil(model.liveSpeakers)
     }
 }

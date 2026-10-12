@@ -138,10 +138,23 @@ def test_targeted_failure_preserves_parent_and_selected_good(tmp_path, output):
     assert store.snapshot_for_job("synthetic", 0).selected_summary_version_id is None
 
 
-def test_targeted_unqualified_call_has_zero_io_and_rejects_round_mismatch(tmp_path):
+def test_targeted_unqualified_call_has_zero_io_and_rejects_round_mismatch(
+    tmp_path, monkeypatch
+):
     store, session, job = synthetic(tmp_path)
     original = (session / "summary.md").read_bytes()
-    assert apply_targeted_edits(session, ["change"]) is None
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("unqualified targeted edit entered a generation path")
+
+    monkeypatch.setattr("scarecrow.legacy_summary.pipeline.run_legacy_edit", forbidden)
+    monkeypatch.setattr(
+        "scarecrow.summarizer.targeted_edits.generate_summary_version", forbidden
+    )
+    assert not (session / "legacy_derivatives").exists()
+    assert apply_targeted_edits(session, ["change"], store=store) is None
+    assert not (session / "legacy_derivatives").exists()
+    assert (session / "summary.md").read_bytes() == original
     admission = admit_targeted_edit(
         store,
         "synthetic",

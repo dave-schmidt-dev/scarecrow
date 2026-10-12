@@ -258,13 +258,23 @@ def test_mac_decision_card_renders_markdown_prompt_and_tasks() -> None:
     assert 'Text("• \\(task)")' not in card
 
 
-def test_mac_transcript_is_a_four_column_time_aligned_table() -> None:
-    """Capture transcript renders speaker turns without column header."""
+def test_mac_transcript_preserves_time_and_original_entries_in_speaker_blocks() -> None:
+    """Consecutive turns render paragraphs with time and stable edit ownership."""
     mac = mac_source()
     transcript_start = mac.index("    var transcript: some View {")
     transcript_end = mac.index("    private func scrollTranscriptToLatest")
     transcript = mac[transcript_start:transcript_end]
-    assert "ScarecrowSpeakerTurnRow(\n" in transcript
+    assert "case .block(let block):" in transcript
+    assert "ScarecrowSpeakerBlockRow(" in transcript
+    assert "block: block" in transcript
+    assert "onEditSpeaker: presentSpeakerEditor" in transcript
+    assert (
+        "captureTimelineItems(turns: turns, annotations: model.savedAnnotations)"
+        in transcript
+    )
+    assert "Text(ScarecrowLiveSummary.formatElapsed(block.first.elapsed ?? 0))" in mac
+    assert "ForEach(block.turns) { turn in" in mac
+    assert "ScarecrowSpeakerTurnRow(" in mac
     assert 'Text("MIC")' not in transcript
     assert 'Text("SYSTEM")' not in transcript
     assert 'Text("SYS AUDIO")' not in transcript

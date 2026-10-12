@@ -59,42 +59,42 @@ public enum ScarecrowDesign: Sendable {
     public enum Colors: Sendable {
         // Dark is the native product default. Keep these semantic names in one
         // module so iOS and macOS cannot drift into separate palettes.
-        public static let backgroundHex = "#1a1511"
-        public static let surfaceHex = "#221c16"
+        public static let backgroundHex = "#17191c"
+        public static let surfaceHex = "#232529"
         public static let cardHex = surfaceHex
-        public static let primaryTextHex = "#f5ede0"
-        public static let secondaryTextHex = "#b5ada3"
-        public static let mutedTextHex = "#8a837b"
-        public static let borderHex = "#34302b"
+        public static let primaryTextHex = "#e9e7e2"
+        public static let secondaryTextHex = "#a7a6a2"
+        public static let mutedTextHex = "#919398"
+        public static let borderHex = "#36393e"
         public static let accentHex = "#daa520"
         public static let accentStrongHex = "#e8c84a"
         public static let accentInkHex = "#100d0a"
-        public static let recordingHex = "#d46a53"
+        public static let recordingHex = "#db7059"
         public static let successHex = "#8cb055"
         public static let warningHex = "#da9236"
         public static let errorHex = "#e08872"
         public static let infoHex = "#5b94bf"
-        public static let disabledForegroundHex = "#6b655e"
-        public static let disabledBackgroundHex = "#2c241c"
+        public static let disabledForegroundHex = "#777a80"
+        public static let disabledBackgroundHex = "#2b2d32"
         public static let textHex = primaryTextHex
 
-        public static let backgroundRGB = (r: 0x1a / 255.0, g: 0x15 / 255.0, b: 0x11 / 255.0)
-        public static let surfaceRGB = (r: 0x22 / 255.0, g: 0x1c / 255.0, b: 0x16 / 255.0)
+        public static let backgroundRGB = (r: 0x17 / 255.0, g: 0x19 / 255.0, b: 0x1c / 255.0)
+        public static let surfaceRGB = (r: 0x23 / 255.0, g: 0x25 / 255.0, b: 0x29 / 255.0)
         public static let cardRGB = surfaceRGB
-        public static let primaryTextRGB = (r: 0xf5 / 255.0, g: 0xed / 255.0, b: 0xe0 / 255.0)
-        public static let secondaryTextRGB = (r: 0xb5 / 255.0, g: 0xad / 255.0, b: 0xa3 / 255.0)
-        public static let mutedTextRGB = (r: 0x8a / 255.0, g: 0x83 / 255.0, b: 0x7b / 255.0)
-        public static let borderRGB = (r: 0x34 / 255.0, g: 0x30 / 255.0, b: 0x2b / 255.0)
+        public static let primaryTextRGB = (r: 0xe9 / 255.0, g: 0xe7 / 255.0, b: 0xe2 / 255.0)
+        public static let secondaryTextRGB = (r: 0xa7 / 255.0, g: 0xa6 / 255.0, b: 0xa2 / 255.0)
+        public static let mutedTextRGB = (r: 0x91 / 255.0, g: 0x93 / 255.0, b: 0x98 / 255.0)
+        public static let borderRGB = (r: 0x36 / 255.0, g: 0x39 / 255.0, b: 0x3e / 255.0)
         public static let accentRGB = (r: 0xda / 255.0, g: 0xa5 / 255.0, b: 0x20 / 255.0)
         public static let accentStrongRGB = (r: 0xe8 / 255.0, g: 0xc8 / 255.0, b: 0x4a / 255.0)
         public static let accentInkRGB = (r: 0x10 / 255.0, g: 0x0d / 255.0, b: 0x0a / 255.0)
-        public static let recordingRGB = (r: 0xd4 / 255.0, g: 0x6a / 255.0, b: 0x53 / 255.0)
+        public static let recordingRGB = (r: 0xdb / 255.0, g: 0x70 / 255.0, b: 0x59 / 255.0)
         public static let successRGB = (r: 0x8c / 255.0, g: 0xb0 / 255.0, b: 0x55 / 255.0)
         public static let warningRGB = (r: 0xda / 255.0, g: 0x92 / 255.0, b: 0x36 / 255.0)
         public static let errorRGB = (r: 0xe0 / 255.0, g: 0x88 / 255.0, b: 0x72 / 255.0)
         public static let infoRGB = (r: 0x5b / 255.0, g: 0x94 / 255.0, b: 0xbf / 255.0)
-        public static let disabledForegroundRGB = (r: 0x6b / 255.0, g: 0x65 / 255.0, b: 0x5e / 255.0)
-        public static let disabledBackgroundRGB = (r: 0x2c / 255.0, g: 0x24 / 255.0, b: 0x1c / 255.0)
+        public static let disabledForegroundRGB = (r: 0x77 / 255.0, g: 0x7a / 255.0, b: 0x80 / 255.0)
+        public static let disabledBackgroundRGB = (r: 0x2b / 255.0, g: 0x2d / 255.0, b: 0x32 / 255.0)
         public static let textRGB = primaryTextRGB
     }
 
@@ -207,6 +207,14 @@ public enum ScarecrowDesign: Sendable {
 
 #if canImport(SwiftUI)
 public extension Color {
+    /// Stable speaker accents and microphone tint used by transcript labels.
+    static let scarecrowSpeakerPalette = [
+        Color(red: 0.56, green: 0.73, blue: 0.59),
+        Color(red: 0.82, green: 0.55, blue: 0.52),
+        Color(red: 0.71, green: 0.61, blue: 0.80)
+    ]
+    static let scarecrowMicrophone = Color(red: 0.48, green: 0.65, blue: 0.79)
+
     static let scarecrowBackground = Color(
         red: ScarecrowDesign.Colors.backgroundRGB.r,
         green: ScarecrowDesign.Colors.backgroundRGB.g,

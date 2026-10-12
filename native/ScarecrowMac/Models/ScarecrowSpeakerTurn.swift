@@ -6,6 +6,8 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
     public let elapsed: Double?
     public let source: String?
     public let text: String
+    public let formattedText: String?
+    public var displayText: String { formattedText ?? text }
     public let speakerID: String?
     public let speakerName: String
     public let isHumanLabel: Bool
@@ -20,12 +22,14 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
         speakerID: String?,
         speakerName: String,
         isHumanLabel: Bool = false,
-        parentEntryID: String? = nil
+        parentEntryID: String? = nil,
+        formattedText: String? = nil
     ) {
         self.id = id
         self.elapsed = elapsed
         self.source = source
         self.text = text
+        self.formattedText = formattedText
         self.speakerID = speakerID
         self.speakerName = speakerName
         self.isHumanLabel = isHumanLabel
@@ -145,5 +149,51 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
         guard boundaries.allSatisfy({ $0 >= 1 && $0 < words.count }) else { return nil }
         guard zip(boundaries, boundaries.dropFirst()).allSatisfy({ $0.0 < $0.1 }) else { return nil }
         return boundaries
+    }
+}
+
+/// Display-only run. Identity and edit addresses remain anchored to original turns.
+public struct ScarecrowSpeakerBlock: Identifiable, Equatable, Sendable {
+    public let turns: [ScarecrowSpeakerTurn]
+    public var id: String { turns[0].id }
+    public var first: ScarecrowSpeakerTurn { turns[0] }
+    public var text: String {
+        turns.map { $0.displayText.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }.joined(separator: " ")
+    }
+    public init(_ turn: ScarecrowSpeakerTurn) { turns = [turn] }
+    private init(turns: [ScarecrowSpeakerTurn]) { self.turns = turns }
+
+    public func canAppend(_ turn: ScarecrowSpeakerTurn) -> Bool {
+        guard let last = turns.last, last.parentEntryID == nil, turn.parentEntryID == nil else { return false }
+        return turn.continues(last)
+    }
+    public func appending(_ turn: ScarecrowSpeakerTurn) -> Self { Self(turns: turns + [turn]) }
+
+    /// An intervening divider or annotation ends a run even if it has no rendered turn.
+    public static func breaksBefore(in entries: [ScarecrowLiveEntry]) -> Set<String> {
+        var result = Set<String>()
+        var interrupted = false
+        for entry in entries where !entry.isDeleted {
+            if let type = entry.entryType, type != "transcript" {
+                interrupted = true
+            } else {
+                if interrupted { result.insert(entry.entryID) }
+                interrupted = false
+            }
+        }
+        return result
+    }
+
+    public static func group(_ turns: [ScarecrowSpeakerTurn], breaksBefore: Set<String> = []) -> [Self] {
+        var blocks: [Self] = []
+        for turn in turns {
+            if let last = blocks.last, !breaksBefore.contains(turn.id), last.canAppend(turn) {
+                blocks[blocks.count - 1] = last.appending(turn)
+            } else {
+                blocks.append(Self(turn))
+            }
+        }
+        return blocks
     }
 }

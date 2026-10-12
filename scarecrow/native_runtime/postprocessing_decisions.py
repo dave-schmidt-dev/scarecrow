@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
+from pathlib import Path
 
 from scarecrow.capture_executor import (
     RuntimeCommandError,
@@ -98,31 +99,34 @@ class PostprocessingDecisionsMixin:
             raise
 
     def recover_postprocessing(self, session_name: str | None = None) -> bool:
-        """Restore one production-owned protected pipeline after relaunch.
-
-        When `session_name` is given, recover exactly that directory instead
-        of requiring auto-discovery to find exactly one candidate.
-        """
-        recover = getattr(self.capture, "recover_postprocessing", None)
+        """Restore one production-owned protected pipeline after relaunch."""
+        capture = self.capture
+        recover = getattr(capture, "recover_postprocessing", None)
         if not callable(recover):
             return False
+        previous_session = getattr(capture, "session", None)
         outcome = recover(session_name) if session_name is not None else recover()
         if not outcome:
             return False
-        session = getattr(self.capture, "session", None)
+        session = getattr(capture, "session", None)
         session_dir = getattr(session, "session_dir", None)
-        bind = getattr(self.decision_adapter, "bind_session", None)
-        if session_dir is not None and callable(bind):
-            bind(session_dir)
-        with self._lock:
-            self._state = RuntimeState.PROCESSING
-            self._postprocessing_ready = outcome == "resumable"
-        warning = getattr(self.capture, "recovery_warning", None)
-        if warning and warning != getattr(
-            self.capture, "_legacy_recovery_published_message", None
-        ):
+        warning = getattr(capture, "recovery_warning", None)
+        recovered = outcome in {"resumable", "protected"} and (
+            session is not previous_session
+            and session_dir is not None
+            and (session_name is None or Path(session_dir).name == session_name)
+        )
+        if recovered:
+            bind = getattr(self.decision_adapter, "bind_session", None)
+            if callable(bind):
+                bind(session_dir)
+            with self._lock:
+                self._state = RuntimeState.PROCESSING
+                self._postprocessing_ready = outcome == "resumable"
+        published_warning = getattr(capture, "_legacy_recovery_published_message", None)
+        if warning and warning != published_warning:
             self.emit_status(str(warning), warning=True, recovery=True)
-        return True
+        return recovered
 
     def replay_pending_decisions(self, skip_ids: set[str] | None = None) -> int:
         """Emit unresolved durable requests once for this connection."""
@@ -132,11 +136,8 @@ class PostprocessingDecisionsMixin:
             reconnect()
         if not callable(replay):
             return 0
-        requests = [
-            request
-            for request in replay()
-            if request.request_id not in (skip_ids or set())
-        ]
+        skipped = skip_ids or set()
+        requests = [req for req in replay() if req.request_id not in skipped]
         for request in requests:
             self._emit(EventName.DECISION_REQUEST, **request.to_payload())
         return len(requests)

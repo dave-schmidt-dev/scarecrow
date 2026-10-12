@@ -167,7 +167,7 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin):
                     )
                 self.writer_lease.acquire(self.owner_id)
                 self._active_payload = dict(payload)
-                self._capture_component_selection = capture_selection
+                self.freeze_capture_component_selection(capture_selection)
             # Reset after both lifecycle and coordinator admission succeed,
             # before the capture owner opens the new resource graph.
             self._reset_terminal_latches_for_new_session()
@@ -175,8 +175,10 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin):
                 result = self._call_capture("start", payload)
             except Exception:
                 self.writer_lease.release(self.owner_id)
+                self.freeze_capture_component_selection(None)
                 raise
             with self._lock:
+                self.bind_started_capture_selection(capture_selection)
                 self._transition(RuntimeState.RECORDING, result=result)
             self._emit(EventName.LIFECYCLE, action="started")
             return {"result": result} if result is not None else {}

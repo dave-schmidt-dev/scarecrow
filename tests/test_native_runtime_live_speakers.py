@@ -233,7 +233,7 @@ def test_valid_op_emits_exactly_one_live_speakers_event(tmp_path: Path) -> None:
         cmd_label = RuntimeCommand(
             name=CommandName.LIVE_SPEAKER_OP,
             request_id="req_label",
-            payload={"op": "label", "speaker_id": "ls:1", "name": "Alice"},
+            payload={"op": "label", "speaker_id": "ls:mic", "name": "Alice"},
         )
         resp = coordinator.dispatch(cmd_label)
         assert resp.ok is True
@@ -245,7 +245,7 @@ def test_valid_op_emits_exactly_one_live_speakers_event(tmp_path: Path) -> None:
         event = events[0]
         assert event.payload["session_id"] == str(session_dir)
         speakers = {s["id"]: s["name"] for s in event.payload["speakers"]}
-        assert speakers.get("ls:1") == "Alice"
+        assert speakers.get("ls:mic") == "Alice"
 
         # Journal file in session_dir should contain the op
         journal_file = session_dir / "speaker_ops.jsonl"
@@ -269,14 +269,22 @@ def test_sequential_fixture_ops_dispatch_successfully(tmp_path: Path) -> None:
     session_dir, coordinator = _setup_live_session(tmp_path, entry_count=3)
     try:
         coordinator.drain_events()
+        actual_ids = {}
         for idx, op_payload in enumerate(fixture_ops):
+            operation = dict(op_payload)
+            if operation["op"] == "assign":
+                operation.pop("speaker_id")
+                operation["create_new"] = True
+            if operation["op"] == "undo":
+                operation["target_op_id"] = actual_ids[operation["target_op_id"]]
             cmd = RuntimeCommand(
                 name=CommandName.LIVE_SPEAKER_OP,
                 request_id=f"req_fixture_{idx}",
-                payload=dict(op_payload),
+                payload=operation,
             )
             resp = coordinator.dispatch(cmd)
-            assert resp.ok is True
+            assert resp.ok is True, resp.error
+            actual_ids[op_payload["op_id"]] = resp.payload["op_id"]
             events = [
                 e
                 for e in coordinator.drain_events()
@@ -284,5 +292,60 @@ def test_sequential_fixture_ops_dispatch_successfully(tmp_path: Path) -> None:
             ]
             assert len(events) == 1
             assert events[0].payload["session_id"] == str(session_dir)
+    finally:
+        coordinator.shutdown()
+
+
+def test_unreadable_or_missing_transcript_returns_typed_error_without_journaling(
+    tmp_path,
+):
+    session, coordinator = _setup_live_session(tmp_path, entry_count=1)
+    try:
+        source = session / "transcript.jsonl"
+        for content in ["malformed", None]:
+            if content is None:
+                source.unlink()
+            else:
+                source.write_text(content)
+            response = coordinator.dispatch(
+                RuntimeCommand(
+                    name=CommandName.LIVE_SPEAKER_OP,
+                    request_id="invalid-source",
+                    payload={
+                        "op": "assign",
+                        "entry_id": "line_0",
+                        "scope": "turn",
+                        "create_new": True,
+                    },
+                )
+            )
+            assert not response.ok
+            assert response.error_code == RuntimeErrorCode.UNAVAILABLE
+            assert "transcript source could not be validated" in response.error
+            assert not (session / "speaker_ops.jsonl").read_text()
+    finally:
+        coordinator.shutdown()
+
+
+def test_source_capacity_admission_returns_typed_unavailable(tmp_path, monkeypatch):
+    from scarecrow import recording_document
+
+    session, coordinator = _setup_live_session(tmp_path, entry_count=1)
+    monkeypatch.setattr(recording_document, "MAX_DOCUMENT_BYTES", 16)
+    try:
+        response = coordinator.dispatch(
+            RuntimeCommand(
+                name=CommandName.LIVE_SPEAKER_OP,
+                request_id="capacity-source",
+                payload={
+                    "op": "assign",
+                    "entry_id": "line_0",
+                    "scope": "turn",
+                    "create_new": True,
+                },
+            )
+        )
+        assert not response.ok and response.error_code == RuntimeErrorCode.UNAVAILABLE
+        assert not (session / "speaker_ops.jsonl").read_text()
     finally:
         coordinator.shutdown()

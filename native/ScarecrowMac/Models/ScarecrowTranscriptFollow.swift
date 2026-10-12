@@ -22,7 +22,7 @@ public enum ScarecrowTranscriptFollow {
         atBottom: Bool,
         userIsScrolling: Bool
     ) -> Bool {
-        if atBottom { return true }
+        if atBottom { return isFollowing || userIsScrolling }
         return userIsScrolling ? false : isFollowing
     }
 }

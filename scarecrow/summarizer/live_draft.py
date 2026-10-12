@@ -115,11 +115,23 @@ def load_live_draft(session_dir: Path) -> str:
         A formatted draft block string, or ``""`` when the draft is absent,
         unreadable, empty, or oversized.
     """
-    path = session_dir / _SIDECAR_FILENAME
+    # New bounded schema2 hint keeps long recordings useful without discarding
+    # their full live_summary.json history. Legacy sidecars remain supported.
+    from scarecrow.live_summary_requests import SEED_FILENAME
+
+    seed_path = session_dir / SEED_FILENAME
+    path = (
+        seed_path
+        if seed_path.exists() or seed_path.is_symlink()
+        else session_dir / _SIDECAR_FILENAME
+    )
     if path.is_symlink():
         return ""
     try:
-        raw = path.read_bytes()
+        if path.stat().st_size > _SIZE_CAP_BYTES:
+            return ""
+        with path.open("rb") as handle:
+            raw = handle.read(_SIZE_CAP_BYTES + 1)
     except OSError:
         return ""
     if len(raw) > _SIZE_CAP_BYTES:
@@ -132,7 +144,7 @@ def load_live_draft(session_dir: Path) -> str:
         return ""
 
     schema = data.get("schema", 1)
-    sections = data.get("sections")
+    sections = data.get("seed_sections", data.get("sections"))
     if not isinstance(sections, dict):
         return ""
 

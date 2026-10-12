@@ -13,28 +13,22 @@ from scarecrow.capture_executor import RuntimeCommandError
 from scarecrow.live_speaker_labels import (
     LiveSpeakerState,
     append_op,
+    current_source_entries,
     fold,
+    journal_transaction,
     read_ops,
     snapshot,
     speaker_entries,
     validate_op,
 )
-from scarecrow.live_speaker_split import split_parent
-from scarecrow.recording_document_io import load_source_entries
+from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.runtime_protocol import EventName, RuntimeErrorCode, RuntimeState
 from scarecrow.session.active_marker import session_is_live
 
 
 def _read_session_entries(session_path: Path):
     """Read transcript entries through existing document loader."""
-    transcript_file = session_path / "transcript.jsonl"
-    if not transcript_file.exists():
-        return []
-    try:
-        _, entries = load_source_entries(session_path)
-        return entries
-    except Exception:
-        return []
+    return current_source_entries(session_path)
 
 
 def handle_live_speaker_op(
@@ -89,52 +83,44 @@ def handle_live_speaker_op(
         )
 
     appended_op_id: object = None
-    entries = _read_session_entries(session_path)
-    spoken = speaker_entries(entries)
-    known_entry_ids = {eid for eid, _ in spoken}
-
-    def _known_entry(entry_id: object) -> bool:
-        text = str(entry_id)
-        if text in known_entry_ids:
-            return True
-        parent = split_parent(text)
-        return parent is not None and parent in known_entry_ids
-
-    if op_type != "snapshot":
-        try:
-            validated = validate_op(payload)
-        except ValueError as exc:
-            raise RuntimeCommandError(
-                RuntimeErrorCode.INVALID_COMMAND,
-                str(exc),
-            ) from exc
-
-        entry_id = validated.get("entry_id")
-        if entry_id is not None and not _known_entry(entry_id):
-            raise RuntimeCommandError(
-                RuntimeErrorCode.INVALID_COMMAND,
-                f"unknown entry_id: {entry_id}",
-            )
-
-        appended_op_id = append_op(session_path, payload)["op_id"]
-    else:
-        try:
-            validate_op(payload)
-        except ValueError as exc:
-            raise RuntimeCommandError(
-                RuntimeErrorCode.INVALID_COMMAND,
-                str(exc),
-            ) from exc
-
-    ops, skipped = read_ops(session_path)
-    speaker_state = fold(ops, spoken)
-    if skipped:
-        speaker_state = LiveSpeakerState(
-            speakers=speaker_state.speakers,
-            assignments=speaker_state.assignments,
-            notices=skipped,
-            splits=speaker_state.splits,
-        )
+    try:
+        with journal_transaction(session_path) as transaction:
+            entries = _read_session_entries(session_path)
+            spoken = speaker_entries(entries)
+            operation = dict(payload)
+            create_new = operation.pop("create_new", False)
+            if type(create_new) is not bool or (
+                "create_new" in payload and operation.get("op") != "assign"
+            ):
+                raise ValueError("create_new is supported only for assignment")
+            if op_type != "snapshot":
+                written = append_op(
+                    session_path,
+                    operation,
+                    entries=spoken,
+                    create_new=create_new,
+                    transaction=transaction,
+                )
+                appended_op_id = written["op_id"]
+            else:
+                validate_op(operation)
+            ops, skipped = read_ops(session_path)
+            speaker_state = fold(ops, spoken)
+            if skipped:
+                speaker_state = LiveSpeakerState(
+                    speakers=speaker_state.speakers,
+                    assignments=speaker_state.assignments,
+                    notices=skipped,
+                    splits=speaker_state.splits,
+                )
+    except (RecordingDocumentError, OSError) as exc:
+        raise RuntimeCommandError(
+            RuntimeErrorCode.UNAVAILABLE,
+            "Speaker changes unavailable: transcript source could not be validated; "
+            "retry after capture settles or repair the recording.",
+        ) from exc
+    except ValueError as exc:
+        raise RuntimeCommandError(RuntimeErrorCode.INVALID_COMMAND, str(exc)) from exc
 
     snap = snapshot(speaker_state)
     coordinator._emit(EventName.LIVE_SPEAKERS, session_id=session_id, **snap)

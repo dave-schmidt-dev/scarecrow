@@ -26,6 +26,21 @@ from scarecrow.session import (
 from .primitives import log
 
 
+def _summary_source_pin_status(marker) -> tuple[bool, bool]:
+    """Return pin presence and parse validity without inspecting asset bytes."""
+    if not isinstance(marker, dict) or marker.get("owner") != "local-capture":
+        return False, False
+    if "summary_job" not in marker:
+        return False, False
+    try:
+        from scarecrow.summarizer.backends import SummaryJob
+
+        SummaryJob.from_payload(marker["summary_job"])
+    except (KeyError, TypeError, ValueError):
+        return True, False
+    return True, True
+
+
 class PostprocessingMixin:
     """Post-processing handoff, decision recovery, and processing-control file I/O."""
 
@@ -77,51 +92,19 @@ class PostprocessingMixin:
                 return False
             from types import SimpleNamespace
 
-            from scarecrow.native_runtime.summary_versions import capture_summary_job
-
             source_cfg = self._default_cfg()
-            cfg = SimpleNamespace(OBSIDIAN_VAULT_DIR=source_cfg.OBSIDIAN_VAULT_DIR)
+            cfg = SimpleNamespace(
+                OBSIDIAN_VAULT_DIR=source_cfg.OBSIDIAN_VAULT_DIR,
+                SUMMARIZER_OUTPUT_BUDGET=source_cfg.SUMMARIZER_OUTPUT_BUDGET,
+                SUMMARIZER_CHARS_PER_TOKEN=source_cfg.SUMMARIZER_CHARS_PER_TOKEN,
+            )
             session_key = str(session.session_dir)
             prior = getattr(self, "_component_job_binding", None)
-            if prior is None or prior[0] != session_key:
-                job = capture_summary_job(runtime, source_cfg, session)
-                self._component_job_binding = (session_key, job, cfg)
-            else:
-                _, job, cfg = prior
+            job = None if prior is None or prior[0] != session_key else prior[1]
             n_segments = self._segment
             sys_audio = self._sys_audio
             skip_summary = self.skip_summary
             processing_owner = runtime.component_processing_owner
-            from scarecrow.legacy_summary.pipeline import deliberate_legacy_default
-            from scarecrow.native_runtime.summary_versions import (
-                prepare_pipeline_admission,
-            )
-
-            legacy_default = deliberate_legacy_default(
-                session,
-                summary_job=job,
-                component_processing_owner=processing_owner,
-                selection=runtime.component_selection_snapshot(),
-            )
-            admission = None
-            admission_error = None
-            if not legacy_default:
-                try:
-                    admission = prepare_pipeline_admission(
-                        runtime.document_store,
-                        session,
-                        job,
-                        skip_summary=skip_summary,
-                        n_segments=n_segments,
-                        sys_audio_enabled=sys_audio,
-                        template=getattr(
-                            runtime, "component_template_snapshot", lambda: None
-                        )(),
-                    )
-                except Exception:
-                    admission_error = (
-                        "Pinned selection is unavailable: immutable admission required"
-                    )
             adapter = runtime.decision_adapter
             bind_session = getattr(adapter, "bind_session", None)
             if callable(bind_session):
@@ -133,26 +116,131 @@ class PostprocessingMixin:
                 summary_skipped = False
                 processing_skipped = False
                 discarded = False
+                admission = None
+                admission_error = None
+                job_for_run = job
+                capture_selection = None
+                from scarecrow.pipeline import (
+                    NativePipelineControlRequestedError,
+                    NativePipelineIncompleteError,
+                    run_native_post_session_pipeline,
+                )
+
                 try:
-                    from scarecrow.pipeline import (
-                        NativePipelineControlRequestedError,
-                        run_native_post_session_pipeline,
+                    selection_for_session = getattr(
+                        runtime, "capture_component_selection_for", None
+                    )
+                    if callable(selection_for_session):
+                        capture_selection = selection_for_session(session)
+                    else:
+                        selection_snapshot = getattr(
+                            runtime, "component_selection_snapshot", None
+                        )
+                        if callable(selection_snapshot):
+                            capture_selection = selection_snapshot()
+
+                    marker = read_active_marker(session.session_dir)
+                    marker_job = (
+                        marker.get("summary_job") if isinstance(marker, dict) else None
+                    )
+                    from scarecrow.legacy_summary.pipeline import (
+                        deliberate_legacy_default,
                     )
 
+                    legacy_default = deliberate_legacy_default(
+                        session,
+                        summary_job=(
+                            job_for_run if job_for_run is not None else marker_job
+                        ),
+                        component_processing_owner=processing_owner,
+                        selection=capture_selection,
+                    )
+                    if not skip_summary and not legacy_default:
+                        from scarecrow.native_runtime.summary_admission import (
+                            capture_summary_job,
+                            persist_summary_job_snapshot,
+                            qualify_summary_job,
+                        )
+                        from scarecrow.native_runtime.summary_versions import (
+                            prepare_pipeline_admission,
+                        )
+
+                        progress = runtime.emit_status
+                        progress("Preparing immutable summary admission")
+                        try:
+                            if job_for_run is None:
+                                job_for_run = capture_summary_job(
+                                    runtime,
+                                    cfg,
+                                    session,
+                                    selection=capture_selection,
+                                    progress=progress,
+                                )
+                                if job_for_run is None:
+                                    raise NativePipelineIncompleteError(
+                                        "legacy pipeline checkpoint requires "
+                                        "explicit admission"
+                                    )
+                                with self._lock:
+                                    self._component_job_binding = (
+                                        session_key,
+                                        job_for_run,
+                                        cfg,
+                                    )
+                            persist_summary_job_snapshot(session, job_for_run)
+                            qualified_job = qualify_summary_job(
+                                job_for_run,
+                                processing_owner,
+                                progress=progress,
+                            )
+                            if qualified_job is not job_for_run:
+                                job_for_run = qualified_job
+                                with self._lock:
+                                    self._component_job_binding = (
+                                        session_key,
+                                        job_for_run,
+                                        cfg,
+                                    )
+                            progress("Persisting immutable summary admission")
+                            admission = prepare_pipeline_admission(
+                                runtime.document_store,
+                                session,
+                                job_for_run,
+                                skip_summary=False,
+                                n_segments=n_segments,
+                                sys_audio_enabled=sys_audio,
+                                template=getattr(
+                                    runtime,
+                                    "component_template_snapshot",
+                                    lambda: None,
+                                )(),
+                            )
+                        except NativePipelineIncompleteError:
+                            raise
+                        except Exception as exc:
+                            admission_error = (
+                                "Pinned selection unavailable: immutable admission "
+                                f"required ({type(exc).__name__}: {exc})"
+                            )
+                            log.exception("native summary admission preparation failed")
+                            runtime.emit_status(
+                                f"Summary admission failed: {admission_error}",
+                                warning=True,
+                            )
                     result = run_native_post_session_pipeline(
                         session,
                         n_segments=n_segments,
                         sys_audio_enabled=sys_audio,
                         cfg=cfg,
                         legacy_default=legacy_default,
-                        summary_job=job,
+                        summary_job=job_for_run,
                         component_processing_owner=processing_owner,
                         summary_admission=admission,
                         document_store=runtime.document_store,
                         admission_error=admission_error,
                         pdf_adapter=getattr(self, "_summary_pdf_adapter", None),
                         request_decision=runtime.request_decision,
-                        progress_callback=lambda message: runtime.emit_status(message),
+                        progress_callback=runtime.emit_status,
                         skip_summary=skip_summary,
                         processing_control=self.processing_control,
                     )
@@ -283,7 +371,15 @@ class PostprocessingMixin:
             checkpoint_exists = (child / ".native-pipeline.json").exists()
             control_exists = (child / PROCESSING_CONTROL_FILENAME).exists()
             decisions_exist = (child / DurableDecisionAdapter.JOURNAL_DIR).exists()
-            protected_evidence = checkpoint_exists or control_exists or decisions_exist
+            summary_pin_present, pending_summary_pin = _summary_source_pin_status(
+                marker
+            )
+            protected_evidence = (
+                checkpoint_exists
+                or control_exists
+                or decisions_exist
+                or summary_pin_present
+            )
             if marker is None:
                 if not protected_evidence:
                     return None
@@ -294,14 +390,32 @@ class PostprocessingMixin:
                 return "protected"
             if marker.get("owner") != "local-capture":
                 return None
+            if summary_pin_present and not pending_summary_pin:
+                self._recovery_warning = (
+                    "Protected native summary source snapshot is malformed; "
+                    f"manual recovery required: {child.name}"
+                )
+                return "protected"
             interrupted_recording = marker.get("phase") is None
             wav_layout = (
                 durable_wav_capture_layout(child)
-                if interrupted_recording
-                and not protected_evidence
+                if (interrupted_recording or pending_summary_pin)
+                and not checkpoint_exists
+                and not control_exists
                 and not session_is_live(child)
                 else None
             )
+            if (
+                pending_summary_pin
+                and not checkpoint_exists
+                and not control_exists
+                and wav_layout is None
+            ):
+                self._recovery_warning = (
+                    "Protected native capture has incomplete or unreadable WAV files; "
+                    f"manual recovery required: {child.name}"
+                )
+                return "protected"
             if not protected_evidence and wav_layout is None:
                 if interrupted_recording:
                     self._recovery_warning = (
@@ -312,7 +426,8 @@ class PostprocessingMixin:
                 return None
             decision_only_candidates = (
                 [child]
-                if decisions_exist and not (checkpoint_exists or control_exists)
+                if decisions_exist
+                and not (checkpoint_exists or control_exists or pending_summary_pin)
                 else []
             )
             candidate_markers = {child: marker}
@@ -342,15 +457,24 @@ class PostprocessingMixin:
                     return "protected"
                 if marker.get("owner") != "local-capture":
                     continue
+                summary_pin_present, pending_summary_pin = _summary_source_pin_status(
+                    marker
+                )
+                if summary_pin_present and not pending_summary_pin:
+                    self._recovery_warning = (
+                        "Protected native summary source snapshot is malformed; "
+                        f"manual recovery required: {child.name}"
+                    )
+                    return "protected"
                 candidate_markers[child] = marker
-                if checkpoint_exists or control_exists:
+                if checkpoint_exists or control_exists or pending_summary_pin:
                     pipeline_candidates.append(child)
                 elif decisions_exist:
                     decision_only_candidates.append(child)
             all_candidates = pipeline_candidates + decision_only_candidates
-            # A no-phase marker has no durable stop/checkpoint contract. Keep
-            # it for the explicit, session-targeted Recordings action instead
-            # of silently beginning old-audio processing during worker startup.
+            # An unpinned no-phase marker has no durable stop/checkpoint
+            # contract. Keep it for the explicit Recordings action instead of
+            # silently beginning old-audio processing during worker startup.
             if not all_candidates:
                 return None
             if len(all_candidates) != 1:
@@ -373,12 +497,16 @@ class PostprocessingMixin:
                 self._sync_resource_projection(state=ResourceState.CLOSED)
             return "protected"
         checkpoint_path = session_dir / ".native-pipeline.json"
+        control_path = session_dir / PROCESSING_CONTROL_FILENAME
+        _pin_present, pinned_summary_source = _summary_source_pin_status(
+            candidate_markers[session_dir]
+        )
         marker_adopted = False
         interrupted_recording = candidate_markers[session_dir].get("phase") is None
         if (
-            interrupted_recording
-            and not checkpoint_path.exists()
-            and not (session_dir / PROCESSING_CONTROL_FILENAME).exists()
+            not checkpoint_path.exists()
+            and not control_path.exists()
+            and (interrupted_recording or pinned_summary_source)
         ):
             wav_layout = durable_wav_capture_layout(session_dir)
             if wav_layout is None:
@@ -397,50 +525,61 @@ class PostprocessingMixin:
                 )
                 return "protected"
             marker_adopted = True
-            try:
-                DurableDecisionAdapter._atomic_write(
-                    checkpoint_path,
-                    {
-                        "version": 1,
-                        "completed": [],
-                        "n_segments": wav_layout[0],
-                        "sys_audio_enabled": wav_layout[1],
-                        "skip_summary": False,
-                    },
-                )
-            except OSError:
-                self._recovery_warning = (
-                    "Interrupted recording could not create a recovery checkpoint; "
-                    f"manual recovery required: {session_dir.name}"
-                )
-                return "protected"
+            if not pinned_summary_source:
+                try:
+                    DurableDecisionAdapter._atomic_write(
+                        checkpoint_path,
+                        {
+                            "version": 1,
+                            "completed": [],
+                            "n_segments": wav_layout[0],
+                            "sys_audio_enabled": wav_layout[1],
+                            "skip_summary": False,
+                        },
+                    )
+                except OSError:
+                    self._recovery_warning = (
+                        "Interrupted recording could not create a recovery checkpoint; "
+                        f"manual recovery required: {session_dir.name}"
+                    )
+                    return "protected"
         else:
             recovered_session = Session.open_existing(session_dir)
         try:
             if not checkpoint_path.exists():
-                control = json.loads(
-                    (session_dir / PROCESSING_CONTROL_FILENAME).read_text(
-                        encoding="utf-8"
+                if pinned_summary_source:
+                    if control_path.exists():
+                        control = json.loads(control_path.read_text(encoding="utf-8"))
+                        segments = int(control["n_segments"])
+                        sys_audio = bool(control["sys_audio_enabled"])
+                    elif wav_layout is not None:
+                        segments, sys_audio = wav_layout
+                    else:
+                        raise ValueError("pinned recovery metadata is unavailable")
+                    checkpoint = None
+                else:
+                    control = json.loads(control_path.read_text(encoding="utf-8"))
+                    DurableDecisionAdapter._atomic_write(
+                        checkpoint_path,
+                        {
+                            "version": 1,
+                            "completed": [],
+                            "n_segments": int(control["n_segments"]),
+                            "sys_audio_enabled": bool(control["sys_audio_enabled"]),
+                            "skip_summary": bool(control.get("skip_summary", False)),
+                        },
                     )
-                )
-                DurableDecisionAdapter._atomic_write(
-                    checkpoint_path,
-                    {
-                        "version": 1,
-                        "completed": [],
-                        "n_segments": int(control["n_segments"]),
-                        "sys_audio_enabled": bool(control["sys_audio_enabled"]),
-                        "skip_summary": bool(control.get("skip_summary", False)),
-                    },
-                )
-            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            if not isinstance(checkpoint, dict) or checkpoint.get("version") not in {
-                1,
-                2,
-            }:
-                raise ValueError("unsupported checkpoint")
-            segments = int(checkpoint["n_segments"])
-            sys_audio = bool(checkpoint["sys_audio_enabled"])
+            if checkpoint_path.exists():
+                checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+                if not isinstance(checkpoint, dict) or checkpoint.get(
+                    "version"
+                ) not in {
+                    1,
+                    2,
+                }:
+                    raise ValueError("unsupported checkpoint")
+                segments = int(checkpoint["n_segments"])
+                sys_audio = bool(checkpoint["sys_audio_enabled"])
             if segments < 1:
                 raise ValueError("invalid segment count")
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):

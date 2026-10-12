@@ -299,10 +299,13 @@ async def test_actual_tui_post_exit_consumer_preserves_originals(producer):
 
 
 @pytest.mark.parametrize("selected", ["empty", "invalidated", "unqualified"])
-def test_actual_capture_worker_default_stop_status_and_marker(producer, selected):
+def test_actual_capture_worker_default_stop_status_and_marker(
+    producer, selected, monkeypatch
+):
     from scarecrow.capture_executor import CaptureExecutor
     from scarecrow.capture_executor.postprocessing import PostprocessingMixin
     from scarecrow.capture_preferences import CapturePreferencesStore
+    from scarecrow.native_runtime import summary_admission
 
     session, backend = producer
     statuses, completed = [], []
@@ -312,6 +315,11 @@ def test_actual_capture_worker_default_stop_status_and_marker(producer, selected
     empty = Selection(
         asset=object() if selected == "unqualified" else None,
         invalidated=selected == "invalidated",
+    )
+    monkeypatch.setattr(
+        summary_admission,
+        "persist_summary_job_snapshot",
+        lambda *_args: None,
     )
     runtime = SimpleNamespace(
         component_processing_owner=None,

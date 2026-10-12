@@ -64,8 +64,8 @@ def test_validation_rejects_malformed_and_cluster_labels() -> None:
 
 
 def test_journal_append_read_and_skipped_corrupt_line(tmp_path: Path) -> None:
-    op = {"op": "label", "speaker_id": "ls:1", "name": "Alice"}
-    written = append_op(tmp_path, op)
+    op = {"op": "label", "speaker_id": "ls:mic", "name": "Alice"}
+    written = append_op(tmp_path, op, entries=[("line_0", "mic")])
     assert written["op_id"]
     assert written["ts"]
 
@@ -90,6 +90,37 @@ def test_first_appearance_defaults_are_speaker_1_then_speaker_2() -> None:
     assert state.speakers["ls:sys"]["color_index"] == 1
     assert not state.speakers["ls:mic"]["human"]
     assert not state.speakers["ls:sys"]["human"]
+
+
+def test_unknown_overflow_is_not_a_roster_identity_but_pending_voice_is_numbered():
+    entries = [("unknown", "mic"), ("pending", "mic")]
+    ops = [
+        {
+            "op": "detect",
+            "op_id": "u",
+            "entry_id": "unknown",
+            "speaker_id": "ls:unknown:entry-one",
+            "confidence": 0.0,
+        },
+        {
+            "op": "detect",
+            "op_id": "p",
+            "entry_id": "pending",
+            "speaker_id": "ls:1",
+            "confidence": 0.5,
+            "provisional": True,
+        },
+    ]
+    state = fold(ops, entries)
+    assert state.assignments["unknown"] == "ls:unknown:entry-one"
+    assert "ls:unknown:entry-one" not in state.speakers
+    assert state.speakers["ls:1"] == {
+        "name": "Speaker 3",
+        "human": False,
+        "color_index": 0,
+        "default": True,
+        "provisional": True,
+    }
 
 
 def test_renaming_a_default_speaker_keeps_its_turns() -> None:
@@ -350,4 +381,32 @@ def test_notes_never_spend_a_default_speaker_number(tmp_path):
         }
     ]
     names = {sid: v["name"] for sid, v in fold(ops, spoken).speakers.items()}
-    assert names == {"ls:sys": "Speaker 1", "ls:1": "Speaker 2"}
+    assert names == {"ls:sys": "Speaker 1", "ls:1": "Speaker 3"}
+
+
+def test_numeric_labels_do_not_renumber_or_collide_with_source_defaults():
+    ops = [
+        {
+            "op": "detect",
+            "op_id": "a",
+            "entry_id": "a",
+            "speaker_id": "ls:1",
+            "confidence": 1,
+        },
+        {
+            "op": "detect",
+            "op_id": "b",
+            "entry_id": "b",
+            "speaker_id": "ls:7",
+            "confidence": 1,
+        },
+    ]
+    entries = [("before", "mic"), ("a", "mic"), ("b", "sys")]
+    full = fold(ops, entries)
+    removed = fold(ops[1:], [("b", "sys")])
+    assert (
+        full.speakers["ls:7"]["name"] == removed.speakers["ls:7"]["name"] == "Speaker 9"
+    )
+    assert full.speakers["ls:mic"]["name"] == "Speaker 1"
+    assert full.speakers["ls:1"]["name"] == "Speaker 3"
+    assert full.speakers["ls:mic"]["default"] and full.speakers["ls:7"]["default"]

@@ -19,7 +19,7 @@ brand_tmp="$(mktemp -d "${TMPDIR:-/tmp}/scarecrow-brand.XXXXXX")"
 command -v magick >/dev/null || { echo "ImageMagick is required" >&2; exit 1; }
 test -f "$app_icon" || { echo "Approved app-icon master is missing" >&2; exit 1; }
 
-sed 's/#1a1913/#d2b48c/g; s/#f5ede0/#1a1511/g' "$source_mark" > "$brand_tmp/mark-dark.svg"
+sed 's/#1a1913/#d2b48c/g; s/#f5ede0/#17191c/g' "$source_mark" > "$brand_tmp/mark-dark.svg"
 sed 's/#1a1913/#303030/g; s/#f5ede0/#e6e6e6/g' "$source_mark" > "$brand_tmp/mark-tinted.svg"
 
 cp "$source_mark" "$mac_catalog/BrandMark.imageset/scarecrow-mark.svg"

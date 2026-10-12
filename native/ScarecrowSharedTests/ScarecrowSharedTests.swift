@@ -6,20 +6,20 @@ import XCTest
 
 final class ScarecrowSharedTests: XCTestCase {
     func testDesignSystemUsesExactDarkSemanticTokens() {
-        XCTAssertEqual(ScarecrowDesign.Colors.backgroundHex, "#1a1511")
-        XCTAssertEqual(ScarecrowDesign.Colors.surfaceHex, "#221c16")
-        XCTAssertEqual(ScarecrowDesign.Colors.primaryTextHex, "#f5ede0")
-        XCTAssertEqual(ScarecrowDesign.Colors.secondaryTextHex, "#b5ada3")
-        XCTAssertEqual(ScarecrowDesign.Colors.mutedTextHex, "#8a837b")
+        XCTAssertEqual(ScarecrowDesign.Colors.backgroundHex, "#17191c")
+        XCTAssertEqual(ScarecrowDesign.Colors.surfaceHex, "#232529")
+        XCTAssertEqual(ScarecrowDesign.Colors.primaryTextHex, "#e9e7e2")
+        XCTAssertEqual(ScarecrowDesign.Colors.secondaryTextHex, "#a7a6a2")
+        XCTAssertEqual(ScarecrowDesign.Colors.mutedTextHex, "#919398")
         XCTAssertEqual(ScarecrowDesign.Colors.accentHex, "#daa520")
         XCTAssertEqual(ScarecrowDesign.Colors.accentStrongHex, "#e8c84a")
         XCTAssertEqual(ScarecrowDesign.Colors.accentInkHex, "#100d0a")
-        XCTAssertEqual(ScarecrowDesign.Colors.recordingHex, "#d46a53")
+        XCTAssertEqual(ScarecrowDesign.Colors.recordingHex, "#db7059")
         XCTAssertEqual(ScarecrowDesign.Colors.successHex, "#8cb055")
         XCTAssertEqual(ScarecrowDesign.Colors.warningHex, "#da9236")
         XCTAssertEqual(ScarecrowDesign.Colors.errorHex, "#e08872")
         XCTAssertEqual(ScarecrowDesign.Colors.infoHex, "#5b94bf")
-        XCTAssertEqual(ScarecrowDesign.Colors.borderHex, "#34302b")
+        XCTAssertEqual(ScarecrowDesign.Colors.borderHex, "#36393e")
     }
 
     func testDesignSystemNativeMetrics() {

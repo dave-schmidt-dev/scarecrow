@@ -12,11 +12,12 @@ struct ScarecrowLiveSummaryPanel: View {
     let isCollapsed: Bool
     let maximumWidth: CGFloat
     @Binding var storedWidth: Double
+    @FocusState.Binding var captureFocusTarget: ScarecrowMacContentView.CaptureFocusTarget?
     let onToggle: () -> Void
 
     @State private var dragStartWidth: CGFloat?
     @State private var isHoveringHandle = false
-    @State private var isFollowing = true
+    @State private var history = ScarecrowSummaryHistory()
     @State private var userIsScrolling = false
     @State private var viewportHeight: CGFloat = 0
     @State private var sentinelMinY: CGFloat = 0
@@ -45,6 +46,14 @@ struct ScarecrowLiveSummaryPanel: View {
     private var rail: some View {
         VStack(spacing: 0) {
             toggleButton
+            if let summary = model.liveSummary, summary.revision > 0 {
+                Image(systemName: summary.activity == nil ? "circle.fill" : "arrow.triangle.2.circlepath")
+                    .scarecrowFont(.caption)
+                    .foregroundStyle(Color.scarecrowAccent)
+                    .help("Summary updated")
+                    .accessibilityLabel("Summary updated")
+                    .accessibilityIdentifier("scarecrow.liveSummary.collapsedUpdate")
+            }
             Spacer(minLength: 0)
         }
         .padding(.vertical, ScarecrowDesign.Spacing.s)
@@ -54,6 +63,8 @@ struct ScarecrowLiveSummaryPanel: View {
     private var expanded: some View {
         VStack(alignment: .leading, spacing: 0) {
             summaryHeader
+            activityLine
+            if let summary = model.liveSummary { warningLines(summary) }
             Rectangle()
                 .fill(Color.scarecrowBorder)
                 .frame(height: 1)
@@ -81,6 +92,13 @@ struct ScarecrowLiveSummaryPanel: View {
                                     value: geometry.frame(in: .named(Self.viewportSpace)).minY)
                             })
                 }
+                .background(ScarecrowScrollFollowObserver(paneID: "summary", onProgrammaticScroll: {
+                    userIsScrolling = false
+                }) { scrolling in
+                    userIsScrolling = true
+                    updateFollow()
+                    userIsScrolling = scrolling
+                }.allowsHitTesting(false))
             }
             .textSelection(.enabled)
             .background(
@@ -96,35 +114,32 @@ struct ScarecrowLiveSummaryPanel: View {
             .onPreferenceChange(LiveSummaryViewportHeightKey.self) { height in
                 viewportHeight = height
             }
-            .onReceive(NotificationCenter.default.publisher(
-                for: NSScrollView.willStartLiveScrollNotification)) { _ in
-                userIsScrolling = true
-            }
-            .onReceive(NotificationCenter.default.publisher(
-                for: NSScrollView.didEndLiveScrollNotification)) { _ in
-                userIsScrolling = false
-                updateFollow()
-            }
             .onChange(of: revisionKey) { _, _ in
-                if isFollowing {
-                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                if history.isFollowing {
+                    ScarecrowScrollFollowObserver.scrollProgrammatically(paneID: "summary") {
+                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                    }
                 }
             }
-            .onChange(of: isFollowing) { _, following in
+            .onChange(of: history.isFollowing) { _, following in
                 if following {
-                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                    ScarecrowScrollFollowObserver.scrollProgrammatically(paneID: "summary") {
+                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                    }
                 }
             }
             .onChange(of: model.liveSummary?.sessionID) { _, _ in
-                isFollowing = true
+                history = ScarecrowSummaryHistory()
             }
             .onAppear {
-                if isFollowing {
-                    proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                if history.isFollowing {
+                    ScarecrowScrollFollowObserver.scrollProgrammatically(paneID: "summary") {
+                        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+                    }
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: ScarecrowDesign.Spacing.m) {
-                if !isFollowing && model.liveSummary != nil {
+                if !history.isFollowing && model.liveSummary != nil {
                     jumpToLatestButton
                         .padding(.trailing, ScarecrowDesign.Spacing.m)
                         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -142,11 +157,10 @@ struct ScarecrowLiveSummaryPanel: View {
     /// Same chrome as the transcript's "Jump to latest" control.
     private var jumpToLatestButton: some View {
         Button {
-            isFollowing = true
+            history.jumpToLatest()
         } label: {
             HStack(spacing: ScarecrowDesign.Spacing.xs) {
                 Image(systemName: "arrow.down")
-                Text("Jump to latest")
             }
             .scarecrowFont(ScarecrowFont.label)
             .padding(.horizontal, ScarecrowDesign.Spacing.m)
@@ -166,15 +180,33 @@ struct ScarecrowLiveSummaryPanel: View {
             .foregroundStyle(Color.scarecrowTextPrimary)
         }
         .buttonStyle(.plain)
+        .help("Jump to latest")
+        .accessibilityLabel("Jump to latest")
         .accessibilityIdentifier("scarecrow.liveSummary.jumpToLatest")
     }
 
     private func updateFollow() {
-        isFollowing = ScarecrowTranscriptFollow.next(
-            isFollowing: isFollowing,
+        guard !history.isExpanded else { return }
+        history.isFollowing = ScarecrowTranscriptFollow.next(
+            isFollowing: history.isFollowing,
             atBottom: ScarecrowTranscriptFollow.isAtBottom(
                 sentinelMinY: sentinelMinY, viewportHeight: viewportHeight),
             userIsScrolling: userIsScrolling)
+    }
+
+    @ViewBuilder
+    private var activityLine: some View {
+        if let activity = model.liveSummary?.activity {
+            TimelineView(.periodic(from: Date(), by: 1)) { context in
+                Text("\(activity.phaseText) · \(activity.reasonText) · \(ScarecrowLiveSummary.formatElapsed(activity.elapsed(at: context.date)))")
+                    .scarecrowFont(.caption)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, ScarecrowDesign.Spacing.m)
+                    .padding(.bottom, ScarecrowDesign.Spacing.s)
+                    .accessibilityIdentifier("scarecrow.liveSummary.activity")
+            }
+        }
     }
 
     private var summaryHeader: some View {
@@ -193,9 +225,11 @@ struct ScarecrowLiveSummaryPanel: View {
 
     @ViewBuilder
     private var updatedLabel: some View {
-        if let updatedAt = model.liveSummary?.updatedAt {
+        if let summary = model.liveSummary, summary.revision > 0 {
+            let updatedAt = summary.updatedAt
             TimelineView(.periodic(from: Date(), by: 10)) { context in
-                Text(Self.updatedText(since: updatedAt, now: context.date))
+                Text(Self.updatedText(since: updatedAt, now: context.date, compact: width <= 300))
+                    .accessibilityLabel(Self.updatedText(since: updatedAt, now: context.date))
                     .scarecrowFont(.caption)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .lineLimit(1)
@@ -205,7 +239,7 @@ struct ScarecrowLiveSummaryPanel: View {
 
     private var toggleButton: some View {
         Button(action: onToggle) {
-            Image(systemName: "sidebar.right")
+            Image(systemName: isCollapsed ? "chevron.left" : "chevron.right")
                 .scarecrowFont(.system(.body, design: .default, weight: .semibold))
                 .foregroundStyle(Color.scarecrowTextSecondary)
                 .frame(
@@ -221,7 +255,10 @@ struct ScarecrowLiveSummaryPanel: View {
 
     private var resizeHandle: some View {
         Rectangle()
-            .fill(Color.clear)
+            .fill(Color.scarecrowSurface)
+            .overlay {
+                Capsule().fill(Color.scarecrowBorder).frame(width: 3, height: 32)
+            }
             .frame(width: ScarecrowMacContentView.liveSummaryHandleWidth)
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
@@ -239,7 +276,34 @@ struct ScarecrowLiveSummaryPanel: View {
                     }
                     .onEnded { _ in dragStartWidth = nil }
             )
-            .accessibilityHidden(true)
+            .contextMenu {
+                Button("Reset summary width") { storedWidth = Double(ScarecrowMacContentView.liveSummaryDefaultWidth) }
+            }
+            .accessibilityLabel("Summary width")
+            .accessibilityValue("\(Int(width)) points")
+            .accessibilityAdjustableAction { direction in
+                adjustWidth(direction == .increment ? 20 : -20)
+            }
+            .accessibilityAction(named: Text("Reset summary width")) {
+                storedWidth = Double(ScarecrowMacContentView.liveSummaryDefaultWidth)
+            }
+            // Respect macOS keyboard-navigation settings; VoiceOver adjustments remain available above.
+            .focusable(interactions: .activate)
+            .focused($captureFocusTarget, equals: .summaryResize)
+            .onKeyPress(.leftArrow) { adjustWidth(20); return .handled }
+            .onKeyPress(.rightArrow) { adjustWidth(-20); return .handled }
+            .onKeyPress(.return) {
+                storedWidth = Double(ScarecrowMacContentView.liveSummaryDefaultWidth)
+                return .handled
+            }
+            .help(
+                "Drag to resize. With keyboard navigation enabled, Tab to the divider and use arrow keys. " +
+                    "Return resets the width. VoiceOver adjustment is also available.")
+            .accessibilityIdentifier("scarecrow.liveSummary.resize")
+    }
+
+    private func adjustWidth(_ delta: CGFloat) {
+        storedWidth = Double(min(max(width + delta, ScarecrowMacContentView.liveSummaryMinimumWidth), maximumWidth))
     }
 
     /// Pushes and pops the resize cursor exactly once per hover so no path
@@ -257,8 +321,7 @@ struct ScarecrowLiveSummaryPanel: View {
     @ViewBuilder
     private var summaryBody: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.l) {
-            if let summary = model.liveSummary {
-                statusLine(summary.status)
+            if let summary = model.liveSummary, summary.hasContent {
                 if !summary.overview.isEmpty {
                     Text(summary.overview)
                         .scarecrowFont(ScarecrowFont.body)
@@ -266,7 +329,23 @@ struct ScarecrowLiveSummaryPanel: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("scarecrow.liveSummary.section.overview")
                 }
-                section("key_points", title: "Key points", items: summary.keyPoints)
+                if !summary.olderKeyPoints.isEmpty {
+                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                        Button { history.toggle() } label: {
+                            Label(history.isExpanded ? "Hide older key points" : "Older key points (\(summary.olderKeyPoints.count))",
+                                  systemImage: history.isExpanded ? "chevron.up" : "chevron.down")
+                                .scarecrowFont(.callout)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                        .accessibilityIdentifier("scarecrow.liveSummary.olderHistory")
+                        .accessibilityValue(history.isExpanded ? "Expanded; following paused" : "Collapsed")
+                        if history.isExpanded {
+                            section("older_key_points", title: "Older key points", items: summary.olderKeyPoints)
+                        }
+                    }
+                }
+                section("key_points", title: "Key points", items: summary.recentKeyPoints)
                 section("decisions", title: "Decisions", items: summary.decisions)
                 section("action_items", title: "Action items", items: summary.actionItems)
                 section("open_questions", title: "Open questions", items: summary.openQuestions)
@@ -297,9 +376,11 @@ struct ScarecrowLiveSummaryPanel: View {
                     .scarecrowFont(ScarecrowFont.label)
                     .foregroundStyle(Color.scarecrowTextPrimary)
                     .accessibilityAddTraits(.isHeader)
-                // Lists only grow by appending, so the index is a stable identity.
-                ForEach(items.indices, id: \.self) { index in
-                    itemRow(items[index], showsTime: labelled.contains(index))
+                let rows = zip(ScarecrowLiveSummary.itemIdentities(items), items.indices).map {
+                    SummaryRowIdentity(id: $0.0, index: $0.1)
+                }
+                ForEach(rows) { row in
+                    itemRow(items[row.index], showsTime: labelled.contains(row.index))
                 }
             }
             .accessibilityElement(children: .contain)
@@ -337,29 +418,56 @@ struct ScarecrowLiveSummaryPanel: View {
     }
 
     @ViewBuilder
-    private func statusLine(_ status: String) -> some View {
-        if let message = Self.statusMessage(status) {
-            Text(message)
-                .scarecrowFont(.caption)
-                .foregroundStyle(Color.scarecrowTextSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("scarecrow.liveSummary.status")
+    private func warningLines(_ summary: ScarecrowLiveSummary) -> some View {
+        let noteWarning = summary.annotationRefreshPending || summary.annotationRefreshFailed ? ["annotations_unavailable"] : []
+        let flags = Array(Set(summary.warnings + noteWarning + (summary.status == "ok" ? [] : [summary.status]))).sorted()
+        if !flags.isEmpty {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                ForEach(flags, id: \.self) { flag in
+                    if let message = flag == "annotations_unavailable"
+                        ? Self.annotationMessage(pending: summary.annotationRefreshPending, failed: summary.annotationRefreshFailed)
+                        : Self.statusMessage(flag) {
+                        Text(message)
+                            .scarecrowFont(.caption)
+                            .foregroundStyle(Color.scarecrowTextSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("scarecrow.liveSummary.status.\(flag)")
+                    }
+                }
+            }
+            .padding(.horizontal, ScarecrowDesign.Spacing.m)
+            .padding(.bottom, ScarecrowDesign.Spacing.s)
         }
+    }
+
+    static func annotationMessage(pending: Bool, failed: Bool) -> String {
+        if pending && failed { return "Some notes and tasks could not be folded in; others are waiting to refresh." }
+        if pending { return "Notes and tasks are waiting to refresh." }
+        if failed { return "Some notes and tasks could not be folded in. Edit them to retry." }
+        return "Notes and tasks could not be folded in this time."
     }
 
     static func statusMessage(_ status: String) -> String? {
         switch status {
         case "invalid_output": return "Last update failed; showing the previous summary."
         case "annotations_unavailable": return "Notes and tasks could not be folded in this time."
-        case "attribution_may_lag": return "Speaker changes may take a while to show here."
+        case "attribution_may_lag": return "Speaker changes will be reflected in the final summary."
+        case "summary_gap": return "Some conversation is missing from these live notes."
+        case "transcript_projection_unavailable": return "Transcript changes are waiting to refresh the summary."
+        case "summary_transport_unavailable": return "Summary history could not be refreshed; showing the last complete update."
         default: return nil
         }
     }
 
-    static func updatedText(since updatedAt: Date, now: Date) -> String {
+    private struct SummaryRowIdentity: Identifiable {
+        let id: String
+        let index: Int
+    }
+
+    static func updatedText(since updatedAt: Date, now: Date, compact: Bool = false) -> String {
         let seconds = max(0, Int(now.timeIntervalSince(updatedAt)))
-        if seconds < 60 { return "Updated \(seconds)s ago" }
-        return "Updated \(seconds / 60)m ago"
+        let age = seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m"
+        return compact ? age : "Updated \(age) ago"
     }
 }
 
@@ -378,6 +486,7 @@ extension ScarecrowMacContentView {
                 isCollapsed: isLiveSummaryRail,
                 maximumWidth: liveSummaryMaximumAvailableWidth,
                 storedWidth: $storedLiveSummaryWidth,
+                captureFocusTarget: $captureFocusTarget,
                 onToggle: { isLiveSummaryCollapsed.toggle() })
         }
     }

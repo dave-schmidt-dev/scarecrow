@@ -261,14 +261,12 @@ def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:
     from .live_speaker_split import sub_entry_ids
 
     state = fold(ops, speaker_entries(entries))
-    undone: set[str] = set()
-    for op in reversed(ops):
-        if op.get("op") == "undo" and op.get("op_id") not in undone:
-            undone.add(str(op.get("target_op_id")))
+    from .live_speaker_changes import active_ops, canonicalizer
+
+    effective = active_ops(ops)
+    canon = canonicalizer(effective)
     assigned = {
-        str(op["speaker_id"])
-        for op in ops
-        if op.get("op") == "assign" and op.get("op_id") not in undone
+        canon(str(op["speaker_id"])) for op in effective if op.get("op") == "assign"
     }
     # The persisted transcript keeps one entry per line: a split line (parent
     # and every ``~k`` sub-entry) must never reach entry voice overrides.
@@ -280,7 +278,7 @@ def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:
         if entry_id in excluded or "~" in entry_id:
             continue
         info = state.speakers.get(speaker_id)
-        if info is None or info["name"] == f"Speaker {info['color_index'] + 1}":
+        if info is None or info.get("default") or info.get("provisional"):
             continue
         if info["human"] or speaker_id in assigned:
             human[entry_id] = str(info["name"])

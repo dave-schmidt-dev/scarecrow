@@ -1,5 +1,6 @@
 """Synthetic GGUF fixtures: no model runtime, network, or private input."""
 
+import io
 import struct
 from dataclasses import replace
 from pathlib import Path
@@ -11,10 +12,24 @@ from scarecrow.components.assets import (
     inspect_asset,
     verify_with_owner,
 )
+from scarecrow.components.gguf_metadata import (
+    MAX_ARRAY_ITEMS,
+    MAX_ARRAY_VALUES,
+    MAX_VALUES,
+    Reader,
+    inspect_metadata,
+)
 
 
 def gguf_bytes(
-    *, architecture="gemma4", extra=None, kind=0, shape=1, offset=0, payload=b"\0\0\0\0"
+    *,
+    architecture="gemma4",
+    extra=None,
+    arrays=None,
+    kind=0,
+    shape=1,
+    offset=0,
+    payload=b"\0\0\0\0",
 ):
     """Encode GGUF v3 with one real descriptor and synthetic tensor payload."""
 
@@ -23,16 +38,68 @@ def gguf_bytes(
         return struct.pack("<Q", len(raw)) + raw
 
     metadata = {"general.architecture": architecture, **(extra or {})}
-    result = b"GGUF" + struct.pack("<IQQ", 3, 1, len(metadata))
+    arrays = arrays or {}
+    result = b"GGUF" + struct.pack("<IQQ", 3, 1, len(metadata) + len(arrays))
     for key, value in metadata.items():
         result += text(key)
         if isinstance(value, str):
             result += struct.pack("<I", 8) + text(value)
         else:
             result += struct.pack("<II", 4, value)
+    formats = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "B"}
+    formats.update({10: "Q", 11: "q", 12: "d"})
+    for key, (subtype, count) in arrays.items():
+        result += text(key) + struct.pack("<IIQ", 9, subtype, count)
+        if subtype == 8:
+            result += struct.pack("<Q", 0) * count
+        elif subtype in formats:
+            result += struct.pack("<" + formats[subtype], 0) * count
+        else:
+            raise ValueError("fixture requires a supported scalar array subtype")
     result += text("token_embd.weight") + struct.pack("<IQIQ", 1, shape, kind, offset)
     result += b"\0" * (-len(result) % 32)
     return result + payload
+
+
+def test_large_tokenizer_arrays_are_bounded_and_inspected():
+    arrays = {
+        "tokenizer.ggml.tokens": (8, 262_144),
+        "tokenizer.ggml.scores": (6, 262_144),
+        "tokenizer.ggml.token_type": (5, 262_144),
+        "tokenizer.ggml.merges": (8, 514_906),
+    }
+    data = gguf_bytes(arrays=arrays)
+    metadata = inspect_metadata(io.BytesIO(data), len(data))
+    assert metadata.architecture == "gemma4"
+    assert len(data) < 64 * 1024 * 1024
+
+
+def test_gguf_array_limits_reject_oversized_malformed_nested_and_short_values():
+    oversized = Reader(io.BytesIO(struct.pack("<IQ", 8, MAX_ARRAY_ITEMS + 1)))
+    with pytest.raises(ValueError, match="Invalid GGUF array"):
+        oversized.value(9)
+
+    aggregate = Reader(io.BytesIO(struct.pack("<IQ", 8, MAX_ARRAY_ITEMS)))
+    aggregate.array_values = MAX_ARRAY_VALUES - MAX_ARRAY_ITEMS + 1
+    with pytest.raises(ValueError, match="array value budget"):
+        aggregate.value(9)
+
+    malformed = Reader(io.BytesIO(struct.pack("<IQ", 13, 0)))
+    with pytest.raises(ValueError, match="Invalid GGUF array"):
+        malformed.value(9)
+
+    nested = Reader(io.BytesIO(struct.pack("<IQ", 9, 1) * 6))
+    with pytest.raises(ValueError, match="value budget"):
+        nested.value(9)
+
+    short = Reader(io.BytesIO(struct.pack("<IQ", 8, 1) + struct.pack("<Q", 4) + b"ab"))
+    with pytest.raises(ValueError, match="Incomplete GGUF header"):
+        short.value(9)
+
+    value_budget = Reader(io.BytesIO(b"\0"))
+    value_budget.items = MAX_VALUES
+    with pytest.raises(ValueError, match="value budget"):
+        value_budget.value(0)
 
 
 @pytest.fixture
@@ -174,6 +241,9 @@ def test_native_selection_regressions_execute(tmp_path):
         "native/ScarecrowMac/Models/ScarecrowBridgeAudioControls.swift",
         "native/ScarecrowMac/Models/ScarecrowLiveRecordingTypes.swift",
         "native/ScarecrowMac/Models/ScarecrowLiveSummary.swift",
+        "native/ScarecrowMac/Models/ScarecrowLiveSummaryAssembly.swift",
+        "native/ScarecrowMac/Models/ScarecrowSpeakerTurn.swift",
+        "native/ScarecrowMac/Models/ScarecrowTranscriptFormat.swift",
         "native/ScarecrowMac/Models/ScarecrowBridgeEventTypes.swift",
         "native/ScarecrowMac/Models/ScarecrowBridgeWireTypes.swift",
         "native/ScarecrowMac/Services/ScarecrowBridgeDocumentTransport.swift",
@@ -186,7 +256,17 @@ def test_native_selection_regressions_execute(tmp_path):
         "native/ScarecrowMac/ViewModels/ScarecrowModelsViewModel.swift",
         "native/ScarecrowMacTests/ScarecrowComponentSelectionTests.swift",
     ]
-    source = "\n".join((root / path).read_text() for path in paths)
+    parts = []
+    for model_path in paths:
+        part = (root / model_path).read_text()
+        if model_path.endswith("ScarecrowTranscriptFormat.swift"):
+            # Include the production Foundation value/validator/display model;
+            # its separate recorder extension requires the full AppKit VM graph.
+            boundary = "\nextension ScarecrowLocalRecorderViewModel {"
+            assert part.count(boundary) == 1
+            part = part.split(boundary, 1)[0]
+        parts.append(part)
+    source = "\n".join(parts)
     source = source.replace("@testable import ScarecrowMac", "")
     # This Foundation-only source closure does not reference shared-module symbols.
     source = source.replace("import ScarecrowShared", "")

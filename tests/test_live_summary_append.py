@@ -17,6 +17,7 @@ from pathlib import Path
 from scarecrow.live_speaker_labels import append_op
 from scarecrow.live_summary import DUTY_FACTOR, LiveSummaryScheduler
 from scarecrow.live_summary_sections import (
+    _Line,
     append_new_items,
     format_stamp,
     parse_stamp_prefix,
@@ -44,7 +45,16 @@ from tests.test_live_summary import (
 
 
 def line(text: str, elapsed: float, source: str = "mic") -> dict[str, object]:
-    return {"type": "transcript", "text": text, "source": source, "elapsed": elapsed}
+    return {
+        "type": "transcript",
+        "text": text,
+        "source": source,
+        "elapsed": elapsed,
+        "words": [
+            [elapsed + i * 0.1, elapsed + (i + 1) * 0.1, word]
+            for i, word in enumerate(text.split())
+        ],
+    }
 
 
 def answer(**lists: list[str]) -> str:
@@ -153,18 +163,84 @@ def test_ordinary_refresh_sends_only_new_stamped_lines(tmp_path: Path) -> None:
         assert "- [0:12] FIRST_POINT" in prompts[1]  # read-only summary
         document = sidecar(directory)
         assert document["schema"] == 2
-        assert document["sections"]["key_points"] == [
+        assert [
+            {k: v for k, v in i.items() if k != "id"}
+            for i in document["sections"]["key_points"]
+        ] == [
             {"text": "FIRST_POINT", "t": 12.0},
             {"text": "SECOND_POINT", "t": 95.0},
         ]
         for key in ("key_points", "decisions", "action_items", "open_questions"):
             for item in document["sections"][key] + document["stored_state"][key]:
-                assert set(item) == {"text", "t"}
+                assert set(item) == {"id", "text", "t"}
                 assert isinstance(item["t"], float)
         assert pass_b_prompts(child) == []  # no annotations, no pass B
         assert rewrite_prompts(child) == []
     finally:
         scheduler.end()
+
+
+def test_ordinary_appends_reuse_active_context_and_names_without_replay(tmp_path):
+    child = FakeChild(
+        [answer(key_points=["New fact one"]), answer(key_points=["New fact two"])]
+    )
+    scheduler, _ = scheduler_for(child)
+    scheduler._session_dir = tmp_path
+    scheduler._stored_state = sections("Existing summary")
+    scheduler._entries = [
+        ("old", "mic"),
+        ("new-1", "sys"),
+        ("new-2", "mic"),
+    ]
+    scheduler._all_lines = [
+        _Line("old", "mic", "Previously spoken transcript", 1.0),
+        _Line("new-1", "sys", "The guest mentions the event.", 2.0),
+        _Line("new-2", "mic", "The host asks a follow-up.", 3.0),
+    ]
+    scheduler._included_entries = {"old"}
+    scheduler._pending_lines = [scheduler._all_lines[1]]
+    scheduler._annotation_events = [
+        note_event("Interview between AP and Matt Dinniman.", "ctx", "CONTEXT")
+    ]
+    scheduler._speaker_ops = [
+        {
+            "op": "label",
+            "op_id": "label-ap",
+            "ts": "2026-10-11T00:00:00Z",
+            "speaker_id": "ls:mic",
+            "name": "AP",
+        },
+        {
+            "op": "label",
+            "op_id": "label-matt",
+            "ts": "2026-10-11T00:00:00Z",
+            "speaker_id": "ls:sys",
+            "name": "Matt",
+        },
+    ]
+    generation = scheduler._generation
+
+    assert scheduler._run_pass_a(
+        generation, scheduler._stored_state, scheduler._pending_lines
+    )
+    scheduler._pending_lines = [scheduler._all_lines[2]]
+    assert scheduler._run_pass_a(
+        generation, scheduler._stored_state, scheduler._pending_lines
+    )
+
+    prompts = pass_a_prompts(child)
+    assert len(prompts) == 2
+    assert "Interview between AP and Matt Dinniman." in prompts[0]
+    assert "Interview between AP and Matt Dinniman." in prompts[1]
+    assert "'ls:mic': 'AP'" in prompts[0] and "'ls:sys': 'Matt'" in prompts[0]
+    assert "'ls:mic': 'AP'" in prompts[1] and "'ls:sys': 'Matt'" in prompts[1]
+    assert "The guest mentions the event." in prompts[0]
+    assert "The guest mentions the event." not in prompts[1]
+    assert "The host asks a follow-up." in prompts[1]
+    assert "Previously spoken transcript" not in prompts[0]
+    assert "Previously spoken transcript" not in prompts[1]
+    assert scheduler._included_entries == {"old", "new-1", "new-2"}
+    assert scheduler._pending_lines == []
 
 
 def _run_ops(tmp_path: Path, ops: list[dict[str, object]]) -> FakeChild:
@@ -173,13 +249,23 @@ def _run_ops(tmp_path: Path, ops: list[dict[str, object]]) -> FakeChild:
     child = FakeChild()
     scheduler, _ = scheduler_for(child)
     events: list = []
+    append_event(directory, line("alpha bravo " + words(75), 0.0))
+    append_event(directory, line("Other source", 0.1, source="sys"))
+    initial_ops = 0
+    if any(op["op"] == "unsplit" for op in ops):
+        append_op(directory, {"op": "split", "entry_id": "line_0", "at_words": [1]})
+        initial_ops = 1
     start(scheduler, directory, events)
     try:
-        append_event(directory, line("alpha bravo " + words(75), 0.0))
         wait_for(lambda: events)
         for op in ops:
-            append_op(directory, op)
-        wait_for(lambda: scheduler._seen_ops == len(ops))
+            create = op.get("create_new", False)
+            append_op(
+                directory,
+                {k: v for k, v in op.items() if k != "create_new"},
+                create_new=create,
+            )
+        wait_for(lambda: scheduler._seen_ops == initial_ops + len(ops))
         append_event(directory, line(words(75), 40.0, source="sys"))
         wait_for(lambda: len(events) >= 2 and len(child.prompts) >= 2)
         time.sleep(0.1)
@@ -188,18 +274,19 @@ def _run_ops(tmp_path: Path, ops: list[dict[str, object]]) -> FakeChild:
     return child
 
 
-def test_assign_and_unsplit_each_rewrite_once(tmp_path: Path) -> None:
+def test_assign_and_unsplit_never_rewrite_history(tmp_path: Path) -> None:
     assign = {
         "op": "assign",
         "entry_id": "line_0",
-        "speaker_id": "ls:9",
+        "create_new": True,
         "scope": "turn",
     }
     child = _run_ops(tmp_path / "assign", [assign])
-    assert len(rewrite_prompts(child)) == 1
-    assert "[0:00] [S:ls:9] alpha bravo" in rewrite_prompts(child)[0]
+    assert rewrite_prompts(child) == []
+    assert len(pass_a_prompts(child)) == 2
+    assert "alpha bravo" not in pass_a_prompts(child)[-1]
     child = _run_ops(tmp_path / "unsplit", [{"op": "unsplit", "entry_id": "line_0"}])
-    assert len(rewrite_prompts(child)) == 1
+    assert rewrite_prompts(child) == []
 
 
 def test_detect_split_label_merge_never_rewrite(tmp_path: Path) -> None:
@@ -215,7 +302,7 @@ def test_detect_split_label_merge_never_rewrite(tmp_path: Path) -> None:
             },
             {"op": "split", "entry_id": "line_0", "at_words": [1]},
             {"op": "label", "speaker_id": "ls:2", "name": "Alice"},
-            {"op": "merge", "from_speaker_id": "ls:2", "into_speaker_id": "ls:mic"},
+            {"op": "merge", "from_speaker_id": "ls:2", "into_speaker_id": "ls:sys"},
         ],
     )
     assert rewrite_prompts(child) == []
@@ -246,10 +333,13 @@ def test_pass_b_runs_once_per_annotation_change(tmp_path: Path) -> None:
         wait_for(lambda: len(events) == 2)
         assert len(pass_b_prompts(child)) == 1  # unchanged annotations: no pass B
         assert events[1]["sections"]["overview"] == "WITH_NOTE"
-        assert events[1]["sections"]["key_points"] == [
-            {"text": "Noted point", "t": 5.0},
-            {"text": "APPENDED", "t": 70.0},
+        items = events[1]["sections"]["key_points"]
+        assert [(i["text"], i["t"]) for i in items] == [
+            ("First", 5.0),
+            ("APPENDED", 70.0),
+            ("Noted point", 0.0),
         ]
+        assert len({i["id"] for i in items}) == 3
     finally:
         scheduler.end()
 
@@ -333,20 +423,18 @@ def test_duty_throttle_excludes_suspended_time(tmp_path: Path) -> None:
 def _assign(directory: Path, entry_id: str = "line_0") -> None:
     append_op(
         directory,
-        {"op": "assign", "entry_id": entry_id, "speaker_id": "ls:9", "scope": "turn"},
+        {"op": "assign", "entry_id": entry_id, "scope": "turn"},
+        create_new=True,
     )
 
 
-def test_failed_pass_b_after_rewrite_is_retried(tmp_path: Path) -> None:
+def test_reassignment_does_not_regenerate_unchanged_note(tmp_path: Path) -> None:
     directory = make_session(tmp_path)
     child = FakeChild(
         [
             answer(key_points=["First"]),
             json.dumps(sections("WITH_NOTE")),
-            json.dumps(sections("REWRITTEN")),
-            "pass B garbage",  # invalid output keeps the child alive
             answer(key_points=["Later"]),
-            json.dumps(sections("RETRY_OK")),
         ]
     )
     scheduler, _ = scheduler_for(child)
@@ -356,28 +444,28 @@ def test_failed_pass_b_after_rewrite_is_retried(tmp_path: Path) -> None:
     try:
         append_event(directory, line(words(75), 0.0))
         wait_for(lambda: events)
-        _assign(directory, "line_1")  # line_0 is the note
+        before = sidecar(directory)["sections"]
+        _assign(directory, "line_1")
         wait_for(lambda: scheduler._seen_ops == 1)
         append_event(directory, line(words(75), 40.0))
-        wait_for(lambda: len(events) == 2)
-        assert len(rewrite_prompts(child)) == 1
-        assert events[1]["status"] == "annotations_unavailable"
-        assert events[1]["sections"]["overview"] == "REWRITTEN"
-        append_event(directory, line(words(75), 80.0))
-        wait_for(lambda: len(events) == 3)
-        assert len(pass_b_prompts(child)) == 3  # the failed pass B is retried
-        assert events[2]["status"] == "ok"
-        assert events[2]["sections"]["overview"] == "RETRY_OK"
+        wait_for(lambda: len(pass_a_prompts(child)) == 2 and not scheduler._in_flight)
+        assert rewrite_prompts(child) == []
+        assert len(pass_b_prompts(child)) == 1
+        after = sidecar(directory)
+        assert after["sections"]["overview"] == before["overview"]
+        assert after["sections"]["key_points"][0] == before["key_points"][0]
+        assert after["sections"]["key_points"][-1]["t"] == 40.0
+        assert after["warnings"] == ["attribution_may_lag"]
     finally:
         scheduler.end()
 
 
-def test_assign_above_rebuild_ceiling_reports_attribution_may_lag(
+def test_assign_reports_session_sticky_attribution_may_lag(
     tmp_path: Path,
 ) -> None:
     directory = make_session(tmp_path)
     child = FakeChild()
-    scheduler, _ = scheduler_for(child, max_rebuild_words=10)
+    scheduler, _ = scheduler_for(child)
     events: list = []
     start(scheduler, directory, events)
     try:
@@ -386,9 +474,9 @@ def test_assign_above_rebuild_ceiling_reports_attribution_may_lag(
         _assign(directory)
         wait_for(lambda: scheduler._seen_ops == 1)
         append_event(directory, line(words(75), 40.0))
-        wait_for(lambda: len(events) == 2)
+        wait_for(lambda: len(pass_a_prompts(child)) == 2 and not scheduler._in_flight)
         assert rewrite_prompts(child) == []
-        assert events[1]["status"] == "attribution_may_lag"
+        assert sidecar(directory)["status"] == "attribution_may_lag"
     finally:
         scheduler.end()
 

@@ -12,7 +12,7 @@ import os
 import threading
 from collections import deque
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -143,7 +143,7 @@ class QueueDecisionAdapter(DecisionAdapter):
             return None
         try:
             return future.result(timeout=timeout)
-        except (FutureTimeout, RuntimeError):
+        except (CancelledError, FutureTimeout, RuntimeError):
             return None
 
 
@@ -174,7 +174,12 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
         journal = Path(session_dir) / self.JOURNAL_DIR
         journal.mkdir(parents=True, exist_ok=True)
         (journal / "resolved").mkdir(exist_ok=True)
+        stale_futures: tuple[Future[DecisionResult], ...] = ()
         with self._lock:
+            if self._journal_dir != journal:
+                stale_futures = tuple(self._futures.values())
+                self._pending.clear()
+                self._futures.clear()
             self._journal_dir = journal
             self._replayed.clear()
             for path in sorted(journal.glob("*.json")):
@@ -193,6 +198,8 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
                 if request.request_id not in self._futures:
                     self._futures[request.request_id] = Future()
                     self._pending.append(request)
+        for future in stale_futures:
+            future.cancel()
 
     def request(self, request: DecisionRequest) -> DecisionResult | None:
         journal = self._journal_dir
@@ -242,13 +249,14 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
             self._replayed.clear()
 
     def resolve(self, result: DecisionResult) -> bool:
-        journal = self._journal_dir
-        request_path = journal / f"{result.request_id}.json" if journal else None
-        resolved_path = (
-            journal / "resolved" / f"{result.request_id}.json" if journal else None
-        )
-        expected_kind: DecisionKind | None = None
         with self._lock:
+            journal = self._journal_dir
+            request_path = journal / f"{result.request_id}.json" if journal else None
+            resolved_path = (
+                journal / "resolved" / f"{result.request_id}.json" if journal else None
+            )
+            future = self._futures.get(result.request_id)
+            expected_kind: DecisionKind | None = None
             expected = next(
                 (
                     request
@@ -259,46 +267,51 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
             )
             if expected is not None:
                 expected_kind = expected.kind
-        if expected_kind is None and request_path is not None and request_path.exists():
-            try:
-                request_data = json.loads(request_path.read_text(encoding="utf-8"))
-                expected_kind = DecisionKind(str(request_data["kind"]))
-            except (OSError, ValueError, KeyError, json.JSONDecodeError):
-                return False
-        known = expected_kind is not None
-        if resolved_path is not None and resolved_path.exists():
-            try:
-                resolved_data = json.loads(resolved_path.read_text(encoding="utf-8"))
-                if DecisionKind(str(resolved_data["kind"])) is not result.kind:
+            if resolved_path is not None and resolved_path.exists():
+                try:
+                    resolved_data = json.loads(
+                        resolved_path.read_text(encoding="utf-8")
+                    )
+                    if DecisionKind(str(resolved_data["kind"])) is not result.kind:
+                        return False
+                    if bool(resolved_data.get("accepted", True)):
+                        return True
+                except (OSError, ValueError, KeyError, json.JSONDecodeError):
                     return False
-                if bool(resolved_data.get("accepted", True)):
-                    return True
-            except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            if future is None:
                 return False
-        if not known:
-            return False
-        if expected_kind is not result.kind:
-            return False
-        if resolved_path is not None and result.accepted:
-            self._atomic_write(
-                resolved_path,
-                {
-                    "request_id": result.request_id,
-                    "kind": result.kind.value,
-                    "value": result.value,
-                    "accepted": result.accepted,
-                    "note": result.note,
-                },
-            )
-            if request_path is not None:
-                request_path.unlink(missing_ok=True)
-        super().resolve(result)
-        with self._lock:
+            if (
+                expected_kind is None
+                and request_path is not None
+                and request_path.exists()
+            ):
+                try:
+                    request_data = json.loads(request_path.read_text(encoding="utf-8"))
+                    expected_kind = DecisionKind(str(request_data["kind"]))
+                except (OSError, ValueError, KeyError, json.JSONDecodeError):
+                    return False
+            if expected_kind is None or expected_kind is not result.kind:
+                return False
+            if resolved_path is not None and result.accepted:
+                self._atomic_write(
+                    resolved_path,
+                    {
+                        "request_id": result.request_id,
+                        "kind": result.kind.value,
+                        "value": result.value,
+                        "accepted": result.accepted,
+                        "note": result.note,
+                    },
+                )
+                if request_path is not None:
+                    request_path.unlink(missing_ok=True)
+            self._futures.pop(result.request_id, None)
             self._pending = deque(
                 request
                 for request in self._pending
                 if request.request_id != result.request_id
             )
+        future.set_result(result)
         return True
 
 
