@@ -1,0 +1,300 @@
+"""Closed-set speaker roster for the live speaker journal.
+
+A ``roster`` op declares the meeting's participants (0 to 12 members). While the
+latest non-undone roster op has members, the fold is closed: every transcript
+entry resolves to exactly one member and ``speakers`` lists only the members.
+An empty roster, or one undone, returns the journal to open-set behavior.
+
+Journaled shapes (``op``, ``op_id`` and ``ts`` as for every journal op):
+
+* ``roster``: ``{members: [{id: "ls:<n>", name, home: mic|sys|any}]}``.
+* ``bind``: ``{source, cluster, member, by: auto|human, entry_id?}`` maps a
+  per-source voice cluster (the opaque ``cluster`` key a roster ``detect``
+  carries) to a member; ``entry_id`` is the picked line and is required for
+  ``by="human"``.
+* ``exclude``: ``{entry_id}`` hides a transcript line; ``undo`` reverses it.
+
+Resolution per entry, strongest first: line-only human ``assign`` to a member,
+latest human ``bind`` of the entry's cluster, latest auto ``bind``, the
+``detect`` speaker when it is a member, a casefolded name match of the entry's
+pre-roster speaker, the previous same-source entry's member, then the source
+prior. Ids of members from superseded roster ops resolve to the current member
+with the same casefolded name, so editing the roster keeps earlier evidence.
+
+Provenance: only a line-only human ``assign`` and the ``entry_id`` of the
+latest human ``bind`` of its own cluster are human. Every other entry, even one
+relabeled by a human bind, stays automatic. ``fold`` exposes the human set as
+``LiveSpeakerState.human_entries``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from typing import NamedTuple
+
+MAX_ROSTER_MEMBERS = 12
+HOMES = ("mic", "sys", "any")
+BIND_SOURCES = ("mic", "sys")
+BIND_AUTHORS = ("auto", "human")
+ROSTER_OPS = frozenset({"roster", "bind", "exclude"})
+_ID_KEYS = ("speaker_id", "from_speaker_id", "into_speaker_id", "member")
+# Ops that create or reshape speakers; a closed set rejects them at admission.
+_OPEN_SET_ONLY = frozenset({"label", "merge", "split", "unsplit"})
+
+
+class RosterFold(NamedTuple):
+    """Roster-mode half of the fold: assignments, speakers and provenance."""
+
+    assignments: dict[str, str]
+    speakers: dict[str, dict[str, object]]
+    roster: tuple[dict[str, object], ...]
+    prior: dict[str, str]
+    human_entries: frozenset[str]
+
+
+def validate_roster_fields(
+    kind: str, op: Mapping[str, object], res: dict[str, object]
+) -> None:
+    """Validate the ``roster``, ``bind`` or ``exclude`` fields into ``res``."""
+    from .live_speaker_labels import MAX_NAME_LENGTH, _check_str
+
+    if kind == "exclude":
+        res["entry_id"] = _check_str(op.get("entry_id"), "entry_id")
+    elif kind == "bind":
+        if op.get("source") not in BIND_SOURCES:
+            raise ValueError("bind source must be 'mic' or 'sys'")
+        if op.get("by") not in BIND_AUTHORS:
+            raise ValueError("bind by must be 'auto' or 'human'")
+        res["source"], res["by"] = op["source"], op["by"]
+        res["cluster"] = _check_str(op.get("cluster"), "cluster")
+        res["member"] = _check_member_id(_check_str(op.get("member"), "member"))
+        if res["by"] == "human" or "entry_id" in op:
+            res["entry_id"] = _check_str(op.get("entry_id"), "entry_id")
+    else:
+        members = op.get("members")
+        if not isinstance(members, (list, tuple)):
+            raise ValueError("members must be a list")
+        if len(members) > MAX_ROSTER_MEMBERS:
+            raise ValueError(f"a roster holds at most {MAX_ROSTER_MEMBERS} members")
+        clean: list[dict[str, str]] = []
+        for raw in members:
+            if not isinstance(raw, Mapping) or set(raw) != {"id", "name", "home"}:
+                raise ValueError("roster member needs exactly id, name and home")
+            if raw["home"] not in HOMES:
+                raise ValueError("roster home must be 'mic', 'sys' or 'any'")
+            clean.append(
+                {
+                    "id": _check_member_id(_check_str(raw["id"], "member id")),
+                    "name": _check_str(raw["name"], "name", MAX_NAME_LENGTH),
+                    "home": raw["home"],
+                }
+            )
+        if len({m["id"] for m in clean}) != len(clean) or len(
+            {m["name"].casefold() for m in clean}
+        ) != len(clean):
+            raise ValueError("roster member ids and names must be unique")
+        res["members"] = clean
+
+
+def _check_member_id(value: str) -> str:
+    """Member ids are numeric ``ls:<n>`` so they never collide with ``ls:mic``."""
+    number = value[3:] if value.startswith("ls:") else ""
+    if not number.isascii() or not number.isdigit():
+        raise ValueError("member id must look like 'ls:<n>'")
+    return value
+
+
+def members_of(op: Mapping[str, object]) -> list[dict[str, str]]:
+    """Members of a ``roster`` op, tolerating ops that bypassed ``validate_op``."""
+    raw_members = op.get("members") if op.get("op") == "roster" else None
+    members = []
+    for raw in raw_members if isinstance(raw_members, (list, tuple)) else ():
+        if (
+            isinstance(raw, Mapping)
+            and isinstance(raw.get("id"), str)
+            and isinstance(raw.get("name"), str)
+            and raw["name"].strip()
+        ):
+            home = raw.get("home")
+            members.append(
+                {
+                    "id": raw["id"],
+                    "name": raw["name"],
+                    "home": home if home in HOMES else "any",
+                }
+            )
+    return members
+
+
+def active_members(active: Sequence[Mapping[str, object]]) -> list[dict[str, str]]:
+    """Members of the latest roster op in already reconciled (undo-applied) ops."""
+    members: list[dict[str, str]] = []
+    for op in active:
+        if op.get("op") == "roster":
+            members = members_of(op)
+    return members
+
+
+def current_members(ops: Sequence[Mapping[str, object]]) -> list[dict[str, str]]:
+    """Members of the active roster in a raw journal; ``[]`` is open-set."""
+    from .live_speaker_changes import reconciled_ops
+
+    return active_members(reconciled_ops(ops))
+
+
+def referenced_ids(op: Mapping[str, object]) -> list[str]:
+    """Every speaker id an op names, including roster members and bind targets."""
+    found = [op.get(key) for key in _ID_KEYS]
+    found += [member["id"] for member in members_of(op)]
+    return [value for value in found if isinstance(value, str)]
+
+
+def roster_op_from_names(entries: Sequence[tuple[str, str]], ops) -> dict:
+    """Build a normalized ``roster`` op from ``(name, home)`` pairs.
+
+    Ids are fresh ``ls:<n>`` allocated after every id the journal ever named
+    (``next_speaker_id`` also scans roster members). A name matching an
+    existing labeled speaker still gets a fresh id; the fold maps the older
+    speaker by name. An empty ``entries`` returns the journal to open-set.
+    """
+    from .live_speaker_labels import next_speaker_id, validate_op
+
+    first = int(next_speaker_id(ops).partition(":")[2])
+    return validate_op(
+        {
+            "op": "roster",
+            "members": [
+                {"id": f"ls:{first + index}", "name": name, "home": home}
+                for index, (name, home) in enumerate(entries)
+            ],
+        }
+    )
+
+
+def check_admission(op: Mapping[str, object], state, ops) -> None:
+    """Reject ops a closed set (or a stale roster/bind) cannot take."""
+    kind = op["op"]
+    members = {member["id"] for member in state.roster}
+    if kind == "roster":
+        used = {sid for prior in ops for sid in referenced_ids(prior)}
+        if used & {member["id"] for member in members_of(op)}:
+            raise ValueError("roster member ids must be fresh")
+    elif kind == "bind":
+        if op["member"] not in members:
+            raise ValueError("bind requires a current roster member")
+    elif members and kind in _OPEN_SET_ONLY:
+        raise ValueError(f"{kind} is not allowed while a roster is active")
+    elif members and kind == "assign" and op["speaker_id"] not in members:
+        raise ValueError("assign requires a roster member while a roster is active")
+
+
+def excluded_entries(
+    active: Sequence[Mapping[str, object]],
+    splits: Mapping[str, Sequence[int]],
+) -> tuple[str, ...]:
+    """Entry ids hidden by non-undone ``exclude`` ops, split children included."""
+    from .live_speaker_split import sub_entry_ids
+
+    hidden: dict[str, None] = {}
+    for op in active:
+        if op.get("op") == "exclude":
+            entry_id = str(op.get("entry_id", ""))
+            hidden[entry_id] = None
+            if entry_id in splits:
+                hidden.update(dict.fromkeys(sub_entry_ids(entry_id, splits[entry_id])))
+    return tuple(hidden)
+
+
+def source_priors(members: Sequence[Mapping[str, str]]) -> dict[str, str]:
+    """Member id each source falls back to: mic -> owner, sys -> first non-owner."""
+    ids = [member["id"] for member in members]
+    owner = next((m["id"] for m in members if m["home"] == "mic"), ids[0])
+    guest = next((m["id"] for m in members if m["home"] == "sys"), None)
+    if guest is None:
+        guest = next((sid for sid in ids if sid != owner), owner)
+    return {"mic": owner, "sys": guest}
+
+
+def fold_roster(
+    members: Sequence[Mapping[str, str]],
+    active: Sequence[Mapping[str, object]],
+    entry_list: Sequence[tuple[str, str]],
+    old_assignments: Mapping[str, str],
+    old_names: Mapping[str, str],
+    canon: Callable[[str], str],
+    excluded: Sequence[str],
+) -> RosterFold:
+    """Resolve every entry to a roster member (see the module docstring).
+
+    ``old_assignments`` and ``old_names`` are the open-set fold's speaker per
+    entry and display name per speaker id; they only feed the name match and
+    never gate the roster evidence read from ``active`` directly.
+    """
+    by_name = {m["name"].casefold(): m["id"] for m in members}
+    historic: dict[str, str] = {}
+    for op in active:
+        historic.update({m["id"]: m["name"].casefold() for m in members_of(op)})
+
+    def member_for(raw_id: object) -> str | None:
+        folded = historic.get(canon(str(raw_id)))
+        return by_name.get(folded) if folded else None
+
+    detected: dict[str, str] = {}
+    cluster_of: dict[str, str] = {}
+    pinned: dict[str, str] = {}
+    human_bind: dict[tuple[str, str], tuple[str, object]] = {}
+    auto_bind: dict[tuple[str, str], str] = {}
+    for op in active:
+        kind, entry_id = op.get("op"), str(op.get("entry_id", ""))
+        member = member_for(op.get("member" if kind == "bind" else "speaker_id", ""))
+        if kind == "detect":
+            if member is not None:
+                detected[entry_id] = member
+            if isinstance(op.get("cluster"), str):
+                cluster_of[entry_id] = str(op["cluster"])
+        elif kind == "assign" and member is not None:
+            pinned[entry_id] = member
+        elif kind == "bind" and member is not None:
+            key = (str(op.get("source", "")), str(op.get("cluster", "")))
+            if op.get("by") == "human":
+                human_bind[key] = (member, op.get("entry_id"))
+            else:
+                auto_bind[key] = member
+
+    prior = source_priors(members)
+    hidden = set(excluded)
+    previous: dict[str, str] = {}
+    assignments: dict[str, str] = {}
+    human: set[str] = set()
+    for entry_id, source in entry_list:
+        key = (source, cluster_of[entry_id]) if entry_id in cluster_of else None
+        member = pinned.get(entry_id)
+        if member is not None:
+            human.add(entry_id)
+        elif key in human_bind:
+            member = human_bind[key][0]
+            if human_bind[key][1] == entry_id:
+                human.add(entry_id)
+        elif key in auto_bind:
+            member = auto_bind[key]
+        else:
+            name = old_names.get(old_assignments.get(entry_id, ""), "")
+            member = detected.get(entry_id) or by_name.get(name.casefold())
+        member = member or previous.get(source) or prior.get(source, prior["sys"])
+        assignments[entry_id] = member
+        if entry_id not in hidden:
+            previous[source] = member
+
+    roster = tuple({**m, "color_index": index} for index, m in enumerate(members))
+    speakers = {
+        m["id"]: {
+            "name": m["name"],
+            "human": False,
+            "color_index": index,
+            "default": False,
+            "provisional": False,
+            "roster": True,
+        }
+        for index, m in enumerate(members)
+    }
+    return RosterFold(assignments, speakers, roster, prior, frozenset(human))

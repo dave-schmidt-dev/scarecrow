@@ -7,11 +7,11 @@ journal, reconciles assignments, and emits bounded bridge events.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from scarecrow.capture_executor import RuntimeCommandError
 from scarecrow.live_speaker_labels import (
-    LiveSpeakerState,
     append_op,
     current_source_entries,
     fold,
@@ -107,12 +107,7 @@ def handle_live_speaker_op(
             ops, skipped = read_ops(session_path)
             speaker_state = fold(ops, spoken)
             if skipped:
-                speaker_state = LiveSpeakerState(
-                    speakers=speaker_state.speakers,
-                    assignments=speaker_state.assignments,
-                    notices=skipped,
-                    splits=speaker_state.splits,
-                )
+                speaker_state = replace(speaker_state, notices=skipped)
     except (RecordingDocumentError, OSError) as exc:
         raise RuntimeCommandError(
             RuntimeErrorCode.UNAVAILABLE,

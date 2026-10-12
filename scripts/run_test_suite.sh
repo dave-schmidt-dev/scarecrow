@@ -414,6 +414,7 @@ TEST_FILES=(
   tests/test_service_summarizer.py
   tests/test_service_job_snapshots.py
   tests/test_live_speaker_labels.py
+  tests/test_live_speaker_roster.py
   tests/test_live_speaker_split.py
   tests/test_live_speaker_detection.py
   tests/test_live_speaker_changes.py

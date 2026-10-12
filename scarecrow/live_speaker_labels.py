@@ -22,6 +22,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .live_speaker_roster import (
+    ROSTER_OPS,
+    active_members,
+    check_admission,
+    current_members,
+    excluded_entries,
+    fold_roster,
+    referenced_ids,
+    validate_roster_fields,
+)
 from .live_speaker_split import sub_entry_ids, validate_at_words
 
 JOURNAL_FILENAME = "speaker_ops.jsonl"
@@ -37,6 +47,7 @@ _OP_KEYS = {
         "confidence",
         "provisional",
         "promotion",
+        "cluster",
     },
     "label": {"op", "op_id", "ts", "speaker_id", "name"},
     "assign": {"op", "op_id", "ts", "entry_id", "speaker_id", "scope"},
@@ -45,6 +56,9 @@ _OP_KEYS = {
     "unsplit": {"op", "op_id", "ts", "entry_id"},
     "undo": {"op", "op_id", "ts", "target_op_id"},
     "snapshot": {"op", "op_id", "ts"},
+    "roster": {"op", "op_id", "ts", "members"},
+    "bind": {"op", "op_id", "ts", "source", "cluster", "member", "by", "entry_id"},
+    "exclude": {"op", "op_id", "ts", "entry_id"},
 }
 
 
@@ -56,6 +70,13 @@ class LiveSpeakerState:
     assignments: dict[str, str]
     notices: int = 0
     splits: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    # Closed-set roster (empty tuple = open-set): members in roster order with
+    # ``color_index``, the per-source fallback member ids, and the entries whose
+    # speaker is human provenance (roster mode only; see live_speaker_roster).
+    roster: tuple[dict[str, object], ...] = ()
+    roster_prior: dict[str, str] = field(default_factory=dict)
+    human_entries: frozenset[str] = frozenset()
+    excluded: tuple[str, ...] = ()
 
 
 def _check_str(
@@ -113,6 +134,8 @@ def validate_op(op: Mapping[str, object]) -> dict[str, object]:
                 if type(op[flag]) is not bool:
                     raise ValueError(f"{flag} must be a boolean")
                 res[flag] = op[flag]
+        if "cluster" in op:
+            res["cluster"] = _check_str(op["cluster"], "cluster")
     elif raw_op == "label":
         res["name"] = _check_str(op.get("name"), "name", MAX_NAME_LENGTH)
     elif raw_op == "assign":
@@ -131,6 +154,8 @@ def validate_op(op: Mapping[str, object]) -> dict[str, object]:
         res["from_speaker_id"], res["into_speaker_id"] = f_id, i_id
     elif raw_op == "undo":
         res["target_op_id"] = _check_str(op.get("target_op_id"), "target_op_id")
+    elif raw_op in ROSTER_OPS:
+        validate_roster_fields(raw_op, op, res)
     return res
 
 
@@ -236,6 +261,7 @@ def validate_current(op, ops, entries):
     if entry is not None and entry not in parents and entry not in state.assignments:
         raise ValueError(f"unknown entry_id: {entry}")
     kind = op["op"]
+    check_admission(op, state, ops)
     if kind in {"label", "assign"}:
         target = op["speaker_id"]
         if target not in known or canon(target) != target:
@@ -314,6 +340,8 @@ def append_op(
         entries = []
     assigned = {**op}
     if create_new:
+        if current_members(ops):
+            raise ValueError("create_new is not allowed while a roster is active")
         if assigned.get("op") not in {"assign", "detect"} or "speaker_id" in assigned:
             raise ValueError(
                 "create-new requires assign/detect without an existing target"
@@ -373,9 +401,8 @@ def next_speaker_id(ops: Sequence[Mapping[str, object]]) -> str:
     """Allocate the next opaque live speaker id ls:<n>."""
     max_n, pattern = 0, re.compile(r"^ls:(\d+)$")
     for op in ops:
-        for k in ("speaker_id", "from_speaker_id", "into_speaker_id"):
-            val = op.get(k)
-            if isinstance(val, str) and (m := pattern.match(val)):
+        for val in referenced_ids(op):
+            if m := pattern.match(val):
                 max_n = max(max_n, int(m.group(1)))
     return f"ls:{max_n + 1}"
 
@@ -412,6 +439,9 @@ def fold(
     from .live_speaker_changes import canonicalizer, reconciled_ops
 
     active_ops = reconciled_ops(ops)
+    members = active_members(active_ops)
+    if members:  # closed set: mid-line splits are off, lines stay whole
+        active_ops = [o for o in active_ops if o.get("op") not in {"split", "unsplit"}]
     canon = canonicalizer(active_ops)
     unsplit_parents = {
         str(op.get("entry_id", "")) for op in active_ops if op.get("op") == "unsplit"
@@ -562,6 +592,25 @@ def fold(
             apply_split(op)
 
     final_assignments = {eid: canon(spk) for eid, spk in assignments.items()}
+    excluded = excluded_entries(active_ops, splits)
+    if members:
+        resolved = fold_roster(
+            members,
+            active_ops,
+            entry_list,
+            final_assignments,
+            {**detect_names, **human_labels},
+            canon,
+            excluded,
+        )
+        return LiveSpeakerState(
+            speakers=resolved.speakers,
+            assignments=resolved.assignments,
+            roster=resolved.roster,
+            roster_prior=resolved.prior,
+            human_entries=resolved.human_entries,
+            excluded=excluded,
+        )
     spk_order: list[str] = []
     candidates = [final_assignments[eid] for eid, _ in entry_list] + [
         canon(str(op[k]))
@@ -607,6 +656,7 @@ def fold(
         speakers=speakers,
         assignments=final_assignments,
         splits=splits,
+        excluded=excluded,
     )
 
 
@@ -626,6 +676,12 @@ def snapshot(state: LiveSpeakerState, *, max_bytes: int = 65536) -> dict[str, ob
             for parent, indexes in getattr(state, "splits", {}).items()
         },
     }
+    # Roster facts are small and authoritative, so truncation never trims them.
+    if getattr(state, "roster", ()):
+        payload["roster"] = [dict(member) for member in state.roster]
+        payload["roster_prior"] = dict(state.roster_prior)
+    if getattr(state, "excluded", ()):
+        payload["excluded"] = list(state.excluded)
 
     def _size(data: dict[str, object]) -> int:
         return len(json.dumps(data, separators=(",", ":")).encode("utf-8"))

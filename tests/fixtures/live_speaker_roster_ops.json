@@ -1,0 +1,41 @@
+[
+  {
+    "op": "roster",
+    "op_id": "r1",
+    "ts": 1.0,
+    "members": [
+      {"id": "ls:1", "name": "A", "home": "mic"},
+      {"id": "ls:2", "name": "B", "home": "sys"},
+      {"id": "ls:3", "name": "C", "home": "any"}
+    ]
+  },
+  {
+    "op": "detect",
+    "op_id": "d1",
+    "ts": 2.0,
+    "entry_id": "line_1",
+    "speaker_id": "ls:2",
+    "confidence": 0.7,
+    "cluster": "c:sys:1"
+  },
+  {
+    "op": "bind",
+    "op_id": "b1",
+    "ts": 3.0,
+    "source": "sys",
+    "cluster": "c:sys:1",
+    "member": "ls:2",
+    "by": "auto"
+  },
+  {
+    "op": "bind",
+    "op_id": "b2",
+    "ts": 4.0,
+    "source": "sys",
+    "cluster": "c:sys:1",
+    "member": "ls:3",
+    "by": "human",
+    "entry_id": "line_1"
+  },
+  {"op": "exclude", "op_id": "x1", "ts": 5.0, "entry_id": "line_2"}
+]
