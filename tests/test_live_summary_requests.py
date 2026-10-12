@@ -8,11 +8,17 @@ from scarecrow.live_summary_context import (
     OVERVIEW_REWRITE_CHARS,
     OVERVIEW_SEGMENT_CHARS,
 )
+from scarecrow.live_summary_labels import (
+    MAX_REJECT_RECORDS,
+    REJECTS_FILENAME,
+    append_reject_record,
+)
 from scarecrow.live_summary_requests import (
     INPUT_BYTES,
     MAX_CONTENT_ATTEMPTS,
     MAX_CONTEXT_REWRITES,
     MAX_TRANSPORT_ATTEMPTS,
+    OUTPUT_BYTES,
     bounded_seed,
     context_rebase_schema,
     diagnose_output,
@@ -280,28 +286,23 @@ def test_pass_a_accepts_common_speaker_names_as_ordinary_prose(word):
     )
 
 
-def test_pass_a_canonicalizes_explicit_name_and_rejects_unsupported_labels():
+def test_pass_a_canonicalizes_explicit_name_and_degrades_unsupported_labels():
     names = {"ls:will": "Will"}
     named = batch("Will: We will ship Friday.")
     assert parse_output(
         json.dumps(named), speaker_ids=set(names), speaker_names=names
     ) == batch("[S:ls:will]: We will ship Friday.")
-    assert (
-        parse_output(
-            json.dumps(batch("Unidentified: We will ship Friday.")),
-            speaker_ids=set(names),
-            speaker_names=names,
-        )
-        is None
-    )
-    assert (
-        parse_output(
-            json.dumps(batch("Will: We will ship Friday.")),
-            speaker_ids={"ls:will", "ls:2"},
-            speaker_names={"ls:will": "Will", "ls:2": "Will"},
-        )
-        is None
-    )
+    # Unsupported and ambiguous labels lose the label, never the batch.
+    assert parse_output(
+        json.dumps(batch("Unidentified: We will ship Friday.")),
+        speaker_ids=set(names),
+        speaker_names=names,
+    ) == batch("We will ship Friday.")
+    assert parse_output(
+        json.dumps(batch("Will: We will ship Friday.")),
+        speaker_ids={"ls:will", "ls:2"},
+        speaker_names={"ls:will": "Will", "ls:2": "Will"},
+    ) == batch("We will ship Friday.")
 
     ordinary_labels = batch("Decision: ship Friday. Deadline: May 5.")
     assert (
@@ -471,7 +472,7 @@ def test_empty_speaker_map_accepts_markers_and_strips_them():
     parsed = parse_output(json.dumps(value), speaker_ids=set(), speaker_names={})
     assert parsed["overview_add"] == "opened the call"
     assert parsed["key_points"] == ["Ship Friday.", "Budget agreed"]
-    assert parsed["decisions"] == [""]
+    assert parsed["decisions"] == []  # a marker-only item is empty, so dropped
     assert parse_output(json.dumps(batch("[S:ls:1] kept")), speaker_ids=set()) == batch(
         "kept"
     )
@@ -500,8 +501,8 @@ def test_diagnose_output_reports_the_true_rejection_category():
     assert diagnose_output(long)[1] == "invalid_section_shape"
     labelled = json.dumps(batch("Speaker 1: said something"))
     assert diagnose_output(labelled, speaker_ids=set()) == (
+        batch("said something"),
         None,
-        "invalid_speaker_label",
     )
     assert diagnose_output(ok, speaker_ids=set())[1] is None
 
@@ -519,33 +520,41 @@ def test_pass_a_prompt_renders_markers_only_for_mapped_speakers():
     assert "never write [S:...] markers" in PASS_A_SYSTEM_UNATTRIBUTED
 
 
-def test_systematic_rejection_stops_shrinking_and_quarantines_nothing(tmp_path):
-    # Valid JSON that fails validation (a bare speaker label) with no speaker map.
-    bad = json.dumps(batch("Speaker 1: said something"))
-    child = FakeChild([bad] * 12)
+def test_systematic_rejection_is_bounded_then_quarantined(tmp_path, caplog):
+    # An over-long item is valid JSON that fails the section shape every time.
+    sentinel = "SYNTHETIC-REJECT-SENTINEL "
+    bad = json.dumps({**batch(""), "key_points": [sentinel + "x" * 240]})
+    child = FakeChild([bad] * MAX_CONTENT_ATTEMPTS + [json.dumps(batch("Next"))])
     scheduler, clock, _, _, events = bound(tmp_path, child)
     scheduler._pending_lines = [
-        _Line(f"line_{n}", "mic", "word " * 60, n) for n in range(10)
+        _Line(f"line_{n}", "mic", f"topic{n} " * 50, n) for n in range(10)
     ]
     scheduler._entries = [
         (line.entry_id, line.source) for line in scheduler._pending_lines
     ]
-    lengths = []
-    for _ in range(8):
+    for _ in range(MAX_CONTENT_ATTEMPTS):
         scheduler._refresh_once(scheduler._generation)
-        lengths.append(len(child.prompts[-1][1]))
         clock.advance(60)
-    assert lengths[0] > lengths[1] == lengths[-1]
-    assert scheduler._content_failures == 1
-    assert scheduler._summary_gaps == []
-    assert len(scheduler._pending_lines) == 10
-    assert {"invalid_output", "summary_validation_rejected"} <= set(
+    prompts = [prompt for _, prompt in child.prompts]
+    assert len(prompts) == MAX_CONTENT_ATTEMPTS
+    assert all("topic0 " in prompt for prompt in prompts)  # one anchor
+    assert len(prompts[0]) > len(prompts[1]) > len(prompts[2])  # each shrinks
+    [gap] = scheduler._summary_gaps
+    assert gap["first_entry_id"] == "line_0"
+    assert scheduler._pending_lines[0].entry_id == f"line_{gap['count']}"
+    assert {"invalid_output", "summary_gap", "summary_validation_rejected"} <= set(
         events[-1]["warnings"]
     )
-    assert "summary_gap" not in events[-1]["warnings"]
-    child.responses = [json.dumps(batch("Recovered"))]
+    records = (tmp_path / REJECTS_FILENAME).read_text().splitlines()
+    assert [json.loads(record)["raw"] for record in records] == [bad] * 3
+    assert {json.loads(record)["category"] for record in records} == {
+        "invalid_section_shape"
+    }
+    assert sentinel not in caplog.text
     scheduler._refresh_once(scheduler._generation)
-    assert scheduler._stored_state["overview"] == "Recovered"
+    assert "topic0 " not in child.prompts[-1][1]
+    assert f"topic{gap['count']} " in child.prompts[-1][1]
+    assert scheduler._stored_state["overview"] == "Next"
     assert "summary_validation_rejected" not in scheduler._warnings
     assert scheduler._rejection_streak == 0 and scheduler._last_rejection is None
 
@@ -603,3 +612,73 @@ def test_automatic_library_speaker_appears_by_name(tmp_path):
     shown = json.dumps(events[-1])
     assert "Alice Ship Friday." in shown and "[S:" not in shown
     assert "invalid_output" not in scheduler._warnings
+
+
+NAMES = {"ls:1": "Alex", "ls:2": "Blair", "ls:3": "Blair", "ls:4": "Casey"}
+KNOWN = {"ls:1", "ls:2", "ls:3"}  # ls:4 has a name but is not a known ID
+
+
+@pytest.mark.parametrize(
+    "item,expected",
+    [
+        ("Ship Friday [S:ls:1] agreed.", "Ship Friday Alex agreed."),
+        ("[S:ls:1] Ship Friday, per [S:ls:1].", "[S:ls:1] Ship Friday, per Alex."),
+        ("Blair: Ship Friday.", "Ship Friday."),  # ambiguous label
+        ("Casey: Ship Friday.", "Ship Friday."),  # unmapped label
+        ("Speaker 2: Ship Friday.", "Ship Friday."),
+        ("Unidentified: Ship Friday.", "Ship Friday."),
+    ],
+)
+def test_pass_a_degrades_former_speaker_label_rejections(item, expected):
+    value = {**batch(item), "key_points": [item, "[S:ls:9]", "[S:ls:1]:"]}
+    parsed, category = diagnose_output(
+        json.dumps(value), speaker_ids=KNOWN, speaker_names=NAMES
+    )
+    assert category is None
+    assert parsed["overview_add"] == expected
+    assert parsed["key_points"] == [expected]  # marker-only items are dropped
+    marker_only = json.dumps(batch("[S:ls:9]"))
+    assert parse_output(marker_only, speaker_ids=KNOWN) == batch("")
+
+
+def test_mixed_reply_keeps_valid_markers_and_degrades_invalid_items():
+    value = {
+        **batch("[S:ls:1] opened the call"),
+        "key_points": ["[S:ls:2] Budget agreed.", "Unknown speaker: Hire two."],
+        "decisions": ["Alex: Ship Friday with [S:ls:2]."],
+        "action_items": ["Blair: Draft the plan.", "[S:ls:4] Send notes."],
+    }
+    parsed, category = diagnose_output(
+        json.dumps(value), speaker_ids=KNOWN, speaker_names=NAMES
+    )
+    assert category is None
+    assert parsed == {
+        **batch("[S:ls:1] opened the call"),
+        "key_points": ["[S:ls:2] Budget agreed.", "Hire two."],
+        "decisions": ["[S:ls:1]: Ship Friday with Blair."],
+        "action_items": ["Draft the plan.", "Send notes."],
+    }
+
+
+def test_reject_file_is_local_capped_and_never_raises(tmp_path, caplog):
+    for n in range(MAX_REJECT_RECORDS + 5):
+        append_reject_record(tmp_path, "malformed_json", f"reply {n}", OUTPUT_BYTES)
+    append_reject_record(tmp_path, "non_string", None, OUTPUT_BYTES)
+    append_reject_record(tmp_path, "output_too_large", "é" * 9000, OUTPUT_BYTES)
+    assert [path.name for path in tmp_path.iterdir()] == [REJECTS_FILENAME]
+    records = [
+        json.loads(line)
+        for line in (tmp_path / REJECTS_FILENAME).read_text().splitlines()
+    ]
+    assert len(records) == MAX_REJECT_RECORDS
+    assert records[0]["raw"] == "reply 7"
+    assert records[-2]["category"] == "non_string" and records[-2]["raw"] is None
+    assert records[-2]["pass"] == "A" and isinstance(records[-2]["t"], float)
+    assert set(records[-1]) == {"t", "pass", "category", "raw"}
+    assert len(records[-1]["raw"].encode()) <= OUTPUT_BYTES
+    assert records[-1]["raw"].startswith("é")
+    append_reject_record(None, "malformed_json", "ignored", OUTPUT_BYTES)
+    append_reject_record(tmp_path / "gone", "malformed_json", "SECRET", OUTPUT_BYTES)
+    assert "reject record not written" in caplog.text
+    assert "SECRET" not in caplog.text
+    assert not (tmp_path / "gone").exists()

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -17,6 +16,13 @@ from scarecrow.live_summary_context import (
 )
 from scarecrow.live_summary_context import (
     strip_leading_speaker_prefix as _strip_leading_speaker_prefix,
+)
+from scarecrow.live_summary_labels import (
+    _UNSUPPORTED_SPEAKER_LABEL,
+    _canonicalize_pass_a_text,
+    _leading_display_label,
+    _speaker_label_ids,
+    append_reject_record,
 )
 from scarecrow.live_summary_sections import (
     _LIST_KEYS,
@@ -39,75 +45,11 @@ MAX_CONTENT_ATTEMPTS = 3
 MAX_TRANSPORT_ATTEMPTS = 3
 BACKOFF_SECONDS = 1.0
 MAX_SYSTEMATIC_BACKOFF_SECONDS = 30.0
-# Valid JSON that fails validation says nothing about the batch's transcript text,
-# so shrinking or quarantining the batch cannot cure it.
-SYSTEMATIC_REJECTIONS = frozenset({"invalid_section_shape", "invalid_speaker_label"})
+# Valid JSON that fails validation points at the model or validator, not the batch's
+# text; it still quarantines after the last attempt but raises a typed warning.
+SYSTEMATIC_REJECTIONS = frozenset({"invalid_section_shape"})
 WARNING_VALIDATION_REJECTED = "summary_validation_rejected"
 SEED_FILENAME = "live_summary_seed.json"
-
-_UNSUPPORTED_SPEAKER_LABEL = re.compile(
-    r"^\s*(?:speaker\s*(?:\d+)?|unidentified(?:\s+speaker)?|"
-    r"unknown(?:\s+speaker)?)\s*:",
-    re.IGNORECASE,
-)
-
-
-def _leading_display_label(text: str, speaker_names) -> tuple[str, str] | None:
-    """Recognize only a leading label matching an explicit roster display name."""
-    for name in dict.fromkeys(str(name) for name in speaker_names.values() if name):
-        match = re.match(
-            r"^\s*" + re.escape(name) + r"\s*:\s*(?P<body>\S.*)$",
-            text,
-            re.IGNORECASE,
-        )
-        if match is not None:
-            return name, match.group("body")
-    return None
-
-
-def _speaker_label_ids(label: str, speaker_names: Mapping[str, str]) -> list[str]:
-    """Return all exact display-name mappings so collisions fail closed."""
-    folded = label.casefold()
-    return [
-        identity
-        for identity, name in speaker_names.items()
-        if name and str(name).casefold() == folded
-    ]
-
-
-def _strip_unmapped_markers(text: str, speaker_ids: set[str]) -> str:
-    """Drop ``[S:id]`` markers for unmapped speakers and keep the summary text."""
-    stripped = _PLACEHOLDER.sub(
-        lambda match: match.group(0) if match.group(1) in speaker_ids else "", text
-    )
-    stripped = re.sub(r"[ \t]{2,}", " ", stripped).strip()
-    return re.sub(r"^:\s*", "", stripped)
-
-
-def _canonicalize_pass_a_text(text: str, speaker_ids: set[str], speaker_names):
-    """Validate markers and convert a unique explicit name label to its ID.
-
-    A marker for a speaker outside the name map cannot be rendered, so it is
-    removed (the item text stays) instead of invalidating the whole batch.
-    """
-    if any(identity not in speaker_ids for identity in _PLACEHOLDER.findall(text)):
-        text = _strip_unmapped_markers(text, speaker_ids)
-    marker_ids = _PLACEHOLDER.findall(text)
-    _, leading_ids = _strip_leading_speaker_prefix(text)
-    if marker_ids:
-        if marker_ids != leading_ids or len(set(marker_ids)) != len(marker_ids):
-            return None
-        return text
-
-    label = _leading_display_label(text, speaker_names or {})
-    if label is not None:
-        identity_matches = _speaker_label_ids(label[0], speaker_names or {})
-        if len(identity_matches) != 1 or identity_matches[0] not in speaker_ids:
-            return None
-        return f"[S:{identity_matches[0]}]: {label[1]}"
-    if _UNSUPPORTED_SPEAKER_LABEL.match(text):
-        return None
-    return text
 
 
 class StructuralError(RuntimeError):
@@ -376,23 +318,17 @@ def diagnose_output(
         if any(not isinstance(item, str) or len(item) > ITEM_CHARS for item in items):
             return None, shape
     if speaker_ids is not None:
-        value[overview] = _canonical_or_none(
+        # Speaker labels degrade per item; they never reject the whole batch.
+        value[overview] = _canonicalize_pass_a_text(
             value[overview], speaker_ids, speaker_names
         )
         for key in _LIST_KEYS:
-            value[key] = [
-                _canonical_or_none(item, speaker_ids, speaker_names)
+            cleaned = (
+                _canonicalize_pass_a_text(item, speaker_ids, speaker_names)
                 for item in value[key]
-            ]
-        if value[overview] is None or any(
-            item is None for key in _LIST_KEYS for item in value[key]
-        ):
-            return None, "invalid_speaker_label"
+            )
+            value[key] = [item for item in cleaned if item.strip()]
     return value, None
-
-
-def _canonical_or_none(text: str, speaker_ids: set[str], speaker_names):
-    return _canonicalize_pass_a_text(text, speaker_ids, speaker_names or {})
 
 
 def parse_output(
@@ -610,15 +546,16 @@ class LiveSummaryRequestMixin:
         )
 
     def _record_rejection(self, anchor, category: str, selected) -> None:
-        """Shrink and quarantine only for batch-dependent rejections.
+        """Back off, shrink, and quarantine a batch after its last allowed attempt.
 
-        A validation rejection that repeats across shrink levels cannot be cured by
-        a smaller batch, so it stops shrinking, raises a typed warning and keeps
-        every transcript line pending with an escalating backoff.
+        Every category counts toward ``MAX_CONTENT_ATTEMPTS`` for one anchor, so a
+        validator mismatch no retry can cure still lets later lines proceed. A
+        repeated or final systematic rejection raises a typed warning.
         """
         self._warnings.add("invalid_output")
         self._failure_anchor = anchor
         systematic = category in SYSTEMATIC_REJECTIONS
+        self._content_failures += 1
         if systematic and self._last_rejection == category:
             self._rejection_streak += 1
             self._warnings.add(WARNING_VALIDATION_REJECTED)
@@ -628,12 +565,13 @@ class LiveSummaryRequestMixin:
             )
         else:
             self._rejection_streak = 0
-            self._content_failures += 1
             delay = BACKOFF_SECONDS * self._content_failures
         self._last_rejection = category
         self._next_allowed = max(self._next_allowed, self._clock() + delay)
-        if self._content_failures >= MAX_CONTENT_ATTEMPTS and not systematic:
+        if self._content_failures >= MAX_CONTENT_ATTEMPTS:
             self._quarantine(selected)
+            if systematic:
+                self._warnings.add(WARNING_VALIDATION_REJECTED)
 
     def _run_pass_a(self, generation, state, lines) -> bool:
         from scarecrow.live_summary_annotations import (
@@ -700,8 +638,10 @@ class LiveSummaryRequestMixin:
                 self._warnings.add("invalid_output")
                 return False
             if parsed is None:
-                self._log_rejection("A", raw, child, category or "unknown")
-                self._record_rejection(anchor, category or "unknown", selected)
+                category = category or "unknown"
+                self._log_rejection("A", raw, child, category)
+                append_reject_record(self._session_dir, category, raw, OUTPUT_BYTES)
+                self._record_rejection(anchor, category, selected)
                 return False
             current = {line.entry_id: line for line in self._pending_lines}
             if any(current.get(line.entry_id) != line for line in selected):
