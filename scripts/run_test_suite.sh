@@ -107,6 +107,9 @@ run_pytest() {
     "LC_ALL=${LC_ALL:-en_US.UTF-8}"
     "PYTHONPATH=$ROOT"
   )
+  if [ -n "${SCARECROW_HOST_TESTS:-}" ]; then
+    runtime_env+=("SCARECROW_HOST_TESTS=$SCARECROW_HOST_TESTS")
+  fi
   if [ "$(uname -s)" = "Darwin" ]; then
     runtime_env+=("DYLD_FALLBACK_LIBRARY_PATH=${DYLD_FALLBACK_LIBRARY_PATH:-/opt/homebrew/lib}")
   fi
