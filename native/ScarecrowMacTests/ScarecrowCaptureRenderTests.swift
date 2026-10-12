@@ -546,9 +546,9 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
                                  systemLevel: nil, elapsed: nil, decision: nil, liveUpdate: update))
         let turns = try XCTUnwrap(model.captureSpeakerTurns)
         XCTAssertEqual(turns.count, 2)
-        XCTAssertEqual(turns[0].speakerName, "Speaker 1")
+        XCTAssertEqual(turns[0].speakerName, "Mic speaker")
         XCTAssertEqual(turns[0].source, "mic")
-        XCTAssertEqual(turns[1].speakerName, "Speaker 2")
+        XCTAssertEqual(turns[1].speakerName, "System speaker")
         XCTAssertEqual(turns[1].source, "sys")
 
         // Render the rows directly: a default ScarecrowMacContentView reads the

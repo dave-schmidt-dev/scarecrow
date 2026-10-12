@@ -569,12 +569,46 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
 
     private func editor(
         _ speakerID: String?, source: String = "sys", speakers: [ScarecrowLiveSpeaker], id: String = "line_1",
-        onOp: ScarecrowSpeakerOpHandler?
+        name: String = "System speaker", onOp: ScarecrowSpeakerOpHandler?
     ) -> ScarecrowSpeakerPopoverViewModel {
         ScarecrowSpeakerPopoverViewModel(
             turn: ScarecrowSpeakerTurn(id: id, elapsed: 1, source: source, text: "Hi",
-                                       speakerID: speakerID, speakerName: "System speaker"),
+                                       speakerID: speakerID, speakerName: name),
             otherSpeakers: speakers, onOp: onOp)
+    }
+
+    /// Enter on the untouched prefill must not move the line to a new speaker.
+    func testLineNamingIgnoresAnUntouchedPrefill() async {
+        var sent: [ScarecrowLiveSpeakerOp] = []
+        let rows: [(id: String, name: String, speakers: [ScarecrowLiveSpeaker])] = [
+            ("ls:3", "Speaker 3", [Self.sysDefault, Self.pending]),
+            ("ls:sys", "System speaker", [Self.sysDefault, Self.confirmed]),
+            ("unidentified:line_1", "Unidentified", [Self.confirmed]),
+        ]
+        for row in rows {
+            let viewModel = editor(row.id, speakers: row.speakers, name: row.name) { sent.append($0) }
+            XCTAssertTrue(viewModel.namesVoiceFromThisLine, row.name)
+            XCTAssertEqual(viewModel.nameText, row.name)
+            await viewModel.saveRename()
+            viewModel.nameText = "  \(row.name)  "
+            await viewModel.saveRename()
+        }
+        XCTAssertEqual(sent, [], "The untouched prefill is not a name")
+    }
+
+    /// Naming a voice from a line never creates a speaker under a placeholder name.
+    func testLineNamingNeverCreatesAPlaceholderName() async {
+        var sent: [ScarecrowLiveSpeakerOp] = []
+        let viewModel = editor("ls:3", speakers: [Self.sysDefault, Self.pending], name: "Speaker 3") { sent.append($0) }
+        XCTAssertTrue(viewModel.namesVoiceFromThisLine)
+        for reserved in ["Mic speaker", "System speaker", "Speaker", "Unidentified", "  MIC SPEAKER  ", "unidentified"] {
+            viewModel.nameText = reserved
+            await viewModel.saveRename()
+            XCTAssertEqual(sent, [], reserved)
+        }
+        viewModel.nameText = "Speaker Ann"
+        await viewModel.saveRename()
+        XCTAssertEqual(sent, [.createAssignment(entryID: "line_1", scope: .turn, name: "Speaker Ann")])
     }
 
     /// Two people on one audio source must not end up with one name: while detection is on,
