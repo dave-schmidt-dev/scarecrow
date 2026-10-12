@@ -63,9 +63,6 @@ MODELS = (
     ("gemma-4-E4B", "gemma-4-E4B_q4_0-it-2026-07-15-repaired.gguf"),
     ("gemma-4-E2B", "gemma-4-E2B_q4_0-it-2026-07-15-repaired.gguf"),
 )
-DEFAULT_RECORDING = (
-    Path.home() / "recordings" / "2026-04-07_14-01-35_cipherblade-all-hands"
-)
 DEFAULT_OUT = PROJECT_ROOT / ".logs" / "live-summary-cadence" / "results.json"
 SAMPLE_RATE = 16000
 BARS = {"refresh_p95": 20.0, "abandon_rate": 0.10, "stt_lag": 1.10, "quiet_ms": 250.0}
@@ -433,7 +430,12 @@ def main() -> int:
     parser.add_argument(
         "--chunk", type=float, default=6.0, help="seconds per STT chunk"
     )
-    parser.add_argument("--recording", type=Path, default=DEFAULT_RECORDING)
+    parser.add_argument(
+        "--recording",
+        type=Path,
+        required=True,
+        help="Recording folder to replay (contains the session audio and transcript).",
+    )
     parser.add_argument("--models", default=",".join(n for n, _ in MODELS))
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument(
