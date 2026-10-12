@@ -50,8 +50,10 @@ def _roster_op_from_note(
     Must run inside the journal transaction: the fresh ``ls:<n>`` ids come from
     the journal as read under that lock, so a concurrent detector append cannot
     take the same id. Returns the full ``roster`` op, or a ``snapshot`` no-op
-    when the member list is unchanged or the note names too many people (then
-    the journal is left untouched and the reply carries the typed warning).
+    when the member list is unchanged. A note naming more than 12 people is
+    treated as an empty list (an empty ``roster`` op if a roster is active, so
+    the journal returns to open-set; nothing otherwise) and the reply carries
+    the typed ``participants_over_limit`` warning.
     """
     from scarecrow.diarizer.speakers_note import speakers_note_homes
 
@@ -64,13 +66,15 @@ def _roster_op_from_note(
         if name.casefold() not in seen:
             seen.add(name.casefold())
             entries.append((name, home))
+    warnings: list[str] = []
     if len(entries) > MAX_ROSTER_MEMBERS:
-        return {"op": "snapshot"}, [WARNING_OVER_LIMIT]
+        # No closed set can hold them all: go back to open-set, say so.
+        entries, warnings = [], [WARNING_OVER_LIMIT]
     ops, _ = read_ops(session_path)
     current = [(m["name"], m["home"]) for m in current_members(ops)]
     if entries == current:
-        return {"op": "snapshot"}, []
-    return roster_op_from_names(entries, ops), []
+        return {"op": "snapshot"}, warnings
+    return roster_op_from_names(entries, ops), warnings
 
 
 def handle_live_speaker_op(

@@ -259,13 +259,20 @@ def test_twelve_names_are_accepted_and_duplicates_dedupe_before_counting(
     assert len(t.rosters()[0]["members"]) == 12
 
 
-def test_over_limit_update_keeps_the_active_roster_unchanged(tmp_path) -> None:
-    """With a roster active, "append nothing" leaves that roster in force."""
+def test_over_limit_update_returns_to_open_set_and_undo_restores(tmp_path) -> None:
+    """With a roster active, 13 names append an empty roster (open-set again)."""
     s = _Session(tmp_path)
     s.speaker(NOTE, "n1")
     reply = s.update("n1", _names(13))
-    assert reply.payload["warnings"] == ["participants_over_limit"]
-    assert len(s.rosters()) == 1
+    assert reply.ok and reply.payload["warnings"] == ["participants_over_limit"]
+    assert len(s.rosters()) == 2 and s.rosters()[1]["members"] == []
+    assert "roster" not in s.snapshot()
+    # A repeat while already open-set appends nothing but still warns.
+    again = s.update("n1", _names(14))
+    assert again.payload["warnings"] == ["participants_over_limit"]
+    assert len(s.rosters()) == 2
+    # Undoing the empty roster restores the previous closed set.
+    append_op(s.dir, {"op": "undo", "target_op_id": s.rosters()[1]["op_id"]})
     assert [m["name"] for m in s.snapshot()["roster"]] == ["A", "B", "C"]
 
 
