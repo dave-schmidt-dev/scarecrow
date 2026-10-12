@@ -302,8 +302,6 @@ def _refine_tasks_with_feedback(
 
     text = raw_text.strip()
     if text.upper() == "NONE":
-        if tasks:
-            raise ValueError("refinement returned no tasks; keeping the original list")
         return []
 
     revised: list[dict[str, Any]] = []

@@ -243,6 +243,21 @@ def test_typed_task_review_replace_note_is_applied_by_refiner(
     assert "Review contract" not in content
 
 
+def test_typed_task_review_replace_can_remove_every_task(tmp_path: Path) -> None:
+    summary = _draft_summary(tmp_path)
+    warnings: list[str] = []
+
+    assert review_tasks_with_decision(
+        tmp_path,
+        summary,
+        request_decision=_replace_decision("No tasks needed"),
+        refine=lambda *_args, **_kwargs: [],
+        warn=warnings.append,
+    )
+    assert load_reviewed_tasks(tmp_path) == []
+    assert warnings == ["Task corrections removed all 2 task(s)."]
+
+
 def test_typed_task_review_replace_failure_keeps_candidates_and_warns(
     tmp_path: Path,
 ) -> None:
@@ -334,7 +349,7 @@ def test_refine_tasks_rejects_output_without_task_lines(monkeypatch) -> None:
         )
 
 
-def test_refine_tasks_rejects_none_when_tasks_exist(monkeypatch) -> None:
+def test_refine_tasks_returns_empty_for_none_when_tasks_exist(monkeypatch) -> None:
     class _NoneBackend:
         name = "fake"
 
@@ -350,9 +365,7 @@ def test_refine_tasks_rejects_none_when_tasks_exist(monkeypatch) -> None:
     monkeypatch.setattr(
         "scarecrow.summarizer._create_backend", lambda *a, **k: _NoneBackend()
     )
-    with pytest.raises(
-        ValueError, match="refinement returned no tasks; keeping the original list"
-    ):
+    assert (
         _refine_tasks_with_feedback(
             [
                 {"text": "Send recap", "normalized": "send recap", "sources": ["x"]},
@@ -365,6 +378,8 @@ def test_refine_tasks_rejects_none_when_tasks_exist(monkeypatch) -> None:
             ["remove both"],
             print_fn=lambda *a, **k: None,
         )
+        == []
+    )
 
 
 def test_refine_tasks_returns_empty_for_none_without_tasks(monkeypatch) -> None:
