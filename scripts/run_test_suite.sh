@@ -427,6 +427,7 @@ TEST_FILES=(
   tests/test_live_speaker_changes.py
   tests/test_live_speaker_provisional.py
   tests/test_live_speaker_authority.py
+  tests/test_live_speaker_naming.py
   tests/test_live_summary.py
   tests/test_live_summary_append.py
   tests/test_live_summary_activity.py

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from scarecrow.capture_executor import RuntimeCommandError
 from scarecrow.live_speaker_labels import (
+    MAX_NAME_LENGTH,
     append_op,
     current_source_entries,
     fold,
@@ -76,6 +77,27 @@ def _roster_op_from_note(
     if entries == current:
         return {"op": "snapshot"}, warnings
     return roster_op_from_names(entries, ops), warnings
+
+
+def _new_speaker_name(operation: dict[str, object], create_new: bool) -> str | None:
+    """Pop and validate the optional ``name`` of a create-new assignment.
+
+    ``label`` ops carry their own ``name`` and other ops reject the field at
+    validation, so only ``assign`` is intercepted. The name is checked before
+    anything is appended: the journal has no rollback, so a bad name found
+    after the assign was written would leave it unnamed.
+    """
+    if operation.get("op") != "assign" or "name" not in operation:
+        return None
+    name = operation.pop("name")
+    if not create_new:
+        raise ValueError("name is supported only when assigning a new speaker")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("name must be a non-empty string")
+    name = name.strip()
+    if len(name) > MAX_NAME_LENGTH:
+        raise ValueError(f"name exceeds {MAX_NAME_LENGTH} characters")
+    return name
 
 
 def handle_live_speaker_op(
@@ -144,6 +166,7 @@ def handle_live_speaker_op(
                 "create_new" in payload and operation.get("op") != "assign"
             ):
                 raise ValueError("create_new is supported only for assignment")
+            name = _new_speaker_name(operation, create_new)
             if op_type != "snapshot":
                 written = None
                 if op_type == "assign" and not create_new:  # roster-mode pick
@@ -158,6 +181,17 @@ def handle_live_speaker_op(
                     transaction=transaction,
                 )
                 appended_op_id = written["op_id"]
+                if name is not None:  # name the new speaker in the same transaction
+                    append_op(
+                        session_path,
+                        {
+                            "op": "label",
+                            "speaker_id": written["speaker_id"],
+                            "name": name,
+                        },
+                        entries=spoken,
+                        transaction=transaction,
+                    )
             else:
                 validate_op(operation)
             ops, skipped = read_ops(session_path)

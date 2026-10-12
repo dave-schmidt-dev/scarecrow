@@ -40,6 +40,7 @@ from scarecrow.live_speaker_labels import append_op, journal_transaction, read_o
 from scarecrow.live_speaker_provisional import (
     PROVISIONAL_MATCH_THRESHOLD,
     ProvisionalPool,
+    human_voice_speaker,
 )
 from scarecrow.live_speaker_roster import current_members
 from scarecrow.live_speaker_roster_detection import (
@@ -525,18 +526,17 @@ class LiveSpeakerDetector:
                             "ls:unknown:"
                             + hashlib.sha256(entry_id.encode()).hexdigest()[:20]
                         )
-                    else:
-                        speaker_id = voice.speaker_id
+                    else:  # a human assign on any line of the voice names it
+                        speaker_id = human_voice_speaker(voice.entries, ops)
+                        speaker_id = speaker_id or voice.speaker_id
                         promotion = (
                             confirmed and len(clusters) < MAX_CLUSTERS_PER_SOURCE
                         )
                         provisional = stable and not promotion
                         if promotion:
-                            cluster = _Cluster(
-                                voice.centroid, speaker_id=voice.speaker_id
-                            )
+                            cluster = _Cluster(voice.centroid, speaker_id=speaker_id)
                             name = self._library_name(state, cluster)
-                            speaker_id = voice.speaker_id or state.name_speakers.get(
+                            speaker_id = speaker_id or state.name_speakers.get(
                                 name or ""
                             )
                             cluster.speaker_id = speaker_id
@@ -612,12 +612,6 @@ class LiveSpeakerDetector:
                         state.provisional.remove(source, voice)
                         for candidate_entry in voice.entries:
                             state.entry_clusters[candidate_entry] = cluster
-                        for prior_op in ops:
-                            if (
-                                prior_op.get("op") == "assign"
-                                and prior_op.get("entry_id") in voice.entries
-                            ):
-                                cluster.speaker_id = canon(str(prior_op["speaker_id"]))
                 if name:
                     state.name_speakers.setdefault(name, speaker_id)
                 partial_backfill = False

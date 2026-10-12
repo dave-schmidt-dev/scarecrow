@@ -201,8 +201,8 @@ def test_short_turn_variation_stabilizes_two_voices_and_promotes_third(tmp_path)
     voice_b = provisional.assignments["turn_1"]
     assert provisional.assignments["turn_2"] == voice_a
     assert provisional.assignments["turn_3"] == voice_b
-    assert provisional.speakers[voice_a]["name"] == "Speaker 3"
-    assert provisional.speakers[voice_b]["name"] == "Speaker 4"
+    assert provisional.speakers[voice_a]["name"] == "Speaker 1"
+    assert provisional.speakers[voice_b]["name"] == "Speaker 2"
     assert provisional.speakers[voice_a]["provisional"] is True
     assert provisional.speakers[voice_b]["provisional"] is True
     assert active.clusters.get("mic", []) == []
@@ -217,9 +217,9 @@ def test_short_turn_variation_stabilizes_two_voices_and_promotes_third(tmp_path)
     assert final.assignments["turn_8"] == voice_c
     assert len(active.clusters["mic"]) == 3
     assert [final.speakers[sid]["name"] for sid in (voice_a, voice_b, voice_c)] == [
+        "Speaker 1",
+        "Speaker 2",
         "Speaker 3",
-        "Speaker 4",
-        "Speaker 5",
     ]
     assert all(
         final.speakers[sid]["provisional"] is False
