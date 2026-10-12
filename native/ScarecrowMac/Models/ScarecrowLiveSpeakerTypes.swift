@@ -178,11 +178,13 @@ public struct ScarecrowLiveSpeakers: Equatable, Sendable {
 
     /// The member standing in for lines with no assignment on this audio source.
     public func priorMember(forSource source: String?) -> ScarecrowRosterMember? {
+        // Same source spellings as ScarecrowTranscriptLane, kept Foundation-only so this file
+        // compiles without the view layer.
         let key: String
-        switch ScarecrowTranscriptLane(source: source ?? "mic") {
-        case .microphone: key = "mic"
-        case .system: key = "sys"
-        case .event: return nil
+        switch (source ?? "mic").lowercased() {
+        case "mic", "microphone": key = "mic"
+        case "sys", "system": key = "sys"
+        default: return nil
         }
         guard let id = rosterPrior[key] else { return nil }
         return roster.first { $0.id == id }

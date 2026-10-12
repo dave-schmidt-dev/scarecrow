@@ -126,6 +126,7 @@ extension ScarecrowLocalRecorderViewModel {
         speakerRecallNotice = nil
         processingProgress = nil
         participantsOverLimit = false
+        participantsRosterUnavailable = false
         participantsFlushInFlight = false
     }
 

@@ -268,7 +268,9 @@ final class ScarecrowParticipantsModeTests: XCTestCase {
             ForEach(rows) { ScarecrowSpeakerTurnRow(turn: $0, onRemoveLine: { _ in }) }
         }
         .padding(12).frame(width: 420).background(Color.scarecrowBackground).environment(\.colorScheme, .dark))
-        strip.frame = NSRect(x: 0, y: 0, width: 420, height: 320)
+        // Eight rows need more than a fixed 320 pt; a frame that is too short centres the overflow
+        // and clips the first row, so the host takes the content's own height.
+        strip.frame = NSRect(x: 0, y: 0, width: 420, height: strip.fittingSize.height)
         strip.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(strip.fittingSize.height, 8 * 16)
         try retainPNG(strip, name: "badge-strip")

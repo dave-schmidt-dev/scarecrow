@@ -44,28 +44,21 @@ public struct ScarecrowSpeakerTurnRow: View {
 
     public var body: some View {
         ScarecrowTranscriptRowLayout {
-            HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
+            ScarecrowSpeakerHeaderLayout {
                 Text(Self.elapsedLabel(turn.elapsed))
                     .scarecrowFont(.caption.monospaced())
                     .foregroundStyle(Color.scarecrowTextSecondary)
+                    .fixedSize()
 
                 Button(action: {
                     onChipTap()
                     if let onEditSpeaker { onEditSpeaker([turn]) } else { isPresented = true }
                 }) {
-                    Text(turn.speakerName)
-                        .scarecrowFont(.caption.weight(.medium))
-                        .foregroundStyle(Self.badgeColor(for: turn))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Self.badgeColor(for: turn).opacity(0.12),
-                            in: RoundedRectangle(cornerRadius: 4)
-                        )
+                    ScarecrowSpeakerChipLabel(name: turn.speakerName, color: Self.badgeColor(for: turn))
                 }
                 .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
                 .opacity(showsSpeakerLabel ? 1 : 0)
+                .help(showsSpeakerLabel ? turn.speakerName : "")
                 .accessibilityHidden(!showsSpeakerLabel)
                 .accessibilityLabel(turn.speakerName)
                 .accessibilityIdentifier("scarecrow.capture.speakerChip")
@@ -85,9 +78,9 @@ public struct ScarecrowSpeakerTurnRow: View {
                 Text(Self.sourceLabel(turn.source))
                     .scarecrowFont(.caption.monospaced())
                     .foregroundStyle(Self.sourceColor(turn.source))
+                    .fixedSize()
                     .opacity(showsSpeakerLabel ? 1 : 0)
                     .accessibilityHidden(!showsSpeakerLabel)
-
             }
             Text(turn.displayText)
                 .scarecrowFont(ScarecrowFont.body)
@@ -168,23 +161,35 @@ public struct ScarecrowSpeakerTurnRow: View {
 }
 
 /// Narrow paragraphs get the full reading width; roomy panes keep inline labels.
+///
+/// The header (time, speaker chip, source) keeps its natural width up to a limit: the whole row
+/// when stacked, `inlineHeaderShare` of it when inline. Past that the chip's name truncates, so a
+/// long roster name can neither overflow the reading column nor crowd out the transcript text.
 struct ScarecrowTranscriptRowLayout: Layout {
     static let inlineMinimumWidth: CGFloat = 640
+    static let inlineHeaderShare: CGFloat = 0.6
+
+    private func headerSize(_ header: LayoutSubview, rowWidth: CGFloat) -> CGSize {
+        let limit = rowWidth < Self.inlineMinimumWidth ? rowWidth : rowWidth * Self.inlineHeaderShare
+        return header.sizeThatFits(.init(width: limit, height: nil))
+    }
+
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         guard subviews.count == 2 else { return .zero }
         let width = proposal.width ?? Self.inlineMinimumWidth
-        // Reserve the header's intrinsic width so SwiftUI cannot compress the
-        // speaker chip into an ellipsis before the transcript text wraps.
-        let header = subviews[0].sizeThatFits(.unspecified)
+        // Reserve the header's width so SwiftUI cannot compress the speaker chip into an ellipsis
+        // before the transcript text wraps, unless the name alone is longer than the header limit.
+        let header = headerSize(subviews[0], rowWidth: width)
         let stacked = width < Self.inlineMinimumWidth
         let gap = CGFloat(ScarecrowDesign.Spacing.s)
         let textWidth = stacked ? width : max(0, width - header.width - gap)
         let text = subviews[1].sizeThatFits(.init(width: textWidth, height: nil))
         return .init(width: width, height: stacked ? header.height + gap + text.height : max(header.height, text.height))
     }
+
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         guard subviews.count == 2 else { return }
-        let header = subviews[0].sizeThatFits(.unspecified)
+        let header = headerSize(subviews[0], rowWidth: bounds.width)
         let gap = CGFloat(ScarecrowDesign.Spacing.s)
         subviews[0].place(at: bounds.origin, proposal: .init(width: header.width, height: header.height))
         if bounds.width < Self.inlineMinimumWidth {

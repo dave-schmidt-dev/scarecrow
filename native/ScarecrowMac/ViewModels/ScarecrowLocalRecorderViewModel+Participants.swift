@@ -32,6 +32,10 @@ extension ScarecrowLocalRecorderViewModel {
     public static let participantsOverLimitCopy =
         "More than 12 participants. Scarecrow will not limit speakers to this list."
 
+    /// Plain copy for `roster_unavailable`: the note was stored, the labels did not follow it.
+    public static let participantsRosterUnavailableCopy =
+        "Participants were saved, but speaker labels could not switch to this list. Try saving again."
+
     /// Holds Participants typed before Record. An empty value clears the staged list.
     public func stageParticipants(_ text: String) {
         guard canStageParticipants else { return }
@@ -62,23 +66,24 @@ extension ScarecrowLocalRecorderViewModel {
         if !started { participantsFlushInFlight = false }
     }
 
-    /// Reads the Participants warning off a recorder reply. A new Participants note replaces the
-    /// previous verdict; an edit or delete only clears it when it touched the Participants note.
+    /// Reads the Participants warnings off a recorder reply. A new Participants note replaces the
+    /// previous verdicts; an edit or delete only replaces them when it touched the Participants
+    /// note, and otherwise can only add a warning.
     func applyParticipantsReply(_ event: ScarecrowBridgeEvent) {
         guard event.success != false, let command = event.responseCommand else { return }
-        let warned = event.responseWarnings.contains("participants_over_limit")
+        let replacesVerdicts: Bool
         switch command {
         case "speaker":
-            participantsOverLimit = warned
+            replacesVerdicts = true
         case "annotation_update", "annotation_delete":
-            if warned {
-                participantsOverLimit = true
-            } else if speakersMutationAwaitingReply {
-                participantsOverLimit = false
-            }
+            replacesVerdicts = speakersMutationAwaitingReply
             speakersMutationAwaitingReply = false
         default:
-            break
+            return
         }
+        let overLimit = event.responseWarnings.contains("participants_over_limit")
+        let unavailable = event.responseWarnings.contains("roster_unavailable")
+        if replacesVerdicts || overLimit { participantsOverLimit = overLimit }
+        if replacesVerdicts || unavailable { participantsRosterUnavailable = unavailable }
     }
 }

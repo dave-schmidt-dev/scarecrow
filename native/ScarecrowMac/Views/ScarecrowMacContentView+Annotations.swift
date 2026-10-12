@@ -373,9 +373,7 @@ extension ScarecrowMacContentView {
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .accessibilityIdentifier("scarecrow.annotation-pane.stagedNote")
             }
-            if category == .speakers, model.participantsOverLimit {
-                participantsOverLimitLabel
-            }
+            if category == .speakers { participantsWarningLabels }
             if let notice = model.annotationNotice, model.annotationNoticeIsError {
                 annotationStatusNotice(notice, isError: true)
                     .accessibilityIdentifier("scarecrow.annotation-pane.error")
@@ -424,13 +422,27 @@ extension ScarecrowMacContentView {
         category == .speakers ? model.canEditParticipants : model.canAnnotate
     }
 
-    /// The plain over-limit warning, shared by the Participants pane and the Capture notices.
-    var participantsOverLimitLabel: some View {
-        Label(ScarecrowLocalRecorderViewModel.participantsOverLimitCopy, systemImage: "exclamationmark.triangle")
+    /// The plain Participants warnings, shared by the Participants pane and the Capture notices.
+    @ViewBuilder
+    var participantsWarningLabels: some View {
+        if model.participantsOverLimit {
+            participantsWarningLabel(
+                ScarecrowLocalRecorderViewModel.participantsOverLimitCopy,
+                identifier: "scarecrow.participants.overLimit")
+        }
+        if model.participantsRosterUnavailable {
+            participantsWarningLabel(
+                ScarecrowLocalRecorderViewModel.participantsRosterUnavailableCopy,
+                identifier: "scarecrow.participants.rosterUnavailable")
+        }
+    }
+
+    private func participantsWarningLabel(_ copy: String, identifier: String) -> some View {
+        Label(copy, systemImage: "exclamationmark.triangle")
             .scarecrowFont(.callout)
             .foregroundStyle(Color.scarecrowWarning)
             .fixedSize(horizontal: false, vertical: true)
-            .accessibilityIdentifier("scarecrow.participants.overLimit")
+            .accessibilityIdentifier(identifier)
     }
 
     func openAnnotationPane(_ category: ScarecrowMacAnnotationCategory) {

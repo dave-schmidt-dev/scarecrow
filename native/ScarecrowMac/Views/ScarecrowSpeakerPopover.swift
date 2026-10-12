@@ -198,6 +198,7 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
 /// Popover anchored to the speaker turn chip offering rename, merge, split, and undo operations.
 public struct ScarecrowSpeakerPopover: View {
     @StateObject private var viewModel: ScarecrowSpeakerPopoverViewModel
+    @Environment(\.scarecrowTextScale) private var textScale
     private let inputs: Inputs?
 
     /// Latest row inputs, re-applied to the retained view model on every render.
@@ -304,6 +305,10 @@ public struct ScarecrowSpeakerPopover: View {
         .onChange(of: inputs?.newSpeakerID) { _, _ in applyInputs() }
     }
 
+    /// The widest the participants list may grow, at standard text size, before names end in an
+    /// ellipsis. It scales with the text size setting so a name under 24 characters never does.
+    static let rosterMaximumWidth: CGFloat = 360
+
     /// Every declared participant, the turn's current speaker checked; a pick assigns this turn only.
     private var rosterSection: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
@@ -322,6 +327,8 @@ public struct ScarecrowSpeakerPopover: View {
                         Text(member.name)
                             .scarecrowFont(ScarecrowFont.body)
                             .foregroundStyle(Color.scarecrowTextPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         Spacer(minLength: ScarecrowDesign.Spacing.m)
                         if isCurrent {
                             Image(systemName: "checkmark")
@@ -331,11 +338,14 @@ public struct ScarecrowSpeakerPopover: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help(member.name)
                 .accessibilityLabel(member.name)
                 .accessibilityValue(isCurrent ? "Selected" : "")
                 .accessibilityIdentifier("scarecrow.speakerPopover.member.\(member.id)")
             }
         }
+        // A long name truncates in its row rather than stretching the popover past the screen.
+        .frame(maxWidth: Self.rosterMaximumWidth * textScale, alignment: .leading)
     }
 
     /// Rename, merge, assign, split and rejoin: the tools of an open set of speakers.

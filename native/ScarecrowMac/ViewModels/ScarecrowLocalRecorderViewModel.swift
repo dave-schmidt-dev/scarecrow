@@ -137,6 +137,8 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public internal(set) var stagedParticipants: String?
     /// The recorder reported more participants than a roster can hold, so speakers stay open-set.
     @Published public internal(set) var participantsOverLimit = false
+    /// The Participants were saved but the recorder could not switch speaker labels to the list.
+    @Published public internal(set) var participantsRosterUnavailable = false
     var participantsFlushInFlight = false
     var participantsFlushFailed = false
     var speakersMutationAwaitingReply = false

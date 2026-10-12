@@ -255,6 +255,78 @@ final class ScarecrowParticipantsStagingTests: XCTestCase {
         XCTAssertFalse(model.participantsOverLimit)
     }
 
+    // MARK: Roster-unavailable warning
+
+    func testRosterUnavailableCopyIsPlain() {
+        XCTAssertEqual(ScarecrowLocalRecorderViewModel.participantsRosterUnavailableCopy,
+                       "Participants were saved, but speaker labels could not switch to this list. Try saving again.")
+    }
+
+    func testReplyFramesCarryBothParticipantsWarnings() throws {
+        let frame = #"{"type":"response","command":"speaker","ok":true,"state":"recording","payload":{"annotation_id":"a1","warnings":["roster_unavailable","roster_made_up","participants_over_limit"]}}"#
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(frame.utf8)))
+        XCTAssertEqual(event.responseWarnings, ["participants_over_limit", "roster_unavailable"])
+    }
+
+    func testRosterUnavailableWarningFollowsTheParticipantsNote() {
+        let bridge = FakeBridge()
+        let model = idleModel(bridge)
+        model.runtimeState = .recording
+
+        reply("speaker", warnings: ["roster_unavailable"], on: bridge)
+        XCTAssertTrue(model.participantsRosterUnavailable)
+        XCTAssertFalse(model.participantsOverLimit, "The two warnings are independent")
+        reply("speaker", on: bridge)
+        XCTAssertFalse(model.participantsRosterUnavailable, "Saving again without the warning clears it")
+
+        reply("speaker", warnings: ["roster_unavailable"], on: bridge)
+        reply("annotation_update", on: bridge)
+        XCTAssertTrue(model.participantsRosterUnavailable, "Editing a different note leaves the warning alone")
+        reply("annotation_update", warnings: ["roster_unavailable"], on: bridge)
+        XCTAssertTrue(model.participantsRosterUnavailable)
+
+        model.speakersMutationAwaitingReply = true
+        reply("annotation_update", on: bridge)
+        XCTAssertFalse(model.participantsRosterUnavailable, "Editing the Participants note re-evaluates it")
+
+        model.speakersMutationAwaitingReply = true
+        reply("annotation_update", warnings: ["roster_unavailable"], on: bridge)
+        XCTAssertTrue(model.participantsRosterUnavailable, "An edit can raise it too")
+        model.speakersMutationAwaitingReply = true
+        reply("annotation_delete", on: bridge)
+        XCTAssertFalse(model.participantsRosterUnavailable, "Deleting the Participants note clears it")
+
+        reply("speaker", warnings: ["roster_unavailable"], on: bridge)
+        reply("speaker", warnings: [], ok: false, on: bridge)
+        XCTAssertTrue(model.participantsRosterUnavailable, "A refused reply changes nothing")
+    }
+
+    func testBothWarningsCanShowAtOnceAndClearTogether() {
+        let bridge = FakeBridge()
+        let model = idleModel(bridge)
+        model.runtimeState = .recording
+
+        reply("speaker", warnings: ["participants_over_limit", "roster_unavailable"], on: bridge)
+        XCTAssertTrue(model.participantsOverLimit)
+        XCTAssertTrue(model.participantsRosterUnavailable)
+        reply("speaker", warnings: ["roster_unavailable"], on: bridge)
+        XCTAssertFalse(model.participantsOverLimit, "Each warning is judged on the new note")
+        XCTAssertTrue(model.participantsRosterUnavailable)
+    }
+
+    func testRosterUnavailableWarningDoesNotOutliveTheSession() {
+        let bridge = FakeBridge()
+        let model = idleModel(bridge)
+        model.runtimeState = .recording
+        reply("speaker", warnings: ["roster_unavailable"], on: bridge)
+        XCTAssertTrue(model.participantsRosterUnavailable)
+
+        model.applyRuntimeState(.stopped)
+        model.applyRuntimeState(.idle)
+        model.applyRuntimeState(.recording)
+        XCTAssertFalse(model.participantsRosterUnavailable)
+    }
+
     // MARK: Copy
 
     func testParticipantsCopyReplacesSpeakersEverywhereOwnerFacing() {

@@ -25,20 +25,17 @@ struct ScarecrowSpeakerBlockRow: View {
 
     private var paragraph: some View {
         ScarecrowTranscriptRowLayout {
-            HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
+            ScarecrowSpeakerHeaderLayout {
                 Text(ScarecrowSpeakerTurnRow.elapsedLabel(block.first.elapsed))
                     .scarecrowFont(.caption.monospaced())
                     .foregroundStyle(Color.scarecrowTextSecondary)
+                    .fixedSize()
                 Button { if let onEditSpeaker { onEditSpeaker(block.turns) } else { editsPresented = true } } label: {
-                    Text(block.first.speakerName)
-                        .scarecrowFont(.caption.weight(.medium))
-                        .foregroundStyle(ScarecrowSpeakerTurnRow.badgeColor(for: block.first))
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(ScarecrowSpeakerTurnRow.badgeColor(for: block.first).opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                    ScarecrowSpeakerChipLabel(
+                        name: block.first.speakerName, color: ScarecrowSpeakerTurnRow.badgeColor(for: block.first))
                 }
                 .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-                .help("Edit speaker or original turns")
+                .help("\(block.first.speakerName). Edit speaker or original turns")
                 .accessibilityLabel(block.first.speakerName)
                 .accessibilityIdentifier("scarecrow.capture.speakerChip")
                 .popover(isPresented: $editsPresented) {
@@ -58,6 +55,7 @@ struct ScarecrowSpeakerBlockRow: View {
                 Text(ScarecrowSpeakerTurnRow.sourceLabel(block.first.source))
                     .scarecrowFont(.caption.monospaced())
                     .foregroundStyle(ScarecrowSpeakerTurnRow.sourceColor(block.first.source))
+                    .fixedSize()
             }
             Text(block.text)
                 .scarecrowFont(ScarecrowFont.body)

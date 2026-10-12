@@ -323,7 +323,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         )
     ]
     assert 'return "Example: mic:Dave sys:Mike,Justin' in speakers
-    assert 'return "Add speaker names…"' in speakers
+    assert 'return "Add participants…"' in speakers
     assert speakers.count("mic:Dave sys:Mike,Justin") == 1
 
     recovery = content_view[

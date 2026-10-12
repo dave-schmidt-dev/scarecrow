@@ -128,7 +128,9 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let responseWarnings: [String]
 
     /// Warning codes a command reply can carry that the Participants field has copy for.
-    public static let knownResponseWarnings: Set<String> = ["participants_over_limit"]
+    public static let knownResponseWarnings: Set<String> = [
+        "participants_over_limit", "roster_unavailable",
+    ]
 
     public init(
         name: String,

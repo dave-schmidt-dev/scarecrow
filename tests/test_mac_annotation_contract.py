@@ -50,7 +50,18 @@ def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
     ]
     assert "model.updateAnnotation(target, text: annotationDraft) { _ in" in save
     assert "model.createAnnotation(category, text: annotationDraft) { _ in" in save
-    assert save.count("annotationPane.close()") == 2
+    # Participants typed before Record are staged: that branch closes the pane once
+    # and returns before the live create/update path. Every other save keeps the
+    # original guarantee of exactly two closes (update and create).
+    staging_end = save.index("let target =")
+    staging, live = save[:staging_end], save[staging_end:]
+    assert (
+        "category == .speakers, selected == nil, !model.canAnnotate, "
+        "model.canStageParticipants" in staging
+    )
+    assert "model.stageParticipants(annotationDraft)" in staging
+    assert staging.count("annotationPane.close()") == 1
+    assert live.count("annotationPane.close()") == 2
     model = (
         Path(__file__).resolve().parents[1]
         / "native/ScarecrowMac/ViewModels"
@@ -86,3 +97,213 @@ def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
     ]
     assert ".overlay(alignment: .top)" in row
     assert ".overlay(alignment: .bottom)" in row
+
+
+def test_participants_warnings_show_wherever_participants_are_edited() -> None:
+    """Both typed reply warnings reach the Participants pane and the Capture notices."""
+    source = mac_source()
+    annotation = annotation_section(source)
+    transcript = source[
+        source.index("    var transcript: some View {") : source.index(
+            "    private func scrollTranscriptToLatest"
+        )
+    ]
+
+    assert '"participants_over_limit", "roster_unavailable"' in source
+    assert (
+        '"Participants were saved, but speaker labels could not switch to this list. '
+        'Try saving again."' in source
+    )
+    assert "if category == .speakers { participantsWarningLabels }" in annotation
+    assert "participantsWarningLabels\n" in transcript
+    for identifier in (
+        "scarecrow.participants.overLimit",
+        "scarecrow.participants.rosterUnavailable",
+    ):
+        assert f'identifier: "{identifier}"' in annotation
+    assert "participantsRosterUnavailable = false" in source
+
+
+def test_speaker_chip_truncates_long_names_and_keeps_the_full_name() -> None:
+    """A long roster name ends in an ellipsis; help and VoiceOver keep all of it."""
+    source = mac_source()
+    chip = source[
+        source.index("struct ScarecrowSpeakerChipLabel") : source.index(
+            "struct ScarecrowSpeakerHeaderLayout"
+        )
+    ]
+    assert ".lineLimit(1)" in chip
+    assert ".truncationMode(.tail)" in chip
+
+    turn_row = source[
+        source.index("public struct ScarecrowSpeakerTurnRow") : source.index(
+            "struct ScarecrowTranscriptRowLayout"
+        )
+    ]
+    assert '.help(showsSpeakerLabel ? turn.speakerName : "")' in turn_row
+    assert ".accessibilityLabel(turn.speakerName)" in turn_row
+    block_row = source[source.index("struct ScarecrowSpeakerBlockRow") :]
+    assert (
+        '.help("\\(block.first.speakerName). Edit speaker or original turns")'
+        in block_row
+    )
+    assert ".accessibilityLabel(block.first.speakerName)" in block_row
+    # No fixed width on the chip: it would overflow the reading column.
+    assert "fixedSize(horizontal: true, vertical: false)" not in turn_row
+    assert "fixedSize(horizontal: true, vertical: false)" not in block_row
+
+    popover = source[source.index("private var rosterSection") :]
+    popover = popover[: popover.index("openSetSections")]
+    assert ".lineLimit(1)" in popover
+    assert ".help(member.name)" in popover
+    assert ".accessibilityLabel(member.name)" in popover
+    assert "frame(maxWidth: Self.rosterMaximumWidth * textScale" in popover
+
+
+def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> None:
+    """All utility categories remain reachable without caption-sized explanations."""
+    source = mac_source()
+    annotation = annotation_section(source)
+    utility = source[
+        source.index("    var captureUtilityStrip") : source.index(
+            "    var audioControlStrip"
+        )
+    ]
+
+    assert "ForEach(ScarecrowMacAnnotationCategory.allCases)" in utility
+    assert "openAnnotationPane(category)" in utility
+    for case in (".context", ".task", ".speakers", ".notes", ".name"):
+        assert f"case {case}:" in annotation
+    assert (
+        "var flagsMomentWhenEmpty: Bool { self == .task || self == .context }"
+        in annotation
+    )
+    assert "model.recallSpeakers()" in annotation
+    assert 'accessibilityIdentifier("scarecrow.speaker-recall.button")' in annotation
+    assert (
+        'Button("Use recalled names") { annotationDraft = model.speakerHints }'
+        in annotation
+    )
+    assert ".scarecrowFont(ScarecrowFont.body)" in annotation
+    pane_start = source.index("    func annotationEditor")
+    pane_end = source.index("    private func formatElapsed", pane_start)
+    pane = source[pane_start:pane_end]
+    assert ".scarecrowFont(.caption)" not in pane
+    assert ".scarecrowFont(.caption2)" not in pane
+    assert "draftCategory" in pane
+    assert "reopeningDraft" in pane
+    assert "startsFreshSession" in source
+    # The reset takes startsFreshSession so a Participants draft typed before Record
+    # survives the idle -> recording boundary; a bare call still resets everything.
+    assert (
+        "func resetAnnotationPaneForSessionBoundary(startsFreshSession: Bool = false)"
+        in source
+    )
+    assert (
+        "resetAnnotationPaneForSessionBoundary(startsFreshSession: startsFreshSession)"
+        in source
+    )
+    assert 'return "Example: mic:Dave sys:Mike,Justin' in annotation
+    assert 'return "Add participants…"' in annotation
+    assert annotation.count("mic:Dave sys:Mike,Justin") == 1
+
+
+def test_annotation_pane_stays_closed_without_an_active_session() -> None:
+    """Idle annotation actions show an alert instead of opening the pane."""
+    source = mac_source()
+    annotation = annotation_section(source)
+
+    assert (
+        "public var canAnnotate: Bool { runtimeState == .recording "
+        "|| runtimeState == .paused }" in source
+    )
+    # Participants are the one category editable while idle (staged until Record);
+    # every other category still needs a live session.
+    assert "guard canEditAnnotation(category) else {" in annotation
+    assert (
+        "category == .speakers ? model.canEditParticipants : model.canAnnotate"
+        in annotation
+    )
+    assert "annotationPane.close()" in annotation
+    assert "showsInactiveAnnotationAlert = true" in annotation
+    assert (
+        '.alert("Start a recording", isPresented: $showsInactiveAnnotationAlert)'
+        in source
+    )
+    assert 'Text("Annotations are attached to the active recording.")' in source
+    assert "|| state == .processing" in source
+    # Six controls are fenced on a live session. Five of them (New, Use recalled
+    # names, the two editors, Delete) go through `editable`, which lets Participants
+    # through while idle; Recall stays live-session only.
+    busy_disabled = (
+        ".disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)"
+    )
+    editable_disabled = ".disabled(!editable || model.isAnnotationMutationInFlight)"
+    assert annotation.count(busy_disabled) == 1
+    assert annotation.count(editable_disabled) == 5
+    recall_start = annotation.index('Button("Recall") { model.recallSpeakers() }')
+    assert busy_disabled in annotation[recall_start : recall_start + 300]
+    assert "|| model.isAnnotationMutationInFlight" in annotation
+    # Only Task and Context flag a moment, so `editable` equals `canAnnotate` here.
+    assert "if editable && category.flagsMomentWhenEmpty && isNew" in annotation
+    assert "let editable = canEditAnnotation(category)" in annotation
+
+
+def test_annotation_model_uses_durable_ids_and_append_only_mutations() -> None:
+    """The local projection changes only after its matching bridge command succeeds."""
+    source = mac_source()
+    model_start = source.index("public final class ScarecrowLocalRecorderViewModel")
+    model_end = source.index("public struct ScarecrowMacRecordingRow", model_start)
+    model = source[model_start:model_end]
+
+    assert "public let id: UUID" in source
+    assert '"annotation_id": annotation.id.uuidString' in model
+    assert 'try await bridge.send(command: "annotation_update"' in model
+    assert 'try await bridge.send(command: "annotation_delete"' in model
+    assert '"operation_id": UUID().uuidString' in model
+    assert '"source": annotation.source' in model
+    assert "savedAnnotations.append(annotation)" in model
+    assert "savedAnnotations[index] = updated" in model
+    assert "savedAnnotations.removeAll { $0.id == annotation.id }" in model
+    assert "transcriptLines = []\n        savedAnnotations = []" in model
+
+
+def test_annotation_mutations_show_progress_and_disable_every_mutation_control() -> (
+    None
+):
+    """One model-owned busy state fences commands and every pane mutation control."""
+    source = mac_source()
+    annotation = annotation_section(source)
+    model_start = source.index("public final class ScarecrowLocalRecorderViewModel")
+    model_end = source.index("public struct ScarecrowMacRecordingRow", model_start)
+    model = source[model_start:model_end]
+
+    assert "@Published public internal(set) var isAnnotationMutationInFlight" in model
+    assert "@Published public internal(set) var annotationMutationLabel" in model
+    # createAnnotation now returns Bool (true when a send began) so staged Participants
+    # can tell a refused send from a started one; the busy fence is unchanged.
+    assert (
+        'guard beginAnnotationMutation(label: "Saving…") else { return false }' in model
+    )
+    assert 'guard beginAnnotationMutation(label: "Updating…") else { return }' in model
+    assert 'guard beginAnnotationMutation(label: "Deleting…") else { return }' in model
+    assert model.count("defer { finishAnnotationMutation() }") == 3
+    assert "guard !isAnnotationMutationInFlight else { return false }" in model
+
+    assert "if let label = model.annotationMutationLabel" in annotation
+    assert "ProgressView().controlSize(.small)" in annotation
+    assert 'accessibilityIdentifier("scarecrow.annotation-pane.progress")' in annotation
+    # Five controls fence on `editable` (live session, or Participants while idle);
+    # Recall remains live-session only. All six keep the mutation-in-flight fence.
+    assert (
+        annotation.count(
+            ".disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)"
+        )
+        == 1
+    )
+    assert (
+        annotation.count(".disabled(!editable || model.isAnnotationMutationInFlight)")
+        == 5
+    )
+    assert annotation.count(".disabled(model.isAnnotationMutationInFlight)") >= 3
+    assert "|| model.isAnnotationMutationInFlight" in annotation

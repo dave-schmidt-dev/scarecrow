@@ -64,7 +64,7 @@ extension ScarecrowMacContentView {
             }
             liveSyncNoticeView
             liveSuggestionNoticeView
-            if model.participantsOverLimit { participantsOverLimitLabel }
+            participantsWarningLabels
             removedLineNoticeView
             ZStack(alignment: .bottom) {
                 let hasMirrorTurns = model.captureSpeakerTurns.map { !$0.isEmpty }

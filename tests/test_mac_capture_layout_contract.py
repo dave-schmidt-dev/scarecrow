@@ -20,13 +20,6 @@ def capture_section(source: str) -> str:
     return source[start:end]
 
 
-def annotation_section(source: str) -> str:
-    """Return annotation pane behavior and durable annotation model."""
-    start = source.index("public enum ScarecrowMacAnnotationCategory")
-    end = source.index("    private func formatElapsed")
-    return source[start:end]
-
-
 def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
     """Capture shows only useful control rows directly above the transcript."""
     source = mac_source()
@@ -428,123 +421,6 @@ def test_text_size_is_persisted_and_applied_once_for_every_destination() -> None
     assert "Button(option.title) { textSizeRawValue = option.rawValue }" in source
     assert "textSizeRawValue == option.rawValue" in source
     assert 'accessibilityIdentifier("scarecrow.settings.textSize")' in source
-
-
-def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> None:
-    """All utility categories remain reachable without caption-sized explanations."""
-    source = mac_source()
-    annotation = annotation_section(source)
-    utility = source[
-        source.index("    var captureUtilityStrip") : source.index(
-            "    var audioControlStrip"
-        )
-    ]
-
-    assert "ForEach(ScarecrowMacAnnotationCategory.allCases)" in utility
-    assert "openAnnotationPane(category)" in utility
-    for case in (".context", ".task", ".speakers", ".notes", ".name"):
-        assert f"case {case}:" in annotation
-    assert (
-        "var flagsMomentWhenEmpty: Bool { self == .task || self == .context }"
-        in annotation
-    )
-    assert "model.recallSpeakers()" in annotation
-    assert 'accessibilityIdentifier("scarecrow.speaker-recall.button")' in annotation
-    assert (
-        'Button("Use recalled names") { annotationDraft = model.speakerHints }'
-        in annotation
-    )
-    assert ".scarecrowFont(ScarecrowFont.body)" in annotation
-    pane_start = source.index("    func annotationEditor")
-    pane_end = source.index("    private func formatElapsed", pane_start)
-    pane = source[pane_start:pane_end]
-    assert ".scarecrowFont(.caption)" not in pane
-    assert ".scarecrowFont(.caption2)" not in pane
-    assert "draftCategory" in pane
-    assert "reopeningDraft" in pane
-    assert "startsFreshSession" in source
-    assert "resetAnnotationPaneForSessionBoundary()" in source
-    assert 'return "Example: mic:Dave sys:Mike,Justin' in annotation
-    assert 'return "Add speaker names…"' in annotation
-    assert annotation.count("mic:Dave sys:Mike,Justin") == 1
-
-
-def test_annotation_pane_stays_closed_without_an_active_session() -> None:
-    """Idle annotation actions show an alert instead of opening the pane."""
-    source = mac_source()
-    annotation = annotation_section(source)
-
-    assert (
-        "public var canAnnotate: Bool { runtimeState == .recording "
-        "|| runtimeState == .paused }" in source
-    )
-    assert "guard model.canAnnotate else {" in annotation
-    assert "annotationPane.close()" in annotation
-    assert "showsInactiveAnnotationAlert = true" in annotation
-    assert (
-        '.alert("Start a recording", isPresented: $showsInactiveAnnotationAlert)'
-        in source
-    )
-    assert 'Text("Annotations are attached to the active recording.")' in source
-    assert "|| state == .processing" in source
-    busy_disabled = (
-        ".disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)"
-    )
-    assert annotation.count(busy_disabled) == 6
-    assert "|| model.isAnnotationMutationInFlight" in annotation
-    assert (
-        "if model.canAnnotate && category.flagsMomentWhenEmpty && isNew" in annotation
-    )
-
-
-def test_annotation_model_uses_durable_ids_and_append_only_mutations() -> None:
-    """The local projection changes only after its matching bridge command succeeds."""
-    source = mac_source()
-    model_start = source.index("public final class ScarecrowLocalRecorderViewModel")
-    model_end = source.index("public struct ScarecrowMacRecordingRow", model_start)
-    model = source[model_start:model_end]
-
-    assert "public let id: UUID" in source
-    assert '"annotation_id": annotation.id.uuidString' in model
-    assert 'try await bridge.send(command: "annotation_update"' in model
-    assert 'try await bridge.send(command: "annotation_delete"' in model
-    assert '"operation_id": UUID().uuidString' in model
-    assert '"source": annotation.source' in model
-    assert "savedAnnotations.append(annotation)" in model
-    assert "savedAnnotations[index] = updated" in model
-    assert "savedAnnotations.removeAll { $0.id == annotation.id }" in model
-    assert "transcriptLines = []\n        savedAnnotations = []" in model
-
-
-def test_annotation_mutations_show_progress_and_disable_every_mutation_control() -> (
-    None
-):
-    """One model-owned busy state fences commands and every pane mutation control."""
-    source = mac_source()
-    annotation = annotation_section(source)
-    model_start = source.index("public final class ScarecrowLocalRecorderViewModel")
-    model_end = source.index("public struct ScarecrowMacRecordingRow", model_start)
-    model = source[model_start:model_end]
-
-    assert "@Published public internal(set) var isAnnotationMutationInFlight" in model
-    assert "@Published public internal(set) var annotationMutationLabel" in model
-    assert 'guard beginAnnotationMutation(label: "Saving…") else { return }' in model
-    assert 'guard beginAnnotationMutation(label: "Updating…") else { return }' in model
-    assert 'guard beginAnnotationMutation(label: "Deleting…") else { return }' in model
-    assert model.count("defer { finishAnnotationMutation() }") == 3
-    assert "guard !isAnnotationMutationInFlight else { return false }" in model
-
-    assert "if let label = model.annotationMutationLabel" in annotation
-    assert "ProgressView().controlSize(.small)" in annotation
-    assert 'accessibilityIdentifier("scarecrow.annotation-pane.progress")' in annotation
-    assert (
-        annotation.count(
-            ".disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)"
-        )
-        == 6
-    )
-    assert annotation.count(".disabled(model.isAnnotationMutationInFlight)") >= 3
-    assert "|| model.isAnnotationMutationInFlight" in annotation
 
 
 def test_recording_artifacts_do_not_paint_the_system_link_colour():
