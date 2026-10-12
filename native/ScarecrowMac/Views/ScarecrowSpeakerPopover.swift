@@ -36,16 +36,23 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
     /// Kept for callers; every turn is addressable through its journal or default id.
     public var isAddressable: Bool { !speakerID.isEmpty }
 
+    /// True while the owner's declared participants close the set: only they can be picked, and
+    /// the open-set tools (rename, merge, new speaker, split) do not apply.
+    public var isRosterMode: Bool { otherSpeakers.contains(where: \.isRoster) }
+
+    /// The declared participants in roster order, the turn's current speaker included.
+    public var rosterMembers: [ScarecrowLiveSpeaker] { otherSpeakers.filter(\.isRoster) }
+
     /// A known source default or confirmed numbered voice may be renamed globally.
     public var canRenameSpeakerGlobally: Bool {
-        guard let current = otherSpeakers.first(where: { $0.id == speakerID }) else { return false }
+        guard !isRosterMode, let current = otherSpeakers.first(where: { $0.id == speakerID }) else { return false }
         guard !current.isProvisional else { return false }
         return Self.isNumberedVoice(current) || Self.isSourceDefault(current)
     }
 
     /// Only confirmed numbered voices may be merged globally.
     public var canMergeSpeakerGlobally: Bool {
-        guard let current = otherSpeakers.first(where: { $0.id == speakerID }) else { return false }
+        guard !isRosterMode, let current = otherSpeakers.first(where: { $0.id == speakerID }) else { return false }
         return Self.isNumberedVoice(current) && !current.isProvisional
     }
 
@@ -58,6 +65,7 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
     /// A concrete turn can be corrected to any known numbered voice, including a pending candidate.
     public var assignableSpeakers: [ScarecrowLiveSpeaker] {
         guard !turn.id.isEmpty else { return [] }
+        if isRosterMode { return rosterMembers.filter { $0.id != turn.speakerID } }
         return otherSpeakers.filter { $0.id != speakerID && Self.isNumberedVoice($0) }
     }
 
@@ -120,10 +128,12 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
     }
 
     public func splitTurn() async {
+        guard !isRosterMode else { return }
         await perform(.createAssignment(entryID: turn.id, scope: .turn))
     }
 
     public func splitFollowing() async {
+        guard !isRosterMode else { return }
         await perform(.createAssignment(entryID: turn.id, scope: .following))
     }
 
@@ -137,13 +147,21 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
 
     /// True for a split segment below the first, which can rejoin its parent line.
     public var canJoinWithLineAbove: Bool {
-        guard let parentEntryID = turn.parentEntryID else { return false }
+        guard !isRosterMode, let parentEntryID = turn.parentEntryID else { return false }
         return turn.id != "\(parentEntryID)~1"
     }
 
     public func joinWithLineAbove() async {
-        guard let parentEntryID = turn.parentEntryID else { return }
+        guard !isRosterMode, let parentEntryID = turn.parentEntryID else { return }
         await perform(.unsplit(entryID: parentEntryID))
+    }
+
+    /// Any line, in either mode, can be removed from the transcript; Undo brings it back.
+    public var canRemoveLine: Bool { !turn.id.isEmpty }
+
+    public func removeLine() async {
+        guard canRemoveLine else { return }
+        await perform(.exclude(entryID: turn.id))
     }
 
     public func undo() async {
@@ -241,112 +259,24 @@ public struct ScarecrowSpeakerPopover: View {
                 }
                 .accessibilityIdentifier("scarecrow.speakerPopover.originalTurn")
             }
-            if viewModel.canRenameSpeakerGlobally {
-                // Rename
-                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                    Text("SPEAKER NAME")
-                        .scarecrowFont(ScarecrowFont.label)
-                        .foregroundStyle(Color.scarecrowTextSecondary)
-
-                    HStack(spacing: ScarecrowDesign.Spacing.s) {
-                        TextField("Speaker name", text: $viewModel.nameText)
-                            .textFieldStyle(.roundedBorder)
-                            .scarecrowFont(ScarecrowFont.body)
-                            .onSubmit(save)
-                            .accessibilityIdentifier("scarecrow.speakerPopover.rename")
-
-                        Button("Save", action: save)
-                            .keyboardShortcut(.defaultAction)
-                            .scarecrowFont(ScarecrowFont.label)
-                            .accessibilityIdentifier("scarecrow.speakerPopover.save")
-                    }
-
-                    if let errorText = viewModel.errorText {
-                        Text(errorText)
-                            .scarecrowFont(ScarecrowFont.label)
-                            .foregroundStyle(Color.scarecrowError)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("scarecrow.speakerPopover.error")
-                    }
-                }
-
-            }
-            if viewModel.canMergeSpeakerGlobally {
-                Divider()
-                // Merge
-                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                    Menu {
-                        ForEach(viewModel.mergeTargets) { speaker in
-                            Button(speaker.name) {
-                                Task { await viewModel.merge(into: speaker.id) }
-                            }
-                        }
-                    } label: {
-                        Text("Merge into…")
-                            .scarecrowFont(ScarecrowFont.label)
-                    }
-                    .disabled(viewModel.mergeTargets.isEmpty)
-                    .accessibilityIdentifier("scarecrow.speakerPopover.merge")
-                }
-            }
-            if !viewModel.canMergeSpeakerGlobally {
-                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                    Text("ASSIGN THIS TURN")
-                        .scarecrowFont(ScarecrowFont.label)
-                        .foregroundStyle(Color.scarecrowTextSecondary)
-                    Menu {
-                        ForEach(viewModel.assignableSpeakers) { speaker in
-                            Button(speaker.isProvisional ? "\(speaker.name) (pending)" : speaker.name) {
-                                Task { await viewModel.assignTurn(to: speaker.id) }
-                            }
-                        }
-                    } label: {
-                        Text("Assign this turn to…")
-                            .scarecrowFont(ScarecrowFont.label)
-                    }
-                    .disabled(viewModel.assignableSpeakers.isEmpty)
-                    .accessibilityIdentifier("scarecrow.speakerPopover.assign")
-                }
+            if viewModel.isRosterMode {
+                rosterSection
+            } else {
+                openSetSections
             }
 
             Divider()
 
-            // Split
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                Text("WRONG SPEAKER? MOVE TO A NEW ONE")
-                    .scarecrowFont(ScarecrowFont.label)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-
-                HStack(spacing: ScarecrowDesign.Spacing.s) {
-                    Button("This line") {
-                        Task { await viewModel.splitTurn() }
-                    }
-                    .scarecrowFont(ScarecrowFont.label)
-                    .help("Give only this line to a new speaker")
-                    .accessibilityIdentifier("scarecrow.speakerPopover.splitTurn")
-
-                    Button("This line onward") {
-                        Task { await viewModel.splitFollowing() }
-                    }
-                    .scarecrowFont(ScarecrowFont.label)
-                    .help("Give this line and the lines after it to a new speaker")
-                    .accessibilityIdentifier("scarecrow.speakerPopover.splitFollowing")
-                }
+            // Remove line
+            Button {
+                Task { await viewModel.removeLine() }
+            } label: {
+                Label("Remove line", systemImage: "minus.circle")
             }
-
-            if viewModel.canJoinWithLineAbove {
-                Divider()
-
-                // Line structure
-                Button("Rejoin original line") {
-                    Task { await viewModel.joinWithLineAbove() }
-                }
-                .scarecrowFont(ScarecrowFont.label)
-                .help("Undo the automatic split and show all parts of this line as one line again")
-                .accessibilityIdentifier("scarecrow.speakerPopover.joinLine")
-            }
-
-            Divider()
+            .scarecrowFont(ScarecrowFont.label)
+            .disabled(!viewModel.canRemoveLine)
+            .help("Remove this line from the transcript. Undo brings it back.")
+            .accessibilityIdentifier("scarecrow.speakerPopover.removeLine")
 
             // Undo
             Button("Undo last") {
@@ -355,6 +285,14 @@ public struct ScarecrowSpeakerPopover: View {
             .scarecrowFont(ScarecrowFont.label)
             .disabled(!viewModel.canUndo)
             .accessibilityIdentifier("scarecrow.speakerPopover.undo")
+
+            if let errorText = viewModel.errorText {
+                Text(errorText)
+                    .scarecrowFont(ScarecrowFont.label)
+                    .foregroundStyle(Color.scarecrowError)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("scarecrow.speakerPopover.error")
+            }
         }
         .disabled(viewModel.isSending)
         .padding(ScarecrowDesign.Spacing.m)
@@ -364,5 +302,138 @@ public struct ScarecrowSpeakerPopover: View {
         .onChange(of: inputs?.otherSpeakers) { _, _ in applyInputs() }
         .onChange(of: inputs?.lastHumanOpID) { _, _ in applyInputs() }
         .onChange(of: inputs?.newSpeakerID) { _, _ in applyInputs() }
+    }
+
+    /// Every declared participant, the turn's current speaker checked; a pick assigns this turn only.
+    private var rosterSection: some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            Text("PARTICIPANTS")
+                .scarecrowFont(ScarecrowFont.label)
+                .foregroundStyle(Color.scarecrowTextSecondary)
+            ForEach(viewModel.rosterMembers) { member in
+                let isCurrent = member.id == viewModel.turn.speakerID
+                Button {
+                    Task { await viewModel.assignTurn(to: member.id) }
+                } label: {
+                    HStack(spacing: ScarecrowDesign.Spacing.s) {
+                        Circle()
+                            .fill(Color.scarecrowSpeakerColor(index: member.colorIndex))
+                            .frame(width: 8, height: 8)
+                        Text(member.name)
+                            .scarecrowFont(ScarecrowFont.body)
+                            .foregroundStyle(Color.scarecrowTextPrimary)
+                        Spacer(minLength: ScarecrowDesign.Spacing.m)
+                        if isCurrent {
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(Color.scarecrowAccent)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(member.name)
+                .accessibilityValue(isCurrent ? "Selected" : "")
+                .accessibilityIdentifier("scarecrow.speakerPopover.member.\(member.id)")
+            }
+        }
+    }
+
+    /// Rename, merge, assign, split and rejoin: the tools of an open set of speakers.
+    @ViewBuilder private var openSetSections: some View {
+        if viewModel.canRenameSpeakerGlobally {
+            // Rename
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                Text("SPEAKER NAME")
+                    .scarecrowFont(ScarecrowFont.label)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+
+                HStack(spacing: ScarecrowDesign.Spacing.s) {
+                    TextField("Speaker name", text: $viewModel.nameText)
+                        .textFieldStyle(.roundedBorder)
+                        .scarecrowFont(ScarecrowFont.body)
+                        .onSubmit(save)
+                        .accessibilityIdentifier("scarecrow.speakerPopover.rename")
+
+                    Button("Save", action: save)
+                        .keyboardShortcut(.defaultAction)
+                        .scarecrowFont(ScarecrowFont.label)
+                        .accessibilityIdentifier("scarecrow.speakerPopover.save")
+                }
+            }
+        }
+        if viewModel.canMergeSpeakerGlobally {
+            Divider()
+            // Merge
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                Menu {
+                    ForEach(viewModel.mergeTargets) { speaker in
+                        Button(speaker.name) {
+                            Task { await viewModel.merge(into: speaker.id) }
+                        }
+                    }
+                } label: {
+                    Text("Merge into…")
+                        .scarecrowFont(ScarecrowFont.label)
+                }
+                .disabled(viewModel.mergeTargets.isEmpty)
+                .accessibilityIdentifier("scarecrow.speakerPopover.merge")
+            }
+        }
+        if !viewModel.canMergeSpeakerGlobally {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                Text("ASSIGN THIS TURN")
+                    .scarecrowFont(ScarecrowFont.label)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                Menu {
+                    ForEach(viewModel.assignableSpeakers) { speaker in
+                        Button(speaker.isProvisional ? "\(speaker.name) (pending)" : speaker.name) {
+                            Task { await viewModel.assignTurn(to: speaker.id) }
+                        }
+                    }
+                } label: {
+                    Text("Assign this turn to…")
+                        .scarecrowFont(ScarecrowFont.label)
+                }
+                .disabled(viewModel.assignableSpeakers.isEmpty)
+                .accessibilityIdentifier("scarecrow.speakerPopover.assign")
+            }
+        }
+
+        Divider()
+
+        // Split
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            Text("WRONG SPEAKER? MOVE TO A NEW ONE")
+                .scarecrowFont(ScarecrowFont.label)
+                .foregroundStyle(Color.scarecrowTextSecondary)
+
+            HStack(spacing: ScarecrowDesign.Spacing.s) {
+                Button("This line") {
+                    Task { await viewModel.splitTurn() }
+                }
+                .scarecrowFont(ScarecrowFont.label)
+                .help("Give only this line to a new speaker")
+                .accessibilityIdentifier("scarecrow.speakerPopover.splitTurn")
+
+                Button("This line onward") {
+                    Task { await viewModel.splitFollowing() }
+                }
+                .scarecrowFont(ScarecrowFont.label)
+                .help("Give this line and the lines after it to a new speaker")
+                .accessibilityIdentifier("scarecrow.speakerPopover.splitFollowing")
+            }
+        }
+
+        if viewModel.canJoinWithLineAbove {
+            Divider()
+
+            // Line structure
+            Button("Rejoin original line") {
+                Task { await viewModel.joinWithLineAbove() }
+            }
+            .scarecrowFont(ScarecrowFont.label)
+            .help("Undo the automatic split and show all parts of this line as one line again")
+            .accessibilityIdentifier("scarecrow.speakerPopover.joinLine")
+        }
     }
 }

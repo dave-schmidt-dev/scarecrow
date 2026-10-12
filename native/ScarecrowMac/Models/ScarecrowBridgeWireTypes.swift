@@ -375,7 +375,8 @@ public enum ScarecrowBridgeFrameParser {
                 sessionStartedAt: date(payload["started_at"]),
                 telemetry: telemetry(payload["telemetry"]),
                 recallTimedOut: payload["timed_out"] as? Bool,
-                captureSnapshot: captureSnapshot)
+                captureSnapshot: captureSnapshot,
+                responseWarnings: knownWarnings(in: payload))
         }
         guard object["type"] as? String == "event", let name = object["event"] as? String else { return nil }
         let payload = object["payload"] as? [String: Any] ?? [:]
@@ -441,6 +442,12 @@ public enum ScarecrowBridgeFrameParser {
             transcriptFormat: transcriptFormat,
             recoveryKind: recoveryKind,
             recoveryCount: recoveryCount)
+    }
+
+    /// The typed warning codes in a reply payload that this client has copy for, sorted.
+    private static func knownWarnings(in payload: [String: Any]) -> [String] {
+        let codes = (payload["warnings"] as? [Any])?.compactMap { $0 as? String } ?? []
+        return Array(Set(codes).intersection(ScarecrowBridgeEvent.knownResponseWarnings)).sorted()
     }
 
     private static func responseEventName(for command: String, ok: Bool?) -> String? {

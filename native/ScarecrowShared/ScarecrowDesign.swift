@@ -207,12 +207,35 @@ public enum ScarecrowDesign: Sendable {
 
 #if canImport(SwiftUI)
 public extension Color {
-    /// Stable speaker accents and microphone tint used by transcript labels.
+    /// Speaker badge inks, in snapshot `color_index` order. The app is dark-only, so every ink is
+    /// held to a 4.5:1 contrast ratio on its own 12% badge over the background and surface
+    /// (see `testSpeakerBadgeContrastOnActualOpaqueCaptureBackground`), and no two inks sit
+    /// closer than a CIE76 distance of about 20.
     static let scarecrowSpeakerPalette = [
         Color(red: 0.56, green: 0.73, blue: 0.59),
         Color(red: 0.82, green: 0.55, blue: 0.52),
-        Color(red: 0.71, green: 0.61, blue: 0.80)
+        Color(red: 0.71, green: 0.61, blue: 0.80),
+        Color(red: 0.40, green: 0.76, blue: 0.78),
+        Color(red: 0.88, green: 0.76, blue: 0.46),
+        Color(red: 0.45, green: 0.62, blue: 0.93),
+        Color(red: 0.90, green: 0.58, blue: 0.76),
+        Color(red: 0.74, green: 0.80, blue: 0.42)
     ]
+    /// Badge ink for a line with no identified speaker.
+    static let scarecrowSpeakerNeutral = Color.scarecrowTextSecondary
+
+    /// The badge ink for a snapshot `color_index`; an index past the palette wraps, a negative one
+    /// counts from the end, so every index maps to a color.
+    static func scarecrowSpeakerColor(index: Int) -> Color {
+        let count = scarecrowSpeakerPalette.count
+        return scarecrowSpeakerPalette[((index % count) + count) % count]
+    }
+
+    /// Fallback badge ink when a speaker has no snapshot index: stable per name, not unique.
+    static func scarecrowSpeakerColor(forName name: String) -> Color {
+        let count = scarecrowSpeakerPalette.count
+        return scarecrowSpeakerPalette[name.unicodeScalars.reduce(0) { ($0 + Int($1.value)) % count }]
+    }
     static let scarecrowMicrophone = Color(red: 0.48, green: 0.65, blue: 0.79)
 
     static let scarecrowBackground = Color(

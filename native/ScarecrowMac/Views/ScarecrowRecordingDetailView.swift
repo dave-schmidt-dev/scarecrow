@@ -445,11 +445,7 @@ struct ScarecrowRecordingDetailView: View {
         return recoveryLabel(row.processingState)
     }
     private static func speakerColor(_ speaker: String) -> Color {
-        let palette = [Color(red: 0.56, green: 0.73, blue: 0.59),
-                       Color(red: 0.82, green: 0.55, blue: 0.52),
-                       Color(red: 0.71, green: 0.61, blue: 0.80)]
-        let index = speaker.unicodeScalars.reduce(0) { ($0 + Int($1.value)) % palette.count }
-        return palette[index]
+        Color.scarecrowSpeakerColor(forName: speaker)
     }
     private static func sourceLabel(_ source: String) -> String {
         switch ScarecrowTranscriptLane(source: source) {

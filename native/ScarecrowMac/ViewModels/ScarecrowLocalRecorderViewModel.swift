@@ -133,6 +133,13 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public var contextText = ""
     @Published public var taskText = ""
     @Published public var speakerHints = ""
+    /// Participants typed before Record. Sent once when the first recording state arrives.
+    @Published public internal(set) var stagedParticipants: String?
+    /// The recorder reported more participants than a roster can hold, so speakers stay open-set.
+    @Published public internal(set) var participantsOverLimit = false
+    var participantsFlushInFlight = false
+    var participantsFlushFailed = false
+    var speakersMutationAwaitingReply = false
     @Published public var noteText = ""
     @Published public var decisionText = ""
     @Published public var summaryRevisionInstructions = ""
@@ -168,6 +175,11 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public internal(set) var liveSummary: ScarecrowLiveSummary?
     /// Op id of the last human speaker edit; the target of Undo.
     @Published public internal(set) var lastHumanOpID: String?
+    /// Lines removed this session that can still be restored, oldest first. Cleared when the
+    /// session changes; a line leaves it as soon as a snapshot no longer lists it as excluded.
+    @Published public internal(set) var removedLines: [ScarecrowRemovedLine] = []
+    /// Entry ids whose `exclude` is in flight, so a double click sends one op.
+    var removingEntryIDs: Set<String> = []
     /// Session whose snapshot was already requested, so a failing request is not repeated per delta.
     var speakerSnapshotRequestedSession: String?
     /// Session whose summary snapshot was already requested, so a failing request is not repeated per delta.

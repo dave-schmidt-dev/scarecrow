@@ -164,7 +164,7 @@ public enum ScarecrowMacAnnotationCategory: String, CaseIterable, Identifiable, 
         switch self {
         case .context: return "Context"
         case .task: return "Task"
-        case .speakers: return "Speakers"
+        case .speakers: return "Participants"
         case .notes: return "Notes"
         case .name: return "Name"
         }
@@ -198,7 +198,7 @@ public enum ScarecrowMacAnnotationCategory: String, CaseIterable, Identifiable, 
         case .task:
             return "An action item to carry into the summary's task list."
         case .speakers:
-            return "Who is talking on each side, so the transcript is attributed by name."
+            return "Who is in this meeting and on which side, so the transcript is attributed to them by name."
         case .notes:
             return "A timestamped note kept alongside the transcript."
         case .name:
@@ -219,7 +219,7 @@ public enum ScarecrowMacAnnotationCategory: String, CaseIterable, Identifiable, 
         switch self {
         case .context: return "Add background for the summary…"
         case .task: return "Add an action item…"
-        case .speakers: return "Add speaker names…"
+        case .speakers: return "Add participants…"
         case .notes: return "Note…"
         case .name: return "Session name (optional)"
         }
@@ -229,7 +229,7 @@ public enum ScarecrowMacAnnotationCategory: String, CaseIterable, Identifiable, 
         switch self {
         case .context: return "Context saved this session"
         case .task: return "Tasks flagged this session"
-        case .speakers: return "Speakers set this session"
+        case .speakers: return "Participants set this session"
         case .notes: return "Notes taken this session"
         case .name: return "Names set this session"
         }

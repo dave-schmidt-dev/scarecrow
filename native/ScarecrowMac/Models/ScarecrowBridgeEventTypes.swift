@@ -124,6 +124,11 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let transcriptFormat: ScarecrowTranscriptFormat?
     public let recoveryKind: String?
     public let recoveryCount: Int?
+    /// Known typed warning codes a command reply carried (`warnings` in its payload).
+    public let responseWarnings: [String]
+
+    /// Warning codes a command reply can carry that the Participants field has copy for.
+    public static let knownResponseWarnings: Set<String> = ["participants_over_limit"]
 
     public init(
         name: String,
@@ -160,7 +165,8 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         liveSummary: ScarecrowLiveSummary? = nil,
         transcriptFormat: ScarecrowTranscriptFormat? = nil,
         recoveryKind: String? = nil,
-        recoveryCount: Int? = nil
+        recoveryCount: Int? = nil,
+        responseWarnings: [String] = []
     ) {
         self.liveUpdate = liveUpdate
         self.liveSpeakers = liveSpeakers
@@ -197,6 +203,7 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         self.annotationSessionID = annotationSessionID
         self.recoveryKind = recoveryKind
         self.recoveryCount = recoveryCount
+        self.responseWarnings = responseWarnings
     }
 }
 

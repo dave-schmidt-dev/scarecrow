@@ -8,19 +8,39 @@ extension ScarecrowLocalRecorderViewModel {
     public var liveSpeakerTurnMap: [String: (speakerID: String, name: String)] {
         guard let snapshot = liveSpeakers, snapshot.sessionID == nil || snapshot.sessionID == annotationSessionID
         else { return [:] }
-        let names = Dictionary(snapshot.speakers.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        // Roster members name their own ids first, so a declared name always wins.
+        let names = Dictionary(snapshot.roster.map { ($0.id, $0.name) } + snapshot.speakers.map { ($0.id, $0.name) },
+                               uniquingKeysWith: { first, _ in first })
         var map = snapshot.assignments.mapValues { (speakerID: $0, name: names[$0] ?? "Unidentified") }
         if snapshot.isTruncated {
             for entry in captureLiveMirror?.orderedEntries ?? [] {
                 let ids = snapshot.splits[entry.entryID].map { indexes in
                     (1...indexes.count + 1).map { "\(entry.entryID)~\($0)" }
                 } ?? [entry.entryID]
+                // A trimmed snapshot dropped these assignments; while a roster is active the
+                // audio source's prior member is the best honest answer, not "Unidentified".
+                let prior = snapshot.priorMember(forSource: entry.source)
                 for id in ids where map[id] == nil {
-                    map[id] = (speakerID: "unidentified:\(id)", name: "Unidentified")
+                    map[id] = prior.map { (speakerID: $0.id, name: $0.name) }
+                        ?? (speakerID: "unidentified:\(id)", name: "Unidentified")
                 }
             }
         }
         return map
+    }
+
+    /// Badge color index per speaker id for the turn builder, from the current session's snapshot.
+    public var liveSpeakerColorIndexes: [String: Int] {
+        guard let snapshot = liveSpeakers, snapshot.sessionID == nil || snapshot.sessionID == annotationSessionID
+        else { return [:] }
+        return snapshot.colorIndexes
+    }
+
+    /// Transcript lines the owner removed, for the turn builder and the row grouping.
+    public var liveExcludedEntries: Set<String> {
+        guard let snapshot = liveSpeakers, snapshot.sessionID == nil || snapshot.sessionID == annotationSessionID
+        else { return [] }
+        return Set(snapshot.excluded)
     }
 
     /// Journal line splits as `[entryID: [wordIndex]]` for the turn builder.
@@ -33,9 +53,46 @@ extension ScarecrowLocalRecorderViewModel {
     /// Stores the latest snapshot for the active session; snapshots for another session are ignored.
     public func applyLiveSpeakers(_ snapshot: ScarecrowLiveSpeakers) {
         if let current = annotationSessionID, snapshot.sessionID != current { return }
-        if liveSpeakers?.sessionID != snapshot.sessionID { lastHumanOpID = nil }
+        if liveSpeakers?.sessionID != snapshot.sessionID {
+            lastHumanOpID = nil
+            removedLines = []
+        }
         liveSpeakers = snapshot
+        // A line restored by any Undo (here or in the editor) no longer needs a notice.
+        let excluded = Set(snapshot.excluded)
+        if removedLines.contains(where: { !excluded.contains($0.entryID) }) {
+            removedLines.removeAll { !excluded.contains($0.entryID) }
+        }
     }
+
+    /// Removes one transcript line from the live view; Undo in the notice brings it back.
+    /// A failure is reported in the recorder error area and nothing is hidden.
+    public func removeLine(_ entryID: String) async {
+        guard !entryID.isEmpty, !removingEntryIDs.contains(entryID),
+              !liveExcludedEntries.contains(entryID) else { return }
+        removingEntryIDs.insert(entryID)
+        defer { removingEntryIDs.remove(entryID) }
+        do {
+            _ = try await sendSpeakerOp(.exclude(entryID: entryID))
+        } catch {
+            record(error)
+        }
+    }
+
+    /// Restores the most recently removed line that is still removed.
+    public func undoRemovedLine() async {
+        guard let last = removedLines.last, !removingEntryIDs.contains(last.opID) else { return }
+        removingEntryIDs.insert(last.opID)
+        defer { removingEntryIDs.remove(last.opID) }
+        do {
+            _ = try await sendSpeakerOp(.undo(targetOpID: last.opID))
+        } catch {
+            record(error)
+        }
+    }
+
+    /// Hides the notice without restoring anything; the lines stay removed.
+    public func dismissRemovedLines() { removedLines = [] }
 
     /// Sends one `live_speaker_op` and adopts the reply snapshot. The UI changes only from snapshots;
     /// the speaker popover awaits this so a failure keeps it open with the error inline.
@@ -59,6 +116,13 @@ extension ScarecrowLocalRecorderViewModel {
         switch op {
         case .label, .assign, .createAssignment, .unsplit, .merge:
             if let opID = snapshot.opID, !opID.isEmpty { lastHumanOpID = opID }
+        case let .exclude(entryID, _, _):
+            if let opID = snapshot.opID, !opID.isEmpty {
+                lastHumanOpID = opID
+                if snapshot.excluded.contains(entryID) {
+                    removedLines.append(ScarecrowRemovedLine(entryID: entryID, opID: opID))
+                }
+            }
         case .undo:
             lastHumanOpID = nil
         case .snapshot, .detect:

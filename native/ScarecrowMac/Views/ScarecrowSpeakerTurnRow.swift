@@ -11,6 +11,8 @@ public struct ScarecrowSpeakerTurnRow: View {
     public var newSpeakerID: String?
     public var onSpeakerOp: ScarecrowSpeakerOpHandler?
     public var onEditSpeaker: (@MainActor ([ScarecrowSpeakerTurn]) -> Void)?
+    /// Removes this whole line from the transcript; nil hides the Remove line actions.
+    public var onRemoveLine: (@MainActor (String) -> Void)?
     /// A continuation line hides its chip and source tag (kept for alignment)
     /// until hovered, so a run of one speaker reads as one block.
     public var isContinuation: Bool
@@ -26,7 +28,8 @@ public struct ScarecrowSpeakerTurnRow: View {
         lastHumanOpID: String? = nil,
         newSpeakerID: String? = nil,
         onSpeakerOp: ScarecrowSpeakerOpHandler? = nil,
-        onEditSpeaker: (@MainActor ([ScarecrowSpeakerTurn]) -> Void)? = nil
+        onEditSpeaker: (@MainActor ([ScarecrowSpeakerTurn]) -> Void)? = nil,
+        onRemoveLine: (@MainActor (String) -> Void)? = nil
     ) {
         self.turn = turn
         self.isContinuation = isContinuation
@@ -36,6 +39,7 @@ public struct ScarecrowSpeakerTurnRow: View {
         self.newSpeakerID = newSpeakerID
         self.onSpeakerOp = onSpeakerOp
         self.onEditSpeaker = onEditSpeaker
+        self.onRemoveLine = onRemoveLine
     }
 
     public var body: some View {
@@ -51,11 +55,11 @@ public struct ScarecrowSpeakerTurnRow: View {
                 }) {
                     Text(turn.speakerName)
                         .scarecrowFont(.caption.weight(.medium))
-                        .foregroundStyle(Self.speakerColor(turn.speakerID ?? turn.speakerName))
+                        .foregroundStyle(Self.badgeColor(for: turn))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(
-                            Self.speakerColor(turn.speakerID ?? turn.speakerName).opacity(0.12),
+                            Self.badgeColor(for: turn).opacity(0.12),
                             in: RoundedRectangle(cornerRadius: 4)
                         )
                 }
@@ -93,7 +97,29 @@ public struct ScarecrowSpeakerTurnRow: View {
         }
         .contentShape(Rectangle())
         .onHover { isHovering = $0 }
+        .overlay(alignment: .topTrailing) { removeLineButton }
+        .contextMenu {
+            if let onRemoveLine {
+                Button { onRemoveLine(turn.id) } label: { Label("Remove line", systemImage: "minus.circle") }
+            }
+        }
         .accessibilityIdentifier("scarecrow.capture.turn.\(turn.id)")
+    }
+
+    /// Hover action beside the line it removes; the context menu offers the same without hovering.
+    @ViewBuilder private var removeLineButton: some View {
+        if let onRemoveLine, isHovering {
+            Button { onRemoveLine(turn.id) } label: {
+                Image(systemName: "minus.circle")
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .padding(ScarecrowDesign.Spacing.xs)
+                    .background(Color.scarecrowBackground.opacity(0.9), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Remove line")
+            .accessibilityLabel("Remove line")
+            .accessibilityIdentifier("scarecrow.capture.removeLine")
+        }
     }
 
     /// Split segments always show their chip: it is the only way to reach Rejoin.
@@ -106,10 +132,20 @@ public struct ScarecrowSpeakerTurnRow: View {
         ScarecrowTranscriptBucket.elapsedLabel(value ?? 0)
     }
 
+    /// Name-hashed fallback for a speaker the snapshot gave no color index.
     static func speakerColor(_ speaker: String) -> Color {
-        let palette = Color.scarecrowSpeakerPalette
-        let index = speaker.unicodeScalars.reduce(0) { ($0 + Int($1.value)) % palette.count }
-        return palette[index]
+        Color.scarecrowSpeakerColor(forName: speaker)
+    }
+
+    /// The badge ink for a turn: the snapshot's unique index first, then the name hash for an
+    /// identified speaker, then neutral for a line nobody has been identified for (no speaker
+    /// id, or the placeholder id a trimmed snapshot gives an unassigned line).
+    static func badgeColor(for turn: ScarecrowSpeakerTurn) -> Color {
+        if let index = turn.colorIndex { return Color.scarecrowSpeakerColor(index: index) }
+        guard let speakerID = turn.speakerID, !speakerID.hasPrefix("unidentified:") else {
+            return Color.scarecrowSpeakerNeutral
+        }
+        return speakerColor(speakerID)
     }
 
     static func sourceLabel(_ source: String?) -> String {

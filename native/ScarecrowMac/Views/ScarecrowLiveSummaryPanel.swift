@@ -455,6 +455,8 @@ struct ScarecrowLiveSummaryPanel: View {
         case "summary_gap": return "Some conversation is missing from these live notes."
         case "transcript_projection_unavailable": return "Transcript changes are waiting to refresh the summary."
         case "summary_transport_unavailable": return "Summary history could not be refreshed; showing the last complete update."
+        case "summary_validation_rejected": return "Some live notes were skipped because the model's reply could not be used."
+        case "summary_child_unstable": return "Live notes paused: the summary model kept failing. The transcript is unaffected."
         default: return nil
         }
     }

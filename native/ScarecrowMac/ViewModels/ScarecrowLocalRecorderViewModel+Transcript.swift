@@ -125,6 +125,8 @@ extension ScarecrowLocalRecorderViewModel {
         telemetry.reset()
         speakerRecallNotice = nil
         processingProgress = nil
+        participantsOverLimit = false
+        participantsFlushInFlight = false
     }
 
     /// Clears the per-session text the owner typed. Device preferences
@@ -134,6 +136,8 @@ extension ScarecrowLocalRecorderViewModel {
         contextText = ""
         taskText = ""
         speakerHints = ""
+        stagedParticipants = nil
+        participantsFlushFailed = false
         noteText = ""
         // decisionText/summaryRevisionInstructions are deliberately absent:
         // they belong to the decision lifecycle, which sets them when a request
@@ -331,6 +335,7 @@ extension ScarecrowLocalRecorderViewModel {
                 isAwaitingSummaryRevision = false
             }
         }
+        applyParticipantsReply(event)
         if event.name == "speaker_recall" {
             if let hint = event.recallHint, !hint.isEmpty {
                 speakerHints = hint
@@ -417,7 +422,9 @@ extension ScarecrowLocalRecorderViewModel {
         let raw = ScarecrowSpeakerTurn.turns(
             from: mirror.orderedEntries,
             journalAssignments: liveSpeakerTurnMap,
-            splits: liveSpeakerSplits)
+            splits: liveSpeakerSplits,
+            colorIndexes: liveSpeakerColorIndexes,
+            excluded: liveExcludedEntries)
         guard transcriptFormatSession == annotationSessionID else { return raw }
         return ScarecrowTranscriptFormat.display(raw, cache: transcriptFormatCache)
     }

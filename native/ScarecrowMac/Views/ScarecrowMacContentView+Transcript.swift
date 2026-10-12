@@ -19,6 +19,30 @@ extension ScarecrowMacContentView {
         }
     }
 
+    /// Confirms a removed line and offers to bring it back. Sits above the scroll area so it stays
+    /// visible wherever the removed line was.
+    @ViewBuilder var removedLineNoticeView: some View {
+        if !model.removedLines.isEmpty {
+            let count = model.removedLines.count
+            HStack(spacing: ScarecrowDesign.Spacing.s) {
+                Text(count == 1 ? "Line removed" : "\(count) lines removed")
+                    .scarecrowFont(ScarecrowFont.label)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                Button("Undo") { Task { await model.undoRemovedLine() } }
+                    .buttonStyle(ScarecrowMacArtifactChipStyle())
+                    .accessibilityIdentifier("scarecrow.mac.liveTranscript.undoRemoveLine")
+                Button { model.dismissRemovedLines() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.scarecrowTextMuted)
+                    .help("Dismiss")
+                    .accessibilityLabel("Dismiss")
+                    .accessibilityIdentifier("scarecrow.mac.liveTranscript.dismissRemoveLine")
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("scarecrow.mac.liveTranscript.removedLineNotice")
+        }
+    }
+
     /// Read-only note that voice suggestions exist; nothing is named or hidden.
     @ViewBuilder var liveSuggestionNoticeView: some View {
         if model.liveSuggestionCount > 0 {
@@ -40,6 +64,8 @@ extension ScarecrowMacContentView {
             }
             liveSyncNoticeView
             liveSuggestionNoticeView
+            if model.participantsOverLimit { participantsOverLimitLabel }
+            removedLineNoticeView
             ZStack(alignment: .bottom) {
                 let hasMirrorTurns = model.captureSpeakerTurns.map { !$0.isEmpty }
                 let isTranscriptEmpty = (hasMirrorTurns ?? !model.transcriptLines.isEmpty) == false
@@ -56,11 +82,12 @@ extension ScarecrowMacContentView {
                                         case .block(let block):
                                             ScarecrowSpeakerBlockRow(
                                                 block: block,
-                                                otherSpeakers: model.liveSpeakers?.speakers ?? [],
+                                                otherSpeakers: model.liveSpeakers?.pickerSpeakers ?? [],
                                                 lastHumanOpID: model.lastHumanOpID,
                                                 newSpeakerID: model.liveSpeakers?.nextSpeakerID(),
                                                 onSpeakerOp: { _ = try await model.sendSpeakerOp($0) },
-                                                onEditSpeaker: presentSpeakerEditor)
+                                                onEditSpeaker: presentSpeakerEditor,
+                                                onRemoveLine: { id in Task { await model.removeLine(id) } })
                                         case .annotation(let annotation):
                                             HStack(alignment: .top, spacing: Self.transcriptColumnSpacing) {
                                                 annotationTimeCell(annotation)
@@ -185,7 +212,7 @@ extension ScarecrowMacContentView {
         guard speakerEditor == nil, let first = turns.first else { return }
         let session = model.annotationSessionID
         speakerEditor = ScarecrowSpeakerPopoverViewModel(turn: first,
-            otherSpeakers: model.liveSpeakers?.speakers ?? [], lastHumanOpID: model.lastHumanOpID,
+            otherSpeakers: model.liveSpeakers?.pickerSpeakers ?? [], lastHumanOpID: model.lastHumanOpID,
             onOp: { operation in
                 guard session == model.annotationSessionID else {
                     throw ScarecrowBridgeClientError.commandFailed("The recording changed. This speaker edit was not saved.", code: "invalid_state")
@@ -259,7 +286,8 @@ extension ScarecrowMacContentView {
         items.reserveCapacity(turns.count + sortedAnnotations.count)
         var annIndex = 0
 
-        let breaks = ScarecrowSpeakerBlock.breaksBefore(in: model.captureLiveMirror?.orderedEntries ?? [])
+        let breaks = ScarecrowSpeakerBlock.breaksBefore(
+            in: model.captureLiveMirror?.orderedEntries ?? [], excluded: model.liveExcludedEntries)
         for turn in turns {
             let turnElapsed = turn.elapsed ?? 0
             while annIndex < sortedAnnotations.count && sortedAnnotations[annIndex].elapsed < turnElapsed {

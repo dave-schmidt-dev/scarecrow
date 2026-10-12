@@ -13,6 +13,8 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
     public let isHumanLabel: Bool
     /// The whole transcript line this row was split from, or nil for whole lines.
     public let parentEntryID: String?
+    /// Snapshot `color_index` for this speaker's badge; nil falls back to a name-based color.
+    public let colorIndex: Int?
 
     public init(
         id: String,
@@ -23,7 +25,8 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
         speakerName: String,
         isHumanLabel: Bool = false,
         parentEntryID: String? = nil,
-        formattedText: String? = nil
+        formattedText: String? = nil,
+        colorIndex: Int? = nil
     ) {
         self.id = id
         self.elapsed = elapsed
@@ -34,6 +37,7 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
         self.speakerName = speakerName
         self.isHumanLabel = isHumanLabel
         self.parentEntryID = parentEntryID
+        self.colorIndex = colorIndex
     }
 
     /// True when this turn continues `previous`: same speaker on the same source,
@@ -52,12 +56,16 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
     /// Preserves mirror order; excludes deleted and non-transcript entries. Explicit non-empty
     /// speaker fields take precedence; otherwise sources receive sticky first-appearance default
     /// labels ("Speaker 1", "Speaker 2", ...), customizable via the optional `speakers` map.
-    /// An entry named by `splits` expands into one `~k` turn per word segment.
+    /// An entry named by `splits` expands into one `~k` turn per word segment. `colorIndexes`
+    /// maps speaker ids to the snapshot badge index, and `excluded` lists lines the owner removed
+    /// (a whole line or a single `~k` segment); neither appears as a turn.
     public static func turns(
         from entries: [ScarecrowLiveEntry],
         speakers: [String: String] = [:],
         journalAssignments: [String: (speakerID: String, name: String)] = [:],
-        splits: [String: [Int]] = [:]
+        splits: [String: [Int]] = [:],
+        colorIndexes: [String: Int] = [:],
+        excluded: Set<String> = []
     ) -> [ScarecrowSpeakerTurn] {
         var turns: [ScarecrowSpeakerTurn] = []
         turns.reserveCapacity(entries.count)
@@ -92,6 +100,7 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
         for entry in entries {
             if entry.isDeleted { continue }
             if let entryType = entry.entryType, entryType != "transcript" { continue }
+            if excluded.contains(entry.entryID) { continue }
 
             let sourceKey = entry.source ?? ""
             let rawSpeaker = entry.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -107,7 +116,8 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
                         text: entry.text ?? "",
                         speakerID: resolved.id,
                         speakerName: resolved.name,
-                        isHumanLabel: resolved.isHuman
+                        isHumanLabel: resolved.isHuman,
+                        colorIndex: resolved.id.flatMap { colorIndexes[$0] }
                     )
                 )
                 continue
@@ -118,6 +128,8 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
             for (offset, end) in (boundaries + [words.count]).enumerated() {
                 let segment = words[start..<end]
                 let id = "\(entry.entryID)~\(offset + 1)"
+                defer { start = end }
+                if excluded.contains(id) { continue }
                 let resolved = resolveSpeaker(
                     journalEntryID: id, rawSpeaker: rawSpeaker, sourceKey: sourceKey)
                 turns.append(
@@ -129,10 +141,10 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
                         speakerID: resolved.id,
                         speakerName: resolved.name,
                         isHumanLabel: resolved.isHuman,
-                        parentEntryID: entry.entryID
+                        parentEntryID: entry.entryID,
+                        colorIndex: resolved.id.flatMap { colorIndexes[$0] }
                     )
                 )
-                start = end
             }
         }
 
@@ -173,10 +185,12 @@ public struct ScarecrowSpeakerBlock: Identifiable, Equatable, Sendable {
     public func appending(_ turn: ScarecrowSpeakerTurn) -> Self { Self(turns: turns + [turn]) }
 
     /// An intervening divider or annotation ends a run even if it has no rendered turn.
-    public static func breaksBefore(in entries: [ScarecrowLiveEntry]) -> Set<String> {
+    public static func breaksBefore(
+        in entries: [ScarecrowLiveEntry], excluded: Set<String> = []
+    ) -> Set<String> {
         var result = Set<String>()
         var interrupted = false
-        for entry in entries where !entry.isDeleted {
+        for entry in entries where !entry.isDeleted && !excluded.contains(entry.entryID) {
             if let type = entry.entryType, type != "transcript" {
                 interrupted = true
             } else {

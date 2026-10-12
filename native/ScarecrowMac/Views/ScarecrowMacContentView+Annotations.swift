@@ -243,6 +243,9 @@ extension ScarecrowMacContentView {
         let selected = model.savedAnnotations.first { $0.id == selectedAnnotationID }
         let isNew = selected == nil
         let isEmpty = annotationDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // Participants can be typed before Record; every other annotation needs a live session.
+        let editable = canEditAnnotation(category)
+        let stagesParticipants = category == .speakers && !model.canAnnotate && model.canStageParticipants
         return VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             HStack(alignment: .firstTextBaseline) {
                 Text(category.title)
@@ -265,7 +268,7 @@ extension ScarecrowMacContentView {
                         Text("New")
                     }
                     .buttonStyle(.plain)
-                    .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
+                    .disabled(!editable || model.isAnnotationMutationInFlight)
                     .accessibilityLabel("New annotation")
                     .accessibilityIdentifier("scarecrow.annotation-pane.add")
                 }
@@ -289,25 +292,38 @@ extension ScarecrowMacContentView {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("scarecrow.annotation-pane.formatHint")
             }
-            if model.canAnnotate && category.flagsMomentWhenEmpty && isNew {
+            if editable && category.flagsMomentWhenEmpty && isNew {
                 Text("Save an empty draft to flag this moment without text.")
                     .scarecrowFont(.callout)
                     .foregroundStyle(Color.scarecrowTextSecondary)
             }
             if category == .speakers, let notice = model.speakerRecallNotice {
-                HStack {
-                    Text(notice).scarecrowFont(.callout)
-                    Spacer()
-                    if notice.hasPrefix("Recalled from"), !model.speakerHints.isEmpty {
-                        Button("Use recalled names") { annotationDraft = model.speakerHints }
+                // Recalled names never replace what was typed: with a draft in the editor they are
+                // shown for reading and the owner clears the editor to use them.
+                let offer = ScarecrowLocalRecorderViewModel.recalledNamesOffer(
+                    notice: notice, hints: model.speakerHints, draft: annotationDraft)
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                    HStack {
+                        Text(notice).scarecrowFont(.callout)
+                        Spacer()
+                        if offer == .use {
+                            Button("Use recalled names") { annotationDraft = model.speakerHints }
+                                .buttonStyle(.plain)
+                                .disabled(!editable || model.isAnnotationMutationInFlight)
+                                .accessibilityIdentifier("scarecrow.speaker-recall.use")
+                        }
+                        Button("Dismiss") { model.speakerRecallNotice = nil }
                             .buttonStyle(.plain)
-                            .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
-                            .accessibilityIdentifier("scarecrow.speaker-recall.use")
+                            .disabled(model.isAnnotationMutationInFlight)
+                            .accessibilityIdentifier("scarecrow.speaker-recall.dismiss")
                     }
-                    Button("Dismiss") { model.speakerRecallNotice = nil }
-                        .buttonStyle(.plain)
-                        .disabled(model.isAnnotationMutationInFlight)
-                        .accessibilityIdentifier("scarecrow.speaker-recall.dismiss")
+                    if offer == .keptForReading {
+                        Text("\(model.speakerHints)  —  clear the editor to use these names.")
+                            .scarecrowFont(.callout.monospaced())
+                            .foregroundStyle(Color.scarecrowTextSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("scarecrow.speaker-recall.kept")
+                    }
                 }
                 .padding(8)
                 .background(Color.scarecrowBackground, in: RoundedRectangle(cornerRadius: 6))
@@ -317,10 +333,10 @@ extension ScarecrowMacContentView {
                 TextField(category.prompt, text: $annotationDraft)
                     .scarecrowFont(ScarecrowFont.body)
                     .textFieldStyle(.roundedBorder)
-                    .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
+                    .disabled(!editable || model.isAnnotationMutationInFlight)
                     .accessibilityIdentifier("scarecrow.annotation-pane.editor")
                     .onSubmit {
-                        guard model.canAnnotate,
+                        guard editable,
                               !model.isAnnotationMutationInFlight,
                               !isEmpty
                         else { return }
@@ -329,10 +345,10 @@ extension ScarecrowMacContentView {
             } else {
                 ScarecrowAnnotationTextEditor(
                     text: $annotationDraft,
-                    enabled: model.canAnnotate && !model.isAnnotationMutationInFlight,
+                    enabled: editable && !model.isAnnotationMutationInFlight,
                     label: "\(category.title) editor",
                     onSubmit: {
-                        guard model.canAnnotate, !model.isAnnotationMutationInFlight,
+                        guard editable, !model.isAnnotationMutationInFlight,
                               !annotationDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                         saveAnnotation(category, selected: selected)
                     })
@@ -347,9 +363,18 @@ extension ScarecrowMacContentView {
                                 .allowsHitTesting(false)
                         }
                     }
-                    .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
+                    .disabled(!editable || model.isAnnotationMutationInFlight)
                     .accessibilityLabel("\(category.title) editor")
                     .accessibilityIdentifier("scarecrow.annotation-pane.editor")
+            }
+            if stagesParticipants {
+                Text("Participants are sent when recording starts.")
+                    .scarecrowFont(.callout)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.annotation-pane.stagedNote")
+            }
+            if category == .speakers, model.participantsOverLimit {
+                participantsOverLimitLabel
             }
             if let notice = model.annotationNotice, model.annotationNoticeIsError {
                 annotationStatusNotice(notice, isError: true)
@@ -375,14 +400,14 @@ extension ScarecrowMacContentView {
                 if selected != nil {
                     Button("Delete", role: .destructive) { confirmsAnnotationDelete = true }
                         .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
-                        .disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)
+                        .disabled(!editable || model.isAnnotationMutationInFlight)
                         .accessibilityIdentifier("scarecrow.annotation-pane.delete")
                 }
                 Button(isNew && category.flagsMomentWhenEmpty && isEmpty ? "Flag This Moment" : "Save") {
                     saveAnnotation(category, selected: selected)
                 }
                 .disabled(
-                    !model.canAnnotate
+                    !editable
                         || model.isAnnotationMutationInFlight
                         || (!isNew && isEmpty))
                 .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
@@ -394,8 +419,22 @@ extension ScarecrowMacContentView {
         .accessibilityIdentifier("scarecrow.annotation-pane.detail")
     }
 
+    /// Every annotation needs a live session except Participants, which can be staged before Record.
+    func canEditAnnotation(_ category: ScarecrowMacAnnotationCategory) -> Bool {
+        category == .speakers ? model.canEditParticipants : model.canAnnotate
+    }
+
+    /// The plain over-limit warning, shared by the Participants pane and the Capture notices.
+    var participantsOverLimitLabel: some View {
+        Label(ScarecrowLocalRecorderViewModel.participantsOverLimitCopy, systemImage: "exclamationmark.triangle")
+            .scarecrowFont(.callout)
+            .foregroundStyle(Color.scarecrowWarning)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("scarecrow.participants.overLimit")
+    }
+
     func openAnnotationPane(_ category: ScarecrowMacAnnotationCategory) {
-        guard model.canAnnotate else {
+        guard canEditAnnotation(category) else {
             annotationPane.close()
             showsInactiveAnnotationAlert = true
             return
@@ -410,6 +449,10 @@ extension ScarecrowMacContentView {
         beginNewAnnotation(category)
         if category == .name, !model.effectiveSessionName.isEmpty {
             annotationDraft = model.effectiveSessionName
+        }
+        // Participants that are staged or failed to send come back for editing, never blank.
+        if category == .speakers, let staged = model.stagedParticipants {
+            annotationDraft = staged
         }
     }
 
@@ -433,6 +476,15 @@ extension ScarecrowMacContentView {
         _ category: ScarecrowMacAnnotationCategory,
         selected: ScarecrowMacSavedAnnotation? = nil
     ) {
+        // Before Record there is no session to write to: hold the Participants until one starts.
+        if category == .speakers, selected == nil, !model.canAnnotate, model.canStageParticipants {
+            model.stageParticipants(annotationDraft)
+            annotationPane.close()
+            selectedAnnotationID = nil
+            draftCategory = nil
+            annotationDraft = ""
+            return
+        }
         let target = selected ?? (category == .name ? model.savedAnnotations.first(where: { $0.command == "name" }) : nil)
         if let target {
             model.updateAnnotation(target, text: annotationDraft) { _ in
@@ -458,11 +510,16 @@ extension ScarecrowMacContentView {
         }
     }
 
-    func resetAnnotationPaneForSessionBoundary() {
+    func resetAnnotationPaneForSessionBoundary(startsFreshSession: Bool = false) {
+        // Participants typed before Record belong to the session that is starting; keep the draft.
+        let keepsParticipantsDraft = startsFreshSession && draftCategory == .speakers
+            && selectedAnnotationID == nil
         annotationPane.close()
         selectedAnnotationID = nil
-        annotationDraft = ""
-        draftCategory = nil
+        if !keepsParticipantsDraft {
+            annotationDraft = ""
+            draftCategory = nil
+        }
         confirmsAnnotationDelete = false
         showsInactiveAnnotationAlert = false
     }

@@ -259,6 +259,8 @@ extension ScarecrowLocalRecorderViewModel {
         refreshAutomaticMetadata(
             annotations: Self.activeRuntimeStates.contains(runtimeState),
             inputDevices: supportsInputSelection)
+        // Participants typed before Record wait for the recorder to finish starting.
+        flushStagedParticipants()
     }
 
     /// A user action may briefly own the recorder's command slot. Retry input

@@ -35,19 +35,26 @@ extension ScarecrowLocalRecorderViewModel {
     }
 
     /// Creates a durable annotation before revealing it in the local session list.
+    ///
+    /// Returns true when a send began. `retryWhenBusy` resends once if the recorder reports it is
+    /// still busy, the case for the first command after a start; `onFailure` runs once when the
+    /// recorder did not confirm the annotation.
+    @discardableResult
     public func createAnnotation(
         _ category: ScarecrowMacAnnotationCategory,
         text: String,
-        onSuccess: @escaping @MainActor (ScarecrowMacSavedAnnotation) -> Void = { _ in }
-    ) {
-        guard runtimeState == .recording || runtimeState == .paused else { return }
+        retryWhenBusy: Bool = false,
+        onSuccess: @escaping @MainActor (ScarecrowMacSavedAnnotation) -> Void = { _ in },
+        onFailure: (@MainActor () -> Void)? = nil
+    ) -> Bool {
+        guard runtimeState == .recording || runtimeState == .paused else { return false }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty || category.flagsMomentWhenEmpty else { return }
+        guard !value.isEmpty || category.flagsMomentWhenEmpty else { return false }
         if category == .name, let existing = savedAnnotations.first(where: { $0.command == "name" }) {
             updateAnnotation(existing, text: text, onSuccess: onSuccess)
-            return
+            return true
         }
-        guard beginAnnotationMutation(label: "Saving…") else { return }
+        guard beginAnnotationMutation(label: "Saving…") else { return false }
         annotationNotice = nil
         let payloadValue = value.isEmpty ? "" : value
         let requestEpoch = annotationEpoch
@@ -58,32 +65,46 @@ extension ScarecrowLocalRecorderViewModel {
             source: "mac")
         Task {
             defer { finishAnnotationMutation() }
-            do {
-                try await bridge.send(command: category.command, payload: [
-                    "annotation_id": annotation.id.uuidString,
-                    "source": annotation.source,
-                    "text": payloadValue,
-                ])
-                guard requestEpoch == annotationEpoch else {
-                    ScarecrowLog.shared.debug(
-                        ScarecrowLogCategory.bridge,
-                        "Discarding annotation create from a previous session")
+            var attemptsLeft = retryWhenBusy ? 2 : 1
+            while true {
+                do {
+                    try await bridge.send(command: category.command, payload: [
+                        "annotation_id": annotation.id.uuidString,
+                        "source": annotation.source,
+                        "text": payloadValue,
+                    ])
+                    guard requestEpoch == annotationEpoch else {
+                        ScarecrowLog.shared.debug(
+                            ScarecrowLogCategory.bridge,
+                            "Discarding annotation create from a previous session")
+                        return
+                    }
+                    savedAnnotations.append(annotation)
+                    if category == .name {
+                        sessionName = payloadValue
+                    }
+                    showAnnotationSuccessNotice("\(category.title) saved.")
+                    onSuccess(annotation)
+                    return
+                } catch {
+                    attemptsLeft -= 1
+                    if attemptsLeft > 0, (error as? ScarecrowBridgeClientError)?.isRecorderBusy == true {
+                        // The recorder still owns its command slot; the same annotation id makes
+                        // the resend safe.
+                        try? await Task.sleep(for: .milliseconds(150))
+                        if requestEpoch == annotationEpoch, canAnnotate { continue }
+                    }
+                    if requestEpoch == annotationEpoch {
+                        annotationNoticeIsError = true
+                        annotationNotice = "Couldn’t save \(category.title.lowercased()). Check the recorder and try Save again."
+                        onFailure?()
+                    }
+                    record(error)
                     return
                 }
-                savedAnnotations.append(annotation)
-                if category == .name {
-                    sessionName = payloadValue
-                }
-                showAnnotationSuccessNotice("\(category.title) saved.")
-                onSuccess(annotation)
-            } catch {
-                if requestEpoch == annotationEpoch {
-                    annotationNoticeIsError = true
-                    annotationNotice = "Couldn’t save \(category.title.lowercased()). Check the recorder and try Save again."
-                }
-                record(error)
             }
         }
+        return true
     }
 
     /// Shows a success notice and clears it after `annotationNoticeClearDelay`.
@@ -111,6 +132,7 @@ extension ScarecrowLocalRecorderViewModel {
         annotationNotice = nil
         let requestEpoch = annotationEpoch
         let updated = annotation.updating(text: value)
+        if annotation.command == "speaker" { speakersMutationAwaitingReply = true }
         Task {
             defer { finishAnnotationMutation() }
             do {
@@ -141,6 +163,7 @@ extension ScarecrowLocalRecorderViewModel {
                 showAnnotationSuccessNotice("\(annotation.categoryTitle) updated.")
                 onSuccess(updated)
             } catch {
+                speakersMutationAwaitingReply = false
                 if requestEpoch == annotationEpoch {
                     annotationNoticeIsError = true
                     annotationNotice = "Couldn’t update \(annotation.categoryTitle.lowercased()). Check the recorder and try Save again."
@@ -157,6 +180,7 @@ extension ScarecrowLocalRecorderViewModel {
     ) {
         guard beginAnnotationMutation(label: "Deleting…") else { return }
         annotationNotice = nil
+        if annotation.command == "speaker" { speakersMutationAwaitingReply = true }
         Task {
             defer { finishAnnotationMutation() }
             do {
@@ -172,6 +196,7 @@ extension ScarecrowLocalRecorderViewModel {
                 showAnnotationSuccessNotice("\(annotation.categoryTitle) deleted.")
                 onSuccess()
             } catch {
+                speakersMutationAwaitingReply = false
                 annotationNoticeIsError = true
                 annotationNotice = "Couldn’t delete \(annotation.categoryTitle.lowercased()). Check the recorder and try Delete again."
                 record(error)
@@ -189,6 +214,8 @@ extension ScarecrowLocalRecorderViewModel {
     private func finishAnnotationMutation() {
         isAnnotationMutationInFlight = false
         annotationMutationLabel = nil
+        // Staged Participants wait for any other annotation write to finish.
+        flushStagedParticipants()
     }
 
     func command(
@@ -384,6 +411,7 @@ extension ScarecrowLocalRecorderViewModel {
             sessionStart = Date()
             recorderSessionInterrupted = false
         }
+        if state == .recording { flushStagedParticipants() }
         // A replacement bridge begins idle. It did not deliver a durable stop
         // for the active session this client was showing, so treating that
         // snapshot as a terminal transition would erase the only live view of

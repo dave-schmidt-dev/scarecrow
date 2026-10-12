@@ -280,7 +280,7 @@ public struct ScarecrowMacContentView: View {
                 || state == .processing
                 || [.idle, .stopped, .discarded].contains(state)
             {
-                resetAnnotationPaneForSessionBoundary()
+                resetAnnotationPaneForSessionBoundary(startsFreshSession: startsFreshSession)
             }
         }
         .onChange(of: model.legacyRecoveryNotice) { previous, notice in

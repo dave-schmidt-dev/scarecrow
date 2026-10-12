@@ -9,13 +9,15 @@ struct ScarecrowSpeakerBlockRow: View {
     let newSpeakerID: String?
     let onSpeakerOp: ScarecrowSpeakerOpHandler?
     var onEditSpeaker: (@MainActor ([ScarecrowSpeakerTurn]) -> Void)? = nil
+    var onRemoveLine: (@MainActor (String) -> Void)? = nil
     @State private var editsPresented = false
 
     var body: some View {
         if block.turns.count == 1 {
             ScarecrowSpeakerTurnRow(turn: block.first, otherSpeakers: otherSpeakers,
                                    lastHumanOpID: lastHumanOpID, newSpeakerID: newSpeakerID,
-                                   onSpeakerOp: onSpeakerOp, onEditSpeaker: onEditSpeaker)
+                                   onSpeakerOp: onSpeakerOp, onEditSpeaker: onEditSpeaker,
+                                   onRemoveLine: onRemoveLine)
         } else {
             paragraph
         }
@@ -30,9 +32,9 @@ struct ScarecrowSpeakerBlockRow: View {
                 Button { if let onEditSpeaker { onEditSpeaker(block.turns) } else { editsPresented = true } } label: {
                     Text(block.first.speakerName)
                         .scarecrowFont(.caption.weight(.medium))
-                        .foregroundStyle(ScarecrowSpeakerTurnRow.speakerColor(block.first.speakerID ?? block.first.speakerName))
+                        .foregroundStyle(ScarecrowSpeakerTurnRow.badgeColor(for: block.first))
                         .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(ScarecrowSpeakerTurnRow.speakerColor(block.first.speakerID ?? block.first.speakerName).opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                        .background(ScarecrowSpeakerTurnRow.badgeColor(for: block.first).opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
                 }
                 .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
@@ -46,9 +48,9 @@ struct ScarecrowSpeakerBlockRow: View {
                             ForEach(block.turns) { turn in
                                 ScarecrowSpeakerTurnRow(
                                     turn: turn,
-                                    otherSpeakers: otherSpeakers.filter { $0.id != turn.speakerID },
+                                    otherSpeakers: otherSpeakers.filter { $0.isRoster || $0.id != turn.speakerID },
                                     lastHumanOpID: lastHumanOpID, newSpeakerID: newSpeakerID,
-                                    onSpeakerOp: onSpeakerOp)
+                                    onSpeakerOp: onSpeakerOp, onRemoveLine: onRemoveLine)
                             }
                         }.padding(ScarecrowDesign.Spacing.m)
                     }.frame(width: 520, height: min(CGFloat(block.turns.count) * 85 + 60, 420))

@@ -3108,7 +3108,7 @@ final class ScarecrowCaptureSidebarCollapseTests: XCTestCase {
             "Example: mic:Dave sys:Mike,Justin  —  bare names are treated as mic. Quote a name to keep its spaces: sys:\"Dr. Smith\"")
         XCTAssertEqual(
             ScarecrowMacAnnotationCategory.speakers.prompt,
-            "Add speaker names…")
+            "Add participants…")
     }
 
     func testCaptureControlsUseOnlyAvailableWidth() {
