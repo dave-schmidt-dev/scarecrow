@@ -7,7 +7,7 @@ polls the journal and calls these helpers with its lock held:
 * a ``roster``/``bind`` (or the undo of one) that moves an already summarized
   line baselines the context-rebase evidence, so the existing rebase re-derives
   the stored attribution; it raises ``attribution_may_lag`` instead when the
-  child cannot run;
+  child cannot run or has rejected context rebases;
 * a removed line leaves the pending batch (and returns on undo) and raises the
   same warning when it was already summarized, since history cannot unsay it.
 """
@@ -49,7 +49,8 @@ class LiveSummaryRosterMixin:
             before.assignments.get(e) == after.assignments.get(e) for e in covered
         ):
             return
-        if self._child_failed:  # nothing can re-derive the stored attribution
+        if self._child_failed or "context_rebase" in self._unavailable_kinds:
+            # Nothing can re-derive the stored attribution; keep the evidence.
             self._warnings.add(ATTRIBUTION_MAY_LAG)
             return
         tracked = self._context_applied_evidence_ids

@@ -125,7 +125,7 @@ final class ScarecrowSpeakerTurnTests: XCTestCase {
         XCTAssertEqual(turns[0].text, "I am visible")
     }
 
-    func testFirstAppearanceDefaultsAreSpeaker1ThenSpeaker2() {
+    func testFallbackNamesFollowTheAudioSourceNotAppearanceOrder() {
         let entry1 = ScarecrowLiveEntry(
             entryID: "e1",
             entryType: "transcript",
@@ -150,14 +150,37 @@ final class ScarecrowSpeakerTurnTests: XCTestCase {
 
         let turns = ScarecrowSpeakerTurn.turns(from: [entry1, entry2, entry3])
         XCTAssertEqual(turns.count, 3)
-        XCTAssertEqual(turns[0].speakerName, "Speaker 1")
-        XCTAssertEqual(turns[1].speakerName, "Speaker 2")
-        XCTAssertEqual(turns[2].speakerName, "Speaker 1")
+        XCTAssertEqual(turns[0].speakerName, "Mic speaker")
+        XCTAssertEqual(turns[1].speakerName, "System speaker")
+        XCTAssertEqual(turns[2].speakerName, "Mic speaker")
 
         // Inverted first appearance: sys first, mic second
         let turnsInverted = ScarecrowSpeakerTurn.turns(from: [entry2, entry1])
-        XCTAssertEqual(turnsInverted[0].speakerName, "Speaker 1")
-        XCTAssertEqual(turnsInverted[1].speakerName, "Speaker 2")
+        XCTAssertEqual(turnsInverted[0].speakerName, "System speaker")
+        XCTAssertEqual(turnsInverted[1].speakerName, "Mic speaker")
+    }
+
+    /// Source spellings match the runtime; a line without a source is a microphone line there.
+    func testFallbackNamePerSourceSpelling() {
+        let expected: [(String?, String)] = [
+            ("mic", "Mic speaker"), ("Microphone", "Mic speaker"), (nil, "Mic speaker"), ("", "Mic speaker"),
+            ("sys", "System speaker"), ("SYSTEM", "System speaker"), ("line-in", "Speaker"),
+        ]
+        for (source, name) in expected {
+            XCTAssertEqual(ScarecrowSpeakerTurn.defaultName(forSource: source), name, source ?? "nil")
+        }
+        let entries = ["line-in", "aux", "sys"].enumerated().map { offset, source in
+            ScarecrowLiveEntry(entryID: "e\(offset)", entryType: "transcript", source: source, text: "Hi")
+        } + [ScarecrowLiveEntry(entryID: "e3", entryType: "transcript", text: "No source")]
+        let turns = ScarecrowSpeakerTurn.turns(from: entries)
+        XCTAssertEqual(turns.map(\.speakerName), ["Speaker", "Speaker", "System speaker", "Mic speaker"],
+                       "No counter: every unnamed line takes its source's name")
+        XCTAssertTrue(turns.allSatisfy { $0.speakerID == nil && !$0.isHumanLabel })
+
+        let split = ScarecrowSpeakerTurn.turns(from: [ScarecrowLiveEntry(
+            entryID: "line_3", entryType: "transcript", source: "sys", elapsed: 1, text: "One two",
+            words: [word(0.0, 0.5, "One"), word(0.5, 1.0, "two")])], splits: ["line_3": [1]])
+        XCTAssertEqual(split.map(\.speakerName), ["System speaker", "System speaker"])
     }
 
     func testExplicitSpeakerFieldWins() {
@@ -190,7 +213,7 @@ final class ScarecrowSpeakerTurnTests: XCTestCase {
         XCTAssertEqual(turns.count, 3)
         XCTAssertEqual(turns[0].speakerName, "Dave")
         XCTAssertEqual(turns[0].speakerID, "Dave")
-        XCTAssertEqual(turns[1].speakerName, "Speaker 1")
+        XCTAssertEqual(turns[1].speakerName, "Mic speaker")
         XCTAssertNil(turns[1].speakerID)
         XCTAssertEqual(turns[2].speakerName, "AI Assistant")
         XCTAssertEqual(turns[2].speakerID, "AI Assistant")
@@ -249,7 +272,7 @@ final class ScarecrowSpeakerTurnTests: XCTestCase {
             speakers: ["mic": "Local Host", "SPEAKER_00": "Interviewee"]
         )
         XCTAssertEqual(turns[0].speakerName, "Local Host")
-        XCTAssertEqual(turns[1].speakerName, "Speaker 1")
+        XCTAssertEqual(turns[1].speakerName, "System speaker")
         XCTAssertEqual(turns[2].speakerName, "Interviewee")
         XCTAssertEqual(turns[2].speakerID, "SPEAKER_00")
     }

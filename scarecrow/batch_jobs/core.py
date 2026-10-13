@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import math
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import ClassVar
@@ -37,6 +38,15 @@ from .state import (
 )
 from .terminal import _TerminalMixin
 from .turn_clock import detection_pcm, freeze_job_spans
+
+# Shared by the slow-capture WARNING (whose original fields stay first, in
+# order) and the per-submit DEBUG line, so one parser reads both. ``nan`` means
+# no previous poll or no recorded window advance.
+_SUBMIT_FIELDS = (
+    "source=%s window_elapsed=%d live_elapsed=%d capture_to_submit=%.3fs "
+    "audio_seconds=%.3f poll_to_submit=%.3f poll_gap=%.3f held_s=%.3f "
+    "prev_drain_kind=%s"
+)
 
 
 class _BatchCoordinatorCore(
@@ -122,11 +132,24 @@ class _BatchCoordinatorCore(
         self._mic_abs_floor_suppressed_count: int = 0
         self._live_elapsed: int | None = None
         self._poll_started_at: float | None = None
+        self._prev_poll_started_at: float | None = None
+        # Per source: (poll clock, drain kind) of the last window-stamp advance,
+        # including drains that submit nothing. Diagnostics only.
+        self._window_marks: dict[str, tuple[float, str]] = {}
+        # The mark that set a low-floor streak's window start, so its eventual
+        # submit is timed from that start rather than its last streak drain.
+        self._low_floor_pending_mark: tuple[float, str] | None = None
 
     def _note_live_elapsed(self, elapsed: int) -> None:
         """Stamp the current VAD poll for text-free submission diagnostics."""
         self._live_elapsed = elapsed
+        self._prev_poll_started_at = self._poll_started_at
         self._poll_started_at = self._monotonic()
+
+    def _mark_window_advance(self, source: str, kind: str) -> None:
+        """Record when (poll clock) and why *source*'s window stamp last moved."""
+        started = self._poll_started_at
+        self._window_marks[source] = (math.nan if started is None else started, kind)
 
     # ------------------------------------------------------------------
     # Drain entry points (poll_drain / boundary_drain / pause_drain)
@@ -167,17 +190,29 @@ class _BatchCoordinatorCore(
                 - (self._poll_started_at - max(0.0, float(live_elapsed - elapsed)))
                 - audio_seconds,
             )
+        # Float timings that the whole-second capture_to_submit cannot give:
+        # poll_to_submit is this poll's own latency, poll_gap the interval since
+        # the previous poll, and held_s the wall time since this source's window
+        # stamp last advanced (by prev_drain_kind), so held_s - audio_seconds is
+        # the buffering delay without the integer elapsed term.
+        started, previous = self._poll_started_at, self._prev_poll_started_at
+        mark_at, prev_kind = self._window_marks.get(source, (math.nan, "none"))
+        fields = (
+            source,
+            elapsed,
+            live_elapsed if live_elapsed is not None else elapsed,
+            capture_to_submit,
+            audio_seconds,
+            math.nan if started is None else submitted_at - started,
+            math.nan if started is None or previous is None else started - previous,
+            submitted_at - mark_at,
+            prev_kind,
+        )
         if capture_to_submit >= _SLOW_CAPTURE_SUBMIT:
             log.warning(
-                "Slow capture buffering before STT submit: source=%s "
-                "window_elapsed=%d live_elapsed=%d capture_to_submit=%.3fs "
-                "audio_seconds=%.3f",
-                source,
-                elapsed,
-                live_elapsed if live_elapsed is not None else elapsed,
-                capture_to_submit,
-                audio_seconds,
+                "Slow capture buffering before STT submit: " + _SUBMIT_FIELDS, *fields
             )
+        log.debug("capture_submit " + _SUBMIT_FIELDS, *fields)
         observer = self._bindings.on_submit
         if observer is None:
             return
@@ -190,7 +225,11 @@ class _BatchCoordinatorCore(
         """Atomically admit a live job or reject a terminal ownership fence."""
         with self._jobs.lock:
             self._guard_terminal_mutation()
-            return self._submit_admitted(source, audio, elapsed, span_map)
+            try:
+                return self._submit_admitted(source, audio, elapsed, span_map)
+            finally:
+                # Every caller advanced the stamp first, admitted or not.
+                self._mark_window_advance(source, "submit")
 
     def _submit_admitted(self, source: str, audio, elapsed: int, span_map=None) -> bool:
         """app.py origin: ``_submit_batch_transcription`` (1358-1394), verbatim.

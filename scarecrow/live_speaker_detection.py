@@ -13,10 +13,10 @@ import contextlib
 import copy
 import hashlib
 import logging
-import multiprocessing
 import queue
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,10 +36,13 @@ from scarecrow.live_speaker_changes import (
     select_speech_window,
     unit,
 )
+from scarecrow.live_speaker_embedder import ProcessEmbedder as ProcessEmbedder
+from scarecrow.live_speaker_embedder import _child_main as _child_main
 from scarecrow.live_speaker_labels import append_op, journal_transaction, read_ops
 from scarecrow.live_speaker_provisional import (
     PROVISIONAL_MATCH_THRESHOLD,
     ProvisionalPool,
+    human_voice_speaker,
 )
 from scarecrow.live_speaker_roster import current_members
 from scarecrow.live_speaker_roster_detection import (
@@ -61,90 +64,10 @@ SPLIT_MIN_LINE_SECONDS = 3.0
 MAX_CLUSTERS_PER_SOURCE = 16
 QUEUE_SIZE = 4
 NOTICE = "Live speaker detection stopped for this recording; transcription continues."
-
-
-def _child_main(conn, model_id: str) -> None:  # pragma: no cover - spawn child
-    """Load the embedding model and serve ``("embed", pcm, rate)`` requests."""
-    import os
-    import warnings
-
-    os.environ["HF_HUB_OFFLINE"] = "1"  # local cache only; never download here
-    warnings.filterwarnings("ignore")
-    try:
-        import torch
-        from pyannote.audio import Inference, Model
-
-        torch.set_num_threads(1)
-        model = Model.from_pretrained(model_id)
-        if model is None:
-            raise RuntimeError(f"{model_id} is not in the local cache")
-        inference = Inference(model, window="whole", device=torch.device("cpu"))
-    except Exception as exc:
-        conn.send(("error", f"{type(exc).__name__}: {exc}"))
-        return
-    conn.send(("ready",))
-    while True:
-        try:
-            message = conn.recv()
-        except (EOFError, OSError):
-            return
-        if not message or message[0] != "embed":
-            return
-        try:
-            wave = torch.from_numpy(np.asarray(message[1], dtype=np.float32))[None]
-            vector = inference({"waveform": wave, "sample_rate": int(message[2])})
-            conn.send(("ok", np.asarray(vector, dtype=np.float32).reshape(-1)))
-        except Exception as exc:
-            conn.send(("error", f"{type(exc).__name__}: {exc}"))
-
-
-class ProcessEmbedder:
-    """Embedding model in a dedicated ``multiprocessing`` spawn child.
-
-    Needs only ``embed(pcm, rate)`` and a bounded, non-raising ``close()``;
-    the child's model load is awaited by the first :meth:`embed`.
-    """
-
-    def __init__(self, load_timeout: float = 120.0, job_timeout: float = 15.0):
-        ctx = multiprocessing.get_context("spawn")
-        self._conn, child = ctx.Pipe()
-        self._proc = ctx.Process(
-            target=_child_main, args=(child, EMBEDDING_MODEL_ID), daemon=True
-        )
-        self._proc.start()
-        child.close()
-        self._timeouts = (load_timeout, job_timeout)
-        self.job_timeout = job_timeout
-        self._ready = False
-
-    def _receive(self, timeout: float):
-        if not self._conn.poll(timeout):
-            raise TimeoutError("speaker embedding child did not answer in time")
-        message = self._conn.recv()
-        if message[0] == "error":
-            raise RuntimeError(f"speaker embedding child failed: {message[1]}")
-        return message
-
-    def embed(self, pcm: np.ndarray, sample_rate: int) -> np.ndarray:
-        if not self._ready:
-            self._receive(self._timeouts[0])
-            self._ready = True
-        self._conn.send(("embed", np.ascontiguousarray(pcm, np.float32), sample_rate))
-        return np.asarray(self._receive(self._timeouts[1])[1], dtype=np.float64)
-
-    def close(self, timeout: float = 2.0) -> None:
-        """Stop the child: terminate, then kill, both bounded; never raise.
-
-        No polite stop message: a send can block while an unread embed request
-        fills the pipe, which would hang Stop.
-        """
-        with contextlib.suppress(Exception):
-            for stop in (self._proc.terminate, self._proc.kill):
-                if self._proc.is_alive():
-                    stop()
-                    self._proc.join(timeout / 3)
-        with contextlib.suppress(Exception):
-            self._conn.close()
+LOST_WORK_LOG = (
+    "Live speaker detection lost work at session end: "
+    "queued=%d invalidated=%d lost_segments=%d"
+)
 
 
 def load_owner_library():
@@ -177,6 +100,9 @@ class _Session:
     library_loaded: bool = False
     failed: bool = False
     roster: RosterState | None = None  # closed-set classifier state
+    job_ids: list[str] = field(default_factory=list)  # in-flight job's line ids
+    covered: set[str] = field(default_factory=set)  # those with a detect op
+    lost: Counter = field(default_factory=Counter)  # work lost to invalidation
 
 
 class LiveSpeakerDetector:
@@ -237,6 +163,7 @@ class LiveSpeakerDetector:
                 with contextlib.suppress(queue.Empty):
                     while True:
                         state.jobs.get_nowait()
+                        state.lost["queued"] += 1
                 state.jobs.put_nowait(None)
             if thread is not None:
                 thread.join(self._stop_timeout / 2)
@@ -246,6 +173,10 @@ class LiveSpeakerDetector:
                 thread.join(self._stop_timeout / 2)
             if state is not None and self.dropped:
                 log.info("Live speaker detection dropped %d turns", self.dropped)
+            lost = state.lost if state is not None else Counter()
+            if lost["queued"] or lost["invalidated"]:
+                keys = ("queued", "invalidated", "lost_segments")
+                log.warning(LOST_WORK_LOG, *(lost[key] for key in keys))
         except Exception:
             log.warning("Live speaker detection teardown failed", exc_info=True)
 
@@ -296,7 +227,11 @@ class LiveSpeakerDetector:
             return self._session is state and not state.failed
 
     def _run(self, state: _Session) -> None:
-        while (job := state.jobs.get()) is not None and self._current(state):
+        while (job := state.jobs.get()) is not None:
+            state.job_ids, state.covered = [job[0]], set()
+            if not self._current(state):  # dequeued after the session ended
+                self._count_lost(state)
+                return
             with self._lock:
                 self._in_flight += 1
             try:
@@ -308,6 +243,19 @@ class LiveSpeakerDetector:
             finally:
                 with self._lock:
                     self._in_flight -= 1
+                if not self._current(state):
+                    self._count_lost(state)
+
+    @staticmethod
+    def _count_lost(state: _Session) -> None:
+        """Count an invalidated job whose line ids did not all get a detect op.
+
+        A published split replaces the job's id with its sub-entry ids, so a
+        split without every sub-entry detect still counts as lost work.
+        """
+        if missing := [i for i in state.job_ids if i not in state.covered]:
+            state.lost["invalidated"] += 1
+            state.lost["lost_segments"] += len(missing)
 
     def _fail(self, state: _Session, exc: BaseException) -> None:
         with self._lock:
@@ -373,7 +321,7 @@ class LiveSpeakerDetector:
             self._cluster_threshold, self._change_threshold
         )
         try:
-            return emit_roster_detect(
+            handled = emit_roster_detect(
                 state.roster,
                 state.session_dir,
                 list(state.entry_sources.items()),
@@ -383,6 +331,9 @@ class LiveSpeakerDetector:
                 short=short,
                 library=self._usable_library(state),
             )
+            if handled:
+                state.covered.add(entry_id)
+            return handled
         except RecordingDocumentError as exc:
             log.warning(
                 "Live speaker roster evidence deferred (%s)", type(exc).__name__
@@ -438,7 +389,8 @@ class LiveSpeakerDetector:
 
         bounds = [0, *at_words, len(words)]
         duration = len(audio) / rate
-        for index, sub_id in enumerate(sub_entry_ids(entry_id, at_words)):
+        state.job_ids = sub_entry_ids(entry_id, at_words)  # split is journaled
+        for index, sub_id in enumerate(state.job_ids):
             begin = max(0.0, float(words[bounds[index]][0]))
             end = min(duration, float(words[bounds[index + 1] - 1][1]))
             slice_pcm = audio[int(begin * rate) : int(end * rate)]
@@ -525,18 +477,17 @@ class LiveSpeakerDetector:
                             "ls:unknown:"
                             + hashlib.sha256(entry_id.encode()).hexdigest()[:20]
                         )
-                    else:
-                        speaker_id = voice.speaker_id
+                    else:  # a human assign on any line of the voice names it
+                        speaker_id = human_voice_speaker(voice.entries, ops)
+                        speaker_id = speaker_id or voice.speaker_id
                         promotion = (
                             confirmed and len(clusters) < MAX_CLUSTERS_PER_SOURCE
                         )
                         provisional = stable and not promotion
                         if promotion:
-                            cluster = _Cluster(
-                                voice.centroid, speaker_id=voice.speaker_id
-                            )
+                            cluster = _Cluster(voice.centroid, speaker_id=speaker_id)
                             name = self._library_name(state, cluster)
-                            speaker_id = voice.speaker_id or state.name_speakers.get(
+                            speaker_id = speaker_id or state.name_speakers.get(
                                 name or ""
                             )
                             cluster.speaker_id = speaker_id
@@ -597,6 +548,7 @@ class LiveSpeakerDetector:
                     transaction=transaction,
                 )
                 admitted = True
+                state.covered.add(entry_id)
                 speaker_id = str(written["speaker_id"])
                 if cluster is not None:
                     if new_cluster:
@@ -612,12 +564,6 @@ class LiveSpeakerDetector:
                         state.provisional.remove(source, voice)
                         for candidate_entry in voice.entries:
                             state.entry_clusters[candidate_entry] = cluster
-                        for prior_op in ops:
-                            if (
-                                prior_op.get("op") == "assign"
-                                and prior_op.get("entry_id") in voice.entries
-                            ):
-                                cluster.speaker_id = canon(str(prior_op["speaker_id"]))
                 if name:
                     state.name_speakers.setdefault(name, speaker_id)
                 partial_backfill = False

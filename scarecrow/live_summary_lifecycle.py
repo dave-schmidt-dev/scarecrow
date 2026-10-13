@@ -20,7 +20,6 @@ CHILD_DROP_WINDOW_SECONDS = 600.0
 WARNING_CHILD_UNSTABLE = "summary_child_unstable"
 DROP_SUSPEND_ABANDONED = "suspend_abandoned"
 DROP_RESUME_FAILED = "resume_failed"
-DROP_STRUCTURAL = "structural"
 DROP_EXCHANGE_FAILED = "exchange_failed"
 
 

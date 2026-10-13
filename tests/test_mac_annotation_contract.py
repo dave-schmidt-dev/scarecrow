@@ -2,7 +2,12 @@
 
 from pathlib import Path
 
-from tests.mac_source import mac_source
+from tests.mac_source import MAC_DIR, mac_source
+
+
+def participants_editor_source() -> str:
+    """Return the Participants rows editor and its shared warning labels."""
+    return (MAC_DIR / "Views/ScarecrowParticipantRowsEditor.swift").read_text()
 
 
 def annotation_section(source: str) -> str:
@@ -48,20 +53,62 @@ def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
             "    func deleteSelectedAnnotation"
         )
     ]
-    assert "model.updateAnnotation(target, text: annotationDraft) { _ in" in save
-    assert "model.createAnnotation(category, text: annotationDraft) { _ in" in save
-    # Participants typed before Record are staged: that branch closes the pane once
-    # and returns before the live create/update path. Every other save keeps the
-    # original guarantee of exactly two closes (update and create).
-    staging_end = save.index("let target =")
-    staging, live = save[:staging_end], save[staging_end:]
+    # Participants save their rows as the canonical note; other categories their text.
     assert (
-        "category == .speakers, selected == nil, !model.canAnnotate, "
-        "model.canStageParticipants" in staging
+        "let text = category == .speakers ? participantRows.note : annotationDraft"
+        in save
     )
-    assert "model.stageParticipants(annotationDraft)" in staging
-    assert staging.count("annotationPane.close()") == 1
-    assert live.count("annotationPane.close()") == 2
+    # Three routes, each ending the edit only once the save is accepted: staged before
+    # Record (no session to write to), an update, or a create. The pane closes in one
+    # place, reached from each route.
+    stage = save[save.index("case .stage:") : save.index("case .update(let target):")]
+    assert "model.stageParticipants(text)" in stage
+    assert "endAnnotationEdit()" in stage
+    assert (
+        "model.updateAnnotation(target, text: text) { _ in endAnnotationEdit() }"
+        in save
+    )
+    assert (
+        "model.createAnnotation(category, text: text) { _ in endAnnotationEdit() }"
+        in save
+    )
+    assert save.count("annotationPane.close()") == 1
+    end = save[save.index("    private func endAnnotationEdit()") :]
+    assert "participantRows = .init()" in end
+    route = annotation[annotation.index("    func annotationSaveRoute(") :]
+    route = route[: route.index("    func saveAnnotation(")]
+    assert "ScarecrowParticipantRows.saveRoute(" in route
+    assert (
+        "canAnnotate: model.canAnnotate, canStage: model.canStageParticipants" in route
+    )
+    rows_model = (
+        Path(__file__).resolve().parents[1]
+        / "native/ScarecrowMac/Models/ScarecrowParticipantRows.swift"
+    ).read_text()
+    assert "if selected == nil, !canAnnotate, canStage { return .stage }" in rows_model
+    # A save in a live session edits the latest Participants note, whose update makes
+    # the recorder re-apply the roster, instead of adding a second note; selecting any
+    # Participants note shows that note's rows.
+    assert (
+        "if let target = editTarget(selected: selected, saved: saved, "
+        "canAnnotate: canAnnotate)" in rows_model
+    )
+    assert "canAnnotate ? latestSaved(in: saved) ?? selected : selected" in rows_model
+    select = annotation[annotation.index("    func selectAnnotation(") :]
+    select = select[: select.index("    func annotationSaveRoute(")]
+    assert "ScarecrowParticipantRows.editTarget(" in select
+    assert "selectedAnnotationID = annotation.id" in select
+    # Delete removes the Participants note the editor shows and a save edits.
+    delete = annotation[annotation.index("    func deleteSelectedAnnotation(") :]
+    delete = delete[: delete.index("    func resetAnnotationPaneForSessionBoundary(")]
+    assert "guard let annotation = Self.annotationDeleteTarget(" in delete
+    target = annotation[annotation.index("    static func annotationDeleteTarget(") :]
+    target = target[: target.index("    func deleteSelectedAnnotation(")]
+    assert "ScarecrowParticipantRows.editTarget(" in target
+    assert (
+        "saved.last { $0.command == ScarecrowMacAnnotationCategory.speakers.command }"
+        in rows_model
+    )
     model = (
         Path(__file__).resolve().parents[1]
         / "native/ScarecrowMac/ViewModels"
@@ -120,7 +167,7 @@ def test_participants_warnings_show_wherever_participants_are_edited() -> None:
         "scarecrow.participants.overLimit",
         "scarecrow.participants.rosterUnavailable",
     ):
-        assert f'identifier: "{identifier}"' in annotation
+        assert f'identifier: "{identifier}"' in participants_editor_source()
     assert "participantsRosterUnavailable = false" in source
 
 
@@ -181,9 +228,11 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
     assert "model.recallSpeakers()" in annotation
     assert 'accessibilityIdentifier("scarecrow.speaker-recall.button")' in annotation
     assert (
-        'Button("Use recalled names") { annotationDraft = model.speakerHints }'
-        in annotation
+        'Button("Use recalled names") { '
+        "participantRows = .init(note: model.speakerHints) }" in annotation
     )
+    assert "draft: participantRows.note)" in annotation
+    assert "ScarecrowParticipantRows(note: model.speakerHints).summary" in annotation
     assert ".scarecrowFont(ScarecrowFont.body)" in annotation
     pane_start = source.index("    func annotationEditor")
     pane_end = source.index("    private func formatElapsed", pane_start)
@@ -203,9 +252,10 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
         "resetAnnotationPaneForSessionBoundary(startsFreshSession: startsFreshSession)"
         in source
     )
-    assert 'return "Example: mic:Dave sys:Mike,Justin' in annotation
-    assert 'return "Add participants…"' in annotation
-    assert annotation.count("mic:Dave sys:Mike,Justin") == 1
+    # Rows replace the typed `mic:… sys:…` syntax: no example is shown anywhere.
+    assert "formatHint" not in source
+    assert "mic:Dave" not in source
+    assert 'case .speakers: return "Name"' in annotation
 
 
 def test_annotation_pane_stays_closed_without_an_active_session() -> None:
@@ -233,14 +283,17 @@ def test_annotation_pane_stays_closed_without_an_active_session() -> None:
     assert 'Text("Annotations are attached to the active recording.")' in source
     assert "|| state == .processing" in source
     # Six controls are fenced on a live session. Five of them (New, Use recalled
-    # names, the two editors, Delete) go through `editable`, which lets Participants
-    # through while idle; Recall stays live-session only.
+    # names, the Name field, the text editor, Delete) go through `editable`, which lets
+    # Participants through while idle; the two editor views take it as `enabled:`.
+    # Recall stays live-session only.
     busy_disabled = (
         ".disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)"
     )
     editable_disabled = ".disabled(!editable || model.isAnnotationMutationInFlight)"
     assert annotation.count(busy_disabled) == 1
     assert annotation.count(editable_disabled) == 5
+    enabled = "enabled: editable && !model.isAnnotationMutationInFlight"
+    assert annotation.count(enabled) == 2
     recall_start = annotation.index('Button("Recall") { model.recallSpeakers() }')
     assert busy_disabled in annotation[recall_start : recall_start + 300]
     assert "|| model.isAnnotationMutationInFlight" in annotation

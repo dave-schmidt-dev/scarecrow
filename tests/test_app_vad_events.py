@@ -28,7 +28,8 @@ def _assert_mic_vad_diagnostics(caplog, expected_gates: list[str]) -> None:
     assert len(diagnostics) == len(expected_gates)
     for diagnostic, gate in zip(diagnostics, expected_gates, strict=True):
         assert re.fullmatch(
-            rf"mic_vad_drain source=(?:aec|raw) window_s=\d+\.\d{{3}} "
+            rf"mic_vad_drain source=(?:aec|raw) window_elapsed=\d+\.\d{{3}} "
+            rf"window_s=\d+\.\d{{3}} "
             rf"energy_chunks=\d+ mean_adjusted_energy=\d+\.\d{{6}} "
             rf"max_adjusted_energy=\d+\.\d{{6}} "
             rf"below_silence_fraction=\d+\.\d{{3}} "
@@ -126,7 +127,7 @@ async def test_vad_poll_does_not_submit_when_there_is_nothing_to_drain():
 async def test_mic_drain_diagnostic_is_numeric_and_content_free(caplog):
     with caplog.at_level(logging.DEBUG, logger="scarecrow.batch_policy"):
         await _vad([0.01] * 10)
-    _assert_mic_vad_diagnostics(caplog, ["submitted"])
+    _assert_mic_vad_diagnostics(caplog, ["submitted_primary"])
 
 
 async def test_vad_skips_near_silent_mic_audio():
@@ -153,7 +154,9 @@ async def test_vad_low_floor_passes_with_sufficient_speech(caplog):
         submitted, counts = await _vad([0.001] * 4 + [0.0001] * 6, repeats=2)
     assert counts == [0, 1] and len(submitted) == 1
     assert len(submitted[0][1]) == 32000
-    _assert_mic_vad_diagnostics(caplog, ["pending_low_floor_streak", "submitted"])
+    _assert_mic_vad_diagnostics(
+        caplog, ["pending_low_floor_streak", "submitted_streak_confirmed"]
+    )
 
 
 async def test_all_silent_buffer_does_not_accumulate():

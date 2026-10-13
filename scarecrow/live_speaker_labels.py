@@ -36,6 +36,7 @@ from .live_speaker_split import sub_entry_ids, validate_at_words
 
 JOURNAL_FILENAME = "speaker_ops.jsonl"
 MAX_NAME_LENGTH, MAX_ID_LENGTH = 80, 128
+_SOURCE_NAMES = {"ls:mic": "Mic speaker", "ls:sys": "System speaker"}
 _OP_KEYS = {
     "detect": {
         "op",
@@ -308,9 +309,18 @@ def append_op(
     *,
     entries=None,
     create_new: bool = False,
+    name: str | None = None,
     transaction=None,
 ) -> dict[str, object]:
-    """Atomically reread, allocate, validate and append a normalized journal op."""
+    """Atomically reread, allocate, validate and append a normalized journal op.
+
+    ``name`` labels the speaker a create-new ``assign`` introduces. Both ops are
+    validated before either is written and go out in one write and fsync, so a
+    refused name or an unreadable source leaves neither. The label carries the
+    assign's ``ts``, which is how the fold tells this pair (undone together)
+    from a later separate rename. Only a crash mid-write could keep the assign
+    alone (``read_ops`` skips a torn label line).
+    """
     if transaction is None:
         with journal_transaction(session_dir) as handle:
             return append_op(
@@ -318,6 +328,7 @@ def append_op(
                 op,
                 entries=entries,
                 create_new=create_new,
+                name=name,
                 transaction=handle,
             )
     ops, _ = read_ops(session_dir)
@@ -360,8 +371,19 @@ def append_op(
         validate_current(validated, [*ops, probe], entries)
     else:
         validate_current(validated, ops, entries)
+    written = [validated]
+    if name is not None:
+        if not create_new or validated["op"] != "assign":
+            raise ValueError("name is supported only when assigning a new speaker")
+        label = {"op": "label", "speaker_id": validated["speaker_id"], "name": name}
+        label = validate_op({**label, "op_id": uuid.uuid4().hex, "ts": validated["ts"]})
+        validate_current(label, [*ops, validated], entries)
+        written.append(label)
     transaction.write(
-        json.dumps(validated, separators=(",", ":"), ensure_ascii=False) + "\n"
+        "".join(
+            json.dumps(item, separators=(",", ":"), ensure_ascii=False) + "\n"
+            for item in written
+        )
     )
     transaction.flush()
     os.fsync(transaction.fileno())
@@ -410,8 +432,8 @@ def next_speaker_id(ops: Sequence[Mapping[str, object]]) -> str:
 def speaker_entries(entries: Sequence[object]) -> list[tuple[str, str]]:
     """``(entry_id, source)`` for spoken entries only.
 
-    Notes and other annotations have no speaker; folding them would spend a
-    default "Speaker N" number on a speaker the transcript never shows.
+    Notes and other annotations have no speaker; folding them would add a
+    default speaker the transcript never shows.
     """
     return [
         (str(e.entry_id), str(getattr(e, "source", "mic")))
@@ -501,6 +523,7 @@ def fold(
     confirmed_so_far: set[str] = set()
     following_protected: set[str] = set()
     provisional_ids: set[str] = set()
+    human_targets: set[str] = set()
 
     def apply_split(op: Mapping[str, object]) -> None:
         """Expand the parent in place when every split precondition holds."""
@@ -512,7 +535,9 @@ def fold(
         if eid in human_assigned:
             return
         cur_spk = assignments.get(eid)
-        if cur_spk is None or cur_spk in confirmed_so_far:
+        # As for detections, only a detected line on a named speaker is
+        # evidence; a placeholder on a named default can still split.
+        if cur_spk is None or (cur_spk in confirmed_so_far and eid in detected_entries):
             return
         raw_words = op.get("at_words")
         if not isinstance(raw_words, (list, tuple)) or not raw_words:
@@ -539,26 +564,34 @@ def fold(
         elif ot == "detect":
             eid = str(op.get("entry_id", ""))
             t_spk = canon(str(op.get("speaker_id", "")))
+            promotion = op.get("promotion") is True
             if op.get("provisional") is True:
-                provisional_ids.add(t_spk)
-            elif op.get("promotion") is True:
+                # A speaker the user already chose is not a candidate, even when
+                # a stabilizing voice adopts it.
+                if t_spk not in human_targets:
+                    provisional_ids.add(t_spk)
+            elif promotion:
                 provisional_ids.discard(t_spk)
             for tid in target_ids(eid):
-                if tid in assignments and tid not in human_assigned:
-                    cur_spk = assignments[tid]
-                    promotion = op.get("promotion") is True
-                    if (
-                        cur_spk not in confirmed_so_far
-                        and (not promotion or tid not in following_protected)
-                        and (promotion or t_spk not in confirmed_so_far)
-                    ):
-                        assignments[tid] = t_spk
-                        detected_entries.add(tid)
-                        if not promotion:
-                            update_sticky(tid, t_spk, entry_src.get(tid, "mic"))
+                if tid not in assignments or tid in human_assigned:
+                    continue
+                if promotion and tid in following_protected:
+                    continue
+                # A source default or sticky carry-over is only a placeholder, so
+                # any detection replaces it, even into a named speaker. A detected
+                # turn is evidence: naming its speaker keeps it there.
+                if tid not in detected_entries or (
+                    assignments[tid] not in confirmed_so_far
+                    and (promotion or t_spk not in confirmed_so_far)
+                ):
+                    assignments[tid] = t_spk
+                    detected_entries.add(tid)
+                    if not promotion:
+                        update_sticky(tid, t_spk, entry_src.get(tid, "mic"))
         elif ot == "assign":
             eid = str(op.get("entry_id", ""))
             t_spk = canon(str(op.get("speaker_id", "")))
+            human_targets.add(t_spk)
             for tid in target_ids(eid):
                 if tid not in assignments:
                     continue
@@ -626,20 +659,13 @@ def fold(
         ) and sid not in spk_order:
             spk_order.append(sid)
 
-    source_ids = list(
-        dict.fromkeys(default_speaker_id(source) for _, source in entry_list)
-    )
-    source_names = {sid: f"Speaker {index + 1}" for index, sid in enumerate(source_ids)}
-
     def default_name(sid):
         numeric = re.fullmatch(r"ls:(\d+)", sid)
-        # Reserve the two existing source defaults. Numeric labels are stable
-        # through roster removal/merging and cannot collide with those defaults.
-        return (
-            f"Speaker {int(numeric[1]) + 2}"
-            if numeric
-            else source_names.get(sid, "Unidentified")
-        )
+        # A numbered voice shows its own number, stable through roster removal
+        # and merging; source defaults are named for their source, never numbered.
+        if numeric:
+            return f"Speaker {int(numeric[1])}"
+        return _SOURCE_NAMES.get(sid, "Unidentified")
 
     speakers = {
         sid: {

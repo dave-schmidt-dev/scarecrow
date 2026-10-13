@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -89,6 +90,38 @@ def _policy_for(exc: BaseException) -> tuple[int, bool, str]:
         if isinstance(exc, kind):
             return retries, counts, bucket
     return _MAX_RETRIES, True, "failed_drops"
+
+
+def _log_mic_stt_result(
+    batch_elapsed: int,
+    audio_seconds: float,
+    text: str,
+    words: tuple[WordSpan, ...] | None,
+    *,
+    hallucination: bool,
+    tiny: bool,
+) -> None:
+    """One content-free DEBUG record per mic STT result, never its text.
+
+    ``window_elapsed`` matches the ``mic_vad_drain`` line of the submit that
+    produced this result. Token timings are ``nan`` when the daemon sent none;
+    ``outcome`` is ``kept``, ``empty``, ``hallucination`` or ``tiny_token``.
+    """
+    if not log.isEnabledFor(logging.DEBUG):
+        return
+    first = words[0] if words else None
+    outcome = "hallucination" if hallucination else "tiny_token" if tiny else "kept"
+    log.debug(
+        "mic_stt_result window_elapsed=%.3f audio_s=%.3f tokens=%d "
+        "first_token_start=%.3f first_token_s=%.3f chars=%d outcome=%s",
+        float(batch_elapsed),
+        audio_seconds,
+        len(words) if words is not None else len(text.split()),
+        first.start if first is not None else math.nan,
+        first.end - first.start if first is not None else math.nan,
+        len(text),
+        outcome if text else "empty",
+    )
 
 
 _SPLIT_UNAVAILABLE = "split_unavailable"
@@ -419,10 +452,25 @@ class Transcriber:
                 text = text or ""
                 # Success — reset failure tracking
                 self._consecutive_failures = 0
-                if text and self._is_hallucination(text):
+                hallucination = bool(text) and self._is_hallucination(text)
+                tiny = (
+                    bool(text)
+                    and not hallucination
+                    and self._is_tiny_mic_token(source, text, words)
+                )
+                if source == "mic":
+                    _log_mic_stt_result(
+                        batch_elapsed,
+                        len(audio) / max(1, int(self._cfg.SAMPLE_RATE)),
+                        text,
+                        words,
+                        hallucination=hallucination,
+                        tiny=tiny,
+                    )
+                if hallucination:
                     log.debug("Filtered hallucinated STT result")
                     return TranscriptionResult("")
-                if text and self._is_tiny_mic_token(source, text, words):
+                if tiny:
                     log.debug(
                         "Dropped tiny single-token mic window: duration=%.3fs",
                         words[0].end - words[0].start,

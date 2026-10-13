@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
@@ -12,7 +13,8 @@ import wave
 import numpy as np
 import pytest
 
-from scarecrow.batch_jobs.live_sink import LiveSessionBinder
+import scarecrow.live_speaker_detection as detection
+from scarecrow.batch_jobs.live_sink import NO_PCM_LOG, LiveSessionBinder
 from scarecrow.batch_jobs.turn_clock import BatchTurn
 from scarecrow.config import Config
 from scarecrow.live_speaker_changes import (
@@ -21,6 +23,7 @@ from scarecrow.live_speaker_changes import (
     snap_to_word_gaps,
 )
 from scarecrow.live_speaker_detection import (
+    LOST_WORK_LOG,
     NOTICE,
     LiveSpeakerDetector,
     ProcessEmbedder,
@@ -201,8 +204,8 @@ def test_short_turn_variation_stabilizes_two_voices_and_promotes_third(tmp_path)
     voice_b = provisional.assignments["turn_1"]
     assert provisional.assignments["turn_2"] == voice_a
     assert provisional.assignments["turn_3"] == voice_b
-    assert provisional.speakers[voice_a]["name"] == "Speaker 3"
-    assert provisional.speakers[voice_b]["name"] == "Speaker 4"
+    assert provisional.speakers[voice_a]["name"] == "Speaker 1"
+    assert provisional.speakers[voice_b]["name"] == "Speaker 2"
     assert provisional.speakers[voice_a]["provisional"] is True
     assert provisional.speakers[voice_b]["provisional"] is True
     assert active.clusters.get("mic", []) == []
@@ -217,9 +220,9 @@ def test_short_turn_variation_stabilizes_two_voices_and_promotes_third(tmp_path)
     assert final.assignments["turn_8"] == voice_c
     assert len(active.clusters["mic"]) == 3
     assert [final.speakers[sid]["name"] for sid in (voice_a, voice_b, voice_c)] == [
+        "Speaker 1",
+        "Speaker 2",
         "Speaker 3",
-        "Speaker 4",
-        "Speaker 5",
     ]
     assert all(
         final.speakers[sid]["provisional"] is False
@@ -580,3 +583,137 @@ def test_runtime_factory_hooks_emit_snapshot_and_notice(tmp_path):
     det._on_snapshot()
     det._on_notice(NOTICE)
     assert fake.calls == [{"op": "snapshot"}, (NOTICE, {"warning": True})]
+
+
+class StopGate:
+    """Holds the worker at one hook point until ``end()`` invalidates its session."""
+
+    def __init__(self, det: LiveSpeakerDetector):
+        self.det, self.reached = det, threading.Event()
+
+    def hold(self) -> None:
+        state = self.det._session
+        self.reached.set()
+        wait_for(lambda: self.det._session is not state)
+
+    def end(self) -> None:
+        wait_for(self.reached.is_set)
+        self.det.end()
+
+
+class HeldEmbedder(FakeEmbedder):
+    """Holds each embed call at the stop gate, then answers ``unit(0)``."""
+
+    def __init__(self):
+        super().__init__([unit(0)] * 8)
+        self.stop: StopGate | None = None
+
+    def embed(self, pcm, sample_rate):
+        self.stop.hold()
+        return super().embed(pcm, sample_rate)
+
+
+def lost_logs(caplog) -> list[tuple]:
+    """(queued, invalidated, lost_segments) of each lost-work warning."""
+    return [r.args for r in caplog.records if r.msg == LOST_WORK_LOG]
+
+
+def test_end_counts_queued_and_invalidated_detection_work(
+    tmp_path, caplog, monkeypatch
+):
+    caplog.set_level(logging.WARNING, logger=detection.__name__)
+    paths = [tmp_path / name for name in ("embedded", "dequeued", "startup", "split")]
+    for path in paths:
+        path.mkdir()
+
+    def finish(det: LiveSpeakerDetector, path, gate: StopGate, *job) -> tuple:
+        det.begin(path)
+        assert det.submit(*job)
+        gate.end()
+        return lost_logs(caplog)[-1]
+
+    # Three jobs wait in the queue while the first is discarded after embedding.
+    held = HeldEmbedder()
+    det = detector(held, stop_timeout=10.0)
+    held.stop = embedded = StopGate(det)
+    det.begin(paths[0])
+    assert det.submit("line_0", "mic", tone(2), RATE)
+    wait_for(embedded.reached.is_set)
+    queued = [det.submit(f"line_{i}", "mic", tone(2), RATE) for i in (1, 2, 3)]
+    assert queued == [True] * 3
+    embedded.end()
+    counts = [lost_logs(caplog)[-1]]
+
+    # Invalidated between the dequeue and the current-session check.
+    unused = FakeEmbedder([unit(0)])
+    det = detector(unused, stop_timeout=10.0)
+    dequeued, current = StopGate(det), det._current
+
+    def current_after_stop(state) -> bool:
+        if not dequeued.reached.is_set():
+            dequeued.hold()
+        return current(state)
+
+    det._current = current_after_stop
+    counts.append(finish(det, paths[1], dequeued, "line_0", "mic", tone(2), RATE))
+
+    # Invalidated while the embedding child starts.
+    started = FakeEmbedder([unit(0)])
+
+    def starting_embedder() -> FakeEmbedder:
+        startup.hold()
+        return started
+
+    det = LiveSpeakerDetector(
+        embedder_factory=starting_embedder,
+        library_loader=lambda: None,
+        stop_timeout=10.0,
+    )
+    startup = StopGate(det)
+    counts.append(finish(det, paths[2], startup, "line_0", "mic", tone(2), RATE))
+
+    # Invalidated after the split op is journaled, before any sub-entry detect.
+    det = detector(MarkerEmbedder(), stop_timeout=10.0)
+    split, append = StopGate(det), detection.append_op
+
+    def append_then_hold(session_dir, op, **kw):
+        written = append(session_dir, op, **kw)
+        if op["op"] == "split":
+            split.hold()
+        return written
+
+    monkeypatch.setattr(detection, "append_op", append_then_hold)
+    job = ("line_1", "mic", marked_pcm(5.0), RATE, SPLIT_WORDS)
+    counts.append(finish(det, paths[3], split, *job))
+
+    assert counts == [(3, 1, 1), (0, 1, 1), (0, 1, 1), (0, 1, 2)]
+    assert sum(c[1] for c in counts) == 4 and sum(c[2] for c in counts) == 5
+    assert len(lost_logs(caplog)) == 4
+    assert held.windows == [2 * RATE] and unused.windows == []
+    assert started.closed and started.windows == []
+    assert all(detects(path) == [] for path in paths)
+    assert [op["op"] for op in read_ops(paths[3])[0]] == ["split"]
+
+
+def test_completed_detection_logs_no_lost_work(tmp_path, caplog):
+    caplog.set_level(logging.WARNING, logger=detection.__name__)
+    det = detector(MarkerEmbedder())
+    det.begin(tmp_path)
+    assert det.submit("line_1", "mic", marked_pcm(5.0), RATE, SPLIT_WORDS)
+    wait_for(lambda: len(detects(tmp_path)) == 2 and det._in_flight == 0)
+    det.end()
+    assert lost_logs(caplog) == []
+
+
+def test_pcm_less_final_turns_are_counted_at_session_end(tmp_path, caplog):
+    caplog.set_level(logging.WARNING, logger="scarecrow.batch_jobs.live_sink")
+    det = detector(FakeEmbedder([unit(0)]))
+    binder, session = bound_binder(tmp_path, det)
+    persist_turn(binder, session, "turn 0", 0, tone(2))
+    persist_turn(binder, session, "final a", 1, None)
+    persist_turn(binder, session, "final b", 2, None)
+    wait_for(lambda: len(detects(session.session_dir)) == 1)
+    binder.end()
+    binder.end()  # a second end logs nothing more
+    assert [r.args for r in caplog.records if r.msg == NO_PCM_LOG] == [(2,)]
+    session.finalize()

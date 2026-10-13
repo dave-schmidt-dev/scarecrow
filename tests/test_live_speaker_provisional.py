@@ -53,7 +53,7 @@ def test_same_parent_fragments_do_not_corroborate_and_pending_promotes_at_three(
     pending = fold(pending_ops, [(p, "mic") for p in ["a", "b", "c"]])
     sid = pending.assignments["a~1"]
     assert pending.assignments["a~2"] == pending.assignments["b~1"] == sid
-    assert pending.speakers[sid]["name"] == "Speaker 3"
+    assert pending.speakers[sid]["name"] == "Speaker 1"
     assert pending.speakers[sid]["default"] is True
     assert pending.speakers[sid]["provisional"] is True
     assert not state.clusters["mic"]

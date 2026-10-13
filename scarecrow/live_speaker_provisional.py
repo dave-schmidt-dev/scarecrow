@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
+
+from .live_speaker_roster_detection import hidden_entries, is_removed
 
 MAX_PROVISIONAL_PER_SOURCE = 16
 MAX_PROVISIONAL_ENTRIES = 64
@@ -46,6 +49,24 @@ class ProvisionalVoice:
         if np.isfinite(norm) and norm > 1e-12:
             self.centroid = merged / norm
             self.count += 1
+
+
+def human_voice_speaker(
+    entries: Iterable[str], ops: Sequence[Mapping[str, object]]
+) -> str | None:
+    """Speaker id of the latest human assign on any of a voice's ``entries``.
+
+    ``ops`` are undo-resolved. The latest assign over all entries is also the
+    latest of each entry's own latest assign. An assign on a removed line, or
+    a split part of one, does not name the voice.
+    """
+    hidden = hidden_entries(ops)
+    voice = {entry for entry in entries if not is_removed(hidden, entry)}
+    latest = None
+    for op in ops:
+        if op.get("op") == "assign" and str(op.get("entry_id")) in voice:
+            latest = str(op["speaker_id"])
+    return latest
 
 
 class ProvisionalPool:

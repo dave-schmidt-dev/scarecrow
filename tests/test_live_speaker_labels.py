@@ -79,13 +79,13 @@ def test_journal_append_read_and_skipped_corrupt_line(tmp_path: Path) -> None:
     assert skipped == 1
 
 
-def test_first_appearance_defaults_are_speaker_1_then_speaker_2() -> None:
+def test_source_defaults_are_named_for_their_source() -> None:
     entries = [("line_0", "mic"), ("line_1", "sys")]
     state = fold([], entries)
     assert state.assignments["line_0"] == "ls:mic"
     assert state.assignments["line_1"] == "ls:sys"
-    assert state.speakers["ls:mic"]["name"] == "Speaker 1"
-    assert state.speakers["ls:sys"]["name"] == "Speaker 2"
+    assert state.speakers["ls:mic"]["name"] == "Mic speaker"
+    assert state.speakers["ls:sys"]["name"] == "System speaker"
     assert state.speakers["ls:mic"]["color_index"] == 0
     assert state.speakers["ls:sys"]["color_index"] == 1
     assert not state.speakers["ls:mic"]["human"]
@@ -115,7 +115,7 @@ def test_unknown_overflow_is_not_a_roster_identity_but_pending_voice_is_numbered
     assert state.assignments["unknown"] == "ls:unknown:entry-one"
     assert "ls:unknown:entry-one" not in state.speakers
     assert state.speakers["ls:1"] == {
-        "name": "Speaker 3",
+        "name": "Speaker 1",
         "human": False,
         "color_index": 0,
         "default": True,
@@ -349,7 +349,7 @@ def test_snapshot_truncation_when_over_budget() -> None:
 
 
 def test_notes_never_spend_a_default_speaker_number(tmp_path):
-    """A [NAME] note between lines must not become a hidden "Speaker 2"."""
+    """A [NAME] note between lines must not become a hidden default speaker."""
     from scarecrow.recording_document_io import load_source_entries
 
     events = [
@@ -381,7 +381,7 @@ def test_notes_never_spend_a_default_speaker_number(tmp_path):
         }
     ]
     names = {sid: v["name"] for sid, v in fold(ops, spoken).speakers.items()}
-    assert names == {"ls:sys": "Speaker 1", "ls:1": "Speaker 3"}
+    assert names == {"ls:sys": "System speaker", "ls:1": "Speaker 1"}
 
 
 def test_numeric_labels_do_not_renumber_or_collide_with_source_defaults():
@@ -405,8 +405,8 @@ def test_numeric_labels_do_not_renumber_or_collide_with_source_defaults():
     full = fold(ops, entries)
     removed = fold(ops[1:], [("b", "sys")])
     assert (
-        full.speakers["ls:7"]["name"] == removed.speakers["ls:7"]["name"] == "Speaker 9"
+        full.speakers["ls:7"]["name"] == removed.speakers["ls:7"]["name"] == "Speaker 7"
     )
-    assert full.speakers["ls:mic"]["name"] == "Speaker 1"
-    assert full.speakers["ls:1"]["name"] == "Speaker 3"
+    assert full.speakers["ls:mic"]["name"] == "Mic speaker"
+    assert full.speakers["ls:1"]["name"] == "Speaker 1"
     assert full.speakers["ls:mic"]["default"] and full.speakers["ls:7"]["default"]

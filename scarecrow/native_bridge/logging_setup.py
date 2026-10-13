@@ -34,6 +34,15 @@ def _emit_startup_phase(phase: object) -> bool:
     return True
 
 
+def _rotation_limits(*, debug: bool) -> tuple[int, int]:
+    """``(maxBytes, backupCount)`` for the bridge log.
+
+    A debug recording logs per-drain and per-result lines, so it keeps
+    8 MiB x 3 to cover a whole meeting; normal runs keep 1 MiB x 2.
+    """
+    return (8 * 1_048_576, 3) if debug else (1_048_576, 2)
+
+
 def _bridge_log_path(*, worker: bool) -> Path:
     """Project-local log for one bridge process.
 
@@ -61,8 +70,9 @@ def _configure_bridge_logging(*, worker: bool, debug: bool) -> Path | None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(OSError):
             os.chmod(path.parent, 0o700)
+        max_bytes, backups = _rotation_limits(debug=debug)
         handler = logging.handlers.RotatingFileHandler(
-            str(path), maxBytes=1_048_576, backupCount=2
+            str(path), maxBytes=max_bytes, backupCount=backups
         )
     except OSError:
         # A read-only or unwritable location must not stop the bridge from

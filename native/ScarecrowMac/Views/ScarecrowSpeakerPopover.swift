@@ -43,30 +43,51 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
     /// The declared participants in roster order, the turn's current speaker included.
     public var rosterMembers: [ScarecrowLiveSpeaker] { otherSpeakers.filter(\.isRoster) }
 
-    /// A known source default or confirmed numbered voice may be renamed globally.
+    /// True when Save sends `label`, renaming the speaker on every line: a confirmed numbered
+    /// voice, or a known source default while live detection is off (then the source default is
+    /// the only way to name anyone).
     public var canRenameSpeakerGlobally: Bool {
         guard !isRosterMode, let current = otherSpeakers.first(where: { $0.id == speakerID }) else { return false }
         guard !current.isProvisional else { return false }
-        return Self.isNumberedVoice(current) || Self.isSourceDefault(current)
+        return Self.isNumberedVoice(current.id) || (Self.isSourceDefault(current.id) && !isDetectionActive)
+    }
+
+    /// True when Save names the voice from this line only, as a new speaker. While detection is
+    /// on, a source default still covers every line not yet matched to a voice, so renaming it
+    /// would give one name to different people; a pending or unknown voice has no name to edit.
+    public var namesVoiceFromThisLine: Bool {
+        guard !isRosterMode, !turn.id.isEmpty, isDetectionActive else { return false }
+        guard let current = otherSpeakers.first(where: { $0.id == speakerID }) else { return true }
+        return current.isProvisional || Self.isSourceDefault(current.id) || Self.isUnknownVoice(current.id)
+    }
+
+    /// The name field shows when Save can do either.
+    public var canNameSpeaker: Bool { canRenameSpeakerGlobally || namesVoiceFromThisLine }
+
+    /// Live detection is on this session once a numbered or pending voice exists, or this line's
+    /// own speaker is a numbered or unknown voice.
+    public var isDetectionActive: Bool {
+        otherSpeakers.contains { Self.isNumberedVoice($0.id) || $0.isProvisional }
+            || Self.isNumberedVoice(speakerID) || Self.isUnknownVoice(speakerID)
     }
 
     /// Only confirmed numbered voices may be merged globally.
     public var canMergeSpeakerGlobally: Bool {
         guard !isRosterMode, let current = otherSpeakers.first(where: { $0.id == speakerID }) else { return false }
-        return Self.isNumberedVoice(current) && !current.isProvisional
+        return Self.isNumberedVoice(current.id) && !current.isProvisional
     }
 
     /// Merge targets exclude the turn's own speaker and every provisional candidate.
     public var mergeTargets: [ScarecrowLiveSpeaker] {
         guard canMergeSpeakerGlobally else { return [] }
-        return otherSpeakers.filter { $0.id != speakerID && Self.isNumberedVoice($0) && !$0.isProvisional }
+        return otherSpeakers.filter { $0.id != speakerID && Self.isNumberedVoice($0.id) && !$0.isProvisional }
     }
 
     /// A concrete turn can be corrected to any known numbered voice, including a pending candidate.
     public var assignableSpeakers: [ScarecrowLiveSpeaker] {
         guard !turn.id.isEmpty else { return [] }
         if isRosterMode { return rosterMembers.filter { $0.id != turn.speakerID } }
-        return otherSpeakers.filter { $0.id != speakerID && Self.isNumberedVoice($0) }
+        return otherSpeakers.filter { $0.id != speakerID && Self.isNumberedVoice($0.id) }
     }
 
     public var canUndo: Bool {
@@ -109,11 +130,19 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
         self.onDismiss = onDismiss
     }
 
-    /// Enter and the Save button both land here; one in-flight save sends exactly one op.
+    /// Enter and the Save button both land here; one in-flight save sends exactly one op:
+    /// a new named speaker for this line, or a rename of the speaker on every line.
     public func saveRename() async {
         let trimmed = nameText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canRenameSpeakerGlobally, !trimmed.isEmpty else { return }
-        await perform(.label(speakerID: speakerID, name: trimmed))
+        guard !trimmed.isEmpty else { return }
+        if namesVoiceFromThisLine {
+            // Enter on the untouched prefill, or a placeholder, would move this line to a new
+            // speaker no better named than before.
+            guard !Self.isPlaceholder(trimmed, prefill: turn.speakerName) else { return }
+            await perform(.createAssignment(entryID: turn.id, scope: .turn, name: trimmed))
+        } else if canRenameSpeakerGlobally {
+            await perform(.label(speakerID: speakerID, name: trimmed))
+        }
     }
 
     public func merge(into targetSpeakerID: String) async {
@@ -186,13 +215,31 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
         }
     }
 
-    private static func isNumberedVoice(_ speaker: ScarecrowLiveSpeaker) -> Bool {
-        guard speaker.id.hasPrefix("ls:"), let number = Int(speaker.id.dropFirst(3)) else { return false }
+    /// Lowercased names shown for a voice nobody has named yet (`ScarecrowSpeakerTurn.defaultName`
+    /// and the truncated-snapshot stand-in); naming a voice from a line never creates one of them.
+    private static let placeholderNames: Set<String> = ["mic speaker", "system speaker", "speaker", "unidentified"]
+
+    /// The untouched prefill or a placeholder name, `Speaker <n>` included, in any case.
+    private static func isPlaceholder(_ name: String, prefill: String) -> Bool {
+        let lowered = name.lowercased()
+        return lowered == prefill.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            || placeholderNames.contains(lowered)
+            || lowered.range(of: #"^speaker\s+[0-9]+$"#, options: .regularExpression) != nil
+    }
+
+    private static func isNumberedVoice(_ id: String) -> Bool {
+        guard id.hasPrefix("ls:"), let number = Int(id.dropFirst(3)) else { return false }
         return number > 0
     }
 
-    private static func isSourceDefault(_ speaker: ScarecrowLiveSpeaker) -> Bool {
-        speaker.id == "ls:mic" || speaker.id == "ls:sys"
+    private static func isSourceDefault(_ id: String) -> Bool {
+        id == "ls:mic" || id == "ls:sys"
+    }
+
+    /// The runtime's unmatched voice (`ls:unknown:<hex>`) or the client's stand-in for a line a
+    /// truncated snapshot left out (`unidentified:<entryID>`).
+    private static func isUnknownVoice(_ id: String) -> Bool {
+        id.hasPrefix("ls:unknown:") || id.hasPrefix("unidentified:")
     }
 }
 
@@ -353,7 +400,7 @@ public struct ScarecrowSpeakerPopover: View {
 
     /// Rename, merge, assign, split and rejoin: the tools of an open set of speakers.
     @ViewBuilder private var openSetSections: some View {
-        if viewModel.canRenameSpeakerGlobally {
+        if viewModel.canNameSpeaker {
             // Rename
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                 Text("SPEAKER NAME")
@@ -367,9 +414,12 @@ public struct ScarecrowSpeakerPopover: View {
                         .onSubmit(save)
                         .accessibilityIdentifier("scarecrow.speakerPopover.rename")
 
-                    Button("Save", action: save)
+                    Button(viewModel.namesVoiceFromThisLine ? "Name this voice" : "Save", action: save)
                         .keyboardShortcut(.defaultAction)
                         .scarecrowFont(ScarecrowFont.label)
+                        .help(viewModel.namesVoiceFromThisLine
+                              ? "Name this voice from this line"
+                              : "Rename this speaker on every line")
                         .accessibilityIdentifier("scarecrow.speakerPopover.save")
                 }
             }

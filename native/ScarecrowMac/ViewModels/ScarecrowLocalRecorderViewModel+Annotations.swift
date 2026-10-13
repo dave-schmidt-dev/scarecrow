@@ -80,6 +80,7 @@ extension ScarecrowLocalRecorderViewModel {
                         return
                     }
                     savedAnnotations.append(annotation)
+                    if category == .speakers { participantsNoteConfirmed() }
                     if category == .name {
                         sessionName = payloadValue
                     }
@@ -157,6 +158,7 @@ extension ScarecrowLocalRecorderViewModel {
                     return
                 }
                 savedAnnotations[index] = updated
+                if annotation.command == "speaker" { participantsNoteConfirmed() }
                 if annotation.command == "name" {
                     sessionName = value
                 }
