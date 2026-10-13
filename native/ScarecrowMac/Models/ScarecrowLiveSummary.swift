@@ -118,7 +118,8 @@ public struct ScarecrowLiveSummary: Equatable, Sendable {
         let noteStatuses = (payload["annotation_status"] as? [[String: Any]] ?? []).compactMap { $0["status"] as? String }
         let knownWarnings = ["attribution_may_lag", "summary_gap", "annotations_unavailable",
                              "invalid_output", "transcript_projection_unavailable", "summary_transport_unavailable",
-                             "summary_validation_rejected", "summary_child_unstable"]
+                             "summary_validation_rejected", "summary_child_unstable",
+                             "context_rebase_unavailable", "summary_unavailable", "annotations_stopped"]
         let warnings = Set(payload["warnings"] as? [String] ?? []).intersection(knownWarnings).sorted()
         return ScarecrowLiveSummary(
             sessionID: sessionID,

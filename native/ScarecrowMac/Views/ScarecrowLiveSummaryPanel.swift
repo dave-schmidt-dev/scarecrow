@@ -419,20 +419,15 @@ struct ScarecrowLiveSummaryPanel: View {
 
     @ViewBuilder
     private func warningLines(_ summary: ScarecrowLiveSummary) -> some View {
-        let noteWarning = summary.annotationRefreshPending || summary.annotationRefreshFailed ? ["annotations_unavailable"] : []
-        let flags = Array(Set(summary.warnings + noteWarning + (summary.status == "ok" ? [] : [summary.status]))).sorted()
-        if !flags.isEmpty {
+        let messages = Self.warningMessages(summary)
+        if !messages.isEmpty {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                ForEach(flags, id: \.self) { flag in
-                    if let message = flag == "annotations_unavailable"
-                        ? Self.annotationMessage(pending: summary.annotationRefreshPending, failed: summary.annotationRefreshFailed)
-                        : Self.statusMessage(flag) {
-                        Text(message)
-                            .scarecrowFont(.caption)
-                            .foregroundStyle(Color.scarecrowTextSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("scarecrow.liveSummary.status.\(flag)")
-                    }
+                ForEach(messages, id: \.flag) { warning in
+                    Text(warning.message)
+                        .scarecrowFont(.caption)
+                        .foregroundStyle(Color.scarecrowTextSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("scarecrow.liveSummary.status.\(warning.flag)")
                 }
             }
             .padding(.horizontal, ScarecrowDesign.Spacing.m)
@@ -440,7 +435,21 @@ struct ScarecrowLiveSummaryPanel: View {
         }
     }
 
-    static func annotationMessage(pending: Bool, failed: Bool) -> String {
+    /// The exact warning copy rendered by the panel, with terminal note failure taking precedence.
+    static func warningMessages(_ summary: ScarecrowLiveSummary) -> [(flag: String, message: String)] {
+        let noteWarning = summary.annotationRefreshPending || summary.annotationRefreshFailed ? ["annotations_unavailable"] : []
+        var flags = Set(summary.warnings + noteWarning + (summary.status == "ok" ? [] : [summary.status]))
+        if flags.contains("annotations_stopped") { flags.remove("annotations_unavailable") }
+        return flags.sorted().compactMap { flag in
+            let message = flag == "annotations_unavailable"
+                ? annotationMessage(pending: summary.annotationRefreshPending, failed: summary.annotationRefreshFailed)
+                : statusMessage(flag)
+            return message.map { (flag: flag, message: $0) }
+        }
+    }
+
+    static func annotationMessage(pending: Bool, failed: Bool, stopped: Bool = false) -> String {
+        if stopped { return "Notes and tasks can't be folded in for the rest of this recording." }
         if pending && failed { return "Some notes and tasks could not be folded in; others are waiting to refresh." }
         if pending { return "Notes and tasks are waiting to refresh." }
         if failed { return "Some notes and tasks could not be folded in. Edit them to retry." }
@@ -451,6 +460,9 @@ struct ScarecrowLiveSummaryPanel: View {
         switch status {
         case "invalid_output": return "Last update failed; showing the previous summary."
         case "annotations_unavailable": return "Notes and tasks could not be folded in this time."
+        case "annotations_stopped": return annotationMessage(pending: false, failed: false, stopped: true)
+        case "context_rebase_unavailable": return "Earlier notes couldn't be updated for new context or speaker names. Newer notes use them."
+        case "summary_unavailable": return "Live summary stopped: the model rejected its output format. Recording continues."
         case "attribution_may_lag": return "Speaker changes will be reflected in the final summary."
         case "summary_gap": return "Some conversation is missing from these live notes."
         case "transcript_projection_unavailable": return "Transcript changes are waiting to refresh the summary."
