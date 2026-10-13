@@ -468,7 +468,11 @@ extension ScarecrowMacContentView {
         selectedAnnotationID = annotation.id
         draftCategory = category
         annotationDraft = annotation.text
-        participantRows = category == .speakers ? .init(note: annotation.text) : .init()
+        // In a live session the rows are the latest Participants note's, the one a save edits;
+        // Delete still removes the selected note.
+        let shown = category == .speakers ? ScarecrowParticipantRows.editTarget(
+            selected: annotation, saved: model.savedAnnotations, canAnnotate: model.canAnnotate) : nil
+        participantRows = shown.map { .init(note: $0.text) } ?? .init()
     }
 
     /// Stage, update or create. Name and Participants edit their session's entry when one exists.

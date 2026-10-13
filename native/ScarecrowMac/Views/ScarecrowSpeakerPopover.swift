@@ -138,8 +138,7 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
         if namesVoiceFromThisLine {
             // Enter on the untouched prefill, or a placeholder, would move this line to a new
             // speaker no better named than before.
-            guard trimmed != turn.speakerName.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !Self.placeholderNames.contains(trimmed.lowercased()) else { return }
+            guard !Self.isPlaceholder(trimmed, prefill: turn.speakerName) else { return }
             await perform(.createAssignment(entryID: turn.id, scope: .turn, name: trimmed))
         } else if canRenameSpeakerGlobally {
             await perform(.label(speakerID: speakerID, name: trimmed))
@@ -219,6 +218,14 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
     /// Lowercased names shown for a voice nobody has named yet (`ScarecrowSpeakerTurn.defaultName`
     /// and the truncated-snapshot stand-in); naming a voice from a line never creates one of them.
     private static let placeholderNames: Set<String> = ["mic speaker", "system speaker", "speaker", "unidentified"]
+
+    /// The untouched prefill or a placeholder name, `Speaker <n>` included, in any case.
+    private static func isPlaceholder(_ name: String, prefill: String) -> Bool {
+        let lowered = name.lowercased()
+        return lowered == prefill.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            || placeholderNames.contains(lowered)
+            || lowered.range(of: #"^speaker\s+[0-9]+$"#, options: .regularExpression) != nil
+    }
 
     private static func isNumberedVoice(_ id: String) -> Bool {
         guard id.hasPrefix("ls:"), let number = Int(id.dropFirst(3)) else { return false }

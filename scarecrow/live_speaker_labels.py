@@ -309,9 +309,17 @@ def append_op(
     *,
     entries=None,
     create_new: bool = False,
+    name: str | None = None,
     transaction=None,
 ) -> dict[str, object]:
-    """Atomically reread, allocate, validate and append a normalized journal op."""
+    """Atomically reread, allocate, validate and append a normalized journal op.
+
+    ``name`` labels the speaker a create-new ``assign`` introduces. Both ops are
+    validated before either is written and go out in one write and fsync, so a
+    refused name or an unreadable source leaves neither; the fold undoes the
+    pair together. Only a crash mid-write could keep the assign alone
+    (``read_ops`` skips a torn label line).
+    """
     if transaction is None:
         with journal_transaction(session_dir) as handle:
             return append_op(
@@ -319,6 +327,7 @@ def append_op(
                 op,
                 entries=entries,
                 create_new=create_new,
+                name=name,
                 transaction=handle,
             )
     ops, _ = read_ops(session_dir)
@@ -361,8 +370,19 @@ def append_op(
         validate_current(validated, [*ops, probe], entries)
     else:
         validate_current(validated, ops, entries)
+    written = [validated]
+    if name is not None:
+        if not create_new or validated["op"] != "assign":
+            raise ValueError("name is supported only when assigning a new speaker")
+        label = {"op": "label", "speaker_id": validated["speaker_id"], "name": name}
+        label = validate_op({**label, "op_id": uuid.uuid4().hex, "ts": validated["ts"]})
+        validate_current(label, [*ops, validated], entries)
+        written.append(label)
     transaction.write(
-        json.dumps(validated, separators=(",", ":"), ensure_ascii=False) + "\n"
+        "".join(
+            json.dumps(item, separators=(",", ":"), ensure_ascii=False) + "\n"
+            for item in written
+        )
     )
     transaction.flush()
     os.fsync(transaction.fileno())

@@ -19,6 +19,7 @@ from scarecrow.capture_executor import RuntimeCommandError
 from scarecrow.live_speaker_detection import LiveSpeakerDetector, _Session
 from scarecrow.live_speaker_labels import append_op, fold, read_ops
 from scarecrow.live_speaker_roster import roster_op_from_names
+from scarecrow.recording_document import DocumentValidationError
 from scarecrow.runtime_protocol import RuntimeErrorCode
 from tests.test_native_runtime_live_speakers import _setup_live_session
 
@@ -174,6 +175,7 @@ ASSIGN = {"op": "assign", "entry_id": "line_0", "scope": "turn"}
         {**ASSIGN, "create_new": True, "name": "   "},
         {**ASSIGN, "create_new": True, "name": "x" * 81},
         {**ASSIGN, "create_new": True, "name": 7},
+        {**ASSIGN, "create_new": True, "name": None},
         {
             "op": "merge",
             "from_speaker_id": "ls:mic",
@@ -260,3 +262,73 @@ def test_an_adopted_unnamed_speaker_can_still_be_named(tmp_path) -> None:
     named = fold(read_ops(tmp_path)[0], entries)
     assert named.assignments["b"] == human_id
     assert named.speakers[human_id]["name"] == "Ada"
+
+
+NAME_LINE = {**ASSIGN, "entry_id": "line_1", "create_new": True, "name": "Ada"}
+
+
+def _fail_second_source_read(monkeypatch) -> None:
+    original, calls = labels.current_source_entries, []
+
+    def flaky(session):
+        calls.append(session)
+        if len(calls) == 2:
+            raise DocumentValidationError("artifact changed during read")
+        return original(session)
+
+    monkeypatch.setattr(labels, "current_source_entries", flaky)
+
+
+def _refuse_the_label(monkeypatch) -> None:
+    original = labels.validate_current
+
+    def refusing(op, ops, entries):
+        if op["op"] == "label":
+            raise ValueError("label refused")
+        return original(op, ops, entries)
+
+    monkeypatch.setattr(labels, "validate_current", refusing)
+
+
+@pytest.mark.parametrize("inject", [_fail_second_source_read, _refuse_the_label])
+def test_naming_a_line_never_journals_an_unnamed_speaker(tmp_path, monkeypatch, inject):
+    """The assign and its name land together or not at all."""
+    path, coordinator = _setup_live_session(tmp_path, entry_count=3)
+    inject(monkeypatch)
+    try:
+        coordinator.handle_live_speaker_op(NAME_LINE)
+    except RuntimeCommandError:
+        pass
+    finally:
+        coordinator.shutdown()
+    assert [op["op"] for op in read_ops(path)[0]] in ([], ["assign", "label"])
+
+
+def test_undoing_a_named_line_removes_the_name_and_redo_restores_it(tmp_path):
+    path, coordinator = _setup_live_session(tmp_path, entry_count=3)
+    try:
+        named = coordinator.handle_live_speaker_op(NAME_LINE)
+        undo = {"op": "undo", "target_op_id": named["op_id"]}
+        undone = coordinator.handle_live_speaker_op(undo)
+        undo_id = read_ops(path)[0][-1]["op_id"]
+        redo = {"op": "undo", "target_op_id": undo_id}
+        redone = coordinator.handle_live_speaker_op(redo)
+    finally:
+        coordinator.shutdown()
+    shown = {s["id"]: s["name"] for s in undone["speakers"]}
+    assert "ls:1" not in shown and "Ada" not in shown.values()
+    assert undone["assignments"]["line_1"] == "ls:sys"
+    assert {s["id"]: s["name"] for s in redone["speakers"]}["ls:1"] == "Ada"
+    assert redone["assignments"]["line_1"] == "ls:1"
+
+
+@pytest.mark.parametrize("speaker", ["ls:1", "ls:mic"])
+def test_undoing_an_assign_keeps_a_rename_of_an_existing_speaker(speaker) -> None:
+    entries = [("line_1", "mic"), ("line_2", "mic")]
+    ops = [
+        {**detect("line_1", "ls:1"), "op_id": "d"},
+        {**ASSIGN, "entry_id": "line_2", "speaker_id": speaker, "op_id": "a"},
+        {**label(speaker, "Bo"), "op_id": "l"},
+        {"op": "undo", "target_op_id": "a", "op_id": "u"},
+    ]
+    assert fold(ops, entries).speakers[speaker]["name"] == "Bo"

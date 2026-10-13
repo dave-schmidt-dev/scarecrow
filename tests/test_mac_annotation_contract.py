@@ -87,11 +87,17 @@ def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
     ).read_text()
     assert "if selected == nil, !canAnnotate, canStage { return .stage }" in rows_model
     # A save in a live session edits the latest Participants note, whose update makes
-    # the recorder re-apply the roster, instead of adding a second note.
+    # the recorder re-apply the roster, instead of adding a second note; selecting any
+    # Participants note shows that note's rows.
     assert (
-        "if let target = selected ?? (canAnnotate ? latestSaved(in: saved) : nil)"
-        in rows_model
+        "if let target = editTarget(selected: selected, saved: saved, "
+        "canAnnotate: canAnnotate)" in rows_model
     )
+    assert "canAnnotate ? latestSaved(in: saved) ?? selected : selected" in rows_model
+    select = annotation[annotation.index("    func selectAnnotation(") :]
+    select = select[: select.index("    func annotationSaveRoute(")]
+    assert "ScarecrowParticipantRows.editTarget(" in select
+    assert "selectedAnnotationID = annotation.id" in select
     assert (
         "saved.last { $0.command == ScarecrowMacAnnotationCategory.speakers.command }"
         in rows_model

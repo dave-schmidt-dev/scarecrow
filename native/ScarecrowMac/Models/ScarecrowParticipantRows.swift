@@ -45,9 +45,9 @@ public struct ScarecrowParticipantRows: Equatable, Sendable {
     public static let maximumRows = 12
     /// `MAX_NAME_LENGTH` in `scarecrow/live_speaker_labels.py`; the roster refuses longer names.
     public static let maximumNameLength = 80
-    /// Note syntax a name cannot carry: the quote, the name separator, the escape inside a
-    /// quoted name, and the colon of a `mic:`/`sys:` prefix (Python splits a name there).
-    static let syntaxCharacters: Set<Character> = ["\"", ",", "\\", ":"]
+    /// Note syntax a name cannot carry: the quote, the name separator, and the escape inside a
+    /// quoted name. A colon is kept; `savedName` handles a `mic:`/`sys:` Python would split at.
+    static let syntaxCharacters: Set<Character> = ["\"", ",", "\\"]
 
     public private(set) var rows: [ScarecrowParticipantRow]
 
@@ -143,8 +143,8 @@ public struct ScarecrowParticipantRows: Equatable, Sendable {
         saved.last { $0.command == ScarecrowMacAnnotationCategory.speakers.command }
     }
 
-    /// Before Record the list is staged. In a live session a save edits the selected note or
-    /// else the latest one, whose update re-applies the roster, so the list is never split
+    /// Before Record the list is staged. In a live session a save edits the latest note, whose
+    /// update re-applies the roster, whichever note is selected, so the list is never split
     /// across notes; only a session without a Participants note creates one.
     public static func saveRoute(
         selected: ScarecrowMacSavedAnnotation?,
@@ -153,10 +153,18 @@ public struct ScarecrowParticipantRows: Equatable, Sendable {
         canStage: Bool
     ) -> ScarecrowAnnotationSaveRoute {
         if selected == nil, !canAnnotate, canStage { return .stage }
-        if let target = selected ?? (canAnnotate ? latestSaved(in: saved) : nil) {
+        if let target = editTarget(selected: selected, saved: saved, canAnnotate: canAnnotate) {
             return .update(target)
         }
         return .create
+    }
+
+    /// The Participants note a save edits and the editor shows: in a live session the latest
+    /// one, which the roster follows, whichever note is selected; otherwise the selected note.
+    public static func editTarget(
+        selected: ScarecrowMacSavedAnnotation?, saved: [ScarecrowMacSavedAnnotation], canAnnotate: Bool
+    ) -> ScarecrowMacSavedAnnotation? {
+        canAnnotate ? latestSaved(in: saved) ?? selected : selected
     }
 
     /// An empty list may only clear what is staged: the recorder refuses an empty note.
@@ -185,6 +193,19 @@ public struct ScarecrowParticipantRows: Equatable, Sendable {
         sanitize(name).split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
+    /// The name as the note carries it: canonical, minus the colon of any `mic:`/`sys:` that
+    /// runs on from earlier text, where Python would split the note. Python never reads such a
+    /// name from a note, so only typed text changes.
+    static func savedName(_ name: String) -> String {
+        var scalars = Array(canonicalName(name).unicodeScalars)
+        while let index = scalars.indices.dropFirst().first(where: {
+            !scalars[$0 - 1].properties.isWhitespace && startsPrefix(scalars, at: $0)
+        }) {
+            scalars.remove(at: index + 3)
+        }
+        return String(String.UnicodeScalarView(scalars))
+    }
+
     /// Case-insensitive identity, as Python's roster de-duplicates with `casefold`.
     static func identity(_ name: String) -> String {
         name.folding(options: [.caseInsensitive], locale: nil)
@@ -193,18 +214,22 @@ public struct ScarecrowParticipantRows: Equatable, Sendable {
     // MARK: Note syntax
 
     /// `mic:"A","B" sys:"C","D"`: named rows only, de-duplicated case-insensitively (first row
-    /// wins), every name quoted, an empty side omitted. All rows empty gives "".
+    /// wins), every name quoted, an empty side omitted. All rows empty gives "". A name that
+    /// starts with `mic:`/`sys:` is written after a space inside its quotes, which Python trims,
+    /// so it is not split off as a prefix.
     public static func serialize(_ rows: [ScarecrowParticipantRow]) -> String {
         var seen = Set<String>()
         var groups: [ScarecrowParticipantRow.Side: [String]] = [:]
         for row in rows {
-            let name = canonicalName(row.name)
+            let name = savedName(row.name)
             guard !name.isEmpty, seen.insert(identity(name)).inserted else { continue }
             groups[row.side, default: []].append(name)
         }
         return [(ScarecrowParticipantRow.Side.mic, "mic:"), (.system, "sys:")].compactMap { side, prefix in
             guard let names = groups[side], !names.isEmpty else { return nil }
-            return prefix + names.map { "\"\($0)\"" }.joined(separator: ",")
+            return prefix + names.map { name in
+                startsPrefix(Array(name.unicodeScalars), at: 0) ? "\" \(name)\"" : "\"\(name)\""
+            }.joined(separator: ",")
         }.joined(separator: " ")
     }
 
@@ -254,8 +279,7 @@ public struct ScarecrowParticipantRows: Equatable, Sendable {
             var parts: [String] = []
             var start = 0
             for index in scalars.indices.dropFirst()
-            where !scalars[index - 1].properties.isWhitespace
-                && (hasPrefix(scalars, at: index, "mic:") || hasPrefix(scalars, at: index, "sys:")) {
+            where !scalars[index - 1].properties.isWhitespace && startsPrefix(scalars, at: index) {
                 parts.append(String(String.UnicodeScalarView(scalars[start..<index])))
                 start = index
             }
@@ -315,7 +339,23 @@ public struct ScarecrowParticipantRows: Equatable, Sendable {
         }
     }
 
-    /// ASCII case-insensitive match of `prefix` at `index`, as the `(?i)` prefix regex.
+    /// The letters `_PREFIX_GLUE_RE` matches for `mic:` and `sys:` under `(?i)`: Python's case
+    /// folding also takes `İ` and `ı` for `i`, and `ſ` for `s`.
+    private static let prefixLetters: [[Set<Unicode.Scalar>]] = [
+        [["m", "M"], ["i", "I", "\u{130}", "\u{131}"], ["c", "C"], [":"]],
+        [["s", "S", "\u{17F}"], ["y", "Y"], ["s", "S", "\u{17F}"], [":"]],
+    ]
+
+    /// A `mic:`/`sys:` at `index` as Python's glue regex sees it.
+    private static func startsPrefix(_ scalars: [Unicode.Scalar], at index: Int) -> Bool {
+        prefixLetters.contains { letters in
+            index + letters.count <= scalars.count
+                && zip(scalars[index...], letters).allSatisfy { scalar, allowed in allowed.contains(scalar) }
+        }
+    }
+
+    /// ASCII case-insensitive match of `prefix` at `index`, as `_scan_speakers_note`'s
+    /// `lower().startswith`.
     private static func hasPrefix(_ scalars: [Unicode.Scalar], at index: Int, _ prefix: String) -> Bool {
         let expected = Array(prefix.unicodeScalars)
         guard index + expected.count <= scalars.count else { return false }

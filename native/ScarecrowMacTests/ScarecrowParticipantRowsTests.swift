@@ -29,8 +29,14 @@ final class ScarecrowParticipantRowsTests: XCTestCase {
                 Row(name: #"Fay "Red" Lu"#, side: .mic), Row(name: "Gil, Jr.", side: .system),
                 Row(name: "Hal sys:Ito", side: .system), Row(name: #"Ivy\"#, side: .mic),
             ],
-            #"mic:"Fay Red Lu","Ivy" sys:"Gil Jr.","Hal sysIto""#,
-            ["Fay Red Lu/mic", "Ivy/mic", "Gil Jr./system", "Hal sysIto/system"]
+            #"mic:"Fay Red Lu","Ivy" sys:"Gil Jr.","Hal sys:Ito""#,
+            ["Fay Red Lu/mic", "Ivy/mic", "Gil Jr./system", "Hal sys:Ito/system"]
+        ),
+        (
+            // A colon stays; a prefix Python would split off is spaced (at the start) or loses its colon.
+            [Row(name: "Research: Alpha", side: .mic), Row(name: "SYS:Bo", side: .system), Row(name: "Halmıc:Ito", side: .system)],
+            #"mic:"Research: Alpha" sys:" SYS:Bo","HalmıcIto""#,
+            ["Research: Alpha/mic", "SYS:Bo/system", "HalmıcIto/system"]
         ),
     ]
 
@@ -69,11 +75,28 @@ final class ScarecrowParticipantRowsTests: XCTestCase {
         var rows = Rows()
         let id = rows.rows[0].id
         rows.setName(#"Ada, "Q" \Quill: mic:x"#, for: id)
-        XCTAssertEqual(rows.rows[0].name, "Ada Q Quill micx")
+        XCTAssertEqual(rows.rows[0].name, "Ada Q Quill: mic:x", "A colon is a name character")
         rows.setName("Ada\nQuill\tJr", for: id)
         XCTAssertEqual(rows.rows[0].name, "Ada Quill Jr", "Pasted line breaks become spaces")
         rows.setName("Ada ", for: id)
         XCTAssertEqual(rows.rows[0].name, "Ada ", "A space typed before the next word is kept while editing")
+    }
+
+    /// Python splits a note before a `mic:`/`sys:` (in its `(?i)` case set, so `ı` and `ſ` too) that
+    /// runs on from earlier text: only that colon is dropped on save, and a name starting with one is
+    /// written after a space inside its quotes. De-duplication compares the saved names.
+    func testOnlyAPrefixPythonWouldSplitChangesOnSave() {
+        let cases: [(String, String)] = [
+            ("Research: Alpha", #"sys:"Research: Alpha""#), ("Hal sys:Ito", #"sys:"Hal sys:Ito""#),
+            ("xmic::B", #"sys:"xmicB""#), ("Haſyſ:Ito", #"sys:"HaſyſIto""#), ("mIc:Bo", #"sys:" mIc:Bo""#),
+        ]
+        for (name, note) in cases {
+            XCTAssertEqual(Rows.serialize([Row(name: name, side: .system)]), note, name)
+            XCTAssertEqual(Rows(note: note).note, note, "Round trip is stable")
+        }
+        XCTAssertEqual(
+            Rows.serialize([Row(name: "Halsys:Ito", side: .mic), Row(name: "halsysito", side: .system)]),
+            #"mic:"HalsysIto""#)
     }
 
     func testNamesAreCappedAtTheRosterNameLength() {
@@ -100,6 +123,7 @@ final class ScarecrowParticipantRowsTests: XCTestCase {
             ("sys:'Bo Reyes'", ["Bo Reyes/system"]),
             (#"sys:"Dee ""Red"" Lu",Cy"#, ["Dee Red Lu/system", "Cy/system"]),
             ("MIC:Ada SYS:Bo", ["Ada/mic", "Bo/system"]),
+            (#"sys:"Halmıc:Ito""#, ["Hal/system", "mıc:Ito/mic"]),
             ("", []),
             ("and", []),
         ]
@@ -194,13 +218,25 @@ final class ScarecrowParticipantRowsTests: XCTestCase {
         let saved = [older, latest, note("an aside", command: "note")]
         XCTAssertEqual(Rows.saveRoute(selected: nil, saved: saved, canAnnotate: true, canStage: false), .update(latest))
         XCTAssertEqual(
-            Rows.saveRoute(selected: older, saved: saved, canAnnotate: true, canStage: false), .update(older),
-            "A note the owner selected is the one edited")
+            Rows.saveRoute(selected: older, saved: saved, canAnnotate: true, canStage: false), .update(latest),
+            "The roster follows the latest note, so a selected older note never takes the edit")
         XCTAssertEqual(Rows.saveRoute(selected: nil, saved: [], canAnnotate: true, canStage: false), .create)
         XCTAssertEqual(Rows.saveRoute(selected: nil, saved: saved, canAnnotate: false, canStage: true), .stage)
         XCTAssertEqual(
             Rows.saveRoute(selected: nil, saved: saved, canAnnotate: false, canStage: false), .create,
             "Never an update outside a live session")
+    }
+
+    /// In a live session the editor shows and saves the latest note whichever one is selected
+    /// (Delete still removes the selected note); outside one, the selected note.
+    func testTheEditTargetIsTheLatestNoteInALiveSession() {
+        let older = note(#"mic:"Ada""#)
+        let latest = note(#"sys:"Bo""#)
+        let saved = [older, latest]
+        XCTAssertEqual(Rows.editTarget(selected: older, saved: saved, canAnnotate: true), latest)
+        XCTAssertEqual(Rows.editTarget(selected: nil, saved: saved, canAnnotate: true), latest)
+        XCTAssertEqual(Rows.editTarget(selected: older, saved: saved, canAnnotate: false), older)
+        XCTAssertNil(Rows.editTarget(selected: nil, saved: saved, canAnnotate: false))
     }
 
     func testAnEmptyListOnlyClearsWhatIsStaged() {

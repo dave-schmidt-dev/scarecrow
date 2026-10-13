@@ -1,10 +1,11 @@
 """The Mac Participants rows editor's note syntax, pinned against the Python parser.
 
 The rows editor saves ``mic:"A","B" sys:"C"`` (``ScarecrowParticipantRows.serialize``
-in ``native/ScarecrowMac/Models``). These are the exact strings it writes for three
+in ``native/ScarecrowMac/Models``). These are the exact strings it writes for four
 synthetic lists: they must parse to the same names and sides here, drive the live
 roster when a saved note is updated, and appear verbatim in the Swift test so the
-two copies cannot drift. Synthetic names only.
+two copies cannot drift. A colon stays in a name; a ``mic:``/``sys:`` the tokenizer
+would split at is written so it cannot be. Synthetic names only.
 """
 
 from __future__ import annotations
@@ -35,9 +36,14 @@ FIXTURES = [
         ["Dee O'Hara", "Eli Park-Vance", "Zoë Ångström"],
     ),
     (
-        'mic:"Fay Red Lu","Ivy" sys:"Gil Jr.","Hal sysIto"',
+        'mic:"Fay Red Lu","Ivy" sys:"Gil Jr.","Hal sys:Ito"',
         ["Fay Red Lu", "Ivy"],
-        ["Gil Jr.", "Hal sysIto"],
+        ["Gil Jr.", "Hal sys:Ito"],
+    ),
+    (
+        'mic:"Research: Alpha" sys:" SYS:Bo","Halm\u0131cIto"',
+        ["Research: Alpha"],
+        ["SYS:Bo", "Halm\u0131cIto"],
     ),
 ]
 
@@ -56,6 +62,17 @@ def test_serialized_rows_parse_to_the_same_names_and_sides(
     assert speakers_note_homes(note) == _homes(mic, sys_names)
 
 
+@pytest.mark.parametrize(
+    ("typed", "quoted_as_typed"),
+    [("SYS:Bo", 'sys:"SYS:Bo"'), ("Halm\u0131c:Ito", 'sys:"Halm\u0131c:Ito"')],
+)
+def test_the_fixture_names_would_split_if_quoted_as_typed(
+    typed: str, quoted_as_typed: str
+) -> None:
+    """Why the last fixture spaces one name and drops a colon from another."""
+    assert speakers_note_homes(quoted_as_typed) != [(typed, "sys")]
+
+
 def test_the_swift_test_carries_the_same_strings() -> None:
     """Each fixture is a Swift raw string literal in the rows model's tests."""
     swift = SWIFT_TEST.read_text(encoding="utf-8")
@@ -66,7 +83,7 @@ def test_the_swift_test_carries_the_same_strings() -> None:
 def test_updating_the_saved_note_with_rows_reapplies_the_roster(tmp_path) -> None:
     """The editor updates the latest Participants note; the roster follows the edit."""
     session = _Session(tmp_path)
-    (first, first_mic, first_sys), _, (second, second_mic, second_sys) = FIXTURES
+    (first, first_mic, first_sys), (second, second_mic, second_sys) = FIXTURES[::2]
     assert session.speaker(first, "n1").ok
     assert session.update("n1", second).ok
 

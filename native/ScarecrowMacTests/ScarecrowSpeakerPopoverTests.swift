@@ -601,7 +601,8 @@ final class ScarecrowSpeakerPopoverTests: XCTestCase {
         var sent: [ScarecrowLiveSpeakerOp] = []
         let viewModel = editor("ls:3", speakers: [Self.sysDefault, Self.pending], name: "Speaker 3") { sent.append($0) }
         XCTAssertTrue(viewModel.namesVoiceFromThisLine)
-        for reserved in ["Mic speaker", "System speaker", "Speaker", "Unidentified", "  MIC SPEAKER  ", "unidentified"] {
+        for reserved in ["Mic speaker", "System speaker", "Speaker", "Unidentified", "  MIC SPEAKER  ", "unidentified",
+                         "speaker 3", "SPEAKER 12", "Speaker  7"] {
             viewModel.nameText = reserved
             await viewModel.saveRename()
             XCTAssertEqual(sent, [], reserved)
