@@ -93,6 +93,9 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mkdir -p "$TMPDIR_LOGS"
+# Test scratch lives inside the per-run directory, so the EXIT trap removes it
+# even when a timed-out or signalled test never reaches its own cleanup.
+mkdir -p "$TMPDIR_LOGS/scratch"
 
 run_pytest() {
   # The runner starts each test in a blank environment.  Restore the macOS
@@ -106,6 +109,7 @@ run_pytest() {
     "LANG=${LANG:-en_US.UTF-8}"
     "LC_ALL=${LC_ALL:-en_US.UTF-8}"
     "PYTHONPATH=$ROOT"
+    "SCARECROW_TEST_SCRATCH=$TMPDIR_LOGS/scratch"
   )
   if [ -n "${SCARECROW_HOST_TESTS:-}" ]; then
     runtime_env+=("SCARECROW_HOST_TESTS=$SCARECROW_HOST_TESTS")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import signal
@@ -181,6 +182,114 @@ def test_suite_signal_removes_its_temp_log_directory(tmp_path: Path) -> None:
         if worker_pid is not None:
             with suppress(ProcessLookupError):
                 os.killpg(worker_pid, signal.SIGTERM)
+
+
+def test_suite_job_scratch_is_inside_its_run_directory(tmp_path: Path) -> None:
+    """Jobs start under ``env -i``; the runner hands them scratch it removes."""
+    root = _suite_fixture(
+        tmp_path,
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "scratch = os.environ.get('SCARECROW_TEST_SCRATCH', '')\n"
+        "seen = {'scratch': scratch, 'is_dir': os.path.isdir(scratch),\n"
+        "        'tmpdir': os.environ['TMPDIR']}\n"
+        "(Path(os.environ['TMPDIR']) / 'seen.json').write_text(json.dumps(seen))\n",
+    )
+    result = _run_suite_fixture(root, None)
+    assert result.returncode == 0, result.stderr
+    seen = json.loads((root / "seen.json").read_text(encoding="utf-8"))
+    scratch = Path(seen["scratch"])
+    assert seen["tmpdir"] == str(root), "the runner must not redirect TMPDIR"
+    assert seen["is_dir"], "scratch must exist before the job starts"
+    assert scratch.name == "scratch"
+    assert scratch.parent.parent == root
+    assert re.fullmatch(r"scarecrow-test-[1-9][0-9]*", scratch.parent.name)
+    assert not scratch.parent.exists(), "runner left its per-run directory"
+
+
+def test_killed_job_leaves_no_pipeline_scratch_outside_its_run_directory(
+    tmp_path: Path,
+) -> None:
+    """Regression: a TERM-killed pipeline test leaked its directory into TMPDIR.
+
+    The worker enters the real harness scratch context and is then killed by
+    the runner's group TERM, so its own TemporaryDirectory cleanup never runs.
+    """
+    repository = Path(__file__).resolve().parents[1]
+    root = _suite_fixture(
+        tmp_path,
+        "import os, sys, time\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(repository)!r})\n"
+        "from tests.native_pipeline_harness import pipeline_session_root\n"
+        # Hold the context: a collected TemporaryDirectory finalizes itself.
+        "scope = pipeline_session_root()\n"
+        "session = scope.__enter__()\n"
+        "(Path(os.environ['TMPDIR']) / 'session_root').write_text(session)\n"
+        "time.sleep(30)\n",
+    )
+    env = {
+        **os.environ,
+        "TMPDIR": str(root),
+        "SCARECROW_TEST_JOBS": "1",
+        # The fixture's symlinked interpreter cannot see the venv's packages.
+        "SCARECROW_TEST_PYTHON": sys.executable,
+    }
+    env.pop("SCARECROW_TEST_FILE_TIMEOUT_SECONDS", None)
+    env.pop("SCARECROW_TEST_FILES", None)
+    runner = subprocess.Popen(
+        ["bash", "scripts/run_test_suite.sh"],
+        cwd=root,
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    log_directory = root / f"scarecrow-test-{runner.pid}"
+    marker = root / "session_root"
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not marker.exists():
+            if runner.poll() is not None:
+                break
+            time.sleep(0.05)
+        if not marker.exists():
+            exited = runner.poll() is not None
+            output = runner.communicate(timeout=8) if exited else "still running"
+            pytest.fail(f"harness worker did not start: {output}")
+        session = Path(marker.read_text(encoding="utf-8"))
+        assert session.parent == log_directory / "scratch"
+        assert session.name.startswith("scarecrow-native-pipeline-")
+        assert session.is_dir()
+
+        runner.send_signal(signal.SIGTERM)
+        stdout, stderr = runner.communicate(timeout=15)
+        assert runner.returncode == 143, (stdout, stderr)
+        assert not log_directory.exists()
+        assert not list(root.rglob("scarecrow-native-pipeline-*"))
+    finally:
+        if runner.poll() is None:
+            os.killpg(runner.pid, signal.SIGTERM)
+            runner.wait(timeout=8)
+
+
+def test_pipeline_session_root_uses_scratch_only_without_recordings_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.native_pipeline_harness import pipeline_session_root
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("SCARECROW_TEST_SCRATCH", str(scratch))
+    recordings = tmp_path / "recordings"
+    with pipeline_session_root(recordings) as session:
+        assert session == str(recordings)
+        assert not any(scratch.iterdir()), "caller-owned recordings need no scratch"
+    with pipeline_session_root() as session:
+        assert Path(session).parent == scratch
+        assert Path(session).name.startswith("scarecrow-native-pipeline-")
+    assert not any(scratch.iterdir())
 
 
 # Files deliberately kept out of the gate. Every entry needs a reason here,
