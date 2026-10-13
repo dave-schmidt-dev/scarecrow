@@ -456,6 +456,7 @@ TEST_FILES=(
   tests/test_live_speaker_roster.py
   tests/test_live_speaker_roster_runtime.py
   tests/test_live_speaker_roster_detection.py
+  tests/test_live_speaker_reply_split.py
   tests/test_live_speaker_roster_placeholders.py
   tests/test_live_speaker_split.py
   tests/test_live_speaker_detection.py

@@ -199,12 +199,19 @@ def test_speaker_chip_truncates_long_names_and_keeps_the_full_name() -> None:
     assert "fixedSize(horizontal: true, vertical: false)" not in turn_row
     assert "fixedSize(horizontal: true, vertical: false)" not in block_row
 
-    popover = source[source.index("private var rosterSection") :]
-    popover = popover[: popover.index("openSetSections")]
-    assert ".lineLimit(1)" in popover
-    assert ".help(member.name)" in popover
-    assert ".accessibilityLabel(member.name)" in popover
-    assert "frame(maxWidth: Self.rosterMaximumWidth * textScale" in popover
+    roster_view = (MAC_DIR / "Views/ScarecrowSpeakerPopover+Roster.swift").read_text()
+    member_label = (
+        MAC_DIR / "Views/ScarecrowSpeakerRosterMemberLabel.swift"
+    ).read_text()
+    roster_content = roster_view[roster_view.index("var rosterContent:") :]
+    assert ".lineLimit(1)" in member_label
+    assert ".truncationMode(.tail)" in member_label
+    assert ".help(member.name)" in roster_content
+    assert ".accessibilityLabel(member.name)" in roster_content
+    assert (
+        ".frame(maxWidth: ScarecrowSpeakerPopover.rosterMaximumWidth * textScale"
+        in roster_content
+    )
 
 
 def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> None:

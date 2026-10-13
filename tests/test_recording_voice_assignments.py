@@ -223,3 +223,45 @@ def test_roster_view_names_unbound_placeholders_as_automatic(tmp_path):
     view = live_journal_view([roster, detect], entries)
     assert view.names == {"e1": ("Speaker 1", True)}
     assert view.attendees == ("Avery", "Blake")
+
+
+def test_roster_child_pick_is_not_published_as_parent_override(tmp_path):
+    from scarecrow.live_speaker_labels import append_ops
+    from scarecrow.live_speaker_roster import roster_op_from_names
+    from scarecrow.recording_voice_assignments import publish_live_speakers
+
+    store, session, events = seed(tmp_path)
+    events[1]["words"] = [[0.0, 0.5, "synthetic"], [0.5, 1.2, "ambiguous"]]
+    transcript_path = session / "transcript.jsonl"
+    transcript_path.write_text("".join(json.dumps(event) + "\n" for event in events))
+    transcript_before = transcript_path.read_bytes()
+    doc_before = store.load_document("recording")
+    parent = doc_before.entries[1].entry_id
+    child = f"{parent}~2"
+
+    append_ops(
+        session,
+        [
+            roster_op_from_names([("Avery", "sys"), ("Blake", "sys")], []),
+            {"op": "split", "entry_id": parent, "at_words": [1]},
+            {
+                "op": "assign",
+                "entry_id": child,
+                "speaker_id": "ls:2",
+                "scope": "turn",
+            },
+        ],
+    )
+
+    receipt = publish_live_speakers(store, "recording", session_dir=session)
+
+    doc_after = store.load_document("recording")
+    assert receipt is not None
+    assert doc_after.entry_voice_overrides == {}
+    assert all("~" not in entry.entry_id for entry in doc_after.entries)
+    retained_parent = next(
+        entry for entry in doc_after.entries if entry.entry_id == parent
+    )
+    assert retained_parent.text == "synthetic ambiguous"
+    assert retained_parent.source == "sys" and retained_parent.elapsed == 1.2
+    assert transcript_path.read_bytes() == transcript_before

@@ -212,12 +212,12 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
 
     /// True for a split segment below the first, which can rejoin its parent line.
     public var canJoinWithLineAbove: Bool {
-        guard !isRosterMode, let parentEntryID = turn.parentEntryID else { return false }
+        guard let parentEntryID = turn.parentEntryID else { return false }
         return turn.id != "\(parentEntryID)~1"
     }
 
     public func joinWithLineAbove() async {
-        guard !isRosterMode, let parentEntryID = turn.parentEntryID else { return }
+        guard let parentEntryID = turn.parentEntryID else { return }
         await perform(.unsplit(entryID: parentEntryID))
     }
 
@@ -362,6 +362,16 @@ public struct ScarecrowSpeakerPopover: View {
                 openSetSections
             }
 
+            if viewModel.canJoinWithLineAbove {
+                Divider()
+                Button("Rejoin original line") {
+                    Task { await viewModel.joinWithLineAbove() }
+                }
+                .scarecrowFont(ScarecrowFont.label)
+                .help("Undo the automatic split and show all parts of this line as one line again")
+                .accessibilityIdentifier("scarecrow.speakerPopover.joinLine")
+            }
+
             Divider()
 
             // Remove line
@@ -499,16 +509,5 @@ public struct ScarecrowSpeakerPopover: View {
             }
         }
 
-        if viewModel.canJoinWithLineAbove {
-            Divider()
-
-            // Line structure
-            Button("Rejoin original line") {
-                Task { await viewModel.joinWithLineAbove() }
-            }
-            .scarecrowFont(ScarecrowFont.label)
-            .help("Undo the automatic split and show all parts of this line as one line again")
-            .accessibilityIdentifier("scarecrow.speakerPopover.joinLine")
-        }
     }
 }

@@ -53,7 +53,7 @@ BIND_AUTHORS = ("auto", "human")
 ROSTER_OPS = frozenset({"roster", "bind", "exclude"})
 _ID_KEYS = ("speaker_id", "from_speaker_id", "into_speaker_id", "member")
 # Ops that create or reshape speakers; a closed set rejects them at admission.
-_OPEN_SET_ONLY = frozenset({"label", "merge", "split", "unsplit"})
+_OPEN_SET_ONLY = frozenset({"label", "merge"})
 PROCESSING_REFUSAL = "Speaker changes are unavailable while the recording processes."
 
 
@@ -330,6 +330,29 @@ def effective_bindings(
     }
 
 
+def human_bind_seed_entries(
+    active: Sequence[Mapping[str, object]],
+    members: Sequence[Mapping[str, str]],
+    entry_sources: Mapping[str, str],
+) -> frozenset[str]:
+    """Current human-bind picks whose detect still names that source cluster."""
+    member_for = member_resolver(active, members)
+    bindings = effective_bindings(active, member_for)
+    detected = {
+        str(op.get("entry_id")): str(op.get("cluster"))
+        for op in active
+        if op.get("op") == "detect" and isinstance(op.get("cluster"), str)
+    }
+    return frozenset(
+        str(entry_id)
+        for (source, cluster), (member, by, entry_id) in bindings.items()
+        if by == "human"
+        and isinstance(entry_id, str)
+        and entry_sources.get(entry_id) == source
+        and detected.get(entry_id) == cluster
+    )
+
+
 def fold_roster(
     members: Sequence[Mapping[str, str]],
     active: Sequence[Mapping[str, object]],
@@ -384,16 +407,14 @@ def fold_roster(
     hidden = set(excluded)
     previous: dict[str, str] = {}
     assignments: dict[str, str] = {}
-    human: set[str] = set()
+    human: set[str] = set(human_bind_seed_entries(active, members, dict(entry_list)))
     for entry_id, source in entry_list:
         key = (source, cluster_of[entry_id]) if entry_id in cluster_of else None
         member = pinned.get(entry_id)
         if member is not None:
             human.add(entry_id)
         elif key in bound:
-            member, by, picked = bound[key]
-            if by == "human" and picked == entry_id:
-                human.add(entry_id)
+            member = bound[key][0]
         else:
             name = old_names.get(old_assignments.get(entry_id, ""), "")
             member = (

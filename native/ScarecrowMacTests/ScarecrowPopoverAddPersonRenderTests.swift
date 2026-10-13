@@ -1,4 +1,5 @@
 import AppKit
+import ObjectiveC.runtime
 import SwiftUI
 import XCTest
 import ScarecrowShared
@@ -51,9 +52,80 @@ final class ScarecrowPopoverAddPersonRenderTests: XCTestCase {
         }
     }
 
-    private func makeHost(turn: ScarecrowSpeakerTurn, members: [ScarecrowLiveSpeaker]) -> NSHostingView<ScarecrowSpeakerPopover> {
+    func testRosterSplitPopoverPressesRejoinAndSendsParentUnsplit() async throws {
+        enableAccessibility()
+        let member = ScarecrowAddPersonTestSupport.members[0].asSpeaker
+        let turn = ScarecrowSpeakerTurn(
+            id: "line_0~2", elapsed: 1, source: "mic", text: "Synthetic split",
+            speakerID: member.id, speakerName: member.name, parentEntryID: "line_0")
+        var operations: [ScarecrowLiveSpeakerOp] = []
+        let host = makeHost(turn: turn, members: [member], onOp: { operations.append($0) })
+        await drain(host)
+
+        let elements = accessibilityElements(in: host)
+        let rejoinID = "scarecrow.speakerPopover.joinLine"
+        let rejoinNodes = elements.filter { axValue($0, "accessibilityIdentifier") as? String == rejoinID }
+        XCTAssertFalse(rejoinNodes.isEmpty, "Roster split popover exposes the Rejoin control")
+        guard let rejoin = rejoinNodes.first,
+              let didPress = verifiedAccessibilityPress(rejoin) else {
+            return
+        }
+        XCTAssertTrue(didPress, "The identified SwiftUI Rejoin control should accept an accessibility press")
+        let completed = await ScarecrowAddPersonTestSupport.waitUntil { operations.count == 1 }
+        XCTAssertTrue(completed, "The rendered Rejoin button should dispatch its operation")
+        await drain(host)
+        XCTAssertEqual(operations, [.unsplit(entryID: "line_0")])
+    }
+
+    private typealias AccessibilityPressIMP = @convention(c) (AnyObject, Selector) -> Bool
+
+    private func verifiedAccessibilityPress(_ object: NSObject) -> Bool? {
+        let selector = NSSelectorFromString("accessibilityPerformPress")
+        guard object.responds(to: selector),
+              let objectClass = object_getClass(object),
+              let method = class_getInstanceMethod(objectClass, selector) else {
+            XCTFail("The identified Rejoin element must implement accessibilityPerformPress")
+            return nil
+        }
+        let argumentCount = method_getNumberOfArguments(method)
+        guard argumentCount == 2 else {
+            XCTFail("Expected only implicit self and selector arguments; observed \(argumentCount)")
+            return nil
+        }
+        guard let typeEncoding = method_getTypeEncoding(method) else {
+            XCTFail("The accessibility press method must expose a runtime type encoding")
+            return nil
+        }
+        let encoding = String(cString: typeEncoding)
+        let returnType = copiedMethodType(method_copyReturnType(method))
+        let selfType = copiedMethodType(method_copyArgumentType(method, 0))
+        let selectorType = copiedMethodType(method_copyArgumentType(method, 1))
+        guard returnType == "B", selfType == "@", selectorType == ":" else {
+            XCTFail(
+                "Expected Bool return and implicit self/selector types B, @, :; " +
+                    "observed \(returnType ?? "nil"), \(selfType ?? "nil"), \(selectorType ?? "nil") " +
+                    "with full encoding \(encoding)"
+            )
+            return nil
+        }
+        let implementation = method_getImplementation(method)
+        let press = unsafeBitCast(implementation, to: AccessibilityPressIMP.self)
+        return press(object, selector)
+    }
+
+    private func copiedMethodType(_ pointer: UnsafeMutablePointer<CChar>?) -> String? {
+        guard let pointer else { return nil }
+        defer { free(pointer) }
+        return String(cString: pointer)
+    }
+
+    private func makeHost(
+        turn: ScarecrowSpeakerTurn,
+        members: [ScarecrowLiveSpeaker],
+        onOp: ScarecrowSpeakerOpHandler? = nil
+    ) -> NSHostingView<ScarecrowSpeakerPopover> {
         let host = NSHostingView(rootView: ScarecrowSpeakerPopover(
-            turn: turn, otherSpeakers: members, onOp: { _ in }))
+            turn: turn, otherSpeakers: members, onOp: onOp ?? { _ in }))
         host.frame = NSRect(x: 0, y: 0, width: 400, height: 1)
         host.appearance = NSAppearance(named: .darkAqua)
         host.wantsLayer = true

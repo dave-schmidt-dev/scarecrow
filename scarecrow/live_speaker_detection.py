@@ -44,6 +44,7 @@ from scarecrow.live_speaker_provisional import (
     ProvisionalPool,
     human_voice_speaker,
 )
+from scarecrow.live_speaker_reply_detection import emit_roster_reply_split
 from scarecrow.live_speaker_roster import current_members
 from scarecrow.live_speaker_roster_detection import (
     ROSTER_CHANGE,
@@ -315,6 +316,10 @@ class LiveSpeakerDetector:
         short = is_short(words, audio, rate)
         if not (roster and self._emit_roster(state, entry_id, source, vector, short)):
             self._emit_detect(state, entry_id, source, vector)
+        if roster and self._split_enabled:
+            emit_roster_reply_split(
+                self, state, entry_id, source, audio, rate, words, embedder
+            )
         self._snapshot()
 
     def _emit_roster(self, state: _Session, entry_id, source, vector, short) -> bool:

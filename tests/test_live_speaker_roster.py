@@ -31,6 +31,7 @@ from scarecrow.live_speaker_roster import (
     current_members,
     roster_op_from_names,
 )
+from scarecrow.live_speaker_split import sub_entry_ids
 from scarecrow.native_runtime.live_speakers import handle_live_speaker_op
 from scarecrow.runtime_protocol import (
     CommandName,
@@ -357,17 +358,29 @@ def test_one_bind_relabels_every_entry_of_a_cluster_at_scale() -> None:
     assert who(ops, entries) == got
 
 
-def test_split_ops_are_ignored_while_a_roster_is_active() -> None:
+def test_split_ops_fold_while_a_roster_is_active() -> None:
     entries = [("e0", "mic"), ("e1", "mic")]
     pre = [
         {"op": "split", "op_id": "s1", "entry_id": "e0", "at_words": [2]},
         assign("e0~1", "ls:7", "a1"),
     ]
     assert fold(pre, entries).splits == {"e0": (2,)}
-    state = fold([*pre, roster()], entries)
-    assert state.splits == {}
-    assert state.assignments == {"e0": A, "e1": A}
-    assert fold([*pre, roster(), undo("r1", "u")], entries) == fold(pre, entries)
+    active = [*pre, roster()]
+    state = fold(active, entries)
+    assert state.splits == {"e0": (2,)}
+    assert state.assignments == {"e0~1": A, "e0~2": A, "e1": A}
+    assert snapshot(state)["splits"] == {"e0": [2]}
+    assert fold([*active, exclude("e0", "x")], entries).excluded == (
+        "e0",
+        "e0~1",
+        "e0~2",
+    )
+    rejoined = fold(
+        [*active, {"op": "unsplit", "op_id": "u1", "entry_id": "e0"}], entries
+    )
+    assert rejoined.splits == {} and rejoined.assignments == {"e0": A, "e1": A}
+    assert fold([*active, undo("u1", "u2")], entries) == state
+    assert fold([*active, undo("r1", "u")], entries) == fold(pre, entries)
 
 
 # ----------------------------------------------------------- provenance
@@ -556,12 +569,23 @@ def test_every_entry_resolves_to_a_member_under_random_journals(seed) -> None:
         assert state.roster == () and state.human_entries == frozenset()
         return
     ids = [m["id"] for m in members]
-    assert set(state.assignments) == {e for e, _ in entries}
+    expected_entries = {
+        child
+        for entry_id, _ in entries
+        if entry_id in state.splits
+        for child in sub_entry_ids(entry_id, state.splits[entry_id])
+    }
+    expected_entries.update(
+        entry_id for entry_id, _ in entries if entry_id not in state.splits
+    )
+    assert set(state.assignments) == expected_entries
     assert set(state.assignments.values()) <= set(ids)
     assert list(state.speakers) == ids
     assert all(info["roster"] for info in state.speakers.values())
     assert state.human_entries <= set(state.assignments)
-    assert state.splits == {}
+    assert snap["splits"] == {
+        entry_id: list(indexes) for entry_id, indexes in state.splits.items()
+    }
     assert [m["id"] for m in snap["roster"]] == ids
     assert snap["roster_prior"] == state.roster_prior
 
@@ -595,7 +619,6 @@ def test_closed_set_admission(tmp_path) -> None:
     bad_ops = [
         {"op": "label", "speaker_id": "ls:1", "name": "Zed"},
         {"op": "merge", "from_speaker_id": "ls:1", "into_speaker_id": "ls:2"},
-        {"op": "split", "entry_id": "line_1", "at_words": [2]},
         {"op": "unsplit", "entry_id": "line_1"},
         {"op": "assign", "entry_id": "line_0", "speaker_id": "ls:mic", "scope": "turn"},
         {"op": "assign", "entry_id": "line_0", "speaker_id": "ls:7", "scope": "turn"},
@@ -625,6 +648,8 @@ def test_closed_set_admission(tmp_path) -> None:
     assert _journal(tmp_path) == before
 
     good_ops = [
+        {"op": "split", "entry_id": "line_1", "at_words": [2]},
+        {"op": "unsplit", "entry_id": "line_1"},
         {"op": "assign", "entry_id": "line_0", "speaker_id": B, "scope": "following"},
         {
             "op": "detect",

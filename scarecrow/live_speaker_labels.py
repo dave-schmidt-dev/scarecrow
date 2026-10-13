@@ -29,6 +29,7 @@ from .live_speaker_roster import (
     current_members,
     excluded_entries,
     fold_roster,
+    human_bind_seed_entries,
     referenced_ids,
     validate_roster_fields,
 )
@@ -303,6 +304,62 @@ def validate_current(op, ops, entries):
     return state
 
 
+def _append_context(session_dir, entries):
+    """Load the journal's authoritative entry context once for a write."""
+    ops, _ = read_ops(session_dir)
+    source_path = Path(session_dir) / "transcript.jsonl"
+    source_entries = None
+    if source_path.exists() or source_path.is_symlink():
+        source_entries = current_source_entries(session_dir)
+        entries = speaker_entries(source_entries)
+    elif entries is None:
+        entries = []
+    return ops, entries, source_entries
+
+
+def _prepare_append_op(
+    raw, projected, entries, source_entries, *, create_new_assign=False, ts=None
+):
+    """Normalize and admit an op against projected journal and source words."""
+    assigned = {
+        **raw,
+        "op_id": uuid.uuid4().hex,
+        "ts": time.time() if ts is None else ts,
+    }
+    item = validate_op(assigned)
+    if item["op"] == "split" and source_entries is not None:
+        current = next(
+            (entry for entry in source_entries if entry.entry_id == item["entry_id"]),
+            None,
+        )
+        boundaries = item["at_words"]
+        if current is None or not current.words or boundaries[-1] >= len(current.words):
+            raise ValueError("split indexes require current word membership")
+    if create_new_assign:
+        probe = {
+            "op": "detect",
+            "entry_id": item["entry_id"],
+            "speaker_id": item["speaker_id"],
+            "confidence": 0.0,
+        }
+        validate_current(item, [*projected, probe], entries)
+    else:
+        validate_current(item, projected, entries)
+    return item
+
+
+def _write_ops(transaction, operations):
+    """Write a fully validated operation sequence as one durable append."""
+    transaction.write(
+        "".join(
+            json.dumps(item, separators=(",", ":"), ensure_ascii=False) + "\n"
+            for item in operations
+        )
+    )
+    transaction.flush()
+    os.fsync(transaction.fileno())
+
+
 def append_op(
     session_dir: Path | str,
     op: Mapping[str, object],
@@ -331,24 +388,7 @@ def append_op(
                 name=name,
                 transaction=handle,
             )
-    ops, _ = read_ops(session_dir)
-    source_path = Path(session_dir) / "transcript.jsonl"
-    if source_path.exists() or source_path.is_symlink():
-        source_entries = current_source_entries(session_dir)
-        entries = speaker_entries(source_entries)
-        if op.get("op") == "split":
-            current = next(
-                (e for e in source_entries if e.entry_id == op.get("entry_id")), None
-            )
-            boundaries = validate_at_words(op.get("at_words"))
-            if (
-                current is None
-                or not current.words
-                or boundaries[-1] >= len(current.words)
-            ):
-                raise ValueError("split indexes require current word membership")
-    elif entries is None:
-        entries = []
+    ops, entries, source_entries = _append_context(session_dir, entries)
     assigned = {**op}
     if create_new:
         if current_members(ops):
@@ -358,35 +398,52 @@ def append_op(
                 "create-new requires assign/detect without an existing target"
             )
         assigned["speaker_id"] = next_speaker_id(ops)
-    assigned.update(op_id=uuid.uuid4().hex, ts=time.time())
-    validated = validate_op(assigned)
-    if create_new and validated["op"] == "assign":
-        # New assignment is the only admission that can introduce a human ID.
-        probe = {
-            "op": "detect",
-            "entry_id": validated["entry_id"],
-            "speaker_id": validated["speaker_id"],
-            "confidence": 0.0,
-        }
-        validate_current(validated, [*ops, probe], entries)
-    else:
-        validate_current(validated, ops, entries)
+    validated = _prepare_append_op(
+        assigned,
+        ops,
+        entries,
+        source_entries,
+        create_new_assign=create_new and assigned.get("op") == "assign",
+    )
     written = [validated]
     if name is not None:
         if not create_new or validated["op"] != "assign":
             raise ValueError("name is supported only when assigning a new speaker")
-        label = {"op": "label", "speaker_id": validated["speaker_id"], "name": name}
-        label = validate_op({**label, "op_id": uuid.uuid4().hex, "ts": validated["ts"]})
-        validate_current(label, [*ops, validated], entries)
-        written.append(label)
-    transaction.write(
-        "".join(
-            json.dumps(item, separators=(",", ":"), ensure_ascii=False) + "\n"
-            for item in written
+        label = _prepare_append_op(
+            {"op": "label", "speaker_id": validated["speaker_id"], "name": name},
+            [*ops, validated],
+            entries,
+            source_entries,
+            ts=validated["ts"],
         )
-    )
-    transaction.flush()
-    os.fsync(transaction.fileno())
+        written.append(label)
+    _write_ops(transaction, written)
+    return validated
+
+
+def append_ops(
+    session_dir: Path | str,
+    operations: Sequence[Mapping[str, object]],
+    *,
+    entries=None,
+    transaction=None,
+) -> list[dict[str, object]]:
+    """Validate a dependent operation batch and append it in one journal write."""
+    operations = list(operations)
+    if not operations:
+        return []
+    if transaction is None:
+        with journal_transaction(session_dir) as handle:
+            return append_ops(
+                session_dir, operations, entries=entries, transaction=handle
+            )
+    ops, entries, source_entries = _append_context(session_dir, entries)
+    projected, validated = list(ops), []
+    for raw in operations:
+        item = _prepare_append_op(raw, projected, entries, source_entries)
+        projected.append(item)
+        validated.append(item)
+    _write_ops(transaction, validated)
     return validated
 
 
@@ -462,8 +519,6 @@ def fold(
 
     active_ops = reconciled_ops(ops)
     members = active_members(active_ops)
-    if members:  # closed set: mid-line splits are off, lines stay whole
-        active_ops = [o for o in active_ops if o.get("op") not in {"split", "unsplit"}]
     canon = canonicalizer(active_ops)
     unsplit_parents = {
         str(op.get("entry_id", "")) for op in active_ops if op.get("op") == "unsplit"
@@ -501,6 +556,11 @@ def fold(
         assignments[eid] = canon(default_speaker_id(src))
 
     entry_src = dict(entry_list)
+    human_bind_seeds = (
+        human_bind_seed_entries(active_ops, members, entry_src)
+        if members
+        else frozenset()
+    )
     splits: dict[str, tuple[int, ...]] = {}
 
     def target_ids(eid: str) -> list[str]:
@@ -532,7 +592,7 @@ def fold(
             return
         if eid in unsplit_parents or eid in following_parents:
             return
-        if eid in human_assigned:
+        if eid in human_assigned or eid in human_bind_seeds:
             return
         cur_spk = assignments.get(eid)
         # As for detections, only a detected line on a named speaker is
@@ -639,6 +699,7 @@ def fold(
         return LiveSpeakerState(
             speakers=resolved.speakers,
             assignments=resolved.assignments,
+            splits=splits,
             roster=resolved.roster,
             roster_prior=resolved.prior,
             human_entries=resolved.human_entries,

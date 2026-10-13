@@ -196,7 +196,7 @@ final class ScarecrowParticipantsModeTests: XCTestCase {
         XCTAssertEqual(ops, [], "Re-picking the current member and a non-member send nothing")
     }
 
-    func testRosterPopoverHidesRenameMergeSplitAndRejoin() async throws {
+    func testRosterPopoverBlocksRenameMergeAndManualSplitButAllowsRejoin() async throws {
         var ops: [ScarecrowLiveSpeakerOp] = []
         let members = try ScarecrowLiveSpeakers.decode(Self.snapshotPayload(sessionID: sessionID)).pickerSpeakers
         let piece = turn("line_1~2", speaker: "ls:3", name: "C", parent: "line_1", colorIndex: 2)
@@ -206,14 +206,15 @@ final class ScarecrowParticipantsModeTests: XCTestCase {
         XCTAssertFalse(viewModel.canRenameSpeakerGlobally)
         XCTAssertFalse(viewModel.canMergeSpeakerGlobally)
         XCTAssertEqual(viewModel.mergeTargets, [])
-        XCTAssertFalse(viewModel.canJoinWithLineAbove)
+        XCTAssertTrue(viewModel.canJoinWithLineAbove)
         viewModel.nameText = "Z"
         await viewModel.saveRename()
         await viewModel.merge(into: "ls:1")
         await viewModel.splitTurn()
         await viewModel.splitFollowing()
+        XCTAssertEqual(ops, [], "Roster mode never sends label, merge, create_new or split_following")
         await viewModel.joinWithLineAbove()
-        XCTAssertEqual(ops, [], "Roster mode never sends label, merge, create_new or unsplit")
+        XCTAssertEqual(ops, [.unsplit(entryID: "line_1")], "Rejoin only unsplits the parent line")
     }
 
     func testRosterPopoverUndoesTheLastPick() async throws {

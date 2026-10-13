@@ -285,6 +285,11 @@ def live_journal_view(ops: list[dict], entries) -> LiveJournalView:
 
     state = fold(ops, speaker_entries(entries))
     hidden = frozenset(state.excluded)
+    # The persisted transcript keeps only one entry per source line. Keep split
+    # parents and derived children out of both open-set and roster overrides.
+    skipped = set(state.splits) | hidden
+    for parent, at_words in state.splits.items():
+        skipped.update(sub_entry_ids(parent, at_words))
     if state.roster:
         picked = state.human_entries
         roster_names = {
@@ -294,7 +299,7 @@ def live_journal_view(ops: list[dict], entries) -> LiveJournalView:
                 or entry_id not in picked,
             )
             for entry_id, member in state.assignments.items()
-            if entry_id not in hidden and member in state.speakers
+            if entry_id not in skipped and member in state.speakers
         }
         attendees = tuple(str(member["name"]) for member in state.roster)
         return LiveJournalView(roster_names, hidden, attendees)
@@ -303,11 +308,6 @@ def live_journal_view(ops: list[dict], entries) -> LiveJournalView:
     assigned = {
         canon(str(op["speaker_id"])) for op in effective if op.get("op") == "assign"
     }
-    # The persisted transcript keeps one entry per line: a split line (parent
-    # and every ``~k`` sub-entry) must never reach entry voice overrides.
-    skipped = set(state.splits) | hidden
-    for parent, at_words in state.splits.items():
-        skipped.update(sub_entry_ids(parent, at_words))
     names: dict[str, tuple[str, bool]] = {}
     for entry_id, speaker_id in state.assignments.items():
         if entry_id in skipped or "~" in entry_id:
