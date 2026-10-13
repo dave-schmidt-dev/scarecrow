@@ -262,9 +262,13 @@ When post-processing releases the recording, names you set or confirmed are save
 
 ### Participants mode and line removal in Capture (Mac 0.5.4)
 
-Fill in the Participants note to switch Capture to a closed list of names. Write one name per line, or prefix lines with `mic:` or `sys:` to say which side of the call each person is on; up to 12 names. The list can be entered before Record and is sent once when recording starts. A previous recording's list is offered through "Use recalled names", only into an empty editor and only when you click it.
+Fill in the Participants note to supply the names you know. Write one name per line, or prefix lines with `mic:` or `sys:` to say which side of the call each person is on; up to 12 names. The list can be entered before Record and is sent once when recording starts. A previous recording's list is offered through "Use recalled names", only into an empty editor and only when you click it.
 
-With a list in place, every line is labeled with one of those names; there is no "Speaker N" or "Unidentified", and no typing or merging. Pick a name from a line's speaker badge to bind that voice: earlier and later lines from the same voice follow, and Undo restores the voices the pick displaced. Your picks are appended to `<session>/speaker_ops.jsonl` (`roster`, `bind` and `exclude` operations) and always win over detection. Summaries, tasks, the finished recording and exports use the same names, and the post-stop summary lists the attendees. With no list, or more than 12 names (a `participants_over_limit` warning), Capture uses open-set speakers as before.
+The list supplies the known participant names. Voices that match nobody on the list can remain labeled with an automatically assigned Speaker N name. Choose a listed name from a line's speaker badge to name that voice; earlier and later lines from the same voice follow, and Undo restores its placeholder identity and number. Your picks are appended to `<session>/speaker_ops.jsonl` (`roster`, `bind` and `exclude` operations) and always win over detection. Summaries, tasks, the finished recording and exports use the names, and the post-stop summary lists named participants as attendees; placeholder names are assigned automatically. With no list, or more than 12 names (a `participants_over_limit` warning), Capture uses open-set speakers as before.
+
+In Participants mode, a short reply may automatically split across roster speakers when the voice changes. Existing speaker corrections are preserved; **Rejoin original line** undoes the split and recombines its parts. Manual splitting is unavailable in this mode. Splits affect the live view only and do not alter the source transcript.
+
+Use **Add person** in a speaker popup to add the line's voice to Participants. The entry editor uses the current Participants list; Return or **Add** saves the person, with a Mic or System side choice. A name already on the list matches without regard to case and assigns that person to the line. At 12 people, the name field is disabled. Failed saves keep the draft, and session changes prevent replies for an old entry from applying. Rename or remove participants in the Participants pane.
 
 "Remove line" (hover button or context menu, with Undo) excludes a stray or hallucinated line. Removed lines are left out of summaries, tasks, the finished recording and exports, and are not used to learn voices. When the recording is published they are stored as deleted corrections, restorable from the recording's history. A line the live view has split into parts cannot be removed one part at a time, because the finished recording only knows whole lines: the part's Remove line is disabled ("Rejoin the line to remove it"), and removing the whole line hides every part.
 
@@ -704,6 +708,9 @@ shows an ordered step list with each step's state, position (i of n), elapsed
 time and a plain error if it fails. The running step animates beside a small
 swaying scarecrow mark; Reduce Motion keeps the indicators and mark still.
 Speaker edits are disabled while the recording processes, with a visible reason.
+Process steps float over the transcript without moving its frame. The panel hides
+when a run finishes with only completed or skipped steps; if a step fails, the
+panel stays open and can be closed.
 
 While that native worker is active, the Mac Capture rail keeps **Skip
 Processing** and **Discard Recording** available through compression,
