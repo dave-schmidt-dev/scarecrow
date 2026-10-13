@@ -1,0 +1,2341 @@
+{
+  "app": "scarecrow",
+  "approvedOn": "2026-10-12",
+  "sourcePage": "/Users/dave/.codex/visualizations/2026/10/11/01a12cf8-35d3-7f92-a383-15ee0df1920d/scarecrow-v2/scarecrow-v2.html",
+  "themes": [
+    "dark"
+  ],
+  "elements": [
+    {
+      "id": "loading-wheat-growth",
+      "title": "Loading: wheat growth, offshoots grow one at a time on a fixed stalk",
+      "ownerKey": "scarecrow.loading",
+      "ownerSelection": {
+        "option": "wheat-growth",
+        "label": "Offshoots grow one at a time on a fixed stalk"
+      },
+      "kind": "animated",
+      "multicolor": false,
+      "sizes": {
+        "20": {
+          "selector": "#loading [data-icon=\"loading-wheat\"][data-size=\"20\"]",
+          "displayPx": {
+            "width": 20,
+            "height": 20
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Wheat offshoots grow one at a time"
+        },
+        "64": {
+          "selector": "#loading [data-icon=\"loading-wheat\"][data-size=\"64\"]",
+          "displayPx": {
+            "width": 64,
+            "height": 64
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Wheat offshoots grow one at a time"
+        }
+      },
+      "colors": [
+        {
+          "layer": "main-stem",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "grain",
+          "prop": "fill",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "grain",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        }
+      ],
+      "a11yLabel": "Wheat offshoots grow one at a time",
+      "assets": {
+        "svg": {
+          "20": {
+            "dark": "assets/loading-wheat-growth-20-dark.svg"
+          },
+          "64": {
+            "dark": "assets/loading-wheat-growth-64-dark.svg"
+          }
+        },
+        "template": {
+          "20": "assets/loading-wheat-growth-20-template.svg",
+          "64": "assets/loading-wheat-growth-64-template.svg"
+        },
+        "frames": {
+          "dark": "frames/loading-wheat-growth-dark.png"
+        }
+      },
+      "inkColors": [
+        "#daa520"
+      ],
+      "motion": {
+        "cycleMs": 5840,
+        "sampleTimesMs": [
+          0,
+          180,
+          360,
+          540,
+          720,
+          900,
+          1080,
+          1260,
+          1440,
+          1620,
+          1800,
+          1980,
+          2160,
+          2340,
+          2520,
+          2700,
+          2880,
+          3240,
+          3599,
+          3600,
+          3740,
+          3880,
+          4020,
+          4160,
+          4300,
+          4440,
+          4580,
+          4720,
+          4860,
+          5000,
+          5140,
+          5280,
+          5420,
+          5560,
+          5700,
+          5839,
+          5840
+        ],
+        "auditSampleTimesMs": [
+          0,
+          360,
+          720,
+          1440,
+          2520,
+          2880,
+          3599,
+          3600,
+          4440,
+          5280,
+          5560,
+          5839,
+          5840
+        ],
+        "designContractTimesMs": [
+          0,
+          180,
+          360,
+          540,
+          720,
+          900,
+          1080,
+          1260,
+          1440,
+          1620,
+          1800,
+          1980,
+          2160,
+          2340,
+          2520,
+          2700,
+          2880,
+          3240,
+          3600,
+          3740,
+          3880,
+          4020,
+          4160,
+          4300,
+          4440,
+          4580,
+          4720,
+          4860,
+          5000,
+          5140,
+          5280,
+          5420,
+          5560,
+          5700,
+          5840
+        ],
+        "sampleTimesNote": "sampleTimesMs = audit times merged with the design-contract times, limited to one cycle (times past cycleMs only repeat the loop)",
+        "drivenBy": "js",
+        "seekSeed": 0,
+        "phases": [
+          {
+            "name": "growing",
+            "startMs": 0,
+            "endMs": 2880,
+            "easing": "linear scale per grain",
+            "description": "eight offshoots grow bottom to top, 360 ms each (scale 0 -> 1 about each anchor)"
+          },
+          {
+            "name": "holding",
+            "startMs": 2880,
+            "endMs": 3600,
+            "description": "full sprig holds"
+          },
+          {
+            "name": "resetting",
+            "startMs": 3600,
+            "endMs": 5840,
+            "description": "offshoots clear in reverse order, 280 ms each"
+          }
+        ],
+        "reducedMotion": "Reduced motion: complete, still sprig (all eight offshoots at full scale).",
+        "motionNote": null,
+        "animations": [],
+        "contract": {
+          "contractTimesMs": [
+            0,
+            180,
+            360,
+            540,
+            720,
+            900,
+            1080,
+            1260,
+            1440,
+            1620,
+            1800,
+            1980,
+            2160,
+            2340,
+            2520,
+            2700,
+            2880,
+            3240,
+            3600,
+            3740,
+            3880,
+            4020,
+            4160,
+            4300,
+            4440,
+            4580,
+            4720,
+            4860,
+            5000,
+            5140,
+            5280,
+            5420,
+            5560,
+            5700,
+            5840
+          ],
+          "motionContract": {
+            "grainCount": 8,
+            "growthOrder": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8
+            ],
+            "growthStepMs": 360,
+            "growthStartMs": 0,
+            "holdStartMs": 2880,
+            "holdEndMs": 3600,
+            "resetOrder": [
+              8,
+              7,
+              6,
+              5,
+              4,
+              3,
+              2,
+              1
+            ],
+            "resetStepMs": 280,
+            "resetStartMs": 3600,
+            "resetEndMs": 5840,
+            "stemPath": "M32 57 C31 43 32 29 32 8",
+            "reducedMotion": "all eight wheat grains visible and static; capture drawings remain static"
+          }
+        },
+        "auditVariant": "wheat-growth",
+        "seekNote": "frames are captured with window.designReview.seek(t, 0) (generic Animation.currentTime fallback on Due Good/Argus); seed 0 makes t equal the cycle time on Wilted and Pantry, where the audit seed 42 would add 546 ms / 42 ms."
+      },
+      "themeNote": "Page has a single (dark) surface; light is not exported."
+    },
+    {
+      "id": "recordings-hat-over-open-inbox",
+      "title": "Recordings: A Field hat over an open inbox",
+      "ownerKey": "scarecrow.recordings",
+      "ownerSelection": {
+        "option": "A",
+        "label": "Field hat over an open inbox"
+      },
+      "kind": "static",
+      "multicolor": false,
+      "sizes": {
+        "20": {
+          "selector": "[data-icon-pair=\"recordings-inbox\"] svg[data-size=\"20\"]",
+          "displayPx": {
+            "width": 20,
+            "height": 20
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Hat and open inbox"
+        },
+        "64": {
+          "selector": "[data-icon-pair=\"recordings-inbox\"] svg[data-size=\"64\"]",
+          "displayPx": {
+            "width": 64,
+            "height": 64
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Hat and open inbox"
+        }
+      },
+      "colors": [
+        {
+          "layer": "hat-crown",
+          "prop": "fill",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "hat-crown",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "hat-band",
+          "prop": "fill",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "hat-band",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "hat-brim",
+          "prop": "fill",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "hat-brim",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "open-inbox",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        }
+      ],
+      "a11yLabel": "Hat and open inbox",
+      "assets": {
+        "svg": {
+          "20": {
+            "dark": "assets/recordings-hat-over-open-inbox-20-dark.svg"
+          },
+          "64": {
+            "dark": "assets/recordings-hat-over-open-inbox-64-dark.svg"
+          }
+        },
+        "template": {
+          "20": "assets/recordings-hat-over-open-inbox-20-template.svg",
+          "64": "assets/recordings-hat-over-open-inbox-64-template.svg"
+        },
+        "frames": {
+          "dark": "frames/recordings-hat-over-open-inbox-dark.png"
+        }
+      },
+      "inkColors": [
+        "#daa520"
+      ],
+      "themeNote": "Page has a single (dark) surface; light is not exported."
+    },
+    {
+      "id": "capture-hat-topped-microphone",
+      "title": "Capture: A Hat-topped microphone",
+      "ownerKey": "scarecrow.capture",
+      "ownerSelection": {
+        "option": "A",
+        "label": "Hat-topped microphone"
+      },
+      "kind": "static",
+      "multicolor": false,
+      "sizes": {
+        "20": {
+          "selector": "[data-icon-pair=\"capture-mic\"] svg[data-size=\"20\"]",
+          "displayPx": {
+            "width": 20,
+            "height": 20
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Field hat and microphone"
+        },
+        "64": {
+          "selector": "[data-icon-pair=\"capture-mic\"] svg[data-size=\"64\"]",
+          "displayPx": {
+            "width": 64,
+            "height": 64
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Field hat and microphone"
+        }
+      },
+      "colors": [
+        {
+          "layer": "hat-crown",
+          "prop": "fill",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "hat-crown",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "hat-band",
+          "prop": "fill",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "hat-band",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "hat-brim",
+          "prop": "fill",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "hat-brim",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "microphone",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "sound-arcs",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        }
+      ],
+      "a11yLabel": "Field hat and microphone",
+      "assets": {
+        "svg": {
+          "20": {
+            "dark": "assets/capture-hat-topped-microphone-20-dark.svg"
+          },
+          "64": {
+            "dark": "assets/capture-hat-topped-microphone-64-dark.svg"
+          }
+        },
+        "template": {
+          "20": "assets/capture-hat-topped-microphone-20-template.svg",
+          "64": "assets/capture-hat-topped-microphone-64-template.svg"
+        },
+        "frames": {
+          "dark": "frames/capture-hat-topped-microphone-dark.png"
+        }
+      },
+      "inkColors": [
+        "#daa520"
+      ],
+      "themeNote": "Page has a single (dark) surface; light is not exported."
+    },
+    {
+      "id": "refresh-continuous-circular-arrow",
+      "title": "Refresh: A One continuous circular arrow",
+      "ownerKey": "scarecrow.refresh",
+      "ownerSelection": {
+        "option": "A",
+        "label": "One continuous circular arrow"
+      },
+      "kind": "static",
+      "multicolor": false,
+      "sizes": {
+        "20": {
+          "selector": "[data-icon-pair=\"refresh-circle\"] svg[data-size=\"20\"]",
+          "displayPx": {
+            "width": 20,
+            "height": 20
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Single circular refresh arrow"
+        },
+        "64": {
+          "selector": "[data-icon-pair=\"refresh-circle\"] svg[data-size=\"64\"]",
+          "displayPx": {
+            "width": 64,
+            "height": 64
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Single circular refresh arrow"
+        }
+      },
+      "colors": [
+        {
+          "layer": "refresh-arrow",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "arrowhead",
+          "prop": "fill",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "arrowhead",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        }
+      ],
+      "a11yLabel": "Single circular refresh arrow",
+      "assets": {
+        "svg": {
+          "20": {
+            "dark": "assets/refresh-continuous-circular-arrow-20-dark.svg"
+          },
+          "64": {
+            "dark": "assets/refresh-continuous-circular-arrow-64-dark.svg"
+          }
+        },
+        "template": {
+          "20": "assets/refresh-continuous-circular-arrow-20-template.svg",
+          "64": "assets/refresh-continuous-circular-arrow-64-template.svg"
+        },
+        "frames": {
+          "dark": "frames/refresh-continuous-circular-arrow-dark.png"
+        }
+      },
+      "inkColors": [
+        "#daa520"
+      ],
+      "themeNote": "Page has a single (dark) surface; light is not exported."
+    },
+    {
+      "id": "wait-search-lens-sweeps-furrows",
+      "title": "Waiting / search: lens sweeps furrows",
+      "ownerKey": "scarecrow.waiting_states.set.search",
+      "ownerSelection": "lens sweeps furrows",
+      "kind": "animated",
+      "multicolor": true,
+      "sizes": {
+        "20": {
+          "selector": "[data-testid=\"wait-search-20\"]",
+          "displayPx": {
+            "width": 20,
+            "height": 20
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Searching: a lens scans along rows of text"
+        },
+        "64": {
+          "selector": "[data-testid=\"wait-search-64\"]",
+          "displayPx": {
+            "width": 64,
+            "height": 64
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Searching: a lens scans along rows of text"
+        }
+      },
+      "colors": [
+        {
+          "layer": "furrows",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "hit",
+          "prop": "stroke",
+          "cssVar": "--hi",
+          "cssVarCandidates": [
+            "--hi"
+          ],
+          "dark": "#e8c84a",
+          "light": null
+        },
+        {
+          "layer": "scanner",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        }
+      ],
+      "a11yLabel": "Searching: a lens scans along rows of text",
+      "assets": {
+        "svg": {
+          "20": {
+            "dark": "assets/wait-search-lens-sweeps-furrows-20-dark.svg"
+          },
+          "64": {
+            "dark": "assets/wait-search-lens-sweeps-furrows-64-dark.svg"
+          }
+        },
+        "template": {},
+        "frames": {
+          "dark": "frames/wait-search-lens-sweeps-furrows-dark.png"
+        }
+      },
+      "inkColors": [
+        "#daa520",
+        "#e8c84a"
+      ],
+      "motion": {
+        "cycleMs": 4800,
+        "sampleTimesMs": [
+          0,
+          150,
+          180,
+          300,
+          360,
+          540,
+          720,
+          800,
+          900,
+          1080,
+          1260,
+          1300,
+          1440,
+          1500,
+          1620,
+          1700,
+          1800,
+          1980,
+          2160,
+          2200,
+          2340,
+          2520,
+          2700,
+          2880,
+          2900,
+          3100,
+          3240,
+          3600,
+          3740,
+          3880,
+          4020,
+          4100,
+          4160,
+          4300,
+          4440,
+          4580,
+          4700,
+          4720,
+          4799,
+          4800
+        ],
+        "auditSampleTimesMs": [
+          0,
+          150,
+          300,
+          800,
+          1300,
+          1500,
+          1700,
+          2200,
+          2700,
+          2900,
+          3100,
+          3600,
+          4100,
+          4300,
+          4700,
+          4799,
+          4800
+        ],
+        "designContractTimesMs": [
+          0,
+          180,
+          360,
+          540,
+          720,
+          900,
+          1080,
+          1260,
+          1440,
+          1620,
+          1800,
+          1980,
+          2160,
+          2340,
+          2520,
+          2700,
+          2880,
+          3240,
+          3600,
+          3740,
+          3880,
+          4020,
+          4160,
+          4300,
+          4440,
+          4580,
+          4720,
+          4860,
+          5000,
+          5140,
+          5280,
+          5420,
+          5560,
+          5700,
+          5840
+        ],
+        "sampleTimesNote": "sampleTimesMs = audit times merged with the design-contract times, limited to one cycle (times past cycleMs only repeat the loop)",
+        "drivenBy": "js",
+        "seekSeed": 0,
+        "phases": [
+          {
+            "name": "enter",
+            "startMs": 0,
+            "endMs": 300,
+            "easing": "ease-out"
+          },
+          {
+            "name": "row 1",
+            "startMs": 300,
+            "endMs": 1300,
+            "easing": "ease-in-out",
+            "description": "lens x 21 -> 43 on y 17"
+          },
+          {
+            "name": "turn 1",
+            "startMs": 1300,
+            "endMs": 1700
+          },
+          {
+            "name": "row 2",
+            "startMs": 1700,
+            "endMs": 2700,
+            "description": "x 43 -> 21 on y 32"
+          },
+          {
+            "name": "turn 2",
+            "startMs": 2700,
+            "endMs": 3100
+          },
+          {
+            "name": "row 3",
+            "startMs": 3100,
+            "endMs": 4100,
+            "description": "x 21 -> 43 on y 47"
+          },
+          {
+            "name": "exit",
+            "startMs": 4100,
+            "endMs": 4500,
+            "easing": "ease-in"
+          },
+          {
+            "name": "rest",
+            "startMs": 4500,
+            "endMs": 4800
+          }
+        ],
+        "reducedMotion": "Reduced: lens parked at centre (32, 32) over three furrow rows.",
+        "motionNote": null,
+        "animations": [],
+        "contract": {
+          "contractTimesMs": [
+            0,
+            180,
+            360,
+            540,
+            720,
+            900,
+            1080,
+            1260,
+            1440,
+            1620,
+            1800,
+            1980,
+            2160,
+            2340,
+            2520,
+            2700,
+            2880,
+            3240,
+            3600,
+            3740,
+            3880,
+            4020,
+            4160,
+            4300,
+            4440,
+            4580,
+            4720,
+            4860,
+            5000,
+            5140,
+            5280,
+            5420,
+            5560,
+            5700,
+            5840
+          ],
+          "motionContract": {
+            "grainCount": 8,
+            "growthOrder": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8
+            ],
+            "growthStepMs": 360,
+            "growthStartMs": 0,
+            "holdStartMs": 2880,
+            "holdEndMs": 3600,
+            "resetOrder": [
+              8,
+              7,
+              6,
+              5,
+              4,
+              3,
+              2,
+              1
+            ],
+            "resetStepMs": 280,
+            "resetStartMs": 3600,
+            "resetEndMs": 5840,
+            "stemPath": "M32 57 C31 43 32 29 32 8",
+            "reducedMotion": "all eight wheat grains visible and static; capture drawings remain static"
+          },
+          "wait": {
+            "cycleMs": 4800,
+            "keyTimesMs": [
+              0,
+              300,
+              1300,
+              1700,
+              2700,
+              3100,
+              4100,
+              4500,
+              4800
+            ],
+            "phases": [
+              "enter 0-300",
+              "row-1 300-1300 left to right",
+              "turn-1 1300-1700",
+              "row-2 1700-2700 right to left",
+              "turn-2 2700-3100",
+              "row-3 3100-4100 left to right",
+              "exit 4100-4500",
+              "rest 4500-4800"
+            ],
+            "viewBoxRows": [
+              17,
+              32,
+              47
+            ],
+            "scanX": [
+              21,
+              43
+            ],
+            "reducedFrame": "lens fully visible centred on the middle row",
+            "sampleTimesMs": [
+              0,
+              150,
+              300,
+              800,
+              1300,
+              1500,
+              1700,
+              2200,
+              2700,
+              2900,
+              3100,
+              3600,
+              4100,
+              4300,
+              4700,
+              4799,
+              4800
+            ],
+            "selectors": {
+              "20": "[data-testid='wait-search-20']",
+              "64": "[data-testid='wait-search-64']"
+            }
+          }
+        },
+        "auditVariant": "wait-search",
+        "seekNote": "frames are captured with window.designReview.seek(t, 0) (generic Animation.currentTime fallback on Due Good/Argus); seed 0 makes t equal the cycle time on Wilted and Pantry, where the audit seed 42 would add 546 ms / 42 ms."
+      },
+      "themeNote": "Page has a single (dark) surface; light is not exported."
+    },
+    {
+      "id": "wait-save-record-settles-into-tray",
+      "title": "Waiting / save: record settles into open tray",
+      "ownerKey": "scarecrow.waiting_states.set.save",
+      "ownerSelection": "record settles into open tray",
+      "kind": "animated",
+      "multicolor": true,
+      "sizes": {
+        "20": {
+          "selector": "[data-testid=\"wait-save-20\"]",
+          "displayPx": {
+            "width": 20,
+            "height": 20
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Saving: a record settles into an open tray"
+        },
+        "64": {
+          "selector": "[data-testid=\"wait-save-64\"]",
+          "displayPx": {
+            "width": 64,
+            "height": 64
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Saving: a record settles into an open tray"
+        }
+      },
+      "colors": [
+        {
+          "layer": "item",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "tray-body",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "tray-lip",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "settle-ticks",
+          "prop": "stroke",
+          "cssVar": "--hi",
+          "cssVarCandidates": [
+            "--hi"
+          ],
+          "dark": "#e8c84a",
+          "light": null
+        }
+      ],
+      "a11yLabel": "Saving: a record settles into an open tray",
+      "assets": {
+        "svg": {
+          "20": {
+            "dark": "assets/wait-save-record-settles-into-tray-20-dark.svg"
+          },
+          "64": {
+            "dark": "assets/wait-save-record-settles-into-tray-64-dark.svg"
+          }
+        },
+        "template": {},
+        "frames": {
+          "dark": "frames/wait-save-record-settles-into-tray-dark.png"
+        }
+      },
+      "inkColors": [
+        "#daa520",
+        "#e8c84a"
+      ],
+      "motion": {
+        "cycleMs": 2800,
+        "sampleTimesMs": [
+          0,
+          180,
+          300,
+          360,
+          540,
+          600,
+          720,
+          849,
+          850,
+          900,
+          1000,
+          1080,
+          1250,
+          1260,
+          1440,
+          1620,
+          1800,
+          1980,
+          2160,
+          2300,
+          2340,
+          2520,
+          2550,
+          2700,
+          2799,
+          2800
+        ],
+        "auditSampleTimesMs": [
+          0,
+          300,
+          600,
+          849,
+          850,
+          1000,
+          1250,
+          1800,
+          2300,
+          2550,
+          2799,
+          2800
+        ],
+        "designContractTimesMs": [
+          0,
+          180,
+          360,
+          540,
+          720,
+          900,
+          1080,
+          1260,
+          1440,
+          1620,
+          1800,
+          1980,
+          2160,
+          2340,
+          2520,
+          2700,
+          2880,
+          3240,
+          3600,
+          3740,
+          3880,
+          4020,
+          4160,
+          4300,
+          4440,
+          4580,
+          4720,
+          4860,
+          5000,
+          5140,
+          5280,
+          5420,
+          5560,
+          5700,
+          5840
+        ],
+        "sampleTimesNote": "sampleTimesMs = audit times merged with the design-contract times, limited to one cycle (times past cycleMs only repeat the loop)",
+        "drivenBy": "js",
+        "seekSeed": 0,
+        "phases": [
+          {
+            "name": "fall",
+            "startMs": 0,
+            "endMs": 850,
+            "easing": "ease-in"
+          },
+          {
+            "name": "settle",
+            "startMs": 850,
+            "endMs": 1250,
+            "description": "small bounce with settle ticks"
+          },
+          {
+            "name": "rest",
+            "startMs": 1250,
+            "endMs": 2300
+          },
+          {
+            "name": "release",
+            "startMs": 2300,
+            "endMs": 2800,
+            "easing": "ease-in",
+            "description": "record fades"
+          }
+        ],
+        "reducedMotion": "Reduced: record resting in the tray (y offset 24).",
+        "motionNote": null,
+        "animations": [],
+        "contract": {
+          "contractTimesMs": [
+            0,
+            180,
+            360,
+            540,
+            720,
+            900,
+            1080,
+            1260,
+            1440,
+            1620,
+            1800,
+            1980,
+            2160,
+            2340,
+            2520,
+            2700,
+            2880,
+            3240,
+            3600,
+            3740,
+            3880,
+            4020,
+            4160,
+            4300,
+            4440,
+            4580,
+            4720,
+            4860,
+            5000,
+            5140,
+            5280,
+            5420,
+            5560,
+            5700,
+            5840
+          ],
+          "motionContract": {
+            "grainCount": 8,
+            "growthOrder": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8
+            ],
+            "growthStepMs": 360,
+            "growthStartMs": 0,
+            "holdStartMs": 2880,
+            "holdEndMs": 3600,
+            "resetOrder": [
+              8,
+              7,
+              6,
+              5,
+              4,
+              3,
+              2,
+              1
+            ],
+            "resetStepMs": 280,
+            "resetStartMs": 3600,
+            "resetEndMs": 5840,
+            "stemPath": "M32 57 C31 43 32 29 32 8",
+            "reducedMotion": "all eight wheat grains visible and static; capture drawings remain static"
+          },
+          "wait": {
+            "cycleMs": 2800,
+            "keyTimesMs": [
+              0,
+              850,
+              1250,
+              2300,
+              2800
+            ],
+            "phases": [
+              "fall 0-850",
+              "settle 850-1250",
+              "rest 1250-2300",
+              "release 2300-2800"
+            ],
+            "restY": 24,
+            "reducedFrame": "record resting in the tray notch",
+            "sampleTimesMs": [
+              0,
+              300,
+              600,
+              849,
+              850,
+              1000,
+              1250,
+              1800,
+              2300,
+              2550,
+              2799,
+              2800
+            ],
+            "selectors": {
+              "20": "[data-testid='wait-save-20']",
+              "64": "[data-testid='wait-save-64']"
+            }
+          }
+        },
+        "auditVariant": "wait-save",
+        "seekNote": "frames are captured with window.designReview.seek(t, 0) (generic Animation.currentTime fallback on Due Good/Argus); seed 0 makes t equal the cycle time on Wilted and Pantry, where the audit seed 42 would add 546 ms / 42 ms."
+      },
+      "themeNote": "Page has a single (dark) surface; light is not exported."
+    },
+    {
+      "id": "wait-generate-grain-gathers-into-lines",
+      "title": "Waiting / generate: grain gathers into lines",
+      "ownerKey": "scarecrow.waiting_states.set.generate",
+      "ownerSelection": "grain gathers into lines",
+      "kind": "animated",
+      "multicolor": false,
+      "sizes": {
+        "20": {
+          "selector": "[data-testid=\"wait-generate-20\"]",
+          "displayPx": {
+            "width": 20,
+            "height": 20
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Generating: grain gathers into lines of text"
+        },
+        "64": {
+          "selector": "[data-testid=\"wait-generate-64\"]",
+          "displayPx": {
+            "width": 64,
+            "height": 64
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Generating: grain gathers into lines of text"
+        }
+      },
+      "colors": [
+        {
+          "layer": "kernel",
+          "prop": "fill",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "kernel",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        }
+      ],
+      "a11yLabel": "Generating: grain gathers into lines of text",
+      "assets": {
+        "svg": {
+          "20": {
+            "dark": "assets/wait-generate-grain-gathers-into-lines-20-dark.svg"
+          },
+          "64": {
+            "dark": "assets/wait-generate-grain-gathers-into-lines-64-dark.svg"
+          }
+        },
+        "template": {
+          "20": "assets/wait-generate-grain-gathers-into-lines-20-template.svg",
+          "64": "assets/wait-generate-grain-gathers-into-lines-64-template.svg"
+        },
+        "frames": {
+          "dark": "frames/wait-generate-grain-gathers-into-lines-dark.png"
+        }
+      },
+      "inkColors": [
+        "#daa520"
+      ],
+      "motion": {
+        "cycleMs": 7200,
+        "sampleTimesMs": [
+          0,
+          180,
+          360,
+          400,
+          540,
+          720,
+          800,
+          900,
+          1080,
+          1260,
+          1440,
+          1500,
+          1620,
+          1800,
+          1980,
+          2160,
+          2340,
+          2400,
+          2520,
+          2700,
+          2880,
+          3000,
+          3240,
+          3600,
+          3700,
+          3740,
+          3880,
+          4020,
+          4160,
+          4300,
+          4440,
+          4500,
+          4580,
+          4720,
+          4860,
+          5000,
+          5140,
+          5200,
+          5280,
+          5400,
+          5420,
+          5560,
+          5700,
+          5800,
+          5840,
+          6100,
+          6800,
+          7199,
+          7200
+        ],
+        "auditSampleTimesMs": [
+          0,
+          400,
+          800,
+          1500,
+          2400,
+          3000,
+          3700,
+          4500,
+          5200,
+          5400,
+          5800,
+          6100,
+          6800,
+          7199,
+          7200
+        ],
+        "designContractTimesMs": [
+          0,
+          180,
+          360,
+          540,
+          720,
+          900,
+          1080,
+          1260,
+          1440,
+          1620,
+          1800,
+          1980,
+          2160,
+          2340,
+          2520,
+          2700,
+          2880,
+          3240,
+          3600,
+          3740,
+          3880,
+          4020,
+          4160,
+          4300,
+          4440,
+          4580,
+          4720,
+          4860,
+          5000,
+          5140,
+          5280,
+          5420,
+          5560,
+          5700,
+          5840
+        ],
+        "sampleTimesNote": "sampleTimesMs = audit times merged with the design-contract times, limited to one cycle (times past cycleMs only repeat the loop)",
+        "drivenBy": "js",
+        "seekSeed": 0,
+        "phases": [
+          {
+            "name": "gather",
+            "startMs": 0,
+            "endMs": 1500,
+            "description": "per row (rows offset 0/1500/3000/4500 ms), kernels fly in with 150 ms stagger, 700 ms each"
+          },
+          {
+            "name": "held",
+            "startMs": 1500,
+            "endMs": 5400
+          },
+          {
+            "name": "dissolve",
+            "startMs": 5400,
+            "endMs": 6100,
+            "description": "kernels drift up and shrink"
+          },
+          {
+            "name": "blank",
+            "startMs": 6100,
+            "endMs": 7200
+          }
+        ],
+        "reducedMotion": "Reduced: all four lines fully gathered.",
+        "motionNote": null,
+        "animations": [],
+        "contract": {
+          "contractTimesMs": [
+            0,
+            180,
+            360,
+            540,
+            720,
+            900,
+            1080,
+            1260,
+            1440,
+            1620,
+            1800,
+            1980,
+            2160,
+            2340,
+            2520,
+            2700,
+            2880,
+            3240,
+            3600,
+            3740,
+            3880,
+            4020,
+            4160,
+            4300,
+            4440,
+            4580,
+            4720,
+            4860,
+            5000,
+            5140,
+            5280,
+            5420,
+            5560,
+            5700,
+            5840
+          ],
+          "motionContract": {
+            "grainCount": 8,
+            "growthOrder": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8
+            ],
+            "growthStepMs": 360,
+            "growthStartMs": 0,
+            "holdStartMs": 2880,
+            "holdEndMs": 3600,
+            "resetOrder": [
+              8,
+              7,
+              6,
+              5,
+              4,
+              3,
+              2,
+              1
+            ],
+            "resetStepMs": 280,
+            "resetStartMs": 3600,
+            "resetEndMs": 5840,
+            "stemPath": "M32 57 C31 43 32 29 32 8",
+            "reducedMotion": "all eight wheat grains visible and static; capture drawings remain static"
+          },
+          "wait": {
+            "cycleMs": 7200,
+            "keyTimesMs": [
+              0,
+              700,
+              1500,
+              2200,
+              3000,
+              3700,
+              4500,
+              5200,
+              5400,
+              6100,
+              7200
+            ],
+            "phases": [
+              "line i gathers over 1500 ms starting at 1500*(i-1) (lines phase-shifted)",
+              "line holds until 5400 ms after its own start",
+              "line dissolves over 700 ms",
+              "line blank 1100 ms",
+              "at no time are all four lines complete"
+            ],
+            "lineOffsetsMs": [
+              0,
+              1500,
+              3000,
+              4500
+            ],
+            "gatherMs": 1500,
+            "dissolveStartMs": 5400,
+            "dissolveEndMs": 6100,
+            "reducedFrame": "all four lines of grain formed and still",
+            "sampleTimesMs": [
+              0,
+              400,
+              800,
+              1500,
+              2400,
+              3000,
+              3700,
+              4500,
+              5200,
+              5400,
+              5800,
+              6100,
+              6800,
+              7199,
+              7200
+            ],
+            "selectors": {
+              "20": "[data-testid='wait-generate-20']",
+              "64": "[data-testid='wait-generate-64']"
+            }
+          }
+        },
+        "auditVariant": "wait-generate",
+        "seekNote": "frames are captured with window.designReview.seek(t, 0) (generic Animation.currentTime fallback on Due Good/Argus); seed 0 makes t equal the cycle time on Wilted and Pantry, where the audit seed 42 would add 546 ms / 42 ms."
+      },
+      "themeNote": "Page has a single (dark) surface; light is not exported."
+    },
+    {
+      "id": "wait-verify-check-over-record",
+      "title": "Waiting / verify: check traced over record",
+      "ownerKey": "scarecrow.waiting_states.set.verify",
+      "ownerSelection": "check traced over record",
+      "kind": "animated",
+      "multicolor": false,
+      "sizes": {
+        "20": {
+          "selector": "[data-testid=\"wait-verify-20\"]",
+          "displayPx": {
+            "width": 20,
+            "height": 20
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Verifying: a check is traced over a record"
+        },
+        "64": {
+          "selector": "[data-testid=\"wait-verify-64\"]",
+          "displayPx": {
+            "width": 64,
+            "height": 64
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Verifying: a check is traced over a record"
+        }
+      },
+      "colors": [
+        {
+          "layer": "record",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "check",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        }
+      ],
+      "a11yLabel": "Verifying: a check is traced over a record",
+      "assets": {
+        "svg": {
+          "20": {
+            "dark": "assets/wait-verify-check-over-record-20-dark.svg"
+          },
+          "64": {
+            "dark": "assets/wait-verify-check-over-record-64-dark.svg"
+          }
+        },
+        "template": {
+          "20": "assets/wait-verify-check-over-record-20-template.svg",
+          "64": "assets/wait-verify-check-over-record-64-template.svg"
+        },
+        "frames": {
+          "dark": "frames/wait-verify-check-over-record-dark.png"
+        }
+      },
+      "inkColors": [
+        "#daa520"
+      ],
+      "motion": {
+        "cycleMs": 2400,
+        "sampleTimesMs": [
+          0,
+          180,
+          300,
+          360,
+          500,
+          540,
+          700,
+          720,
+          900,
+          1000,
+          1080,
+          1125,
+          1250,
+          1260,
+          1440,
+          1620,
+          1700,
+          1800,
+          1950,
+          1980,
+          2160,
+          2200,
+          2340,
+          2399,
+          2400
+        ],
+        "auditSampleTimesMs": [
+          0,
+          300,
+          500,
+          700,
+          1000,
+          1125,
+          1250,
+          1700,
+          1950,
+          2200,
+          2399,
+          2400
+        ],
+        "designContractTimesMs": [
+          0,
+          180,
+          360,
+          540,
+          720,
+          900,
+          1080,
+          1260,
+          1440,
+          1620,
+          1800,
+          1980,
+          2160,
+          2340,
+          2520,
+          2700,
+          2880,
+          3240,
+          3600,
+          3740,
+          3880,
+          4020,
+          4160,
+          4300,
+          4440,
+          4580,
+          4720,
+          4860,
+          5000,
+          5140,
+          5280,
+          5420,
+          5560,
+          5700,
+          5840
+        ],
+        "sampleTimesNote": "sampleTimesMs = audit times merged with the design-contract times, limited to one cycle (times past cycleMs only repeat the loop)",
+        "drivenBy": "js",
+        "seekSeed": 0,
+        "phases": [
+          {
+            "name": "idle",
+            "startMs": 0,
+            "endMs": 300
+          },
+          {
+            "name": "trace",
+            "startMs": 300,
+            "endMs": 1000,
+            "easing": "ease-in-out"
+          },
+          {
+            "name": "stamp",
+            "startMs": 1000,
+            "endMs": 1250,
+            "description": "scale 1 -> 1.12 -> 1"
+          },
+          {
+            "name": "hold",
+            "startMs": 1250,
+            "endMs": 1700
+          },
+          {
+            "name": "erase",
+            "startMs": 1700,
+            "endMs": 2200,
+            "easing": "ease-in-out",
+            "description": "erased from the start"
+          },
+          {
+            "name": "idle",
+            "startMs": 2200,
+            "endMs": 2400
+          }
+        ],
+        "reducedMotion": "Reduced: check fully drawn over the record.",
+        "motionNote": null,
+        "animations": [],
+        "contract": {
+          "contractTimesMs": [
+            0,
+            180,
+            360,
+            540,
+            720,
+            900,
+            1080,
+            1260,
+            1440,
+            1620,
+            1800,
+            1980,
+            2160,
+            2340,
+            2520,
+            2700,
+            2880,
+            3240,
+            3600,
+            3740,
+            3880,
+            4020,
+            4160,
+            4300,
+            4440,
+            4580,
+            4720,
+            4860,
+            5000,
+            5140,
+            5280,
+            5420,
+            5560,
+            5700,
+            5840
+          ],
+          "motionContract": {
+            "grainCount": 8,
+            "growthOrder": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8
+            ],
+            "growthStepMs": 360,
+            "growthStartMs": 0,
+            "holdStartMs": 2880,
+            "holdEndMs": 3600,
+            "resetOrder": [
+              8,
+              7,
+              6,
+              5,
+              4,
+              3,
+              2,
+              1
+            ],
+            "resetStepMs": 280,
+            "resetStartMs": 3600,
+            "resetEndMs": 5840,
+            "stemPath": "M32 57 C31 43 32 29 32 8",
+            "reducedMotion": "all eight wheat grains visible and static; capture drawings remain static"
+          },
+          "wait": {
+            "cycleMs": 2400,
+            "keyTimesMs": [
+              0,
+              300,
+              1000,
+              1250,
+              1700,
+              2200,
+              2400
+            ],
+            "phases": [
+              "idle 0-300",
+              "trace 300-1000 reveal 0 to 1",
+              "stamp 1000-1250",
+              "hold 1250-1700",
+              "erase 1700-2200 from the start",
+              "idle 2200-2400"
+            ],
+            "reducedFrame": "record with the complete check",
+            "sampleTimesMs": [
+              0,
+              300,
+              500,
+              700,
+              1000,
+              1125,
+              1250,
+              1700,
+              1950,
+              2200,
+              2399,
+              2400
+            ],
+            "selectors": {
+              "20": "[data-testid='wait-verify-20']",
+              "64": "[data-testid='wait-verify-64']"
+            }
+          }
+        },
+        "auditVariant": "wait-verify",
+        "seekNote": "frames are captured with window.designReview.seek(t, 0) (generic Animation.currentTime fallback on Due Good/Argus); seed 0 makes t equal the cycle time on Wilted and Pantry, where the audit seed 42 would add 546 ms / 42 ms."
+      },
+      "themeNote": "Page has a single (dark) surface; light is not exported."
+    },
+    {
+      "id": "wait-compact-pared-down-wheat",
+      "title": "Waiting / compact inline busy: pared-down wheat (16 px)",
+      "ownerKey": "scarecrow.waiting_states.set.compact",
+      "ownerSelection": "pared-down wheat (16 px)",
+      "kind": "animated",
+      "multicolor": false,
+      "sizes": {
+        "16": {
+          "selector": "[data-testid=\"wait-compact-16\"]",
+          "displayPx": {
+            "width": 16,
+            "height": 16
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Busy: a simplified wheat sprig grows"
+        },
+        "20": {
+          "selector": "[data-testid=\"wait-compact-20\"]",
+          "displayPx": {
+            "width": 20,
+            "height": 20
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Busy: a simplified wheat sprig grows"
+        },
+        "64": {
+          "selector": "[data-testid=\"wait-compact-64\"]",
+          "displayPx": {
+            "width": 64,
+            "height": 64
+          },
+          "viewBox": "0 0 64 64",
+          "outsideViewBox": false,
+          "markup": "own markup",
+          "a11yLabel": "Busy: a simplified wheat sprig grows"
+        }
+      },
+      "colors": [
+        {
+          "layer": "stem",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "pair",
+          "prop": "fill",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "pair",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "tip",
+          "prop": "fill",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        },
+        {
+          "layer": "tip",
+          "prop": "stroke",
+          "cssVar": "--accent",
+          "cssVarCandidates": [
+            "--accent"
+          ],
+          "dark": "#daa520",
+          "light": null
+        }
+      ],
+      "a11yLabel": "Busy: a simplified wheat sprig grows",
+      "assets": {
+        "svg": {
+          "16": {
+            "dark": "assets/wait-compact-pared-down-wheat-16-dark.svg"
+          },
+          "20": {
+            "dark": "assets/wait-compact-pared-down-wheat-20-dark.svg"
+          },
+          "64": {
+            "dark": "assets/wait-compact-pared-down-wheat-64-dark.svg"
+          }
+        },
+        "template": {
+          "16": "assets/wait-compact-pared-down-wheat-16-template.svg",
+          "20": "assets/wait-compact-pared-down-wheat-20-template.svg",
+          "64": "assets/wait-compact-pared-down-wheat-64-template.svg"
+        },
+        "frames": {
+          "dark": "frames/wait-compact-pared-down-wheat-dark.png"
+        }
+      },
+      "inkColors": [
+        "#daa520"
+      ],
+      "motion": {
+        "cycleMs": 2000,
+        "sampleTimesMs": [
+          0,
+          130,
+          180,
+          260,
+          360,
+          520,
+          540,
+          720,
+          780,
+          900,
+          1040,
+          1080,
+          1260,
+          1440,
+          1500,
+          1545,
+          1620,
+          1635,
+          1725,
+          1800,
+          1860,
+          1980,
+          1999,
+          2000
+        ],
+        "auditSampleTimesMs": [
+          0,
+          130,
+          260,
+          520,
+          780,
+          1040,
+          1500,
+          1545,
+          1635,
+          1725,
+          1860,
+          1999,
+          2000
+        ],
+        "designContractTimesMs": [
+          0,
+          180,
+          360,
+          540,
+          720,
+          900,
+          1080,
+          1260,
+          1440,
+          1620,
+          1800,
+          1980,
+          2160,
+          2340,
+          2520,
+          2700,
+          2880,
+          3240,
+          3600,
+          3740,
+          3880,
+          4020,
+          4160,
+          4300,
+          4440,
+          4580,
+          4720,
+          4860,
+          5000,
+          5140,
+          5280,
+          5420,
+          5560,
+          5700,
+          5840
+        ],
+        "sampleTimesNote": "sampleTimesMs = audit times merged with the design-contract times, limited to one cycle (times past cycleMs only repeat the loop)",
+        "drivenBy": "js",
+        "seekSeed": 0,
+        "phases": [
+          {
+            "name": "growing",
+            "startMs": 0,
+            "endMs": 1040,
+            "easing": "ease-out",
+            "description": "four stages (3 pairs + tip), 260 ms each, bottom to top"
+          },
+          {
+            "name": "holding",
+            "startMs": 1040,
+            "endMs": 1500
+          },
+          {
+            "name": "clearing",
+            "startMs": 1500,
+            "endMs": 1860,
+            "easing": "ease-in",
+            "description": "reverse order, 90 ms each"
+          },
+          {
+            "name": "rest",
+            "startMs": 1860,
+            "endMs": 2000
+          }
+        ],
+        "reducedMotion": "Reduced: stem, three leaf pairs and tip all grown.",
+        "motionNote": null,
+        "animations": [],
+        "contract": {
+          "contractTimesMs": [
+            0,
+            180,
+            360,
+            540,
+            720,
+            900,
+            1080,
+            1260,
+            1440,
+            1620,
+            1800,
+            1980,
+            2160,
+            2340,
+            2520,
+            2700,
+            2880,
+            3240,
+            3600,
+            3740,
+            3880,
+            4020,
+            4160,
+            4300,
+            4440,
+            4580,
+            4720,
+            4860,
+            5000,
+            5140,
+            5280,
+            5420,
+            5560,
+            5700,
+            5840
+          ],
+          "motionContract": {
+            "grainCount": 8,
+            "growthOrder": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8
+            ],
+            "growthStepMs": 360,
+            "growthStartMs": 0,
+            "holdStartMs": 2880,
+            "holdEndMs": 3600,
+            "resetOrder": [
+              8,
+              7,
+              6,
+              5,
+              4,
+              3,
+              2,
+              1
+            ],
+            "resetStepMs": 280,
+            "resetStartMs": 3600,
+            "resetEndMs": 5840,
+            "stemPath": "M32 57 C31 43 32 29 32 8",
+            "reducedMotion": "all eight wheat grains visible and static; capture drawings remain static"
+          },
+          "wait": {
+            "cycleMs": 2000,
+            "keyTimesMs": [
+              0,
+              260,
+              520,
+              780,
+              1040,
+              1500,
+              1860,
+              2000
+            ],
+            "phases": [
+              "grow pair 1, pair 2, pair 3, tip at 260 ms each",
+              "hold 1040-1500",
+              "clear tip, pair 3, pair 2, pair 1 at 90 ms each from 1500",
+              "rest 1860-2000"
+            ],
+            "sizesPx": [
+              64,
+              20,
+              16
+            ],
+            "minStrokePx": 1.2,
+            "reducedFrame": "complete pared-down wheat",
+            "sampleTimesMs": [
+              0,
+              130,
+              260,
+              520,
+              780,
+              1040,
+              1500,
+              1545,
+              1635,
+              1725,
+              1860,
+              1999,
+              2000
+            ],
+            "selectors": {
+              "16": "[data-testid='wait-compact-16']",
+              "20": "[data-testid='wait-compact-20']",
+              "64": "[data-testid='wait-compact-64']"
+            }
+          }
+        },
+        "auditVariant": "wait-compact",
+        "seekNote": "frames are captured with window.designReview.seek(t, 0) (generic Animation.currentTime fallback on Due Good/Argus); seed 0 makes t equal the cycle time on Wilted and Pantry, where the audit seed 42 would add 546 ms / 42 ms."
+      },
+      "themeNote": "Page has a single (dark) surface; light is not exported."
+    }
+  ]
+}
