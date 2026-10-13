@@ -6,6 +6,7 @@ synthetic: A (mic), B and C (sys).
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 
 import scarecrow.native_runtime.live_speakers as live_speakers
 from scarecrow.annotations import active_annotations, project_annotations
+from scarecrow.capture_executor import RuntimeCommandError
 from scarecrow.capture_executor.primitives import (
     ANNOTATION_TAGS,
     _annotation_snapshot_item,
@@ -22,6 +24,7 @@ from scarecrow.diarizer import parse_speakers_note
 from scarecrow.diarizer.speakers_note import speakers_note_homes
 from scarecrow.live_speaker_labels import (
     append_op,
+    append_ops,
     current_source_entries,
     read_ops,
     speaker_entries,
@@ -32,6 +35,7 @@ from scarecrow.runtime_protocol import (
     CommandName,
     EventName,
     RuntimeCommand,
+    RuntimeErrorCode,
     RuntimeState,
 )
 from tests.native_pipeline_harness import native_pipeline
@@ -257,6 +261,51 @@ def test_twelve_names_are_accepted_and_duplicates_dedupe_before_counting(
     t = _Session(tmp_path / "dup")
     assert "warnings" not in t.speaker(_names(12) + ",p0,P11", "n1").payload
     assert len(t.rosters()[0]["members"]) == 12
+
+
+def test_roster_rejects_client_split_but_allows_detector_split_and_rejoin(
+    tmp_path,
+) -> None:
+    def add_words(session_dir: Path) -> str:
+        path = session_dir / "transcript.jsonl"
+        lines = [json.loads(line) for line in path.read_text().splitlines()]
+        entries = current_source_entries(session_dir)
+        entry_id = entries[0].entry_id
+        lines[0]["words"] = [[0.0, 0.4, "First"], [0.4, 0.8, "second"]]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        return entry_id
+
+    roster_session = _Session(tmp_path / "roster")
+    entry_id = add_words(roster_session.dir)
+    assert roster_session.speaker(NOTE, "n1").ok
+    journal = roster_session.dir / "speaker_ops.jsonl"
+    before = journal.read_bytes()
+    with pytest.raises(RuntimeCommandError) as caught:
+        handle_live_speaker_op(
+            roster_session.coordinator,
+            {"op": "split", "entry_id": entry_id, "at_words": [1]},
+        )
+    assert caught.value.code is RuntimeErrorCode.INVALID_COMMAND
+    assert journal.read_bytes() == before
+
+    append_ops(
+        roster_session.dir,
+        [{"op": "split", "entry_id": entry_id, "at_words": [1]}],
+        entries=speaker_entries(current_source_entries(roster_session.dir)),
+    )
+    assert roster_session.snapshot()["splits"] == {entry_id: [1]}
+    rejoined = handle_live_speaker_op(
+        roster_session.coordinator, {"op": "unsplit", "entry_id": entry_id}
+    )
+    assert rejoined["splits"] == {}
+
+    open_session = _Session(tmp_path / "open")
+    open_entry = add_words(open_session.dir)
+    opened = handle_live_speaker_op(
+        open_session.coordinator,
+        {"op": "split", "entry_id": open_entry, "at_words": [1]},
+    )
+    assert opened["splits"] == {open_entry: [1]}
 
 
 def test_over_limit_update_returns_to_open_set_and_undo_restores(tmp_path) -> None:

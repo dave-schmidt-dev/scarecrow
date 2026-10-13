@@ -265,3 +265,68 @@ def test_roster_child_pick_is_not_published_as_parent_override(tmp_path):
     assert retained_parent.text == "synthetic ambiguous"
     assert retained_parent.source == "sys" and retained_parent.elapsed == 1.2
     assert transcript_path.read_bytes() == transcript_before
+
+
+def test_roster_publication_keeps_placeholder_out_of_final_names(tmp_path):
+    from scarecrow.live_speaker_labels import append_ops
+    from scarecrow.live_speaker_roster import placeholder_id, roster_op_from_names
+    from scarecrow.recording_document_projection import project_recording_document
+    from scarecrow.recording_voice_assignments import publish_live_speakers
+
+    store, session, events = seed(tmp_path)
+    events[0]["source"] = "mic"
+    events[1]["speaker"] = "Final diarization name"
+    transcript_path = session / "transcript.jsonl"
+    transcript_path.write_text("".join(json.dumps(event) + "\n" for event in events))
+    doc = store.load_document("recording")
+    human_entry, placeholder_entry = doc.entries[:2]
+    assign(
+        store,
+        entry_id=human_entry.entry_id,
+        source="mic",
+        name="Human decision",
+        confirm_whole_entry=True,
+    )
+    transcript_before = transcript_path.read_bytes()
+
+    append_ops(
+        session,
+        [
+            roster_op_from_names([("Avery", "mic"), ("Blake", "sys")], []),
+            {
+                "op": "detect",
+                "entry_id": placeholder_entry.entry_id,
+                "speaker_id": placeholder_id("sys", 3),
+                "cluster": "cluster:sys:3",
+                "confidence": 0.8,
+            },
+            {
+                "op": "detect",
+                "entry_id": doc.entries[2].entry_id,
+                "speaker_id": placeholder_id("sys", 4),
+                "cluster": "cluster:sys:4",
+                "confidence": 0.8,
+            },
+            {
+                "op": "bind",
+                "source": "sys",
+                "cluster": "cluster:sys:4",
+                "member": "ls:2",
+                "by": "auto",
+            },
+        ],
+    )
+    publish_live_speakers(store, "recording", session_dir=session)
+
+    published = store.load_document("recording")
+    projection = project_recording_document(published)
+    names = {entry["entry_id"]: entry["speaker"] for entry in projection["entries"]}
+    assert names[placeholder_entry.entry_id] == "Final diarization name"
+    assert placeholder_entry.entry_id not in published.roster_names["entries"]
+    assert set(published.roster_names["members"]) == {"Avery", "Blake"}
+    assert names[human_entry.entry_id] == "Human decision"
+    assert published.entry_voice_overrides[human_entry.entry_id]["name"] == (
+        "Human decision"
+    )
+    assert placeholder_entry.entry_id not in published.entry_voice_overrides
+    assert transcript_path.read_bytes() == transcript_before

@@ -2,7 +2,10 @@
 
 import json
 
-from scarecrow.live_summary_context import strip_leading_speaker_prefix
+from scarecrow.live_summary_context import (
+    context_rebase_prompt,
+    strip_leading_speaker_prefix,
+)
 from scarecrow.live_summary_requests import parse_output
 from scarecrow.live_summary_sections import _replace_placeholders
 
@@ -58,6 +61,50 @@ def test_possessive_keeps_the_apostrophe_after_the_marker():
     text = _canonicalize(item, AVERY)
     assert text == "[S:a]'s plan slipped."
     assert _render(text, AVERY) == "Avery's plan slipped."
+
+
+def test_possessive_marker_is_idempotent_and_survives_rename():
+    for apostrophe in ("'", "\u2019"):
+        item = f"[S:a] Avery{apostrophe}s plan slipped."
+        canonical = f"[S:a]{apostrophe}s plan slipped."
+        once = _canonicalize(item, AVERY)
+        twice = _canonicalize(once, AVERY)
+        renamed = _canonicalize(twice, {"a": "Blake"})
+
+        assert once == canonical
+        assert twice == canonical
+        assert renamed == canonical
+        assert _render(renamed, {"a": "Blake"}) == f"Blake{apostrophe}s plan slipped."
+
+
+def test_possessive_marker_is_preserved_in_context_rebase_admission():
+    for apostrophe in ("'", "\u2019"):
+        canonical = _canonicalize(f"[S:a] Avery{apostrophe}s plan slipped.", AVERY)
+        body, speaker_ids = strip_leading_speaker_prefix(canonical)
+        item = {"id": "item-1", "section": "key_points", "text": canonical}
+        job = {
+            "chunks": [{"items": [item]}],
+            "covered_items": [item],
+            "speaker_names": AVERY,
+            "context_data": [],
+            "tail": [],
+            "speaker_changes": [],
+            "overview_existing_ids": [],
+        }
+
+        prompt, target_state = context_rebase_prompt(job, 0)
+
+        assert speaker_ids == ["a"]
+        assert body == f"{apostrophe}s plan slipped."
+        assert prompt is not None
+        assert target_state["key_points"] == [
+            {
+                "id": "item-1",
+                "text": body,
+                "t": None,
+                "speaker_ids": ["a"],
+            }
+        ]
 
 
 def test_a_different_speakers_name_is_left_alone():

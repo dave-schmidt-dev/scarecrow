@@ -10,8 +10,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - With Participants entered, live speaker detection no longer folds one voice into another: each person's lines stay with their own speaker instead of being absorbed into someone else's, and a line that sounds like nobody is no longer attached to the previous speaker.
 - The live summary now says in plain words when earlier notes could not be updated for new context or speaker names, when it stopped because the model rejected its output format (recording continues), and when notes and tasks can't be folded in for the rest of the recording.
 - Live summary items no longer repeat the displayed speaker name in their text or also say “the speaker” or “this speaker”.
+- Live summary speaker names stay attached to their items across refreshes, context changes and renames.
 - The selected participant's check appears beside their name on a tinted row.
 - A partial Participants list leaves unmatched voices as stable Speaker N labels instead of forcing them onto a named person.
+- For unmatched voices, live Speaker N placeholders no longer overwrite available final diarization or voice-library names; named roster attendees keep precedence.
 - Process steps float over the transcript without moving it; completed or skipped-only runs hide the panel, while a failed step leaves it dismissible. Stale Skip replies cannot replace the finished recording state or a newer Discard error.
 - Capture transcript rows keep a stable order: by elapsed time, with ties in arrival order, so a late row lands in time order; notes and dividers break blocks at their elapsed position.
 - After Stop, Capture keeps the speaker transcript visible while it resynchronizes, and notes use elapsed-time labels like speaker turns.

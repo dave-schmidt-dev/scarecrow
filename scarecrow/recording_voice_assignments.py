@@ -428,7 +428,11 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
             )
             added = 0
         removed = hide_removed_lines(corrections, transcript, view.excluded)
-        automatic = {k: n for k, (n, auto) in view.names.items() if auto}
+        automatic = {
+            entry_id: name
+            for entry_id, (name, auto) in view.names.items()
+            if auto and name in view.attendees
+        }
         named = view.attendees and set_roster_names(corrections, doc, automatic)
         if not (added or removed or named):
             return None

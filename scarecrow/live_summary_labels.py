@@ -32,6 +32,7 @@ _UNSUPPORTED_SPEAKER_LABEL = re.compile(
 _REDUNDANT_SPEAKER_WORDS = re.compile(
     r"^(?:the|this) speaker(?!\s+(?:of|who|that|whose)\b)(?:\s+|$)", re.IGNORECASE
 )
+_CANONICAL_POSSESSIVE_SUFFIX = re.compile(r"^['\u2019]s\b")
 
 
 def _leading_display_label(text: str, speaker_names) -> tuple[str, str] | None:
@@ -137,6 +138,9 @@ def _canonicalize_pass_a_text(
         body = _REDUNDANT_SPEAKER_WORDS.sub("", body).strip()
         if not body:
             return ""
+        # Keep an already-canonical possessive marker stable across passes.
+        if len(leading_ids) == 1 and _CANONICAL_POSSESSIVE_SUFFIX.match(body):
+            return f"{prefix}{body}"
         if len(leading_ids) == 1:
             rest = _strip_repeated_display_name(body, leading_ids[0], speaker_names)
             if rest is not None:

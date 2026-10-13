@@ -27,12 +27,17 @@ OVERVIEW_REWRITE_CHARS = 960
 _LEADING_SPEAKER_PREFIX = re.compile(
     r"^(?P<markers>(?:\[S:[^\]]+\](?:,\s*)?)+)(?::\s*|\s+|$)"
 )
+_LEADING_POSSESSIVE_SPEAKER_PREFIX = re.compile(
+    r"^(?P<markers>\[S:[^\]]+\])(?=['\u2019]s\b)"
+)
 
 
 def strip_leading_speaker_prefix(text: str) -> tuple[str, list[str]]:
     """Separate canonical leading speaker markers from stored text."""
     candidate = text.lstrip()
     match = _LEADING_SPEAKER_PREFIX.match(candidate)
+    if match is None:
+        match = _LEADING_POSSESSIVE_SPEAKER_PREFIX.match(candidate)
     if match is None:
         return text, []
     return candidate[match.end() :], _PLACEHOLDER.findall(match.group("markers"))

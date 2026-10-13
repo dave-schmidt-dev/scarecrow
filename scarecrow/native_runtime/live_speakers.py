@@ -171,6 +171,10 @@ def handle_live_speaker_op(
             name = _new_speaker_name(operation, create_new)
             if op_type != "snapshot":
                 written = None
+                if operation.get("op") == "split" and current_members(
+                    read_ops(session_path)[0]
+                ):
+                    raise ValueError("split is not allowed while a roster is active")
                 if op_type == "assign" and not create_new:  # roster-mode pick
                     written = roster_pick(
                         coordinator, session_path, operation, spoken, transaction
