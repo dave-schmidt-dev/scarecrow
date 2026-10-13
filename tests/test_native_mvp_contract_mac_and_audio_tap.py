@@ -289,8 +289,11 @@ def test_mac_transcript_preserves_time_and_original_entries_in_speaker_blocks() 
     # The runtime refuses speaker edits while processing; the rows say so instead.
     assert ".disabled(model.speakerEditsUnavailableReason != nil)" in transcript
     assert "speakerEditsLockedView" in transcript
+    assert "Self.captureTimelineItems(" in transcript
+    assert "turns: turns, annotations: model.savedAnnotations," in transcript
+    assert "entries: model.captureLiveMirror?.orderedEntries ?? []" in transcript
     assert (
-        "captureTimelineItems(turns: turns, annotations: model.savedAnnotations)"
+        "excluded: model.liveExcludedEntries, splits: model.liveSpeakerSplits"
         in transcript
     )
     assert "Text(ScarecrowSpeakerTurnRow.elapsedLabel(block.first.elapsed))" in mac

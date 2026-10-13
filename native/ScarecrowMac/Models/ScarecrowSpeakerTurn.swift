@@ -73,7 +73,8 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
 
     /// Pure builder projecting live mirror entries into speaker turns.
     ///
-    /// Preserves mirror order; excludes deleted and non-transcript entries. Explicit non-empty
+    /// Orders expanded rows by elapsed time, then parent arrival and segment index; excludes
+    /// deleted and non-transcript entries. Explicit non-empty
     /// speaker fields take precedence; otherwise a line is named for its audio source ("Mic
     /// speaker", "System speaker"; see `defaultName(forSource:)`), customizable via the optional
     /// `speakers` map.
@@ -110,32 +111,44 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
             return (nil, defaultName(forSource: sourceKey), false)
         }
 
-        for entry in entries {
-            if entry.isDeleted { continue }
+        for row in orderedRows(from: entries, splits: splits, excluded: excluded) {
+            let entry = row.entry
             if let entryType = entry.entryType, entryType != "transcript" { continue }
-            if excluded.contains(entry.entryID) { continue }
+            let resolved = resolveSpeaker(
+                journalEntryID: row.id,
+                rawSpeaker: entry.speaker?.trimmingCharacters(in: .whitespacesAndNewlines),
+                sourceKey: entry.source ?? "")
+            turns.append(ScarecrowSpeakerTurn(
+                id: row.id, elapsed: row.elapsed, source: entry.source, text: row.text,
+                speakerID: resolved.id, speakerName: resolved.name, isHumanLabel: resolved.isHuman,
+                parentEntryID: row.parentEntryID,
+                colorIndex: resolved.id.flatMap { colorIndexes[$0] }))
+        }
 
-            let sourceKey = entry.source ?? ""
-            let rawSpeaker = entry.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return turns
+    }
 
-            guard let boundaries = splitBoundaries(for: entry, splits: splits) else {
-                let resolved = resolveSpeaker(
-                    journalEntryID: entry.entryID, rawSpeaker: rawSpeaker, sourceKey: sourceKey)
-                turns.append(
-                    ScarecrowSpeakerTurn(
-                        id: entry.entryID,
-                        elapsed: entry.elapsed,
-                        source: entry.source,
-                        text: entry.text ?? "",
-                        speakerID: resolved.id,
-                        speakerName: resolved.name,
-                        isHumanLabel: resolved.isHuman,
-                        colorIndex: resolved.id.flatMap { colorIndexes[$0] }
-                    )
-                )
+    fileprivate struct OrderedRow {
+        let entry: ScarecrowLiveEntry
+        let id: String
+        let elapsed: Double?
+        let text: String
+        let parentEntryID: String?
+    }
+
+    /// Shared expansion/order for rendering and divider boundaries. Enumerated offsets retain
+    /// parent arrival and segment order on ties, without relying on the sorting algorithm.
+    fileprivate static func orderedRows(
+        from entries: [ScarecrowLiveEntry], splits: [String: [Int]], excluded: Set<String>
+    ) -> [OrderedRow] {
+        var rows: [OrderedRow] = []
+        for entry in entries where !entry.isDeleted && !excluded.contains(entry.entryID) {
+            guard (entry.entryType == nil || entry.entryType == "transcript"),
+                  let boundaries = splitBoundaries(for: entry, splits: splits) else {
+                rows.append(OrderedRow(entry: entry, id: entry.entryID, elapsed: entry.elapsed,
+                                       text: entry.text ?? "", parentEntryID: nil))
                 continue
             }
-
             let words = entry.words ?? []
             var start = 0
             for (offset, end) in (boundaries + [words.count]).enumerated() {
@@ -143,25 +156,18 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
                 let id = "\(entry.entryID)~\(offset + 1)"
                 defer { start = end }
                 if excluded.contains(id) { continue }
-                let resolved = resolveSpeaker(
-                    journalEntryID: id, rawSpeaker: rawSpeaker, sourceKey: sourceKey)
-                turns.append(
-                    ScarecrowSpeakerTurn(
-                        id: id,
-                        elapsed: entry.elapsed.map { $0 + (segment.first?.start ?? 0) },
-                        source: entry.source,
-                        text: segment.map(\.text).joined(separator: " "),
-                        speakerID: resolved.id,
-                        speakerName: resolved.name,
-                        isHumanLabel: resolved.isHuman,
-                        parentEntryID: entry.entryID,
-                        colorIndex: resolved.id.flatMap { colorIndexes[$0] }
-                    )
-                )
+                rows.append(OrderedRow(
+                    entry: entry, id: id,
+                    elapsed: entry.elapsed.map { $0 + (segment.first?.start ?? 0) },
+                    text: segment.map(\.text).joined(separator: " "), parentEntryID: entry.entryID))
             }
         }
-
-        return turns
+        return rows.enumerated().sorted { first, second in
+            let firstTime = first.element.elapsed.flatMap { $0.isFinite ? $0 : nil } ?? 0
+            let secondTime = second.element.elapsed.flatMap { $0.isFinite ? $0 : nil } ?? 0
+            if firstTime != secondTime { return firstTime < secondTime }
+            return first.offset < second.offset
+        }.map(\.element)
     }
 
     /// The name a line shows before the runtime names its speaker, matching the runtime's source
@@ -211,15 +217,15 @@ public struct ScarecrowSpeakerBlock: Identifiable, Equatable, Sendable {
 
     /// An intervening divider or annotation ends a run even if it has no rendered turn.
     public static func breaksBefore(
-        in entries: [ScarecrowLiveEntry], excluded: Set<String> = []
+        in entries: [ScarecrowLiveEntry], excluded: Set<String> = [], splits: [String: [Int]] = [:]
     ) -> Set<String> {
         var result = Set<String>()
         var interrupted = false
-        for entry in entries where !entry.isDeleted && !excluded.contains(entry.entryID) {
-            if let type = entry.entryType, type != "transcript" {
+        for row in ScarecrowSpeakerTurn.orderedRows(from: entries, splits: splits, excluded: excluded) {
+            if let type = row.entry.entryType, type != "transcript" {
                 interrupted = true
             } else {
-                if interrupted { result.insert(entry.entryID) }
+                if interrupted { result.insert(row.id) }
                 interrupted = false
             }
         }

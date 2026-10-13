@@ -33,7 +33,10 @@ extension ScarecrowMacContentView {
                         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                             if let turns = model.captureSpeakerTurns {
                                 LazyVStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                                    ForEach(captureTimelineItems(turns: turns, annotations: model.savedAnnotations)) { item in
+                                    ForEach(Self.captureTimelineItems(
+                                        turns: turns, annotations: model.savedAnnotations,
+                                        entries: model.captureLiveMirror?.orderedEntries ?? [],
+                                        excluded: model.liveExcludedEntries, splits: model.liveSpeakerSplits)) { item in
                                         switch item {
                                         case .block(let block):
                                             ScarecrowSpeakerBlockRow(
@@ -226,7 +229,7 @@ extension ScarecrowMacContentView {
         .accessibilityIdentifier("scarecrow.mac.liveTranscript.emptyState")
     }
 
-    private enum CaptureTimelineItem: Identifiable {
+    enum CaptureTimelineItem: Identifiable {
         case block(ScarecrowSpeakerBlock)
         case annotation(ScarecrowMacSavedAnnotation)
 
@@ -238,9 +241,12 @@ extension ScarecrowMacContentView {
         }
     }
 
-    private func captureTimelineItems(
+    static func captureTimelineItems(
         turns: [ScarecrowSpeakerTurn],
-        annotations: [ScarecrowMacSavedAnnotation]
+        annotations: [ScarecrowMacSavedAnnotation],
+        entries: [ScarecrowLiveEntry] = [],
+        excluded: Set<String> = [],
+        splits: [String: [Int]] = [:]
     ) -> [CaptureTimelineItem] {
         let sortedAnnotations = annotations.enumerated().sorted { first, second in
             if first.element.elapsed != second.element.elapsed {
@@ -254,7 +260,7 @@ extension ScarecrowMacContentView {
         var annIndex = 0
 
         let breaks = ScarecrowSpeakerBlock.breaksBefore(
-            in: model.captureLiveMirror?.orderedEntries ?? [], excluded: model.liveExcludedEntries)
+            in: entries, excluded: excluded, splits: splits)
         for turn in turns {
             let turnElapsed = turn.elapsed ?? 0
             while annIndex < sortedAnnotations.count && sortedAnnotations[annIndex].elapsed < turnElapsed {
