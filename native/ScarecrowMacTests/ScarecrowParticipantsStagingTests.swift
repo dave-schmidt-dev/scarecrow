@@ -152,6 +152,35 @@ final class ScarecrowParticipantsStagingTests: XCTestCase {
         XCTAssertEqual(speakerCommands(bridge).count, 1)
     }
 
+    func testAConfirmedLiveSaveSupersedesTheStagedList() async {
+        let bridge = FakeBridge()
+        let model = idleModel(bridge)
+        bridge.commandErrors["speaker"] = ScarecrowBridgeClientError.commandFailed("recorder said no")
+        model.stageParticipants(roster)
+        report(.recording, on: bridge)
+        await waitUntil { model.annotationNoticeIsError && !model.isAnnotationMutationInFlight }
+        XCTAssertEqual(model.stagedParticipants, roster)
+
+        // The owner saves the list from the rows editor: a create, since no note exists yet.
+        bridge.commandErrors["speaker"] = nil
+        let saved = #"sys:"Ada Quill""#
+        XCTAssertTrue(model.createAnnotation(.speakers, text: saved))
+        await waitUntil { model.stagedParticipants == nil && !model.isAnnotationMutationInFlight }
+        XCTAssertNil(model.stagedParticipants, "The editor next opens on the saved note, not the stale list")
+        try? await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(speakerCommands(bridge).count, 2, "The stale list is not sent over the saved one")
+
+        // An update of the Participants note supersedes a staged list the same way.
+        guard let note = model.savedAnnotations.last else { return XCTFail("The saved note is listed") }
+        model.stagedParticipants = roster
+        model.updateAnnotation(note, text: #"sys:"Ada Quill","Bo Reyes""#)
+        await waitUntil { model.stagedParticipants == nil && !model.isAnnotationMutationInFlight }
+        XCTAssertNil(model.stagedParticipants)
+        let update = bridge.commands.last { $0.name == "annotation_update" }
+        XCTAssertEqual(update?.payload["annotation_id"], note.id.uuidString)
+        XCTAssertTrue(model.speakersMutationAwaitingReply, "The reply re-evaluates the Participants warnings")
+    }
+
     func testStagedListSurvivesIdleButNotAnEndedSession() {
         let bridge = FakeBridge()
         let model = idleModel(bridge)
@@ -332,7 +361,7 @@ final class ScarecrowParticipantsStagingTests: XCTestCase {
     func testParticipantsCopyReplacesSpeakersEverywhereOwnerFacing() {
         let category = ScarecrowMacAnnotationCategory.speakers
         XCTAssertEqual(category.title, "Participants")
-        XCTAssertEqual(category.prompt, "Add participants…")
+        XCTAssertEqual(category.prompt, "Name", "Each row's name field")
         XCTAssertEqual(category.savedLabel, "Participants set this session")
         XCTAssertEqual(category.purpose,
                        "Who is in this meeting and on which side, so the transcript is attributed to them by name.")

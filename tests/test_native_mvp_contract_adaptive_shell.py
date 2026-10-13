@@ -285,8 +285,8 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     ):
         assert required in editor
     for command in (
-        "model.createAnnotation(category, text: annotationDraft)",
-        "model.updateAnnotation(target, text: annotationDraft)",
+        "model.createAnnotation(category, text: text)",
+        "model.updateAnnotation(target, text: text)",
         "model.deleteAnnotation(annotation)",
     ):
         assert command in editor
@@ -295,7 +295,8 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     # single-valued (no New), the name shows in the Capture header, and the
     # empty app picker is replaced by an honest notice.
     assert ".onSubmit {" in editor
-    assert "if selected != nil, category != .name {" in editor
+    # Participants are single-valued too (2026-10-12): Save edits the session's list.
+    assert "if selected != nil, category != .name, category != .speakers {" in editor
     assert editor.count("annotationPane.close()") >= 2
     native = ROOT / "native/ScarecrowMac"
     layout = (native / "Views/ScarecrowMacContentView+Layout.swift").read_text()
@@ -315,16 +316,16 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
         in transcript_vm
     )
 
-    # The speakers syntax remains instructional only. An empty draft is never
-    # seeded with the example and therefore cannot appear as a saved item.
+    # Participants are edited as rows (a name and a side each), so no note-syntax
+    # example is shown or can be seeded into a draft and saved.
     speakers = mac[
         mac.index("public enum ScarecrowMacAnnotationCategory") : mac.index(
             "public struct ScarecrowMacAnnotationPaneState"
         )
     ]
-    assert 'return "Example: mic:Dave sys:Mike,Justin' in speakers
-    assert 'return "Add participants…"' in speakers
-    assert speakers.count("mic:Dave sys:Mike,Justin") == 1
+    assert "formatHint" not in mac
+    assert "mic:Dave" not in mac
+    assert 'case .speakers: return "Name"' in speakers
 
     recovery = content_view[
         content_view.index("var recorderRecovery") : content_view.index(

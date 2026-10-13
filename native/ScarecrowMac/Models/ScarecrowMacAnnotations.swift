@@ -205,21 +205,12 @@ public enum ScarecrowMacAnnotationCategory: String, CaseIterable, Identifiable, 
             return "The name this recording is filed under."
         }
     }
-    /// Concrete syntax, where the field has any. Nil means plain prose.
-    public var formatHint: String? {
-        switch self {
-        case .speakers:
-            return "Example: mic:Dave sys:Mike,Justin  —  bare names are treated as mic. Quote a name to keep its spaces: sys:\"Dr. Smith\""
-        case .context, .task, .notes, .name:
-            return nil
-        }
-    }
-    /// Placeholder shown while the editor is empty.
+    /// Placeholder shown while the editor (for Participants, each row's name) is empty.
     public var prompt: String {
         switch self {
         case .context: return "Add background for the summary…"
         case .task: return "Add an action item…"
-        case .speakers: return "Add participants…"
+        case .speakers: return "Name"
         case .notes: return "Note…"
         case .name: return "Session name (optional)"
         }

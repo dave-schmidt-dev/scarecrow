@@ -66,6 +66,8 @@ public struct ScarecrowMacContentView: View {
     @State var annotationPane = ScarecrowMacAnnotationPaneState()
     @State var selectedAnnotationID: UUID?
     @State var annotationDraft = ""
+    /// The Participants draft; the other categories draft in `annotationDraft`.
+    @State var participantRows = ScarecrowParticipantRows()
     @State var draftCategory: ScarecrowMacAnnotationCategory?
     @State var confirmsAnnotationDelete = false
     @State var showsInactiveAnnotationAlert = false

@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Mac 0.5.4: Participants are entered one person per row, each with a name and a Mic or System side, instead of typed `mic:`/`sys:` text. Return moves to the next row (adding one, up to 12) instead of saving and closing; names with spaces need no quotes. Reopening during a recording shows the list already saved, and saving edits that list rather than replacing it with only the newest names.
 - Mac 0.5.4: Naming a live speaker no longer pulls other voices under that name. A line that only carried a default or carried-over speaker now moves to a newly detected voice, so a second or third person gets their own row instead of joining the first named speaker. Lines the detector placed on a named speaker stay put.
 - Mac 0.5.4: Naming a line from its speaker menu ("Name this voice") names that line's voice in one step, and the name follows the voice when it is later confirmed. Unnamed voices are numbered from Speaker 1, and lines not yet assigned to a voice show "Mic speaker" or "System speaker".
 - Mac 0.5.4: The live summary no longer crashes its model when speaker names change. The overview rewrite asked for a longer result than the model's output rules allow, which crashed the model and stopped the live summary for the rest of the recording; the rewrite is now shorter, and output rules the model cannot load are refused before generation with a logged reason instead of a crash.

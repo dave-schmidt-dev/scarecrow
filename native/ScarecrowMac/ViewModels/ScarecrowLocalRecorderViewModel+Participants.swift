@@ -44,6 +44,12 @@ extension ScarecrowLocalRecorderViewModel {
         participantsFlushFailed = false
     }
 
+    /// A Participants note the recorder confirmed supersedes the list staged before Record: the
+    /// editor stops prefilling that list, and a send still waiting cannot replace the newer note.
+    func participantsNoteConfirmed() {
+        stagedParticipants = nil
+    }
+
     /// Sends the staged Participants once, as soon as the recorder is recording and has finished
     /// starting. A busy recorder gets one resend; any other failure keeps the text staged so the
     /// owner can Save it again from the pane, and nothing is retried on its own.

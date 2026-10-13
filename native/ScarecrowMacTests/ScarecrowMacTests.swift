@@ -3102,13 +3102,13 @@ final class ScarecrowCaptureSidebarCollapseTests: XCTestCase {
             .stacked)
     }
 
-    func testEmptySpeakersDraftKeepsTheSyntaxExampleOutOfSavedAnnotations() {
-        XCTAssertEqual(
-            ScarecrowMacAnnotationCategory.speakers.formatHint,
-            "Example: mic:Dave sys:Mike,Justin  —  bare names are treated as mic. Quote a name to keep its spaces: sys:\"Dr. Smith\"")
-        XCTAssertEqual(
-            ScarecrowMacAnnotationCategory.speakers.prompt,
-            "Add participants…")
+    func testParticipantsShowNoNoteSyntaxToTheOwner() {
+        // Rows replace the old `mic:… sys:…` example: the owner sees names and a side choice.
+        let speakers = ScarecrowMacAnnotationCategory.speakers
+        XCTAssertEqual(speakers.prompt, "Name")
+        for copy in [speakers.prompt, speakers.purpose, ScarecrowParticipantRow.sidesHelp] {
+            XCTAssertFalse(copy.contains("mic:") || copy.contains("sys:"), copy)
+        }
     }
 
     func testCaptureControlsUseOnlyAvailableWidth() {

@@ -8,8 +8,6 @@ final class ScarecrowAnnotationEditorTests: XCTestCase {
     func testContextAndTaskHintsContainNoExampleMeetingOrPerson() {
         XCTAssertEqual(ScarecrowMacAnnotationCategory.context.prompt, "Add background for the summary…")
         XCTAssertEqual(ScarecrowMacAnnotationCategory.task.prompt, "Add an action item…")
-        XCTAssertNil(ScarecrowMacAnnotationCategory.context.formatHint)
-        XCTAssertNil(ScarecrowMacAnnotationCategory.task.formatHint)
     }
 
     func testReturnShiftReturnCompositionAndEmptyDraft() {
