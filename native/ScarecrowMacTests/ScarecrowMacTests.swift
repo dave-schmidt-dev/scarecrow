@@ -2514,18 +2514,18 @@ final class ScarecrowMacTests: XCTestCase {
     func testSharedDestinationMetadataDescribesAllCrossPlatformSurfaces() {
         XCTAssertEqual(
             ScarecrowDesign.Destination.allCases.map(\.title),
-            ["Capture", "Recordings", "Inputs", "Connections", "Settings"])
+            ["Capture", "Recordings", "Settings"])
         XCTAssertEqual(
             ScarecrowDesign.Destination.allCases.map(\.navigationIdentifier),
-            ["scarecrow.nav.capture", "scarecrow.nav.recordings", "scarecrow.nav.inputs", "scarecrow.nav.connections", "scarecrow.nav.settings"])
+            ["scarecrow.nav.capture", "scarecrow.nav.recordings", "scarecrow.nav.settings"])
         XCTAssertEqual(
             ScarecrowDesign.Destination.allCases.map(\.pageIdentifier),
-            ["scarecrow.page.capture", "scarecrow.page.recordings", "scarecrow.page.inputs", "scarecrow.page.connections", "scarecrow.page.settings"])
+            ["scarecrow.page.capture", "scarecrow.page.recordings", "scarecrow.page.settings"])
         XCTAssertTrue(ScarecrowDesign.Destination.allCases.allSatisfy { !$0.symbolName.isEmpty })
     }
 
-    func testMacShellDestinationsExcludeInputsAndConnections() {
-        let destinations = ScarecrowDesign.Destination.allCases.filter { $0 != .inputs && $0 != .connections }
+    func testMacShellUsesAllSharedDestinations() {
+        let destinations = ScarecrowMacContentView.availableDestinations
         XCTAssertEqual(destinations.map(\.title), ["Capture", "Recordings", "Settings"])
     }
 

@@ -23,7 +23,7 @@ public struct ScarecrowMacContentView: View {
         destination == .capture ? .captureNavigation : .otherNavigation(destination)
     }
 
-    static let availableDestinations = ScarecrowDesign.Destination.allCases.filter { $0 != .inputs && $0 != .connections }
+    static let availableDestinations = ScarecrowDesign.Destination.allCases
     /// Exposed for contract tests so both native shells keep one Settings order.
     public static let settingsCards = ScarecrowDesign.settingsCards
     public static let settingsContentMaxWidth: CGFloat = 660
@@ -226,8 +226,6 @@ public struct ScarecrowMacContentView: View {
                         switch selection ?? .capture {
                         case .capture: captureDestination
                         case .recordings: recordingsScreen
-                        case .inputs: settingsScreen
-                        case .connections: settingsScreen
                         case .settings: settingsScreen
                         }
                     }

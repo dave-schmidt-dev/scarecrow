@@ -15,8 +15,10 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     ios = IOS_APP.read_text()
     mac = mac_source()
 
-    for destination in ("capture", "recordings", "inputs", "connections", "settings"):
+    for destination in ("capture", "recordings", "settings"):
         assert f"case {destination}" in design
+    for removed in ("inputs", "connections"):
+        assert f"case {removed}" not in design
     assert (
         'public var navigationIdentifier: String { "scarecrow.nav.\\(rawValue)" }'
         in design
@@ -146,7 +148,12 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "destination.pageIdentifier" in mac
     assert "case .recordings: recordingsScreen" in mac
     assert "case .recordings: destinationScreen" not in mac
-    assert "allCases.filter { $0 != .inputs && $0 != .connections }" in mac
+    assert (
+        "static let availableDestinations = ScarecrowDesign.Destination.allCases\n"
+        in mac
+    )
+    assert ".inputs" not in mac
+    assert ".connections" not in mac
     assert "private var connectionsScreen" not in mac
     assert "private var inputsScreen" not in mac
     assert "private var header" not in mac
