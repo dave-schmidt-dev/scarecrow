@@ -92,4 +92,136 @@ extension ScarecrowLocalRecorderViewModel {
         if replacesVerdicts || overLimit { participantsOverLimit = overLimit }
         if replacesVerdicts || unavailable { participantsRosterUnavailable = unavailable }
     }
+
+    /// Adds a person through the live Participants note and waits for the roster acknowledgement.
+    func addParticipant(
+        name: String, source: String?, rosterTimeout: Duration = .seconds(10)
+    ) async throws -> String {
+        let value = ScarecrowParticipantRows.canonicalName(name)
+        guard !value.isEmpty else {
+            throw ScarecrowBridgeClientError.commandFailed("Enter a participant name.", code: "invalid_name")
+        }
+        guard canAnnotate, let session = annotationSessionID, !session.isEmpty,
+              let initialSnapshot = liveSpeakers,
+              initialSnapshot.sessionID == nil || initialSnapshot.sessionID == session,
+              initialSnapshot.isRosterActive else {
+            throw ScarecrowBridgeClientError.commandFailed(
+                Self.participantsRosterUnavailableCopy, code: "roster_unavailable")
+        }
+        if let duplicate = initialSnapshot.roster.first(where: {
+            ScarecrowParticipantRows.identity($0.name) == ScarecrowParticipantRows.identity(value)
+        }) {
+            return duplicate.id
+        }
+        guard initialSnapshot.roster.count < ScarecrowParticipantRows.maximumRows else {
+            throw ScarecrowBridgeClientError.commandFailed(
+                Self.participantsOverLimitCopy, code: "participants_over_limit")
+        }
+
+        let epoch = annotationEpoch
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: rosterTimeout)
+        func requireCurrentSession() throws {
+            guard annotationEpoch == epoch, annotationSessionID == session, canAnnotate else {
+                throw ScarecrowBridgeClientError.commandFailed(
+                    "The recording changed before the participant was added.", code: "invalid_state")
+            }
+        }
+
+        let selected = ScarecrowParticipantRows.latestSaved(in: savedAnnotations)
+        let target = ScarecrowParticipantRows.editTarget(
+            selected: selected, saved: savedAnnotations, canAnnotate: canAnnotate)
+        let route = ScarecrowParticipantRows.saveRoute(
+            selected: target, saved: savedAnnotations, canAnnotate: canAnnotate, canStage: false)
+        let note = target?.text ?? ""
+        var rows = ScarecrowParticipantRows(rows: ScarecrowParticipantRows.parse(note))
+        guard rows.canAddRow else {
+            throw ScarecrowBridgeClientError.commandFailed(
+                Self.participantsOverLimitCopy, code: "participants_over_limit")
+        }
+        guard let rowID = rows.addRow() else {
+            throw ScarecrowBridgeClientError.commandFailed(
+                Self.participantsOverLimitCopy, code: "participants_over_limit")
+        }
+        let side: ScarecrowParticipantRow.Side = ["sys", "system"].contains((source ?? "mic").lowercased())
+            ? .system : .mic
+        rows.setSide(side, for: rowID)
+        rows.setName(value, for: rowID)
+
+        let previousOverLimit = participantsOverLimit
+        let previousUnavailable = participantsRosterUnavailable
+        participantsOverLimit = false
+        participantsRosterUnavailable = false
+        var saveCompleted: Bool?
+        switch route {
+        case .update(let annotation):
+            guard !isAnnotationMutationInFlight else {
+                participantsOverLimit = previousOverLimit
+                participantsRosterUnavailable = previousUnavailable
+                throw ScarecrowBridgeClientError.commandFailed("A Participants save is already in progress.", code: "invalid_state")
+            }
+            updateAnnotation(annotation, text: rows.note, onSuccess: { _ in
+                saveCompleted = true
+            }, onFailure: {
+                saveCompleted = false
+            })
+        case .create:
+            let started = createAnnotation(.speakers, text: rows.note, onSuccess: { _ in
+                saveCompleted = true
+            }, onFailure: {
+                saveCompleted = false
+            })
+            guard started else {
+                participantsOverLimit = previousOverLimit
+                participantsRosterUnavailable = previousUnavailable
+                throw ScarecrowBridgeClientError.commandFailed("The Participants note could not be saved.", code: "save_failed")
+            }
+        case .stage:
+            participantsOverLimit = previousOverLimit
+            participantsRosterUnavailable = previousUnavailable
+            throw ScarecrowBridgeClientError.commandFailed(
+                "A live recording is required to add a participant.", code: "invalid_state")
+        }
+
+        while saveCompleted == nil {
+            try requireCurrentSession()
+            guard clock.now < deadline else {
+                participantsOverLimit = previousOverLimit
+                participantsRosterUnavailable = previousUnavailable
+                throw ScarecrowBridgeClientError.commandFailed(
+                    "The Participants save was not acknowledged in time.", code: "timeout")
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try requireCurrentSession()
+        guard saveCompleted == true else {
+            participantsOverLimit = previousOverLimit
+            participantsRosterUnavailable = previousUnavailable
+            throw ScarecrowBridgeClientError.commandFailed("The Participants note could not be saved.", code: "save_failed")
+        }
+
+        while true {
+            try requireCurrentSession()
+            if participantsOverLimit {
+                throw ScarecrowBridgeClientError.commandFailed(
+                    Self.participantsOverLimitCopy, code: "participants_over_limit")
+            }
+            if participantsRosterUnavailable {
+                throw ScarecrowBridgeClientError.commandFailed(
+                    Self.participantsRosterUnavailableCopy, code: "roster_unavailable")
+            }
+            if let snapshot = liveSpeakers,
+               (snapshot.sessionID == nil || snapshot.sessionID == session),
+               let member = snapshot.roster.first(where: {
+                   ScarecrowParticipantRows.identity($0.name) == ScarecrowParticipantRows.identity(value)
+               }) {
+                return member.id
+            }
+            guard clock.now < deadline else {
+                throw ScarecrowBridgeClientError.commandFailed(
+                    Self.participantsRosterUnavailableCopy, code: "roster_unavailable")
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
 }

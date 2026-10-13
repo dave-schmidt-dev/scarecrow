@@ -5,17 +5,19 @@ import ScarecrowShared
 
 /// Sends one live speaker op; throwing keeps the popover open with the error.
 public typealias ScarecrowSpeakerOpHandler = @MainActor (ScarecrowLiveSpeakerOp) async throws -> Void
+public typealias ScarecrowSpeakerAddPersonHandler = @MainActor (String, String?) async throws -> ScarecrowLiveSpeaker
 
 /// View model driving the speaker popover's rename, merge, split, and undo actions.
 ///
-/// The popover owns this as a `@StateObject`, so typed text survives the row re-rendering on
-/// every live line; source/targets remain frozen while handlers and Undo can refresh.
+/// The popover owns this as a `@StateObject`, so typed text survives row re-rendering. The turn,
+/// source and session-bound operation handlers stay frozen; Undo can refresh with each snapshot.
 @MainActor
 public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifiable {
     public let id = UUID()
     public let originalTurns: [ScarecrowSpeakerTurn]
     @Published public private(set) var turn: ScarecrowSpeakerTurn
     @Published public var nameText: String
+    @Published public var addPersonText = ""
     @Published public private(set) var otherSpeakers: [ScarecrowLiveSpeaker]
     @Published public private(set) var lastHumanOpID: String?
     @Published public private(set) var newSpeakerID: String?
@@ -23,6 +25,7 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
     @Published public private(set) var errorText: String?
     @Published public private(set) var isSending = false
     public var onOp: ScarecrowSpeakerOpHandler?
+    public var onAddPerson: ScarecrowSpeakerAddPersonHandler?
     public var onDismiss: (() -> Void)?
 
     /// The journal id, or the runtime's sticky per-source default (`ls:<source>`) before a
@@ -101,6 +104,7 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
         lastHumanOpID: String? = nil,
         newSpeakerID: String? = nil,
         onOp: ScarecrowSpeakerOpHandler? = nil,
+        onAddPerson: ScarecrowSpeakerAddPersonHandler? = nil,
         onDismiss: (() -> Void)? = nil,
         originalTurns: [ScarecrowSpeakerTurn] = []
     ) {
@@ -111,6 +115,7 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
         self.lastHumanOpID = lastHumanOpID
         self.newSpeakerID = newSpeakerID
         self.onOp = onOp
+        self.onAddPerson = onAddPerson
         self.onDismiss = onDismiss
     }
 
@@ -121,12 +126,14 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
         lastHumanOpID: String?,
         newSpeakerID: String?,
         onOp: ScarecrowSpeakerOpHandler?,
+        onAddPerson: ScarecrowSpeakerAddPersonHandler? = nil,
         onDismiss: (() -> Void)?
     ) {
         // Source and merge target identities/names are frozen for this editor lifetime.
         if self.lastHumanOpID != lastHumanOpID { self.lastHumanOpID = lastHumanOpID }
         if self.newSpeakerID != newSpeakerID { self.newSpeakerID = newSpeakerID }
-        self.onOp = onOp
+        // The first handler captures the session in which this frozen turn was presented.
+        // Replacing it across session replacement could send an old entry into the new session.
         self.onDismiss = onDismiss
     }
 
@@ -155,6 +162,35 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
         guard assignableSpeakers.contains(where: { $0.id == targetSpeakerID }) else { return }
         await perform(.assign(entryID: turn.id, speakerID: targetSpeakerID, scope: .turn))
     }
+
+    /// Adds a roster member and assigns this entry through the same Undo-aware op path as a pick.
+    public func addPerson() async {
+        let name = ScarecrowParticipantRows.canonicalName(addPersonText)
+        guard !turn.id.isEmpty, !name.isEmpty, !isRosterFull else { return }
+        let entryID = turn.id
+        let source = turn.source
+        let existing = rosterMembers.first(where: {
+            ScarecrowParticipantRows.identity($0.name) == ScarecrowParticipantRows.identity(name)
+        })
+        await perform({
+            let member: ScarecrowLiveSpeaker
+            if let existing {
+                member = existing
+            } else {
+                guard let onAddPerson else {
+                    throw ScarecrowBridgeClientError.commandFailed(
+                        "Participant editing is unavailable. Your change has not been saved.", code: "invalid_state")
+                }
+                member = try await onAddPerson(name, source)
+                if !otherSpeakers.contains(where: { $0.id == member.id }) {
+                    otherSpeakers.append(member)
+                }
+            }
+            return .assign(entryID: entryID, speakerID: member.id, scope: .turn)
+        }, onSuccess: { addPersonText = "" })
+    }
+
+    public var isRosterFull: Bool { rosterMembers.count >= ScarecrowParticipantRows.maximumRows }
 
     public func splitTurn() async {
         guard !isRosterMode else { return }
@@ -201,6 +237,13 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
 
     /// Dismisses only after the op succeeds; a failure stays open with the error inline.
     private func perform(_ op: ScarecrowLiveSpeakerOp) async {
+        await perform { op }
+    }
+
+    private func perform(
+        _ makeOp: () async throws -> ScarecrowLiveSpeakerOp,
+        onSuccess: () -> Void = {}
+    ) async {
         guard !isSending else { return }
         isSending = true
         errorText = nil
@@ -208,7 +251,9 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
         do {
             guard let onOp else { throw NSError(domain: "ScarecrowSpeakerEditor", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "Speaker editing is unavailable. Your change has not been saved."]) }
+            let op = try await makeOp()
             try await onOp(op)
+            onSuccess()
             onDismiss?()
         } catch {
             errorText = error.localizedDescription
@@ -245,8 +290,8 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
 
 /// Popover anchored to the speaker turn chip offering rename, merge, split, and undo operations.
 public struct ScarecrowSpeakerPopover: View {
-    @StateObject private var viewModel: ScarecrowSpeakerPopoverViewModel
-    @Environment(\.scarecrowTextScale) private var textScale
+    @StateObject var viewModel: ScarecrowSpeakerPopoverViewModel
+    @Environment(\.scarecrowTextScale) var textScale
     private let inputs: Inputs?
 
     /// Latest row inputs, re-applied to the retained view model on every render.
@@ -256,6 +301,7 @@ public struct ScarecrowSpeakerPopover: View {
         let lastHumanOpID: String?
         let newSpeakerID: String?
         let onOp: ScarecrowSpeakerOpHandler?
+        let onAddPerson: ScarecrowSpeakerAddPersonHandler?
         let onDismiss: (() -> Void)?
     }
 
@@ -270,6 +316,7 @@ public struct ScarecrowSpeakerPopover: View {
         lastHumanOpID: String? = nil,
         newSpeakerID: String? = nil,
         onOp: ScarecrowSpeakerOpHandler? = nil,
+        onAddPerson: ScarecrowSpeakerAddPersonHandler? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         // StateObject evaluates this once per popover lifetime; later renders go through update.
@@ -279,11 +326,12 @@ public struct ScarecrowSpeakerPopover: View {
             lastHumanOpID: lastHumanOpID,
             newSpeakerID: newSpeakerID,
             onOp: onOp,
+            onAddPerson: onAddPerson,
             onDismiss: onDismiss
         ))
         inputs = Inputs(
             turn: turn, otherSpeakers: otherSpeakers, lastHumanOpID: lastHumanOpID,
-            newSpeakerID: newSpeakerID, onOp: onOp, onDismiss: onDismiss)
+            newSpeakerID: newSpeakerID, onOp: onOp, onAddPerson: onAddPerson, onDismiss: onDismiss)
     }
 
     private func applyInputs() {
@@ -291,7 +339,7 @@ public struct ScarecrowSpeakerPopover: View {
         viewModel.update(
             turn: inputs.turn, otherSpeakers: inputs.otherSpeakers,
             lastHumanOpID: inputs.lastHumanOpID, newSpeakerID: inputs.newSpeakerID,
-            onOp: inputs.onOp, onDismiss: inputs.onDismiss)
+            onOp: inputs.onOp, onAddPerson: inputs.onAddPerson, onDismiss: inputs.onDismiss)
     }
 
     private func save() {
@@ -360,29 +408,7 @@ public struct ScarecrowSpeakerPopover: View {
     static let rosterMaximumWidth: CGFloat = 360
 
     /// Every declared participant, the turn's current speaker checked; a pick assigns this turn only.
-    private var rosterSection: some View {
-        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-            Text("PARTICIPANTS")
-                .scarecrowFont(ScarecrowFont.label)
-                .foregroundStyle(Color.scarecrowTextSecondary)
-            ForEach(viewModel.rosterMembers) { member in
-                let isCurrent = member.id == viewModel.turn.speakerID
-                Button {
-                    Task { await viewModel.assignTurn(to: member.id) }
-                } label: {
-                    ScarecrowSpeakerRosterMemberLabel(
-                        name: member.name, colorIndex: member.colorIndex, isCurrent: isCurrent)
-                }
-                .buttonStyle(.plain)
-                .help(member.name)
-                .accessibilityLabel(member.name)
-                .accessibilityValue(isCurrent ? "Selected" : "")
-                .accessibilityIdentifier("scarecrow.speakerPopover.member.\(member.id)")
-            }
-        }
-        // A long name truncates in its row rather than stretching the popover past the screen.
-        .frame(maxWidth: Self.rosterMaximumWidth * textScale, alignment: .leading)
-    }
+    var rosterSection: some View { rosterContent }
 
     /// Rename, merge, assign, split and rejoin: the tools of an open set of speakers.
     @ViewBuilder private var openSetSections: some View {

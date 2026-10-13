@@ -47,7 +47,10 @@ extension ScarecrowMacContentView {
                                                 otherSpeakers: model.liveSpeakers?.pickerSpeakers ?? [],
                                                 lastHumanOpID: model.lastHumanOpID,
                                                 newSpeakerID: model.liveSpeakers?.nextSpeakerID(),
-                                                onSpeakerOp: { _ = try await model.sendSpeakerOp($0) },
+                                                onSpeakerOp: sessionBoundSpeakerOp(
+                                                    sessionID: model.annotationSessionID, epoch: model.annotationEpoch),
+                                                onAddPerson: sessionBoundAddPerson(
+                                                    sessionID: model.annotationSessionID, epoch: model.annotationEpoch),
                                                 onEditSpeaker: presentSpeakerEditor,
                                                 onRemoveLine: { id in Task { await model.removeLine(id) } })
                                             .disabled(model.speakerEditsUnavailableReason != nil)
@@ -170,14 +173,45 @@ extension ScarecrowMacContentView {
     private func presentSpeakerEditor(_ turns: [ScarecrowSpeakerTurn]) {
         guard speakerEditor == nil, let first = turns.first else { return }
         let session = model.annotationSessionID
+        let epoch = model.annotationEpoch
         speakerEditor = ScarecrowSpeakerPopoverViewModel(turn: first,
             otherSpeakers: model.liveSpeakers?.pickerSpeakers ?? [], lastHumanOpID: model.lastHumanOpID,
-            onOp: { operation in
-                guard session == model.annotationSessionID else {
-                    throw ScarecrowBridgeClientError.commandFailed("The recording changed. This speaker edit was not saved.", code: "invalid_state")
-                }
-                _ = try await model.sendSpeakerOp(operation)
-            }, onDismiss: { speakerEditor = nil }, originalTurns: turns)
+            onOp: sessionBoundSpeakerOp(sessionID: session, epoch: epoch),
+            onAddPerson: sessionBoundAddPerson(sessionID: session, epoch: epoch),
+            onDismiss: { speakerEditor = nil }, originalTurns: turns)
+    }
+
+    private func requireSpeakerEditorSession(_ sessionID: String?, epoch: Int) throws {
+        guard let sessionID, model.annotationSessionID == sessionID, model.annotationEpoch == epoch else {
+            throw ScarecrowBridgeClientError.commandFailed(
+                "The recording changed before the speaker edit was saved.", code: "invalid_state")
+        }
+    }
+
+    private func sessionBoundSpeakerOp(
+        sessionID: String?, epoch: Int
+    ) -> ScarecrowSpeakerOpHandler {
+        { [self] operation in
+            try self.requireSpeakerEditorSession(sessionID, epoch: epoch)
+            _ = try await self.model.sendSpeakerOp(operation)
+            try self.requireSpeakerEditorSession(sessionID, epoch: epoch)
+        }
+    }
+
+    private func sessionBoundAddPerson(
+        sessionID: String?, epoch: Int
+    ) -> ScarecrowSpeakerAddPersonHandler {
+        { [self] name, source in
+            try self.requireSpeakerEditorSession(sessionID, epoch: epoch)
+            let id = try await self.model.addParticipant(name: name, source: source)
+            try self.requireSpeakerEditorSession(sessionID, epoch: epoch)
+            guard let member = self.model.liveSpeakers?.roster.first(where: { $0.id == id }) else {
+                throw ScarecrowBridgeClientError.commandFailed(
+                    ScarecrowLocalRecorderViewModel.participantsRosterUnavailableCopy,
+                    code: "roster_unavailable")
+            }
+            return member.asSpeaker
+        }
     }
 
     private func scrollTranscriptToLatest(_ proxy: ScrollViewProxy) {

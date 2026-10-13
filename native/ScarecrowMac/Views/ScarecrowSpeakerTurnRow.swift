@@ -10,6 +10,7 @@ public struct ScarecrowSpeakerTurnRow: View {
     public var lastHumanOpID: String?
     public var newSpeakerID: String?
     public var onSpeakerOp: ScarecrowSpeakerOpHandler?
+    public var onAddPerson: ScarecrowSpeakerAddPersonHandler?
     public var onEditSpeaker: (@MainActor ([ScarecrowSpeakerTurn]) -> Void)?
     /// Removes this whole line from the transcript; nil hides the Remove line actions.
     public var onRemoveLine: (@MainActor (String) -> Void)?
@@ -28,6 +29,7 @@ public struct ScarecrowSpeakerTurnRow: View {
         lastHumanOpID: String? = nil,
         newSpeakerID: String? = nil,
         onSpeakerOp: ScarecrowSpeakerOpHandler? = nil,
+        onAddPerson: ScarecrowSpeakerAddPersonHandler? = nil,
         onEditSpeaker: (@MainActor ([ScarecrowSpeakerTurn]) -> Void)? = nil,
         onRemoveLine: (@MainActor (String) -> Void)? = nil
     ) {
@@ -38,6 +40,7 @@ public struct ScarecrowSpeakerTurnRow: View {
         self.lastHumanOpID = lastHumanOpID
         self.newSpeakerID = newSpeakerID
         self.onSpeakerOp = onSpeakerOp
+        self.onAddPerson = onAddPerson
         self.onEditSpeaker = onEditSpeaker
         self.onRemoveLine = onRemoveLine
     }
@@ -69,6 +72,7 @@ public struct ScarecrowSpeakerTurnRow: View {
                         lastHumanOpID: lastHumanOpID,
                         newSpeakerID: newSpeakerID,
                         onOp: onSpeakerOp,
+                        onAddPerson: onAddPerson,
                         onDismiss: {
                             isPresented = false
                         }

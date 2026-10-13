@@ -9,12 +9,15 @@ public struct ScarecrowLiveSpeaker: Equatable, Sendable, Identifiable {
     public let colorIndex: Int
     public let isDefault: Bool
     public let isProvisional: Bool
+    /// True for an unmatched voice retained as a placeholder in roster mode.
+    public let isPlaceholder: Bool
     /// True for a participant the owner declared; only present while a roster is active.
     public let isRoster: Bool
 
     public init(
         id: String, name: String, isHuman: Bool, colorIndex: Int,
-        isDefault: Bool = false, isProvisional: Bool = false, isRoster: Bool = false
+        isDefault: Bool = false, isProvisional: Bool = false, isRoster: Bool = false,
+        isPlaceholder: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -22,6 +25,7 @@ public struct ScarecrowLiveSpeaker: Equatable, Sendable, Identifiable {
         self.colorIndex = colorIndex
         self.isDefault = isDefault
         self.isProvisional = isProvisional
+        self.isPlaceholder = isPlaceholder
         self.isRoster = isRoster
     }
 
@@ -34,7 +38,8 @@ public struct ScarecrowLiveSpeaker: Equatable, Sendable, Identifiable {
         }
         return ScarecrowLiveSpeaker(id: id, name: name, isHuman: human, colorIndex: colorIndex,
             isDefault: dict["default"] as? Bool ?? false, isProvisional: dict["provisional"] as? Bool ?? false,
-            isRoster: dict["roster"] as? Bool ?? false)
+            isRoster: dict["roster"] as? Bool ?? false,
+            isPlaceholder: dict["placeholder"] as? Bool ?? false)
     }
 }
 

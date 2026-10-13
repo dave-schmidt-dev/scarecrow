@@ -125,7 +125,8 @@ extension ScarecrowLocalRecorderViewModel {
     public func updateAnnotation(
         _ annotation: ScarecrowMacSavedAnnotation,
         text: String,
-        onSuccess: @escaping @MainActor (ScarecrowMacSavedAnnotation) -> Void = { _ in }
+        onSuccess: @escaping @MainActor (ScarecrowMacSavedAnnotation) -> Void = { _ in },
+        onFailure: (@MainActor () -> Void)? = nil
     ) {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
@@ -155,6 +156,7 @@ extension ScarecrowLocalRecorderViewModel {
                     // here would look like the edit vanished with no cause.
                     annotationNoticeIsError = true
                     annotationNotice = "\(annotation.categoryTitle) was updated, but is no longer in this session’s list."
+                    onFailure?()
                     return
                 }
                 savedAnnotations[index] = updated
@@ -169,6 +171,7 @@ extension ScarecrowLocalRecorderViewModel {
                 if requestEpoch == annotationEpoch {
                     annotationNoticeIsError = true
                     annotationNotice = "Couldn’t update \(annotation.categoryTitle.lowercased()). Check the recorder and try Save again."
+                    onFailure?()
                 }
                 record(error)
             }

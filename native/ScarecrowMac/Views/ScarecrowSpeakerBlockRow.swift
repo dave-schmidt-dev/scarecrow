@@ -8,6 +8,7 @@ struct ScarecrowSpeakerBlockRow: View {
     let lastHumanOpID: String?
     let newSpeakerID: String?
     let onSpeakerOp: ScarecrowSpeakerOpHandler?
+    var onAddPerson: ScarecrowSpeakerAddPersonHandler? = nil
     var onEditSpeaker: (@MainActor ([ScarecrowSpeakerTurn]) -> Void)? = nil
     var onRemoveLine: (@MainActor (String) -> Void)? = nil
     @State private var editsPresented = false
@@ -16,7 +17,7 @@ struct ScarecrowSpeakerBlockRow: View {
         if block.turns.count == 1 {
             ScarecrowSpeakerTurnRow(turn: block.first, otherSpeakers: otherSpeakers,
                                    lastHumanOpID: lastHumanOpID, newSpeakerID: newSpeakerID,
-                                   onSpeakerOp: onSpeakerOp, onEditSpeaker: onEditSpeaker,
+                                   onSpeakerOp: onSpeakerOp, onAddPerson: onAddPerson, onEditSpeaker: onEditSpeaker,
                                    onRemoveLine: onRemoveLine)
         } else {
             paragraph
@@ -47,7 +48,8 @@ struct ScarecrowSpeakerBlockRow: View {
                                     turn: turn,
                                     otherSpeakers: otherSpeakers.filter { $0.isRoster || $0.id != turn.speakerID },
                                     lastHumanOpID: lastHumanOpID, newSpeakerID: newSpeakerID,
-                                    onSpeakerOp: onSpeakerOp, onRemoveLine: onRemoveLine)
+                                    onSpeakerOp: onSpeakerOp, onAddPerson: onAddPerson,
+                                    onRemoveLine: onRemoveLine)
                             }
                         }.padding(ScarecrowDesign.Spacing.m)
                     }.frame(width: 520, height: min(CGFloat(block.turns.count) * 85 + 60, 420))
