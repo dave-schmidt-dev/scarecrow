@@ -73,8 +73,6 @@ private enum ReviewWire {
         try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
     }
 
-    static let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        .appendingPathComponent("../../tests/fixtures/unified_review_decision.json").standardized
 }
 
 @MainActor
@@ -145,7 +143,9 @@ final class ScarecrowReviewPageTests: XCTestCase {
     }
 
     func testEditFrameEqualsTheGoldenFixture() async throws {
-        let golden = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: ReviewWire.fixture)) as? [String: Any])
+        let fixtureURL = try XCTUnwrap(Bundle(for: ScarecrowReviewPageTests.self)
+            .url(forResource: "unified_review_decision", withExtension: "json"))
+        let golden = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any])
         let goldenRequest = try XCTUnwrap(golden["request"] as? [String: Any])
         let expected = try XCTUnwrap(golden["response"] as? [String: Any])
         let (bridge, model) = makeModel()
