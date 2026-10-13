@@ -203,6 +203,7 @@ TEST_FILES=(
   tests/test_python_source.py
   tests/test_invariant_coverage.py
   tests/test_mac_capture_layout_contract.py
+  tests/test_mac_process_steps_panel_contract.py
   tests/test_mac_annotation_contract.py
   tests/test_participants_rows_contract.py
   tests/test_recording_library_ui_contract.py

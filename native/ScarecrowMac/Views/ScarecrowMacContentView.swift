@@ -54,6 +54,10 @@ public struct ScarecrowMacContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @State var confirmsDiscard = false
+    /// The Process panel's close button retires it until the next run. The
+    /// panel is an overlay, so hiding or showing it never moves the control
+    /// card or the transcript below it.
+    @State var isProcessingStepsPanelHidden = false
     @FocusState var captureFocusTarget: CaptureFocusTarget?
     @State var pendingPairingRemoval: ScarecrowPairingRemoval?
     @State var selection: ScarecrowDesign.Destination? = .capture

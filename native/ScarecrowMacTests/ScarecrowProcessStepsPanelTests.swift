@@ -1,0 +1,299 @@
+import AppKit
+import Foundation
+import SwiftUI
+import XCTest
+@_spi(Testing) import ScarecrowShared
+@testable import ScarecrowMac
+
+/// Never connects and never answers: the mounted layout is all these tests read.
+@MainActor
+private final class ProcessStepsPanelBridge: ScarecrowBridgeServing {
+    var onEvent: ((ScarecrowBridgeEvent) -> Void)?
+    var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
+    func connect() async {}
+    func disconnect() {}
+    func reconfigure(recordingsDirectory: URL) async {}
+    func send(command: String, payload: [String: String]) async throws {}
+    func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String,
+                      accepted: Bool, note: String?) async throws {}
+}
+
+/// The Process panel floats over the transcript region: it never changes the
+/// card or the transcript frame, retires completed runs, and keeps a failed
+/// run dismissible.
+@MainActor
+final class ScarecrowProcessStepsPanelTests: XCTestCase {
+    private struct Mounted {
+        let model: ScarecrowLocalRecorderViewModel
+        let host: NSView
+    }
+
+    func testThePanelKeepsItsFixedWidthAndNarrowsWithTheRegion() {
+        XCTAssertEqual(ScarecrowProcessStepsPanel.preferredWidth, 340)
+        XCTAssertEqual(ScarecrowProcessStepsPanel.resolvedWidth(regionWidth: 800), 340)
+        XCTAssertEqual(ScarecrowProcessStepsPanel.resolvedWidth(regionWidth: 300), 276)
+    }
+
+    func testThePanelFloatsWithoutMovingTheTranscriptRegion() async throws {
+        enableAccessibility()
+        let mounted = try mount()
+        await drain(mounted.host)
+
+        mounted.model.runtimeState = .processing
+        mounted.model.processingSteps = [Self.step(.diarize, .running, elapsed: 4.0)]
+        await drain(mounted.host)
+
+        let visible = await element(["scarecrow.processing.panel"], in: mounted.host)
+        XCTAssertNotNil(visible, "The step list is visible in the floating panel")
+        let withSteps = try await regionFrame(in: mounted.host)
+        try retainRender(mounted.host)
+
+        mounted.model.processingSteps = []
+        mounted.model.processingProgress = nil
+        await drain(mounted.host)
+
+        let hidden = await element(["scarecrow.processing.panel"], in: mounted.host)
+        XCTAssertNil(hidden, "No steps and no caption means no panel")
+        let withoutSteps = try await regionFrame(in: mounted.host)
+        XCTAssertEqual(withSteps, withoutSteps,
+                       "The transcript region must not move when the step list appears")
+    }
+
+    func testAFinishedRunLeavesNoPanelWhenEveryStepSucceeded() async throws {
+        enableAccessibility()
+        let mounted = try mount()
+        await drain(mounted.host)
+
+        mounted.model.runtimeState = .processing
+        mounted.model.processingSteps = [
+            Self.step(.admission, .done, elapsed: 0.4),
+            Self.step(.compress, .skipped),
+        ]
+        await drain(mounted.host)
+        let processing = await element(["scarecrow.processing.panel"], in: mounted.host)
+        XCTAssertNotNil(processing, "The panel is visible while the run processes")
+
+        mounted.model.runtimeState = .stopped
+        await drain(mounted.host)
+
+        let retired = await element(["scarecrow.processing.panel"], in: mounted.host)
+        XCTAssertNil(retired, "Completed and skipped steps must retire with the run")
+        XCTAssertEqual(mounted.model.processingSteps.count, 2,
+                       "Stored outcomes are preserved, not cleared")
+    }
+
+    func testAFailedStepKeepsThePanelUntilItsCloseButtonHidesIt() async throws {
+        enableAccessibility()
+        let mounted = try mount()
+        await drain(mounted.host)
+
+        mounted.model.runtimeState = .processing
+        mounted.model.processingSteps = [
+            Self.step(.admission, .done, elapsed: 0.4),
+            Self.step(.generate, .failed, elapsed: 12.0, error: "RuntimeError during generate"),
+        ]
+        await drain(mounted.host)
+        let processing = await element(["scarecrow.processing.panel"], in: mounted.host)
+        XCTAssertNotNil(processing)
+
+        mounted.model.runtimeState = .stopped
+        await drain(mounted.host)
+        let retained = await element(["scarecrow.processing.panel"], in: mounted.host)
+        XCTAssertNotNil(retained, "A failed step keeps the panel after the run ends")
+
+        try await press("scarecrow.processing.panel.close", in: mounted.host)
+        await drain(mounted.host)
+
+        let dismissed = await element(["scarecrow.processing.panel"], in: mounted.host)
+        XCTAssertNil(dismissed, "The close button hides the panel until the next run")
+        XCTAssertEqual(mounted.model.processingSteps.count, 2,
+                       "Hiding the panel never clears the stored outcomes")
+
+        // The next run clears the dismissal.
+        mounted.model.runtimeState = .recording
+        mounted.model.processingSteps = []
+        await drain(mounted.host)
+        mounted.model.runtimeState = .processing
+        mounted.model.processingSteps = [Self.step(.diarize, .running, elapsed: 2.0)]
+        await drain(mounted.host)
+        let nextRun = await element(["scarecrow.processing.panel"], in: mounted.host)
+        XCTAssertNotNil(nextRun, "The next run shows the panel again")
+    }
+
+    // MARK: Harness
+
+    private static func step(
+        _ step: ScarecrowProcessingStep.Step,
+        _ state: ScarecrowProcessingStep.State,
+        elapsed: Double = 0,
+        error: String? = nil
+    ) -> ScarecrowProcessingStep {
+        let index = (ScarecrowProcessingStep.Step.allCases.firstIndex(of: step) ?? 0) + 1
+        return ScarecrowProcessingStep(
+            step: step, state: state, index: index, total: 7,
+            detail: "", elapsed: elapsed, error: error)
+    }
+
+    /// Retains only this synthetic fixture when explicitly requested.
+    private func retainRender(_ host: NSView) throws {
+        guard let path = ProcessInfo.processInfo.environment["SCARECROW_PROCESS_PANEL_RENDER_DIR"] else { return }
+        XCTAssertTrue((path as NSString).isAbsolutePath)
+        guard (path as NSString).isAbsolutePath else { return }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.effectiveAppearance.performAsCurrentDrawingAppearance { host.cacheDisplay(in: host.bounds, to: bitmap) }
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(
+            to: directory.appendingPathComponent("r5-process-panel.png"), options: .atomic)
+    }
+
+    private func mount() throws -> Mounted {
+        let suite = "ScarecrowProcessStepsPanel.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(suite, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let bridge = ProcessStepsPanelBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge, microphonePermission: CaptureFakePermission())
+        model.connectionState = .connected
+        let recordings = ScarecrowMacRecordingsViewModel(recordingsDirectory: directory)
+        let nearby = ScarecrowMacNearbyViewModel(keychain: ScarecrowNearbyKeychain(
+            service: suite, defaults: defaults, useVolatileStore: true), recordingsDirectory: directory)
+        let root = ScarecrowMacContentView(model: model, recordingsDirectory: directory,
+            componentClient: ScarecrowComponentClient { role, completion in
+                completion(.success(.init(role: role, state: .unknown, observedAt: Date(),
+                                          source: "synthetic process panel")))
+                return {}
+            }, componentDraftStorage: defaults, nearbyModel: nearby, recordingsModel: recordings,
+            initialDestination: .capture)
+        let host = NSHostingView(rootView: AnyView(root.defaultAppStorage(defaults)))
+        host.frame = NSRect(x: 0, y: 0, width: 1280, height: 800)
+        host.appearance = NSAppearance(named: .darkAqua)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        addTeardownBlock { @MainActor in
+            window.contentView = nil
+            window.close()
+            model.disconnect()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        return Mounted(model: model, host: host)
+    }
+
+    /// The transcript region's floating sibling: the live transcript container
+    /// the overlay must never move.
+    private func regionFrame(in host: NSView) async throws -> CGRect {
+        let found = await element(
+            ["live-transcript", "scarecrow.mac.liveTranscript.emptyState"], in: host)
+        let region = try XCTUnwrap(found, "The transcript region must render")
+        return try XCTUnwrap(frame(of: region, in: host))
+    }
+
+    /// SwiftUI builds no accessibility tree in this process until an assistive
+    /// client asks for one; make the same request and restore the prior value.
+    private func enableAccessibility() {
+        let attribute = "AXEnhancedUserInterface" as NSString
+        let set = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        let get = NSSelectorFromString("accessibilityAttributeValue:")
+        let prior = NSApp.perform(get, with: attribute)?.takeUnretainedValue() ?? NSNumber(value: false)
+        _ = NSApp.perform(set, with: NSNumber(value: true), with: attribute)
+        addTeardownBlock { @MainActor in _ = NSApp.perform(set, with: prior, with: attribute) }
+    }
+
+    private func element(_ identifiers: [String], in host: NSView,
+                         timeout: TimeInterval = 15) async -> NSObject? {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            turn(host)
+            let elements = accessibilityElements(host)
+            for identifier in identifiers {
+                if let found = elements.first(where: {
+                    axValue($0, "accessibilityIdentifier") as? String == identifier
+                }) { return found }
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        } while Date() < deadline
+        return nil
+    }
+
+    /// Performs the element's native press; a missing action fails, it never skips.
+    private func press(_ identifier: String, in host: NSView) async throws {
+        let found = await element([identifier], in: host)
+        let element = try XCTUnwrap(found, identifier)
+        let selector = NSSelectorFromString("accessibilityPerformPress")
+        XCTAssertTrue(element.responds(to: selector), "\(identifier) exposes no native press")
+        typealias Press = @convention(c) (AnyObject, Selector) -> Bool
+        XCTAssertTrue(
+            unsafeBitCast(element.method(for: selector), to: Press.self)(element, selector),
+            identifier)
+    }
+
+    /// Screen-space frames convert back through the fixture window to the host.
+    private func frame(of object: NSObject, in host: NSView) -> CGRect? {
+        if let view = object as? NSView, view.window === host.window {
+            return host.convert(view.bounds, from: view)
+        }
+        guard let window = host.window,
+              let element = object as? any NSAccessibilityElementProtocol else { return nil }
+        let screen = element.accessibilityFrame()
+        guard !screen.isEmpty else { return nil }
+        return host.convert(window.convertFromScreen(screen), from: nil)
+    }
+
+    /// Every object the mounted tree exposes to accessibility, in walk order.
+    private func accessibilityElements(_ root: NSView) -> [NSObject] {
+        var seen = Set<ObjectIdentifier>()
+        var elements: [NSObject] = []
+        if let window = root.window { walk(window, depth: 0, seen: &seen, into: &elements) }
+        walk(root, depth: 0, seen: &seen, into: &elements)
+        return elements
+    }
+
+    private func walk(_ object: NSObject, depth: Int, seen: inout Set<ObjectIdentifier>,
+                      into elements: inout [NSObject]) {
+        guard depth < 40, elements.count < 4_000,
+              seen.insert(ObjectIdentifier(object)).inserted else { return }
+        elements.append(object)
+        if let view = object as? NSView {
+            for child in view.subviews { walk(child, depth: depth + 1, seen: &seen, into: &elements) }
+            for child in NSAccessibility.unignoredChildren(from: view.subviews) as? [NSObject] ?? [] {
+                walk(child, depth: depth + 1, seen: &seen, into: &elements)
+            }
+        }
+        for key in ["accessibilityChildren", "accessibilityVisibleChildren",
+                    "accessibilityChildrenInNavigationOrder"] {
+            for child in axValue(object, key) as? [NSObject] ?? [] {
+                walk(child, depth: depth + 1, seen: &seen, into: &elements)
+            }
+        }
+        if let actual = NSAccessibility.unignoredDescendant(of: object) as? NSObject, actual !== object {
+            walk(actual, depth: depth + 1, seen: &seen, into: &elements)
+        }
+    }
+
+    private func axValue(_ object: NSObject, _ name: String) -> AnyObject? {
+        let selector = NSSelectorFromString(name)
+        guard object.responds(to: selector) else { return nil }
+        return object.perform(selector)?.takeUnretainedValue()
+    }
+
+    /// SwiftUI needs AppKit run-loop turns, not just Task yields, to apply layout.
+    private func drain(_ host: NSView) async {
+        let deadline = Date().addingTimeInterval(0.25)
+        repeat {
+            turn(host)
+            try? await Task.sleep(for: .milliseconds(5))
+        } while Date() < deadline
+        host.layoutSubtreeIfNeeded()
+    }
+
+    private func turn(_ host: NSView) {
+        host.layoutSubtreeIfNeeded()
+        host.window?.displayIfNeeded()
+        _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+    }
+}

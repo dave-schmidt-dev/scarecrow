@@ -204,6 +204,12 @@ extension ScarecrowLocalRecorderViewModel {
         let previousState = runtimeState
         let previousCaptureEpoch = captureEpoch
         if let state = event.state { applyRuntimeState(state) }
+        // A run that reaches a terminal state retires any Skip/Discard still
+        // owed by it, so its late completion cannot disturb the next run.
+        if let state = event.state, state != previousState,
+           state == .idle || state == .stopped || state == .discarded || state == .error {
+            retireProcessingControlRequest()
+        }
         if captureEpoch != previousCaptureEpoch { requestCaptureSnapshot() }
         // After the state, so a snapshot is judged against the session that is
         // live now rather than the one that was live a line ago.
@@ -324,7 +330,7 @@ extension ScarecrowLocalRecorderViewModel {
             finishedRecordingAddress = event.success == true && event.discarded != true
                 && address?.isEmpty == false ? address : nil
             pipelineFinishedRevision += 1
-            pendingProcessingControl = nil
+            retireProcessingControlRequest()
             if event.success == true {
                 if event.discarded == true {
                     processingProgress = "Recording discarded"
@@ -367,9 +373,11 @@ extension ScarecrowLocalRecorderViewModel {
         }
         if event.name == "command_error" {
             if event.responseCommand == "pause" { isPausing = false }
-            recordCommandFailure(ScarecrowBridgeClientError.commandFailed(
-                event.text ?? "The recorder rejected this action.", code: event.errorCode),
-                command: event.responseCommand)
+            if !consumeProcessingControlRefusal(event) {
+                recordCommandFailure(ScarecrowBridgeClientError.commandFailed(
+                    event.text ?? "The recorder rejected this action.", code: event.errorCode),
+                    command: event.responseCommand)
+            }
         }
         // A refused annotation refresh already got a message naming what
         // failed; the bare recorder error would replace it with something the

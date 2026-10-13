@@ -343,28 +343,6 @@ extension ScarecrowLocalRecorderViewModel {
         })
     }
 
-    private func requestProcessingControl(_ action: String) {
-        guard runtimeState == .processing,
-              action == "discard" || pendingProcessingControl == nil else { return }
-        pendingProcessingControl = action
-        processingProgress = action == "discard"
-            ? "Discard requested; finishing the current step safely…"
-            : "Skip requested; finishing the current step safely…"
-        Task {
-            do {
-                try await bridge.send(
-                    command: action == "discard"
-                        ? "discard_processing"
-                        : "skip_processing",
-                    payload: [:])
-                errorMessage = nil
-            } catch {
-                pendingProcessingControl = nil
-                record(error)
-            }
-        }
-    }
-
     public func recallSpeakers() {
         guard supportsSpeakerRecall else { return }
         command("speaker_recall")

@@ -257,18 +257,6 @@ extension ScarecrowMacContentView {
                         .scarecrowFont(.caption)
                         .accessibilityIdentifier("scarecrow.recovery.admission-progress")
                 }
-                if !model.processingSteps.isEmpty {
-                    ScarecrowProcessStepsView(steps: model.processingSteps, reduceMotion: reduceMotion)
-                }
-                // The step list replaces this line. It stays for a run that has not
-                // reported a step yet, and to acknowledge Skip or Discard at once:
-                // the list only changes when the active step ends.
-                if let progress = model.processingProgress, model.runtimeState == .processing,
-                   model.processingSteps.isEmpty || model.pendingProcessingControl != nil {
-                    Label(progress, systemImage: "arrow.triangle.2.circlepath")
-                        .scarecrowFont(.caption)
-                        .accessibilityIdentifier("scarecrow.processing.progress")
-                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -288,8 +276,32 @@ extension ScarecrowMacContentView {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .overlay(alignment: .topTrailing) {
+                ScarecrowProcessStepsOverlay(
+                    model: model,
+                    progress: processingProgressCaption,
+                    reduceMotion: reduceMotion,
+                    isHidden: $isProcessingStepsPanelHidden)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: model.processingSteps.isEmpty) { _, isEmpty in
+            if isEmpty { isProcessingStepsPanelHidden = false }
+        }
+        .onChange(of: model.runtimeState) { _, state in
+            if state == .processing || state == .recording { isProcessingStepsPanelHidden = false }
+        }
+    }
+
+    /// A run that has not reported a step yet shows the caption, and Skip or
+    /// Discard is acknowledged at once: the step list only changes when the
+    /// active step ends.
+    private var processingProgressCaption: String? {
+        if let progress = model.processingProgress, model.runtimeState == .processing,
+           model.processingSteps.isEmpty || model.pendingProcessingControl != nil {
+            return progress
+        }
+        return nil
     }
 
     /// The wide row keeps the ring in its familiar trailing position. Stacked,

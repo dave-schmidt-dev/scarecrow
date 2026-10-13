@@ -65,3 +65,10 @@ def mac_source_files() -> list[Path]:
 def mac_source() -> str:
     """The Mac app source as one text, files joined in scan order."""
     return "\n".join(path.read_text(encoding="utf-8") for path in mac_source_files())
+
+
+def capture_section(source: str) -> str:
+    """Return the Capture implementation without unrelated screen code."""
+    start = source.index("    var captureScreen: some View {")
+    end = source.index("    var recordingsScreen: some View {")
+    return source[start:end]

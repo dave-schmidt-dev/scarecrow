@@ -1,0 +1,109 @@
+import SwiftUI
+import ScarecrowShared
+
+/// The Process run as a floating panel over the transcript/review region.
+///
+/// It is an overlay, so it never participates in layout: the control card does
+/// not grow and the transcript below it does not jump when the run starts. The
+/// panel shows its list and fallback caption with the conditions the capture
+/// card used to own; after the run ends it stays only while a step carries a
+/// failure, and its close button retires it until the next run.
+struct ScarecrowProcessStepsOverlay: View {
+    @ObservedObject var model: ScarecrowLocalRecorderViewModel
+    /// The fallback caption, already gated by the capture view's condition.
+    let progress: String?
+    let reduceMotion: Bool
+    @Binding var isHidden: Bool
+
+    /// Shown while the runtime reports Processing; after the run ends only a
+    /// failed step keeps it, so completed and skipped-only runs retire with
+    /// the run and their stored outcomes stay untouched.
+    private var isVisible: Bool {
+        guard !isHidden else { return false }
+        if model.runtimeState == .processing {
+            return !model.processingSteps.isEmpty || progress != nil
+        }
+        return model.processingSteps.contains { $0.state == .failed }
+    }
+
+    var body: some View {
+        if isVisible {
+            GeometryReader { geometry in
+                ScarecrowProcessStepsPanel(
+                    steps: model.processingSteps,
+                    progress: progress,
+                    reduceMotion: reduceMotion,
+                    showsCloseButton: model.runtimeState != .processing,
+                    onClose: { isHidden = true })
+                    .frame(width: ScarecrowProcessStepsPanel.resolvedWidth(
+                        regionWidth: geometry.size.width))
+                    .padding(ScarecrowDesign.Spacing.m)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            }
+        }
+    }
+}
+
+/// The panel itself: title, the ordered step list, and the fallback caption a
+/// run shows before its first step report.
+struct ScarecrowProcessStepsPanel: View {
+    /// The fixed width; the caller narrows it when the region is narrower.
+    static let preferredWidth: CGFloat = 340
+
+    let steps: [ScarecrowProcessingStep]
+    let progress: String?
+    let reduceMotion: Bool
+    let showsCloseButton: Bool
+    let onClose: () -> Void
+
+    /// The panel's width inside `regionWidth` after the inset on both edges:
+    /// never wider than the fixed width, never wider than the room available.
+    static func resolvedWidth(regionWidth: CGFloat) -> CGFloat {
+        max(0, min(preferredWidth, regionWidth - 2 * CGFloat(ScarecrowDesign.Spacing.m)))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+            HStack(spacing: ScarecrowDesign.Spacing.s) {
+                Text("Processing")
+                    .scarecrowFont(ScarecrowFont.label)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                Spacer(minLength: 0)
+                if showsCloseButton {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .scarecrowFont(ScarecrowFont.label)
+                            .foregroundStyle(Color.scarecrowTextSecondary)
+                            .frame(
+                                width: ScarecrowDesign.Metrics.minimumHitTarget,
+                                height: ScarecrowDesign.Metrics.minimumHitTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Hide processing steps")
+                    .accessibilityLabel("Hide processing steps")
+                    .accessibilityIdentifier("scarecrow.processing.panel.close")
+                }
+            }
+            if !steps.isEmpty {
+                ScarecrowProcessStepsView(steps: steps, reduceMotion: reduceMotion)
+            }
+            if let progress {
+                Label(progress, systemImage: "arrow.triangle.2.circlepath")
+                    .scarecrowFont(.caption)
+                    .accessibilityIdentifier("scarecrow.processing.progress")
+            }
+        }
+        .padding(ScarecrowDesign.Spacing.m)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color.scarecrowSurface,
+            in: RoundedRectangle(cornerRadius: CGFloat(ScarecrowDesign.Metrics.cardCornerRadius)))
+        .overlay(
+            RoundedRectangle(cornerRadius: CGFloat(ScarecrowDesign.Metrics.cardCornerRadius))
+                .stroke(Color.scarecrowBorder, lineWidth: 1))
+        .shadow(color: Color.black.opacity(0.35), radius: 12, y: 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("scarecrow.processing.panel")
+    }
+}
