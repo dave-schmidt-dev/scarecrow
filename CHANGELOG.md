@@ -6,6 +6,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- The live summary now says in plain words when earlier notes could not be updated for new context or speaker names, when it stopped because the model rejected its output format (recording continues), and when notes and tasks can't be folded in for the rest of the recording.
+- Live summary items keep the speaker name apart from the item text: an item that starts with a speaker no longer also says "the speaker" or "this speaker".
+- Capture transcript rows keep a stable order: by elapsed time, with ties in arrival order, so a late row lands in time order; notes and dividers break blocks at their elapsed position.
 - After Stop, Capture keeps the speaker transcript visible while it resynchronizes, and notes use elapsed-time labels like speaker turns.
 - A failed correction is shown above Corrections on the review page; the prior summary, tasks and your draft are kept.
 - If review times out, Process finishes with the generated summary and tasks kept and a notice explaining what happened.
@@ -28,6 +31,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Mac 0.5.3: A single sub-0.15 s microphone token is dropped before transcription output, and the slow-capture warning no longer counts the window's own length.
 
 ### Changed
+- While you are scrolled up in the Capture transcript, the view holds still: new rows append below, late rows that belong earlier wait, and Jump to latest shows how many are waiting; scrolling back to the bottom or jumping shows them.
+- The live summary, notes and transcript rows show elapsed time in one format: MM:SS, or H:MM:SS past an hour.
 - Summary and tasks share one review page with owners on task rows, one Corrections box and a "No tasks" button; row edits and removals save directly, and corrections revise summary and tasks together.
 - After Process finishes, Recordings opens the finished recording on its Summary tab.
 - Speaker edits are locked while the recording processes, with a visible explanation.
@@ -40,6 +45,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Mac 0.5.2: Unreadable or over-capacity transcript evidence rejects speaker changes without stopping recording or retaining an unpublished voice allocation; retryable concurrent reads have a finite budget.
 
 ### Added
+- Debug tool `scripts/analyze_capture_quality.py <session_dir>` counts capture-quality signals for one recording (row order inversions, rows missing a speaker, lines per minute, detection work lost at Stop, slow-capture warnings, mic drain gates); it prints counts and timings only, never transcript text, speaker names or paths.
 - Process shows an ordered, animated step list with each step's state, position (i of n), elapsed time and error, plus a small swaying scarecrow beside the running step; Reduce Motion keeps it still.
 - Mac 0.5.4: Participants mode. List who is on the call in the Participants note, which you can now fill in before Record: bare names, or `mic:` / `sys:` lines to say which side each person is on, up to 12. Every line is then labeled with one of those names; there is no "Speaker N" or "Unidentified". Picking a name for a line relabels that voice's earlier and later lines, and Undo restores the previous labels. Summaries, tasks, the finished recording and exports use the same names, and the post-stop summary lists the attendees. With no list, or more than 12 names, Capture works as before.
 - Mac 0.5.4: Remove line. Hover a transcript line, or use its context menu, to remove a stray line; Undo brings it back. Removed lines are left out of summaries, tasks, the finished recording and exports, and voices are not learned from them. After Process they can be restored from the recording's history.
