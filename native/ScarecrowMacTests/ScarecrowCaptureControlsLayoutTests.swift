@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import SwiftUI
 import XCTest
+@_spi(Testing) import ScarecrowShared
 @testable import ScarecrowMac
 
 /// Never connects and never answers: the mounted layout is all these tests read.
