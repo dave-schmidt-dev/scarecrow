@@ -117,6 +117,12 @@ run_pytest() {
   if [ -n "${SCARECROW_HOST_TESTS:-}" ]; then
     runtime_env+=("SCARECROW_HOST_TESTS=$SCARECROW_HOST_TESTS")
   fi
+  if [ -n "${SCARECROW_PYTEST_REPORT:-}" ]; then
+    # Passing files print only PASS and their logs are removed with the run
+    # directory, so a caller that needs per-test outcomes asks for JUnit XML.
+    runtime_env+=("SCARECROW_PYTEST_REPORT=$SCARECROW_PYTEST_REPORT")
+    set -- "--junitxml=$SCARECROW_PYTEST_REPORT" "$@"
+  fi
   if [ "$(uname -s)" = "Darwin" ]; then
     runtime_env+=("DYLD_FALLBACK_LIBRARY_PATH=${DYLD_FALLBACK_LIBRARY_PATH:-/opt/homebrew/lib}")
   fi
@@ -450,6 +456,7 @@ TEST_FILES=(
   tests/test_live_summary_activity.py
   tests/test_live_summary_child.py
   tests/test_live_summary_grammar.py
+  tests/test_host_tested_versions.py
   tests/test_live_summary_requests.py
   tests/test_live_summary_speaker_prefix.py
   tests/test_live_summary_structural_scope.py
@@ -500,6 +507,14 @@ if [ -n "${SCARECROW_TEST_FILES+x}" ]; then
     selected_files+=("$f_trimmed")
   done
   TEST_FILES=("${selected_files[@]}")
+fi
+
+if [ -n "${SCARECROW_PYTEST_REPORT:-}" ]; then
+  # Parallel files would overwrite one another's report at the same path.
+  if [[ "$SCARECROW_PYTEST_REPORT" != /* ]] || [ "${#TEST_FILES[@]}" -ne 1 ]; then
+    echo "Invalid SCARECROW_PYTEST_REPORT: expected an absolute path and exactly one selected test file" >&2
+    exit 2
+  fi
 fi
 
 PER_TEST_TIMEOUT=${SCARECROW_TEST_FILE_TIMEOUT_SECONDS:-240}

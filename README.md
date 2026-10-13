@@ -513,6 +513,24 @@ SystemAudioCapture composes ingestion, terminal and writer methods from dedicate
 
 Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py` (e.g. `repro_portaudio_reinit_kills_streams.py`, `repro_25_raw_mic_dies_on_aec_tier2_reinit.py`) — human-run, never asserting/failing, and not part of the pytest gate.
 
+### Dependency bumps
+
+The live summary's grammar precheck reads private llama-cpp-python attributes, so a
+llama-cpp-python bump is not trusted until the host grammar tests pass against it.
+`tests/host_tested_versions.json` records the version last verified on the host, and
+`tests/test_host_tested_versions.py` fails while `uv.lock` resolves a different one.
+After bumping and running `uv sync`, configure the summary GGUF and run:
+
+```bash
+.venv/bin/python scripts/record_host_tested_version.py
+```
+
+`scripts/record_host_tested_version.py` checks that the suite runner's interpreter has the locked
+version, runs `SCARECROW_HOST_TESTS=1 SCARECROW_TEST_FILES=tests/test_live_summary_grammar.py`
+through `scripts/run_test_suite.sh` with a JUnit report (`SCARECROW_PYTEST_REPORT`), and
+records the version only when every host-only test passed and none was skipped. Any
+other outcome exits non-zero and leaves the record unchanged.
+
 ### Native Swift MVP foundation
 
 The unsigned native foundation lives under `native/ScarecrowMVP.xcodeproj`.

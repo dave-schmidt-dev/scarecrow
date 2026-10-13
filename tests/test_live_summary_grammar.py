@@ -9,6 +9,7 @@ GGUF's vocab and run the same precheck on every production schema and grammar.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import types
@@ -16,6 +17,7 @@ import warnings
 
 import pytest
 
+from scarecrow import live_summary_child
 from scarecrow.live_summary_child import _child_main, grammar_accepted
 from scarecrow.live_summary_context import OVERVIEW_REWRITE_CHARS
 from scarecrow.live_summary_requests import context_rebase_schema, output_schema
@@ -98,6 +100,24 @@ def test_missing_private_attributes_skip_the_precheck() -> None:
     lib = _FakeLib(None)
     assert grammar_accepted(lib, object(), _FakeGrammar("root ::= x"))
     assert grammar_accepted(types.SimpleNamespace(), _FakeModel(), _FakeGrammar("x"))
+    assert lib.inits == []
+
+
+def test_missing_private_attributes_warn_once_per_process(caplog) -> None:
+    """A llama-cpp-python bump that drops ``_model`` must not fail open silently."""
+    live_summary_child._warn_precheck_unavailable.cache_clear()
+    lib = _FakeLib(None)
+    with caplog.at_level(logging.WARNING, logger=live_summary_child.__name__):
+        assert grammar_accepted(lib, object(), _FakeGrammar("root ::= x"))
+        assert grammar_accepted(lib, object(), _FakeGrammar("root ::= y"))
+    logged = [
+        record
+        for record in caplog.records
+        if record.name == live_summary_child.__name__
+        and record.levelno == logging.WARNING
+    ]
+    assert len(logged) == 1
+    assert "grammar precheck" in logged[0].getMessage()
     assert lib.inits == []
 
 
