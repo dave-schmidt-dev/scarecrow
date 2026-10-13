@@ -366,6 +366,65 @@ def test_context_rebase_rewrites_history_with_renameable_ids_and_keeps_task_over
     assert events[-1]["sections"]["action_items"][0]["text"] == ("Send the follow-up")
 
 
+def test_context_rebase_apply_preserves_possessive_marker_through_rename(tmp_path):
+    for label, apostrophe in (("straight", "'"), ("curly", "\u2019")):
+        run_dir = tmp_path / label
+        run_dir.mkdir()
+        rewritten_text = f"{apostrophe}s plan is ready."
+
+        def rebase(text=rewritten_text):
+            return rebase_output(
+                "Synthetic revised overview.",
+                rewrites=(
+                    {
+                        "id": "point-1",
+                        "section": "key_points",
+                        "text": text,
+                        "speaker_ids": ["ls:mic"],
+                    },
+                ),
+            )
+
+        child = FakeChild([rebase(), rebase()])
+        scheduler, _, _, _, events = bound(run_dir, child)
+        prior = sections("Prior overview.")
+        prior["key_points"] = [
+            {
+                "id": "point-1",
+                "text": f"[S:ls:mic]{apostrophe}s plan was discussed.",
+                "t": 17.0,
+            }
+        ]
+        scheduler._stored_state = prior
+        scheduler._all_lines = [_Line("line-1", "mic", "Synthetic transcript.", 1.0)]
+        scheduler._entries = [("line-1", "mic")]
+        scheduler._included_entries = {"line-1"}
+        scheduler._speaker_ops = [speaker_label("ls:mic", "Avery", "label-avery")]
+        scheduler._annotation_events = [
+            note_event("Synthetic context", "ctx", "CONTEXT")
+        ]
+
+        scheduler._update_display(scheduler._generation)
+
+        canonical = f"[S:ls:mic]{apostrophe}s plan is ready."
+        assert child.prompts[0][0] == CONTEXT_REBASE_SYSTEM
+        assert f'"text": "{apostrophe}s plan was discussed."' in child.prompts[0][1]
+        assert '"speaker_ids": ["ls:mic"]' in child.prompts[0][1]
+        assert scheduler._stored_state["key_points"][0]["text"] == canonical
+        assert events[-1]["sections"]["key_points"][0]["text"] == (
+            f"Avery{apostrophe}s plan is ready."
+        )
+
+        scheduler._speaker_ops.append(speaker_label("ls:mic", "Blake", "label-blake"))
+        scheduler._update_display(scheduler._generation)
+
+        assert len(child.prompts) == 2
+        assert scheduler._stored_state["key_points"][0]["text"] == canonical
+        assert events[-1]["sections"]["key_points"][0]["text"] == (
+            f"Blake{apostrophe}s plan is ready."
+        )
+
+
 def test_stale_context_rebase_is_discarded_after_context_edit(tmp_path):
     scheduler, _, _, _, events = bound(tmp_path)
     scheduler._session_dir = tmp_path

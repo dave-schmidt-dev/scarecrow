@@ -2,6 +2,7 @@
 
 import json
 
+from scarecrow.live_summary_annotations import LiveSummaryAnnotationMixin
 from scarecrow.live_summary_context import (
     context_rebase_prompt,
     strip_leading_speaker_prefix,
@@ -105,6 +106,30 @@ def test_possessive_marker_is_preserved_in_context_rebase_admission():
                 "speaker_ids": ["a"],
             }
         ]
+
+
+def test_attribute_names_keeps_single_possessive_marker_adjacent():
+    for apostrophe in ("'", "\u2019"):
+        text = f"{apostrophe}s plan slipped."
+        assert (
+            LiveSummaryAnnotationMixin._attribute_names(text, ["a"], AVERY)
+            == f"[S:a]{text}"
+        )
+
+    assert (
+        LiveSummaryAnnotationMixin._attribute_names("Plan slipped.", ["a"], AVERY)
+        == "[S:a]: Plan slipped."
+    )
+    assert (
+        LiveSummaryAnnotationMixin._attribute_names(
+            "'s plan slipped.", ["a", "b"], {"a": "Avery", "b": "Blake"}
+        )
+        == "[S:a], [S:b]: 's plan slipped."
+    )
+    assert (
+        LiveSummaryAnnotationMixin._attribute_names("'s plan slipped.", ["x"], AVERY)
+        == "'s plan slipped."
+    )
 
 
 def test_a_different_speakers_name_is_left_alone():

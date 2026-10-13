@@ -536,6 +536,8 @@ class LiveSummaryAnnotationMixin:
             dict.fromkeys(sid for sid in speaker_ids if sid in speaker_names)
         )
         markers = ", ".join(f"[S:{identity}]" for identity in identities)
+        if len(identities) == 1 and re.match(r"^['\u2019]s\b", text):
+            return f"{markers}{text}"
         return f"{markers}: {text}" if markers else text
 
     def _context_evidence_signature(self, entry_ids=None) -> str:
