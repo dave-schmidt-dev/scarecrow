@@ -110,6 +110,9 @@ run_pytest() {
     "LC_ALL=${LC_ALL:-en_US.UTF-8}"
     "PYTHONPATH=$ROOT"
     "SCARECROW_TEST_SCRATCH=$TMPDIR_LOGS/scratch"
+    # Tests never reach the host's LaunchServices database: unless a test
+    # installs its own fake, lsregister resolves to a path that never exists.
+    "SCARECROW_LSREGISTER=$TMPDIR_LOGS/lsregister-unavailable-in-tests"
   )
   if [ -n "${SCARECROW_HOST_TESTS:-}" ]; then
     runtime_env+=("SCARECROW_HOST_TESTS=$SCARECROW_HOST_TESTS")
@@ -154,6 +157,7 @@ TEST_FILES=(
   tests/test_build_install_mac_app.py
   tests/test_native_mvp_contract_cloudkit_gate.py
   tests/test_native_mac_ui_recordings_evidence.py
+  tests/test_ui_gate_launchservices.py
   tests/test_native_mvp_gate_cache.py
   tests/test_native_mvp_contract_sharing_nearby_and_logging.py
   tests/test_native_mvp_contract_assets.py

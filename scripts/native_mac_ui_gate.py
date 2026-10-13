@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
@@ -19,10 +20,12 @@ from xml.etree import ElementTree
 from xml.parsers.expat import ExpatError
 
 try:
+    from scripts import launchservices
     from scripts import native_mac_ui_evidence as evidence
 except ModuleNotFoundError as error:
     if error.name != "scripts":
         raise
+    import launchservices
     import native_mac_ui_evidence as evidence
 
 
@@ -275,6 +278,29 @@ def stage_test_products(cache: Path, staging: Path) -> Path:
     return copied
 
 
+STAGED_APPS = (
+    "Debug/ScarecrowMacUIFixture.app",
+    "Debug/ScarecrowMacUITests-Runner.app",
+)
+
+
+@contextlib.contextmanager
+def unregistered_on_exit(staging: Path, progress: Callable):
+    """Unregister each staged app from LaunchServices before staging is deleted.
+
+    Runs on success, failure and interrupt. A missing or failing lsregister only
+    logs a warning, so the caller's directory cleanup always continues.
+    """
+    try:
+        yield staging
+    finally:
+        for name in STAGED_APPS:
+            bundle = staging / "Build/Products" / name
+            if bundle.is_dir() and not bundle.is_symlink():
+                progress(f"unregistering staged {bundle.name} from LaunchServices")
+                launchservices.unregister(bundle)
+
+
 def run_mac_ui_tests(
     root: Path, *, run: Callable, progress: Callable, xcode_timeout: float
 ) -> None:
@@ -311,8 +337,10 @@ def run_mac_ui_tests(
     progress("verifying signed products before temporary staging")
     for bundle in (product, runner, product.parent / "ScarecrowShared.framework"):
         run(["codesign", "--verify", "--strict", str(bundle)], timeout=xcode_timeout)
-    with tempfile.TemporaryDirectory(prefix="scarecrow-ui-products-") as staged:
-        staging = Path(staged).resolve()
+    with (
+        tempfile.TemporaryDirectory(prefix="scarecrow-ui-products-") as staged,
+        unregistered_on_exit(Path(staged).resolve(), progress) as staging,
+    ):
         descriptor = stage_test_products(cache, staging)
         product = fixture_product(staging, staging)
         runner = product.parent / "ScarecrowMacUITests-Runner.app"
