@@ -89,8 +89,15 @@ extension ScarecrowMacContentView {
                                                 onEditSpeaker: presentSpeakerEditor,
                                                 onRemoveLine: { id in Task { await model.removeLine(id) } })
                                         case .annotation(let annotation):
-                                            HStack(alignment: .top, spacing: Self.transcriptColumnSpacing) {
-                                                annotationTimeCell(annotation)
+                                            // Same row layout and elapsed-only time as the turns
+                                            // around it; the clock column belongs to the lane grid.
+                                            // The top inset lines the time up with the note band's text.
+                                            ScarecrowTranscriptRowLayout {
+                                                Text(ScarecrowSpeakerTurnRow.elapsedLabel(annotation.elapsed))
+                                                    .scarecrowFont(.caption.monospaced())
+                                                    .foregroundStyle(Color.scarecrowTextSecondary)
+                                                    .fixedSize()
+                                                    .padding(.top, ScarecrowDesign.Spacing.s)
                                                 annotationRowCell(annotation)
                                             }
                                         }
@@ -483,99 +490,4 @@ extension ScarecrowMacContentView {
         case .event: ScarecrowFont.eyebrow
         }
     }
-
-    /// Renders a single line of markdown inline, falling back to the raw text.
-    /// Used where a block renderer would impose paragraph spacing on one line.
-    @ViewBuilder
-    func inlineMarkdown(_ text: String) -> some View {
-        if let attributed = ScarecrowSummaryMarkdown.inlineAttributedString(text) {
-            Text(attributed)
-        } else {
-            Text(text)
-        }
-    }
-
-    func summaryReviewPage(_ request: ScarecrowBridgeDecisionRequest) -> some View {
-        ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("SUMMARY REVIEW")
-                        .scarecrowFont(ScarecrowFont.eyebrow)
-                        .foregroundStyle(Color.scarecrowAccent)
-                    Spacer()
-                    // The summary is markdown, so it is rendered by default and
-                    // edited on request: a bare TextEditor showed the owner raw
-                    // syntax on the one screen where the prose matters most.
-                    Button(isEditingSummary ? "Done" : "Edit") {
-                        isEditingSummary.toggle()
-                    }
-                    .buttonStyle(ScarecrowMacActionButtonStyle())
-                    .accessibilityIdentifier("scarecrow.summary-edit-toggle")
-                    .disabled(model.isAwaitingSummaryRevision)
-                }
-                inlineMarkdown(request.prompt)
-                    .scarecrowFont(ScarecrowFont.body)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                if isEditingSummary {
-                    TextEditor(text: $model.decisionText)
-                        .scarecrowFont(ScarecrowFont.body)
-                        .foregroundStyle(Color.scarecrowTextPrimary)
-                        .scrollContentBackground(.hidden)
-                        .padding(10)
-                        .background(Color.scarecrowBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(
-                            Color.scarecrowBorder, lineWidth: 1))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityIdentifier("scarecrow.summary-editor")
-                        .disabled(model.isAwaitingSummaryRevision)
-                } else {
-                    ScrollView {
-                        // Renders the live editable body, so an edit made in the
-                        // editor round-trips straight into the preview.
-                        ScarecrowSummaryMarkdownView(markdown: model.decisionText)
-                            .padding(10)
-                    }
-                    .background(Color.scarecrowBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(
-                        Color.scarecrowBorder, lineWidth: 1))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityIdentifier("scarecrow.summary-preview")
-                }
-                Text("Revision instructions")
-                    .scarecrowFont(.caption)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                TextEditor(text: $model.summaryRevisionInstructions)
-                    .scarecrowFont(ScarecrowFont.body)
-                    .foregroundStyle(Color.scarecrowTextPrimary)
-                    .scrollContentBackground(.hidden)
-                    .padding(8)
-                    .background(Color.scarecrowBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(
-                        Color.scarecrowBorder, lineWidth: 1))
-                    .frame(minHeight: 64, maxHeight: 96)
-                    .accessibilityIdentifier("scarecrow.summary-revision.instructions")
-                    .disabled(model.isAwaitingSummaryRevision)
-                if model.isAwaitingSummaryRevision {
-                    ProgressView("Generating revised summary…")
-                        .accessibilityIdentifier("scarecrow.summary-revision.progress")
-                }
-                HStack {
-                    Button("Send for Revision") { model.sendSummaryForRevision() }
-                        .buttonStyle(ScarecrowMacActionButtonStyle())
-                    Spacer()
-                    Button("Accept") { model.acceptSummary() }
-                        .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
-                }
-                .disabled(model.isAwaitingSummaryRevision)
-            }
-        }
-        .accessibilityIdentifier("scarecrow.summary-review")
-        // Every summary review opens rendered, never in whatever mode the
-        // previous review was left in.
-        .onAppear { isEditingSummary = false }
-    }
-
 }

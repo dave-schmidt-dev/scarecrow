@@ -257,7 +257,14 @@ extension ScarecrowMacContentView {
                         .scarecrowFont(.caption)
                         .accessibilityIdentifier("scarecrow.recovery.admission-progress")
                 }
-                if let progress = model.processingProgress, model.runtimeState == .processing {
+                if !model.processingSteps.isEmpty {
+                    ScarecrowProcessStepsView(steps: model.processingSteps, reduceMotion: reduceMotion)
+                }
+                // The step list replaces this line. It stays for a run that has not
+                // reported a step yet, and to acknowledge Skip or Discard at once:
+                // the list only changes when the active step ends.
+                if let progress = model.processingProgress, model.runtimeState == .processing,
+                   model.processingSteps.isEmpty || model.pendingProcessingControl != nil {
                     Label(progress, systemImage: "arrow.triangle.2.circlepath")
                         .scarecrowFont(.caption)
                         .accessibilityIdentifier("scarecrow.processing.progress")

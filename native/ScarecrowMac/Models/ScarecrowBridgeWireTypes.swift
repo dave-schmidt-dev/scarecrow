@@ -441,7 +441,8 @@ public enum ScarecrowBridgeFrameParser {
             liveSummary: liveSummary,
             transcriptFormat: transcriptFormat,
             recoveryKind: recoveryKind,
-            recoveryCount: recoveryCount)
+            recoveryCount: recoveryCount,
+            processingStep: name == "processing_step" ? ScarecrowProcessingStep.decode(payload) : nil)
     }
 
     /// The typed warning codes in a reply payload that this client has copy for, sorted.

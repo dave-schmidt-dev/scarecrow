@@ -410,6 +410,7 @@ extension ScarecrowLocalRecorderViewModel {
             // Defensive: a fresh session never inherits stale telemetry, even if the
             // previous session ended without a terminal event reaching us.
             resetSessionTelemetry()
+            processingSteps = []
             sessionStart = Date()
             recorderSessionInterrupted = false
         }

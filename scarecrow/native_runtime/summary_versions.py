@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from scarecrow.processing_steps import ProcessingSteps
 from scarecrow.recording_document import (
     DocumentCapacityError,
     DocumentConflictError,
@@ -238,6 +239,7 @@ def run_native_pipeline(
     admission_error=None,
     html_renderer=None,
     pdf_adapter=None,
+    step_callback=None,
 ):
     """Run the canonical pipeline without stdin, editors, or bridge blocking.
 
@@ -245,6 +247,9 @@ def run_native_pipeline(
     used by the TUI. Human choices travel exclusively through
     ``request_decision`` and a missing/expired answer leaves the active marker
     in place by raising :class:`NativePipelineIncompleteError`.
+
+    ``step_callback`` (the owner's ``ProcessingSteps`` tracker) is forwarded to
+    the ordered runner; every decision shows its step as ``waiting``.
     """
     import time
 
@@ -255,6 +260,7 @@ def run_native_pipeline(
         run_post_session_pipeline,
     )
 
+    steps = step_callback if step_callback is not None else ProcessingSteps()
     session_dir = session.session_dir
     checkpoint_path = session_dir / ".native-pipeline.json"
     checkpoint = (
@@ -314,7 +320,8 @@ def run_native_pipeline(
 
     def controlled_request_decision(*args, **kwargs):
         check_processing_control()
-        result = request_decision(*args, **kwargs)
+        with steps.waiting():
+            result = request_decision(*args, **kwargs)
         check_processing_control()
         return result
 
@@ -504,6 +511,7 @@ def run_native_pipeline(
         diarize_fn=resumable_diarize,
         speaker_review_hook=resumable_speaker_review,
         review_fn=resumable_review,
+        step_callback=steps,
     )
     check_processing_control()
     return result

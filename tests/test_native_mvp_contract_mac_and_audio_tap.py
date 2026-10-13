@@ -290,6 +290,22 @@ def test_mac_transcript_gives_the_speech_lanes_the_width() -> None:
     assert "transcriptRows" in transcript
 
 
+def test_mac_transcript_notes_among_turns_use_the_turn_time_label() -> None:
+    """A note between speaker turns shares their row layout and elapsed-only time."""
+    mac = mac_source()
+    transcript_start = mac.index("    var transcript: some View {")
+    transcript_end = mac.index("    private func scrollTranscriptToLatest")
+    transcript = mac[transcript_start:transcript_end]
+    branch_start = transcript.index("if let turns = model.captureSpeakerTurns")
+    branch_end = transcript.index("transcriptRows", branch_start)
+    speaker_branch = transcript[branch_start:branch_end]
+    note = speaker_branch[speaker_branch.index("case .annotation(let annotation):") :]
+    assert "ScarecrowTranscriptRowLayout {" in note
+    assert "Text(ScarecrowSpeakerTurnRow.elapsedLabel(annotation.elapsed))" in note
+    assert "annotationRowCell(annotation)" in note
+    assert "annotationTimeCell" not in note
+
+
 def test_mac_capture_ring_is_pause_primary_with_no_standalone_stop() -> None:
     """Start becomes Pause; terminal actions are offered from the paused state."""
     mac = mac_source()

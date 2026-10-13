@@ -7,6 +7,16 @@ import Foundation
 import SwiftUI
 import ScarecrowShared
 
+/// How the active session maps onto the live mirrors. `reason` is nil only for a unique match;
+/// otherwise it names why the capture view falls back: `no_id`, `none`, or `several`.
+struct ScarecrowLiveMirrorResolution {
+    let mirror: ScarecrowLiveMirror?
+    let mirrorCount: Int
+    let matchCount: Int
+    let reason: String?
+    let sessionActive: Bool
+}
+
 extension ScarecrowLocalRecorderViewModel {
     /// Appends one transcript line, trims lines older than the retention
     /// window, and folds the line into `transcriptRows` in place -- so the
@@ -149,6 +159,8 @@ extension ScarecrowLocalRecorderViewModel {
     }
 
     func apply(event: ScarecrowBridgeEvent) {
+        let mirrorBefore = captureLiveMirrorResolution
+        defer { reportLiveMirrorResolution(since: mirrorBefore) }
         if let live = event.liveUpdate {
             applyLive(live)
             requestSpeakerSnapshot(force: live.kind == .resync)
@@ -300,6 +312,10 @@ extension ScarecrowLocalRecorderViewModel {
             errorMessage = nil
             processingProgress = nil
         }
+        if let step = event.processingStep {
+            let merged = ScarecrowProcessingStep.merging(step, into: processingSteps)
+            if merged != processingSteps { processingSteps = merged }
+        }
         if runtimeState == .processing, event.name == "status", let text = event.text {
             processingProgress = text
             errorMessage = nil
@@ -402,18 +418,56 @@ extension ScarecrowLocalRecorderViewModel {
         }
     }
 
-    /// Current live mirror uniquely matching the active recording session ID, if any.
-    public var captureLiveMirror: ScarecrowLiveMirror? {
-        guard let sessionID = annotationSessionID, !sessionID.isEmpty else { return nil }
+    /// Matches a session ID against the live mirrors; only a unique match resolves.
+    static func resolveLiveMirror(
+        sessionID: String?, in mirrors: [String: ScarecrowLiveMirror], sessionActive: Bool = false
+    ) -> ScarecrowLiveMirrorResolution {
+        func result(_ matches: [ScarecrowLiveMirror], _ reason: String?) -> ScarecrowLiveMirrorResolution {
+            .init(mirror: reason == nil ? matches.first : nil, mirrorCount: mirrors.count,
+                  matchCount: matches.count, reason: reason, sessionActive: sessionActive)
+        }
+        guard let sessionID, !sessionID.isEmpty else { return result([], "no_id") }
         // The runtime's session id is the full session path; a mirror's address is its folder name.
         // After the stop-time rename the mirror is rebound to the new folder, so the old address is stale.
         let folder = URL(fileURLWithPath: sessionID).lastPathComponent
-        let matches = liveMirrors.values.filter {
+        let matches = mirrors.values.filter {
             $0.address == sessionID || $0.recordingID == sessionID || $0.address == folder
                 || $0.isStale(address: sessionID) || $0.isStale(address: folder)
         }
-        guard matches.count == 1 else { return nil }
-        return matches.first
+        return result(matches, matches.count == 1 ? nil : matches.isEmpty ? "none" : "several")
+    }
+
+    var captureLiveMirrorResolution: ScarecrowLiveMirrorResolution {
+        Self.resolveLiveMirror(sessionID: annotationSessionID, in: liveMirrors,
+                               sessionActive: Self.activeRuntimeStates.contains(runtimeState))
+    }
+
+    /// Current live mirror uniquely matching the active recording session ID, if any.
+    public var captureLiveMirror: ScarecrowLiveMirror? { captureLiveMirrorResolution.mirror }
+
+    /// A content-free warning (no ids or paths) when an active session's mirrors exist but none
+    /// resolves, so the capture view falls back to the lane grid. Reported once per new situation:
+    /// a resolved mirror was lost, an unmatched mirror arrived, the session became active, or the
+    /// reason changed. A terminal session is quiet (its reset clears the id on purpose), and `none`
+    /// needs a lost or newly arrived mirror: a new session has no match until its first delta while
+    /// earlier recordings' mirrors remain.
+    static func liveMirrorWarning(
+        before: ScarecrowLiveMirrorResolution, after: ScarecrowLiveMirrorResolution, state: String
+    ) -> String? {
+        guard let reason = after.reason, after.sessionActive, after.mirrorCount > 0 else { return nil }
+        let changed = before.mirror != nil || after.mirrorCount > before.mirrorCount
+        let isNew = reason == "none" ? changed : changed || !before.sessionActive || reason != before.reason
+        guard isNew else { return nil }
+        return "capture_live_mirror_unresolved reason=\(reason) mirrors=\(after.mirrorCount) "
+            + "matches=\(after.matchCount) state=\(state)"
+    }
+
+    private func reportLiveMirrorResolution(since before: ScarecrowLiveMirrorResolution) {
+        guard !liveMirrors.isEmpty,
+              let warning = Self.liveMirrorWarning(
+                  before: before, after: captureLiveMirrorResolution, state: runtimeState.rawValue)
+        else { return }
+        ScarecrowLog.shared.warning(ScarecrowLogCategory.bridge, warning)
     }
 
     /// Projected speaker turns for the active recording from its live mirror.

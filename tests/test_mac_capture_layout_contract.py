@@ -605,6 +605,39 @@ def test_legacy_recovery_admission_progress_is_visible_before_runtime_processing
     assert "model.runtimeState == .processing" in source[end : end + 120]
 
 
+def test_process_step_list_replaces_the_single_caption() -> None:
+    """Capture shows the Process step list; the caption is fallback and Skip feedback.
+
+    Only the running step moves, and Reduce Motion reaches the list from the root
+    view's environment so the spinner, pulse and scarecrow sway all stop with it.
+    """
+    capture = capture_section(mac_source())
+    steps = capture.index("if !model.processingSteps.isEmpty {")
+    caption = capture.index("if let progress = model.processingProgress", steps)
+    assert (
+        "ScarecrowProcessStepsView(steps: model.processingSteps, "
+        "reduceMotion: reduceMotion)" in capture[steps:caption]
+    )
+    assert (
+        "model.processingSteps.isEmpty || model.pendingProcessingControl != nil"
+        in capture[caption : caption + 220]
+    )
+    view = (
+        Path(__file__).resolve().parents[1]
+        / "native"
+        / "ScarecrowMac"
+        / "Views"
+        / "ScarecrowProcessStepsView.swift"
+    ).read_text(encoding="utf-8")
+    assert view.count("PhaseAnimator(") == 1
+    assert view.count("ScarecrowMark(size: Self.size)") == 2
+    assert ".accessibilityHidden(true)" in view
+    assert ".symbolEffect(.pulse, isActive: pulses)" in view
+    assert "ProgressView()" in view
+    assert "LinearGradient" not in view
+    assert "repeatForever" not in view
+
+
 def test_speaker_turn_row_has_chip_identifier() -> None:
     """Speaker turn row exists and carries speaker chip accessibility identifier."""
     turn_row_file = (

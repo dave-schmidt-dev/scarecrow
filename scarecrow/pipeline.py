@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from scarecrow.processing_steps import NOT_NEEDED, SUMMARY_SKIPPED, ProcessingSteps
+from scarecrow.runtime_protocol import ProcessingStepName as Step
 from scarecrow.session import (
     PHASE_AWAITING_DECISION,
     describe_interruption,
@@ -523,6 +525,7 @@ def run_post_session_pipeline(
     diarize_fn: Callable[[], tuple[bool, list[dict], float]] | None = None,
     speaker_review_hook: Callable[[list[dict]], None] | None = None,
     review_fn: Callable[[Path], Path | None] | None = None,
+    step_callback: ProcessingSteps | None = None,
 ) -> PostSessionResult:
     """Run the shared post-session sequence.
 
@@ -534,35 +537,63 @@ def run_post_session_pipeline(
     Every hook is optional except ``summarize_fn``; ``None`` means "this
     caller doesn't perform this step" (e.g. reprocess never compresses, and
     never runs speaker review — see fork (b) in the module docstring).
-    Hooks own their own error handling — this function does not catch
-    exceptions from any of them, so an uncaught hook exception propagates to
-    the caller exactly as the pre-refactor inline code did.
+    Hooks own their own error handling — an uncaught hook exception
+    propagates to the caller unchanged, exactly as the pre-refactor inline
+    code did.
+
+    ``step_callback`` is the run's ``ProcessingSteps`` tracker (wire shape in
+    :mod:`scarecrow.processing_steps`; ``None`` reports nothing).  Each step
+    reports ``running`` then ``done`` (compress, diarize, speaker_review,
+    generate, review); a step this call does not run is ``skipped``.  On the
+    way out, an escaping hook exception marks its step failed (or skipped for
+    an owner stop) and every unfinished step skipped.
 
     ``diarize_fn`` returns ``(diar_ran, diar_events, diar_elapsed)`` — each
     caller measures ``diar_elapsed`` itself (the two callers' original code
     started their timers at different points, so this preserves each
     caller's exact timing granularity rather than imposing one here).
     """
+    steps = step_callback if step_callback is not None else ProcessingSteps()
     if compress_fn is not None:
-        compress_fn()
+        with steps.step(Step.COMPRESS):
+            compress_fn()
+    else:
+        steps.skip(Step.COMPRESS, detail=NOT_NEEDED)
 
     if skip_summary:
         progress_callback("Summary skipped (quick quit).")
+        steps.skip(
+            Step.DIARIZE,
+            Step.SPEAKER_REVIEW,
+            Step.GENERATE,
+            Step.REVIEW,
+            detail=SUMMARY_SKIPPED,
+        )
         return PostSessionResult(skipped=True)
 
     diar_ran = False
     diar_elapsed = 0.0
     diar_events: list[dict] = []
     if diarize_fn is not None:
-        diar_ran, diar_events, diar_elapsed = diarize_fn()
+        with steps.step(Step.DIARIZE):
+            diar_ran, diar_events, diar_elapsed = diarize_fn()
+    else:
+        steps.skip(Step.DIARIZE, detail=NOT_NEEDED)
 
     if diar_ran and speaker_review_hook is not None:
-        speaker_review_hook(diar_events)
+        with steps.step(Step.SPEAKER_REVIEW):
+            speaker_review_hook(diar_events)
+    else:
+        steps.skip(Step.SPEAKER_REVIEW, detail=NOT_NEEDED)
 
     summ_t0 = time.monotonic()
-    result = summarize_fn()
+    with steps.step(Step.GENERATE):
+        result = summarize_fn()
     if result and review_fn is not None:
-        result = review_fn(result) or result
+        with steps.step(Step.REVIEW):
+            result = review_fn(result) or result
+    else:
+        steps.skip(Step.REVIEW, detail=NOT_NEEDED)
     summ_elapsed = time.monotonic() - summ_t0
 
     return PostSessionResult(

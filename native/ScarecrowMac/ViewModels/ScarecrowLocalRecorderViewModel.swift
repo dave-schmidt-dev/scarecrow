@@ -117,6 +117,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public internal(set) var micGain = "normal"
     @Published public internal(set) var systemGain = "normal"
     @Published public internal(set) var processingProgress: String?
+    /// The Process run in step order. Decisions and the run's end leave it alone so the
+    /// outcome stays readable; only the next recording's start clears it.
+    @Published public internal(set) var processingSteps: [ScarecrowProcessingStep] = []
     @Published public internal(set) var isRequestingMicrophonePermission = false
     @Published public internal(set) var isStarting = false
     @Published public internal(set) var isPausing = false

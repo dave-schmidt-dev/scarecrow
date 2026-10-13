@@ -12,10 +12,12 @@ from pathlib import Path
 
 from scarecrow.capture_resources import ResourceState
 from scarecrow.decision_runtime import DurableDecisionAdapter
+from scarecrow.processing_steps import SUMMARY_SKIPPED, ProcessingSteps
 from scarecrow.runtime_protocol import (
     PROCESSING_CONTROL_FILENAME,
     DecisionRequest,
 )
+from scarecrow.runtime_protocol import ProcessingStepName as Step
 from scarecrow.session import (
     PHASE_AWAITING_DECISION,
     Session,
@@ -126,6 +128,11 @@ class PostprocessingMixin:
                     run_native_post_session_pipeline,
                 )
 
+                # Inert until the native path is known; the legacy branch
+                # reports no steps.
+                steps = ProcessingSteps()
+                step_error: BaseException | None = None
+                step_stopped = False
                 try:
                     selection_for_session = getattr(
                         runtime, "capture_component_selection_for", None
@@ -155,6 +162,12 @@ class PostprocessingMixin:
                         component_processing_owner=processing_owner,
                         selection=capture_selection,
                     )
+                    if not legacy_default:
+                        steps = ProcessingSteps(
+                            getattr(runtime, "emit_processing_step", None),
+                            stop_errors=(NativePipelineControlRequestedError,),
+                        )
+                        steps.announce()
                     if not skip_summary and not legacy_default:
                         from scarecrow.native_runtime.summary_admission import (
                             capture_summary_job,
@@ -166,6 +179,7 @@ class PostprocessingMixin:
                         )
 
                         progress = runtime.emit_status
+                        steps.start(Step.ADMISSION)
                         progress("Preparing immutable summary admission")
                         try:
                             if job_for_run is None:
@@ -215,9 +229,12 @@ class PostprocessingMixin:
                                     lambda: None,
                                 )(),
                             )
-                        except NativePipelineIncompleteError:
+                            steps.done(Step.ADMISSION)
+                        except NativePipelineIncompleteError as exc:
+                            steps.fail(Step.ADMISSION, exc)
                             raise
                         except Exception as exc:
+                            steps.fail(Step.ADMISSION, exc)
                             admission_error = (
                                 "Pinned selection unavailable: immutable admission "
                                 f"required ({type(exc).__name__}: {exc})"
@@ -227,6 +244,8 @@ class PostprocessingMixin:
                                 f"Summary admission failed: {admission_error}",
                                 warning=True,
                             )
+                    else:
+                        steps.skip(Step.ADMISSION, detail=SUMMARY_SKIPPED)
                     result = run_native_post_session_pipeline(
                         session,
                         n_segments=n_segments,
@@ -243,15 +262,19 @@ class PostprocessingMixin:
                         progress_callback=runtime.emit_status,
                         skip_summary=skip_summary,
                         processing_control=self.processing_control,
+                        step_callback=steps,
                     )
                     summary_skipped = bool(getattr(result, "skipped", False))
+                    steps.start(Step.PUBLISH)
                     self.complete_postprocessing()
+                    steps.done(Step.PUBLISH)
                     success = True
                     if summary_skipped:
                         # The quick stop has been honored; any later run of
                         # this owner is a deliberate full pipeline.
                         self.skip_summary = False
                 except NativePipelineControlRequestedError as control:
+                    step_error = control
                     try:
                         self.finish_processing_control(control.action)
                         success = True
@@ -264,10 +287,12 @@ class PostprocessingMixin:
                             f"Processing control failed: {error}", warning=True
                         )
                 except Exception as exc:
+                    step_error = exc
                     control = None
                     with contextlib.suppress(Exception):
                         control = self.processing_control()
                     if control in {"skip", "discard"}:
+                        step_stopped = True
                         try:
                             self.finish_processing_control(control)
                             success = True
@@ -283,6 +308,8 @@ class PostprocessingMixin:
                             f"Post-processing incomplete: {error}", warning=True
                         )
                 finally:
+                    # Every step ends terminal before pipeline_finished.
+                    steps.close(step_error, stopped=step_stopped)
                     with self._lock:
                         self._pipeline_thread = None
                         retry = self._pipeline_retry_requested and not success
