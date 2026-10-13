@@ -224,18 +224,51 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         walk(root, depth: 0)
         return values
     }
-    private func press(_ id: String, in host: NSView) throws {
-        let element = try XCTUnwrap(axElements(host).first { axValue($0, "accessibilityIdentifier") as? String == id },
-                                   "Actual root AX element missing: \(id)")
-        if let action = element as? any NSAccessibilityButton {
-            XCTAssertTrue(action.accessibilityPerformPress(), id)
-        } else {
-            let selector = NSSelectorFromString("accessibilityPerformPress")
-            guard element.responds(to: selector) else { try unavailable("Root AX element \(id) exposes no native press"); return }
-            typealias Press = @convention(c) (AnyObject, Selector) -> Bool
-            let action = unsafeBitCast(element.method(for: selector), to: Press.self)
-            XCTAssertTrue(action(element, selector), id)
-        }
+    /// SwiftUI builds no accessibility tree in this process until an assistive client
+    /// sets `AXEnhancedUserInterface` on the app, and the console may be locked, so the
+    /// tests that read the tree make that same request in-process and restore the prior value.
+    private func enableAccessibility() {
+        let attribute = "AXEnhancedUserInterface" as NSString
+        let set = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        let get = NSSelectorFromString("accessibilityAttributeValue:")
+        let prior = NSApp.perform(get, with: attribute)?.takeUnretainedValue() ?? NSNumber(value: false)
+        _ = NSApp.perform(set, with: NSNumber(value: true), with: attribute)
+        addTeardownBlock { @MainActor in _ = NSApp.perform(set, with: prior, with: attribute) }
+    }
+    /// SwiftUI adds accessibility nodes lazily, so poll until the element is there.
+    private func axElement(_ host: NSView, timeout: TimeInterval = 15,
+                           _ matches: (NSObject) -> Bool) async -> NSObject? {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            settleAppKit(host)
+            if let found = axElements(host).first(where: matches) { return found }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        } while Date() < deadline
+        return nil
+    }
+    private func axElement(_ id: String, in host: NSView) async throws -> NSObject {
+        let element = await axElement(host) { axValue($0, "accessibilityIdentifier") as? String == id }
+        return try XCTUnwrap(element, "Actual root AX element missing: \(id)")
+    }
+    /// Performs the element's native press; a missing action fails, it never skips.
+    private func performPress(_ element: NSObject, _ name: String) throws {
+        let selector = NSSelectorFromString("accessibilityPerformPress")
+        XCTAssertTrue(element.responds(to: selector), "\(name) exposes no native press")
+        typealias Press = @convention(c) (AnyObject, Selector) -> Bool
+        XCTAssertTrue(unsafeBitCast(element.method(for: selector), to: Press.self)(element, selector), name)
+    }
+    private func press(_ id: String, in host: NSView) async throws {
+        try performPress(try await axElement(id, in: host), id)
+    }
+    /// Polls the mounted tree until the path field is (or is no longer) present.
+    private func settle(_ host: NSView, pathField present: Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(10)
+        repeat {
+            settleAppKit(host)
+            if descendants(host).contains(where: { $0.accessibilityIdentifier() == "models.gguf.path" }) == present { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        } while Date() < deadline
+        return false
     }
     private func export(_ host: NSView, _ name: String) throws {
         host.layoutSubtreeIfNeeded()
@@ -247,49 +280,36 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         }
     }
     func testRootNavigationReturnsWithDraftScrollAndSavedReference() async throws {
-        let f = try fixture(destination: .capture, ordered: true); await drain(f.host)
+        enableAccessibility()
+        let f = try fixture(destination: .capture); await drain(f.host)
+        XCTAssertFalse(descendants(f.host).contains { $0.accessibilityIdentifier() == "models.gguf.path" })
+        _ = try await axElement("scarecrow.page.capture", in: f.host)
         try export(f.host, "navigation.capture")
-        await drain(f.host)
-        print("ROOT AX IDS", axElements(f.host).compactMap { axValue($0, "accessibilityIdentifier") as? String })
-        print("ROOT AX COUNTS", axElements(f.host).count, f.host.accessibilityChildren()?.count ?? -1,
-              descendants(f.host).map { String(describing: type(of: $0)) })
-        let topPoint = NSPoint(x: 80, y: 186)
-        let point = NSPoint(x: topPoint.x, y: f.host.isFlipped ? topPoint.y : f.host.bounds.height - topPoint.y)
-        let location = f.host.convert(point, to: nil)
-        let down = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: location,
-            modifierFlags: [], timestamp: 1, windowNumber: f.window.windowNumber, context: nil,
-            eventNumber: 1, clickCount: 1, pressure: 1))
-        let up = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: location,
-            modifierFlags: [], timestamp: 1.1, windowNumber: f.window.windowNumber, context: nil,
-            eventNumber: 2, clickCount: 1, pressure: 0))
-        print("ROOT MOUSE TARGET", f.host.isFlipped, f.window.windowNumber,
-              f.host.hitTest(point).map { String(describing: type(of: $0)) } ?? "none")
-        if orderedMode {
-            f.window.sendEvent(down); f.window.sendEvent(up)
-        } else {
-            f.host.mouseDown(with: down); f.host.mouseUp(with: up)
-        }
-        await drain(f.host)
+        try await press("scarecrow.nav.settings", in: f.host)
+        let arrived = await settle(f.host, pathField: true)
+        XCTAssertTrue(arrived, "Settings navigation did not mount the Models path field")
         try export(f.host, "navigation.settings")
-        guard descendants(f.host).contains(where: { $0.accessibilityIdentifier() == "models.gguf.path" }) else {
-            try unavailable("AX traversal plus own-window and own-responder mouse probes could not navigate fixture NSWindow(windowNumber\(f.window.windowNumber)); actual root navigation remains Unverified")
-            return
-        }
-        // If a future headless host exposes the real navigation actions, require
-        // their complete round trips instead of treating one click as success.
         try enter("/synthetic/navigation.gguf", f.host); await drain(f.host)
         XCTAssertTrue(try action("inspect", f.host).accessibilityPerformPress()); await drain(f.host)
         XCTAssertTrue(try action("save", f.host).accessibilityPerformPress()); await drain(f.host)
-        let requests = f.bridge.calls.count
+        XCTAssertEqual(f.bridge.asset?["path"] as? String, "/synthetic/navigation.gguf")
+        XCTAssertEqual(f.bridge.revision, 1)
+        // Remounting rereads settings; inspection and configuration must not repeat.
+        let requests = f.bridge.calls.filter { $0 != "component_settings" }
+        XCTAssertEqual(requests, ["component_inspect", "component_select"])
         for destination in ["capture", "recordings"] {
-            try press("scarecrow.nav.\(destination)", in: f.host); await drain(f.host)
-            XCTAssertFalse(descendants(f.host).contains { $0.accessibilityIdentifier() == "models.gguf.path" })
+            try await press("scarecrow.nav.\(destination)", in: f.host)
+            let left = await settle(f.host, pathField: false)
+            XCTAssertTrue(left, "Leaving Settings did not unmount the Models path field")
+            _ = try await axElement("scarecrow.page.\(destination)", in: f.host)
             try export(f.host, "navigation.\(destination).roundtrip")
-            try press("scarecrow.nav.settings", in: f.host); await drain(f.host)
+            try await press("scarecrow.nav.settings", in: f.host)
+            let returned = await settle(f.host, pathField: true)
+            XCTAssertTrue(returned, "Returning to Settings did not remount the Models path field")
             XCTAssertEqual(try field(f.host).stringValue, "/synthetic/navigation.gguf")
             XCTAssertEqual(f.bridge.asset?["path"] as? String, "/synthetic/navigation.gguf")
             XCTAssertEqual(f.bridge.revision, 1)
-            XCTAssertEqual(f.bridge.calls.count, requests)
+            XCTAssertEqual(f.bridge.calls.filter { $0 != "component_settings" }, requests)
         }
     }
     private func field(_ host: NSView) throws -> NSTextField {
@@ -356,7 +376,8 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         XCTAssertEqual(wire.asset?["path"] as? String, "/synthetic/selected.gguf")
     }
     func testMetadataExtremesExpandedRemainReachable() async throws {
-        let f = try fixture(ordered: true); f.bridge.name = String(repeating: "N", count: 512)
+        enableAccessibility()
+        let f = try fixture(); f.bridge.name = String(repeating: "N", count: 512)
         f.bridge.architecture = String(repeating: "A", count: 512)
         f.bridge.license = String(repeating: "L", count: 512)
         await drain(f.host); try enter("/" + String(repeating: "p", count: 4095), f.host); await drain(f.host)
@@ -371,21 +392,48 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         XCTAssertEqual(f.bridge.calls.count, requests)
         XCTAssertEqual(try field(f.host).stringValue, invalid)
         try export(f.host, "metadata.invalid-unicode.preserved")
-        print("ROOT METADATA AX CHILDREN", f.host.accessibilityChildren()?.count ?? -1)
-        guard orderedMode else {
-            try unavailable("Actual SwiftUI Reference details disclosure is absent from the un-ordered root AX tree; expanded extreme metadata remains Unverified")
-            return
-        }
-        try enter("/" + String(repeating: "p", count: 4095), f.host); await drain(f.host)
+        // A valid Unicode draft inspects, stays editable, and edits again after the inspection.
+        let unicode = "/synthetic/metadataé.gguf"
+        try enter(unicode, f.host); await drain(f.host)
         XCTAssertTrue(try action("inspect", f.host).accessibilityPerformPress()); await drain(f.host)
-        let disclosure = try XCTUnwrap(axElements(f.host).first {
-            axValue($0, "accessibilityLabel") as? String == "Reference details"
-        }, "Actual Reference details disclosure missing in ordered root")
-        try nativePress(disclosure); await drain(f.host)
-        let labels = axElements(f.host).compactMap { axValue($0, "accessibilityLabel") as? String }
-        XCTAssertTrue(labels.contains(f.bridge.name), "Expanded model name missing")
-        XCTAssertTrue(labels.contains("Architecture: \(f.bridge.architecture)"), "Expanded architecture missing")
-        XCTAssertTrue(labels.contains("License metadata: \(f.bridge.license!)"), "Expanded license missing")
+        XCTAssertEqual(f.bridge.calls.count, requests + 1)
+        let input = try field(f.host)
+        XCTAssertTrue(input.isEditable && input.isEnabled, "Inspection locked the Unicode draft")
+        XCTAssertEqual(input.stringValue, unicode)
+        let edited = "/synthetic/métadata-ü.gguf"
+        try enter(edited, f.host); await drain(f.host)
+        XCTAssertEqual(try field(f.host).stringValue, edited)
+        XCTAssertEqual(f.defaults.string(forKey: "models.gguf.draft"), edited)
+        try enter(unicode, f.host); await drain(f.host)
+        XCTAssertTrue(try action("inspect", f.host).accessibilityPerformPress()); await drain(f.host)
+        let found = await axElement(f.host) { axValue($0, "accessibilityLabel") as? String == "Reference details" }
+        let disclosure = try XCTUnwrap(found, "Actual Reference details disclosure missing")
+        try performPress(disclosure, "Reference details")
+        // The expanded rows reach the accessibility tree a turn after the press.
+        var expanded: [NSObject] = []
+        for text in [f.bridge.name, "Architecture: \(f.bridge.architecture)", "License metadata: \(f.bridge.license!)"] {
+            // SwiftUI exposes these rows as static text whose string is the AX value.
+            let row = await axElement(f.host) { axValue($0, "accessibilityValue") as? String == text }
+            expanded.append(try XCTUnwrap(row, "Expanded metadata row missing: \(text.prefix(24))"))
+        }
+        XCTAssertEqual(axValue(disclosure, "accessibilityValue") as? NSNumber, 1, "Disclosure did not report expanded")
+        try export(f.host, "metadata.extreme.expanded.disclosure")
+        // Every row sits inside the readiness list's document; with the disclosure itself, inside
+        // the Settings page's. SwiftUI reports the disclosure frame wider than its column, so
+        // only the page, which holds that overhang, is asked to contain it.
+        for (scrollID, items) in [("scarecrow.page.settings", [disclosure] + expanded),
+                                  ("models.readiness.scroll", expanded)] {
+            let scroll = try XCTUnwrap(descendants(f.host).compactMap { $0 as? NSScrollView }
+                .first { $0.accessibilityIdentifier() == scrollID }, "\(scrollID) scroll view missing")
+            let document = try XCTUnwrap(scroll.documentView, "\(scrollID) has no document view")
+            let documentFrame = f.window.convertToScreen(document.convert(document.bounds, to: nil))
+            for item in items {
+                let frame = try XCTUnwrap(item as? any NSAccessibilityElementProtocol).accessibilityFrame()
+                XCTAssertFalse(frame.isEmpty)
+                XCTAssertTrue(documentFrame.insetBy(dx: -1, dy: -1).contains(frame),
+                              "Expanded disclosure content \(frame) lies outside \(scrollID) document \(documentFrame)")
+            }
+        }
         for size in ScarecrowMacTextSize.allCases {
             f.defaults.set(size.rawValue, forKey: ScarecrowMacTextSize.userDefaultsKey)
             for width in [720, 1040] {

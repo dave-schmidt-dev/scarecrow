@@ -41,6 +41,98 @@ final class ScarecrowMetadataEditorTests: XCTestCase {
         XCTAssertEqual(row.details, "Keep this draft")
     }
 
+    /// The Rename sheet's own draft state: a refused save must not cost the user their text.
+    func testRenameEditorKeepsTheExactDraftAfterAFailedSaveAndClosesOnRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blockedPath = root.appendingPathComponent("blocked")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data("not a directory".utf8).write(to: blockedPath)
+        let sessionID = "2026-10-08_12-00-01"
+        let session = root.appendingPathComponent(sessionID)
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        let assets = ["manifest.json": "canonical manifest", "audio.wav": "synthetic audio",
+                      "transcript.jsonl": "{}\n"]
+        for (name, body) in assets { try Data(body.utf8).write(to: session.appendingPathComponent(name)) }
+        let working = ScarecrowMacRecordingsViewModel(recordingsDirectory: root)
+        let seeded = await working.saveMetadata(sessionID: sessionID, displayTitle: nil, details: "Original details")
+        XCTAssertTrue(seeded)
+        let row = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: root).load()
+            .first { $0.id == sessionID })
+        XCTAssertEqual(row.details, "Original details")
+
+        // The same editor type the root view presents, over a library that cannot save.
+        let recordings = ScarecrowMacRecordingsViewModel(recordingsDirectory: blockedPath)
+        let editor = ScarecrowMacMetadataEditor()
+        editor.beginRename(row)
+        editor.presentationStarted()
+        XCTAssertTrue(editor.isPresented)
+        let draft = "Retain this exact title"
+        editor.draft = draft
+
+        let closedByFailure = await editor.save(using: recordings)
+        XCTAssertFalse(closedByFailure)
+        XCTAssertTrue(editor.isPresented, "A failed save must leave the editor open")
+        XCTAssertEqual(editor.draft, draft, "A failed save must retain the exact draft")
+        XCTAssertEqual(recordings.metadataSaveError, "Recording details could not be saved.")
+        for (name, body) in assets {
+            XCTAssertEqual(try Data(contentsOf: session.appendingPathComponent(name)), Data(body.utf8))
+        }
+
+        recordings.reconfigure(recordingsDirectory: root)
+        recordings.clearMetadataSaveError()
+        XCTAssertEqual(editor.draft, draft, "Reopening the library must not touch the draft")
+        let closedByRetry = await editor.save(using: recordings)
+        XCTAssertTrue(closedByRetry)
+        XCTAssertFalse(editor.isPresented, "A saved retry closes the editor")
+        XCTAssertEqual(editor.draft, "")
+        XCTAssertNil(recordings.metadataSaveError)
+        let saved = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: root).load()
+            .first { $0.id == sessionID })
+        XCTAssertEqual(saved.displayTitle, draft)
+        XCTAssertEqual(saved.details, "Original details", "Renaming must not rewrite the details")
+        for (name, body) in assets {
+            XCTAssertEqual(try Data(contentsOf: session.appendingPathComponent(name)), Data(body.utf8),
+                           "Metadata retry must preserve canonical \(name)")
+        }
+    }
+
+    func testDetailsEditorSavesOnlyDetailsAndStaysOpenWhenTheDraftChangesDuringTheSave() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sessionID = "2026-10-08_12-00-02"
+        let session = root.appendingPathComponent(sessionID)
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        for name in ["manifest.json", "audio.wav", "transcript.jsonl"] {
+            try Data("synthetic".utf8).write(to: session.appendingPathComponent(name))
+        }
+        let recordings = ScarecrowMacRecordingsViewModel(recordingsDirectory: root)
+        let titled = await recordings.saveMetadata(sessionID: sessionID, displayTitle: "Kept title", details: nil)
+        XCTAssertTrue(titled)
+        let row = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: root).load()
+            .first { $0.id == sessionID })
+        let editor = ScarecrowMacMetadataEditor()
+        editor.beginEditDetails(row)
+        editor.presentationStarted()
+        XCTAssertEqual(editor.draft, "", "The details draft starts from the saved details")
+        editor.draft = "Unicode détails ✓"
+        let saving = Task { await editor.save(using: recordings) }
+        await Task.yield()  // the save has captured its draft and is awaiting the write
+        XCTAssertNotNil(recordings.metadataSavingSessionID)
+        editor.draft = "Newer text typed while saving"
+        let closed = await saving.value
+        XCTAssertFalse(closed, "Text typed during the save must not be discarded by the close")
+        XCTAssertTrue(editor.isPresented)
+        XCTAssertEqual(editor.draft, "Newer text typed while saving")
+        let after = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: root).load()
+            .first { $0.id == sessionID })
+        XCTAssertEqual(after.displayTitle, "Kept title", "Editing details must not rewrite the title")
+        XCTAssertEqual(after.details, "Unicode détails ✓")
+        let retried = await editor.save(using: recordings)
+        XCTAssertTrue(retried)
+        XCTAssertFalse(editor.isPresented)
+    }
+
     func testNameIsSingleValuedAndEditingUpdatesExistingAnnotation() async throws {
         let bridge = CaptureFakeBridge()
         let model = CaptureFakeBridge.model(bridge)

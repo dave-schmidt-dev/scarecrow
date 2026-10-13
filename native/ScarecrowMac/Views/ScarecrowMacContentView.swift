@@ -57,10 +57,7 @@ public struct ScarecrowMacContentView: View {
     @FocusState var captureFocusTarget: CaptureFocusTarget?
     @State var pendingPairingRemoval: ScarecrowPairingRemoval?
     @State var selection: ScarecrowDesign.Destination? = .capture
-    @State var renameTarget: ScarecrowMacRecordingRow?
-    @State var detailsTarget: ScarecrowMacRecordingRow?
-    @State var editDraft = ""
-    @State private var metadataEditorGeneration = 0
+    @StateObject var metadataEditor = ScarecrowMacMetadataEditor()
     @State var sharedAudio: ScarecrowMacSharePayload?
     @State var annotationPane = ScarecrowMacAnnotationPaneState()
     @State var selectedAnnotationID: UUID?
@@ -243,12 +240,12 @@ public struct ScarecrowMacContentView: View {
                 alignment: .topLeading)
             .clipped()
             .sheet(isPresented: Binding(
-                get: { renameTarget != nil || detailsTarget != nil },
-                set: { if !$0 { closeMetadataEditor() } }
+                get: { metadataEditor.isPresented },
+                set: { if !$0 { metadataEditor.close() } }
             )) {
-                metadataEditor
+                metadataEditorSheet
                     .onAppear {
-                        metadataEditorGeneration += 1
+                        metadataEditor.presentationStarted()
                         recordings.clearMetadataSaveError()
                     }
             }
@@ -346,19 +343,19 @@ public struct ScarecrowMacContentView: View {
         }
     }
 
-    private var metadataEditor: some View {
-        let isTitle = renameTarget != nil
-        let row = renameTarget ?? detailsTarget
+    private var metadataEditorSheet: some View {
+        let isTitle = metadataEditor.field == .title
+        let row = metadataEditor.row
         let saving = row.map { recordings.metadataSavingSessionID == $0.id } ?? false
         return VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             Text(isTitle ? "Rename Recording" : "Edit Recording Details")
                 .scarecrowFont(.headline).foregroundStyle(Color.scarecrowTextPrimary)
             Group {
                 if isTitle {
-                    TextField("Recording title", text: $editDraft)
+                    TextField("Recording title", text: $metadataEditor.draft)
                         .accessibilityIdentifier("scarecrow.recording.metadata.field")
                 } else {
-                    TextField("Recording details", text: $editDraft, axis: .vertical)
+                    TextField("Recording details", text: $metadataEditor.draft, axis: .vertical)
                         .lineLimit(3...6)
                         .accessibilityIdentifier("scarecrow.recording.metadata.field")
                 }
@@ -372,9 +369,9 @@ public struct ScarecrowMacContentView: View {
             if saving { ProgressView("Saving recording details…").scarecrowFont(.caption) }
             HStack {
                 Spacer()
-                Button("Cancel", role: .cancel, action: closeMetadataEditor)
+                Button("Cancel", role: .cancel) { metadataEditor.close() }
                     .buttonStyle(ScarecrowMacActionButtonStyle()).disabled(saving)
-                Button("Save", action: saveMetadataEdits)
+                Button("Save") { Task { await metadataEditor.save(using: recordings) } }
                     .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
                     .disabled(saving || row == nil)
                     .accessibilityIdentifier("scarecrow.recording.metadata.save")
@@ -418,29 +415,4 @@ public struct ScarecrowMacContentView: View {
         }
         model.legacyRecoveryNotice = notice
     }
-
-    private func saveMetadataEdits() {
-        guard let row = renameTarget ?? detailsTarget,
-              recordings.metadataSavingSessionID == nil else { return }
-        let editingTitle = renameTarget != nil
-        let submittedDraft = editDraft
-        let generation = metadataEditorGeneration
-        let title = editingTitle ? submittedDraft : row.displayTitle
-        let details = editingTitle ? row.details : submittedDraft
-        Task {
-            let saved = await recordings.saveMetadata(
-                sessionID: row.id, displayTitle: title, details: details)
-            guard generation == metadataEditorGeneration,
-                  (renameTarget ?? detailsTarget)?.id == row.id,
-                  editDraft == submittedDraft else { return }
-            if saved { closeMetadataEditor() }
-        }
-    }
-
-    private func closeMetadataEditor() {
-        renameTarget = nil
-        detailsTarget = nil
-        editDraft = ""
-    }
-
 }

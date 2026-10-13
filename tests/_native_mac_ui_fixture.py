@@ -503,7 +503,7 @@ def transport_export(ui, output, run_id, temporary, product):
                 "cleanup",
                 dict(
                     case_removed=True,
-                    run_removed=index == 2,
+                    run_removed=index == len(ui.CASES) - 1,
                     fixture_terminated=True,
                     errors=[],
                 ),
@@ -645,8 +645,9 @@ def assert_attachment_transport(ui, tmp_path, monkeypatch):
         return errors, output
 
     errors, output = scenario("valid")
-    assert errors == [] and len(calls) == 7
-    assert len(list((output / "scratch-evidence/ownership").glob("*.json"))) == 7
+    assert errors == [] and len(calls) == len(ui.CASES)
+    ownership = list((output / "scratch-evidence/ownership").glob("*.json"))
+    assert len(ownership) == len(ui.CASES)
     for kind in [
         "missing",
         "foreign",

@@ -32,13 +32,8 @@ except ModuleNotFoundError as error:
 SCHEME = "ScarecrowMacUITests"
 FIXTURE_ID = "com.zerodelta.scarecrow.mac.root-ui-fixture"
 CASES = (
-    "testRootNavigationDraftAndSavedReference",
     "testRootHelpFocusRecovery",
-    "testRootExpandedMetadataReachability",
-    "testRootMetadataDraftRetry",
-    "testRootVoiceDraftRetry",
     "testRootLegacyRecoverySuccess",
-    "testRootLegacyRecoveryRefusal",
 )
 
 
@@ -388,7 +383,7 @@ def run_mac_ui_tests(
         try:
             run(command, timeout=xcode_timeout)
             progress(
-                "seven root XCUI journeys passed; "
+                f"{len(CASES)} root XCUI journeys passed; "
                 "exact nonce preference cleanup required"
             )
         except BaseException as error:

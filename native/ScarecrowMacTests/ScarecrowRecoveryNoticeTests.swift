@@ -1,7 +1,9 @@
+import AppKit
 import Foundation
 import Combine
+import SwiftUI
 import XCTest
-import ScarecrowShared
+@_spi(Testing) import ScarecrowShared
 @testable import ScarecrowMac
 
 @MainActor
@@ -94,6 +96,57 @@ final class ScarecrowRecoveryNoticeTests: XCTestCase {
         XCTAssertTrue(model.canChangeRecordingsDirectory)
     }
 
+    /// The refused reprocess the Recordings journey used to prove: exactly one command, sent only
+    /// after the explicit reprocess call, and a refusal the user can read on Capture beside the
+    /// notice that still offers review.
+    func testRefusedLegacyReprocessRendersItsErrorAndSentExactlyOneCommand() async throws {
+        let bridge = RecoveryNoticeBridge()
+        bridge.holdRecovery = true
+        defer { bridge.finishRecovery() }
+        let dispatched = expectation(description: "Validation entered before refusal")
+        bridge.onRecoveryDispatched = { dispatched.fulfill() }
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge, microphonePermission: RecoveryNoticePermission())
+        model.connectionState = .connected
+        model.runtimeState = .idle
+        let mounted = try mountRoot(model)
+        let frame = Data(#"{"type":"event","event":"warning","state":"idle","payload":{"text":"1 interrupted legacy recording needs review.","recovery_kind":"legacy","recovery_count":1}}"#.utf8)
+        model.apply(event: try XCTUnwrap(ScarecrowBridgeFrameParser.parse(frame)))
+        await drain(mounted)
+        let noticeText = try ScarecrowRenderedText.read(mounted)
+        XCTAssertTrue(noticeText.contains("1 interrupted legacy recording needs review"), noticeText)
+        XCTAssertTrue(bridge.commands.isEmpty, "Showing the notice must not send a command")
+
+        let digest = String(repeating: "c", count: 64)
+        model.reprocessLegacyRecording(sessionID: "2026-10-08_12-00-04", markerDigest: digest)
+        await fulfillment(of: [dispatched], timeout: 2)
+        XCTAssertEqual(bridge.commands.count, 1)
+        let refusal = "Synthetic legacy reprocessing refusal; original recovery files were retained."
+        let completed = expectation(description: "Refusal clears pending admission")
+        let completion = model.$isCheckingLegacyRecording.dropFirst().sink { if !$0 { completed.fulfill() } }
+        defer { completion.cancel() }
+        bridge.finishRecovery(error: ScarecrowBridgeClientError.commandFailed(refusal))
+        await fulfillment(of: [completed], timeout: 2)
+        await drain(mounted)
+
+        var rendered = ""
+        for _ in 0..<40 where !Self.squashed(rendered).contains(Self.squashed(refusal)) {
+            rendered = try ScarecrowRenderedText.read(mounted)
+            await drain(mounted)
+        }
+        XCTAssertTrue(Self.squashed(rendered).contains(Self.squashed(refusal)),
+                      "The refusal must be readable on Capture: \(rendered)")
+        XCTAssertTrue(rendered.contains("interrupted legacy recording"), "The review notice must remain: \(rendered)")
+        XCTAssertEqual(model.errorMessage, refusal)
+        XCTAssertEqual(model.legacyRecoveryNotice?.count, 1)
+        XCTAssertEqual(bridge.commands.count, 1, "A refusal must not trigger a second command")
+        XCTAssertEqual(bridge.commands.first?.name, "recover")
+        XCTAssertEqual(bridge.commands.first?.payload, [
+            "session_dir": "2026-10-08_12-00-04", "action": "reprocess_legacy",
+            "expected_marker_digest": digest,
+        ])
+    }
+
     func testLegacyRecoveryNoticeIsTypedAndModelKeepsItsCountAndText() throws {
         let frame = Data(#"{"type":"event","event":"warning","state":"idle","payload":{"text":"Two interrupted recordings need review.","recovery_kind":"legacy","recovery_count":2}}"#.utf8)
         let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(frame))
@@ -153,6 +206,57 @@ final class ScarecrowRecoveryNoticeTests: XCTestCase {
             "action": "reprocess_legacy",
             "expected_marker_digest": digest,
         ])
+    }
+}
+
+extension ScarecrowRecoveryNoticeTests {
+    /// OCR may re-break a wrapped line, so compare letters and digits only.
+    fileprivate static func squashed(_ text: String) -> String {
+        text.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    fileprivate func mountRoot(_ model: ScarecrowLocalRecorderViewModel) throws -> NSView {
+        let suite = "ScarecrowRecoveryNotice.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let nearby = ScarecrowMacNearbyViewModel(keychain: ScarecrowNearbyKeychain(
+            service: suite, defaults: defaults, useVolatileStore: true), recordingsDirectory: directory)
+        let root = ScarecrowMacContentView(model: model, recordingsDirectory: directory,
+            componentClient: ScarecrowComponentClient { role, completion in
+                completion(.success(.init(role: role, state: .unknown, observedAt: Date(), source: "synthetic recovery")))
+                return {}
+            }, componentDraftStorage: defaults, nearbyModel: nearby, initialDestination: .capture)
+        let host = NSHostingView(rootView: AnyView(root.defaultAppStorage(defaults)))
+        host.frame = NSRect(x: 0, y: 0, width: 1280, height: 800)
+        host.appearance = NSAppearance(named: .darkAqua)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        addTeardownBlock { @MainActor in
+            window.contentView = nil
+            window.close()
+            model.disconnect()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        return host
+    }
+
+    /// SwiftUI needs AppKit run-loop turns, not just Task yields, to apply model changes.
+    fileprivate func drain(_ host: NSView) async {
+        let deadline = Date().addingTimeInterval(0.25)
+        repeat {
+            turn(host)
+            try? await Task.sleep(for: .milliseconds(5))
+        } while Date() < deadline
+        host.layoutSubtreeIfNeeded()
+    }
+
+    private func turn(_ host: NSView) {
+        host.layoutSubtreeIfNeeded()
+        host.window?.displayIfNeeded()
+        _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
     }
 }
 

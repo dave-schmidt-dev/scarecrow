@@ -517,13 +517,19 @@ def test_ui_scheme_targets_owned_fixture_and_registers_three_cases(tmp_path) -> 
         ).read_text()
     )
     assert set(re.findall(r"func (test\w+)\(", journeys)) == set(CASES)
-    assert len(CASES) == 7
+    assert len(CASES) == 2
     assert "XCTSkip" not in source
     assert "XCUIApplication(url: url)" in source
     assert 'app!.typeText("-focus-probe")' in source
     assert "assertPathKeyboardFocus()" in source
-    assert '"Architecture: " + String(repeating: "A", count: 512)' in source
-    assert '"scarecrow.nav.\\(destination)"' in source
+    for removed in (
+        "testRootNavigationDraftAndSavedReference",
+        "testRootExpandedMetadataReachability",
+        "testRootMetadataDraftRetry",
+        "testRootVoiceDraftRetry",
+        "testRootLegacyRecoveryRefusal",
+    ):
+        assert removed not in journeys
     guard = source.split("let executable =", 1)[1]
     guard = "let executable =" + guard.split("XCTAssertEqual(", 1)[0]
     guard = guard.replace('try XCTUnwrap(receipt["executable"] as? String)', "receipt")
@@ -621,7 +627,8 @@ def test_mac_ui_gate_propagates_failure(tmp_path, monkeypatch) -> None:
     from tests._native_mac_ui_fixture import assert_project_test_signing
 
     assert_project_test_signing(PROJECT.read_text(), commands[0])
-    assert len([x for x in commands[7] if x.startswith("-only-testing:")]) == 7
+    only_testing = [x for x in commands[7] if x.startswith("-only-testing:")]
+    assert len(only_testing) == len(ui.CASES)
     for command in commands[1:7]:
         assert command[:3] == ["codesign", "--verify", "--strict"]
     assert list((tmp_path / ".logs/native-root-ui").glob("*/cleanup.json"))
