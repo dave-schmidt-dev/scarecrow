@@ -168,6 +168,7 @@ class LiveSummaryScheduler(
         self._pending_lines, self._all_lines, self._entries = [], [], []
         self._annotation_events, self._speaker_ops = [], []
         self._included_entries = set()
+        self._unavailable_kinds: set[str] = set()  # kinds the child rejected
         self._stop_event = threading.Event()
         self._status = STATUS_OK
         self._last_refresh = self._next_allowed = self._suspended_total = 0.0
@@ -481,9 +482,13 @@ class LiveSummaryScheduler(
                 return False
             if self._clock() < self._next_allowed:
                 return False
-            if pending and (
-                self._pending_words >= self._word_trigger
-                or self._clock() - self._last_refresh >= self._refresh_interval
+            if (
+                pending
+                and "summary" not in self._unavailable_kinds
+                and (
+                    self._pending_words >= self._word_trigger
+                    or self._clock() - self._last_refresh >= self._refresh_interval
+                )
             ):
                 return True
             return self._annotation_dirty
@@ -555,6 +560,8 @@ class LiveSummaryScheduler(
             if not self._valid_generation(generation) or not self._projection_ready:
                 return
             stored, pending = self._stored_state, list(self._pending_lines)
+            if "summary" in self._unavailable_kinds:
+                pending = []  # notes and context still run on the kept child
         if pending and not self._run_pass_a(generation, stored, pending):
             # Reconcile edits/deletes even when conversation coverage failed.
             self._update_display(generation)
@@ -637,8 +644,10 @@ class LiveSummaryScheduler(
                 if not self._in_flight:
                     self._set_activity(None)
 
-    def _child_handle(self) -> object | None:
+    def _child_handle(self, kind: str | None = None) -> object | None:
         with self._lock:
+            if kind in self._unavailable_kinds:
+                return None
             if self._child is not None:
                 return self._child
             if self._child_failed or self._session_dir is None:

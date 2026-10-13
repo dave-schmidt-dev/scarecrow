@@ -24,7 +24,7 @@ from scarecrow.live_summary_labels import (
     _speaker_label_ids,
     append_reject_record,
 )
-from scarecrow.live_summary_lifecycle import DROP_EXCHANGE_FAILED, DROP_STRUCTURAL
+from scarecrow.live_summary_lifecycle import DROP_EXCHANGE_FAILED
 from scarecrow.live_summary_sections import (
     _LIST_KEYS,
     _PLACEHOLDER,
@@ -51,6 +51,12 @@ MAX_SYSTEMATIC_BACKOFF_SECONDS = 30.0
 SYSTEMATIC_REJECTIONS = frozenset({"invalid_section_shape"})
 WARNING_VALIDATION_REJECTED = "summary_validation_rejected"
 SEED_FILENAME = "live_summary_seed.json"
+# A structural reply stops only its own request kind; the child keeps serving.
+KIND_WARNINGS = {
+    "summary": "summary_unavailable",
+    "context_rebase": "context_rebase_unavailable",
+    "annotation": "annotations_stopped",
+}
 
 
 class StructuralError(RuntimeError):
@@ -434,8 +440,10 @@ class LiveSummaryRequestMixin:
 
     def _composed_status(self) -> str:
         for status in (
+            "summary_unavailable",
             "summary_gap",
             "context_rebase_unavailable",
+            "annotations_stopped",
             "annotations_unavailable",
             "attribution_may_lag",
             "invalid_output",
@@ -446,7 +454,7 @@ class LiveSummaryRequestMixin:
 
     def _exchange(self, request: Request, generation: int):
         formatting = request.kind == "format"
-        child = self._child_handle()
+        child = self._child_handle(request.kind)
         if child is None:
             return None, "structural", None
         try:
@@ -477,11 +485,16 @@ class LiveSummaryRequestMixin:
             self._transport_succeeded(request.kind)
             return raw, "content", child
         except StructuralError:
-            self._drop_child(child, reason=DROP_STRUCTURAL, kind=request.kind)
-            if formatting:
-                self._format_unavailable = True
-            else:
-                self._child_failed = True
+            # The child answered and keeps serving: stop only this request kind.
+            with self._lock:
+                if not self._valid_generation(generation):
+                    return None, "structural", child
+                if formatting:
+                    self._format_unavailable = True
+                else:
+                    self._unavailable_kinds.add(request.kind)
+                    self._warnings.add(KIND_WARNINGS[request.kind])
+            log.warning("Live summary request kind stopped: kind=%s", request.kind)
             return None, "structural", child
         except Exception as exc:
             valid = self._valid_generation(generation)

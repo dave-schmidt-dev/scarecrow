@@ -271,6 +271,7 @@ TEST_FILES=(
   tests/test_legacy_summary_compatibility.py
   tests/test_legacy_summary_producers.py
   tests/test_task_review.py
+  tests/test_followup_time.py
   tests/test_sys_audio.py
   tests/test_system_audio_terminal_integrity.py
   tests/test_system_routing_boundary.py
@@ -283,6 +284,8 @@ TEST_FILES=(
   tests/test_transcriber.py
   tests/test_transcript_words.py
   tests/test_batching.py
+  tests/test_capture_submit_metric.py
+  tests/test_mic_drain_instrumentation.py
   tests/test_batch_policy.py
   tests/test_batch_jobs.py
   tests/test_batch_terminal_integrity.py
@@ -305,6 +308,7 @@ TEST_FILES=(
   tests/test_app_interrupted_sessions.py
   tests/test_native_interrupted_session_recovery.py
   tests/test_aec_warmup_analyzer.py
+  tests/test_analyze_capture_quality.py
   tests/test_device_switch_analyzer.py
   tests/test_shutdown_steps.py
   tests/test_app_rotation_guard.py
@@ -435,6 +439,7 @@ TEST_FILES=(
   tests/test_live_summary_child.py
   tests/test_live_summary_grammar.py
   tests/test_live_summary_requests.py
+  tests/test_live_summary_structural_scope.py
   tests/test_live_summary_annotations.py
   tests/test_live_transcript_projection.py
   tests/test_live_transcript_format.py

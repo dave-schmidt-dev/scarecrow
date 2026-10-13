@@ -38,6 +38,7 @@ from scarecrow.live_summary_requests import (
     parse_output,
     recent_context,
 )
+from scarecrow.live_summary_roster import ATTRIBUTION_MAY_LAG
 from scarecrow.live_summary_sections import (
     _LIST_KEYS,
     speaker_name_map,
@@ -279,6 +280,9 @@ class LiveSummaryAnnotationMixin:
                     and failed_evidence_matches
                 ):
                     return
+                if "context_rebase" in self._unavailable_kinds:
+                    self._hold_stale_history(signature, failed_evidence_matches)
+                    return
                 job = self._context_rebase_job
                 if job is not None and (
                     job["signature"] != signature
@@ -509,6 +513,22 @@ class LiveSummaryAnnotationMixin:
                 self._warnings.discard("context_rebase_unavailable")
                 return
 
+    def _hold_stale_history(self, signature, failed_evidence_matches: bool) -> None:
+        """Flag history no rebase can re-derive after the child rejected one.
+
+        Lock held. A changed speaker on a line the failed rebase covered (a
+        merge, assignment or roster move) also flags attribution. Recording the
+        current state as failed keeps the change from re-arming the refresh.
+        """
+        self._warnings.add("context_rebase_unavailable")
+        if self._context_failed_evidence_ids and not failed_evidence_matches:
+            self._warnings.add(ATTRIBUTION_MAY_LAG)
+        ids = tuple(sorted(self._included_entries))
+        self._context_failed_signature = signature
+        self._context_failed_evidence_ids = ids
+        self._context_failed_evidence_signature = self._context_evidence_signature(ids)
+        self._context_rebase_job = None
+
     @staticmethod
     def _attribute_names(text: str, speaker_ids, speaker_names) -> str:
         """Store model-selected IDs so display names remain renameable."""
@@ -563,6 +583,9 @@ class LiveSummaryAnnotationMixin:
             with self._lock:
                 record = self._overlays.get(identity)
                 if not record or record["status"] in {"ok", "failed"}:
+                    continue
+                if "annotation" in self._unavailable_kinds:
+                    record["status"] = "failed"  # the child rejects note output
                     continue
             if not self._valid_generation(generation) or self._busy():
                 break
@@ -632,7 +655,10 @@ class LiveSummaryAnnotationMixin:
                 return
             self._sync_annotations()
             self._warnings.discard("annotations_unavailable")
-            if any(r["status"] != "ok" for r in self._overlays.values()):
+            # Stopped notes are not retryable; annotations_stopped covers them.
+            if "annotation" not in self._unavailable_kinds and any(
+                r["status"] != "ok" for r in self._overlays.values()
+            ):
                 self._warnings.add("annotations_unavailable")
             current_contexts = _context_revisions(
                 annotation_revisions(self._annotation_events)

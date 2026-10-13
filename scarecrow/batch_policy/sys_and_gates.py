@@ -92,6 +92,7 @@ class _SysDrainGatesMixin:
             # "Skipping low-speech buffer" branch (see batch_policy.py ~L554)
             # and in _mic_abs_floor_gate_helper's "audio is None" branch.
             self._sys_batch_window_start = elapsed
+            self._mark_window_advance("sys", "low_speech")
             return True
 
         batch_elapsed = self._sys_batch_window_start
@@ -161,6 +162,7 @@ class _SysDrainGatesMixin:
             # The drain consumed this window even though no transcript was
             # admitted; do not stamp the next accepted buffer with its start.
             self._sys_batch_window_start = elapsed
+            self._mark_window_advance("sys", "flush_suppressed")
             return None
         return audio
 
@@ -242,6 +244,9 @@ class _SysDrainGatesMixin:
                     f"Suppressed {self._mic_abs_floor_suppressed_count} "
                     "near-silence mic buffer(s)"
                 )
+            # Every caller then advances the mic stamp, or submits a pending
+            # streak whose own window mark _take_low_floor_pending restores.
+            self._mark_window_advance("mic", "abs_floor")
             return None
         return audio
 

@@ -86,7 +86,11 @@ class _MicLowFloorMixin:
                 low_speech_ratio = cfg.VAD_MIN_SPEECH_RATIO * 2
                 if low_ratio < low_speech_ratio:
                     self._log_mic_drain_diagnostics(
-                        mic, drained_audio, chunk_energies, gate_branch="suppressed"
+                        mic,
+                        drained_audio,
+                        chunk_energies,
+                        gate_branch="suppressed",
+                        window_elapsed=self._batch_window_start,
                     )
                     log.debug(
                         "Skipping low-speech buffer (%.0f%% < %.0f%%)",
@@ -100,11 +104,14 @@ class _MicLowFloorMixin:
                     # This window was destructively drained and cannot be
                     # merged into a later batch, so advance its boundary.
                     self._batch_window_start = elapsed
+                    self._mark_window_advance("mic", "low_speech")
                     return True
 
                 pending_low_floor_streak = (
                     self._low_floor_streak + 1 < cfg.VAD_LOW_FLOOR_STREAK
                 )
+                # The drain completing the streak is its submit; the label and
+                # window start join it to that submit's mic_stt_result.
                 self._log_mic_drain_diagnostics(
                     mic,
                     drained_audio,
@@ -112,7 +119,12 @@ class _MicLowFloorMixin:
                     gate_branch=(
                         "pending_low_floor_streak"
                         if pending_low_floor_streak
-                        else "submitted"
+                        else "submitted_streak_confirmed"
+                    ),
+                    window_elapsed=(
+                        self._low_floor_pending_elapsed
+                        if self._low_floor_streak
+                        else self._batch_window_start
                     ),
                 )
                 if self._low_floor_streak == 0:
@@ -122,7 +134,9 @@ class _MicLowFloorMixin:
                     # eventual submit (whenever the streak completes) will
                     # use as its window-start.
                     self._low_floor_pending_elapsed = self._batch_window_start
+                    self._low_floor_pending_mark = self._window_marks.get("mic")
                 self._batch_window_start = elapsed
+                self._mark_window_advance("mic", "low_floor_pending")
                 self._low_floor_pending_audio.append(audio)
                 self._low_floor_streak += 1
                 log.debug(
@@ -181,12 +195,21 @@ class _MicLowFloorMixin:
             chunk_energies,
             preserve_below_floor=preserve_below_floor,
         )
+        submitted_gate = (
+            "submitted_burst_rescue"
+            if profile is not None and not profile.accepted
+            else "submitted_primary"
+        )
         pending = self._take_low_floor_pending()
         if pending is not None:
-            self._log_mic_drain_diagnostics(
-                mic, drained_audio, chunk_energies, gate_branch="submitted"
-            )
             pending_audio, pending_elapsed = pending
+            self._log_mic_drain_diagnostics(
+                mic,
+                drained_audio,
+                chunk_energies,
+                gate_branch=submitted_gate,
+                window_elapsed=pending_elapsed,
+            )
             audio = (
                 self._spans.concat([pending_audio, audio], self._sample_rate())
                 if audio is not None and len(audio) > 0
@@ -197,14 +220,22 @@ class _MicLowFloorMixin:
             self._submit_drain("mic", audio, batch_elapsed, allow_busy=allow_busy)
         elif audio is not None and len(audio) > 0:
             self._log_mic_drain_diagnostics(
-                mic, drained_audio, chunk_energies, gate_branch="submitted"
+                mic,
+                drained_audio,
+                chunk_energies,
+                gate_branch=submitted_gate,
+                window_elapsed=self._batch_window_start,
             )
             batch_elapsed = self._batch_window_start
             self._batch_window_start = elapsed
             self._submit_drain("mic", audio, batch_elapsed, allow_busy=allow_busy)
         elif audio is None:
             self._log_mic_drain_diagnostics(
-                mic, drained_audio, chunk_energies, gate_branch="suppressed"
+                mic,
+                drained_audio,
+                chunk_energies,
+                gate_branch="suppressed",
+                window_elapsed=self._batch_window_start,
             )
             # The abs-floor gate rejected a destructively drained window.
             # Pending low-floor audio was handled above; this increment
@@ -219,8 +250,17 @@ class _MicLowFloorMixin:
         energies: list[float],
         *,
         gate_branch: str,
+        window_elapsed: int,
     ) -> None:
-        """Emit one content-free numeric record for a completed mic drain."""
+        """Emit one content-free numeric record for a completed mic drain.
+
+        ``window_elapsed`` is the window start the drain belongs to (for a
+        submit, the ``batch_elapsed`` it was submitted with), the join key to
+        the transcriber's ``mic_stt_result`` line. ``gate_branch`` is
+        ``submitted_primary``, ``submitted_burst_rescue``,
+        ``submitted_streak_confirmed``, ``pending_low_floor_streak`` or
+        ``suppressed``.
+        """
         cfg = self._bindings.cfg
         sample_rate = cfg.SAMPLE_RATE
         window_seconds = len(audio) / sample_rate if sample_rate > 0 else 0.0
@@ -231,11 +271,12 @@ class _MicLowFloorMixin:
         )
         source_class = "aec" if type(mic).__name__ == "EchoCancelledCapture" else "raw"
         log.debug(
-            "mic_vad_drain source=%s window_s=%.3f energy_chunks=%d "
-            "mean_adjusted_energy=%.6f max_adjusted_energy=%.6f "
+            "mic_vad_drain source=%s window_elapsed=%.3f window_s=%.3f "
+            "energy_chunks=%d mean_adjusted_energy=%.6f max_adjusted_energy=%.6f "
             "below_silence_fraction=%.3f longest_below_silence_ms=%.1f "
             "primary_speech_fraction=%.3f low_floor_fraction=%.3f gate=%s",
             source_class,
+            float(window_elapsed),
             window_seconds,
             summary.chunk_count,
             summary.mean_adjusted_energy,
@@ -260,6 +301,7 @@ class _MicLowFloorMixin:
         discard unconfirmed low-floor audio — only silence may."""
         self._low_floor_pending_audio = []
         self._low_floor_pending_elapsed = None
+        self._low_floor_pending_mark = None
         self._low_floor_streak = 0
 
     def _take_low_floor_pending(self) -> tuple[np.ndarray, int] | None:
@@ -288,8 +330,15 @@ class _MicLowFloorMixin:
             self._low_floor_pending_audio, self._sample_rate()
         )
         pending_elapsed = self._low_floor_pending_elapsed
+        pending_mark = self._low_floor_pending_mark
         self._clear_low_floor_accumulator()
         assert pending_elapsed is not None  # streak > 0 guarantees this
+        # The caller submits from the streak's window start, so time it from
+        # the advance that set that start, not from the last streak drain.
+        if pending_mark is None:
+            self._window_marks.pop("mic", None)
+        else:
+            self._window_marks["mic"] = pending_mark
         return pending_audio, pending_elapsed
 
     def _flush_low_floor_boundary(self) -> None:

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from scarecrow.native_runtime.live_publication import LivePublisher
 
 log = logging.getLogger(__name__)
+NO_PCM_LOG = "Live speaker detection skipped turns without PCM: no_pcm=%d"
 
 
 def document_entry_id(turn_id: str) -> str:
@@ -83,6 +84,7 @@ class LiveTurnSink:
         self._publisher, self._live, self._persisted = publisher, live, persisted
         self._observer, self._detector = observer, detector
         self._lock = threading.Lock()
+        self.no_pcm = 0  # persisted turns detection never saw (flush, terminal)
 
     def __call__(self, turn: BatchTurn) -> dict:
         """Publish ``turn``'s span map; a turn never persisted publishes nothing."""
@@ -106,7 +108,9 @@ class LiveTurnSink:
                     self._observer(turn, turn_id)
                 except Exception:
                     log.exception("live turn observer failed")
-            if self._detector is not None and turn.pcm is not None:
+            if self._detector is not None and turn.pcm is None:
+                self.no_pcm += 1
+            elif self._detector is not None:
                 try:  # non-blocking hand-off; detection never fails a turn
                     self._submit_detection(document_entry_id(turn_id), turn)
                 except Exception:
@@ -166,7 +170,9 @@ class LiveSessionBinder:
         return None if self._live is None else self._live.recording_id
 
     def end(self) -> None:
-        session, live = self._session, self._live
+        session, live, sink = self._session, self._live, self._sink
+        if sink is not None and sink.no_pcm:
+            log.warning(NO_PCM_LOG, sink.no_pcm)
         if session is not None:
             try:
                 session.observe_events(None)
