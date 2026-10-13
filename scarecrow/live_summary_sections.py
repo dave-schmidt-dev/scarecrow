@@ -30,6 +30,8 @@ _STYLE_ATTRIBUTION = (
     "Use the supplied speaker ID/name map only. "
     "When transcript evidence supports a speaker, prefix the item with that "
     "speaker's exact [S:id] marker so the app can render the current name. "
+    'An item starting with a [S:id] marker must not also say "the speaker" '
+    'or "this speaker". '
     "Never guess a speaker or write an inferred name; omit attribution when "
     "the evidence is unclear."
 )
@@ -64,6 +66,8 @@ PASS_B_SYSTEM = (
     "only this note's contribution. Do not rewrite, repeat or remove transcript "
     "items or other notes. TASK means an action item; CONTEXT is background. "
     "All-empty output is valid. Keep [S:id] markers unchanged. "
+    'An item starting with a [S:id] marker must not also say "the speaker" '
+    'or "this speaker". '
     "No timestamps or bullets."
 )
 CONTEXT_REBASE_SYSTEM = (

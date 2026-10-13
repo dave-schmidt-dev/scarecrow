@@ -102,7 +102,13 @@ def _canonicalize_pass_a_text(
         text = _name_later_markers(text, speaker_names)
     body, leading_ids = _strip_leading_speaker_prefix(text)
     if leading_ids:
-        return text if body.strip() else ""
+        prefix = text[: len(text) - len(body)].rstrip(": \t")
+        body = re.sub(
+            r"^(?:the|this) speaker(?:\s+|$)", "", body, flags=re.IGNORECASE
+        ).strip()
+        if not body:
+            return ""
+        return f"{prefix}: {body}"
 
     label = _leading_display_label(text, speaker_names)
     if label is not None:

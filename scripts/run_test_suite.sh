@@ -442,6 +442,7 @@ TEST_FILES=(
   tests/test_live_summary_child.py
   tests/test_live_summary_grammar.py
   tests/test_live_summary_requests.py
+  tests/test_live_summary_speaker_prefix.py
   tests/test_live_summary_structural_scope.py
   tests/test_live_summary_annotations.py
   tests/test_live_transcript_projection.py
