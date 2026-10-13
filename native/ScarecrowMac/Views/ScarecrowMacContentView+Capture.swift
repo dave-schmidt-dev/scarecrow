@@ -292,20 +292,34 @@ extension ScarecrowMacContentView {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// The wide row keeps the ring in its familiar trailing position. At the
-    /// minimum window width the utility controls and paused actions each get a
-    /// complete row, so neither is forced beyond the capture surface.
+    /// The wide row keeps the ring in its familiar trailing position. Stacked,
+    /// the ring rides the metrics row so the space beside the meters is not
+    /// left empty, with the annotation strip leading on the row below; when
+    /// even that cannot fit, the metrics and the rail each take a full row, so
+    /// neither is forced beyond the capture surface.
     @ViewBuilder
     private var captureControlRow: some View {
         if captureLayout.controlsComposition == .stacked {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                captureUtilityStrip
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                HStack(spacing: ScarecrowDesign.Spacing.m) {
-                    Spacer(minLength: 0)
-                    recordingRail
-                        .fixedSize(horizontal: true, vertical: false)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
+                        captureMetricsStrip
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        recordingRail
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                        captureMetricsStrip
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: ScarecrowDesign.Spacing.m) {
+                            Spacer(minLength: 0)
+                            recordingRail
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
                 }
+                captureAnnotationStrip
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         } else {
             HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {

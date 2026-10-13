@@ -173,7 +173,7 @@ extension ScarecrowMacContentView {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var captureMetricsStrip: some View {
+    var captureMetricsStrip: some View {
         HStack(spacing: ScarecrowDesign.Spacing.xl) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 levelGauge(
@@ -225,7 +225,7 @@ extension ScarecrowMacContentView {
         }
     }
 
-    private var captureAnnotationStrip: some View {
+    var captureAnnotationStrip: some View {
         HStack(spacing: ScarecrowDesign.Spacing.s) {
             ForEach(ScarecrowMacAnnotationCategory.allCases) { category in
                 Button {

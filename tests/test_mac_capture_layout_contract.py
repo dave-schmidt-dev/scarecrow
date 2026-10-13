@@ -36,19 +36,41 @@ def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
     assert "captureUtilityStrip" in primary_row
     assert "recordingRail" in primary_row
     assert "audioControlStrip" not in primary_row
-    # The policy contains a wide and narrow branch; each keeps one rail.
-    assert primary_row.count("recordingRail") == 2
+    # The policy holds a wide branch, the stacked metrics row, and the stacked
+    # row's narrow fallback; each rendered composition shows one rail.
+    assert primary_row.count("recordingRail") == 3
+    stacked_start = primary_row.index(
+        "if captureLayout.controlsComposition == .stacked"
+    )
+    stacked_end = primary_row.index("} else {", stacked_start)
+    stacked = primary_row[stacked_start:stacked_end]
+    horizontal = primary_row[stacked_end:]
+    # Stacked, the ring is composed beside the metrics before the annotation
+    # strip appears on its own row.
+    assert "ViewThatFits(in: .horizontal)" in stacked
+    assert "captureUtilityStrip" not in stacked
+    assert stacked.index("captureMetricsStrip") < stacked.index("recordingRail")
+    assert stacked.index("recordingRail") < stacked.index("captureAnnotationStrip")
+    # The narrow fallback keeps the metrics, then the rail right-aligned alone.
+    fallback = stacked[stacked.index("ViewThatFits(in: .horizontal)") :]
+    assert "Spacer(minLength: 0)" in fallback
+    assert fallback.index("captureMetricsStrip") < fallback.index("recordingRail")
+    # The horizontal branch still uses the utility strip and its one divider.
+    assert "captureUtilityStrip" in horizontal
+    assert horizontal.count("Divider().frame(height: 52)") == 1
+    assert primary_row.count("Divider().frame(height: 52)") == 1
+    # Every rail reference keeps the fixed ring footprint.
+    rail_groups = re.findall(
+        r"recordingRail\s*\n\s*\.fixedSize\(horizontal: true, vertical: false\)",
+        primary_row,
+    )
+    assert len(rail_groups) == primary_row.count("recordingRail")
     assert "if model.canStop && model.runtimeState != .processing" in capture
     assert capture.count("audioControlStrip") == 1
     assert (
         ".safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: 0) }"
         in capture
     )
-    compact_recording_group = (
-        "recordingRail\n                        .fixedSize(horizontal: true"
-    )
-    assert compact_recording_group in primary_row
-    assert primary_row.count("Divider().frame(height: 52)") == 1
     assert "captureWideDockMinimumWidth" not in source
     assert "captureRecordingDockClearance" not in source
     assert "captureTelemetryDockClearance" not in source
@@ -103,7 +125,9 @@ def test_pane_open_capture_has_width_driven_reachable_compositions() -> None:
     assert "annotationPaneView" not in screen
     assert "captureLayout.controlsComposition == .stacked" in controls
     assert "Spacer(minLength: 0)" in controls
-    assert controls.count("recordingRail") == 2
+    # The wide branch, the stacked metrics row, and the stacked fallback each
+    # show one rail; every rendered composition keeps a single Start ring.
+    assert controls.count("recordingRail") == 3
     assert ".animation(" not in screen
 
     detail_start = source.index("    private func annotationDetail")
@@ -537,7 +561,7 @@ def test_annotation_editor_is_a_popover_not_a_bottom_pane() -> None:
     assert "annotationEditor" not in transcript
     assert "scarecrow.mac.inlineAnnotationEditor" not in source
 
-    strip_start = source.index("    private var captureAnnotationStrip: some View")
+    strip_start = source.index("    var captureAnnotationStrip: some View")
     strip = source[strip_start : source.index("    var audioControlStrip")]
     assert ".popover(isPresented: annotationPopoverBinding" in strip
     assert "annotationEditor(category)" in strip

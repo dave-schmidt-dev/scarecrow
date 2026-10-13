@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- With the live summary open on a narrower window, Capture keeps Start beside the meters instead of on a row of its own.
 - With Participants entered, live speaker detection no longer folds one voice into another: each person's lines stay with their own speaker instead of being absorbed into someone else's, and a line that sounds like nobody is no longer attached to the previous speaker.
 - The live summary now says in plain words when earlier notes could not be updated for new context or speaker names, when it stopped because the model rejected its output format (recording continues), and when notes and tasks can't be folded in for the rest of the recording.
 - Live summary items keep the speaker name apart from the item text: an item that starts with a speaker no longer also says "the speaker" or "this speaker".
