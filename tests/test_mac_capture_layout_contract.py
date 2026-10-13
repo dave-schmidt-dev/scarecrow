@@ -36,29 +36,49 @@ def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
     assert "captureUtilityStrip" in primary_row
     assert "recordingRail" in primary_row
     assert "audioControlStrip" not in primary_row
-    # The policy holds a wide branch, the stacked metrics row, and the stacked
-    # row's narrow fallback; each rendered composition shows one rail.
-    assert primary_row.count("recordingRail") == 3
+    # Only the wide branch composes the full rail; the stacked rows compose the
+    # ring and the paused actions directly.
+    assert primary_row.count("recordingRail") == 1
     stacked_start = primary_row.index(
         "if captureLayout.controlsComposition == .stacked"
     )
     stacked_end = primary_row.index("} else {", stacked_start)
     stacked = primary_row[stacked_start:stacked_end]
     horizontal = primary_row[stacked_end:]
-    # Stacked, the ring is composed beside the metrics before the annotation
-    # strip appears on its own row.
+    ring = 'recordingControl(accessibilityIdentifier: "scarecrow.captureRing")'
+    # Stacked, the ring stays top-right beside the metrics in either width
+    # fallback, and the paused actions ride the annotation strip's row below.
     assert "ViewThatFits(in: .horizontal)" in stacked
     assert "captureUtilityStrip" not in stacked
-    assert stacked.index("captureMetricsStrip") < stacked.index("recordingRail")
-    assert stacked.index("recordingRail") < stacked.index("captureAnnotationStrip")
-    # The narrow fallback keeps the metrics, then the rail right-aligned alone.
+    assert stacked.count(ring) == 2
+    assert stacked.index("captureMetricsStrip") < stacked.index(ring)
+    assert stacked.index(ring) < stacked.index("captureAnnotationStrip")
+    assert stacked.index("captureAnnotationStrip") < stacked.index(
+        "recordingTerminalActions"
+    )
+    # Both width choices keep the annotations; while recording the actions
+    # group is omitted rather than left as a gap.
+    assert stacked.count("captureAnnotationStrip") == 2
+    assert "if model.canResume || model.runtimeState == .processing" in stacked
+    # The narrow fallback keeps the metrics, then the ring right-aligned alone.
     fallback = stacked[stacked.index("ViewThatFits(in: .horizontal)") :]
     assert "Spacer(minLength: 0)" in fallback
-    assert fallback.index("captureMetricsStrip") < fallback.index("recordingRail")
+    assert fallback.index("captureMetricsStrip") < fallback.index(ring)
     # The horizontal branch still uses the utility strip and its one divider.
     assert "captureUtilityStrip" in horizontal
     assert horizontal.count("Divider().frame(height: 52)") == 1
     assert primary_row.count("Divider().frame(height: 52)") == 1
+    # The rail is the terminal actions followed by the fixed ring, and the
+    # actions group carries its own accessibility container.
+    rail_start = capture.index("    private var recordingRail: some View")
+    rail_end = capture.index("    private var recordingTerminalActions", rail_start)
+    rail = capture[rail_start:rail_end]
+    assert rail.index("recordingTerminalActions") < rail.index(ring)
+    assert 'accessibilityIdentifier("recording-rail")' in rail
+    actions_end = capture.index("    private var captureRingAction", rail_end)
+    actions = capture[rail_end:actions_end]
+    assert ".accessibilityElement(children: .contain)" in actions
+    assert 'accessibilityIdentifier("recording-actions")' in actions
     # Every rail reference keeps the fixed ring footprint.
     rail_groups = re.findall(
         r"recordingRail\s*\n\s*\.fixedSize\(horizontal: true, vertical: false\)",
@@ -125,9 +145,16 @@ def test_pane_open_capture_has_width_driven_reachable_compositions() -> None:
     assert "annotationPaneView" not in screen
     assert "captureLayout.controlsComposition == .stacked" in controls
     assert "Spacer(minLength: 0)" in controls
-    # The wide branch, the stacked metrics row, and the stacked fallback each
-    # show one rail; every rendered composition keeps a single Start ring.
-    assert controls.count("recordingRail") == 3
+    # The wide branch composes the full rail; the stacked metrics row and its
+    # fallback compose the ring directly, and every rendered composition keeps
+    # a single Start ring.
+    assert controls.count("recordingRail") == 1
+    assert (
+        controls.count(
+            'recordingControl(accessibilityIdentifier: "scarecrow.captureRing")'
+        )
+        == 2
+    )
     assert ".animation(" not in screen
 
     detail_start = source.index("    private func annotationDetail")

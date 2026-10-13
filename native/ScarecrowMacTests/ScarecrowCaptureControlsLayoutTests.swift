@@ -51,12 +51,59 @@ final class ScarecrowCaptureControlsLayoutTests: XCTestCase {
         } else {
             XCTAssertGreaterThan(ringRect.midY, contextRect.maxY, "Ring \(ringRect) vs Context \(contextRect)")
         }
-        XCTAssertTrue(metrics.insetBy(dx: 0, dy: -1).contains(
-            CGPoint(x: ringRect.midX, y: ringRect.midY)),
+        // The ring sits to the right of the meters, so only the vertical band
+        // is shared; a point-in-rect check on x would always fail.
+        XCTAssertGreaterThanOrEqual(ringRect.midY, metrics.minY - 1,
+            "The ring must share the meters' band: ring=\(ringRect) metrics=\(metrics)")
+        XCTAssertLessThanOrEqual(ringRect.midY, metrics.maxY + 1,
             "The ring must share the meters' band: ring=\(ringRect) metrics=\(metrics)")
         XCTAssertGreaterThanOrEqual(ringRect.minX, mounted.host.bounds.minX)
         XCTAssertLessThanOrEqual(ringRect.maxX, mounted.host.bounds.maxX,
                                  "The ring must stay inside the capture surface")
+    }
+
+    func testPausedStackedCaptureKeepsTheRingFixedAndActionsBesideAnnotations() async throws {
+        enableAccessibility()
+        let mounted = try mount(windowWidth: 1280, summaryWidth: 420, collapsed: false)
+        mounted.model.runtimeState = .recording
+        await drain(mounted.host)
+
+        let liveElement = await element(["scarecrow.captureRing"], in: mounted.host)
+        let liveRing = try XCTUnwrap(liveElement, "The ring must render while recording")
+        let liveRect = try XCTUnwrap(frame(of: liveRing, in: mounted.host))
+
+        mounted.model.runtimeState = .paused
+        XCTAssertTrue(mounted.model.canResume)
+        await drain(mounted.host)
+
+        let ringElement = await element(["scarecrow.captureRing"], in: mounted.host)
+        let processElement = await element(["process"], in: mounted.host)
+        let contextElement = await element(["annotation-context"], in: mounted.host)
+        let ring = try XCTUnwrap(ringElement, "The ring must render while paused")
+        let process = try XCTUnwrap(processElement, "Process must render while paused")
+        let context = try XCTUnwrap(contextElement, "The Context annotation must render")
+        let ringRect = try XCTUnwrap(frame(of: ring, in: mounted.host))
+        let processRect = try XCTUnwrap(frame(of: process, in: mounted.host))
+        let contextRect = try XCTUnwrap(frame(of: context, in: mounted.host))
+
+        // The ring keeps its recording-state footprint when the actions appear.
+        XCTAssertEqual(ringRect.midX, liveRect.midX, accuracy: 1,
+            "The ring shifted when paused: \(liveRect) -> \(ringRect)")
+        XCTAssertEqual(ringRect.midY, liveRect.midY, accuracy: 1,
+            "The ring shifted when paused: \(liveRect) -> \(ringRect)")
+
+        // Process sits in the annotation row below the ring, never above it.
+        if mounted.host.isFlipped {
+            XCTAssertGreaterThanOrEqual(processRect.minY, ringRect.minY - 1,
+                "Process must sit below the ring's top: \(processRect) vs \(ringRect)")
+            XCTAssertLessThanOrEqual(processRect.maxY, contextRect.maxY + 1,
+                "Process must stay in the Context row band: \(processRect) vs \(contextRect)")
+        } else {
+            XCTAssertLessThanOrEqual(processRect.maxY, ringRect.maxY + 1,
+                "Process must sit below the ring's top: \(processRect) vs \(ringRect)")
+            XCTAssertGreaterThanOrEqual(processRect.minY, contextRect.minY - 1,
+                "Process must stay in the Context row band: \(processRect) vs \(contextRect)")
+        }
     }
 
     func testNarrowStackedCaptureKeepsTheRingFullyInsideTheHost() async throws {
