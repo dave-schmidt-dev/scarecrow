@@ -289,12 +289,17 @@ def test_mac_transcript_preserves_time_and_original_entries_in_speaker_blocks() 
     # The runtime refuses speaker edits while processing; the rows say so instead.
     assert ".disabled(model.speakerEditsUnavailableReason != nil)" in transcript
     assert "speakerEditsLockedView" in transcript
-    assert "Self.captureTimelineItems(" in transcript
-    assert "turns: turns, annotations: model.savedAnnotations," in transcript
-    assert "entries: model.captureLiveMirror?.orderedEntries ?? []" in transcript
+    assert "ScarecrowHeldTranscriptPane(model: model)" in transcript
+    assert "ForEach(items)" in transcript
+    held = mac[mac.index("private struct ScarecrowHeldTranscriptPane") :]
+    assert "ScarecrowMacContentView.captureTimelineItems(" in held
     assert (
-        "excluded: model.liveExcludedEntries, splits: model.liveSpeakerSplits"
-        in transcript
+        "turns: model.captureSpeakerTurns ?? [], annotations: model.savedAnnotations,"
+        in held
+    )
+    assert "entries: model.captureLiveMirror?.orderedEntries ?? []" in held
+    assert (
+        "excluded: model.liveExcludedEntries, splits: model.liveSpeakerSplits" in held
     )
     assert "Text(ScarecrowSpeakerTurnRow.elapsedLabel(block.first.elapsed))" in mac
     assert "ForEach(block.turns) { turn in" in mac
@@ -310,7 +315,7 @@ def test_mac_transcript_gives_the_speech_lanes_the_width() -> None:
     transcript_start = mac.index("    var transcript: some View {")
     transcript_end = mac.index("    private func scrollTranscriptToLatest")
     transcript = mac[transcript_start:transcript_end]
-    assert "if let turns = model.captureSpeakerTurns" in transcript
+    assert "if model.captureSpeakerTurns != nil" in transcript
     assert "transcriptRows" in transcript
 
 
@@ -320,7 +325,7 @@ def test_mac_transcript_notes_among_turns_use_the_turn_time_label() -> None:
     transcript_start = mac.index("    var transcript: some View {")
     transcript_end = mac.index("    private func scrollTranscriptToLatest")
     transcript = mac[transcript_start:transcript_end]
-    branch_start = transcript.index("if let turns = model.captureSpeakerTurns")
+    branch_start = transcript.index("if model.captureSpeakerTurns != nil")
     branch_end = transcript.index("transcriptRows", branch_start)
     speaker_branch = transcript[branch_start:branch_end]
     note = speaker_branch[speaker_branch.index("case .annotation(let annotation):") :]

@@ -9,6 +9,12 @@ import ScarecrowShared
 
 extension ScarecrowMacContentView {
     var transcript: some View {
+        ScarecrowHeldTranscriptPane(model: model) { items, queued in
+            transcriptPane(items: items, queued: queued)
+        }
+    }
+
+    private func transcriptPane(items: [CaptureTimelineItem], queued: Int) -> some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             Text("LIVE TRANSCRIPT")
                 .scarecrowFont(ScarecrowFont.label)
@@ -31,12 +37,9 @@ extension ScarecrowMacContentView {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                            if let turns = model.captureSpeakerTurns {
+                            if model.captureSpeakerTurns != nil {
                                 LazyVStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                                    ForEach(Self.captureTimelineItems(
-                                        turns: turns, annotations: model.savedAnnotations,
-                                        entries: model.captureLiveMirror?.orderedEntries ?? [],
-                                        excluded: model.liveExcludedEntries, splits: model.liveSpeakerSplits)) { item in
+                                    ForEach(items) { item in
                                         switch item {
                                         case .block(let block):
                                             ScarecrowSpeakerBlockRow(
@@ -67,39 +70,24 @@ extension ScarecrowMacContentView {
                                 transcriptRows
                             }
                         }
-                        .background(ScarecrowScrollFollowObserver(paneID: "transcript", onProgrammaticScroll: {
-                            liveTranscriptUserIsScrolling = false
-                        }) { scrolling in
-                            liveTranscriptUserIsScrolling = scrolling
-                            updateTranscriptFollow(sentinelMinY: liveTranscriptBottomSentinelFrame.minY)
-                        }.allowsHitTesting(false))
+                        .background(ScarecrowScrollFollowObserver(
+                            paneID: "transcript", preservePosition: !model.isFollowingTranscript,
+                            onViewportScroll: { scrolling, atBottom in
+                                model.setIsFollowingTranscript(ScarecrowTranscriptFollow.next(
+                                    isFollowing: model.isFollowingTranscript, atBottom: atBottom,
+                                    userIsScrolling: scrolling))
+                            }, onProgrammaticScroll: {
+                                liveTranscriptUserIsScrolling = false
+                            }, onScroll: { liveTranscriptUserIsScrolling = $0 }
+                        ).allowsHitTesting(false))
                         .accessibilityIdentifier("live-transcript")
                         Color.clear
                             .frame(height: 1)
                             .id("scarecrow.mac.liveTranscript.bottom")
-                            .background(
-                                GeometryReader { geometry in
-                                    Color.clear.preference(
-                                        key: ScarecrowTranscriptBottomFrameKey.self,
-                                        value: geometry.frame(in: .named("scarecrowLiveTranscriptViewport")))
-                                })
                     }
-                    .background(
-                        GeometryReader { geometry in
-                            Color.clear.preference(
-                                key: ScarecrowTranscriptViewportHeightKey.self,
-                                value: geometry.size.height)
-                        })
-                    .coordinateSpace(name: "scarecrowLiveTranscriptViewport")
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .onPreferenceChange(ScarecrowTranscriptBottomFrameKey.self) { frame in
-                        liveTranscriptBottomSentinelFrame = frame
-                    }
-                    .onPreferenceChange(ScarecrowTranscriptViewportHeightKey.self) { height in
-                        liveTranscriptViewportHeight = height
-                    }
-                    .onChange(of: liveTranscriptBottomSentinelFrame) { _, frame in
-                        updateTranscriptFollow(sentinelMinY: frame.minY)
+                    .onAppear {
+                        if model.isFollowingTranscript { scrollTranscriptToLatest(proxy) }
                     }
                     .onChange(of: model.transcriptAppendRevision) { _, newRevision in
                         model.recordTranscriptAppendRevisionObserved(
@@ -134,6 +122,7 @@ extension ScarecrowMacContentView {
                                 } label: {
                                     HStack(spacing: ScarecrowDesign.Spacing.xs) {
                                         Image(systemName: "arrow.down")
+                                        if queued > 0 { Text("\(queued) queued") }
                                     }
                                     .scarecrowFont(ScarecrowFont.label)
                                     .padding(.horizontal, ScarecrowDesign.Spacing.m)
@@ -156,7 +145,7 @@ extension ScarecrowMacContentView {
                                 }
                                 .buttonStyle(.plain)
                                 .help("Jump to latest")
-                                .accessibilityLabel("Jump to latest")
+                                .accessibilityLabel(queued > 0 ? "Jump to latest (\(queued) queued)" : "Jump to latest")
                                 .accessibilityIdentifier("scarecrow.mac.liveTranscript.jumpToLatest")
                             }
                         }
@@ -191,14 +180,6 @@ extension ScarecrowMacContentView {
             }, onDismiss: { speakerEditor = nil }, originalTurns: turns)
     }
 
-    private func updateTranscriptFollow(sentinelMinY: CGFloat) {
-        model.setIsFollowingTranscript(ScarecrowTranscriptFollow.next(
-            isFollowing: model.isFollowingTranscript,
-            atBottom: ScarecrowTranscriptFollow.isAtBottom(
-                sentinelMinY: sentinelMinY, viewportHeight: liveTranscriptViewportHeight),
-            userIsScrolling: liveTranscriptUserIsScrolling))
-    }
-
     private func scrollTranscriptToLatest(_ proxy: ScrollViewProxy) {
         ScarecrowScrollFollowObserver.scrollProgrammatically(paneID: "transcript") {
             proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
@@ -229,7 +210,7 @@ extension ScarecrowMacContentView {
         .accessibilityIdentifier("scarecrow.mac.liveTranscript.emptyState")
     }
 
-    enum CaptureTimelineItem: Identifiable {
+    enum CaptureTimelineItem: Identifiable, Equatable {
         case block(ScarecrowSpeakerBlock)
         case annotation(ScarecrowMacSavedAnnotation)
 
@@ -455,5 +436,31 @@ extension ScarecrowMacContentView {
         case .microphone, .system: ScarecrowFont.body
         case .event: ScarecrowFont.eyebrow
         }
+    }
+}
+
+/// Owns the reading snapshot for exactly one mounted production pane.
+@MainActor
+private struct ScarecrowHeldTranscriptPane<Content: View>: View {
+    @ObservedObject var model: ScarecrowLocalRecorderViewModel
+    var content: ([ScarecrowMacContentView.CaptureTimelineItem], Int) -> Content
+    @State private var held = ScarecrowHeldTranscriptTimeline()
+
+    private struct Input: Equatable {
+        var session: String?
+        var following: Bool
+        var items: [ScarecrowMacContentView.CaptureTimelineItem]
+    }
+
+    var body: some View {
+        let input = Input(session: model.annotationSessionID, following: model.isFollowingTranscript,
+            items: ScarecrowMacContentView.captureTimelineItems(
+                turns: model.captureSpeakerTurns ?? [], annotations: model.savedAnnotations,
+                entries: model.captureLiveMirror?.orderedEntries ?? [],
+                excluded: model.liveExcludedEntries, splits: model.liveSpeakerSplits))
+        let projection = held.updating(input.items, session: input.session, following: input.following)
+        content(projection.items, projection.queuedCount)
+            .onAppear { held = projection }
+            .onChange(of: input) { _, _ in held = projection }
     }
 }

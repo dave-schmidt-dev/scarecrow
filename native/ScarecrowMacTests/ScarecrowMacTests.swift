@@ -2267,13 +2267,6 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertFalse(F.next(isFollowing: false, atBottom: true, userIsScrolling: false))
     }
 
-    func testBottomDetectionToleratesTheLiveEdgeAndIgnoresUnmeasuredViewport() {
-        typealias F = ScarecrowTranscriptFollow
-        XCTAssertTrue(F.isAtBottom(sentinelMinY: 310, viewportHeight: 300))
-        XCTAssertFalse(F.isAtBottom(sentinelMinY: 400, viewportHeight: 300))
-        XCTAssertTrue(F.isAtBottom(sentinelMinY: 900, viewportHeight: 0))
-    }
-
     func testTranscriptFollowStateResetsToTrueOnNewSession() {
         let bridge = FakeBridge()
         let model = modelWithLiveSession(bridge)

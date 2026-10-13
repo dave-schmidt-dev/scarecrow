@@ -4,6 +4,8 @@ import SwiftUI
 /// Observes input and viewport changes belonging only to the enclosing scroll pane.
 struct ScarecrowScrollFollowObserver: NSViewRepresentable {
     var paneID = ""
+    var preservePosition = false
+    var onViewportScroll: ((Bool, Bool) -> Void)? = nil
     var onProgrammaticScroll: () -> Void = {}
     var onScroll: (Bool) -> Void
     private static let programmaticNotification = Notification.Name("ScarecrowProgrammaticScroll")
@@ -16,12 +18,26 @@ struct ScarecrowScrollFollowObserver: NSViewRepresentable {
         view.paneID = paneID
         view.onProgrammaticScroll = onProgrammaticScroll
         view.onScroll = onScroll
+        view.onViewportScroll = onViewportScroll
+        view.preservePosition = preservePosition
         return view
     }
     func updateNSView(_ view: Anchor, context: Context) {
         view.paneID = paneID
         view.onProgrammaticScroll = onProgrammaticScroll
         view.onScroll = onScroll
+        view.onViewportScroll = onViewportScroll
+        view.preservePosition = preservePosition
+        view.restoreReadingPositionAfterLayout()
+    }
+    /// Uses the actual document and clip bounds; lazy SwiftUI sentinel geometry can lag.
+    static func isAtBottom(_ scroll: NSScrollView) -> Bool {
+        let clip = scroll.contentView
+        guard clip.bounds.height > 0, let document = scroll.documentView else { return true }
+        let remaining = document.isFlipped
+            ? clip.documentRect.maxY - clip.bounds.maxY
+            : clip.bounds.minY - clip.documentRect.minY
+        return remaining <= ScarecrowTranscriptFollow.bottomTolerance
     }
     static func owns(_ notification: Notification, scrollView: NSScrollView?) -> Bool {
         owns(sourceID: (notification.object as? NSScrollView).map(ObjectIdentifier.init), scrollView: scrollView)
@@ -38,6 +54,12 @@ struct ScarecrowScrollFollowObserver: NSViewRepresentable {
         var paneID = ""
         var onProgrammaticScroll: (() -> Void)?
         var onScroll: ((Bool) -> Void)?
+        var onViewportScroll: ((Bool, Bool) -> Void)?
+        var preservePosition = false
+        private var readingOrigin: NSPoint?
+        private var restoringPosition = false
+        private var inputDocumentRect: NSRect?
+        private var inputViewportSize: NSSize?
         private var observations = Observations()
         private var liveScrolling = false
         private var inputGeneration = 0
@@ -56,7 +78,8 @@ struct ScarecrowScrollFollowObserver: NSViewRepresentable {
                             guard let self, ScarecrowScrollFollowObserver.owns(
                                 sourceID: sourceID, scrollView: self.enclosingScrollView) else { return }
                             self.liveScrolling = scrolling
-                            self.onScroll?(scrolling || self.inputIsActive)
+                            if scrolling { self.captureReadingPosition() }
+                            self.reportScroll(scrolling || self.inputIsActive)
                         }
                     })
             }
@@ -92,11 +115,44 @@ struct ScarecrowScrollFollowObserver: NSViewRepresentable {
                     let sourceID = (note.object as? NSClipView).map(ObjectIdentifier.init)
                     MainActor.assumeIsolated {
                         guard let self, let clip = self.enclosingScrollView?.contentView,
-                              sourceID == ObjectIdentifier(clip), self.inputIsActive || self.liveScrolling else { return }
-                        self.onScroll?(true)
+                              sourceID == ObjectIdentifier(clip), !self.restoringPosition,
+                              self.inputIsActive || self.liveScrolling else { return }
+                        // A simultaneous append/edit can resize the document during the
+                        // input grace period. Its layout notification is not owner input.
+                        guard clip.documentRect == self.inputDocumentRect,
+                              clip.bounds.size == self.inputViewportSize else { return }
+                        self.readingOrigin = clip.bounds.origin
+                        self.reportScroll(true)
                     }
                 })
             enclosingScrollView?.contentView.postsBoundsChangedNotifications = true
+        }
+        private func captureReadingPosition() {
+            guard let clip = enclosingScrollView?.contentView else { return }
+            readingOrigin = clip.bounds.origin
+            inputDocumentRect = clip.documentRect
+            inputViewportSize = clip.bounds.size
+        }
+        private func reportScroll(_ scrolling: Bool) {
+            onScroll?(scrolling)
+            if let scroll = enclosingScrollView {
+                onViewportScroll?(scrolling, ScarecrowScrollFollowObserver.isAtBottom(scroll))
+            }
+        }
+        /// Restore the numeric anchor after SwiftUI changes heights above the reader.
+        /// This never scrolls following panes, and owner input supersedes a pending restore.
+        func restoreReadingPositionAfterLayout() {
+            guard preservePosition, let origin = readingOrigin else { return }
+            let generation = inputGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.preservePosition, self.inputGeneration == generation,
+                      let scroll = self.enclosingScrollView else { return }
+                self.restoringPosition = true
+                defer { self.restoringPosition = false }
+                scroll.documentView?.layoutSubtreeIfNeeded()
+                scroll.contentView.scroll(to: origin)
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
         }
         func acceptsInput(wheel: Bool, keyCode: UInt16, location: CGPoint, windowNumber: Int) -> Bool {
             guard let scroll = enclosingScrollView, scroll.window?.windowNumber == windowNumber else { return false }
@@ -111,12 +167,13 @@ struct ScarecrowScrollFollowObserver: NSViewRepresentable {
             inputGeneration += 1
             let generation = inputGeneration
             inputIsActive = true
-            onScroll?(true)
+            captureReadingPosition()
+            reportScroll(true)
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(250))
                 guard let self, self.inputGeneration == generation else { return }
                 self.inputIsActive = false
-                self.onScroll?(self.liveScrolling)
+                self.reportScroll(self.liveScrolling)
             }
         }
     }
