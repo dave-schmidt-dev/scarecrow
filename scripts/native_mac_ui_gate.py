@@ -284,16 +284,25 @@ def unregistered_on_exit(staging: Path, progress: Callable):
     """Unregister each staged app from LaunchServices before staging is deleted.
 
     Runs on success, failure and interrupt. A missing or failing lsregister only
-    logs a warning, so the caller's directory cleanup always continues.
+    logs a warning, so the caller's directory cleanup always continues. A signal
+    that lands mid-unregister cannot skip the remaining apps, which the caller
+    deletes next: every app is attempted, then the first interruption is raised.
     """
     try:
         yield staging
     finally:
+        interrupted: BaseException | None = None
         for name in STAGED_APPS:
-            bundle = staging / "Build/Products" / name
-            if bundle.is_dir() and not bundle.is_symlink():
-                progress(f"unregistering staged {bundle.name} from LaunchServices")
-                launchservices.unregister(bundle)
+            try:
+                bundle = staging / "Build/Products" / name
+                if bundle.is_dir() and not bundle.is_symlink():
+                    progress(f"unregistering staged {bundle.name} from LaunchServices")
+                    launchservices.unregister(bundle)
+            except BaseException as error:
+                if interrupted is None:
+                    interrupted = error
+        if interrupted is not None:
+            raise interrupted
 
 
 def run_mac_ui_tests(

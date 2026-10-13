@@ -776,16 +776,15 @@ def main() -> int:
             progress("iOS target is predeclared; app lane source is not present yet")
     if args.mode in {"mac", "all"}:
         if has_swift_sources("ScarecrowMac", "ScarecrowMacTests"):
-            leaked_before = defaults_guard.count_test_keys()
-            run_with_native_temp_hygiene(
-                lambda: run_tests(
-                    "ScarecrowMacTests",
-                    "platform=macOS",
-                    derived_data=derived_data,
-                    xcode_timeout=xcode_timeout,
+            with defaults_guard.no_new_test_keys():
+                run_with_native_temp_hygiene(
+                    lambda: run_tests(
+                        "ScarecrowMacTests",
+                        "platform=macOS",
+                        derived_data=derived_data,
+                        xcode_timeout=xcode_timeout,
+                    )
                 )
-            )
-            defaults_guard.require_no_new_test_keys(leaked_before)
         else:
             progress("Mac target is predeclared; app lane source is not present yet")
     if args.mode == "all":

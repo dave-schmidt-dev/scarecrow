@@ -139,6 +139,64 @@ def test_mac_lane_fails_on_a_rising_count_and_passes_when_unchanged(
     assert call_sequence(tmp_path / "lane") == ["export", "xcodebuild-test", "export"]
 
 
+def test_failed_mac_lane_still_reports_a_leaked_key_and_keeps_its_own_error(
+    tmp_path,
+) -> None:
+    gate, _log, env = _tree(tmp_path / "lane")
+    sequence = tmp_path / "lane" / "snapshots.json"
+    keys = [f"{guard.TEST_KEY_PREFIX}{name}" for name in ("a", "b", "c")]
+    sequence.write_text(json.dumps([keys[:2], keys]), encoding="utf-8")
+    env["FAKE_DEFAULTS_SEQUENCE"] = str(sequence)
+    env["FAKE_XCODE_FAIL"] = "1"
+
+    result = _run(gate, env, "mac")
+
+    assert result.returncode != 0
+    assert "delta=1 (2 -> 3)" in result.stderr, "the leak went unreported"
+    last = result.stderr.rstrip().splitlines()[-1]
+    assert "COMMAND_FAILED exit=7" in last, "the leak report replaced the lane error"
+    exports = [argv for argv in _argv(tmp_path / "lane") if argv[0] == "export"]
+    assert exports == [["export", DOMAIN, "-"]] * 2
+    assert call_sequence(tmp_path / "lane") == ["export", "xcodebuild-test", "export"]
+
+
+def _leak_one_key(root: Path) -> None:
+    state = {**_state(root), f"{guard.TEST_KEY_PREFIX}new": 1}
+    (root / "defaults-state.json").write_text(json.dumps(state), encoding="utf-8")
+
+
+def test_context_fails_a_clean_body_that_leaked(fake) -> None:
+    with (
+        pytest.raises(guard.DefaultsGuardError, match=r"delta=1 \(5 -> 6\)"),
+        guard.no_new_test_keys(),
+    ):
+        _leak_one_key(fake)
+
+
+def test_context_reports_a_leak_without_masking_the_body_failure(fake, capsys) -> None:
+    with (
+        pytest.raises(RuntimeError, match="lane failed"),
+        guard.no_new_test_keys(),
+    ):
+        _leak_one_key(fake)
+        raise RuntimeError("lane failed")
+
+    assert "delta=1 (5 -> 6)" in capsys.readouterr().err
+
+
+def test_context_survives_an_unreadable_domain_after_a_body_failure(
+    fake, monkeypatch, capsys
+) -> None:
+    with (
+        pytest.raises(RuntimeError, match="lane failed"),
+        guard.no_new_test_keys(),
+    ):
+        monkeypatch.setenv("FAKE_DEFAULTS_EXPORT_MODE", "fail")
+        raise RuntimeError("lane failed")
+
+    assert "defaults guard" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("mode", ["shared", "ios"])
 def test_lanes_without_the_app_host_never_read_the_defaults(tmp_path, mode) -> None:
     gate, _log, env = _tree(tmp_path / "other")

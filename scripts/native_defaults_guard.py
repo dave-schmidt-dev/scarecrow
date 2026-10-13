@@ -4,15 +4,18 @@ The Mac unit tests run inside the app host, so ``UserDefaults.standard`` is the
 installed app's preferences domain. A test that builds a keychain with a
 ``com.zerodelta.scarecrow.tests.<id>`` service and the standard defaults leaves
 an ``<service>.install-generation`` key behind on every run. The gate counts
-those keys before and after the lane and fails when the count rises.
-``defaults`` is looked up on ``PATH`` so tests can substitute a fake command.
+those keys before and after the lane and fails when the count rises, whether or
+not the lane itself failed. ``defaults`` is looked up on ``PATH`` so tests can
+substitute a fake command.
 """
 
 from __future__ import annotations
 
+import contextlib
 import plistlib
 import subprocess
 import sys
+from collections.abc import Iterator
 
 APP_DOMAIN = "com.zerodelta.scarecrow.mac"
 TEST_KEY_PREFIX = "com.zerodelta.scarecrow.tests."
@@ -76,6 +79,10 @@ def count_test_keys(domain: str = APP_DOMAIN) -> int:
     )
 
 
+def _progress(message: str) -> None:
+    print(f"[native-gate] {message}", file=sys.stderr, flush=True)
+
+
 def require_no_new_test_keys(before: int, domain: str = APP_DOMAIN) -> int:
     """Fail when ``domain`` holds more test keys than ``before``.
 
@@ -94,10 +101,29 @@ def require_no_new_test_keys(before: int, domain: str = APP_DOMAIN) -> int:
             "UserDefaults(suiteName:) and remove it in teardown; "
             "scripts/clean_leaked_test_defaults.py removes the old keys."
         )
-    print(
-        f"[native-gate] defaults guard: no new test keys in {domain} "
-        f"({before} -> {after})",
-        file=sys.stderr,
-        flush=True,
-    )
+    _progress(f"defaults guard: no new test keys in {domain} ({before} -> {after})")
     return delta
+
+
+@contextlib.contextmanager
+def no_new_test_keys(domain: str = APP_DOMAIN) -> Iterator[None]:
+    """Count test keys before the body and check them after it, however it ends.
+
+    A body that completes fails exactly as ``require_no_new_test_keys`` does. A
+    body that raises has its own exception re-raised unchanged; a rise in the
+    count (or an unreadable domain) is reported on stderr instead, so a failing
+    lane can neither hide a leak nor be hidden by it.
+    """
+    before = count_test_keys(domain)
+    try:
+        yield
+    except BaseException:
+        try:
+            require_no_new_test_keys(before, domain)
+        except BaseException as guard_error:
+            _progress(
+                "defaults guard also failed after the lane failed; preserving "
+                f"original failure: {str(guard_error) or type(guard_error).__name__}"
+            )
+        raise
+    require_no_new_test_keys(before, domain)

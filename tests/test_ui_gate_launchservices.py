@@ -96,6 +96,41 @@ def test_each_staged_app_is_unregistered_once_before_deletion(
         assert sum(app.name in line for line in unregister_lines) == 1
 
 
+@pytest.mark.parametrize(
+    "raised",
+    [
+        [KeyboardInterrupt()],
+        [SystemExit(143)],
+        [SystemExit(130), KeyboardInterrupt()],
+    ],
+    ids=["interrupt", "terminate", "both raise"],
+)
+def test_interrupt_during_unregister_still_attempts_every_staged_app(
+    tmp_path, monkeypatch, raised
+) -> None:
+    bundles = [tmp_path / "Build/Products" / name for name in STAGED_APPS]
+    for bundle in bundles:
+        bundle.mkdir(parents=True)
+    attempted: list[Path] = []
+
+    def unregister(path):
+        attempted.append(path)
+        if len(attempted) <= len(raised):
+            raise raised[len(attempted) - 1]
+        return True
+
+    monkeypatch.setattr(ui.launchservices, "unregister", unregister)
+
+    with (
+        pytest.raises(type(raised[0])) as caught,
+        ui.unregistered_on_exit(tmp_path, lambda _message: None),
+    ):
+        pass
+
+    assert caught.value is raised[0], "the first interruption propagates"
+    assert attempted == bundles, "an interruption stopped the remaining unregistrations"
+
+
 @pytest.mark.parametrize("broken", ["missing", "failing"])
 def test_broken_lsregister_warns_and_cleanup_continues(
     tmp_path, monkeypatch, caplog, broken
