@@ -468,8 +468,8 @@ extension ScarecrowMacContentView {
         selectedAnnotationID = annotation.id
         draftCategory = category
         annotationDraft = annotation.text
-        // In a live session the rows are the latest Participants note's, the one a save edits;
-        // Delete still removes the selected note.
+        // In a live session the rows are the latest Participants note's, the one a save edits
+        // and Delete removes (`annotationDeleteTarget`).
         let shown = category == .speakers ? ScarecrowParticipantRows.editTarget(
             selected: annotation, saved: model.savedAnnotations, canAnnotate: model.canAnnotate) : nil
         participantRows = shown.map { .init(note: $0.text) } ?? .init()
@@ -513,8 +513,21 @@ extension ScarecrowMacContentView {
         participantRows = .init()
     }
 
+    /// The note Delete removes: for Participants the note the editor shows and a save edits
+    /// (`ScarecrowParticipantRows.editTarget`); for every other category the selected note.
+    static func annotationDeleteTarget(
+        selected: ScarecrowMacSavedAnnotation?, saved: [ScarecrowMacSavedAnnotation], canAnnotate: Bool
+    ) -> ScarecrowMacSavedAnnotation? {
+        guard let selected, ScarecrowMacAnnotationCategory(command: selected.command) == .speakers else {
+            return selected
+        }
+        return ScarecrowParticipantRows.editTarget(selected: selected, saved: saved, canAnnotate: canAnnotate)
+    }
+
     func deleteSelectedAnnotation() {
-        guard let annotation = model.savedAnnotations.first(where: { $0.id == selectedAnnotationID }) else { return }
+        let selected = model.savedAnnotations.first { $0.id == selectedAnnotationID }
+        guard let annotation = Self.annotationDeleteTarget(
+            selected: selected, saved: model.savedAnnotations, canAnnotate: model.canAnnotate) else { return }
         model.deleteAnnotation(annotation) {
             beginNewAnnotation(annotationPane.selectedCategory)
         }

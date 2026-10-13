@@ -95,9 +95,11 @@ def _named_new_speakers(ops) -> dict[object, object]:
     """``label`` op id -> ``assign`` op id for a voice named from one line.
 
     The runtime writes that command as an ``assign`` introducing a fresh id and
-    the ``label`` of that id in one write, so the label directly follows the
-    assign. Undoing the assign undoes the name with it: a named speaker with no
-    line would otherwise stay listed.
+    the ``label`` of that id in one write with the same ``ts``, so the label
+    directly follows the assign and shares its timestamp. Undoing the assign
+    undoes the name with it: a named speaker with no line would otherwise stay
+    listed. A rename sent as its own command right after an unnamed new speaker
+    has its own ``ts`` and survives that undo; an op without ``ts`` never pairs.
     """
     from .live_speaker_roster import referenced_ids
 
@@ -111,6 +113,8 @@ def _named_new_speakers(ops) -> dict[object, object]:
             and op_id
             and fresh
             and fresh.get("speaker_id") == speaker
+            and op.get("ts") is not None
+            and op.get("ts") == fresh.get("ts")
         ):
             bundled[op_id] = fresh.get("op_id")
         fresh = op if op.get("op") == "assign" and speaker not in seen else None

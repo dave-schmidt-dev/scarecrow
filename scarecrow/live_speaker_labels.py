@@ -316,9 +316,10 @@ def append_op(
 
     ``name`` labels the speaker a create-new ``assign`` introduces. Both ops are
     validated before either is written and go out in one write and fsync, so a
-    refused name or an unreadable source leaves neither; the fold undoes the
-    pair together. Only a crash mid-write could keep the assign alone
-    (``read_ops`` skips a torn label line).
+    refused name or an unreadable source leaves neither. The label carries the
+    assign's ``ts``, which is how the fold tells this pair (undone together)
+    from a later separate rename. Only a crash mid-write could keep the assign
+    alone (``read_ops`` skips a torn label line).
     """
     if transaction is None:
         with journal_transaction(session_dir) as handle:

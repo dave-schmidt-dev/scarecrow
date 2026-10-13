@@ -157,6 +157,7 @@ def test_runtime_names_a_new_speaker_in_one_transaction(tmp_path, monkeypatch):
     assert [op["op"] for op in ops] == ["assign", "label"]
     assign, named = ops
     assert assign["speaker_id"] == named["speaker_id"] == "ls:1"
+    assert assign["ts"] == named["ts"]  # one command: the fold pairs them by ts
     assert "name" not in assign
     assert named["name"] == "Ada"
     assert reply["op_id"] == assign["op_id"]
@@ -332,3 +333,59 @@ def test_undoing_an_assign_keeps_a_rename_of_an_existing_speaker(speaker) -> Non
         {"op": "undo", "target_op_id": "a", "op_id": "u"},
     ]
     assert fold(ops, entries).speakers[speaker]["name"] == "Bo"
+
+
+SPLIT_TURN = {**ASSIGN, "entry_id": "line_1", "create_new": True}
+
+
+def test_undoing_a_new_speaker_keeps_a_separate_rename(tmp_path):
+    """Split turn, then rename that voice in its own command: undoing the split
+    moves the line back but keeps the rename, live and folded from the journal."""
+    path, coordinator = _setup_live_session(tmp_path, entry_count=4)
+    try:
+        split = coordinator.handle_live_speaker_op(SPLIT_TURN)
+        voice = split["assignments"]["line_1"]
+        coordinator.handle_live_speaker_op(label(voice, "Alice"))
+        joined = {**ASSIGN, "entry_id": "line_3", "speaker_id": voice}
+        coordinator.handle_live_speaker_op(joined)
+        undone = coordinator.handle_live_speaker_op(
+            {"op": "undo", "target_op_id": split["op_id"]}
+        )
+    finally:
+        coordinator.shutdown()
+    reloaded = fold(
+        read_ops(path)[0],
+        labels.speaker_entries(labels.current_source_entries(path)),
+    )
+    live = {s["id"]: s["name"] for s in undone["speakers"]}
+    assert undone["assignments"]["line_1"] == reloaded.assignments["line_1"]
+    assert reloaded.assignments["line_1"] == "ls:sys"
+    assert undone["assignments"]["line_3"] == reloaded.assignments["line_3"] == voice
+    assert live[voice] == reloaded.speakers[voice]["name"] == "Alice"
+
+
+@pytest.mark.parametrize(
+    ("assign_ts", "label_ts", "bundled"),
+    [(5.0, 5.0, True), (5.0, 6.0, False), (None, None, False)],
+)
+def test_only_a_name_written_with_its_new_speaker_is_undone_with_it(
+    assign_ts, label_ts, bundled
+) -> None:
+    """The one-write name shares its assign's ``ts``; a later rename does not."""
+
+    def stamped(op: dict[str, object], ts: float | None) -> dict[str, object]:
+        return op if ts is None else {**op, "ts": ts}
+
+    entries = [("line_1", "sys"), ("line_2", "sys")]
+    ops = [
+        stamped(
+            {**ASSIGN, "entry_id": "line_1", "speaker_id": "ls:1", "op_id": "a"},
+            assign_ts,
+        ),
+        stamped({**label("ls:1", "Alice"), "op_id": "l"}, label_ts),
+        {**ASSIGN, "entry_id": "line_2", "speaker_id": "ls:1", "op_id": "b", "ts": 7.0},
+        {"op": "undo", "target_op_id": "a", "op_id": "u", "ts": 8.0},
+    ]
+    state = fold(ops, entries)
+    assert state.assignments == {"line_1": "ls:sys", "line_2": "ls:1"}
+    assert state.speakers["ls:1"]["name"] == ("Speaker 1" if bundled else "Alice")

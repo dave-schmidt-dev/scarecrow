@@ -227,8 +227,8 @@ final class ScarecrowParticipantRowsTests: XCTestCase {
             "Never an update outside a live session")
     }
 
-    /// In a live session the editor shows and saves the latest note whichever one is selected
-    /// (Delete still removes the selected note); outside one, the selected note.
+    /// In a live session the editor shows, saves and deletes the latest note whichever one is
+    /// selected; outside one, the selected note.
     func testTheEditTargetIsTheLatestNoteInALiveSession() {
         let older = note(#"mic:"Ada""#)
         let latest = note(#"sys:"Bo""#)
@@ -237,6 +237,25 @@ final class ScarecrowParticipantRowsTests: XCTestCase {
         XCTAssertEqual(Rows.editTarget(selected: nil, saved: saved, canAnnotate: true), latest)
         XCTAssertEqual(Rows.editTarget(selected: older, saved: saved, canAnnotate: false), older)
         XCTAssertNil(Rows.editTarget(selected: nil, saved: saved, canAnnotate: false))
+    }
+
+    /// Delete removes the Participants note the editor shows and a save edits, never a hidden
+    /// older one that happens to be selected. Other categories delete the selected note.
+    func testDeleteRemovesTheParticipantsNoteTheEditorShows() {
+        let older = note(#"mic:"Ada""#)
+        let latest = note(#"sys:"Bo""#)
+        let aside = note("an aside", command: "note")
+        let saved = [older, aside, latest]
+        func target(_ selected: ScarecrowMacSavedAnnotation?, live: Bool) -> ScarecrowMacSavedAnnotation? {
+            ScarecrowMacContentView.annotationDeleteTarget(selected: selected, saved: saved, canAnnotate: live)
+        }
+        XCTAssertEqual(
+            target(older, live: true), latest,
+            "The editor shows and saves the latest note, so Delete must remove that one")
+        XCTAssertEqual(target(latest, live: true), latest)
+        XCTAssertEqual(target(older, live: false), older, "Outside a live session the selected note")
+        XCTAssertEqual(target(aside, live: true), aside, "Other categories are unchanged")
+        XCTAssertNil(target(nil, live: true), "Nothing selected never deletes the latest note")
     }
 
     func testAnEmptyListOnlyClearsWhatIsStaged() {

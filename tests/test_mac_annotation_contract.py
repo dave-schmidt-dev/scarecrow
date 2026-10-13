@@ -98,6 +98,13 @@ def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
     select = select[: select.index("    func annotationSaveRoute(")]
     assert "ScarecrowParticipantRows.editTarget(" in select
     assert "selectedAnnotationID = annotation.id" in select
+    # Delete removes the Participants note the editor shows and a save edits.
+    delete = annotation[annotation.index("    func deleteSelectedAnnotation(") :]
+    delete = delete[: delete.index("    func resetAnnotationPaneForSessionBoundary(")]
+    assert "guard let annotation = Self.annotationDeleteTarget(" in delete
+    target = annotation[annotation.index("    static func annotationDeleteTarget(") :]
+    target = target[: target.index("    func deleteSelectedAnnotation(")]
+    assert "ScarecrowParticipantRows.editTarget(" in target
     assert (
         "saved.last { $0.command == ScarecrowMacAnnotationCategory.speakers.command }"
         in rows_model
