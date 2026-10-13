@@ -7,6 +7,7 @@ runtime boundary.
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -18,6 +19,8 @@ DEFAULT_EVENT_CAPACITY = 256
 MAX_EVENT_TEXT = 16_384
 MAX_DECISION_WAIT_SECONDS = 300.0
 PROCESSING_CONTROL_FILENAME = ".native-processing-control.json"
+PROCESSING_STEP_HEARTBEAT_SECONDS = 5.0
+MAX_PROCESSING_STEP_TEXT = 200
 
 
 class RuntimeState(StrEnum):
@@ -149,6 +152,38 @@ class EventName(StrEnum):
     LIVE_SPEAKERS = "live_speakers"
     LIVE_SUMMARY = "live_summary"
     TRANSCRIPT_FORMAT = "transcript_format"
+    PROCESSING_STEP = "processing_step"
+
+
+class ProcessingStepName(StrEnum):
+    """Process steps, declared in their fixed display order."""
+
+    ADMISSION = "admission"
+    COMPRESS = "compress"
+    DIARIZE = "diarize"
+    SPEAKER_REVIEW = "speaker_review"
+    GENERATE = "generate"
+    REVIEW = "review"
+    PUBLISH = "publish"
+
+
+PROCESSING_STEP_ORDER = tuple(ProcessingStepName)
+
+
+class ProcessingStepState(StrEnum):
+    """State of one Process step; ``waiting`` means blocked on a human decision."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    WAITING = "waiting"
+    DONE = "done"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+TERMINAL_STEP_STATES = frozenset(
+    {ProcessingStepState.DONE, ProcessingStepState.FAILED, ProcessingStepState.SKIPPED}
+)
 
 
 COMPONENT_COMMANDS = frozenset(
@@ -360,6 +395,54 @@ class DecisionRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class ProcessingStepUpdate:
+    """One validated ``processing_step`` payload (wire shape: processing_steps)."""
+
+    step: ProcessingStepName
+    state: ProcessingStepState
+    index: int
+    total: int
+    detail: str = ""
+    elapsed_s: float = 0.0
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.step, ProcessingStepName):
+            raise ValueError("step must be a ProcessingStepName")
+        if not isinstance(self.state, ProcessingStepState):
+            raise ValueError("state must be a ProcessingStepState")
+        if type(self.index) is not int or type(self.total) is not int:
+            raise ValueError("index and total must be integers")
+        if not 1 <= self.index <= self.total:
+            raise ValueError("index must be within 1..total")
+        if type(self.elapsed_s) not in (int, float) or not (
+            math.isfinite(self.elapsed_s) and self.elapsed_s >= 0
+        ):
+            raise ValueError("elapsed_s must be a finite non-negative number")
+        for name, value in (("detail", self.detail), ("error", self.error)):
+            if value is None and name == "error":
+                continue
+            if not isinstance(value, str) or len(value) > MAX_PROCESSING_STEP_TEXT:
+                raise ValueError(
+                    f"{name} must be a string of at most "
+                    f"{MAX_PROCESSING_STEP_TEXT} characters"
+                )
+        if (self.error is not None) != (self.state is ProcessingStepState.FAILED):
+            raise ValueError("error is required for, and only for, a failed step")
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "step": self.step.value,
+            "state": self.state.value,
+            "index": self.index,
+            "total": self.total,
+            "detail": self.detail,
+            "elapsed_s": float(self.elapsed_s),
+            "error": self.error,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class DecisionResult:
     """Validated answer to a :class:`DecisionRequest`."""
 
@@ -375,14 +458,21 @@ __all__ = [
     "DEFAULT_EVENT_CAPACITY",
     "MAX_DECISION_WAIT_SECONDS",
     "MAX_EVENT_TEXT",
+    "MAX_PROCESSING_STEP_TEXT",
     "PROCESSING_CONTROL_FILENAME",
+    "PROCESSING_STEP_HEARTBEAT_SECONDS",
+    "PROCESSING_STEP_ORDER",
     "RUNTIME_PROTOCOL",
     "RUNTIME_VERSION",
+    "TERMINAL_STEP_STATES",
     "CommandName",
     "DecisionKind",
     "DecisionRequest",
     "DecisionResult",
     "EventName",
+    "ProcessingStepName",
+    "ProcessingStepState",
+    "ProcessingStepUpdate",
     "RuntimeCommand",
     "RuntimeErrorCode",
     "RuntimeEvent",

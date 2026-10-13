@@ -93,6 +93,9 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mkdir -p "$TMPDIR_LOGS"
+# Test scratch lives inside the per-run directory, so the EXIT trap removes it
+# even when a timed-out or signalled test never reaches its own cleanup.
+mkdir -p "$TMPDIR_LOGS/scratch"
 
 run_pytest() {
   # The runner starts each test in a blank environment.  Restore the macOS
@@ -106,9 +109,28 @@ run_pytest() {
     "LANG=${LANG:-en_US.UTF-8}"
     "LC_ALL=${LC_ALL:-en_US.UTF-8}"
     "PYTHONPATH=$ROOT"
+    "SCARECROW_TEST_SCRATCH=$TMPDIR_LOGS/scratch"
+    # Tests never reach the host's LaunchServices database: unless a test
+    # installs its own fake, lsregister resolves to a path that never exists.
+    "SCARECROW_LSREGISTER=$TMPDIR_LOGS/lsregister-unavailable-in-tests"
   )
   if [ -n "${SCARECROW_HOST_TESTS:-}" ]; then
     runtime_env+=("SCARECROW_HOST_TESTS=$SCARECROW_HOST_TESTS")
+    # Host-only tests find the summary GGUF through these; env -i would
+    # otherwise hide a GGUF that is configured by environment.
+    local name
+    for name in SCARECROW_LIVE_SUMMARY_GGUF LOCAL_MODELS_DIR \
+      SCARECROW_SUMMARIZER_GGUF_STD_FILENAME; do
+      if [ -n "${!name:-}" ]; then
+        runtime_env+=("$name=${!name}")
+      fi
+    done
+  fi
+  if [ -n "${SCARECROW_PYTEST_REPORT:-}" ]; then
+    # Passing files print only PASS and their logs are removed with the run
+    # directory, so a caller that needs per-test outcomes asks for JUnit XML.
+    runtime_env+=("SCARECROW_PYTEST_REPORT=$SCARECROW_PYTEST_REPORT")
+    set -- "--junitxml=$SCARECROW_PYTEST_REPORT" "$@"
   fi
   if [ "$(uname -s)" = "Darwin" ]; then
     runtime_env+=("DYLD_FALLBACK_LIBRARY_PATH=${DYLD_FALLBACK_LIBRARY_PATH:-/opt/homebrew/lib}")
@@ -124,6 +146,7 @@ run_pytest() {
 
 # --- Run all test files in parallel ---
 TEST_FILES=(
+  tests/test_mac_design_hygiene.py
   tests/test_summary_requests.py
   tests/test_summary_versions.py
   tests/test_summary_version_exports.py
@@ -149,6 +172,8 @@ TEST_FILES=(
   tests/test_build_install_mac_app.py
   tests/test_native_mvp_contract_cloudkit_gate.py
   tests/test_native_mac_ui_recordings_evidence.py
+  tests/test_ui_gate_launchservices.py
+  tests/test_native_defaults_guard.py
   tests/test_native_mvp_gate_cache.py
   tests/test_native_mvp_contract_sharing_nearby_and_logging.py
   tests/test_native_mvp_contract_assets.py
@@ -195,6 +220,7 @@ TEST_FILES=(
   tests/test_native_runtime_input_switch.py
   tests/test_native_runtime_rotation_boundary.py
   tests/test_native_runtime_stop_metrics.py
+  tests/test_native_runtime_postprocessing.py
   tests/test_native_runtime_recall.py
   tests/test_native_runtime_response_status.py
   tests/test_native_runtime_terminal_latch.py
@@ -272,6 +298,8 @@ TEST_FILES=(
   tests/test_legacy_summary_producers.py
   tests/test_task_review.py
   tests/test_followup_time.py
+  tests/test_entity_reconcile.py
+  tests/test_processing_steps.py
   tests/test_sys_audio.py
   tests/test_system_audio_terminal_integrity.py
   tests/test_system_routing_boundary.py
@@ -438,7 +466,9 @@ TEST_FILES=(
   tests/test_live_summary_activity.py
   tests/test_live_summary_child.py
   tests/test_live_summary_grammar.py
+  tests/test_host_tested_versions.py
   tests/test_live_summary_requests.py
+  tests/test_live_summary_speaker_prefix.py
   tests/test_live_summary_structural_scope.py
   tests/test_live_summary_annotations.py
   tests/test_live_transcript_projection.py
@@ -487,6 +517,14 @@ if [ -n "${SCARECROW_TEST_FILES+x}" ]; then
     selected_files+=("$f_trimmed")
   done
   TEST_FILES=("${selected_files[@]}")
+fi
+
+if [ -n "${SCARECROW_PYTEST_REPORT:-}" ]; then
+  # Parallel files would overwrite one another's report at the same path.
+  if [[ "$SCARECROW_PYTEST_REPORT" != /* ]] || [ "${#TEST_FILES[@]}" -ne 1 ]; then
+    echo "Invalid SCARECROW_PYTEST_REPORT: expected an absolute path and exactly one selected test file" >&2
+    exit 2
+  fi
 fi
 
 PER_TEST_TIMEOUT=${SCARECROW_TEST_FILE_TIMEOUT_SECONDS:-240}

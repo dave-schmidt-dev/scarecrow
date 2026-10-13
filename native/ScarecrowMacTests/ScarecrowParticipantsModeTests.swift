@@ -415,7 +415,8 @@ final class ScarecrowParticipantsModeTests: XCTestCase {
         let whole = ScarecrowSpeakerTurn.turns(from: entries, splits: ["line_1": [2]], excluded: ["line_1"])
         XCTAssertEqual(whole.map(\.id), ["line_0", "line_2"])
 
-        let divided = entries[0...0] + [ScarecrowLiveEntry(entryID: "pause", entryType: "pause", text: "pause")]
+        let divided = entries[0...0] + [ScarecrowLiveEntry(
+            entryID: "pause", entryType: "pause", elapsed: 5, text: "pause")]
             + entries[2...2]
         XCTAssertEqual(ScarecrowSpeakerBlock.breaksBefore(in: Array(divided)), ["line_2"])
         XCTAssertEqual(ScarecrowSpeakerBlock.breaksBefore(in: Array(divided), excluded: ["line_2"]), [])

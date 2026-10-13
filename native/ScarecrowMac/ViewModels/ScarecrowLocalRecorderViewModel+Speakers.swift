@@ -2,6 +2,15 @@ import Foundation
 import ScarecrowShared
 
 extension ScarecrowLocalRecorderViewModel {
+    /// The runtime's refusal while the recording processes (`PROCESSING_REFUSAL` in
+    /// `scarecrow/live_speaker_roster.py`), shown beside the disabled speaker controls.
+    public static let speakerEditsProcessingCopy = "Speaker changes are unavailable while the recording processes."
+
+    /// Why speaker, roster and remove-line edits are off; nil while they are allowed.
+    public var speakerEditsUnavailableReason: String? {
+        runtimeState == .processing ? Self.speakerEditsProcessingCopy : nil
+    }
+
     public var canUndoSpeakerOp: Bool { !(lastHumanOpID ?? "").isEmpty }
 
     /// Journal assignments as `[entryID: (speakerID, name)]` for the turn builder.
@@ -100,6 +109,11 @@ extension ScarecrowLocalRecorderViewModel {
     /// the speaker popover awaits this so a failure keeps it open with the error inline.
     @discardableResult
     public func sendSpeakerOp(_ op: ScarecrowLiveSpeakerOp) async throws -> ScarecrowLiveSpeakers {
+        // Backstop for any control still reachable while processing: the runtime refuses the
+        // edit anyway, so say why without a round trip. A read-only snapshot is not an edit.
+        if let reason = speakerEditsUnavailableReason, Self.isEdit(op) {
+            throw ScarecrowBridgeClientError.commandFailed(reason, code: "invalid_state")
+        }
         let requestedSession = annotationSessionID
         let response = try await bridge.sendDocumentCommand(
             name: "live_speaker_op", payload: op.encoded(), requestID: UUID().uuidString)
@@ -131,6 +145,11 @@ extension ScarecrowLocalRecorderViewModel {
             break
         }
         return snapshot
+    }
+
+    private static func isEdit(_ op: ScarecrowLiveSpeakerOp) -> Bool {
+        if case .snapshot = op { return false }
+        return true
     }
 
     /// Requests a read-only snapshot once per session, and again after a mirror resync.

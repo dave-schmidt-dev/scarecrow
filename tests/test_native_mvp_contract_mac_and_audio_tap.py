@@ -227,7 +227,7 @@ def test_a_dropped_audio_buffer_is_distinguishable_from_silence() -> None:
 
 
 def test_mac_summary_review_renders_markdown_instead_of_raw_text() -> None:
-    """The summary review pane renders markdown by default, editing on request.
+    """The summary review page renders markdown by default, editing on request.
 
     Regression guard for the 2026-09-04 walkthrough: the summary body went into
     a bare ``TextEditor``, so the owner saw raw markdown on the one screen where
@@ -235,27 +235,45 @@ def test_mac_summary_review_renders_markdown_instead_of_raw_text() -> None:
     adopted only by the artifact viewer.
     """
     mac = mac_source()
-    summary_page = mac[
-        mac.index("func summaryReviewPage") : mac.index("func decisionCard")
+    entry = mac[mac.index("func summaryReviewPage") : mac.index("func decisionCard")]
+    page = mac[
+        mac.index("struct ScarecrowReviewPage: View") : mac.index(
+            "struct ScarecrowReviewInlineText"
+        )
     ]
-    # Rendered by default, editable behind an explicit toggle.
-    assert "ScarecrowSummaryMarkdownView(markdown: model.decisionText)" in summary_page
-    assert '"scarecrow.summary-preview"' in summary_page
-    assert '"scarecrow.summary-edit-toggle"' in summary_page
-    assert "if isEditingSummary {" in summary_page
+    # Rendered by default, from the owner's live draft, editable behind a toggle.
+    assert "ScarecrowSummaryMarkdownView(markdown: draft.wrappedValue.summary)" in page
+    assert '"scarecrow.summary-preview"' in page
+    assert '"scarecrow.summary-edit-toggle"' in page
+    assert "if isEditing {" in page
     # The editor survives for editing, so unsaved work still has a home.
-    assert '"scarecrow.summary-editor"' in summary_page
-    # Each review opens rendered rather than inheriting the previous mode.
-    assert ".onAppear { isEditingSummary = false }" in summary_page
+    assert '"scarecrow.summary-editor"' in page
+    # Each round opens rendered: the mode is page state, reset by the request id.
+    assert "@State private var isEditing = false" in page
+    assert "ScarecrowReviewPage(model: model, request: request)" in entry
+    assert ".id(request.id)" in entry
 
 
-def test_mac_decision_card_renders_markdown_prompt_and_tasks() -> None:
-    """Decision prompts and task candidates render inline markdown, not raw text."""
+def test_mac_decision_card_renders_markdown_prompt_and_review_tasks() -> None:
+    """Decision prompts and review task rows render inline markdown, not raw text.
+
+    Tasks moved from a task-kind decision card to rows on the one review page.
+    """
     mac = mac_source()
     card = mac[mac.index("func decisionCard") : mac.index("func levelGauge")]
     assert "inlineMarkdown(request.prompt)" in card
-    assert "inlineMarkdown(task)" in card
+    assert 'caseInsensitiveCompare("task")' not in card
     assert 'Text("• \\(task)")' not in card
+    inline = mac[
+        mac.index("struct ScarecrowReviewInlineText") : mac.index(
+            "struct ScarecrowReviewTaskRow"
+        )
+    ]
+    assert "ScarecrowSummaryMarkdown.inlineAttributedString(markdown)" in inline
+    row = mac[
+        mac.index("struct ScarecrowReviewTaskRow") : mac.index("private func pick")
+    ]
+    assert "ScarecrowReviewInlineText(markdown: row.task.text)" in row
 
 
 def test_mac_transcript_preserves_time_and_original_entries_in_speaker_blocks() -> None:
@@ -268,9 +286,20 @@ def test_mac_transcript_preserves_time_and_original_entries_in_speaker_blocks() 
     assert "ScarecrowSpeakerBlockRow(" in transcript
     assert "block: block" in transcript
     assert "onEditSpeaker: presentSpeakerEditor" in transcript
+    # The runtime refuses speaker edits while processing; the rows say so instead.
+    assert ".disabled(model.speakerEditsUnavailableReason != nil)" in transcript
+    assert "speakerEditsLockedView" in transcript
+    assert "ScarecrowHeldTranscriptPane(model: model)" in transcript
+    assert "ForEach(items)" in transcript
+    held = mac[mac.index("private struct ScarecrowHeldTranscriptPane") :]
+    assert "ScarecrowMacContentView.captureTimelineItems(" in held
     assert (
-        "captureTimelineItems(turns: turns, annotations: model.savedAnnotations)"
-        in transcript
+        "turns: model.captureSpeakerTurns ?? [], annotations: model.savedAnnotations,"
+        in held
+    )
+    assert "entries: model.captureLiveMirror?.orderedEntries ?? []" in held
+    assert (
+        "excluded: model.liveExcludedEntries, splits: model.liveSpeakerSplits" in held
     )
     assert "Text(ScarecrowSpeakerTurnRow.elapsedLabel(block.first.elapsed))" in mac
     assert "ForEach(block.turns) { turn in" in mac
@@ -286,8 +315,24 @@ def test_mac_transcript_gives_the_speech_lanes_the_width() -> None:
     transcript_start = mac.index("    var transcript: some View {")
     transcript_end = mac.index("    private func scrollTranscriptToLatest")
     transcript = mac[transcript_start:transcript_end]
-    assert "if let turns = model.captureSpeakerTurns" in transcript
+    assert "if model.captureSpeakerTurns != nil" in transcript
     assert "transcriptRows" in transcript
+
+
+def test_mac_transcript_notes_among_turns_use_the_turn_time_label() -> None:
+    """A note between speaker turns shares their row layout and elapsed-only time."""
+    mac = mac_source()
+    transcript_start = mac.index("    var transcript: some View {")
+    transcript_end = mac.index("    private func scrollTranscriptToLatest")
+    transcript = mac[transcript_start:transcript_end]
+    branch_start = transcript.index("if model.captureSpeakerTurns != nil")
+    branch_end = transcript.index("transcriptRows", branch_start)
+    speaker_branch = transcript[branch_start:branch_end]
+    note = speaker_branch[speaker_branch.index("case .annotation(let annotation):") :]
+    assert "ScarecrowTranscriptRowLayout {" in note
+    assert "Text(ScarecrowSpeakerTurnRow.elapsedLabel(annotation.elapsed))" in note
+    assert "annotationRowCell(annotation)" in note
+    assert "annotationTimeCell" not in note
 
 
 def test_mac_capture_ring_is_pause_primary_with_no_standalone_stop() -> None:

@@ -51,6 +51,7 @@ ROSTER_OPS = frozenset({"roster", "bind", "exclude"})
 _ID_KEYS = ("speaker_id", "from_speaker_id", "into_speaker_id", "member")
 # Ops that create or reshape speakers; a closed set rejects them at admission.
 _OPEN_SET_ONLY = frozenset({"label", "merge", "split", "unsplit"})
+PROCESSING_REFUSAL = "Speaker changes are unavailable while the recording processes."
 
 
 class RosterFold(NamedTuple):
@@ -182,8 +183,17 @@ def roster_op_from_names(entries: Sequence[tuple[str, str]], ops) -> dict:
     )
 
 
-def check_admission(op: Mapping[str, object], state, ops) -> None:
-    """Reject ops a closed set (or a stale roster/bind) cannot take."""
+def check_admission(
+    op: Mapping[str, object], state, ops, *, processing: bool = False
+) -> None:
+    """Reject ops a closed set (or a stale roster/bind) cannot take.
+
+    While the recording processes (``processing``), every speaker and exclude
+    op is refused before ``state`` or ``ops`` is read: post-stop consumers
+    already hold the persisted lines.
+    """
+    if processing:
+        raise ValueError(PROCESSING_REFUSAL)
     kind = op["op"]
     members = {member["id"] for member in state.roster}
     if kind == "roster":

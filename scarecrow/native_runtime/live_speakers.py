@@ -24,6 +24,7 @@ from scarecrow.live_speaker_labels import (
 )
 from scarecrow.live_speaker_roster import (
     MAX_ROSTER_MEMBERS,
+    check_admission,
     current_members,
     roster_op_from_names,
 )
@@ -113,6 +114,12 @@ def handle_live_speaker_op(
     """
     with coordinator._lock:
         state = coordinator._state
+    if state is RuntimeState.PROCESSING:
+        op = payload.get("op") if isinstance(payload, Mapping) else None
+        try:
+            check_admission({"op": op}, None, (), processing=True)
+        except ValueError as exc:
+            raise RuntimeCommandError(RuntimeErrorCode.INVALID_STATE, str(exc)) from exc
     if state not in {RuntimeState.RECORDING, RuntimeState.PAUSED}:
         raise RuntimeCommandError(
             RuntimeErrorCode.INVALID_STATE,

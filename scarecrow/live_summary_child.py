@@ -8,6 +8,7 @@ batches keep at most one short GPU batch in flight when it stops.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import logging
 import multiprocessing
@@ -49,13 +50,23 @@ def completion_metadata(response: object) -> dict[str, object]:
     return metadata
 
 
+@functools.cache
+def _warn_precheck_unavailable() -> None:
+    """Warn once per process that the grammar precheck is being skipped."""
+    log.warning(
+        "llama-cpp-python lacks the private attributes the grammar precheck "
+        "reads; skipping it, so a grammar llama.cpp rejects may crash the child"
+    )
+
+
 def grammar_accepted(lib, model, grammar) -> bool:
     """Return False when llama.cpp rejects ``grammar`` for ``model``'s vocab.
 
     llama-cpp-python builds a GBNF string without parsing it; llama.cpp parses it
     only at generation, and a rejected grammar yields a NULL sampler that crashes
     ``create_chat_completion``. This makes the same native call first and frees
-    the sampler. Missing private attributes skip the check (returns True).
+    the sampler. Missing private attributes skip the check (returns True) and
+    log one WARNING per process.
 
     Args:
         lib: The ``llama_cpp`` module (or a fake exposing the same two calls).
@@ -68,6 +79,7 @@ def grammar_accepted(lib, model, grammar) -> bool:
         root = grammar._root.encode("utf-8")
         init, free = lib.llama_sampler_init_grammar, lib.llama_sampler_free
     except AttributeError:
+        _warn_precheck_unavailable()
         return True
     sampler = init(vocab, text, root)
     if not sampler:

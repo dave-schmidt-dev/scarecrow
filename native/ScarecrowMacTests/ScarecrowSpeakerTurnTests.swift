@@ -67,7 +67,7 @@ final class ScarecrowSpeakerTurnTests: XCTestCase {
         XCTAssertEqual(ScarecrowSpeakerBlock.group(ScarecrowSpeakerTurn.turns(from: entries), breaksBefore: breaks).count, 2)
     }
 
-    func testLateSysEntryRendersInEntryOrder() {
+    func testLateSysEntryRendersInElapsedOrder() {
         let entry1 = ScarecrowLiveEntry(
             entryID: "mic-1",
             entryType: "transcript",
@@ -85,12 +85,9 @@ final class ScarecrowSpeakerTurnTests: XCTestCase {
 
         let turns = ScarecrowSpeakerTurn.turns(from: [entry1, entry2])
         XCTAssertEqual(turns.count, 2)
-        XCTAssertEqual(turns[0].id, "mic-1")
-        XCTAssertEqual(turns[0].elapsed, 10.0)
-        XCTAssertEqual(turns[0].text, "Hello from mic")
-        XCTAssertEqual(turns[1].id, "sys-1")
-        XCTAssertEqual(turns[1].elapsed, 2.0)
-        XCTAssertEqual(turns[1].text, "Late arriving system entry")
+        XCTAssertEqual(turns.map(\.id), ["sys-1", "mic-1"])
+        XCTAssertEqual(turns.map(\.elapsed), [2.0, 10.0])
+        XCTAssertEqual(turns.map(\.text), ["Late arriving system entry", "Hello from mic"])
     }
 
     func testDeletedEntryRendersNoRow() {
@@ -154,10 +151,10 @@ final class ScarecrowSpeakerTurnTests: XCTestCase {
         XCTAssertEqual(turns[1].speakerName, "System speaker")
         XCTAssertEqual(turns[2].speakerName, "Mic speaker")
 
-        // Inverted first appearance: sys first, mic second
+        // Arrival is inverted, but timestamps and source fallback names stay canonical.
         let turnsInverted = ScarecrowSpeakerTurn.turns(from: [entry2, entry1])
-        XCTAssertEqual(turnsInverted[0].speakerName, "System speaker")
-        XCTAssertEqual(turnsInverted[1].speakerName, "Mic speaker")
+        XCTAssertEqual(turnsInverted[0].speakerName, "Mic speaker")
+        XCTAssertEqual(turnsInverted[1].speakerName, "System speaker")
     }
 
     /// Source spellings match the runtime; a line without a source is a microphone line there.

@@ -19,6 +19,7 @@ from scarecrow.decision_runtime import (
 )
 from scarecrow.runtime_protocol import (
     EventName,
+    ProcessingStepUpdate,
     RuntimeErrorCode,
     RuntimeEvent,
     RuntimeResponse,
@@ -226,6 +227,10 @@ class EventsStateMixin:
     def emit_recording_live(self, **payload: object) -> RuntimeEvent:
         """Publish one bounded live projection event (wire shape: live_publication)."""
         return self._emit(EventName.RECORDING_LIVE, **payload)
+
+    def emit_processing_step(self, update: ProcessingStepUpdate) -> RuntimeEvent:
+        """Publish one Process step update (wire shape: scarecrow.processing_steps)."""
+        return self._emit(EventName.PROCESSING_STEP, **update.to_payload())
 
     def emit_status(
         self,

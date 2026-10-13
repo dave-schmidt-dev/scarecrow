@@ -8,52 +8,13 @@ import SwiftUI
 import ScarecrowShared
 
 extension ScarecrowMacContentView {
-    /// Status line shown while the live transcript resynchronizes.
-    @ViewBuilder var liveSyncNoticeView: some View {
-        if let notice = model.liveSyncNotice {
-            Text(notice)
-                .scarecrowFont(ScarecrowFont.label)
-                .foregroundStyle(Color.scarecrowTextMuted)
-                .accessibilityLabel(notice)
-                .accessibilityIdentifier("scarecrow.mac.liveTranscript.syncNotice")
-        }
-    }
-
-    /// Confirms a removed line and offers to bring it back. Sits above the scroll area so it stays
-    /// visible wherever the removed line was.
-    @ViewBuilder var removedLineNoticeView: some View {
-        if !model.removedLines.isEmpty {
-            let count = model.removedLines.count
-            HStack(spacing: ScarecrowDesign.Spacing.s) {
-                Text(count == 1 ? "Line removed" : "\(count) lines removed")
-                    .scarecrowFont(ScarecrowFont.label)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                Button("Undo") { Task { await model.undoRemovedLine() } }
-                    .buttonStyle(ScarecrowMacArtifactChipStyle())
-                    .accessibilityIdentifier("scarecrow.mac.liveTranscript.undoRemoveLine")
-                Button { model.dismissRemovedLines() } label: { Image(systemName: "xmark") }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Color.scarecrowTextMuted)
-                    .help("Dismiss")
-                    .accessibilityLabel("Dismiss")
-                    .accessibilityIdentifier("scarecrow.mac.liveTranscript.dismissRemoveLine")
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("scarecrow.mac.liveTranscript.removedLineNotice")
-        }
-    }
-
-    /// Read-only note that voice suggestions exist; nothing is named or hidden.
-    @ViewBuilder var liveSuggestionNoticeView: some View {
-        if model.liveSuggestionCount > 0 {
-            Text("\(model.liveSuggestionCount) voice suggestions — \(ScarecrowShadowSuggestion.notApplied)")
-                .scarecrowFont(ScarecrowFont.label)
-                .foregroundStyle(Color.scarecrowTextMuted)
-                .accessibilityIdentifier("scarecrow.mac.liveTranscript.suggestionNotice")
-        }
-    }
-
     var transcript: some View {
+        ScarecrowHeldTranscriptPane(model: model) { items, queued in
+            transcriptPane(items: items, queued: queued)
+        }
+    }
+
+    private func transcriptPane(items: [CaptureTimelineItem], queued: Int) -> some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             Text("LIVE TRANSCRIPT")
                 .scarecrowFont(ScarecrowFont.label)
@@ -65,6 +26,7 @@ extension ScarecrowMacContentView {
             liveSyncNoticeView
             liveSuggestionNoticeView
             participantsWarningLabels
+            speakerEditsLockedView
             removedLineNoticeView
             ZStack(alignment: .bottom) {
                 let hasMirrorTurns = model.captureSpeakerTurns.map { !$0.isEmpty }
@@ -75,9 +37,9 @@ extension ScarecrowMacContentView {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                            if let turns = model.captureSpeakerTurns {
+                            if model.captureSpeakerTurns != nil {
                                 LazyVStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                                    ForEach(captureTimelineItems(turns: turns, annotations: model.savedAnnotations)) { item in
+                                    ForEach(items) { item in
                                         switch item {
                                         case .block(let block):
                                             ScarecrowSpeakerBlockRow(
@@ -88,9 +50,17 @@ extension ScarecrowMacContentView {
                                                 onSpeakerOp: { _ = try await model.sendSpeakerOp($0) },
                                                 onEditSpeaker: presentSpeakerEditor,
                                                 onRemoveLine: { id in Task { await model.removeLine(id) } })
+                                            .disabled(model.speakerEditsUnavailableReason != nil)
                                         case .annotation(let annotation):
-                                            HStack(alignment: .top, spacing: Self.transcriptColumnSpacing) {
-                                                annotationTimeCell(annotation)
+                                            // Same row layout and elapsed-only time as the turns
+                                            // around it; the clock column belongs to the lane grid.
+                                            // The top inset lines the time up with the note band's text.
+                                            ScarecrowTranscriptRowLayout {
+                                                Text(ScarecrowSpeakerTurnRow.elapsedLabel(annotation.elapsed))
+                                                    .scarecrowFont(.caption.monospaced())
+                                                    .foregroundStyle(Color.scarecrowTextSecondary)
+                                                    .fixedSize()
+                                                    .padding(.top, ScarecrowDesign.Spacing.s)
                                                 annotationRowCell(annotation)
                                             }
                                         }
@@ -100,39 +70,24 @@ extension ScarecrowMacContentView {
                                 transcriptRows
                             }
                         }
-                        .background(ScarecrowScrollFollowObserver(paneID: "transcript", onProgrammaticScroll: {
-                            liveTranscriptUserIsScrolling = false
-                        }) { scrolling in
-                            liveTranscriptUserIsScrolling = scrolling
-                            updateTranscriptFollow(sentinelMinY: liveTranscriptBottomSentinelFrame.minY)
-                        }.allowsHitTesting(false))
+                        .background(ScarecrowScrollFollowObserver(
+                            paneID: "transcript", preservePosition: !model.isFollowingTranscript,
+                            onViewportScroll: { scrolling, atBottom in
+                                model.setIsFollowingTranscript(ScarecrowTranscriptFollow.next(
+                                    isFollowing: model.isFollowingTranscript, atBottom: atBottom,
+                                    userIsScrolling: scrolling))
+                            }, onProgrammaticScroll: {
+                                liveTranscriptUserIsScrolling = false
+                            }, onScroll: { liveTranscriptUserIsScrolling = $0 }
+                        ).allowsHitTesting(false))
                         .accessibilityIdentifier("live-transcript")
                         Color.clear
                             .frame(height: 1)
                             .id("scarecrow.mac.liveTranscript.bottom")
-                            .background(
-                                GeometryReader { geometry in
-                                    Color.clear.preference(
-                                        key: ScarecrowTranscriptBottomFrameKey.self,
-                                        value: geometry.frame(in: .named("scarecrowLiveTranscriptViewport")))
-                                })
                     }
-                    .background(
-                        GeometryReader { geometry in
-                            Color.clear.preference(
-                                key: ScarecrowTranscriptViewportHeightKey.self,
-                                value: geometry.size.height)
-                        })
-                    .coordinateSpace(name: "scarecrowLiveTranscriptViewport")
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .onPreferenceChange(ScarecrowTranscriptBottomFrameKey.self) { frame in
-                        liveTranscriptBottomSentinelFrame = frame
-                    }
-                    .onPreferenceChange(ScarecrowTranscriptViewportHeightKey.self) { height in
-                        liveTranscriptViewportHeight = height
-                    }
-                    .onChange(of: liveTranscriptBottomSentinelFrame) { _, frame in
-                        updateTranscriptFollow(sentinelMinY: frame.minY)
+                    .onAppear {
+                        if model.isFollowingTranscript { scrollTranscriptToLatest(proxy) }
                     }
                     .onChange(of: model.transcriptAppendRevision) { _, newRevision in
                         model.recordTranscriptAppendRevisionObserved(
@@ -167,6 +122,7 @@ extension ScarecrowMacContentView {
                                 } label: {
                                     HStack(spacing: ScarecrowDesign.Spacing.xs) {
                                         Image(systemName: "arrow.down")
+                                        if queued > 0 { Text("\(queued) queued") }
                                     }
                                     .scarecrowFont(ScarecrowFont.label)
                                     .padding(.horizontal, ScarecrowDesign.Spacing.m)
@@ -189,7 +145,7 @@ extension ScarecrowMacContentView {
                                 }
                                 .buttonStyle(.plain)
                                 .help("Jump to latest")
-                                .accessibilityLabel("Jump to latest")
+                                .accessibilityLabel(queued > 0 ? "Jump to latest (\(queued) queued)" : "Jump to latest")
                                 .accessibilityIdentifier("scarecrow.mac.liveTranscript.jumpToLatest")
                             }
                         }
@@ -202,7 +158,10 @@ extension ScarecrowMacContentView {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(item: $speakerEditor) { editor in
             VStack(alignment: .trailing, spacing: ScarecrowDesign.Spacing.m) {
+                // A sheet left open when Process starts says why its edits are off.
                 ScarecrowSpeakerPopover(viewModel: editor)
+                    .disabled(model.speakerEditsUnavailableReason != nil)
+                speakerEditsLockedView
                 Button("Cancel") { speakerEditor = nil }.keyboardShortcut(.cancelAction).disabled(editor.isSending)
             }.padding(ScarecrowDesign.Spacing.m)
         }
@@ -219,14 +178,6 @@ extension ScarecrowMacContentView {
                 }
                 _ = try await model.sendSpeakerOp(operation)
             }, onDismiss: { speakerEditor = nil }, originalTurns: turns)
-    }
-
-    private func updateTranscriptFollow(sentinelMinY: CGFloat) {
-        model.setIsFollowingTranscript(ScarecrowTranscriptFollow.next(
-            isFollowing: model.isFollowingTranscript,
-            atBottom: ScarecrowTranscriptFollow.isAtBottom(
-                sentinelMinY: sentinelMinY, viewportHeight: liveTranscriptViewportHeight),
-            userIsScrolling: liveTranscriptUserIsScrolling))
     }
 
     private func scrollTranscriptToLatest(_ proxy: ScrollViewProxy) {
@@ -259,7 +210,7 @@ extension ScarecrowMacContentView {
         .accessibilityIdentifier("scarecrow.mac.liveTranscript.emptyState")
     }
 
-    private enum CaptureTimelineItem: Identifiable {
+    enum CaptureTimelineItem: Identifiable, Equatable {
         case block(ScarecrowSpeakerBlock)
         case annotation(ScarecrowMacSavedAnnotation)
 
@@ -271,9 +222,12 @@ extension ScarecrowMacContentView {
         }
     }
 
-    private func captureTimelineItems(
+    static func captureTimelineItems(
         turns: [ScarecrowSpeakerTurn],
-        annotations: [ScarecrowMacSavedAnnotation]
+        annotations: [ScarecrowMacSavedAnnotation],
+        entries: [ScarecrowLiveEntry] = [],
+        excluded: Set<String> = [],
+        splits: [String: [Int]] = [:]
     ) -> [CaptureTimelineItem] {
         let sortedAnnotations = annotations.enumerated().sorted { first, second in
             if first.element.elapsed != second.element.elapsed {
@@ -287,7 +241,7 @@ extension ScarecrowMacContentView {
         var annIndex = 0
 
         let breaks = ScarecrowSpeakerBlock.breaksBefore(
-            in: model.captureLiveMirror?.orderedEntries ?? [], excluded: model.liveExcludedEntries)
+            in: entries, excluded: excluded, splits: splits)
         for turn in turns {
             let turnElapsed = turn.elapsed ?? 0
             while annIndex < sortedAnnotations.count && sortedAnnotations[annIndex].elapsed < turnElapsed {
@@ -483,99 +437,30 @@ extension ScarecrowMacContentView {
         case .event: ScarecrowFont.eyebrow
         }
     }
+}
 
-    /// Renders a single line of markdown inline, falling back to the raw text.
-    /// Used where a block renderer would impose paragraph spacing on one line.
-    @ViewBuilder
-    func inlineMarkdown(_ text: String) -> some View {
-        if let attributed = ScarecrowSummaryMarkdown.inlineAttributedString(text) {
-            Text(attributed)
-        } else {
-            Text(text)
-        }
+/// Owns the reading snapshot for exactly one mounted production pane.
+@MainActor
+private struct ScarecrowHeldTranscriptPane<Content: View>: View {
+    @ObservedObject var model: ScarecrowLocalRecorderViewModel
+    var content: ([ScarecrowMacContentView.CaptureTimelineItem], Int) -> Content
+    @State private var held = ScarecrowHeldTranscriptTimeline()
+
+    private struct Input: Equatable {
+        var session: String?
+        var following: Bool
+        var items: [ScarecrowMacContentView.CaptureTimelineItem]
     }
 
-    func summaryReviewPage(_ request: ScarecrowBridgeDecisionRequest) -> some View {
-        ScarecrowSessionCard {
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("SUMMARY REVIEW")
-                        .scarecrowFont(ScarecrowFont.eyebrow)
-                        .foregroundStyle(Color.scarecrowAccent)
-                    Spacer()
-                    // The summary is markdown, so it is rendered by default and
-                    // edited on request: a bare TextEditor showed the owner raw
-                    // syntax on the one screen where the prose matters most.
-                    Button(isEditingSummary ? "Done" : "Edit") {
-                        isEditingSummary.toggle()
-                    }
-                    .buttonStyle(ScarecrowMacActionButtonStyle())
-                    .accessibilityIdentifier("scarecrow.summary-edit-toggle")
-                    .disabled(model.isAwaitingSummaryRevision)
-                }
-                inlineMarkdown(request.prompt)
-                    .scarecrowFont(ScarecrowFont.body)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                if isEditingSummary {
-                    TextEditor(text: $model.decisionText)
-                        .scarecrowFont(ScarecrowFont.body)
-                        .foregroundStyle(Color.scarecrowTextPrimary)
-                        .scrollContentBackground(.hidden)
-                        .padding(10)
-                        .background(Color.scarecrowBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(
-                            Color.scarecrowBorder, lineWidth: 1))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityIdentifier("scarecrow.summary-editor")
-                        .disabled(model.isAwaitingSummaryRevision)
-                } else {
-                    ScrollView {
-                        // Renders the live editable body, so an edit made in the
-                        // editor round-trips straight into the preview.
-                        ScarecrowSummaryMarkdownView(markdown: model.decisionText)
-                            .padding(10)
-                    }
-                    .background(Color.scarecrowBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(
-                        Color.scarecrowBorder, lineWidth: 1))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityIdentifier("scarecrow.summary-preview")
-                }
-                Text("Revision instructions")
-                    .scarecrowFont(.caption)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                TextEditor(text: $model.summaryRevisionInstructions)
-                    .scarecrowFont(ScarecrowFont.body)
-                    .foregroundStyle(Color.scarecrowTextPrimary)
-                    .scrollContentBackground(.hidden)
-                    .padding(8)
-                    .background(Color.scarecrowBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(
-                        Color.scarecrowBorder, lineWidth: 1))
-                    .frame(minHeight: 64, maxHeight: 96)
-                    .accessibilityIdentifier("scarecrow.summary-revision.instructions")
-                    .disabled(model.isAwaitingSummaryRevision)
-                if model.isAwaitingSummaryRevision {
-                    ProgressView("Generating revised summary…")
-                        .accessibilityIdentifier("scarecrow.summary-revision.progress")
-                }
-                HStack {
-                    Button("Send for Revision") { model.sendSummaryForRevision() }
-                        .buttonStyle(ScarecrowMacActionButtonStyle())
-                    Spacer()
-                    Button("Accept") { model.acceptSummary() }
-                        .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
-                }
-                .disabled(model.isAwaitingSummaryRevision)
-            }
-        }
-        .accessibilityIdentifier("scarecrow.summary-review")
-        // Every summary review opens rendered, never in whatever mode the
-        // previous review was left in.
-        .onAppear { isEditingSummary = false }
+    var body: some View {
+        let input = Input(session: model.annotationSessionID, following: model.isFollowingTranscript,
+            items: ScarecrowMacContentView.captureTimelineItems(
+                turns: model.captureSpeakerTurns ?? [], annotations: model.savedAnnotations,
+                entries: model.captureLiveMirror?.orderedEntries ?? [],
+                excluded: model.liveExcludedEntries, splits: model.liveSpeakerSplits))
+        let projection = held.updating(input.items, session: input.session, following: input.following)
+        content(projection.items, projection.queuedCount)
+            .onAppear { held = projection }
+            .onChange(of: input) { _, _ in held = projection }
     }
-
 }

@@ -251,12 +251,9 @@ def test_pass_a_parser_checks_names_after_removing_known_markers(speaker_id, nam
     speaker_ids = {speaker_id}
 
     marked = batch(f"[S:{speaker_id}] discussed the event.")
-    assert (
-        parse_output(
-            json.dumps(marked), speaker_ids=speaker_ids, speaker_names=speaker_names
-        )
-        == marked
-    )
+    assert parse_output(
+        json.dumps(marked), speaker_ids=speaker_ids, speaker_names=speaker_names
+    ) == batch(f"[S:{speaker_id}]: discussed the event.")
 
     literal_name = batch(f"{name}: discussed the event.")
     assert parse_output(
@@ -486,7 +483,7 @@ def test_mapped_marker_survives_while_unmapped_marker_is_stripped():
     parsed = parse_output(
         json.dumps(value), speaker_ids=set(names), speaker_names=names
     )
-    assert parsed["key_points"] == ["[S:ls:1] Ship Friday.", "[S:ls:1] Ship Monday."]
+    assert parsed["key_points"] == ["[S:ls:1]: Ship Friday.", "[S:ls:1]: Ship Monday."]
 
 
 def test_diagnose_output_reports_the_true_rejection_category():
@@ -609,9 +606,9 @@ def test_automatic_library_speaker_appears_by_name(tmp_path):
     assert system == PASS_A_SYSTEM
     assert "[S:ls:1] new words" in prompt and "Alice" in prompt
     points = [item["text"] for item in scheduler._stored_state["key_points"]]
-    assert points == ["[S:ls:1] Ship Friday.", "Stripped."]
+    assert points == ["[S:ls:1]: Ship Friday.", "Stripped."]
     shown = json.dumps(events[-1])
-    assert "Alice Ship Friday." in shown and "[S:" not in shown
+    assert "Alice: Ship Friday." in shown and "[S:" not in shown
     assert "invalid_output" not in scheduler._warnings
 
 
@@ -623,7 +620,7 @@ KNOWN = {"ls:1", "ls:2", "ls:3"}  # ls:4 has a name but is not a known ID
     "item,expected",
     [
         ("Ship Friday [S:ls:1] agreed.", "Ship Friday Alex agreed."),
-        ("[S:ls:1] Ship Friday, per [S:ls:1].", "[S:ls:1] Ship Friday, per Alex."),
+        ("[S:ls:1] Ship Friday, per [S:ls:1].", "[S:ls:1]: Ship Friday, per Alex."),
         ("Blair: Ship Friday.", "Ship Friday."),  # ambiguous label
         ("Casey: Ship Friday.", "Ship Friday."),  # unmapped label
         ("Speaker 2: Ship Friday.", "Ship Friday."),
@@ -654,8 +651,8 @@ def test_mixed_reply_keeps_valid_markers_and_degrades_invalid_items():
     )
     assert category is None
     assert parsed == {
-        **batch("[S:ls:1] opened the call"),
-        "key_points": ["[S:ls:2] Budget agreed.", "Hire two."],
+        **batch("[S:ls:1]: opened the call"),
+        "key_points": ["[S:ls:2]: Budget agreed.", "Hire two."],
         "decisions": ["[S:ls:1]: Ship Friday with Blair."],
         "action_items": ["Draft the plan.", "Send notes."],
     }

@@ -1928,7 +1928,7 @@ final class ScarecrowMacTests: XCTestCase {
             options: ["accept", "edit"], summary: "## Summary\n\nStanding draft")
         bridge.emit(.init(name: "decision_request", state: .processing, text: nil, source: nil,
                           micLevel: nil, systemLevel: nil, elapsed: nil, decision: request))
-        XCTAssertEqual(model.decisionText, "## Summary\n\nStanding draft")
+        XCTAssertEqual(model.currentReviewDraft?.summary, "## Summary\n\nStanding draft")
 
         // Skip-summary emits pipeline_finished without clearing the request,
         // then the runtime goes terminal. The card is still on screen and the
@@ -1940,7 +1940,7 @@ final class ScarecrowMacTests: XCTestCase {
                           micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
 
         XCTAssertEqual(model.pendingDecision, request)
-        XCTAssertEqual(model.decisionText, "## Summary\n\nStanding draft")
+        XCTAssertEqual(model.currentReviewDraft?.summary, "## Summary\n\nStanding draft")
         // Session drafts are not the decision's, and still clear.
         XCTAssertEqual(model.sessionName, "")
         XCTAssertEqual(model.noteText, "")
@@ -2165,18 +2165,18 @@ final class ScarecrowMacTests: XCTestCase {
         let model = modelWithLiveSession(bridge)
 
         let firstRequest = ScarecrowBridgeDecisionRequest(
-            id: "decision-1", kind: "task", prompt: "Review tasks", options: ["accept", "replace"])
+            id: "decision-1", kind: "speaker", prompt: "Name speaker", options: ["Dave"])
         bridge.emit(.init(
             name: "decision", state: nil, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: firstRequest))
         XCTAssertEqual(model.pendingDecision?.id, "decision-1")
 
         bridge.delaysDecisions = true
-        model.acceptTasks()
+        model.resolveDecision(accepted: true)
         await waitForDecisionCount(1, on: bridge)
 
         let secondRequest = ScarecrowBridgeDecisionRequest(
-            id: "decision-2", kind: "task", prompt: "Review newer tasks", options: ["accept", "replace"])
+            id: "decision-2", kind: "speaker", prompt: "Name the next speaker", options: ["Ana"])
         bridge.emit(.init(
             name: "decision", state: nil, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: secondRequest))
@@ -2265,13 +2265,6 @@ final class ScarecrowMacTests: XCTestCase {
         // Only a manual return to the bottom re-enters; layout changes preserve hold.
         XCTAssertTrue(F.next(isFollowing: false, atBottom: true, userIsScrolling: true))
         XCTAssertFalse(F.next(isFollowing: false, atBottom: true, userIsScrolling: false))
-    }
-
-    func testBottomDetectionToleratesTheLiveEdgeAndIgnoresUnmeasuredViewport() {
-        typealias F = ScarecrowTranscriptFollow
-        XCTAssertTrue(F.isAtBottom(sentinelMinY: 310, viewportHeight: 300))
-        XCTAssertFalse(F.isAtBottom(sentinelMinY: 400, viewportHeight: 300))
-        XCTAssertTrue(F.isAtBottom(sentinelMinY: 900, viewportHeight: 0))
     }
 
     func testTranscriptFollowStateResetsToTrueOnNewSession() {
@@ -2385,48 +2378,42 @@ final class ScarecrowMacTests: XCTestCase {
             options: ["accept", "edit"], summary: "## Summary\n\nFirst draft")
         bridge.emit(.init(name: "decision_request", state: .processing, text: nil, source: nil,
                           micLevel: nil, systemLevel: nil, elapsed: nil, decision: summaryRequest))
-        XCTAssertEqual(model.decisionText, "## Summary\n\nFirst draft")
-        model.decisionText = "## Summary\n\nRevised draft"
-        model.sendSummaryForRevision()
-        XCTAssertEqual(model.errorMessage, "Enter revision instructions before sending.")
-        XCTAssertTrue(bridge.decisions.isEmpty || bridge.decisions.last?.request != summaryRequest)
-        model.summaryRevisionInstructions = "Shorten the conclusion and correct the date."
-        model.sendSummaryForRevision()
-        await Task.yield()
-        XCTAssertEqual(bridge.decisions.last?.value, "edit")
+        XCTAssertEqual(model.currentReviewDraft?.summary, "## Summary\n\nFirst draft")
+        model.reviewDraft?.summary = "## Summary\n\nRevised draft"
+        model.applyReviewCorrections()
+        XCTAssertEqual(model.errorMessage, "Enter corrections before applying them.")
+        XCTAssertEqual(bridge.decisions.count, 1)
+        model.reviewDraft?.corrections = "Shorten the conclusion and correct the date."
+        model.applyReviewCorrections()
+        XCTAssertEqual(model.reviewSubmission, .edit)
+        await waitForDecisionCount(2, on: bridge)
         XCTAssertEqual(
-            bridge.decisions.last?.note,
-            "Shorten the conclusion and correct the date.")
-        XCTAssertEqual(model.decisionText, "## Summary\n\nRevised draft")
-        XCTAssertEqual(model.summaryRevisionInstructions, "")
+            bridge.decisions.last?.value,
+            ###"{"action":"edit","feedback":"Shorten the conclusion and correct the date.","tasks":null,"summary":"## Summary\n\nRevised draft"}"###)
+        XCTAssertNil(bridge.decisions.last?.note)
         XCTAssertEqual(model.pendingDecision, summaryRequest)
-        XCTAssertTrue(model.isAwaitingSummaryRevision)
+        XCTAssertEqual(model.currentReviewDraft?.corrections, "Shorten the conclusion and correct the date.")
 
         let revisedSummaryRequest = ScarecrowBridgeDecisionRequest(
             id: "summary-2", kind: "summary", prompt: "Review generated summary",
             options: ["accept", "edit"], summary: "## Summary\n\nGenerated second draft")
         bridge.emit(.init(name: "decision_request", state: .processing, text: nil, source: nil,
                           micLevel: nil, systemLevel: nil, elapsed: nil, decision: revisedSummaryRequest))
-        XCTAssertEqual(model.decisionText, "## Summary\n\nGenerated second draft")
-        XCTAssertFalse(model.isAwaitingSummaryRevision)
-        model.decisionText = "## Summary\n\nOwner-edited draft"
-        model.acceptSummary()
-        await Task.yield()
-        XCTAssertEqual(bridge.decisions.last?.value, "accept")
-        XCTAssertEqual(bridge.decisions.last?.note, "## Summary\n\nOwner-edited draft")
+        XCTAssertEqual(model.currentReviewDraft?.summary, "## Summary\n\nGenerated second draft")
+        XCTAssertEqual(model.currentReviewDraft?.corrections, "")
+        XCTAssertNil(model.reviewSubmission)
+        model.acceptReview()
+        await waitForDecisionCount(3, on: bridge)
+        XCTAssertEqual(
+            bridge.decisions.last?.value,
+            #"{"action":"accept","feedback":"","tasks":null,"summary":null}"#)
+        // The page stays, disabled, until the run ends.
+        XCTAssertEqual(model.pendingDecision, revisedSummaryRequest)
+        XCTAssertEqual(model.reviewSubmission, .accept)
+        bridge.emit(.init(name: "pipeline_finished", state: .processing, text: nil, source: nil,
+                          micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil, success: true))
         XCTAssertNil(model.pendingDecision)
-
-        let taskRequest = ScarecrowBridgeDecisionRequest(
-            id: "task-1", kind: "task", prompt: "Review action items", options: ["accept", "replace"],
-            tasks: ["Send recap", "Follow up"])
-        bridge.emit(.init(name: "decision_request", state: .processing, text: nil, source: nil,
-                          micLevel: nil, systemLevel: nil, elapsed: nil, decision: taskRequest))
-        XCTAssertEqual(model.decisionText, "")
-        model.decisionText = "Send recap\nFollow up next week"
-        model.replaceTasks()
-        await Task.yield()
-        XCTAssertEqual(bridge.decisions.last?.value, "replace")
-        XCTAssertEqual(bridge.decisions.last?.note, "Send recap\nFollow up next week")
+        XCTAssertNil(model.reviewDraft)
 
         bridge.emitConnection(.restarting(attempt: 2))
         XCTAssertTrue(model.status.contains("restart 2"))
@@ -2443,7 +2430,7 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(model.status, "Recorder session interrupted — checking recovery…")
     }
 
-    func testFailedPipelineFinishClearsAnyPendingSummaryDecision() {
+    func testFailedPipelineFinishClosesTheReviewButKeepsItsDraft() {
         let bridge = FakeBridge()
         let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
         let request = ScarecrowBridgeDecisionRequest(
@@ -2452,7 +2439,7 @@ final class ScarecrowMacTests: XCTestCase {
         bridge.emit(.init(
             name: "decision_request", state: .processing, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: request))
-        model.summaryRevisionInstructions = "Make it shorter"
+        model.reviewDraft?.corrections = "Make it shorter"
 
         bridge.emit(.init(
             name: "pipeline_finished", state: .processing,
@@ -2460,9 +2447,9 @@ final class ScarecrowMacTests: XCTestCase {
             elapsed: nil, decision: nil, success: false))
 
         XCTAssertNil(model.pendingDecision)
-        XCTAssertEqual(model.decisionText, "")
-        XCTAssertEqual(model.summaryRevisionInstructions, "")
-        XCTAssertFalse(model.isAwaitingSummaryRevision)
+        XCTAssertNil(model.reviewSubmission)
+        XCTAssertEqual(model.reviewDraft?.requestID, "summary-timeout")
+        XCTAssertEqual(model.reviewDraft?.corrections, "Make it shorter")
     }
 
     func testProcessingControlCommandsStayAvailableAcrossDecisionKinds() async {
@@ -2520,18 +2507,18 @@ final class ScarecrowMacTests: XCTestCase {
     func testSharedDestinationMetadataDescribesAllCrossPlatformSurfaces() {
         XCTAssertEqual(
             ScarecrowDesign.Destination.allCases.map(\.title),
-            ["Capture", "Recordings", "Inputs", "Connections", "Settings"])
+            ["Capture", "Recordings", "Settings"])
         XCTAssertEqual(
             ScarecrowDesign.Destination.allCases.map(\.navigationIdentifier),
-            ["scarecrow.nav.capture", "scarecrow.nav.recordings", "scarecrow.nav.inputs", "scarecrow.nav.connections", "scarecrow.nav.settings"])
+            ["scarecrow.nav.capture", "scarecrow.nav.recordings", "scarecrow.nav.settings"])
         XCTAssertEqual(
             ScarecrowDesign.Destination.allCases.map(\.pageIdentifier),
-            ["scarecrow.page.capture", "scarecrow.page.recordings", "scarecrow.page.inputs", "scarecrow.page.connections", "scarecrow.page.settings"])
+            ["scarecrow.page.capture", "scarecrow.page.recordings", "scarecrow.page.settings"])
         XCTAssertTrue(ScarecrowDesign.Destination.allCases.allSatisfy { !$0.symbolName.isEmpty })
     }
 
-    func testMacShellDestinationsExcludeInputsAndConnections() {
-        let destinations = ScarecrowDesign.Destination.allCases.filter { $0 != .inputs && $0 != .connections }
+    func testMacShellUsesAllSharedDestinations() {
+        let destinations = ScarecrowMacContentView.availableDestinations
         XCTAssertEqual(destinations.map(\.title), ["Capture", "Recordings", "Settings"])
     }
 
@@ -2768,8 +2755,11 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(summary.recordingsDirectory.path, "/tmp/recordings")
     }
 
-    func testNearbyRefreshRestoresExplicitUnpairedStateAndStatus() {
-        let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)")
+    func testNearbyRefreshRestoresExplicitUnpairedStateAndStatus() throws {
+        let suiteName = "scarecrow-mac-pair-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)", defaults: defaults)
         let model = ScarecrowMacNearbyViewModel(keychain: keychain)
         model.refresh()
         XCTAssertEqual(model.state, .notPaired)
@@ -2844,14 +2834,17 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(bridge.reconfiguredDirectories, ["/tmp/new-library"])
     }
 
-    func testCatalogAndNearbyModelsReconfigureTheirRecordingRoot() {
+    func testCatalogAndNearbyModelsReconfigureTheirRecordingRoot() throws {
         let first = URL(fileURLWithPath: "/tmp/recordings")
         let selected = URL(fileURLWithPath: "/tmp/recordings/../new-library")
         let catalog = ScarecrowMacRecordingsViewModel(recordingsDirectory: first)
         catalog.reconfigure(recordingsDirectory: selected)
         XCTAssertEqual(catalog.recordingsDirectory.path, "/tmp/new-library")
 
-        let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)")
+        let suiteName = "scarecrow-mac-pair-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)", defaults: defaults)
         let nearby = ScarecrowMacNearbyViewModel(keychain: keychain, recordingsDirectory: first)
         nearby.reconfigure(recordingsDirectory: selected)
         XCTAssertEqual(nearby.recordingsDirectory.path, "/tmp/new-library")

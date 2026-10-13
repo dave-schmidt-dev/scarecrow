@@ -23,7 +23,11 @@ from scarecrow.live_speaker_labels import (
     read_ops,
 )
 from scarecrow.live_speaker_roster import current_members, roster_op_from_names
-from scarecrow.live_speaker_roster_detection import is_removed, roster_pick
+from scarecrow.live_speaker_roster_detection import (
+    ROSTER_JOIN,
+    is_removed,
+    roster_pick,
+)
 from scarecrow.native_runtime.live_speakers import handle_live_speaker_op
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.speaker_library import SpeakerLibrary
@@ -255,6 +259,72 @@ def test_short_and_low_margin_lines_inherit_the_previous_cluster(tmp_path, rig):
     assert state.assignments[silent.entry_id] == state.assignments[previous.entry_id]
 
 
+def faint_voice(voice: int, n: int, share: float) -> np.ndarray:
+    """Line ``n`` of ``voice``: two lines of one voice sit at cosine ~``share``."""
+    vec = np.zeros(256)
+    vec[voice], vec[20 + n] = np.sqrt(share), np.sqrt(1 - share)
+    return vec
+
+
+def test_five_faint_voices_each_get_a_cluster_under_a_five_member_pool(tmp_path, rig):
+    """Same-voice lines near cosine 0.5 must not fill the pool with duplicates."""
+    order = [0, 1, 0, 1, 0, 1, 2, 3, 4, 2, 3, 4, 2, 3, 4, 0, 1, 2, 3, 4]
+    shares = (0.48, 0.5, 0.52, 0.5, 0.49)
+    vectors = [faint_voice(v, n, shares[n % 5]) for n, v in enumerate(order)]
+    sims = np.array(vectors) @ np.array(vectors).T
+    same = np.array(order)[:, None] == np.array(order)[None, :]
+    off = ~np.eye(len(order), dtype=bool)
+    assert sims[same & off].min() > 0.47 and sims[same & off].max() < 0.53
+    assert sims[~same].max() < 0.2
+    items = [
+        Item(f"line_{n:03d}", "sys", str(v), "normal", tone(2), words(6), vec)
+        for n, (v, vec) in enumerate(zip(order, vectors, strict=True))
+    ]
+    r = rig(items, roster=False)
+    r.set_roster([(name, "sys") for name in "ABCDE"])
+    r.feed()
+    by_voice: dict[str, set[str]] = {}
+    by_cluster: dict[str, set[str]] = {}
+    for op in r.detects():
+        voice = items[int(op["entry_id"].split("_")[1])].voice
+        by_voice.setdefault(voice, set()).add(op["cluster"])
+        by_cluster.setdefault(op["cluster"], set()).add(voice)
+    assert {v: len(c) for v, c in by_voice.items()} == {str(v): 1 for v in range(5)}
+    assert all(len(voices) == 1 for voices in by_cluster.values())
+    assignments = r.fold().assignments
+    members = {
+        v: {assignments[i.entry_id] for i in items if i.voice == v} for v in by_voice
+    }
+    assert all(len(m) == 1 for m in members.values())
+    assert len({next(iter(m)) for m in members.values()}) == 5  # one member per voice
+
+
+@pytest.mark.parametrize("sys_members", [2, 3])
+def test_a_line_resembling_no_cluster_does_not_inherit_the_previous_one(
+    tmp_path, rig, sys_members
+):
+    """All similarities near 0 and a top-two margin under 0.05 is no evidence."""
+    probe = np.zeros(256)
+    probe[1], probe[50] = 0.03, np.sqrt(1 - 0.03**2)  # 0.03 to cluster 1, 0 to 2
+    items = [
+        Item(f"line_{n}", "sys", "?", "normal", tone(2), words(6), vector)
+        for n, vector in ((1, unit(1)), (2, unit(2)), (3, probe))
+    ]
+    r = rig(items, roster=False)
+    r.set_roster([("A", "mic"), *[(name, "sys") for name in "BCD"[:sys_members]]])
+    r.feed()
+    last = r.detects()[-1]
+    assert [o["cluster"] for o in r.detects()[:2]] == ["c:sys:1", "c:sys:2"]
+    assert last["cluster"] != "c:sys:2"  # the previous cluster, similarity 0
+    assert r.state.roster.vectors["line_3"].reliable  # a vector placed it
+    if sys_members == 3:  # capacity left: a new voice opens a cluster
+        assert last["cluster"] == "c:sys:3" and last["confidence"] == 1.0
+        assert [o["cluster"] for o in r.ops() if o["op"] == "bind"][-1] == "c:sys:3"
+    else:  # at capacity: forced into the nearest cluster, at its real similarity
+        assert last["cluster"] == "c:sys:1"
+        assert last["confidence"] == pytest.approx(0.03, abs=1e-3)
+
+
 def test_one_pick_flips_a_swapped_voice_earlier_and_later(tmp_path, rig):
     items = build_script(370)
     r = rig(items)
@@ -287,9 +357,10 @@ def test_one_pick_flips_a_swapped_voice_earlier_and_later(tmp_path, rig):
 
 
 def stray_lines() -> list[Item]:
-    """Three sys lines at cosine 0.45 to B's cluster: below the join bar."""
+    """Three sys lines 0.1 under the join bar to B's cluster."""
+    near = ROSTER_JOIN - 0.1
     stray = np.zeros(256)
-    stray[1], stray[60] = 0.45, np.sqrt(1 - 0.45**2)
+    stray[1], stray[60] = near, np.sqrt(1 - near**2)
     return [
         Item(f"line_{n}", "sys", "B", "normal", tone(2), words(6), stray)
         for n in (500, 501, 502)
@@ -358,10 +429,21 @@ def test_learning_ignores_auto_binds_and_detects(tmp_path, rig):
     centroids = {c.key: c.centroid.copy() for c in r.state.roster.clusters["sys"]}
     r.feed(50)
     assert [c.key for c in r.state.roster.clusters["sys"]] == list(centroids)
-    assert all(
-        np.allclose(c.centroid, centroids[c.key])
-        for c in r.state.roster.clusters["sys"]
-    )
+    # Centroids adapt to the vectors themselves; a twin fed the same lines without
+    # the injected ops must end on identical centroids.
+    twin_dir = tmp_path / "twin"
+    twin_dir.mkdir()
+    twin = Rig(twin_dir, items)
+    try:
+        twin.feed(50)
+        moved = []
+        for c in r.state.roster.clusters["sys"]:
+            other = next(t for t in twin.state.roster.clusters["sys"] if t.key == c.key)
+            assert np.allclose(c.centroid, other.centroid) and c.count == other.count
+            moved.append(not np.allclose(c.centroid, centroids[c.key]))
+        assert any(moved)  # the comparison is not vacuous: lines 40-50 did adapt
+    finally:
+        twin.close()
     # control: a human line-only assign on another cached line does seed a pin
     append_op(
         tmp_path,

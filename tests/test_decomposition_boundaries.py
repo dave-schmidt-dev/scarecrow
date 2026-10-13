@@ -134,8 +134,11 @@ def test_structural_budgets_fail_closed() -> None:
     assert (
         python_source.code_line_count("scarecrow/native_runtime") - independent_lines
         # 1800 plus the live_speaker_op import and dispatch branch in command_router,
-        # plus the five lines that sync the participants roster after a speakers note.
-        <= 1810
+        # plus the five lines that sync the participants roster after a speakers note,
+        # plus the processing_step emitter in events_state,
+        # plus the recording_address parameter and field on pipeline_finished,
+        # plus the review_timed_out parameter and field on the same finish event.
+        <= 1818
     )
     assert (
         len((ROOT / "scarecrow/batching.py").read_text(encoding="utf-8").splitlines())

@@ -86,45 +86,284 @@ final class ScarecrowScrollFollowTests: XCTestCase {
         XCTAssertTrue(model.isFollowingTranscript)
     }
 
-    func testMountedSwiftUIScrollPaneKeepsPositionAndShowsJumpAction() async throws {
-        let state = MountedTranscriptFollowState()
-        let host = NSHostingView(rootView: MountedTranscriptFollowFixture(state: state))
-        host.frame = .init(x: 0, y: 0, width: 420, height: 220)
+    func testProductionPaneHoldsLateRowsAndJumpResumesFollowing() async throws {
+        enableAccessibility()
+        let model = CaptureFakeBridge.model(CaptureFakeBridge())
+        var rows = syntheticRows(36)
+        try publish(rows, to: model)
+        let host = NSHostingView(rootView: ScarecrowMacContentView(
+            model: model, recordingsDirectory: URL(fileURLWithPath: NSTemporaryDirectory())).transcript)
+        host.frame = .init(x: 0, y: 0, width: 680, height: 320)
+        let window = mount(host)
+        defer { window.contentView = nil; window.close() }
+        await settle(host)
+        let anchor = try XCTUnwrap(descendants(host).compactMap {
+            $0 as? ScarecrowScrollFollowObserver.Anchor
+        }.first)
+        let scroll = try XCTUnwrap(anchor.enclosingScrollView)
+        let clip = scroll.contentView
+        // Start pinned, then scroll away through the same bounds notification as owner input.
+        model.jumpToLatestTranscript()
+        await settle(host)
+        anchor.noteUserInput()
+        clip.scroll(to: .init(x: 0, y: scroll.documentView!.bounds.height * 0.4))
+        scroll.reflectScrolledClipView(clip)
+        await settle(host)
+        XCTAssertFalse(model.isFollowingTranscript)
+        let readingPosition = clip.bounds.origin
+        rows += syntheticRows(12, start: 36)
+        try publish(rows, to: model)
+        await settle(host)
+        XCTAssertEqual(clip.bounds.origin.y, readingPosition.y, accuracy: 1)
+        XCTAssertNotNil(labels(host)["scarecrow.mac.liveTranscript.jumpToLatest"])
+        let rendered = labels(host).filter { $0.key.hasPrefix("scarecrow.capture.turn.") }
+        // This sys row would split the existing two-line mic block at 16 / 17 seconds.
+        rows.append(.init(entryID: "late", entryType: "transcript", source: "sys",
+                          elapsed: 16.5, text: "Synthetic late text"))
+        try publish(rows, to: model)
+        await settle(host)
+        XCTAssertEqual(labels(host).filter { $0.key.hasPrefix("scarecrow.capture.turn.") }, rendered)
+        XCTAssertEqual(clip.bounds.origin.y, readingPosition.y, accuracy: 1)
+        XCTAssertEqual(labels(host)["scarecrow.mac.liveTranscript.jumpToLatest"], "Jump to latest (1 queued)")
+        let jump = try XCTUnwrap(accessibilityObjects(host).first {
+            value($0, "accessibilityIdentifier") as? String == "scarecrow.mac.liveTranscript.jumpToLatest"
+        })
+        XCTAssertTrue(jump.responds(to: NSSelectorFromString("accessibilityPerformPress")))
+        let pressSelector = NSSelectorFromString("accessibilityPerformPress")
+        typealias Press = @convention(c) (AnyObject, Selector) -> Bool
+        XCTAssertTrue(unsafeBitCast(jump.method(for: pressSelector), to: Press.self)(jump, pressSelector))
+        await settle(host)
+        XCTAssertTrue(model.isFollowingTranscript)
+        XCTAssertNil(labels(host)["scarecrow.mac.liveTranscript.jumpToLatest"])
+        XCTAssertTrue(ScarecrowScrollFollowObserver.isAtBottom(scroll))
+        rows += syntheticRows(6, start: 48)
+        try publish(rows, to: model)
+        await settle(host)
+        XCTAssertTrue(ScarecrowScrollFollowObserver.isAtBottom(scroll))
+        anchor.noteUserInput()
+        clip.scroll(to: .init(x: 0, y: 120))
+        scroll.reflectScrolledClipView(clip)
+        await settle(host)
+        XCTAssertFalse(model.isFollowingTranscript)
+        rows.append(.init(entryID: "second-late", entryType: "transcript", source: "sys",
+                          elapsed: 1.5, text: "Second synthetic late text"))
+        try publish(rows, to: model)
+        await settle(host)
+        XCTAssertEqual(labels(host)["scarecrow.mac.liveTranscript.jumpToLatest"], "Jump to latest (1 queued)")
+        anchor.noteUserInput()
+        clip.scroll(to: .init(x: 0, y: clip.documentRect.maxY - clip.bounds.height))
+        scroll.reflectScrolledClipView(clip)
+        await settle(host)
+        XCTAssertTrue(model.isFollowingTranscript, "Owner return to the clip's bottom resumes follow and merges the queue")
+        XCTAssertNil(labels(host)["scarecrow.mac.liveTranscript.jumpToLatest"])
+        XCTAssertTrue(ScarecrowScrollFollowObserver.isAtBottom(scroll))
+    }
+
+    func testProductionPaneAppliesEditsInPlaceAndClearsHeldRecording() async throws {
+        enableAccessibility()
+        let model = CaptureFakeBridge.model(CaptureFakeBridge())
+        var rows = syntheticRows(36)
+        try publish(rows, to: model)
+        let host = NSHostingView(rootView: ScarecrowMacContentView(
+            model: model, recordingsDirectory: URL(fileURLWithPath: NSTemporaryDirectory())).transcript)
+        host.frame = .init(x: 0, y: 0, width: 680, height: 320)
+        let window = mount(host)
+        defer { window.contentView = nil; window.close() }
+        await settle(host)
+        let anchor = try XCTUnwrap(descendants(host).compactMap {
+            $0 as? ScarecrowScrollFollowObserver.Anchor
+        }.first)
+        let scroll = try XCTUnwrap(anchor.enclosingScrollView)
+        let clip = scroll.contentView
+        anchor.noteUserInput()
+        clip.scroll(to: .init(x: 0, y: 120))
+        scroll.reflectScrolledClipView(clip)
+        await settle(host)
+        XCTAssertFalse(model.isFollowingTranscript)
+        let origin = clip.bounds.origin.y
+        // The reading position is restored only once the owner's input window has closed;
+        // inside it, a restore would fight the gesture. Edits arrive from a later owner action.
+        try await Task.sleep(for: .milliseconds(300))
+        // Edit rows the scrolled viewport actually renders; lazy rows off screen have no text.
+        let shown = renderedText(host)
+        let visible = shown.compactMap { text -> Int? in
+            guard text.hasPrefix("Synthetic row ") else { return nil }
+            return Int(text.dropFirst("Synthetic row ".count))
+        }
+        let removed = try XCTUnwrap(visible.first, "No synthetic row rendered: \(shown)")
+        let reassigned = try XCTUnwrap(visible.dropFirst().first, "One synthetic row rendered: \(shown)")
+        rows.removeAll { $0.entryID == "row-\(removed)" }
+        try publish(rows, to: model)
+        await settle(host)
+        XCTAssertFalse(renderedText(host).contains { $0 == "Synthetic row \(removed)" })
+        XCTAssertEqual(clip.bounds.origin.y, origin, accuracy: 1)
+        model.liveSpeakers = .init(
+            speakers: [.init(id: "synthetic", name: "Synthetic reassigned speaker", isHuman: true, colorIndex: 0)],
+            assignments: ["row-\(reassigned)": "synthetic"])
+        await settle(host)
+        XCTAssertTrue(renderedText(host).contains { $0.contains("Synthetic reassigned speaker") })
+        XCTAssertEqual(clip.bounds.origin.y, origin, accuracy: 1)
+        rows.append(.init(entryID: "late", entryType: "transcript", source: "sys", elapsed: 0.5, text: "Queued old text"))
+        try publish(rows, to: model)
+        await settle(host)
+        XCTAssertEqual(labels(host)["scarecrow.mac.liveTranscript.jumpToLatest"], "Jump to latest (1 queued)")
+        model.liveSpeakers = nil
+        try publish(syntheticRows(3, start: 100), to: model, session: "synthetic-new")
+        await settle(host)
+        XCTAssertFalse(renderedText(host).contains { $0.contains("Queued old text") || $0 == "Synthetic row \(reassigned)" })
+        XCTAssertEqual(labels(host)["scarecrow.mac.liveTranscript.jumpToLatest"], "Jump to latest",
+                       "A new recording clears the queue even while follow remains paused")
+    }
+
+    func testBottomDetectionToleratesTheLiveEdgeAndIgnoresUnmeasuredViewport() {
+        typealias F = ScarecrowTranscriptFollow
+        XCTAssertTrue(F.isAtBottom(sentinelMinY: 310, viewportHeight: 300))
+        XCTAssertFalse(F.isAtBottom(sentinelMinY: 400, viewportHeight: 300))
+        XCTAssertTrue(F.isAtBottom(sentinelMinY: 900, viewportHeight: 0))
+    }
+
+    func testHeldTimelineQueuesWithoutRegroupingThenMergesOnBottomReturn() {
+        let rows = syntheticRows(20)
+        let original = ScarecrowMacContentView.captureTimelineItems(
+            turns: ScarecrowSpeakerTurn.turns(from: rows), annotations: [])
+        var held = ScarecrowHeldTranscriptTimeline().updating(original, session: "one", following: true)
+        let tail = syntheticRows(2, start: 20)
+        let extended = ScarecrowMacContentView.captureTimelineItems(
+            turns: ScarecrowSpeakerTurn.turns(from: rows + tail), annotations: [])
+        held = held.updating(extended, session: "one", following: false)
+        XCTAssertEqual(Array(held.items.prefix(original.count)), original,
+                       "Even tail appends must not extend or regroup a held block")
+        XCTAssertEqual(held.items.map(\.id), original.map(\.id) + extended.suffix(2).map(\.id),
+                       "The held timeline is the original blocks plus the two tail blocks, none dropped")
+        XCTAssertEqual(turnIDs(held.items), (0..<22).map { "row-\($0)" },
+                       "Every original row and both tail rows (20, 21) stay rendered while held")
+        let beforeLate = held.items
+        let late = ScarecrowLiveEntry(entryID: "late", entryType: "transcript", source: "sys",
+                                     elapsed: 16.5, text: "Late synthetic row")
+        let incoming = ScarecrowMacContentView.captureTimelineItems(
+            turns: ScarecrowSpeakerTurn.turns(from: rows + tail + [late]), annotations: [])
+        held = held.updating(incoming, session: "one", following: false)
+        XCTAssertEqual(held.items, beforeLate, "Late sys row must not split the held mic block at 16 / 17")
+        XCTAssertEqual(held.queuedCount, 1)
+        held = held.updating(incoming, session: "one", following: true)
+        XCTAssertEqual(held.items, incoming)
+        XCTAssertEqual(held.queuedCount, 0)
+        XCTAssertTrue(ScarecrowTranscriptFollow.next(isFollowing: false, atBottom: true, userIsScrolling: true))
+    }
+
+    func testHeldTimelineRemovalExclusionReassignmentSplitAndRejoinKeepSlots() {
+        let first = ScarecrowSpeakerTurn(id: "parent", elapsed: 10, source: "mic", text: "One two",
+                                        speakerID: "one", speakerName: "Synthetic one")
+        let last = ScarecrowSpeakerTurn(id: "tail", elapsed: 30, source: "sys", text: "Last",
+                                       speakerID: "two", speakerName: "Synthetic two")
+        func timeline(_ turns: [ScarecrowSpeakerTurn]) -> [ScarecrowMacContentView.CaptureTimelineItem] {
+            ScarecrowMacContentView.captureTimelineItems(turns: turns, annotations: [])
+        }
+        var held = ScarecrowHeldTranscriptTimeline().updating(timeline([first, last]), session: "one", following: true)
+        let parts = [
+            ScarecrowSpeakerTurn(id: "parent~1", elapsed: 10, source: "mic", text: "One",
+                                speakerID: "three", speakerName: "Synthetic renamed", parentEntryID: "parent"),
+            ScarecrowSpeakerTurn(id: "parent~2", elapsed: 40, source: "mic", text: "two",
+                                speakerID: "one", speakerName: "Synthetic one", parentEntryID: "parent")]
+        held = held.updating(timeline([parts[0], last, parts[1]]), session: "one", following: false)
+        XCTAssertEqual(held.items.map(\.id), ["parent~1", "parent~2", "tail"],
+                       "A split stays at its original slot even if a segment's time is after the tail")
+        XCTAssertEqual(held.queuedCount, 0)
+        if case .block(let renamed) = held.items[0] {
+            XCTAssertEqual(renamed.first.speakerName, "Synthetic renamed")
+        } else { XCTFail("Reassigned row must stay rendered") }
+        let third = ScarecrowSpeakerTurn(id: "parent~3", elapsed: 41, source: "mic", text: "Three",
+                                        speakerID: "three", speakerName: "Synthetic renamed", parentEntryID: "parent")
+        held = held.updating(timeline([parts[0], last, parts[1], third]), session: "one", following: false)
+        XCTAssertEqual(held.items.map(\.id), ["parent~1", "parent~2", "parent~3", "tail"],
+                       "Further splitting updates the last original slot instead of treating new parts as arrivals")
+        XCTAssertEqual(held.queuedCount, 0)
+        held = held.updating(timeline([first, last]), session: "one", following: false)
+        XCTAssertEqual(held.items.map(\.id), ["parent", "tail"], "Rejoin replaces all parts once")
+        held = held.updating(timeline([last]), session: "one", following: false)
+        XCTAssertEqual(held.items.map(\.id), ["tail"], "Deleted/excluded turns disappear in place")
+        let late = ScarecrowSpeakerTurn(id: "late", elapsed: 2, source: "mic", text: "Queued",
+                                       speakerID: nil, speakerName: "Mic speaker")
+        held = held.updating(timeline([late, last]), session: "one", following: false)
+        XCTAssertEqual(held.queuedCount, 1)
+        held = held.updating(timeline([first]), session: "two", following: false)
+        XCTAssertEqual(held.items.map(\.id), ["parent"])
+        XCTAssertEqual(held.queuedCount, 0, "A recording change clears held rows and pending arrivals")
+    }
+
+    private func turnIDs(_ items: [ScarecrowMacContentView.CaptureTimelineItem]) -> [String] {
+        items.flatMap { item -> [String] in
+            if case .block(let block) = item { return block.turns.map(\.id) }
+            return [item.id]
+        }
+    }
+
+    private func syntheticRows(_ count: Int, start: Int = 0) -> [ScarecrowLiveEntry] {
+        (start..<(start + count)).map { index in
+            .init(entryID: "row-\(index)", entryType: "transcript",
+                  source: index == 17 || index.isMultiple(of: 2) ? "mic" : "sys",
+                  elapsed: Double(index), text: "Synthetic row \(index)")
+        }
+    }
+
+    private func publish(_ rows: [ScarecrowLiveEntry], to model: ScarecrowLocalRecorderViewModel,
+                         session: String = "synthetic-follow") throws {
+        model.annotationSessionID = session
+        var mirror = ScarecrowLiveMirror(recordingID: session, address: session)
+        _ = mirror.apply(try .decode(["kind": "resync", "recording_id": session, "address": session,
+            "seq": 1, "generation": 1, "count": rows.count, "prefix_digest": "synthetic",
+            "projection_digest": "synthetic", "reason": "requested"]))
+        XCTAssertTrue(mirror.adoptDocument(entries: rows, projectionDigest: "synthetic"))
+        model.liveMirrors = [session: mirror]
+    }
+
+    private func mount<Content: View>(_ host: NSHostingView<Content>) -> NSWindow {
         let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
-        defer { window.contentView = nil; window.close() }
-        await settle(host)
+        return window
+    }
 
-        let anchors = descendants(host).compactMap { $0 as? ScarecrowScrollFollowObserver.Anchor }
-        let anchor = try XCTUnwrap(anchors.first, "SwiftUI must mount the production observer in its transcript content")
-        let scroll = try XCTUnwrap(anchor.enclosingScrollView,
-                                   "The mounted observer must resolve its owning SwiftUI scroll pane")
-        let point = scroll.convert(NSPoint(x: scroll.bounds.midX, y: scroll.bounds.midY), to: nil)
-        XCTAssertTrue(anchor.acceptsInput(wheel: true, keyCode: 0, location: point,
-                                          windowNumber: window.windowNumber))
+    private func enableAccessibility() {
+        let attribute = "AXEnhancedUserInterface" as NSString
+        let set = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        let get = NSSelectorFromString("accessibilityAttributeValue:")
+        let prior = NSApp.perform(get, with: attribute)?.takeUnretainedValue() ?? NSNumber(value: false)
+        _ = NSApp.perform(set, with: NSNumber(value: true), with: attribute)
+        addTeardownBlock { @MainActor in _ = NSApp.perform(set, with: prior, with: attribute) }
+    }
 
-        // Match the local monitor sequence: accept the pane's input, then let its
-        // clip view move and publish a real bounds-change notification.
-        anchor.noteUserInput()
-        let clip = scroll.contentView
-        let before = clip.bounds.origin.y
-        clip.scroll(to: .init(x: clip.bounds.origin.x, y: before + 80))
-        scroll.reflectScrolledClipView(clip)
-        await settle(host)
-        XCTAssertNotEqual(clip.bounds.origin.y, before, "The synthetic user scroll must move this mounted pane")
-        XCTAssertFalse(state.isFollowingTranscript)
+    private func value(_ object: NSObject, _ key: String) -> AnyObject? {
+        let selector = NSSelectorFromString(key)
+        return object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil
+    }
 
-        let readingPosition = clip.bounds.origin.y
-        state.appendRows()
-        await settle(host)
-        XCTAssertEqual(clip.bounds.origin.y, readingPosition, accuracy: 1,
-                       "Appending while away from the end must retain the mounted pane's reading position")
-        XCTAssertTrue(state.jumpButtonIsVisible, "The jump-to-latest control must appear after the user scrolls away")
+    private func accessibilityObjects(_ host: NSView) -> [NSObject] {
+        var seen = Set<ObjectIdentifier>()
+        func walk(_ object: NSObject, _ depth: Int) -> [NSObject] {
+            guard depth < 32, seen.insert(ObjectIdentifier(object)).inserted else { return [] }
+            let children = (value(object, "accessibilityChildren") as? [NSObject] ?? [])
+                + ((object as? NSView)?.subviews ?? [])
+            return [object] + children.flatMap { walk($0, depth + 1) }
+        }
+        return walk(host, 0)
+    }
 
-        try XCTUnwrap(state.jumpAction)()
-        await settle(host)
-        XCTAssertTrue(state.isFollowingTranscript, "The visible jump action resumes following")
+    private func renderedText(_ host: NSView) -> [String] {
+        // SwiftUI static text carries its string in the value; controls carry it in the label.
+        accessibilityObjects(host).flatMap { object in
+            ["accessibilityLabel", "accessibilityValue"].compactMap { value(object, $0) as? String }
+        }.filter { !$0.isEmpty }
+    }
+
+    private func labels(_ host: NSView) -> [String: String] {
+        var result: [String: String] = [:]
+        for object in accessibilityObjects(host) {
+            let label = value(object, "accessibilityLabel") as? String ?? ""
+            let id = value(object, "accessibilityIdentifier") as? String ?? "text-\(ObjectIdentifier(object))"
+            result[id] = label
+        }
+        return result
     }
 
     private func descendants(_ view: NSView) -> [NSView] {
@@ -142,81 +381,5 @@ final class ScarecrowScrollFollowTests: XCTestCase {
         view.layoutSubtreeIfNeeded()
         view.window?.displayIfNeeded()
         _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002))
-    }
-}
-
-@MainActor
-private final class MountedTranscriptFollowState: ObservableObject {
-    @Published var rows = Array(0..<36)
-    @Published var isFollowingTranscript = true
-    @Published var jumpButtonIsVisible = false
-    var receivedInput = false
-    var jumpAction: (() -> Void)?
-
-    func noteScroll(_ scrolling: Bool) {
-        receivedInput = true
-        isFollowingTranscript = ScarecrowTranscriptFollow.next(
-            isFollowing: isFollowingTranscript, atBottom: false, userIsScrolling: scrolling)
-    }
-
-    func appendRows() {
-        rows.append(contentsOf: (rows.count..<(rows.count + 12)))
-    }
-}
-
-@MainActor
-private struct MountedTranscriptFollowFixture: View {
-    @ObservedObject var state: MountedTranscriptFollowState
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(state.rows, id: \.self) { row in
-                        Text("Transcript row \(row)")
-                            .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
-                    }
-                    Color.clear.frame(height: 1).id("transcript-bottom")
-                }
-                .background(ScarecrowScrollFollowObserver(paneID: "transcript", onProgrammaticScroll: {}) {
-                    state.noteScroll($0)
-                }.allowsHitTesting(false))
-                .accessibilityIdentifier("live-transcript")
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if !state.isFollowingTranscript {
-                    Button {
-                        ScarecrowScrollFollowObserver.scrollProgrammatically(paneID: "transcript") {
-                            proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                        }
-                        state.isFollowingTranscript = true
-                    } label: {
-                        Image(systemName: "arrow.down")
-                    }
-                    .accessibilityLabel("Jump to latest")
-                    .accessibilityIdentifier("scarecrow.mac.liveTranscript.jumpToLatest")
-                    .onAppear {
-                        state.jumpButtonIsVisible = true
-                        state.jumpAction = {
-                            ScarecrowScrollFollowObserver.scrollProgrammatically(paneID: "transcript") {
-                                proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                            }
-                            state.isFollowingTranscript = true
-                        }
-                    }
-                    .onDisappear {
-                        state.jumpButtonIsVisible = false
-                        state.jumpAction = nil
-                    }
-                }
-            }
-            .onChange(of: state.rows.count) { _, _ in
-                if state.isFollowingTranscript {
-                    ScarecrowScrollFollowObserver.scrollProgrammatically(paneID: "transcript") {
-                        proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                    }
-                }
-            }
-        }
     }
 }

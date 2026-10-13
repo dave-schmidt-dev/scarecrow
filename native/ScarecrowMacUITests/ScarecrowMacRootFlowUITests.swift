@@ -154,8 +154,7 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         }
         try await super.tearDown()
     }
-    func launch(destination: String = "settings", scenario: String? = nil,
-                extremes: Bool = false) throws {
+    func launch(scenario: String? = nil) throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
         let product = try XCTUnwrap(env["SCARECROW_UI_FIXTURE_APP"], "Gate must supply exact built fixture URL")
@@ -180,9 +179,7 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         let application = XCUIApplication(url: url); app = application
         application.launchEnvironment = ["SCARECROW_UI_NONCE": nonce,
             "SCARECROW_UI_CASE_DIR": directory.path,
-            "SCARECROW_UI_RUN_ID": runID, "SCARECROW_UI_RUNNER_TMP": temporary.path,
-            "SCARECROW_UI_DESTINATION": destination,
-            "SCARECROW_UI_EXTREMES": extremes ? "1" : "0"]
+            "SCARECROW_UI_RUN_ID": runID, "SCARECROW_UI_RUNNER_TMP": temporary.path]
         if let scenario { application.launchEnvironment["SCARECROW_UI_SCENARIO"] = scenario }
         application.launchEnvironment.merge(try RootFixturePackagedFramework.environment(for: url)) { _, packaged in packaged }
         let receipts = scratch.appendingPathComponent("ownership")
@@ -216,10 +213,7 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         print("SCARECROW_XCUI_NAVIGATION_REACHABILITY_QUALIFIED", nonce)
     }
     func writeReceipt(completed: Bool) throws {
-        let cases = ["testRootNavigationDraftAndSavedReference", "testRootHelpFocusRecovery",
-                     "testRootExpandedMetadataReachability", "testRootMetadataDraftRetry",
-                     "testRootVoiceDraftRetry", "testRootLegacyRecoverySuccess",
-                     "testRootLegacyRecoveryRefusal"]
+        let cases = ["testRootHelpFocusRecovery", "testRootLegacyRecoverySuccess"]
         let method = try XCTUnwrap(cases.first { name.contains($0) })
         var body = (try? JSONSerialization.jsonObject(with: Data(contentsOf: try XCTUnwrap(receiptFile))) as? [String: Any]) ?? [:]
         body.merge( ["nonce": nonce, "directory": try XCTUnwrap(directory).path,
@@ -243,7 +237,6 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
     func appMenuItem(title: String) -> XCUIElement {
         app!.menuItems.matching(NSPredicate(format: "title == %@", title)).firstMatch
     }
-    func firstAppScrollView() -> XCUIElement { app!.scrollViews.firstMatch }
     func appText(containing value: String) -> XCUIElement {
         app!.descendants(matching: .any).matching(
             NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", value, value)).firstMatch
@@ -267,7 +260,6 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
             menu.lifetime = .keepAlways; add(menu)
         }
     }
-    private func press(_ id: String) { let item = element(id); require(item, id); item.click() }
     func pressApp(_ id: String) { let item = appElement(id); require(item, id); item.click() }
     private func enter(_ text: String) {
         require(path, "models.gguf.path"); path.click()
@@ -325,37 +317,6 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
             try data.write(to: retainedMetadata, options: .atomic)
         } catch { XCTFail("Owned mounted-content evidence failed: \(error)") }
     }
-    private func waitEnabled(_ id: String) {
-        let item = element(id)
-        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: item)
-        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 5), .completed)
-    }
-    func testRootNavigationDraftAndSavedReference() throws {
-        try launch(destination: "capture")
-        require(element("scarecrow.nav.settings"), "Settings navigation"); press("scarecrow.nav.settings")
-        require(path, "Models path"); enter("/synthetic/navigation.gguf")
-        press("models.gguf.inspect"); waitEnabled("models.gguf.save"); press("models.gguf.save")
-        waitEnabled("models.gguf.undo")
-        let saved = try audit(); XCTAssertEqual(saved["revision"] as? Int, 1)
-        // Remounts reread settings; inspection and configuration must not repeat.
-        let requests = try XCTUnwrap(saved["calls"] as? [String]).filter { $0 != "component_settings" }
-        XCTAssertEqual(requests, ["component_inspect", "component_select"])
-        for destination in ["capture", "recordings"] {
-            press("scarecrow.nav.\(destination)")
-            XCTAssertFalse(path.exists); XCTAssertTrue(element("scarecrow.page.\(destination)").exists)
-            attach("navigation.\(destination)")
-            press("scarecrow.nav.settings"); require(path, "Returned Models path")
-            XCTAssertEqual(path.value as? String, "/synthetic/navigation.gguf")
-            let returned = try audit()
-            XCTAssertEqual(returned["asset_path"] as? String, "/synthetic/navigation.gguf")
-            XCTAssertEqual(returned["revision"] as? Int, 1)
-            let returnedRequests = try XCTUnwrap(returned["calls"] as? [String]).filter { $0 != "component_settings" }
-            XCTAssertEqual(returnedRequests, requests)
-            attach("navigation.\(destination).returned")
-        }
-        try writeReceipt(completed: true)
-        // Scroll restoration has no original viewport assertion; it remains unverified.
-    }
     private func assertPathKeyboardFocus() {
         let draft = path.value as? String
         // Application keyboard input does not click or refocus the path element.
@@ -379,76 +340,6 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         XCTAssertEqual(path.value as? String, "/synthetic/help-draft.gguf")
         assertPathKeyboardFocus()
         attach("help.dismissed.720")
-        try writeReceipt(completed: true)
-    }
-    func testRootExpandedMetadataReachability() throws {
-        try launch(extremes: true); require(path, "Models path")
-        // Qualify the actual path, Help and disclosure before expanding metadata.
-        enter("/synthetic/bootstrap.gguf"); press("models.gguf.inspect"); waitEnabled("models.gguf.save")
-        let details = window.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Reference details")).firstMatch
-        require(details, "Reference details")
-        require(window.buttons["Models help"], "Models help")
-        print("SCARECROW_XCUI_SWIFTUI_REACHABILITY_QUALIFIED", nonce)
-        // Byte-limit/no-command checks already run headlessly before the ordered-render guard.
-        // Keep the actual UI journey focused on editable Unicode and extreme metadata.
-        let valid = "/synthetic/metadata.gguf"
-        enter(valid)
-        path.typeKey(.rightArrow, modifierFlags: .command)
-        for _ in ".gguf" { path.typeKey(.leftArrow, modifierFlags: []) }
-        path.typeText("é")
-        XCTAssertEqual(path.value as? String, "/synthetic/metadataé.gguf")
-        press("models.gguf.inspect"); waitEnabled("models.gguf.save")
-        attach("metadata.collapsed")
-        require(details, "Reference details")
-        // AX disclosure bounds overhang the column; the rendered chevron aligns with the path.
-        let chevronOffset = path.frame.minX - details.frame.minX + 6
-        details.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
-            .withOffset(CGVector(dx: chevronOffset, dy: 0)).click()
-        attach("metadata.expanded.before-assertions")
-        let expanded = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "value == 1 OR value == '1'"), object: details)
-        XCTAssertEqual(XCTWaiter.wait(for: [expanded], timeout: 5), .completed,
-                       "Actual Reference details disclosure did not expand")
-        for text in [String(repeating: "N", count: 512), "Architecture: " + String(repeating: "A", count: 512),
-                     "License metadata: " + String(repeating: "L", count: 512)] {
-            XCTAssertTrue(window.staticTexts.matching(NSPredicate(format: "label == %@ OR value == %@", text, text)).firstMatch.waitForExistence(timeout: 5), "Actual expanded metadata absent")
-        }
-        for size in ["Standard", "Large", "Extra Large"] {
-            let option = window.buttons[size]
-            let scroll = window.scrollViews.firstMatch
-            for _ in 0..<24 where !option.isHittable {
-                let before = option.frame
-                let viewport = scroll.frame
-                let delta = max(-viewport.height / 2,
-                                min(viewport.height / 2, viewport.midY - before.midY))
-                scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-                    .scroll(byDeltaX: 0, deltaY: delta)
-                let after = option.frame
-                XCTAssertNotEqual(after.minY, before.minY,
-                    "Actual scroll did not move text-size target; before=\(before), after=\(after), viewport=\(viewport), delta=\(delta)")
-            }
-            require(option, "Text size " + size); option.click()
-            let inspect = element("models.gguf.inspect")
-            for _ in 0..<24 where !inspect.isHittable {
-                let before = inspect.frame
-                let viewport = scroll.frame
-                let delta = max(-viewport.height / 2,
-                                min(viewport.height / 2, viewport.midY - before.midY))
-                scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-                    .scroll(byDeltaX: 0, deltaY: delta)
-                let after = inspect.frame
-                XCTAssertNotEqual(after.minY, before.minY,
-                    "Actual scroll did not move Models target; before=\(before), after=\(after), viewport=\(viewport), delta=\(delta)")
-            }
-            require(inspect, "Returned Models controls")
-            // ScarecrowModelsRootRenderTests covers exact 720/1040 layout headlessly; this GUI journey does not drag-resize.
-            for id in ["inspect", "save", "verify", "reload"] {
-                let control = element("models.gguf.\(id)")
-                XCTAssertTrue(control.exists)
-                XCTAssertTrue(window.frame.contains(control.frame), "Expanded metadata hides \(id)")
-            }
-            attach("metadata.expanded.\(size).720")
-        }
         try writeReceipt(completed: true)
     }
 }

@@ -47,6 +47,8 @@ class PostprocessingDecisionsMixin:
             summary_skipped: bool = False,
             processing_skipped: bool = False,
             discarded: bool = False,
+            recording_address: str | None = None,
+            review_timed_out: bool = False,
         ) -> None:
             with self._lock:
                 if success:
@@ -60,6 +62,8 @@ class PostprocessingDecisionsMixin:
                 summary_skipped=summary_skipped,
                 processing_skipped=processing_skipped,
                 discarded=discarded,
+                recording_address=recording_address,
+                review_timed_out=review_timed_out,
             )
             if success:
                 self._emit(

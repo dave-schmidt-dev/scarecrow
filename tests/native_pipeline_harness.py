@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import os
 import tempfile
 import threading
 import time
@@ -157,6 +158,22 @@ class _DeadlineTimers:
         return timer
 
 
+def pipeline_session_root(recordings_dir=None):
+    """Return a context manager yielding the synthetic session root.
+
+    A caller-owned ``recordings_dir`` is used as is and creates no directory.
+    Otherwise a temporary directory is created inside the suite runner's
+    per-run scratch (``SCARECROW_TEST_SCRATCH``), which the runner removes
+    even when the test process is killed before its own cleanup runs.
+    """
+    if recordings_dir is not None:
+        return contextlib.nullcontext(str(recordings_dir))
+    return tempfile.TemporaryDirectory(
+        prefix="scarecrow-native-pipeline-",
+        dir=os.environ.get("SCARECROW_TEST_SCRATCH"),
+    )
+
+
 @contextlib.asynccontextmanager
 async def native_pipeline(
     *,
@@ -233,9 +250,9 @@ async def native_pipeline(
         allocations.append(allocated)
         return allocated
 
-    with tempfile.TemporaryDirectory(prefix="scarecrow-native-pipeline-") as temporary:
+    with pipeline_session_root(recordings_dir) as session_root:
         cfg = Config()
-        root = Path(temporary) if recordings_dir is None else Path(recordings_dir)
+        root = Path(session_root)
         cfg.DEFAULT_RECORDINGS_DIR = root
         cfg.AEC_CAPTURE_CORPUS = False
         cfg.MIC_GAIN = cfg.SYS_GAIN = 1.0

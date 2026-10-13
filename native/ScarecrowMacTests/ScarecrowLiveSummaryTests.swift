@@ -196,6 +196,51 @@ final class ScarecrowLiveSummaryTests: XCTestCase {
 
     // MARK: - Decode
 
+    func testScopedFailuresDecodeIntoPanelWarningLines() throws {
+        let cases = [
+            ("context_rebase_unavailable", "Earlier notes couldn't be updated for new context or speaker names. Newer notes use them."),
+            ("summary_unavailable", "Live summary stopped: the model rejected its output format. Recording continues."),
+            ("annotations_stopped", "Notes and tasks can't be folded in for the rest of this recording."),
+        ]
+        for (code, message) in cases {
+            for (warnings, status) in [([code], "ok"), ([], code), ([code], code)] {
+                let summary = try ScarecrowLiveSummary.decode([
+                    "session_id": "synthetic", "revision": 1, "updated_at": 100,
+                    "warnings": warnings, "status": status,
+                ])
+                XCTAssertEqual(summary.warnings, warnings)
+                XCTAssertEqual(summary.status, status)
+                XCTAssertEqual(ScarecrowLiveSummaryPanel.warningMessages(summary).map(\.message), [message])
+            }
+        }
+    }
+
+    func testStoppedAnnotationsSuppressRetryAndDuplicateWarning() throws {
+        for status in ["ok", "annotations_stopped"] {
+            let summary = try ScarecrowLiveSummary.decode([
+                "session_id": "synthetic", "revision": 1, "updated_at": 100,
+                "status": status,
+                "warnings": status == "ok" ? ["annotations_stopped", "annotations_unavailable"] : ["annotations_unavailable"],
+                "annotation_status": [["status": "failed"], ["status": "pending"]],
+            ])
+            let messages = ScarecrowLiveSummaryPanel.warningMessages(summary).map(\.message)
+            XCTAssertEqual(messages, ["Notes and tasks can't be folded in for the rest of this recording."])
+            XCTAssertFalse(messages.joined().contains("Edit them to retry."))
+        }
+        XCTAssertFalse(ScarecrowLiveSummaryPanel.annotationMessage(pending: false, failed: true, stopped: true)
+            .contains("Edit them to retry."))
+    }
+
+    func testRetryableAnnotationWarningStillOffersEdit() throws {
+        let summary = try ScarecrowLiveSummary.decode([
+            "session_id": "synthetic", "revision": 1, "updated_at": 100,
+            "warnings": ["annotations_unavailable"],
+            "annotation_status": [["status": "failed"]],
+        ])
+        XCTAssertEqual(ScarecrowLiveSummaryPanel.warningMessages(summary).map(\.message),
+            ["Some notes and tasks could not be folded in. Edit them to retry."])
+    }
+
     func testDecodeToleratesMissingSectionsAndDropsNonStringItems() throws {
         let minimal = try ScarecrowLiveSummary.decode([
             "session_id": "s1",
@@ -283,8 +328,24 @@ final class ScarecrowLiveSummaryTests: XCTestCase {
         XCTAssertEqual(ScarecrowLiveSummary.labelIndexes(unstamped), [1])
     }
 
+    func testAllElapsedFormattersSharePaddedMinutesAndHours() {
+        for (seconds, expected) in [(5.0, "00:05"), (65.0, "01:05"),
+                                    (600.0, "10:00"), (3725.0, "1:02:05")] {
+            XCTAssertEqual(ScarecrowTranscriptBucket.elapsedLabel(seconds), expected)
+            XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(seconds), expected)
+            XCTAssertEqual(ScarecrowMacContentView.formatElapsed(seconds), expected)
+        }
+    }
+
+    func testCanonicalElapsedFormatterClampsBeforeIntegerConversion() {
+        for seconds in [Double.infinity, -.infinity, .nan, -1e30] {
+            XCTAssertEqual(ScarecrowTranscriptBucket.elapsedLabel(seconds), "00:00")
+        }
+        XCTAssertEqual(ScarecrowTranscriptBucket.elapsedLabel(1e30), "99:59:59")
+    }
+
     func testElapsedFormatsMinutesThenHours() {
-        XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(59), "0:59")
+        XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(59), "00:59")
         XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(754), "12:34")
         XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(3725), "1:02:05")
     }
@@ -474,7 +535,7 @@ final class ScarecrowLiveSummaryTests: XCTestCase {
             ]],
         ])
         XCTAssertEqual(summary.keyPoints.map(\.t), [nil, nil, nil])
-        XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(.infinity), "0:00")
+        XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(.infinity), "00:00")
         XCTAssertEqual(ScarecrowLiveSummary.spokenElapsed(.nan), "0 seconds")
         XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(1e30), "99:59:59")
     }

@@ -27,6 +27,11 @@ _UNSUPPORTED_SPEAKER_LABEL = re.compile(
     r"unknown(?:\s+speaker)?)\s*:",
     re.IGNORECASE,
 )
+# "The speaker" restates the marker unless it heads a longer noun phrase
+# ("The speaker of the House", "the speaker who chaired"), which is content.
+_REDUNDANT_SPEAKER_WORDS = re.compile(
+    r"^(?:the|this) speaker(?!\s+(?:of|who|that|whose)\b)(?:\s+|$)", re.IGNORECASE
+)
 
 
 def _leading_display_label(text: str, speaker_names) -> tuple[str, str] | None:
@@ -102,7 +107,11 @@ def _canonicalize_pass_a_text(
         text = _name_later_markers(text, speaker_names)
     body, leading_ids = _strip_leading_speaker_prefix(text)
     if leading_ids:
-        return text if body.strip() else ""
+        prefix = text[: len(text) - len(body)].rstrip(": \t")
+        body = _REDUNDANT_SPEAKER_WORDS.sub("", body).strip()
+        if not body:
+            return ""
+        return f"{prefix}: {body}"
 
     label = _leading_display_label(text, speaker_names)
     if label is not None:

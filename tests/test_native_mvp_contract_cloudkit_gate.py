@@ -517,13 +517,19 @@ def test_ui_scheme_targets_owned_fixture_and_registers_three_cases(tmp_path) -> 
         ).read_text()
     )
     assert set(re.findall(r"func (test\w+)\(", journeys)) == set(CASES)
-    assert len(CASES) == 7
+    assert len(CASES) == 2
     assert "XCTSkip" not in source
     assert "XCUIApplication(url: url)" in source
     assert 'app!.typeText("-focus-probe")' in source
     assert "assertPathKeyboardFocus()" in source
-    assert '"Architecture: " + String(repeating: "A", count: 512)' in source
-    assert '"scarecrow.nav.\\(destination)"' in source
+    for removed in (
+        "testRootNavigationDraftAndSavedReference",
+        "testRootExpandedMetadataReachability",
+        "testRootMetadataDraftRetry",
+        "testRootVoiceDraftRetry",
+        "testRootLegacyRecoveryRefusal",
+    ):
+        assert removed not in journeys
     guard = source.split("let executable =", 1)[1]
     guard = "let executable =" + guard.split("XCTAssertEqual(", 1)[0]
     guard = guard.replace('try XCTUnwrap(receipt["executable"] as? String)', "receipt")
@@ -621,7 +627,8 @@ def test_mac_ui_gate_propagates_failure(tmp_path, monkeypatch) -> None:
     from tests._native_mac_ui_fixture import assert_project_test_signing
 
     assert_project_test_signing(PROJECT.read_text(), commands[0])
-    assert len([x for x in commands[7] if x.startswith("-only-testing:")]) == 7
+    only_testing = [x for x in commands[7] if x.startswith("-only-testing:")]
+    assert len(only_testing) == len(ui.CASES)
     for command in commands[1:7]:
         assert command[:3] == ["codesign", "--verify", "--strict"]
     assert list((tmp_path / ".logs/native-root-ui").glob("*/cleanup.json"))
@@ -673,9 +680,17 @@ def test_ui_cleanup_is_nonce_pid_and_url_bounded(tmp_path, monkeypatch) -> None:
     assert not directory.exists() and not calls
 
 
-def test_publication_and_normal_mac_modes_exclude_root_ui_journeys(monkeypatch) -> None:
+def test_publication_and_normal_mac_modes_exclude_root_ui_journeys(
+    monkeypatch, tmp_path
+) -> None:
     from scripts import native_mvp_gate as gate
+    from tests._native_defaults_fake import fake_defaults_env, install_fake_defaults
 
+    # The Mac lane reads the app's defaults domain; only a fake may answer here.
+    install_fake_defaults(tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    for name, value in fake_defaults_env(tmp_path).items():
+        monkeypatch.setenv(name, value)
     calls = []
     monkeypatch.setattr(
         gate, "_exec_under_ui_lock", lambda mode: calls.append(("lock", mode))

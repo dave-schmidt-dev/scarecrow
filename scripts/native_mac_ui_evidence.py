@@ -277,7 +277,7 @@ def collect_run_evidence(
             visit(node)
         expected = {_case_identifier(case) for case in cases}
         if len(actual) != len(cases) or {x[0] for x in actual} != expected:
-            errors.append("Missing exact seven XCTest result identities")
+            errors.append("Missing exact expected XCTest result identities")
         elif any(value != "Passed" for _, value in actual):
             errors.append("XCTest journeys did not all pass")
         manifest = json.loads(_bounded_file(exported, "manifest.json", 1024 * 1024))
@@ -398,7 +398,7 @@ def collect_run_evidence(
                 errors.append(str(error))
         if seen_cases != expected or removed_runs != 1:
             errors.append(
-                "Missing exact seven retained cases or final Runner run cleanup"
+                "Missing exact expected retained cases or final Runner run cleanup"
             )
     except (Exception, SystemExit) as error:
         errors.append(str(error))

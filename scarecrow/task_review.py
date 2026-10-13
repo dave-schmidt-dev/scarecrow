@@ -45,7 +45,7 @@ def load_task_review(session_dir: Path) -> dict[str, Any] | None:
 def load_reviewed_tasks(session_dir: Path) -> list[str] | None:
     """Return reviewed task texts, or None if no review exists."""
     review = load_task_review(session_dir)
-    if review is None:
+    if review is None or review.get("review_timed_out") is True:
         return None
     tasks = review.get("tasks", [])
     return [
@@ -65,12 +65,15 @@ def save_task_review(session_dir: Path, tasks: list[dict[str, Any]]) -> Path:
 
 
 def collect_task_candidates(
-    session_dir: Path, summary_path: Path
+    session_dir: Path, summary_path: Path, *, explicit: bool = True
 ) -> list[dict[str, Any]]:
-    """Return merged task candidates from explicit notes and summary output."""
+    """Return merged task candidates from explicit notes and summary output.
+
+    ``explicit=False`` returns the summary's generated action items only.
+    """
     merged: dict[str, dict[str, Any]] = {}
 
-    for item in _extract_explicit_task_notes(session_dir):
+    for item in _extract_explicit_task_notes(session_dir) if explicit else ():
         normalized = item["normalized"]
         if not normalized:
             continue
@@ -132,53 +135,20 @@ def rewrite_summary_action_items(summary_path: Path, tasks: list[str]) -> None:
     summary_path.write_text(summary_text, encoding="utf-8")
 
 
-def _apply_replace_note(
-    candidates: list[dict[str, Any]],
-    note: str,
-    *,
-    refine: Callable[..., list[dict[str, Any]]],
-    warn: Callable[[str], None],
-) -> list[str]:
-    """Apply a free-form correction note to *candidates* through the LLM refiner.
-
-    The note is free text, not a task list.  Any refinement failure keeps the
-    original candidates and warns, so a correction never drops tasks silently.
-    """
-    feedback = [line.strip() for line in note.splitlines() if line.strip()]
-    if not feedback:
-        raise NativePipelineIncompleteError("task replacement requires text")
-    original = [str(item["text"]) for item in candidates]
-    try:
-        refined = refine(
-            candidates, feedback, print_fn=lambda *a, **k: log.debug("task refine")
-        )
-    except Exception as exc:
-        warn(
-            f"Task corrections could not be applied ({type(exc).__name__}); "
-            f"kept the original {len(original)} task(s)."
-        )
-        return original
-    tasks = [_strip_task_tag(str(item["text"])) for item in refined]
-    tasks = [task for task in tasks if task]
-    if original and not tasks:
-        warn(f"Task corrections removed all {len(original)} task(s).")
-    return tasks
-
-
 def review_tasks_with_decision(
     session_dir: Path,
     summary_path: Path,
     *,
     request_decision,
-    refine: Callable[..., list[dict[str, Any]]] | None = None,
     warn: Callable[[str], None] | None = None,
 ) -> bool:
-    """Review tasks through the typed bridge decision surface.
+    """Review tasks through the typed bridge decision surface (legacy branch).
 
-    A ``replace`` decision carries free-form corrections in its note; they are
-    applied by the same LLM refiner the terminal review uses (*refine*), never
-    taken verbatim as the new task list.  Refinement failure keeps the original
-    candidates and reports through *warn* (default: the module logger).
+    The native post-session review asks one unified decision instead
+    (:func:`scarecrow.summary_review.review_summary_and_tasks`). An explicit
+    ``tasks`` list replaces the candidates. A ``replace`` note is free text
+    that only a model could apply, and no model is called here, so it keeps
+    the candidates and reports through *warn* (default: the module logger).
     """
     candidates = collect_task_candidates(session_dir, summary_path)
     result = request_decision(
@@ -193,40 +163,48 @@ def review_tasks_with_decision(
     if not result.accepted:
         raise NativePipelineIncompleteError("task review was not accepted")
     value = result.value
-    tasks: list[str] | None = None
-    if isinstance(value, dict):
-        raw_tasks = value.get("tasks")
-    elif isinstance(value, list):
-        raw_tasks = value
-    elif str(value).casefold() == "replace":
-        raw_tasks = None
-        tasks = _apply_replace_note(
-            candidates,
-            result.note or "",
-            refine=refine or _refine_tasks_with_feedback,
-            warn=warn or log.warning,
-        )
+    raw_tasks = (
+        value.get("tasks")
+        if isinstance(value, dict)
+        else value
+        if isinstance(value, list)
+        else None
+    )
+    if isinstance(raw_tasks, list):
+        tasks = [str(item).strip() for item in raw_tasks if str(item).strip()]
     else:
-        raw_tasks = None
-    if tasks is None:
-        tasks = (
-            [str(item).strip() for item in raw_tasks if str(item).strip()]
-            if isinstance(raw_tasks, list)
-            else [str(item["text"]) for item in candidates]
-        )
-    rewrite_summary_action_items(summary_path, tasks)
+        tasks = [str(item["text"]) for item in candidates]
+        if str(value).casefold() == "replace":
+            (warn or log.warning)(
+                f"Task corrections were not applied; kept the original "
+                f"{len(tasks)} task(s)."
+            )
+    write_reviewed_tasks(session_dir, summary_path, tasks)
+    return True
+
+
+def write_reviewed_tasks(
+    session_dir: Path,
+    summary_path: Path,
+    tasks: list[str],
+    sources=None,
+    *,
+    preserve_generated: bool = False,
+) -> None:
+    """Write reviewed tasks, or receipt the unchanged generated items on expiry."""
+    if preserve_generated:
+        tasks = [item["text"] for item in _extract_action_item_details(summary_path)]
+        sources = ["generated"] * len(tasks)
+    else:
+        sources = sources or ["reviewed"] * len(tasks)
+        rewrite_summary_action_items(summary_path, tasks)
     save_task_review(
         session_dir,
         [
-            {
-                "text": text,
-                "normalized": _normalize_action_item(text),
-                "sources": ["reviewed"],
-            }
-            for text in tasks
+            {"text": text, "normalized": _normalize_action_item(text), "sources": [src]}
+            for text, src in zip(tasks, sources, strict=True)
         ],
     )
-    return True
 
 
 def _collect_feedback_lines(

@@ -159,7 +159,7 @@ final class ScarecrowiOSTests: XCTestCase {
     func testSharedDestinationMetadataDescribesAllCrossPlatformSurfaces() {
         XCTAssertEqual(
             ScarecrowDesign.Destination.allCases.map(\.title),
-            ["Capture", "Recordings", "Inputs", "Connections", "Settings"])
+            ["Capture", "Recordings", "Settings"])
         XCTAssertTrue(ScarecrowDesign.Destination.allCases.allSatisfy { !$0.symbolName.isEmpty })
     }
 

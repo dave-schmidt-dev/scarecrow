@@ -5,8 +5,13 @@ While the journal holds an active ``roster`` op the speaker set is closed (see
 the provisional pool, promotion and ``ls:unknown``, and clusters each source
 into voices instead:
 
-* A vector joins its source's nearest cluster at ``join`` cosine (0.55) or
-  more; a cluster's centroid adapts to vectors at ``change`` (0.70) or more.
+* A vector joins its source's nearest cluster at ``ROSTER_JOIN`` cosine (0.45)
+  or more; a cluster's centroid adapts to vectors at ``ROSTER_CHANGE`` (0.50)
+  or more. Roster mode does not reuse the open-set bars (0.55 / 0.70): two
+  lines of one voice have a median cosine of 0.66-0.74 and a 25th percentile
+  of 0.53-0.69, so a 0.55 join opens duplicate clusters of one voice, those
+  fill the capacity, and a real voice never gets a cluster of its own, while a
+  0.70 change bar almost never adapts a centroid.
   A source holds at most one cluster per pool member: the members whose home is
   that source or ``any``, or the whole roster when none match. Beyond that the
   vector is forced into the nearest cluster.
@@ -14,9 +19,12 @@ into voices instead:
   pool members no cluster of the source holds yet (library evidence is
   optional and may be empty), else the next such member in roster order.
 * Every entry gets a ``detect`` with the cluster key and the cluster's
-  currently bound member. A line with fewer than 3 words, under 1.5 s of speech
-  or a top-two cluster margin under 0.05 inherits the previous same-source
-  entry's cluster instead of joining or creating by vector.
+  currently bound member. A line with fewer than 3 words or under 1.5 s of
+  speech inherits the previous same-source entry's cluster instead of joining
+  or creating by vector. So does a top-two cluster margin under 0.05, but only
+  when the best cluster reaches the join bar: a line that resembles no cluster
+  carries no evidence to inherit, so it opens a cluster or, at capacity, is
+  forced into the nearest one.
 
 Bindings are never cached: each transaction re-derives them from the reconciled
 journal (latest human bind, else latest auto bind, superseded member ids mapped
@@ -31,7 +39,9 @@ already removed is skipped, so it neither opens a cluster nor moves a centroid.
 The detector is the only writer of cluster state. :func:`roster_pick` only reads
 it, to turn a member pick into a voice-wide human ``bind`` (decision 3). A line
 that inherited its cluster has no vector evidence for it, so a pick on it stays
-line-only and never seeds a pinned cluster.
+line-only and never seeds a pinned cluster. :func:`roster_pick` gates a
+voice-wide human bind on the picked line's cosine to its cluster reaching
+``rs.join``, so the lower ``ROSTER_JOIN`` lets more picks relabel a whole voice.
 """
 
 from __future__ import annotations
@@ -54,6 +64,8 @@ VECTOR_CACHE_SIZE = 2000
 MIN_WORDS = 3
 MIN_SPEECH_SECONDS = 1.5
 MIN_MARGIN = 0.05
+ROSTER_JOIN = 0.45  # cosine to join a cluster; the open-set 0.55 starves capacity
+ROSTER_CHANGE = 0.50  # cosine at which a cluster's centroid adapts
 _KEY = re.compile(r"^c:(?:mic|sys):(\d+)$")
 
 
@@ -217,7 +229,8 @@ def _plan(rs: RosterState, source: str, vector, short: bool, capacity: int):
     ranked = sorted(range(len(sims)), key=sims.__getitem__, reverse=True)
     margin = sims[ranked[0]] - sims[ranked[1]] if len(sims) > 1 else float("inf")
     previous = next((c for c in clusters if c.key == rs.last_cluster.get(source)), None)
-    if previous is not None and (short or margin < MIN_MARGIN):
+    ambiguous = margin < MIN_MARGIN and sims[ranked[0]] >= rs.join
+    if previous is not None and (short or ambiguous):
         return previous, sims[clusters.index(previous)], False, True
     regular = sum(1 for c in clusters if c.pin is None)
     if ranked and (sims[ranked[0]] >= rs.join or regular >= capacity):

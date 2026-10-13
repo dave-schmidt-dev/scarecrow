@@ -118,7 +118,8 @@ public struct ScarecrowLiveSummary: Equatable, Sendable {
         let noteStatuses = (payload["annotation_status"] as? [[String: Any]] ?? []).compactMap { $0["status"] as? String }
         let knownWarnings = ["attribution_may_lag", "summary_gap", "annotations_unavailable",
                              "invalid_output", "transcript_projection_unavailable", "summary_transport_unavailable",
-                             "summary_validation_rejected", "summary_child_unstable"]
+                             "summary_validation_rejected", "summary_child_unstable",
+                             "context_rebase_unavailable", "summary_unavailable", "annotations_stopped"]
         let warnings = Set(payload["warnings"] as? [String] ?? []).intersection(knownWarnings).sorted()
         return ScarecrowLiveSummary(
             sessionID: sessionID,
@@ -207,12 +208,9 @@ public struct ScarecrowLiveSummary: Equatable, Sendable {
         return shown
     }
 
-    /// `m:ss` under an hour, `h:mm:ss` from one hour.
+    /// Shared elapsed recording time as `MM:SS`, or `H:MM:SS` past an hour.
     public static func formatElapsed(_ seconds: Double) -> String {
-        let total = seconds.isFinite ? max(0, Int(min(seconds, 359_999))) : 0
-        let (hours, minutes, secs) = (total / 3600, (total % 3600) / 60, total % 60)
-        if hours > 0 { return String(format: "%d:%02d:%02d", hours, minutes, secs) }
-        return String(format: "%d:%02d", minutes, secs)
+        ScarecrowTranscriptBucket.elapsedLabel(seconds)
     }
 
     /// Elapsed time for VoiceOver, such as "1 hour 2 minutes 5 seconds", so a

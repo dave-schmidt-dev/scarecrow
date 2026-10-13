@@ -18,8 +18,8 @@ extension ScarecrowMacContentView {
                 shadowSuggestions: { address, entryID in
                     model.shadowSuggestions(recordingAddress: address, entryID: entryID)
                 },
-                rename: { row in editDraft = row.displayTitle ?? ""; renameTarget = row },
-                editDetails: { row in editDraft = row.details ?? ""; detailsTarget = row },
+                rename: { metadataEditor.beginRename($0) },
+                editDetails: { metadataEditor.beginEditDetails($0) },
                 share: share,
                 recover: { row in
                     selection = .capture

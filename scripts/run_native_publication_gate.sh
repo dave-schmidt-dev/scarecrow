@@ -88,7 +88,7 @@ else
         shared=1; ios=1; mac=1 ;;
       native/ScarecrowiOS/*|native/ScarecrowiOSTests/*)
         ios=1 ;;
-      native/ScarecrowMac/*|native/ScarecrowMacTests/*|scripts/native_mac_ui_gate.py)
+      native/ScarecrowMac/*|native/ScarecrowMacTests/*|scripts/native_mac_ui_gate.py|scripts/native_defaults_guard.py)
         mac=1 ;;
       native/ScarecrowMac-Info.plist)
         mac=1 ;;

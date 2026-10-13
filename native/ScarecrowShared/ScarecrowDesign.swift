@@ -36,8 +36,6 @@ public enum ScarecrowDesign: Sendable {
     public enum Destination: String, CaseIterable, Identifiable, Sendable {
         case capture
         case recordings
-        case inputs
-        case connections
         case settings
 
         public var id: String { rawValue }
@@ -49,8 +47,6 @@ public enum ScarecrowDesign: Sendable {
             switch self {
             case .capture: return "waveform"
             case .recordings: return "tray.full"
-            case .inputs: return "mic"
-            case .connections: return "point.3.connected.trianglepath.dotted"
             case .settings: return "gearshape"
             }
         }

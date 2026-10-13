@@ -513,6 +513,29 @@ SystemAudioCapture composes ingestion, terminal and writer methods from dedicate
 
 Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py` (e.g. `repro_portaudio_reinit_kills_streams.py`, `repro_25_raw_mic_dies_on_aec_tier2_reinit.py`) — human-run, never asserting/failing, and not part of the pytest gate.
 
+### Dependency bumps
+
+The live summary's grammar precheck reads private llama-cpp-python attributes, so a
+llama-cpp-python bump is not trusted until the host grammar tests pass against it.
+`tests/host_tested_versions.json` records the version last verified on the host, and
+`tests/test_host_tested_versions.py` fails while `uv.lock` resolves a different one.
+After bumping and running `uv sync`, configure the summary GGUF and run:
+
+```bash
+.venv/bin/python scripts/record_host_tested_version.py
+```
+
+`scripts/record_host_tested_version.py` checks that the suite runner's interpreter has the locked
+version, runs `SCARECROW_HOST_TESTS=1 SCARECROW_TEST_FILES=tests/test_live_summary_grammar.py`
+through `scripts/run_test_suite.sh` with a JUnit report (`SCARECROW_PYTEST_REPORT`), and
+records the version only when every host-only test passed and none was skipped. Any
+other outcome exits non-zero and leaves the record unchanged.
+
+With `SCARECROW_HOST_TESTS` set, the runner forwards `SCARECROW_LIVE_SUMMARY_GGUF`,
+`LOCAL_MODELS_DIR` and `SCARECROW_SUMMARIZER_GGUF_STD_FILENAME` through its `env -i`
+boundary, so a GGUF configured by environment can be attested; without it they stay
+stripped.
+
 ### Native Swift MVP foundation
 
 The unsigned native foundation lives under `native/ScarecrowMVP.xcodeproj`.
@@ -675,6 +698,13 @@ the absence of a checkpoint or an exact recognized version-2 pre-step-admission
 checkpoint qualify; malformed, ambiguous and unsupported recovery candidates
 fail closed, and already-completed destructive steps are not repeated.
 
+After Stop, Capture keeps the speaker transcript visible, including while it
+resynchronizes; notes use the same elapsed-time labels as speaker turns. Process
+shows an ordered step list with each step's state, position (i of n), elapsed
+time and a plain error if it fails. The running step animates beside a small
+swaying scarecrow mark; Reduce Motion keeps the indicators and mark still.
+Speaker edits are disabled while the recording processes, with a visible reason.
+
 While that native worker is active, the Mac Capture rail keeps **Skip
 Processing** and **Discard Recording** available through compression,
 diarization, summarization, and every speaker/summary/task decision. Skip ends
@@ -736,9 +766,23 @@ alongside level-meter guidance.
 The Mac Recordings catalog opens saved Transcript and Summary artifacts inside
 the app with bounded loading and visible failure state. Saved summaries are
 displayed with native Markdown formatting and an always-visible Done control;
-the active post-processing review page remains editable and exposes Accept and
-Send for Revision controls while a summary decision is
-pending. This is local functional evidence only; signed physical-device,
+the active post-processing review puts the summary and tasks on one page.
+Edit changes the summary or task wording, owner chips choose task owners, and
+individual rows can be removed. **No tasks** clears every row; **Accept** saves
+the page's summary and remaining tasks. Row edits and removals save directly
+without asking the model to revise them. One **Corrections** box and **Apply
+Corrections** revise the summary and tasks together, then show another review
+round. Apply or clear typed corrections before Accept becomes available.
+Task name spellings are reconciled with Participants, notes and the summary;
+the page lists spelling changes and leaves ambiguous or unknown names alone.
+A failed correction shows a warning above Corrections and keeps the prior
+summary, tasks and your draft available.
+
+If review times out, Process finishes with the generated summary and tasks
+kept. The app shows "Review timed out. The generated summary and tasks were
+kept." After Process finishes, Recordings opens the finished recording on its
+Summary tab, with the timeout notice there too when applicable.
+This is local functional evidence only; signed physical-device,
 installation, transfer, and publication acceptance remain separate gates.
 
 The signed physical-device acceptance remains open for both clients, including

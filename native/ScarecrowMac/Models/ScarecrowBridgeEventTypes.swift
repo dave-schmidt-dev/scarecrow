@@ -21,12 +21,17 @@ public struct ScarecrowBridgeDecisionSuggestion: Equatable, Sendable {
 }
 
 public struct ScarecrowBridgeDecisionRequest: Equatable, Sendable, Identifiable {
+    /// The review context's `notice` after a correction that could not be applied.
+    public static let correctionFailedNotice = "correction_failed"
+
     public let id: String
     public let kind: String
     public let prompt: String
     public let options: [String]
     public let summary: String?
-    public let tasks: [String]?
+    public let tasks: [ScarecrowReviewTask]?
+    public let substitutions: [ScarecrowReviewSubstitution]
+    public let notice: String?
     public let suggestion: ScarecrowBridgeDecisionSuggestion?
     public let prefill: String?
 
@@ -36,7 +41,9 @@ public struct ScarecrowBridgeDecisionRequest: Equatable, Sendable, Identifiable 
         prompt: String,
         options: [String],
         summary: String? = nil,
-        tasks: [String]? = nil,
+        tasks: [ScarecrowReviewTask]? = nil,
+        substitutions: [ScarecrowReviewSubstitution] = [],
+        notice: String? = nil,
         suggestion: ScarecrowBridgeDecisionSuggestion? = nil,
         prefill: String? = nil
     ) {
@@ -46,9 +53,17 @@ public struct ScarecrowBridgeDecisionRequest: Equatable, Sendable, Identifiable 
         self.options = options
         self.summary = summary
         self.tasks = tasks
+        self.substitutions = substitutions
+        self.notice = notice
         self.suggestion = suggestion
         self.prefill = prefill
     }
+
+    /// The one after-Stop review of the summary and its tasks.
+    public var isReview: Bool { kind.caseInsensitiveCompare("summary") == .orderedSame }
+
+    /// A re-ask after the previous correction could not be applied.
+    public var hasFailedCorrection: Bool { notice == Self.correctionFailedNotice }
 }
 
 public struct ScarecrowBridgeInputDevice: Equatable, Sendable, Identifiable {
@@ -88,6 +103,67 @@ public struct ScarecrowLegacyRecoveryNotice: Equatable, Sendable {
     }
 }
 
+/// One Process step from a `processing_step` event. The wire shape is documented in
+/// `scarecrow/processing_steps.py`; `detail` and `error` are content-free by contract.
+public struct ScarecrowProcessingStep: Equatable, Sendable, Identifiable {
+    public enum Step: String, CaseIterable, Sendable {
+        case admission, compress, diarize
+        case speakerReview = "speaker_review"
+        case generate, review, publish
+    }
+
+    public enum State: String, CaseIterable, Sendable {
+        case pending, running, waiting, done, failed, skipped
+    }
+
+    public let step: Step
+    public let state: State
+    public let index: Int
+    public let total: Int
+    public let detail: String
+    public let elapsed: Double
+    public let error: String?
+    public var id: Step { step }
+
+    public init(step: Step, state: State, index: Int, total: Int,
+                detail: String = "", elapsed: Double = 0, error: String? = nil) {
+        self.step = step
+        self.state = state
+        self.index = index
+        self.total = total
+        self.detail = detail
+        self.elapsed = elapsed
+        self.error = error
+    }
+
+    /// Nil for anything but the documented payload, so a malformed progress frame is
+    /// dropped instead of failing the parse, which would tear down the bridge.
+    public static func decode(_ payload: [String: Any]) -> ScarecrowProcessingStep? {
+        guard let step = (payload["step"] as? String).flatMap(Step.init(rawValue:)),
+              let state = (payload["state"] as? String).flatMap(State.init(rawValue:)),
+              let index = recordingWireInteger(payload["index"]),
+              let total = recordingWireInteger(payload["total"]),
+              index >= 1, index <= total,
+              let detail = payload["detail"] as? String,
+              let elapsed = payload["elapsed_s"] as? NSNumber,
+              CFGetTypeID(elapsed) != CFBooleanGetTypeID(),
+              elapsed.doubleValue.isFinite, elapsed.doubleValue >= 0 else { return nil }
+        let error: String?
+        switch payload["error"] {
+        case nil, is NSNull: error = nil
+        case let text as String: error = String(text.prefix(200))
+        default: return nil
+        }
+        return .init(step: step, state: state, index: index, total: total,
+                     detail: String(detail.prefix(200)), elapsed: elapsed.doubleValue, error: error)
+    }
+
+    /// `steps` with `update` in place of that step's previous event, in run order.
+    public static func merging(_ update: Self, into steps: [Self]) -> [Self] {
+        (steps.filter { $0.step != update.step } + [update]).sorted { $0.index < $1.index }
+    }
+}
+
 public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let name: String
     public let state: ScarecrowBridgeRuntimeState?
@@ -107,6 +183,9 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let summarySkipped: Bool?
     public let processingSkipped: Bool?
     public let discarded: Bool?
+    /// The finished recording's folder name on `pipeline_finished`; nil when nothing remains.
+    public let recordingAddress: String?
+    public let reviewTimedOut: Bool?
     public let recallHint: String?
     public let recallPriorSession: String?
     public let annotations: [ScarecrowBridgeAnnotation]?
@@ -124,6 +203,7 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let transcriptFormat: ScarecrowTranscriptFormat?
     public let recoveryKind: String?
     public let recoveryCount: Int?
+    public let processingStep: ScarecrowProcessingStep?
     /// Known typed warning codes a command reply carried (`warnings` in its payload).
     public let responseWarnings: [String]
 
@@ -151,6 +231,8 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         summarySkipped: Bool? = nil,
         processingSkipped: Bool? = nil,
         discarded: Bool? = nil,
+        recordingAddress: String? = nil,
+        reviewTimedOut: Bool? = nil,
         recallHint: String? = nil,
         recallPriorSession: String? = nil,
         annotations: [ScarecrowBridgeAnnotation]? = nil,
@@ -168,6 +250,7 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         transcriptFormat: ScarecrowTranscriptFormat? = nil,
         recoveryKind: String? = nil,
         recoveryCount: Int? = nil,
+        processingStep: ScarecrowProcessingStep? = nil,
         responseWarnings: [String] = []
     ) {
         self.liveUpdate = liveUpdate
@@ -192,6 +275,8 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         self.summarySkipped = summarySkipped
         self.processingSkipped = processingSkipped
         self.discarded = discarded
+        self.recordingAddress = recordingAddress
+        self.reviewTimedOut = reviewTimedOut
         self.recallHint = recallHint
         self.recallPriorSession = recallPriorSession
         self.responseCommand = responseCommand
@@ -205,6 +290,7 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         self.annotationSessionID = annotationSessionID
         self.recoveryKind = recoveryKind
         self.recoveryCount = recoveryCount
+        self.processingStep = processingStep
         self.responseWarnings = responseWarnings
     }
 }

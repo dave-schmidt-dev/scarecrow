@@ -16,6 +16,7 @@ struct ScarecrowRecordingLibraryView: View {
     /// Read-only shadow candidates by recording address and entry id.
     let shadowSuggestions: ((String, String) -> [ScarecrowShadowSuggestion])?
     @State private var selectedID: String?
+    @State private var landedReviewTimedOut = false
     @State private var searchText = ""
 
     init(library: ScarecrowMacRecordingsViewModel, client: ScarecrowRecordingDocumentClient,
@@ -34,8 +35,12 @@ struct ScarecrowRecordingLibraryView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             if selectedID != nil {
+                if landedReviewTimedOut, detail.selectedTab == "Summary" {
+                    ScarecrowReviewTimeoutNotice()
+                }
                 ScarecrowRecordingDetailView(detail: detail, back: {
-                    selectedID = nil; Task { await detail.select(nil) }
+                    library.cancelOpenRequest()
+                    selectedID = nil; landedReviewTimedOut = false; Task { await detail.select(nil) }
                 }, recover: recover, runtimeState: runtimeState, voiceReview: { label in
                     voiceCache.viewModel(capabilities: capabilities, bridge: client.bridge,
                                          recordingID: selectedID ?? "", label: label)
@@ -74,12 +79,15 @@ struct ScarecrowRecordingLibraryView: View {
             }
         }
         .task { if autoRefresh { library.configureSearch(client: client); library.refresh() } }
+        .onAppear { consumeOpenRequest() }
+        .onChange(of: library.openRequest) { _, _ in consumeOpenRequest() }
         .onChange(of: runtimeState) { _, _ in if autoRefresh { library.refresh() } }
         .onChange(of: library.recordingsDirectory) { _, directory in
             let refreshedClient = ScarecrowRecordingDocumentClient(bridge: client.bridge, recordingsDirectory: directory)
             detail.reconfigure(client: refreshedClient)
             library.configureSearch(client: refreshedClient)
             selectedID = nil; searchText = ""
+            landedReviewTimedOut = false
         }
         .onChange(of: library.rows) { _, rows in
             if let selectedID {
@@ -87,6 +95,7 @@ struct ScarecrowRecordingLibraryView: View {
                     detail.updateRow(row)
                 } else {
                     self.selectedID = nil
+                    landedReviewTimedOut = false
                     Task { await detail.select(nil) }
                 }
             }
@@ -97,7 +106,9 @@ struct ScarecrowRecordingLibraryView: View {
         ScarecrowSessionCard(padding: ScarecrowDesign.Spacing.m) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                 Button {
+                    library.cancelOpenRequest()
                     selectedID = row.canonicalDirectoryName
+                    landedReviewTimedOut = false
                     Task { await detail.select(row) }
                 } label: {
                     VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
@@ -157,8 +168,19 @@ struct ScarecrowRecordingLibraryView: View {
     }
 
     private func open(_ row: ScarecrowMacRecordingRow, tab: String) {
+        library.cancelOpenRequest()
         selectedID = row.canonicalDirectoryName
+        landedReviewTimedOut = false
         detail.selectedTab = tab
+        Task { await detail.select(row) }
+    }
+    /// Lands on the recording the library was asked to open, on the requested tab.
+    private func consumeOpenRequest() {
+        guard let request = library.consumeOpenRequest(),
+              let row = library.rows.first(where: { $0.canonicalDirectoryName == request.address }) else { return }
+        selectedID = row.canonicalDirectoryName
+        landedReviewTimedOut = request.reviewTimedOut
+        detail.selectedTab = request.tab
         Task { await detail.select(row) }
     }
     private static func locationLabel(_ row: ScarecrowMacRecordingRow) -> String {

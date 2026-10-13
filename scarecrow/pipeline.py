@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from scarecrow.processing_steps import NOT_NEEDED, SUMMARY_SKIPPED, ProcessingSteps
+from scarecrow.runtime_protocol import ProcessingStepName as Step
 from scarecrow.session import (
     PHASE_AWAITING_DECISION,
     describe_interruption,
@@ -46,6 +48,7 @@ class PostSessionResult:
     diar_events: list[dict] = field(default_factory=list)
     summary_path: Path | None = None
     summ_elapsed: float = 0.0
+    review_timed_out: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,14 +316,24 @@ def review_version(
     html_renderer=None,
     pdf_adapter=None,
 ):
-    """Carry structured review children and isolate the existing task mutator."""
+    """Review one generated version and publish the reviewed tasks as a child.
+
+    With ``request_decision`` (native) one ``summary`` decision per round
+    reviews the summary and its tasks together under request ids
+    ``review-v2-<digest>-<round>``, after superseding any pending pre-A1
+    review request of the session. Without it the CLI prompts for the summary
+    and then the tasks. Returns the reviewed version's ``summary.md``.
+    """
     import tempfile
 
     from scarecrow.native_runtime.summary_versions import (
-        atomic_json,
         persist_admission,
         select_path,
-        version_reference,
+    )
+    from scarecrow.review_rows import (
+        review_name_sources,
+        supersede_legacy_review_requests,
+        task_line,
     )
     from scarecrow.summarizer.backends import SummaryJob
     from scarecrow.summarizer.generation import freeze_parent, generate_summary_version
@@ -336,32 +349,35 @@ def review_version(
     )
     from scarecrow.summary_review import (
         prompt_for_summary_version_review,
-        review_summary_version_with_decision,
+        review_summary_and_tasks,
     )
-    from scarecrow.task_review import prompt_for_task_review, review_tasks_with_decision
+    from scarecrow.task_review import (
+        prompt_for_task_review,
+        write_reviewed_tasks,
+    )
 
     value = admission.to_dict()
     recording_id = value["recording_id"]
     session = store.validate_address(recording_id)
     revision = store.load_document(recording_id).revision
     current = path
+    review_key = digest(path.parent.name.encode())
 
     def decision(*args, **kwargs):
-        kwargs["request_id"] = "review-" + digest(
-            (current.parent.name + "|" + kwargs.get("request_id", "")).encode()
-        )
+        kwargs["request_id"] = f"review-v2-{review_key}-{kwargs['request_id']}"
         return request_decision(*args, **kwargs)
 
-    def regenerate(rounds):
+    def regenerate(rounds, attempt=None, parent=None):
         nonlocal current
+        suffix = f"-round-{len(rounds)}" if attempt is None else f"-edit-{attempt}"
         child = admit_targeted_edit(
             store,
             recording_id,
             revision,
             SummaryJob.from_payload(value["job"]),
             rounds,
-            parent_path=current,
-            admission_id=value["admission_id"] + "-round-" + str(len(rounds)),
+            parent_path=parent or current,
+            admission_id=value["admission_id"] + suffix,
             context_budget=value["context_budget"],
             context=value["context"],
             task_guidance=value["task_guidance"],
@@ -383,8 +399,19 @@ def review_version(
         )
         return current
 
+    def warn(message):
+        log.warning(message)
+        progress(message)
+
+    def transcript(root, source):
+        events = json.loads(_read_regular(source.parent / "input.json"))["events"]
+        _write_exclusive(
+            root / "transcript.jsonl",
+            b"".join(canonical(e) + b"\n" for e in events),
+        )
+        return events
+
     kwargs = dict(
-        regenerate_fn=regenerate,
         store=store,
         recording_id=recording_id,
         expected_revision=revision,
@@ -392,35 +419,59 @@ def review_version(
         html_renderer=html_renderer,
         pdf_adapter=pdf_adapter,
     )
-    outcome = (
-        review_summary_version_with_decision(path, request_decision=decision, **kwargs)
-        if request_decision
-        else prompt_for_summary_version_review(path, **kwargs)
-    )
-    if not outcome.reviewed:
-        raise NativePipelineIncompleteError("summary review incomplete")
-    current = select_path(store, recording_id, outcome.summary_path, revision)
+    from scarecrow.review_receipts import publish_task_review_receipt
+
+    rows = substitutions = None
+    review_timed_out = False
+    if request_decision is None:
+        outcome = prompt_for_summary_version_review(
+            path, regenerate_fn=regenerate, **kwargs
+        )
+        if not outcome.reviewed:
+            raise NativePipelineIncompleteError("summary review incomplete")
+        reviewed = outcome.summary_path
+    else:
+        supersede_legacy_review_requests(session, f"review-v2-{review_key}-0")
+        with tempfile.TemporaryDirectory(prefix="scarecrow-review-") as directory:
+            task_root = Path(directory)
+            roster, notes = review_name_sources(session, transcript(task_root, path))
+            unified = review_summary_and_tasks(
+                path,
+                request_decision=decision,
+                regenerate_fn=regenerate,
+                task_root=task_root,
+                roster=roster,
+                notes=notes,
+                warn=warn,
+                **kwargs,
+            )
+        reviewed, rows = unified.summary_path, unified.tasks
+        substitutions = unified.substitutions
+        review_timed_out = unified.review_timed_out
+    current = select_path(store, recording_id, reviewed, revision)
     snapshot = store.snapshot_for_job(
         recording_id, store.load_document(recording_id).revision
     )
     parent_version = read_summary_version(session, current.parent.name)
     if snapshot.input_digest != parent_version.manifest["input_digest"]:
         raise NativePipelineIncompleteError("task review input is stale")
-    frozen_input = json.loads(_read_regular(current.parent / "input.json"))
     _, parent = freeze_parent(session, current)
     with tempfile.TemporaryDirectory(prefix="scarecrow-task-review-") as directory:
         draft_root = Path(directory)
         draft = draft_root / "summary.md"
         _write_exclusive(draft, parent_version.summary_bytes)
-        _write_exclusive(
-            draft_root / "transcript.jsonl",
-            b"".join(canonical(e) + b"\n" for e in frozen_input["events"]),
-        )
-        changed = (
-            review_tasks_with_decision(draft_root, draft, request_decision=decision)
-            if request_decision
-            else prompt_for_task_review(draft_root, draft)[1]
-        )
+        transcript(draft_root, current)
+        if rows is None:
+            changed = prompt_for_task_review(draft_root, draft)[1]
+        else:
+            write_reviewed_tasks(
+                draft_root,
+                draft,
+                [task_line(row) for row in rows],
+                [row["source"] for row in rows],
+                preserve_generated=review_timed_out,
+            )
+            changed = True
         if changed and _read_regular(draft) != parent_version.summary_bytes:
             child = publish_nonmodel_revision(
                 store,
@@ -445,12 +496,14 @@ def review_version(
             current = (
                 session / "summary_versions" / child.version.version_id / "summary.md"
             )
-        metadata = draft_root / "task_review.json"
-        if metadata.exists():
-            receipt = json.loads(_read_regular(metadata))
-            receipt.update(version_reference(session, current.parent.name))
-            receipt["input_digest"] = parent_version.manifest["input_digest"]
-            atomic_json(session / "task_review.json", receipt)
+        publish_task_review_receipt(
+            draft_root,
+            session,
+            current,
+            parent_version.manifest["input_digest"],
+            substitutions=substitutions,
+            review_timed_out=review_timed_out,
+        )
     return current
 
 
@@ -523,6 +576,7 @@ def run_post_session_pipeline(
     diarize_fn: Callable[[], tuple[bool, list[dict], float]] | None = None,
     speaker_review_hook: Callable[[list[dict]], None] | None = None,
     review_fn: Callable[[Path], Path | None] | None = None,
+    step_callback: ProcessingSteps | None = None,
 ) -> PostSessionResult:
     """Run the shared post-session sequence.
 
@@ -534,35 +588,63 @@ def run_post_session_pipeline(
     Every hook is optional except ``summarize_fn``; ``None`` means "this
     caller doesn't perform this step" (e.g. reprocess never compresses, and
     never runs speaker review — see fork (b) in the module docstring).
-    Hooks own their own error handling — this function does not catch
-    exceptions from any of them, so an uncaught hook exception propagates to
-    the caller exactly as the pre-refactor inline code did.
+    Hooks own their own error handling — an uncaught hook exception
+    propagates to the caller unchanged, exactly as the pre-refactor inline
+    code did.
+
+    ``step_callback`` is the run's ``ProcessingSteps`` tracker (wire shape in
+    :mod:`scarecrow.processing_steps`; ``None`` reports nothing).  Each step
+    reports ``running`` then ``done`` (compress, diarize, speaker_review,
+    generate, review); a step this call does not run is ``skipped``.  On the
+    way out, an escaping hook exception marks its step failed (or skipped for
+    an owner stop) and every unfinished step skipped.
 
     ``diarize_fn`` returns ``(diar_ran, diar_events, diar_elapsed)`` — each
     caller measures ``diar_elapsed`` itself (the two callers' original code
     started their timers at different points, so this preserves each
     caller's exact timing granularity rather than imposing one here).
     """
+    steps = step_callback if step_callback is not None else ProcessingSteps()
     if compress_fn is not None:
-        compress_fn()
+        with steps.step(Step.COMPRESS):
+            compress_fn()
+    else:
+        steps.skip(Step.COMPRESS, detail=NOT_NEEDED)
 
     if skip_summary:
         progress_callback("Summary skipped (quick quit).")
+        steps.skip(
+            Step.DIARIZE,
+            Step.SPEAKER_REVIEW,
+            Step.GENERATE,
+            Step.REVIEW,
+            detail=SUMMARY_SKIPPED,
+        )
         return PostSessionResult(skipped=True)
 
     diar_ran = False
     diar_elapsed = 0.0
     diar_events: list[dict] = []
     if diarize_fn is not None:
-        diar_ran, diar_events, diar_elapsed = diarize_fn()
+        with steps.step(Step.DIARIZE):
+            diar_ran, diar_events, diar_elapsed = diarize_fn()
+    else:
+        steps.skip(Step.DIARIZE, detail=NOT_NEEDED)
 
     if diar_ran and speaker_review_hook is not None:
-        speaker_review_hook(diar_events)
+        with steps.step(Step.SPEAKER_REVIEW):
+            speaker_review_hook(diar_events)
+    else:
+        steps.skip(Step.SPEAKER_REVIEW, detail=NOT_NEEDED)
 
     summ_t0 = time.monotonic()
-    result = summarize_fn()
+    with steps.step(Step.GENERATE):
+        result = summarize_fn()
     if result and review_fn is not None:
-        result = review_fn(result) or result
+        with steps.step(Step.REVIEW):
+            result = review_fn(result) or result
+    else:
+        steps.skip(Step.REVIEW, detail=NOT_NEEDED)
     summ_elapsed = time.monotonic() - summ_t0
 
     return PostSessionResult(

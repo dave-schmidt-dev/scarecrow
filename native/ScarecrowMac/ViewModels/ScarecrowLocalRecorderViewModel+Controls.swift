@@ -379,70 +379,22 @@ extension ScarecrowLocalRecorderViewModel {
     public func resolveDecision(accepted: Bool) {
         guard let request = pendingDecision else { return }
         let value = decisionText.trimmingCharacters(in: .whitespacesAndNewlines)
-        submitDecision(request, value: value, accepted: accepted, note: nil)
+        submitDecision(request, value: value, accepted: accepted)
     }
 
     public func acceptSpeakerSuggestion() {
         guard let request = pendingDecision,
               request.kind.caseInsensitiveCompare("speaker") == .orderedSame,
               let suggestion = request.suggestion else { return }
-        submitDecision(request, value: suggestion.name, accepted: true, note: nil)
+        submitDecision(request, value: suggestion.name, accepted: true)
     }
 
-    public func acceptSummary() {
-        guard let request = pendingDecision, request.kind.caseInsensitiveCompare("summary") == .orderedSame else { return }
-        let editedBody = decisionText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !editedBody.isEmpty else {
-            errorMessage = "The summary cannot be empty."
-            return
-        }
-        submitDecision(request, value: "accept", accepted: true, note: editedBody)
-    }
-
-    public func sendSummaryForRevision() {
-        guard let request = pendingDecision, request.kind.caseInsensitiveCompare("summary") == .orderedSame else { return }
-        let instructions = summaryRevisionInstructions.trimmingCharacters(
-            in: .whitespacesAndNewlines)
-        guard !instructions.isEmpty else {
-            errorMessage = "Enter revision instructions before sending."
-            return
-        }
-        submitDecision(
-            request,
-            value: "edit",
-            accepted: true,
-            note: instructions,
-            keepPendingForSummaryRevision: true)
-    }
-
-    public func applySummaryChanges() { sendSummaryForRevision() }
-
-    public func acceptTasks() {
-        guard let request = pendingDecision, request.kind.caseInsensitiveCompare("task") == .orderedSame else { return }
-        submitDecision(request, value: "accept", accepted: true, note: nil)
-    }
-
-    public func replaceTasks() {
-        guard let request = pendingDecision, request.kind.caseInsensitiveCompare("task") == .orderedSame else { return }
-        let replacement = decisionText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !replacement.isEmpty else {
-            errorMessage = "Enter corrections before applying them."
-            return
-        }
-        submitDecision(request, value: "replace", accepted: true, note: replacement)
-    }
-
-    private func submitDecision(
-        _ request: ScarecrowBridgeDecisionRequest,
-        value: String,
-        accepted: Bool,
-        note: String?,
-        keepPendingForSummaryRevision: Bool = false
-    ) {
+    /// Speaker and other one-shot decisions; the review page answers through `submitReview`.
+    private func submitDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool) {
         let requestID = request.id
         Task {
             do {
-                try await bridge.sendDecision(request, value: value, accepted: accepted, note: note)
+                try await bridge.sendDecision(request, value: value, accepted: accepted, note: nil)
                 errorMessage = nil
                 guard pendingDecision?.id == requestID else {
                     ScarecrowLog.shared.debug(
@@ -450,18 +402,9 @@ extension ScarecrowLocalRecorderViewModel {
                         "Discarding decision ack for a request no longer on screen")
                     return
                 }
-                if keepPendingForSummaryRevision {
-                    isAwaitingSummaryRevision = true
-                    summaryRevisionInstructions = ""
-                } else {
-                    pendingDecision = nil
-                    decisionText = ""
-                    summaryRevisionInstructions = ""
-                }
+                pendingDecision = nil
+                decisionText = ""
             } catch {
-                if pendingDecision?.id == requestID {
-                    isAwaitingSummaryRevision = false
-                }
                 record(error)
             }
         }

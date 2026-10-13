@@ -159,6 +159,11 @@ public extension ScarecrowBridgeServing {
         try await send(command: "speaker_recall", payload: [:])
     }
 
+    /// Answers the after-Stop review: the typed answer becomes the decision's JSON `value`.
+    func sendReviewDecision(_ request: ScarecrowBridgeDecisionRequest, answer: ScarecrowReviewAnswer) async throws {
+        try await sendDecision(request, value: answer.wireValue, accepted: true, note: nil)
+    }
+
     func subscribeDocumentEvents(_ handler: @escaping @Sendable (ScarecrowRecordingDocumentResponse) -> Void) -> ScarecrowBridgeCancellable {
         return ScarecrowBridgeAnyCancellable {}
     }
@@ -400,7 +405,9 @@ public enum ScarecrowBridgeFrameParser {
                 prompt: payload["prompt"] as? String ?? "Review this decision",
                 options: payload["options"] as? [String] ?? [],
                 summary: context?["summary"] as? String,
-                tasks: context?["tasks"] as? [String],
+                tasks: ScarecrowReviewTask.decodeList(context?["tasks"]),
+                substitutions: ScarecrowReviewSubstitution.decodeList(context?["substitutions"]),
+                notice: context?["notice"] as? String,
                 suggestion: suggestion,
                 prefill: prefill)
         } else {
@@ -433,6 +440,8 @@ public enum ScarecrowBridgeFrameParser {
             summarySkipped: summarySkipped,
             processingSkipped: processingSkipped,
             discarded: discarded,
+            recordingAddress: payload["recording_address"] as? String,
+            reviewTimedOut: payload["review_timed_out"] as? Bool,
             annotationSessionID: payload["session_id"] as? String,
             timestamp: date(object["timestamp"]),
             sessionStartedAt: date(payload["started_at"]),
@@ -441,7 +450,8 @@ public enum ScarecrowBridgeFrameParser {
             liveSummary: liveSummary,
             transcriptFormat: transcriptFormat,
             recoveryKind: recoveryKind,
-            recoveryCount: recoveryCount)
+            recoveryCount: recoveryCount,
+            processingStep: name == "processing_step" ? ScarecrowProcessingStep.decode(payload) : nil)
     }
 
     /// The typed warning codes in a reply payload that this client has copy for, sorted.

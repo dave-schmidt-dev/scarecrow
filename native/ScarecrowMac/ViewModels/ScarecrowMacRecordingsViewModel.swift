@@ -37,6 +37,21 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     private var metadataStore: ScarecrowMacRecordingMetadataStore
     private var refreshGeneration = 0
     private var metadataSaveSessionID: String?
+    /// A request to open one recording, matched by folder name against the catalog rows.
+    public struct OpenRequest: Equatable, Sendable {
+        /// The recording's folder name (`canonicalDirectoryName`), never a full path.
+        public let address: String
+        public let tab: String
+        public let reviewTimedOut: Bool
+        let token: Int
+    }
+    /// A request whose folder the catalog now lists; the library consumes it once.
+    @Published public private(set) var openRequest: OpenRequest?
+    /// Waiting for the first refresh started at or after `generation` to deliver rows.
+    private var pendingOpen: (request: OpenRequest, generation: Int)?
+    private var openToken = 0
+    /// Test seam: replaces the disk catalog read.
+    var loadRowsOverride: (@MainActor () async throws -> [ScarecrowMacRecordingRow])?
 
     public init(recordingsDirectory: URL, initialRows: [ScarecrowMacRecordingRow] = []) {
         let standardized = recordingsDirectory.standardizedFileURL
@@ -132,6 +147,7 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         searchTask?.cancel(); searchGeneration += 1
         query = ""; searchResults = []; searchError = nil; searchIncomplete = false; isSearching = false
         searchOperation = nil
+        cancelOpenRequest()
         rows = []
         let standardized = recordingsDirectory.standardizedFileURL
         self.recordingsDirectory = standardized
@@ -148,16 +164,66 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         let catalog = catalog
         Task {
             do {
-                let loadedRows = try await Task.detached { try catalog.load() }.value
+                let loadedRows: [ScarecrowMacRecordingRow]
+                if let loadRowsOverride {
+                    loadedRows = try await loadRowsOverride()
+                } else {
+                    loadedRows = try await Task.detached { try catalog.load() }.value
+                }
                 guard generation == refreshGeneration else { return }
                 rows = loadedRows
+                resolvePendingOpen(after: generation, loaded: true)
                 if !query.isEmpty { search(query) }
             } catch {
                 guard generation == refreshGeneration else { return }
                 errorMessage = "Recordings could not be refreshed."
+                resolvePendingOpen(after: generation, loaded: false)
             }
             if generation == refreshGeneration { isRefreshing = false }
         }
+    }
+
+    /// Opens a recording on `tab` once a refresh started now lists its folder.
+    ///
+    /// `address` may be a folder name or a full path; only the folder name is matched.
+    /// The request is decided by the first refresh that completes after it: a catalog
+    /// without that folder, or a failed read, drops it rather than leaving it to
+    /// hijack a later selection.
+    public func requestOpen(address: String, tab: String = "Summary", reviewTimedOut: Bool = false) {
+        cancelOpenRequest()
+        guard let folder = Self.folderName(address) else { refresh(); return }
+        openToken += 1
+        refresh()
+        pendingOpen = (OpenRequest(address: folder, tab: tab, reviewTimedOut: reviewTimedOut, token: openToken), refreshGeneration)
+    }
+
+    /// Drops any open request, waiting or matched.
+    public func cancelOpenRequest() {
+        pendingOpen = nil
+        openRequest = nil
+    }
+
+    /// Drops a request still waiting for its catalog; a matched one is left to its consumer.
+    public func cancelPendingOpen() { pendingOpen = nil }
+
+    /// Hands the matched request to its one consumer and clears it.
+    func consumeOpenRequest() -> OpenRequest? {
+        defer { openRequest = nil }
+        return openRequest
+    }
+
+    private func resolvePendingOpen(after generation: Int, loaded: Bool) {
+        guard let pending = pendingOpen, generation >= pending.generation else { return }
+        pendingOpen = nil
+        if loaded, rows.contains(where: { $0.canonicalDirectoryName == pending.request.address }) {
+            openRequest = pending.request
+        }
+    }
+
+    /// The last path component of a folder name or path, or nil when none remains.
+    static func folderName(_ address: String) -> String? {
+        let folder = (address.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).lastPathComponent
+        return folder.isEmpty || folder == "/" || folder == "." || folder == ".." ? nil : folder
     }
 
     /// Saves metadata and reports completion to the editor before it dismisses or clears its draft.

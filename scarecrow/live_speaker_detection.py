@@ -46,6 +46,8 @@ from scarecrow.live_speaker_provisional import (
 )
 from scarecrow.live_speaker_roster import current_members
 from scarecrow.live_speaker_roster_detection import (
+    ROSTER_CHANGE,
+    ROSTER_JOIN,
     RosterState,
     emit_roster_detect,
     hidden_entries,
@@ -111,9 +113,10 @@ class LiveSpeakerDetector:
     ``embedder_factory`` builds the backend on the worker thread;
     ``library_loader`` returns the owner speaker library or ``None``;
     ``cluster_threshold``/``change_threshold`` are the join and override
-    cosine bars; ``split_enabled`` toggles mid-line split ops;
-    ``on_snapshot``/``on_notice`` are the UI hooks; ``queue_size`` bounds the
-    hand-off queue and ``stop_timeout`` bounds :meth:`end`.
+    cosine bars of open-set detection (roster mode has its own, see
+    ``live_speaker_roster_detection``); ``split_enabled`` toggles mid-line
+    split ops; ``on_snapshot``/``on_notice`` are the UI hooks; ``queue_size``
+    bounds the hand-off queue and ``stop_timeout`` bounds :meth:`end`.
     """
 
     def __init__(
@@ -317,9 +320,7 @@ class LiveSpeakerDetector:
     def _emit_roster(self, state: _Session, entry_id, source, vector, short) -> bool:
         """Closed-set detect; False when the roster ended and open-set applies."""
         state.entry_sources[entry_id] = source
-        state.roster = state.roster or RosterState(
-            self._cluster_threshold, self._change_threshold
-        )
+        state.roster = state.roster or RosterState(ROSTER_JOIN, ROSTER_CHANGE)
         try:
             handled = emit_roster_detect(
                 state.roster,

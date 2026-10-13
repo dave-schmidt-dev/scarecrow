@@ -437,6 +437,8 @@ class Config:
             not in {"0", "false", "no", "off"}
         )
     )
+    # Open-set detection only; with Participants entered the roster bars apply
+    # (ROSTER_JOIN / ROSTER_CHANGE in live_speaker_roster_detection).
     LIVE_SPEAKER_CLUSTER_THRESHOLD: float = 0.55
     LIVE_SPEAKER_CHANGE_THRESHOLD: float = 0.70
     # Mid-line speaker splits (scarecrow/live_speaker_detection). Default on;

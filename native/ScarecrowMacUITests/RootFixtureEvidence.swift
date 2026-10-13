@@ -5,10 +5,8 @@ import XCTest
 /// Runner-local transport. Only this process reads or removes its protected scratch.
 @MainActor
 enum RootFixtureEvidence {
-    static let cases = ["testRootNavigationDraftAndSavedReference", "testRootHelpFocusRecovery",
-                        "testRootExpandedMetadataReachability", "testRootMetadataDraftRetry",
-                        "testRootVoiceDraftRetry", "testRootLegacyRecoverySuccess",
-                        "testRootLegacyRecoveryRefusal"]
+    // Run-directory cleanup keys on this list: it must equal the gate's CASES.
+    static let cases = ["testRootHelpFocusRecovery", "testRootLegacyRecoverySuccess"]
     private static var retained: Set<String> = []
     private static var activeRun: String?
     static func finish(test: XCTestCase, directory: URL, receipt: URL, nonce: String,

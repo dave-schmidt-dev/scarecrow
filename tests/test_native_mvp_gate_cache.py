@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._native_defaults_fake import fake_defaults_env, install_fake_defaults
+
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "scripts" / "native_mvp_gate.py"
 
@@ -51,6 +53,11 @@ entry = {
 }
 with open(os.environ["FAKE_XCODE_LOG"], "a", encoding="utf-8") as stream:
     stream.write(json.dumps(entry) + "\\n")
+if result and os.environ.get("FAKE_DEFAULTS_LOG"):
+    # One ordered log shared with the fake ``defaults``: a test can then prove
+    # which reads of the defaults domain happened before and after a test run.
+    with open(os.environ["FAKE_DEFAULTS_LOG"], "a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"event": "xcodebuild-test"}) + "\\n")
 if result:
     pathlib.Path(result).mkdir(parents=True)
     pathlib.Path(os.environ["FAKE_XCODE_RESULT_MARKER"]).write_text(
@@ -119,6 +126,8 @@ def _tree(root: Path) -> tuple[Path, Path, dict[str, str]]:
     temp_root.mkdir()
     gate = scripts / "native_mvp_gate.py"
     shutil.copy2(GATE, gate)
+    shutil.copy2(GATE.with_name("native_defaults_guard.py"), scripts)
+    install_fake_defaults(fake_bin)
     fake = fake_bin / "xcodebuild"
     fake.write_text(
         "#!" + sys.executable + "\n" + FAKE_XCODEBUILD.partition("\n")[2],
@@ -150,6 +159,7 @@ def _tree(root: Path) -> tuple[Path, Path, dict[str, str]]:
             "FAKE_XCODE_ACTIVE": str(root / "xcode-test-active"),
             "FAKE_XCODE_OVERLAP": str(root / "xcode-test-overlap"),
             "FAKE_XCODE_RELEASE": str(root / "release-xcode-tests"),
+            **fake_defaults_env(root),
         }
     )
     return gate, log, env

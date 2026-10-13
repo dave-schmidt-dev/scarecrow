@@ -18,6 +18,7 @@ from scarecrow.task_review import (
     review_tasks_with_decision,
     rewrite_summary_action_items,
     save_task_review,
+    write_reviewed_tasks,
 )
 
 
@@ -214,113 +215,74 @@ def _draft_summary(tmp_path: Path) -> Path:
     return summary
 
 
-def test_typed_task_review_replace_note_is_applied_by_refiner(
-    tmp_path: Path,
+def _forbid_refine(monkeypatch) -> None:
+    def refine(*_args, **_kwargs):
+        raise AssertionError("the decision path must not call the task refiner")
+
+    monkeypatch.setattr("scarecrow.task_review._refine_tasks_with_feedback", refine)
+
+
+@pytest.mark.parametrize("note", ["1 should go to Dave\ndrop 2", "  \n "])
+def test_typed_task_review_replace_note_keeps_candidates_without_a_model(
+    tmp_path: Path, monkeypatch, note: str
 ) -> None:
-    """The replace note is free-form corrections for the LLM, not the new list."""
-    summary = _draft_summary(tmp_path)
-    calls: list[tuple[list[str], list[str]]] = []
-
-    def fake_refine(tasks, feedback_lines, *, print_fn):
-        calls.append(([t["text"] for t in tasks], list(feedback_lines)))
-        return [
-            {"text": "Send recap to Dave", "normalized": "x", "sources": ["reviewed"]}
-        ]
-
-    assert review_tasks_with_decision(
-        tmp_path,
-        summary,
-        request_decision=_replace_decision("1 should go to Dave\ndrop 2"),
-        refine=fake_refine,
-    )
-    assert calls == [
-        (["Send recap", "Review contract"], ["1 should go to Dave", "drop 2"])
-    ]
-    assert load_reviewed_tasks(tmp_path) == ["Send recap to Dave"]
-    content = summary.read_text(encoding="utf-8")
-    assert "- [ ] Send recap to Dave" in content
-    assert "drop 2" not in content
-    assert "Review contract" not in content
-
-
-def test_typed_task_review_replace_can_remove_every_task(tmp_path: Path) -> None:
+    """A free-text replace note needs a model; the decision path never runs one."""
+    _forbid_refine(monkeypatch)
     summary = _draft_summary(tmp_path)
     warnings: list[str] = []
 
     assert review_tasks_with_decision(
         tmp_path,
         summary,
-        request_decision=_replace_decision("No tasks needed"),
-        refine=lambda *_args, **_kwargs: [],
-        warn=warnings.append,
-    )
-    assert load_reviewed_tasks(tmp_path) == []
-    assert warnings == ["Task corrections removed all 2 task(s)."]
-
-
-def test_typed_task_review_replace_failure_keeps_candidates_and_warns(
-    tmp_path: Path,
-) -> None:
-    summary = _draft_summary(tmp_path)
-    warnings: list[str] = []
-
-    def failing_refine(*_args, **_kwargs):
-        raise RuntimeError("no model available")
-
-    assert review_tasks_with_decision(
-        tmp_path,
-        summary,
-        request_decision=_replace_decision("drop everything"),
-        refine=failing_refine,
+        request_decision=_replace_decision(note),
         warn=warnings.append,
     )
     assert load_reviewed_tasks(tmp_path) == ["Send recap", "Review contract"]
-    assert len(warnings) == 1
-    assert "kept the original 2 task(s)" in warnings[0]
-    assert "drop everything" not in summary.read_text(encoding="utf-8")
+    assert warnings == [
+        "Task corrections were not applied; kept the original 2 task(s)."
+    ]
+    assert "Dave" not in summary.read_text(encoding="utf-8")
 
 
-def test_typed_task_review_replace_without_model_keeps_candidates(
+@pytest.mark.parametrize(
+    ("tasks", "expected"), [(["Send recap to Dave"], ["Send recap to Dave"]), ([], [])]
+)
+def test_typed_task_review_explicit_tasks_replace_candidates(
+    tmp_path: Path, monkeypatch, tasks: list[str], expected: list[str]
+) -> None:
+    _forbid_refine(monkeypatch)
+    summary = _draft_summary(tmp_path)
+
+    def answer(_kind, _prompt, **_kwargs):
+        return DecisionResult("task-review", DecisionKind.TASK, {"tasks": tasks})
+
+    assert review_tasks_with_decision(tmp_path, summary, request_decision=answer)
+    assert load_reviewed_tasks(tmp_path) == expected
+    assert "Review contract" not in summary.read_text(encoding="utf-8")
+
+
+def test_native_post_session_edit_round_makes_zero_refine_calls(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """With the real refiner and no loadable backend, nothing is dropped."""
-    summary = _draft_summary(tmp_path)
+    """The one-decision review corrects tasks through the summary regenerate."""
+    from tests.test_summary_review import Answers, native, receipt_texts, run_review
 
-    def no_backend(*_args, **_kwargs):
-        raise RuntimeError("model unavailable")
-
-    monkeypatch.setattr("scarecrow.summarizer._create_backend", no_backend)
-    warnings: list[str] = []
-    assert review_tasks_with_decision(
-        tmp_path,
-        summary,
-        request_decision=_replace_decision("rename 1"),
-        warn=warnings.append,
+    calls: list[object] = []
+    monkeypatch.setattr(
+        "scarecrow.task_review._refine_tasks_with_feedback",
+        lambda *args, **kwargs: calls.append(args) or [],
     )
-    assert load_reviewed_tasks(tmp_path) == ["Send recap", "Review contract"]
-    assert warnings
-
-
-def test_typed_task_review_replace_requires_text(tmp_path: Path) -> None:
-    summary = _draft_summary(tmp_path)
-    with pytest.raises(NativePipelineIncompleteError, match="requires text"):
-        review_tasks_with_decision(
-            tmp_path, summary, request_decision=_replace_decision("  \n ")
-        )
-
-
-def test_typed_task_review_replace_removing_all_tasks_warns(tmp_path: Path) -> None:
-    summary = _draft_summary(tmp_path)
-    warnings: list[str] = []
-    assert review_tasks_with_decision(
-        tmp_path,
-        summary,
-        request_decision=_replace_decision("drop all"),
-        refine=lambda *_a, **_k: [],
-        warn=warnings.append,
+    revised = "## Summary\n\nRevised.\n\n## Action Items\n- [ ] send the new deck"
+    case = native(tmp_path, revised)
+    answers = Answers(
+        {"action": "edit", "feedback": "synthetic task correction"},
+        {"action": "accept"},
     )
-    assert load_reviewed_tasks(tmp_path) == []
-    assert warnings and "removed all 2 task(s)" in warnings[0]
+
+    run_review(case, answers)
+    assert calls == []
+    assert len(case.owner.llm.calls) == 2
+    assert receipt_texts(case) == ["synthetic task", "send the new deck"]
 
 
 def test_refine_tasks_rejects_output_without_task_lines(monkeypatch) -> None:
@@ -475,3 +437,32 @@ def test_refine_tasks_with_feedback_injects_permanent_context(
         in captured_system_prompts[0]
     )
     assert any(item["text"] == "Send recap to Dave" for item in result)
+
+
+@pytest.mark.parametrize(
+    "generated", [[], ["Send the generated recap", "(Jonathan) Check the deck"]]
+)
+def test_expiry_receipts_only_generated_items_without_rewriting(
+    tmp_path, monkeypatch, generated
+):
+    summary = tmp_path / "summary.md"
+    original = "## Summary\nSynthetic body.\n\n## Action Items\n" + "".join(
+        f"- [ ] {text}\n" for text in generated
+    )
+    summary.write_text(original)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("expiry must never rewrite the summary")
+
+    monkeypatch.setattr("scarecrow.task_review.rewrite_summary_action_items", forbidden)
+    write_reviewed_tasks(
+        tmp_path,
+        summary,
+        ["Unaccepted row"],
+        ["explicit", "reviewed"],
+        preserve_generated=True,
+    )
+    assert summary.read_text() == original
+    receipt = json.loads((tmp_path / "task_review.json").read_text())
+    assert [row["text"] for row in receipt["tasks"]] == generated
+    assert all(row["sources"] == ["generated"] for row in receipt["tasks"])
