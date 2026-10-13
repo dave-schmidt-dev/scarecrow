@@ -5,6 +5,7 @@
 import copy
 import hashlib
 import importlib.util
+import re
 import subprocess
 import uuid
 from pathlib import Path
@@ -337,6 +338,28 @@ def test_host_cleanup_preserves_unvalidated_remaining_leaves(tmp_path, monkeypat
     with pytest.raises(SystemExit, match="unvalidated remaining"):
         gate.cleanup_owned_fixture(record, tmp_path / "fixture.app", case_root=tmp_path)
     assert link.is_symlink()
+
+
+def test_ui_case_lists_agree_across_swift_and_the_gate():
+    """The gate's CASES and its two Swift copies are synced by hand; pin them."""
+    from scripts import native_mac_ui_gate as gate
+
+    ui_tests = ROOT / "native/ScarecrowMacUITests"
+    root_flow = (ui_tests / "ScarecrowMacRootFlowUITests.swift").read_text()
+    copies = {
+        "RootFixtureEvidence.cases": (
+            (ui_tests / "RootFixtureEvidence.swift").read_text(),
+            r"static let cases = \[([^\]]*)\]",
+        ),
+        "writeReceipt cases": (
+            root_flow.split("func writeReceipt(", 1)[1],
+            r"let cases = \[([^\]]*)\]",
+        ),
+    }
+    for label, (source, pattern) in copies.items():
+        found = re.search(pattern, source)
+        assert found, f"{label}: no case list found"
+        assert sorted(re.findall(r'"(\w+)"', found[1])) == sorted(gate.CASES), label
 
 
 @pytest.mark.parametrize("case", ["testRootLegacyRecoverySuccess"])

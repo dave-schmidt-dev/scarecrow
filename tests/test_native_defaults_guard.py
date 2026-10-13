@@ -21,6 +21,7 @@ from scripts import clean_leaked_test_defaults as clean
 from scripts import native_defaults_guard as guard
 from tests._native_defaults_fake import (
     DOMAIN,
+    call_sequence,
     defaults_calls,
     fake_defaults_env,
     install_fake_defaults,
@@ -134,6 +135,8 @@ def test_mac_lane_fails_on_a_rising_count_and_passes_when_unchanged(
         assert "delta=1 (2 -> 3)" in result.stderr
     exports = [argv for argv in _argv(tmp_path / "lane") if argv[0] == "export"]
     assert exports == [["export", DOMAIN, "-"]] * 2
+    # The before-count precedes the Xcode test run and the after-count follows it.
+    assert call_sequence(tmp_path / "lane") == ["export", "xcodebuild-test", "export"]
 
 
 @pytest.mark.parametrize("mode", ["shared", "ios"])
@@ -225,24 +228,63 @@ def test_cleanup_runs_as_a_plain_script(fake) -> None:
     assert result.stdout.startswith("2 leaked test keys")
 
 
+STANDARD_DEFAULTS = re.compile(r"\bdefaults\s*:\s*(?:UserDefaults\s*)?\.\s*standard\b")
+
+
+def unisolated_keychains(source: str) -> list[str]:
+    """Return each ``ScarecrowNearbyKeychain(...)`` call that can reach the app domain.
+
+    A call leaks an install-generation key when it omits ``defaults:`` or passes
+    the standard defaults (``.standard`` / ``UserDefaults.standard``).
+    """
+    calls = []
+    for match in re.finditer(r"ScarecrowNearbyKeychain\(", source):
+        depth, end = 0, match.end() - 1
+        while end < len(source):
+            depth += {"(": 1, ")": -1}.get(source[end], 0)
+            if depth == 0:
+                break
+            end += 1
+        call = source[match.start() : end + 1]
+        if "defaults:" not in call or STANDARD_DEFAULTS.search(call):
+            calls.append(call)
+    return calls
+
+
 def test_native_tests_isolate_their_defaults() -> None:
     """Static guard for the leaks the Mac host cannot show without a lane run."""
-    keychain_call = re.compile(r"ScarecrowNearbyKeychain\(")
     for path in sorted((ROOT / "native").glob("*Tests/*.swift")):
         source = path.read_text(encoding="utf-8")
-        for match in keychain_call.finditer(source):
-            depth, end = 0, match.end() - 1
-            while True:
-                depth += {"(": 1, ")": -1}.get(source[end], 0)
-                if depth == 0:
-                    break
-                end += 1
-            assert "defaults:" in source[match.start() : end], (
-                f"{path.name}: a ScarecrowNearbyKeychain on the standard defaults "
-                f"leaks an install-generation key: {source[match.start() : end][:90]!r}"
-            )
+        assert not (leaks := unisolated_keychains(source)), (
+            f"{path.name}: a ScarecrowNearbyKeychain on the standard defaults "
+            f"leaks an install-generation key: {leaks[0][:90]!r}"
+        )
         suites = source.count("UserDefaults(suiteName:")
         removals = source.count("removePersistentDomain(")
         assert removals >= suites, (
             f"{path.name}: {suites} suites but {removals} removals"
         )
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'ScarecrowNearbyKeychain(service: "s")',
+        'ScarecrowNearbyKeychain(service: "s", defaults: .standard)',
+        'ScarecrowNearbyKeychain(service: "s", defaults: UserDefaults.standard)',
+        'ScarecrowNearbyKeychain(service: "s", defaults:\n UserDefaults . standard)',
+    ],
+    ids=["no defaults", ".standard", "UserDefaults.standard", "spaced standard"],
+)
+def test_isolation_check_rejects_unisolated_keychains(call: str) -> None:
+    assert unisolated_keychains(f"let k = {call}\n") == [call]
+
+
+def test_isolation_check_accepts_suite_backed_keychains() -> None:
+    source = (
+        'let a = ScarecrowNearbyKeychain(service: "\\(UUID().uuidString)",'
+        " defaults: defaults)\n"
+        "let b = ScarecrowNearbyKeychain(service: name, defaults: suiteDefaults,"
+        " useVolatileStore: true)\n"
+    )
+    assert unisolated_keychains(source) == []

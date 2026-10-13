@@ -207,6 +207,36 @@ def test_suite_job_scratch_is_inside_its_run_directory(tmp_path: Path) -> None:
     assert not scratch.parent.exists(), "runner left its per-run directory"
 
 
+@pytest.mark.parametrize("host_tests", [True, False])
+def test_summary_gguf_env_reaches_jobs_only_for_host_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_tests: bool
+) -> None:
+    """``env -i`` must not hide a GGUF configured by environment from host tests."""
+    monkeypatch.delenv("SCARECROW_HOST_TESTS", raising=False)
+    root = _suite_fixture(
+        tmp_path,
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "names = ('SCARECROW_HOST_TESTS', 'SCARECROW_LIVE_SUMMARY_GGUF',\n"
+        "         'LOCAL_MODELS_DIR', 'SCARECROW_SUMMARIZER_GGUF_STD_FILENAME')\n"
+        "seen = {name: os.environ.get(name) for name in names}\n"
+        "(Path(os.environ['TMPDIR']) / 'seen.json').write_text(json.dumps(seen))\n",
+    )
+    forwarded = {
+        "SCARECROW_LIVE_SUMMARY_GGUF": "/synthetic/live.gguf",
+        "LOCAL_MODELS_DIR": "/synthetic/models",
+        "SCARECROW_SUMMARIZER_GGUF_STD_FILENAME": "synthetic.gguf",
+    }
+    caller_env = {**forwarded, **({"SCARECROW_HOST_TESTS": "1"} if host_tests else {})}
+    result = _run_suite_fixture(root, None, **caller_env)
+    assert result.returncode == 0, result.stderr
+    seen = json.loads((root / "seen.json").read_text(encoding="utf-8"))
+    if host_tests:
+        assert seen == {**forwarded, "SCARECROW_HOST_TESTS": "1"}
+    else:
+        assert set(seen.values()) == {None}
+
+
 def test_killed_job_leaves_no_pipeline_scratch_outside_its_run_directory(
     tmp_path: Path,
 ) -> None:
@@ -494,6 +524,7 @@ def test_publication_hook_first_push_propagates_injected_swift_gate_failure(
         ("native/ScarecrowiOS/View.swift", ["native:ios"]),
         ("native/ScarecrowMac/View.swift", ["native:mac"]),
         ("native/ScarecrowMac-Info.plist", ["native:mac"]),
+        ("scripts/native_defaults_guard.py", ["native:mac"]),
         ("companion/Info.plist", ["native:companion"]),
         (
             "native/ScarecrowMVP.xcodeproj/project.pbxproj",

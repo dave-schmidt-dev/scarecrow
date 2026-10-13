@@ -531,6 +531,11 @@ through `scripts/run_test_suite.sh` with a JUnit report (`SCARECROW_PYTEST_REPOR
 records the version only when every host-only test passed and none was skipped. Any
 other outcome exits non-zero and leaves the record unchanged.
 
+With `SCARECROW_HOST_TESTS` set, the runner forwards `SCARECROW_LIVE_SUMMARY_GGUF`,
+`LOCAL_MODELS_DIR` and `SCARECROW_SUMMARIZER_GGUF_STD_FILENAME` through its `env -i`
+boundary, so a GGUF configured by environment can be attested; without it they stay
+stripped.
+
 ### Native Swift MVP foundation
 
 The unsigned native foundation lives under `native/ScarecrowMVP.xcodeproj`.

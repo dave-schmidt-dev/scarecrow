@@ -53,6 +53,11 @@ entry = {
 }
 with open(os.environ["FAKE_XCODE_LOG"], "a", encoding="utf-8") as stream:
     stream.write(json.dumps(entry) + "\\n")
+if result and os.environ.get("FAKE_DEFAULTS_LOG"):
+    # One ordered log shared with the fake ``defaults``: a test can then prove
+    # which reads of the defaults domain happened before and after a test run.
+    with open(os.environ["FAKE_DEFAULTS_LOG"], "a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"event": "xcodebuild-test"}) + "\\n")
 if result:
     pathlib.Path(result).mkdir(parents=True)
     pathlib.Path(os.environ["FAKE_XCODE_RESULT_MARKER"]).write_text(

@@ -9,6 +9,8 @@ The fake models one domain, ``com.zerodelta.scarecrow.mac``:
   changes the domain while it runs.
 * ``FAKE_DEFAULTS_LOG``: every call is appended as one JSON line, with whether
   a ``defaults-backup-*.plist`` already existed in ``FAKE_DEFAULTS_BACKUP_DIR``.
+  A fake ``xcodebuild`` test run may append ``{"event": "xcodebuild-test"}`` to
+  the same file so ``call_sequence`` shows their relative order.
 * ``FAKE_DEFAULTS_EXPORT_MODE``: ``fail`` exits 1, ``garbage`` prints a non-plist.
 * ``FAKE_DEFAULTS_DELETE_FAIL``: a key whose ``delete`` exits 1.
 """
@@ -18,6 +20,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 DOMAIN = "com.zerodelta.scarecrow.mac"
 
@@ -106,9 +109,21 @@ def fake_defaults_env(
     }
 
 
-def defaults_calls(root: Path) -> list[dict[str, object]]:
-    """Return the logged fake-defaults calls in order."""
+def _log_entries(root: Path) -> list[dict[str, Any]]:
     log = root / "defaults-log.jsonl"
     if not log.exists():
         return []
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+def defaults_calls(root: Path) -> list[dict[str, object]]:
+    """Return the logged fake-defaults calls in order."""
+    return [entry for entry in _log_entries(root) if "argv" in entry]
+
+
+def call_sequence(root: Path) -> list[str]:
+    """Return every logged event in order: a defaults verb or ``xcodebuild-test``."""
+    return [
+        entry["event"] if "event" in entry else entry["argv"][0]
+        for entry in _log_entries(root)
+    ]

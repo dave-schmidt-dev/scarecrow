@@ -11,11 +11,12 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 MAC_ROOT = ROOT / "native" / "ScarecrowMac"
 SPACING = re.compile(
-    r"\bspacing\s*:\s*([+-]?\s*(?:"
+    r"\b(?:spacing|horizontalSpacing|verticalSpacing)\s*:\s*([+-]?\s*(?:"
     r"0[xX][0-9a-fA-F_]+(?:\.[0-9a-fA-F_]+)?(?:[pP][+-]?[0-9_]+)?"
     r"|0[bB][01_]+|0[oO][0-7_]+"
     r"|[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?))\b"
 )
+PROMINENT = re.compile(r"\.\s*borderedProminent\b|\bBorderedProminentButtonStyle\b")
 STRING_START = re.compile(r'(#*)("""|")')
 
 
@@ -79,7 +80,7 @@ def design_violations(root: Path) -> list[str]:
     violations = []
     for path in files:
         code = swift_code(path.read_text(encoding="utf-8"))
-        matches = list(re.finditer(r"\.\s*borderedProminent\b", code))
+        matches = list(PROMINENT.finditer(code))
         matches.extend(
             match for match in SPACING.finditer(code) if nonzero_literal(match[1])
         )
@@ -103,6 +104,10 @@ def test_mac_sources_use_design_tokens() -> None:
         "VStack(spacing: 0b110) {}",
         "VStack(spacing: 0o6) {}",
         'Button("Save") {}.buttonStyle(.borderedProminent)',
+        'Button("Save") {}.buttonStyle(BorderedProminentButtonStyle())',
+        "Grid(horizontalSpacing: 8) {}",
+        "Grid(verticalSpacing:\n -2.5) {}",
+        "Grid(horizontalSpacing: 0x6) {}",
     ],
 )
 def test_scan_rejects_drift_in_new_nested_views(tmp_path: Path, code: str) -> None:
@@ -126,6 +131,8 @@ def test_scan_allows_tokens_zero_and_ignores_comments(tmp_path: Path) -> None:
     HStack(spacing: -0e2) {}
     HStack(spacing: 0x0) {}
     HStack(spacing: ScarecrowDesign.Spacing.s) {}
+    Grid(horizontalSpacing: 0, verticalSpacing: 0.0) {}
+    Grid(horizontalSpacing: ScarecrowDesign.Spacing.s) {}
     '''
     (tmp_path / "View.swift").write_text(source, encoding="utf-8")
     assert design_violations(tmp_path) == []
@@ -140,6 +147,16 @@ def test_scan_reports_code_after_nested_comments_and_strings(tmp_path: Path) -> 
     assert design_violations(tmp_path) == [
         "View.swift:3: spacing: 6",
         "View.swift:3: .borderedProminent",
+    ]
+
+
+def test_scan_reports_each_grid_spacing_axis(tmp_path: Path) -> None:
+    (tmp_path / "View.swift").write_text(
+        "Grid(horizontalSpacing: 8, verticalSpacing: 6) {}\n", encoding="utf-8"
+    )
+    assert design_violations(tmp_path) == [
+        "View.swift:1: horizontalSpacing: 8",
+        "View.swift:1: verticalSpacing: 6",
     ]
 
 

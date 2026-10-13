@@ -116,6 +116,15 @@ run_pytest() {
   )
   if [ -n "${SCARECROW_HOST_TESTS:-}" ]; then
     runtime_env+=("SCARECROW_HOST_TESTS=$SCARECROW_HOST_TESTS")
+    # Host-only tests find the summary GGUF through these; env -i would
+    # otherwise hide a GGUF that is configured by environment.
+    local name
+    for name in SCARECROW_LIVE_SUMMARY_GGUF LOCAL_MODELS_DIR \
+      SCARECROW_SUMMARIZER_GGUF_STD_FILENAME; do
+      if [ -n "${!name:-}" ]; then
+        runtime_env+=("$name=${!name}")
+      fi
+    done
   fi
   if [ -n "${SCARECROW_PYTEST_REPORT:-}" ]; then
     # Passing files print only PASS and their logs are removed with the run

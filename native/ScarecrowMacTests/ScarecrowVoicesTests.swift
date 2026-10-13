@@ -207,6 +207,7 @@ final class ScarecrowVoicesTests: XCTestCase {
         let saved = await model.rename(label: "S1", to: model.nameDraft(for: "S1", savedName: "Ada"))
         XCTAssertTrue(saved)
         XCTAssertNil(model.nameDrafts["S1"])
+        XCTAssertNil(model.notice)
         XCTAssertEqual(bridge.names["S1"], "Ada revised")
     }
 
