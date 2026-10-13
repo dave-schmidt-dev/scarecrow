@@ -52,6 +52,37 @@ def test_leading_marker_renders_name_separator_without_repeated_speaker(item):
     ]
 
 
+@pytest.mark.parametrize("lead", ["[S:a] ", "[S:a]: "])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "The speaker of the House objected",
+        "This speaker of the House objected",
+        "the SPEAKER OF the House objected",
+        "The speaker who chaired objected",
+        "This speaker that chaired objected",
+        "The speaker whose gavel fell objected",
+        "The speaker\tof the House objected",
+    ],
+)
+def test_speaker_heading_a_longer_noun_phrase_is_kept_after_a_marker(lead, body):
+    names = {"a": "Avery"}
+    payload = {
+        "overview_add": "",
+        "key_points": [lead + body],
+        "decisions": [],
+        "action_items": [],
+        "open_questions": [],
+    }
+    parsed = parse_output(
+        json.dumps(payload), speaker_ids=set(names), speaker_names=names
+    )
+    assert parsed is not None
+    assert parsed["key_points"] == [f"[S:a]: {body}"]
+    rendered = _substitute_names(parsed, names, lambda identity: identity)
+    assert rendered["key_points"] == [f"Avery: {body}"]
+
+
 @pytest.mark.parametrize("prompt", [PASS_A_SYSTEM, PASS_B_SYSTEM])
 def test_pass_prompts_forbid_repeating_the_speaker_after_a_marker(prompt):
     assert (

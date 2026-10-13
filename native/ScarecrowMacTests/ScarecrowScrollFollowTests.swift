@@ -181,6 +181,9 @@ final class ScarecrowScrollFollowTests: XCTestCase {
         await settle(host)
         XCTAssertFalse(model.isFollowingTranscript)
         let origin = clip.bounds.origin.y
+        // The reading position is restored only once the owner's input window has closed;
+        // inside it, a restore would fight the gesture. Edits arrive from a later owner action.
+        try await Task.sleep(for: .milliseconds(300))
         // Edit rows the scrolled viewport actually renders; lazy rows off screen have no text.
         let shown = renderedText(host)
         let visible = shown.compactMap { text -> Int? in
@@ -230,6 +233,10 @@ final class ScarecrowScrollFollowTests: XCTestCase {
         held = held.updating(extended, session: "one", following: false)
         XCTAssertEqual(Array(held.items.prefix(original.count)), original,
                        "Even tail appends must not extend or regroup a held block")
+        XCTAssertEqual(held.items.map(\.id), original.map(\.id) + extended.suffix(2).map(\.id),
+                       "The held timeline is the original blocks plus the two tail blocks, none dropped")
+        XCTAssertEqual(turnIDs(held.items), (0..<22).map { "row-\($0)" },
+                       "Every original row and both tail rows (20, 21) stay rendered while held")
         let beforeLate = held.items
         let late = ScarecrowLiveEntry(entryID: "late", entryType: "transcript", source: "sys",
                                      elapsed: 16.5, text: "Late synthetic row")
@@ -282,6 +289,13 @@ final class ScarecrowScrollFollowTests: XCTestCase {
         held = held.updating(timeline([first]), session: "two", following: false)
         XCTAssertEqual(held.items.map(\.id), ["parent"])
         XCTAssertEqual(held.queuedCount, 0, "A recording change clears held rows and pending arrivals")
+    }
+
+    private func turnIDs(_ items: [ScarecrowMacContentView.CaptureTimelineItem]) -> [String] {
+        items.flatMap { item -> [String] in
+            if case .block(let block) = item { return block.turns.map(\.id) }
+            return [item.id]
+        }
     }
 
     private func syntheticRows(_ count: Int, start: Int = 0) -> [ScarecrowLiveEntry] {

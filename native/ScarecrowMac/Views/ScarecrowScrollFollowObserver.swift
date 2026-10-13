@@ -57,7 +57,9 @@ struct ScarecrowScrollFollowObserver: NSViewRepresentable {
         var onViewportScroll: ((Bool, Bool) -> Void)?
         var preservePosition = false
         private var readingOrigin: NSPoint?
-        private var restoringPosition = false
+        /// Where this anchor's own restore left the clip. A bounds notification at exactly this
+        /// origin is the restore, however late it is delivered, and never owner input.
+        private var restoredOrigin: NSPoint?
         private var inputDocumentRect: NSRect?
         private var inputViewportSize: NSSize?
         private var observations = Observations()
@@ -91,6 +93,7 @@ struct ScarecrowScrollFollowObserver: NSViewRepresentable {
                         self.inputGeneration += 1
                         self.inputIsActive = false
                         self.liveScrolling = false
+                        self.restoredOrigin = nil
                         self.onProgrammaticScroll?()
                     }
                 })
@@ -115,13 +118,10 @@ struct ScarecrowScrollFollowObserver: NSViewRepresentable {
                     let sourceID = (note.object as? NSClipView).map(ObjectIdentifier.init)
                     MainActor.assumeIsolated {
                         guard let self, let clip = self.enclosingScrollView?.contentView,
-                              sourceID == ObjectIdentifier(clip), !self.restoringPosition,
-                              self.inputIsActive || self.liveScrolling else { return }
-                        // A simultaneous append/edit can resize the document during the
-                        // input grace period. Its layout notification is not owner input.
-                        guard clip.documentRect == self.inputDocumentRect,
-                              clip.bounds.size == self.inputViewportSize else { return }
-                        self.readingOrigin = clip.bounds.origin
+                              sourceID == ObjectIdentifier(clip),
+                              self.inputIsActive || self.liveScrolling,
+                              self.isOwnerMove(clip) else { return }
+                        self.captureReadingPosition()
                         self.reportScroll(true)
                     }
                 })
@@ -129,9 +129,24 @@ struct ScarecrowScrollFollowObserver: NSViewRepresentable {
         }
         private func captureReadingPosition() {
             guard let clip = enclosingScrollView?.contentView else { return }
+            if restoredOrigin != clip.bounds.origin { restoredOrigin = nil }
             readingOrigin = clip.bounds.origin
             inputDocumentRect = clip.documentRect
             inputViewportSize = clip.bounds.size
+        }
+        /// Whether a clip bounds change seen while the owner is scrolling is the owner's move.
+        /// This anchor's own restore and a pure resize (document or viewport changed, origin did
+        /// not) are layout. An append can resize the document mid-gesture, so a move off the
+        /// bottom still counts as input then; ignoring it would never pause follow.
+        private func isOwnerMove(_ clip: NSClipView) -> Bool {
+            let origin = clip.bounds.origin
+            if let restored = restoredOrigin {
+                if origin == restored { return false }
+                restoredOrigin = nil
+            }
+            if clip.documentRect == inputDocumentRect, clip.bounds.size == inputViewportSize { return true }
+            guard origin != readingOrigin, let scroll = enclosingScrollView else { return false }
+            return !ScarecrowScrollFollowObserver.isAtBottom(scroll)
         }
         private func reportScroll(_ scrolling: Bool) {
             onScroll?(scrolling)
@@ -140,18 +155,22 @@ struct ScarecrowScrollFollowObserver: NSViewRepresentable {
             }
         }
         /// Restore the numeric anchor after SwiftUI changes heights above the reader.
-        /// This never scrolls following panes, and owner input supersedes a pending restore.
+        /// This never scrolls following panes. Owner input supersedes a pending restore, and
+        /// live-scroll ticks move the reading position without bumping `inputGeneration`, so the
+        /// restore re-checks the input state and targets the position as it is when it runs.
         func restoreReadingPositionAfterLayout() {
-            guard preservePosition, let origin = readingOrigin else { return }
+            guard preservePosition, readingOrigin != nil else { return }
             let generation = inputGeneration
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.preservePosition, self.inputGeneration == generation,
-                      let scroll = self.enclosingScrollView else { return }
-                self.restoringPosition = true
-                defer { self.restoringPosition = false }
+                      !self.inputIsActive, !self.liveScrolling,
+                      let origin = self.readingOrigin, let scroll = self.enclosingScrollView else { return }
+                let clip = scroll.contentView
                 scroll.documentView?.layoutSubtreeIfNeeded()
-                scroll.contentView.scroll(to: origin)
-                scroll.reflectScrolledClipView(scroll.contentView)
+                let before = clip.bounds.origin
+                clip.scroll(to: origin)
+                scroll.reflectScrolledClipView(clip)
+                if clip.bounds.origin != before { self.restoredOrigin = clip.bounds.origin }
             }
         }
         func acceptsInput(wheel: Bool, keyCode: UInt16, location: CGPoint, windowNumber: Int) -> Bool {
