@@ -1,0 +1,455 @@
+import AppKit
+import SwiftUI
+import XCTest
+@_spi(Testing) import ScarecrowShared
+@testable import ScarecrowMac
+
+/// Never answers a capture command; answers each recording document read for the asked folder.
+@MainActor
+private final class LandingBridge: ScarecrowBridgeServing {
+    var onEvent: ((ScarecrowBridgeEvent) -> Void)?
+    var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
+    private(set) var documentReads: [String] = []
+    private var sequence = 0
+    func connect() async {}
+    func disconnect() {}
+    func reconfigure(recordingsDirectory: URL) async {}
+    func send(command: String, payload: [String: String]) async throws {}
+    func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String,
+                      accepted: Bool, note: String?) async throws {}
+
+    func sendDocumentCommand(name: String, payload: [String: Any],
+                             requestID: String) async throws -> ScarecrowRecordingDocumentResponse {
+        guard name == "recording_document", let address = payload["session_id"] as? String else {
+            throw ScarecrowBridgeClientError.unsupportedDocuments
+        }
+        documentReads.append(address)
+        return .init(requestID: requestID, command: name, ok: true, state: "stopped", payload: [
+            "session_id": address, "source_sha256": "sha256:synthetic", "revision": 1,
+            "has_conflict": false, "is_read_only": false, "has_more": false,
+            "history": [], "receipts": [], "retained_corrections": [],
+            "entries": [["entry_id": "entry-1", "line_index": 0, "source_digest": "digest-1",
+                         "text": LandingWire.transcriptText, "original_text": LandingWire.transcriptText]],
+            "summary_available": true, "summary_chunks": [LandingWire.summaryText]])
+    }
+
+    /// One runtime event framed as `native_bridge/connection.py` sends it, decoded by the client's parser.
+    func emit(_ name: String, state: String, _ payload: [String: Any]) throws {
+        sequence += 1
+        let frame: [String: Any] = [
+            "protocol": ScarecrowBridgeFrameParser.protocolName, "version": ScarecrowBridgeFrameParser.version,
+            "type": "event", "sequence": sequence, "event": name, "state": state,
+            "timestamp": LandingWire.startedAt + Double(sequence), "payload": payload]
+        let data = try JSONSerialization.data(withJSONObject: frame)
+        onEvent?(try XCTUnwrap(ScarecrowBridgeFrameParser.parse(data), "\(name) must decode as an event"))
+    }
+}
+
+/// A catalog read held until the test releases it, so rows arrive after `pipeline_finished`.
+/// Every later read returns the current rows at once.
+@MainActor
+private final class GatedCatalog {
+    var rows: [ScarecrowMacRecordingRow]
+    private(set) var loads = 0
+    private var holding: Bool
+    private var waiting: [CheckedContinuation<[ScarecrowMacRecordingRow], Never>] = []
+
+    init(rows: [ScarecrowMacRecordingRow], holding: Bool = true) {
+        self.rows = rows
+        self.holding = holding
+    }
+
+    func load() async -> [ScarecrowMacRecordingRow] {
+        loads += 1
+        guard holding else { return rows }
+        return await withCheckedContinuation { waiting.append($0) }
+    }
+
+    func release() {
+        holding = false
+        let held = waiting
+        waiting = []
+        held.forEach { $0.resume(returning: rows) }
+    }
+}
+
+/// Real-shape payloads: `_transition` state frames carry the full session path while recording
+/// and "" once capture closes; `pipeline_finished` carries the folder name.
+private enum LandingWire {
+    static let startedAt = 1_791_000_000.0
+    static let folder = "2026-10-12_10-00-00_synthetic-landing"
+    static let sessionPath = "/synthetic/recordings/\(folder)"
+    static let otherFolder = "2026-10-11_09-00-00"
+    static let nextSessionPath = "/synthetic/recordings/2026-10-12_11-00-00"
+    static let summaryText = "Synthetic finished summary"
+    static let transcriptText = "Synthetic transcript line"
+
+    static func state(_ sessionID: String) -> [String: Any] {
+        ["session_id": sessionID, "started_at": sessionID.isEmpty ? 0.0 : startedAt]
+    }
+
+    static func finished(address: Any, success: Bool = true, discarded: Bool = false) -> [String: Any] {
+        ["success": success, "error": NSNull(), "summary_skipped": false, "processing_skipped": false,
+         "discarded": discarded, "recording_address": address]
+    }
+
+    static func row(_ folder: String, recordedAt seconds: TimeInterval) -> ScarecrowMacRecordingRow {
+        .init(id: folder, canonicalDirectoryName: folder, recordedAt: Date(timeIntervalSince1970: seconds),
+              source: .local, byteCount: 100, location: .mac, transferBadge: nil, enabledActions: [.rename],
+              audioURL: URL(fileURLWithPath: "/synthetic/recordings/\(folder)/audio.wav"))
+    }
+
+    static var catalogRows: [ScarecrowMacRecordingRow] {
+        [row(folder, recordedAt: 1_791_000_000), row(otherFolder, recordedAt: 1_790_900_000)]
+    }
+}
+
+@MainActor
+final class ScarecrowLandOnRecordingTests: XCTestCase {
+    private struct Mounted {
+        let bridge: LandingBridge
+        let model: ScarecrowLocalRecorderViewModel
+        let recordings: ScarecrowMacRecordingsViewModel
+        let gate: GatedCatalog
+        let host: NSView
+    }
+
+    // MARK: Root view
+
+    func testFinishedRecordingOpensOnSummaryAfterTheCatalogDeliversIt() async throws {
+        try await assertLands(address: LandingWire.folder)
+    }
+
+    /// A full path still lands: only its folder name is matched against the catalog.
+    func testFullPathAddressLandsOnItsFolder() async throws {
+        try await assertLands(address: LandingWire.sessionPath)
+    }
+
+    func testExpiryLandsOnSummaryWithTheNoticeRenderedOnceAndConsumesIt() async throws {
+        let mounted = try mount()
+        await drain(mounted.host)
+        try replayThroughFinish(mounted.bridge, address: LandingWire.folder, reviewTimedOut: true)
+        await drain(mounted.host)
+        mounted.gate.release()
+        let copy = "Review timed out. The generated summary and tasks were kept."
+        let landed = await waitUntil(mounted.host) {
+            (try? ScarecrowRenderedText.read(mounted.host).contains(LandingWire.summaryText)) == true
+        }
+        XCTAssertTrue(landed)
+        let text = try ScarecrowRenderedText.read(mounted.host)
+        XCTAssertTrue(text.contains(copy), text)
+        XCTAssertEqual(text.components(separatedBy: copy).count - 1, 1, text)
+        XCTAssertNil(mounted.recordings.openRequest, "Consuming the request clears its timeout flag too")
+        XCTAssertEqual(mounted.bridge.documentReads, [LandingWire.folder])
+
+        // Reopening the same recording later must not replay the one-time notice.
+        mounted.recordings.requestOpen(address: LandingWire.folder)
+        await settle(mounted.recordings)
+        await drain(mounted.host)
+        XCTAssertFalse(try ScarecrowRenderedText.read(mounted.host).contains(copy))
+    }
+
+    func testDroppedExpiryRequestCannotCarryItsNoticeIntoALaterOpen() async throws {
+        let (library, gate) = try makeLibrary(holding: false, rows: [])
+        library.requestOpen(address: LandingWire.folder, reviewTimedOut: true)
+        await settle(library)
+        XCTAssertNil(library.openRequest)
+        gate.rows = LandingWire.catalogRows
+        library.requestOpen(address: LandingWire.folder)
+        await settle(library)
+        XCTAssertEqual(library.consumeOpenRequest()?.reviewTimedOut, false)
+        XCTAssertNil(library.consumeOpenRequest())
+    }
+
+    private func assertLands(address: String) async throws {
+        let mounted = try mount()
+        await drain(mounted.host)
+        try replayThroughFinish(mounted.bridge, address: address)
+        await drain(mounted.host)
+
+        // Kept across the STOPPED reset; nothing lands before the catalog answers.
+        XCTAssertEqual(mounted.model.runtimeState, .stopped)
+        XCTAssertEqual(mounted.model.finishedRecordingAddress, address)
+        XCTAssertEqual(mounted.gate.loads, 1, "The finish starts one refresh, held by the gate")
+        XCTAssertTrue(mounted.recordings.rows.isEmpty)
+        XCTAssertNil(mounted.recordings.openRequest)
+        var tree = Accessibility(mounted.host)
+        XCTAssertFalse(tree.text.contains(LandingWire.folder), "Root stays on Capture until rows arrive")
+
+        mounted.gate.release()
+        let landed = await waitUntil(mounted.host) {
+            Accessibility(mounted.host).text.contains(LandingWire.summaryText)
+        }
+        tree = Accessibility(mounted.host)
+        XCTAssertTrue(landed, "The finished recording's summary must render: \(tree.diagnostic)")
+        assertSummaryDetail(tree)
+        XCTAssertEqual(mounted.bridge.documentReads, [LandingWire.folder])
+        XCTAssertNil(mounted.recordings.openRequest, "The library consumes the request once")
+
+        // The library's own mount refresh delivers rows again; the selection stays.
+        let refreshed = await waitUntil(mounted.host) { mounted.gate.loads >= 2 && !mounted.recordings.isRefreshing }
+        XCTAssertTrue(refreshed)
+        await drain(mounted.host)
+        assertSummaryDetail(Accessibility(mounted.host))
+    }
+
+    /// The finished recording's detail on its Summary tab: its folder heads the page, the summary
+    /// and its provenance render, and neither the transcript line nor the catalog list does.
+    private func assertSummaryDetail(_ tree: Accessibility, line: UInt = #line) {
+        XCTAssertTrue(tree.text.contains(LandingWire.folder), tree.diagnostic, line: line)
+        XCTAssertTrue(tree.text.contains(LandingWire.summaryText), tree.diagnostic, line: line)
+        XCTAssertTrue(tree.text.contains("Legacy original-source snapshot"), "Summary tab provenance", line: line)
+        XCTAssertFalse(tree.text.contains(LandingWire.transcriptText), "Summary tab, not Transcript", line: line)
+        XCTAssertFalse(tree.text.contains(LandingWire.otherFolder), "Detail, not the catalog list", line: line)
+    }
+
+    func testNewRecordingBeforeTheCatalogAnswersStaysOnCapture() async throws {
+        let mounted = try mount()
+        await drain(mounted.host)
+        try replayThroughFinish(mounted.bridge, address: LandingWire.folder)
+        await drain(mounted.host)
+        try mounted.bridge.emit("state", state: "recording", LandingWire.state(LandingWire.nextSessionPath))
+        await drain(mounted.host)
+        XCTAssertNil(mounted.model.finishedRecordingAddress)
+
+        mounted.gate.release()
+        let settled = await waitUntil(mounted.host) { !mounted.recordings.isRefreshing }
+        XCTAssertTrue(settled)
+        await drain(mounted.host)
+        XCTAssertEqual(mounted.recordings.rows.count, 2)
+        XCTAssertNil(mounted.recordings.openRequest)
+        let tree = Accessibility(mounted.host)
+        XCTAssertFalse(tree.text.contains(LandingWire.folder), "A new recording keeps Capture on screen")
+        XCTAssertTrue(mounted.bridge.documentReads.isEmpty)
+    }
+
+    // MARK: View models
+
+    func testFinishedAddressSurvivesTheStoppedResetAndEachFinishOverwritesIt() throws {
+        let bridge = LandingBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: CaptureFakePermission())
+        addTeardownBlock { @MainActor in model.disconnect() }
+        try bridge.emit("state", state: "recording", LandingWire.state(LandingWire.sessionPath))
+        try bridge.emit("state", state: "processing", LandingWire.state(""))
+        try bridge.emit("pipeline_finished", state: "processing", LandingWire.finished(address: LandingWire.folder))
+        try bridge.emit("state", state: "stopped", LandingWire.state(""))
+        XCTAssertEqual(model.runtimeState, .stopped)
+        XCTAssertTrue(model.transcriptLines.isEmpty, "The STOPPED reset ran")
+        XCTAssertEqual(model.finishedRecordingAddress, LandingWire.folder)
+        XCTAssertEqual(model.pipelineFinishedRevision, 1)
+
+        // A later failed run (recovery or reprocess) must not re-open the earlier recording.
+        try bridge.emit("pipeline_finished", state: "stopped",
+                        LandingWire.finished(address: LandingWire.otherFolder, success: false))
+        XCTAssertNil(model.finishedRecordingAddress)
+        try bridge.emit("pipeline_finished", state: "stopped", LandingWire.finished(address: LandingWire.folder))
+        XCTAssertEqual(model.finishedRecordingAddress, LandingWire.folder)
+        try bridge.emit("pipeline_finished", state: "discarded",
+                        LandingWire.finished(address: NSNull(), discarded: true))
+        XCTAssertNil(model.finishedRecordingAddress)
+        try bridge.emit("pipeline_finished", state: "stopped", LandingWire.finished(address: LandingWire.folder))
+        try bridge.emit("state", state: "recording", LandingWire.state(LandingWire.nextSessionPath))
+        XCTAssertNil(model.finishedRecordingAddress, "A new recording clears it")
+    }
+
+    func testMatchedRequestUsesTheFolderNameAndIsConsumedOnce() async throws {
+        let (library, _) = try makeLibrary(holding: false)
+        library.requestOpen(address: LandingWire.sessionPath)
+        await settle(library)
+        XCTAssertEqual(library.openRequest?.address, LandingWire.folder)
+        XCTAssertEqual(library.openRequest?.tab, "Summary")
+        XCTAssertEqual(library.consumeOpenRequest()?.address, LandingWire.folder)
+        XCTAssertNil(library.openRequest)
+        XCTAssertNil(library.consumeOpenRequest())
+    }
+
+    func testUnlistedFolderDropsTheRequestAndALaterRefreshDoesNotReviveIt() async throws {
+        let (library, gate) = try makeLibrary(holding: false, rows: [LandingWire.row(LandingWire.otherFolder, recordedAt: 1)])
+        library.requestOpen(address: LandingWire.folder)
+        await settle(library)
+        XCTAssertNil(library.openRequest)
+
+        gate.rows = LandingWire.catalogRows
+        library.refresh()
+        await settle(library)
+        XCTAssertTrue(library.rows.contains { $0.canonicalDirectoryName == LandingWire.folder })
+        XCTAssertNil(library.openRequest, "A dropped request must not hijack a later visit")
+    }
+
+    func testFailedRefreshDropsTheRequest() async throws {
+        let (library, gate) = try makeLibrary(holding: false)
+        var fails = true
+        library.loadRowsOverride = {
+            if fails { throw CocoaError(.fileReadNoPermission) }
+            return await gate.load()
+        }
+        library.requestOpen(address: LandingWire.folder)
+        await settle(library)
+        XCTAssertNotNil(library.errorMessage)
+        XCTAssertNil(library.openRequest)
+
+        fails = false
+        library.refresh()
+        await settle(library)
+        XCTAssertEqual(library.rows.count, 2)
+        XCTAssertNil(library.openRequest)
+    }
+
+    /// Manual open and Back cancel the whole request; root navigation cancels a waiting one.
+    func testCancelledRequestsNeverLand() async throws {
+        let (library, gate) = try makeLibrary(holding: true)
+        library.requestOpen(address: LandingWire.folder)
+        library.cancelOpenRequest()
+        library.requestOpen(address: LandingWire.folder)
+        library.cancelPendingOpen()
+        gate.release()
+        await settle(library)
+        XCTAssertEqual(library.rows.count, 2)
+        XCTAssertNil(library.openRequest)
+    }
+
+    // MARK: Harness
+
+    private func replayThroughFinish(_ bridge: LandingBridge, address: String, reviewTimedOut: Bool = false) throws {
+        var finish = LandingWire.finished(address: address)
+        if reviewTimedOut { finish["review_timed_out"] = true }
+        try bridge.emit("state", state: "recording", LandingWire.state(LandingWire.sessionPath))
+        try bridge.emit("state", state: "processing", LandingWire.state(LandingWire.sessionPath))
+        try bridge.emit("lifecycle", state: "processing", ["action": "capture_closed"])
+        try bridge.emit("state", state: "processing", LandingWire.state(""))
+        try bridge.emit("state", state: "stopped", LandingWire.state(""))
+        try bridge.emit("pipeline_finished", state: "stopped", finish)
+        try bridge.emit("lifecycle", state: "stopped", ["action": "stopped"])
+    }
+
+    private func makeLibrary(
+        holding: Bool, rows: [ScarecrowMacRecordingRow] = LandingWire.catalogRows
+    ) throws -> (ScarecrowMacRecordingsViewModel, GatedCatalog) {
+        let gate = GatedCatalog(rows: rows, holding: holding)
+        let library = ScarecrowMacRecordingsViewModel(
+            recordingsDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(
+                "ScarecrowLanding.\(UUID().uuidString)", isDirectory: true))
+        library.loadRowsOverride = { await gate.load() }
+        addTeardownBlock { @MainActor in gate.release() }
+        return (library, gate)
+    }
+
+    /// Waits for the library's in-flight refresh to apply its rows or error.
+    private func settle(_ library: ScarecrowMacRecordingsViewModel) async {
+        for _ in 0..<200 {
+            await Task.yield()
+            if !library.isRefreshing { return }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        XCTFail("The refresh never finished")
+    }
+
+    private func mount() throws -> Mounted {
+        let suite = "ScarecrowLanding.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(true, forKey: "ScarecrowMacSidebarExpanded")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let bridge = LandingBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: CaptureFakePermission())
+        model.connectionState = .connected
+        let gate = GatedCatalog(rows: LandingWire.catalogRows)
+        let recordings = ScarecrowMacRecordingsViewModel(recordingsDirectory: directory)
+        recordings.loadRowsOverride = { await gate.load() }
+        let nearby = ScarecrowMacNearbyViewModel(keychain: ScarecrowNearbyKeychain(
+            service: suite, defaults: defaults, useVolatileStore: true), recordingsDirectory: directory)
+        let root = ScarecrowMacContentView(model: model, recordingsDirectory: directory,
+            componentClient: ScarecrowComponentClient { role, completion in
+                completion(.success(.init(role: role, state: .unknown, observedAt: Date(), source: "synthetic landing")))
+                return {}
+            }, componentDraftStorage: defaults, nearbyModel: nearby, recordingsModel: recordings,
+            initialDestination: .capture)
+        let host = NSHostingView(rootView: AnyView(root.defaultAppStorage(defaults)))
+        host.frame = NSRect(x: 0, y: 0, width: 1280, height: 800)
+        host.appearance = NSAppearance(named: .darkAqua)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        addTeardownBlock { @MainActor in
+            gate.release()
+            window.contentView = nil
+            window.close()
+            model.disconnect()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        return Mounted(bridge: bridge, model: model, recordings: recordings, gate: gate, host: host)
+    }
+
+    /// SwiftUI needs AppKit run-loop turns, not just Task yields, to apply model changes.
+    private func drain(_ host: NSView) async {
+        let deadline = Date().addingTimeInterval(0.25)
+        repeat {
+            turn(host)
+            try? await Task.sleep(for: .milliseconds(5))
+        } while Date() < deadline
+        host.layoutSubtreeIfNeeded()
+    }
+
+    /// Polls a rendered condition within a bounded deadline; the landing chain spans several hops.
+    private func waitUntil(_ host: NSView, timeout: TimeInterval = 5,
+                           _ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            turn(host)
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return condition()
+    }
+
+    private func turn(_ host: NSView) {
+        host.layoutSubtreeIfNeeded()
+        host.window?.displayIfNeeded()
+        _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+    }
+}
+
+/// The text the mounted root exposes to accessibility, in walk order.
+@MainActor
+private struct Accessibility {
+    private var strings: [String] = []
+    var text: String { strings.joined(separator: "\n") }
+    var diagnostic: String { "text=\(strings.suffix(40))" }
+
+    init(_ root: NSView) {
+        root.layoutSubtreeIfNeeded()
+        var seen = Set<ObjectIdentifier>()
+        // SwiftUI may ignore NSHostingView; the owned fixture window is its entry point.
+        if let window = root.window { walk(window, depth: 0, seen: &seen) }
+        walk(root, depth: 0, seen: &seen)
+    }
+
+    private mutating func walk(_ object: NSObject, depth: Int, seen: inout Set<ObjectIdentifier>) {
+        guard depth < 40, seen.count < 4_000, seen.insert(ObjectIdentifier(object)).inserted else { return }
+        for key in ["accessibilityLabel", "accessibilityValue", "accessibilityTitle"] {
+            let actual = Self.value(object, key)
+            if let string = actual as? String { strings.append(string) }
+            else if let string = actual as? NSAttributedString { strings.append(string.string) }
+        }
+        // Ignored containers can have no AX children while their mounted views own AX nodes.
+        if let view = object as? NSView {
+            for child in view.subviews { walk(child, depth: depth + 1, seen: &seen) }
+            for child in NSAccessibility.unignoredChildren(from: view.subviews) as? [NSObject] ?? [] {
+                walk(child, depth: depth + 1, seen: &seen)
+            }
+        }
+        for key in ["accessibilityChildren", "accessibilityVisibleChildren", "accessibilityChildrenInNavigationOrder"] {
+            for child in Self.value(object, key) as? [NSObject] ?? [] { walk(child, depth: depth + 1, seen: &seen) }
+        }
+        if let actual = NSAccessibility.unignoredDescendant(of: object) as? NSObject, actual !== object {
+            walk(actual, depth: depth + 1, seen: &seen)
+        }
+    }
+
+    private static func value(_ object: NSObject, _ name: String) -> AnyObject? {
+        let selector = NSSelectorFromString(name)
+        guard object.responds(to: selector) else { return nil }
+        return object.perform(selector)?.takeUnretainedValue()
+    }
+}

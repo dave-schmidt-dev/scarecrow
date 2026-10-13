@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import json
 import random
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import scarecrow.live_speaker_labels as labels
+from scarecrow.capture_executor import RuntimeCommandError
 from scarecrow.live_speaker_labels import (
     LiveSpeakerState,
     append_op,
@@ -22,9 +25,19 @@ from scarecrow.live_speaker_labels import (
     snapshot,
     validate_op,
 )
-from scarecrow.live_speaker_roster import current_members, roster_op_from_names
+from scarecrow.live_speaker_roster import (
+    PROCESSING_REFUSAL,
+    check_admission,
+    current_members,
+    roster_op_from_names,
+)
 from scarecrow.native_runtime.live_speakers import handle_live_speaker_op
-from scarecrow.runtime_protocol import CommandName, RuntimeCommand
+from scarecrow.runtime_protocol import (
+    CommandName,
+    RuntimeCommand,
+    RuntimeErrorCode,
+    RuntimeState,
+)
 from tests.test_native_runtime_live_speakers import _setup_live_session
 
 A, B, C = "ls:1", "ls:2", "ls:3"
@@ -746,3 +759,17 @@ def test_runtime_snapshot_keeps_roster_state_when_the_journal_has_a_bad_line(
 def test_state_defaults_keep_existing_constructors_valid() -> None:
     state = LiveSpeakerState(speakers={}, assignments={})
     assert state.roster == () and state.excluded == () and state.roster_prior == {}
+
+
+@pytest.mark.parametrize(
+    "op",
+    [roster(), {"op": "exclude", "entry_id": "line_1"}, {"op": "label", "name": "Z"}],
+)
+def test_speaker_ops_during_processing_are_refused_by_admission(op) -> None:
+    with pytest.raises(ValueError) as refused:
+        check_admission(op, fold([], []), [], processing=True)
+    processing = SimpleNamespace(_lock=threading.Lock(), _state=RuntimeState.PROCESSING)
+    with pytest.raises(RuntimeCommandError) as error:
+        handle_live_speaker_op(processing, op)
+    assert str(refused.value) == str(error.value) == PROCESSING_REFUSAL
+    assert error.value.code is RuntimeErrorCode.INVALID_STATE

@@ -118,6 +118,7 @@ class PostprocessingMixin:
                 summary_skipped = False
                 processing_skipped = False
                 discarded = False
+                review_timed_out = False
                 admission = None
                 admission_error = None
                 job_for_run = job
@@ -265,6 +266,7 @@ class PostprocessingMixin:
                         step_callback=steps,
                     )
                     summary_skipped = bool(getattr(result, "skipped", False))
+                    review_timed_out = bool(getattr(result, "review_timed_out", False))
                     steps.start(Step.PUBLISH)
                     self.complete_postprocessing()
                     steps.done(Step.PUBLISH)
@@ -320,6 +322,11 @@ class PostprocessingMixin:
                         summary_skipped=summary_skipped,
                         processing_skipped=processing_skipped,
                         discarded=discarded,
+                        review_timed_out=review_timed_out,
+                        # Read now: a stop-time rename moves session_dir.
+                        recording_address=(
+                            None if discarded else session.session_dir.name
+                        ),
                     )
                     if retry:
                         self.begin_postprocessing(on_complete)

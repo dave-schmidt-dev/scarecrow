@@ -411,6 +411,11 @@ extension ScarecrowLocalRecorderViewModel {
             // previous session ended without a terminal event reaching us.
             resetSessionTelemetry()
             processingSteps = []
+            // A review draft kept after a failed run belongs to that recording only.
+            reviewDraft = nil
+            finishedRecordingAddress = nil
+            reviewTimedOut = false
+            reviewTimedOutSummary = nil
             sessionStart = Date()
             recorderSessionInterrupted = false
         }

@@ -47,7 +47,11 @@ def run(store, session, job, owner, admission, **kwargs):
         cfg=SimpleNamespace(OBSIDIAN_VAULT_DIR=None),
         request_decision=lambda kind, *a, **k: SimpleNamespace(
             accepted=True,
-            value={"tasks": ["human synthetic task"]} if kind == "task" else "accept",
+            value=(
+                {"action": "accept", "tasks": ["human synthetic task"]}
+                if kind == "summary"
+                else "accept"
+            ),
             note="",
         ),
         progress_callback=lambda _: None,
@@ -184,16 +188,16 @@ def test_targeted_and_manual_review_carry_children_without_mutating_parents(tmp_
     rounds = []
 
     def decision(kind, *a, **kwargs):
-        if kind == "task":
-            value = {"tasks": ["reviewed synthetic task"]}
-        elif not rounds:
+        assert kind == "summary"
+        if not rounds:
             rounds.append(kwargs["request_id"])
             value = {"action": "edit", "feedback": "synthetic revision request"}
         else:
             assert kwargs["request_id"] != rounds[0]
             value = {
                 "action": "accept",
-                "feedback": "## Summary\n\nHuman visible replacement.",
+                "summary": "## Summary\n\nHuman visible replacement.",
+                "tasks": ["reviewed synthetic task"],
             }
         return SimpleNamespace(accepted=True, value=value, note="")
 

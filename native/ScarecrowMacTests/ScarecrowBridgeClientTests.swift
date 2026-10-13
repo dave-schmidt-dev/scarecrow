@@ -53,7 +53,8 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         let decision = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(#"{"type":"event","event":"decision_request","state":"processing","payload":{"request_id":"r1","kind":"summary","prompt":"Keep it?","options":["yes","no"],"context":{"summary":"A real summary."}}}"#.utf8)))
         XCTAssertEqual(decision.decision, .init(id: "r1", kind: "summary", prompt: "Keep it?", options: ["yes", "no"], summary: "A real summary."))
         let taskDecision = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(#"{"type":"event","event":"decision_request","state":"processing","payload":{"request_id":"r2","kind":"task","prompt":"Review action items","options":["accept","replace"],"context":{"tasks":["Send recap","Follow up"]}}}"#.utf8)))
-        XCTAssertEqual(taskDecision.decision?.tasks, ["Send recap", "Follow up"])
+        // An older runtime's plain strings still decode, as rows without an owner.
+        XCTAssertEqual(taskDecision.decision?.tasks, [.init(text: "Send recap"), .init(text: "Follow up")])
     }
 
     func testParsesProcessingControlCompletionOutcomes() throws {

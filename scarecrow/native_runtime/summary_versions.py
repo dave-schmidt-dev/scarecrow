@@ -245,8 +245,8 @@ def run_native_pipeline(
 
     This is the native presentation adapter over the same ordered step runner
     used by the TUI. Human choices travel exclusively through
-    ``request_decision`` and a missing/expired answer leaves the active marker
-    in place by raising :class:`NativePipelineIncompleteError`.
+    ``request_decision``. Unified review expiry keeps generated work and completes;
+    rejected decisions still raise :class:`NativePipelineIncompleteError`.
 
     ``step_callback`` (the owner's ``ProcessingSteps`` tracker) is forwarded to
     the ordered runner; every decision shows its step as ``waiting``.
@@ -514,4 +514,9 @@ def run_native_pipeline(
         step_callback=steps,
     )
     check_processing_control()
+    from scarecrow.review_receipts import selected_review_timed_out
+
+    result.review_timed_out = selected_review_timed_out(
+        session_dir, result.summary_path
+    )
     return result

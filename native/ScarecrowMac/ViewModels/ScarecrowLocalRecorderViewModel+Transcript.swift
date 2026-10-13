@@ -150,12 +150,12 @@ extension ScarecrowLocalRecorderViewModel {
         stagedParticipants = nil
         participantsFlushFailed = false
         noteText = ""
-        // decisionText/summaryRevisionInstructions are deliberately absent:
-        // they belong to the decision lifecycle, which sets them when a request
-        // arrives and clears them when it resolves or the pipeline fails. A
-        // request can outlive the terminal state (skip-summary emits
-        // pipeline_finished without clearing it, then LIFECYCLE stopped), so
-        // blanking them here would empty a card still on screen.
+        // decisionText and reviewDraft are deliberately absent: they belong to
+        // the decision lifecycle, which sets them when a request arrives and
+        // clears them when it resolves. A request can outlive the terminal state
+        // (skip-summary emits pipeline_finished without clearing it, then
+        // LIFECYCLE stopped), so blanking them here would empty a page still on
+        // screen.
     }
 
     func apply(event: ScarecrowBridgeEvent) {
@@ -293,13 +293,10 @@ extension ScarecrowLocalRecorderViewModel {
         }
         if let decision = event.decision {
             pendingDecision = decision
-            isAwaitingSummaryRevision = false
-            summaryRevisionInstructions = ""
-            if decision.kind.caseInsensitiveCompare("summary") == .orderedSame {
-                decisionText = decision.summary?.trimmingCharacters(
-                    in: .whitespacesAndNewlines) ?? ""
-            } else if decision.kind.caseInsensitiveCompare("task") == .orderedSame {
-                decisionText = ""
+            if decision.isReview {
+                // Keyed by request id: a replay keeps the owner's draft, and a failed
+                // correction's re-ask carries it forward (Corrections included).
+                adoptReviewRequest(decision)
             } else if decision.kind.caseInsensitiveCompare("speaker") == .orderedSame {
                 if let prefill = decision.prefill?.trimmingCharacters(in: .whitespacesAndNewlines), !prefill.isEmpty {
                     decisionText = prefill
@@ -321,6 +318,11 @@ extension ScarecrowLocalRecorderViewModel {
             errorMessage = nil
         }
         if event.name == "pipeline_finished" {
+            // Overwritten on every finish: a later failed or discarded run must never
+            // re-open an earlier recording.
+            let address = event.recordingAddress?.trimmingCharacters(in: .whitespacesAndNewlines)
+            finishedRecordingAddress = event.success == true && event.discarded != true
+                && address?.isEmpty == false ? address : nil
             pipelineFinishedRevision += 1
             pendingProcessingControl = nil
             if event.success == true {
@@ -344,13 +346,7 @@ extension ScarecrowLocalRecorderViewModel {
             } else {
                 processingProgress = nil
             }
-            if event.success != true,
-               pendingDecision?.kind.caseInsensitiveCompare("summary") == .orderedSame {
-                pendingDecision = nil
-                decisionText = ""
-                summaryRevisionInstructions = ""
-                isAwaitingSummaryRevision = false
-            }
+            finishReview(success: event.success == true, timedOut: event.reviewTimedOut == true)
         }
         applyParticipantsReply(event)
         if event.name == "speaker_recall" {

@@ -1,13 +1,26 @@
-"""Review edits publish human children; editor/decision failures preserve originals."""
+"""Review edits publish human children; editor/decision failures preserve originals.
 
+The one-decision native review runs through ``review_version`` with a real
+generated version, a scripted decision surface and a counting fake backend.
+"""
+
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from scarecrow.pipeline import NativePipelineIncompleteError
+from scarecrow import summary_review
+from scarecrow.decision_runtime import DurableDecisionAdapter, parse_decision_result
+from scarecrow.pipeline import NativePipelineIncompleteError, review_version
 from scarecrow.recording_document import DocumentRevisionConflictError
-from scarecrow.summarizer.generation import publish_human_revision
+from scarecrow.runtime_protocol import DecisionKind, DecisionRequest, DecisionResult
+from scarecrow.summarizer.generation import (
+    admit_generation,
+    generate_summary_version,
+    publish_human_revision,
+)
+from scarecrow.summarizer.requests import digest
 from scarecrow.summarizer.versions import read_summary_version
 from scarecrow.summary_review import (
     _persist_edited_summary_body,
@@ -17,7 +30,12 @@ from scarecrow.summary_review import (
     prompt_for_summary_version_review,
     review_summary_version_with_decision,
 )
-from tests.test_summary_requests import fake_pdf, synthetic
+from tests.test_summary_requests import (
+    ExistingOwner,
+    FakeCompletion,
+    fake_pdf,
+    synthetic,
+)
 
 
 @pytest.fixture
@@ -283,3 +301,371 @@ def test_editor_resolution_prefers_visual_editor_micro(monkeypatch):
     assert _resolve_editor() == "editor"
     monkeypatch.delenv("EDITOR")
     assert _resolve_editor() == "micro"
+
+
+# ------------------------------------------------ one-decision native review
+
+INITIAL = (
+    "## Summary\n\nSynthetic summary.\n\n## Action Items\n- [ ] send the synthetic deck"
+)
+FIXTURE = Path(__file__).parent / "fixtures" / "unified_review_decision.json"
+SEEDED = ["synthetic task", "send the synthetic deck"]
+
+
+def native(root, *outputs, events=None):
+    """Generate one real version; ``outputs`` answer the correction calls."""
+    root.mkdir(parents=True, exist_ok=True)
+    store, session, job = synthetic(root)
+    if events is not None:
+        (session / "transcript.jsonl").write_text(
+            "".join(json.dumps(event) + "\n" for event in events)
+        )
+    admission = admit_generation(
+        store, session.name, 0, job, admission_id="unified", context_budget=4096
+    )
+    owner = ExistingOwner(FakeCompletion(outputs=[INITIAL, *outputs]))
+    first = generate_summary_version(
+        store, admission, owner=owner, select=True, pdf_adapter=fake_pdf
+    ).version
+    return SimpleNamespace(
+        store=store,
+        session=session,
+        admission=admission,
+        owner=owner,
+        path=session / "summary_versions" / first.version_id / "summary.md",
+        key=digest(first.version_id.encode()),
+    )
+
+
+class Answers:
+    """Scripted decision surface that records every request it receives."""
+
+    def __init__(self, *values):
+        self.values, self.requests = list(values), []
+
+    def __call__(self, kind, prompt, **kwargs):
+        self.requests.append({"kind": kind, "prompt": prompt, **kwargs})
+        value = self.values.pop(0)
+        if isinstance(value, DecisionResult):
+            return value
+        return SimpleNamespace(accepted=True, value=value, note=None)
+
+    @property
+    def contexts(self):
+        return [request["context"] for request in self.requests]
+
+
+def run_review(case, request_decision, messages=None):
+    return review_version(
+        case.store,
+        case.admission,
+        case.owner,
+        case.path,
+        request_decision=request_decision,
+        progress=messages.append if messages is not None else lambda _: None,
+        pdf_adapter=fake_pdf,
+    )
+
+
+def receipt_texts(case):
+    receipt = json.loads((case.session / "task_review.json").read_text())
+    return [task["text"] for task in receipt["tasks"]]
+
+
+def ids(case, *rounds):
+    return [f"review-v2-{case.key}-{n}" for n in rounds]
+
+
+def test_durable_journal_never_applies_or_replays_pre_a1_review_requests(tmp_path):
+    case = native(tmp_path)
+    journal = case.session / DurableDecisionAdapter.JOURNAL_DIR
+    (journal / "resolved").mkdir(parents=True)
+
+    def pre_a1(request_id):  # review_version's pre-A1 id rewrite
+        return "review-" + digest(f"{case.path.parent.name}|{request_id}".encode())
+
+    stale = pre_a1("summary-review-0")
+    (journal / "resolved" / f"{stale}.json").write_text(
+        json.dumps(
+            {
+                "request_id": stale,
+                "kind": "summary",
+                "value": {"action": "edit", "feedback": "stale pre-A1 correction"},
+                "accepted": True,
+                "note": None,
+            }
+        )
+    )
+    pending = DecisionRequest(
+        pre_a1("task-review"), DecisionKind.TASK, "Review action items"
+    )
+    (journal / f"{pending.request_id}.json").write_text(
+        json.dumps(pending.to_payload())
+    )
+    replayed = []
+
+    def on_request(request):
+        adapter.reconnect()
+        replayed.append([item.request_id for item in adapter.replay()])
+        return {"action": "accept"}
+
+    adapter = DurableDecisionAdapter(on_request=on_request)
+    adapter.bind_session(case.session)
+    assert adapter.replay() == [pending]
+    calls = len(case.owner.llm.calls)
+
+    final = run_review(
+        case,
+        lambda kind, prompt, *, request_id, options=(), context=None: adapter.request(
+            DecisionRequest(
+                request_id, DecisionKind(kind), prompt, tuple(options), context or {}
+            )
+        ),
+    )
+    assert replayed == [ids(case, 0)]
+    assert len(case.owner.llm.calls) == calls
+    assert "stale pre-A1 correction" not in final.read_text()
+    assert (journal / "resolved" / f"{ids(case, 0)[0]}.json").exists()
+    assert not (journal / f"{pending.request_id}.json").exists()
+    moved = json.loads(
+        (journal / "superseded" / f"{pending.request_id}.json").read_text()
+    )
+    assert moved["superseded_by"] == ids(case, 0)[0]
+    assert not adapter.resolve(
+        DecisionResult(pending.request_id, DecisionKind.TASK, "accept")
+    )
+    assert receipt_texts(case) == SEEDED
+
+
+def test_one_edit_round_changes_summary_and_tasks_and_returns_substitutions(
+    tmp_path, monkeypatch
+):
+    revised = (
+        "## Summary\n\nRevised. The plan from Alderwood was reviewed, and the "
+        "budget from Alderwood was approved.\n\n## Action Items\n"
+        "- [ ] send the revised deck to Aldermoor"
+    )
+    case = native(tmp_path, revised)
+    outcomes = []
+    real = summary_review.review_summary_and_tasks
+    monkeypatch.setattr(
+        "scarecrow.summary_review.review_summary_and_tasks",
+        lambda *a, **k: outcomes.append(real(*a, **k)) or outcomes[-1],
+    )
+    answers = Answers(
+        {"action": "edit", "feedback": "synthetic correction"}, {"action": "accept"}
+    )
+
+    final = run_review(case, answers)
+    first, second = answers.contexts
+    fixed = ["synthetic task", "send the revised deck to Alderwood"]
+    substitution = [{"from": "Aldermoor", "to": "Alderwood", "source": "body"}]
+    assert [r["request_id"] for r in answers.requests] == ids(case, 0, 1)
+    assert {r["kind"] for r in answers.requests} == {"summary"}
+    assert [t["text"] for t in first["tasks"]] == SEEDED
+    assert "Revised." not in first["summary"] and "Revised." in second["summary"]
+    assert [t["text"] for t in second["tasks"]] == fixed
+    assert second["substitutions"] == substitution and second["notice"] is None
+    assert [t["text"] for t in outcomes[0].tasks] == fixed
+    assert outcomes[0].substitutions == substitution
+    text = final.read_text()
+    assert "Revised." in text and "- [ ] send the revised deck to Alderwood" in text
+    receipt = json.loads((case.session / "task_review.json").read_text())
+    assert receipt["substitutions"] == substitution
+    assert receipt_texts(case) == fixed and len(case.owner.llm.calls) == 2
+
+
+def test_golden_frame_drives_one_edit_round_after_an_unparseable_value(tmp_path):
+    fixture = json.loads(FIXTURE.read_text())
+    case = native(tmp_path)
+    golden = parse_decision_result(fixture["response"], ids(case, 1)[0])
+    answers = Answers("not a review value", golden, {"action": "accept"})
+
+    final = run_review(case, answers)
+    first, reasked, edited = answers.contexts
+    assert [r["request_id"] for r in answers.requests] == ids(case, 0, 1, 2)
+    assert first == fixture["request"]["payload"]["context"]
+    assert [first["notice"], reasked["notice"], edited["notice"]] == [
+        None,
+        "correction_failed",
+        None,
+    ]
+    assert reasked["tasks"] == first["tasks"]
+    owned = [{"text": "send the synthetic deck", "owner": "Alderwood"}]
+    assert edited["tasks"] == [{**owned[0], "source": "reviewed"}]
+    assert len(case.owner.llm.calls) == 2
+    assert "Name the synthetic owner" in str(case.owner.llm.calls[-1]["messages"])
+    assert "- [ ] (Alderwood) send the synthetic deck" in final.read_text()
+
+
+def test_missing_tasks_keep_rows_and_empty_tasks_remove_all_without_backend(
+    tmp_path,
+):
+    keep = native(tmp_path / "keep")
+    run_review(keep, Answers({"action": "accept"}))
+    assert receipt_texts(keep) == SEEDED
+
+    clear = native(tmp_path / "clear")
+    answers = Answers({"action": "edit", "tasks": []}, {"action": "accept"})
+    final = run_review(clear, answers)
+    assert answers.contexts[1]["tasks"] == []
+    assert receipt_texts(clear) == [] and "## Action Items" not in final.read_text()
+    assert len(keep.owner.llm.calls) == len(clear.owner.llm.calls) == 1
+
+
+def test_correction_without_action_items_writes_zero_tasks_and_warns(tmp_path):
+    events = [{"type": "transcript", "text": "raw fixture", "source": "sys"}]
+    case = native(tmp_path, "## Summary\n\nNo tasks remain.", events=events)
+    messages = []
+    answers = Answers(
+        {"action": "edit", "feedback": "synthetic correction"}, {"action": "accept"}
+    )
+
+    final = run_review(case, answers, messages)
+    assert [t["text"] for t in answers.contexts[0]["tasks"]] == SEEDED[1:]
+    assert answers.contexts[1]["tasks"] == []
+    assert receipt_texts(case) == [] and "## Action Items" not in final.read_text()
+    assert "Task corrections removed all 1 task(s)." in messages
+
+
+def test_removed_explicit_task_never_returns_after_an_edit_round(tmp_path):
+    case = native(tmp_path, INITIAL + "\n- [ ] synthetic task")
+    answers = Answers(
+        {
+            "action": "edit",
+            "feedback": "synthetic correction",
+            "tasks": ["send the synthetic deck"],
+        },
+        {"action": "accept"},
+    )
+
+    run_review(case, answers)
+    assert [t["text"] for t in answers.contexts[1]["tasks"]] == SEEDED[1:]
+    assert receipt_texts(case) == SEEDED[1:]
+
+
+def test_failed_correction_reasks_with_notice_and_keeps_prior_tasks(tmp_path):
+    case = native(tmp_path, RuntimeError("synthetic backend failure"))
+    calls = len(case.owner.llm.calls)
+    answers = Answers(
+        {"action": "edit", "feedback": "synthetic correction"}, {"action": "accept"}
+    )
+
+    final = run_review(case, answers)
+    first, second = answers.contexts
+    assert [r["request_id"] for r in answers.requests] == ids(case, 0, 1)
+    assert second["notice"] == "correction_failed"
+    assert (second["tasks"], second["summary"]) == (first["tasks"], first["summary"])
+    assert len(case.owner.llm.calls) == calls + 1
+    assert receipt_texts(case) == SEEDED
+    assert "synthetic backend failure" not in json.dumps(second)
+    assert "Synthetic summary." in final.read_text()
+
+
+@pytest.mark.parametrize("failed_correction", [False, True])
+def test_expiry_finishes_stopped_keeps_selected_work_and_content_free_receipt(
+    tmp_path, monkeypatch, failed_correction
+):
+    from scarecrow.native_runtime import RuntimeCoordinator, RuntimeState
+    from scarecrow.pipeline import run_native_post_session_pipeline
+    from tests.test_summary_pipeline_consumers import Session
+
+    case = native(
+        tmp_path,
+        RuntimeError("synthetic correction failure"),
+        events=[{"type": "transcript", "text": "synthetic words", "source": "sys"}],
+    )
+    from scarecrow.native_runtime.summary_versions import (
+        persist_admission,
+        version_reference,
+    )
+
+    (case.session / ".native-pipeline.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "completed": ["compress", "diarize", "speaker_review", "summarize"],
+                "admission": persist_admission(case.store, case.admission),
+                "summary_version": version_reference(
+                    case.session, case.path.parent.name
+                ),
+            }
+        )
+    )
+    original = case.path.read_bytes()
+    events = []
+    generated = []
+    asks = []
+    monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *a, **k: False)
+    monkeypatch.setattr(
+        "scarecrow.native_runtime.postprocessing_decisions.MAX_DECISION_WAIT_SECONDS", 0
+    )
+
+    def decision(kind, prompt, **kwargs):
+        asks.append(kwargs)
+        if failed_correction and len(asks) == 1:
+            return SimpleNamespace(
+                accepted=True,
+                value={"action": "edit", "feedback": "synthetic correction"},
+                note=None,
+            )
+        return runtime.request_decision(kind, prompt, **kwargs)
+
+    def begin(complete):
+        try:
+            result = run_native_post_session_pipeline(
+                Session(case.session),
+                n_segments=1,
+                sys_audio_enabled=False,
+                cfg=SimpleNamespace(OBSIDIAN_VAULT_DIR=None),
+                summary_job=case.admission.to_dict()["job"],
+                document_store=case.store,
+                component_processing_owner=case.owner,
+                summary_admission=case.admission,
+                request_decision=decision,
+                progress_callback=lambda _: None,
+                pdf_adapter=fake_pdf,
+            )
+            generated.append(result.summary_path)
+            complete(
+                True,
+                None,
+                recording_address=case.session.name,
+                review_timed_out=result.review_timed_out,
+            )
+        except Exception as exc:
+            complete(False, str(exc), recording_address=case.session.name)
+        return True
+
+    runtime = RuntimeCoordinator(
+        capture=SimpleNamespace(begin_postprocessing=begin), event_sink=events.append
+    )
+    runtime._state = RuntimeState.PROCESSING
+    runtime._postprocessing_ready = True
+    assert runtime.start_pending_postprocessing()
+    assert runtime.state is RuntimeState.STOPPED, [
+        e.payload for e in events if e.name.value == "pipeline_finished"
+    ]
+    finish = [event for event in events if event.name.value == "pipeline_finished"]
+    assert len(finish) == 1 and finish[0].payload["success"] is True
+    assert finish[0].payload["error"] is None
+    assert finish[0].payload["review_timed_out"] is True
+    assert not [
+        event for event in events if event.name.value in {"error", "command_error"}
+    ]
+    assert generated == [case.path]
+    assert case.path.read_bytes() == original
+    selected = case.store.snapshot_for_job(
+        case.session.name, case.store.load_document(case.session.name).revision
+    ).selected_summary_version_id
+    assert selected == case.path.parent.name
+    receipt = json.loads((case.session / "task_review.json").read_text())
+    assert receipt["review_timed_out"] is True
+    assert receipt["task_count"] == 1
+    assert receipt["version_id"] == selected
+    assert "tasks" not in receipt and "summary" not in receipt
+    assert "synthetic" not in json.dumps(receipt)
+    assert "send the synthetic deck" in generated[0].read_text()
+    assert len(case.owner.llm.calls) == (2 if failed_correction else 1)
+    if failed_correction:
+        assert asks[-1]["context"]["notice"] == "correction_failed"

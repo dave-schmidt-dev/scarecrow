@@ -6,6 +6,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- After Stop, Capture keeps the speaker transcript visible while it resynchronizes, and notes use elapsed-time labels like speaker turns.
+- A failed correction is shown above Corrections on the review page; the prior summary, tasks and your draft are kept.
+- If review times out, Process finishes with the generated summary and tasks kept and a notice explaining what happened.
+- Task name spellings are reconciled with Participants, notes and the summary; spelling changes are listed, and ambiguous or unknown names stay unchanged.
 - Mac 0.5.4: Participants are entered one person per row, each with a name and a Mic or System side, instead of typed `mic:`/`sys:` text. Return moves to the next row (adding one, up to 12) instead of saving and closing; names with spaces need no quotes. Reopening during a recording, or opening any Participants note in the transcript, shows the current list (the newest note); saving edits that list rather than replacing it with only the newest names, and Delete removes that list, not an older note that was selected. Names keep their colons (`Research: Alpha`).
 - Mac 0.5.4: Naming a live speaker no longer pulls other voices under that name. A line that only carried a default or carried-over speaker now moves to a newly detected voice, so a second or third person gets their own row instead of joining the first named speaker. Lines the detector placed on a named speaker stay put.
 - Mac 0.5.4: Naming a line from its speaker menu ("Name this voice") names that line's voice in one step, and the name follows the voice when it is later confirmed. Undo removes the new name along with the line's move, but keeps a rename made afterwards as its own change. Unnamed voices are numbered from Speaker 1, and lines not yet assigned to a voice show "Mic speaker" or "System speaker"; neither kind of placeholder, in any letter case, is accepted as a new name.
@@ -24,6 +28,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Mac 0.5.3: A single sub-0.15 s microphone token is dropped before transcription output, and the slow-capture warning no longer counts the window's own length.
 
 ### Changed
+- Summary and tasks share one review page with owners on task rows, one Corrections box and a "No tasks" button; row edits and removals save directly, and corrections revise summary and tasks together.
+- After Process finishes, Recordings opens the finished recording on its Summary tab.
+- Speaker edits are locked while the recording processes, with a visible explanation.
 - Mac 0.5.2: iOS uses shared dark tokens (`#17191c` background, `#232529` surface, neutral text/borders, gold actions and coral recording); the dark UI stripe and Mac/iOS launcher icons use the charcoal `#17191c` field while preserving the textured tan artwork. Gold action accents are unchanged; the coral recording accent is lightly tuned to `#db7059` for 4.732:1 contrast on the surface.
 - Mac 0.5.2: Capture groups consecutive speaker turns, keeps original edits stable while detections arrive, and gives transcript and summary independent follow controls. Summary resizing and collapsed updates remain visible at narrow widths; annotation Enter saves only after success and Shift+Enter adds a line.
 - Mac 0.5.2: Live notes append bounded critical points, retain complete older history, and track Context/Note/Task contributions independently. Header activity, pending notes and persistent failures remain visible; malformed output has finite retries and preserves good content.
@@ -33,6 +40,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Mac 0.5.2: Unreadable or over-capacity transcript evidence rejects speaker changes without stopping recording or retaining an unpublished voice allocation; retryable concurrent reads have a finite budget.
 
 ### Added
+- Process shows an ordered, animated step list with each step's state, position (i of n), elapsed time and error, plus a small swaying scarecrow beside the running step; Reduce Motion keeps it still.
 - Mac 0.5.4: Participants mode. List who is on the call in the Participants note, which you can now fill in before Record: bare names, or `mic:` / `sys:` lines to say which side each person is on, up to 12. Every line is then labeled with one of those names; there is no "Speaker N" or "Unidentified". Picking a name for a line relabels that voice's earlier and later lines, and Undo restores the previous labels. Summaries, tasks, the finished recording and exports use the same names, and the post-stop summary lists the attendees. With no list, or more than 12 names, Capture works as before.
 - Mac 0.5.4: Remove line. Hover a transcript line, or use its context menu, to remove a stray line; Undo brings it back. Removed lines are left out of summaries, tasks, the finished recording and exports, and voices are not learned from them. After Process they can be restored from the recording's history.
 - Mac 0.5.4: Each speaker gets its own badge color from an eight-color palette.

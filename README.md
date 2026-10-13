@@ -675,6 +675,13 @@ the absence of a checkpoint or an exact recognized version-2 pre-step-admission
 checkpoint qualify; malformed, ambiguous and unsupported recovery candidates
 fail closed, and already-completed destructive steps are not repeated.
 
+After Stop, Capture keeps the speaker transcript visible, including while it
+resynchronizes; notes use the same elapsed-time labels as speaker turns. Process
+shows an ordered step list with each step's state, position (i of n), elapsed
+time and a plain error if it fails. The running step animates beside a small
+swaying scarecrow mark; Reduce Motion keeps the indicators and mark still.
+Speaker edits are disabled while the recording processes, with a visible reason.
+
 While that native worker is active, the Mac Capture rail keeps **Skip
 Processing** and **Discard Recording** available through compression,
 diarization, summarization, and every speaker/summary/task decision. Skip ends
@@ -736,9 +743,23 @@ alongside level-meter guidance.
 The Mac Recordings catalog opens saved Transcript and Summary artifacts inside
 the app with bounded loading and visible failure state. Saved summaries are
 displayed with native Markdown formatting and an always-visible Done control;
-the active post-processing review page remains editable and exposes Accept and
-Send for Revision controls while a summary decision is
-pending. This is local functional evidence only; signed physical-device,
+the active post-processing review puts the summary and tasks on one page.
+Edit changes the summary or task wording, owner chips choose task owners, and
+individual rows can be removed. **No tasks** clears every row; **Accept** saves
+the page's summary and remaining tasks. Row edits and removals save directly
+without asking the model to revise them. One **Corrections** box and **Apply
+Corrections** revise the summary and tasks together, then show another review
+round. Apply or clear typed corrections before Accept becomes available.
+Task name spellings are reconciled with Participants, notes and the summary;
+the page lists spelling changes and leaves ambiguous or unknown names alone.
+A failed correction shows a warning above Corrections and keeps the prior
+summary, tasks and your draft available.
+
+If review times out, Process finishes with the generated summary and tasks
+kept. The app shows "Review timed out. The generated summary and tasks were
+kept." After Process finishes, Recordings opens the finished recording on its
+Summary tab, with the timeout notice there too when applicable.
+This is local functional evidence only; signed physical-device,
 installation, transfer, and publication acceptance remain separate gates.
 
 The signed physical-device acceptance remains open for both clients, including

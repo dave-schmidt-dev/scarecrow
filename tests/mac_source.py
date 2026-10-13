@@ -41,6 +41,8 @@ ORDER = (
     "Views/ScarecrowParticipantRowsEditor.swift",
     "Views/ScarecrowProcessStepsView.swift",
     "App/ScarecrowMacApp.swift",
+    "Views/ScarecrowMacContentView+TranscriptNotices.swift",
+    "Views/ScarecrowReviewPage.swift",
 )
 
 

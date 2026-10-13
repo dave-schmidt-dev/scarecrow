@@ -49,6 +49,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// Admission is pending before the runtime can publish Processing.
     @Published public internal(set) var isCheckingLegacyRecording = false
     @Published public internal(set) var pipelineFinishedRevision = 0
+    /// The last finished recording's address, set before `pipelineFinishedRevision` moves.
+    /// Session resets leave it alone; the next finish overwrites it and the next Start clears it.
+    @Published public internal(set) var finishedRecordingAddress: String?
+    @Published public internal(set) var reviewTimedOut = false
+    /// Generated context from the expired request, separate from the owner's unsent edits.
+    @Published public internal(set) var reviewTimedOutSummary: String?
     @Published public internal(set) var annotationNotice: String? {
         didSet { annotationNoticeClearTask?.cancel() }
     }
@@ -124,7 +130,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public internal(set) var isStarting = false
     @Published public internal(set) var isPausing = false
     @Published public internal(set) var microphonePermissionState: ScarecrowMacMicrophonePermissionState
-    @Published public internal(set) var isAwaitingSummaryRevision = false
+    /// The review answer on its way or acknowledged, until the next round or the run's end;
+    /// nil while the owner can act on the page.
+    @Published public internal(set) var reviewSubmission: ScarecrowReviewAnswer.Action?
     @Published public internal(set) var pendingProcessingControl: String?
     @Published public var speakerRecallNotice: String?
     /// Whether the live transcript should auto-scroll to new lines. True by
@@ -147,7 +155,8 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     var speakersMutationAwaitingReply = false
     @Published public var noteText = ""
     @Published public var decisionText = ""
-    @Published public var summaryRevisionInstructions = ""
+    /// The owner's unsent review answer, tied to its request id (see `ScarecrowReviewDraft`).
+    @Published public var reviewDraft: ScarecrowReviewDraft?
 
     @Published public var showsAudioControls = false
     @Published public internal(set) var captureSnapshot: ScarecrowCaptureSnapshot?

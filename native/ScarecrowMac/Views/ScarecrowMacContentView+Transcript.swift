@@ -8,51 +8,6 @@ import SwiftUI
 import ScarecrowShared
 
 extension ScarecrowMacContentView {
-    /// Status line shown while the live transcript resynchronizes.
-    @ViewBuilder var liveSyncNoticeView: some View {
-        if let notice = model.liveSyncNotice {
-            Text(notice)
-                .scarecrowFont(ScarecrowFont.label)
-                .foregroundStyle(Color.scarecrowTextMuted)
-                .accessibilityLabel(notice)
-                .accessibilityIdentifier("scarecrow.mac.liveTranscript.syncNotice")
-        }
-    }
-
-    /// Confirms a removed line and offers to bring it back. Sits above the scroll area so it stays
-    /// visible wherever the removed line was.
-    @ViewBuilder var removedLineNoticeView: some View {
-        if !model.removedLines.isEmpty {
-            let count = model.removedLines.count
-            HStack(spacing: ScarecrowDesign.Spacing.s) {
-                Text(count == 1 ? "Line removed" : "\(count) lines removed")
-                    .scarecrowFont(ScarecrowFont.label)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                Button("Undo") { Task { await model.undoRemovedLine() } }
-                    .buttonStyle(ScarecrowMacArtifactChipStyle())
-                    .accessibilityIdentifier("scarecrow.mac.liveTranscript.undoRemoveLine")
-                Button { model.dismissRemovedLines() } label: { Image(systemName: "xmark") }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Color.scarecrowTextMuted)
-                    .help("Dismiss")
-                    .accessibilityLabel("Dismiss")
-                    .accessibilityIdentifier("scarecrow.mac.liveTranscript.dismissRemoveLine")
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("scarecrow.mac.liveTranscript.removedLineNotice")
-        }
-    }
-
-    /// Read-only note that voice suggestions exist; nothing is named or hidden.
-    @ViewBuilder var liveSuggestionNoticeView: some View {
-        if model.liveSuggestionCount > 0 {
-            Text("\(model.liveSuggestionCount) voice suggestions — \(ScarecrowShadowSuggestion.notApplied)")
-                .scarecrowFont(ScarecrowFont.label)
-                .foregroundStyle(Color.scarecrowTextMuted)
-                .accessibilityIdentifier("scarecrow.mac.liveTranscript.suggestionNotice")
-        }
-    }
-
     var transcript: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             Text("LIVE TRANSCRIPT")
@@ -65,6 +20,7 @@ extension ScarecrowMacContentView {
             liveSyncNoticeView
             liveSuggestionNoticeView
             participantsWarningLabels
+            speakerEditsLockedView
             removedLineNoticeView
             ZStack(alignment: .bottom) {
                 let hasMirrorTurns = model.captureSpeakerTurns.map { !$0.isEmpty }
@@ -88,6 +44,7 @@ extension ScarecrowMacContentView {
                                                 onSpeakerOp: { _ = try await model.sendSpeakerOp($0) },
                                                 onEditSpeaker: presentSpeakerEditor,
                                                 onRemoveLine: { id in Task { await model.removeLine(id) } })
+                                            .disabled(model.speakerEditsUnavailableReason != nil)
                                         case .annotation(let annotation):
                                             // Same row layout and elapsed-only time as the turns
                                             // around it; the clock column belongs to the lane grid.
@@ -209,7 +166,10 @@ extension ScarecrowMacContentView {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(item: $speakerEditor) { editor in
             VStack(alignment: .trailing, spacing: ScarecrowDesign.Spacing.m) {
+                // A sheet left open when Process starts says why its edits are off.
                 ScarecrowSpeakerPopover(viewModel: editor)
+                    .disabled(model.speakerEditsUnavailableReason != nil)
+                speakerEditsLockedView
                 Button("Cancel") { speakerEditor = nil }.keyboardShortcut(.cancelAction).disabled(editor.isSending)
             }.padding(ScarecrowDesign.Spacing.m)
         }

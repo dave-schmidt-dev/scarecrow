@@ -56,7 +56,6 @@ public struct ScarecrowMacContentView: View {
     @State var confirmsDiscard = false
     @FocusState var captureFocusTarget: CaptureFocusTarget?
     @State var pendingPairingRemoval: ScarecrowPairingRemoval?
-    @State var isEditingSummary = false
     @State var selection: ScarecrowDesign.Destination? = .capture
     @State var renameTarget: ScarecrowMacRecordingRow?
     @State var detailsTarget: ScarecrowMacRecordingRow?
@@ -188,6 +187,7 @@ public struct ScarecrowMacContentView: View {
          connectionClient: (any ScarecrowModelConnectionServing)? = nil,
          componentDraftStorage: UserDefaults? = .standard,
          nearbyModel: ScarecrowMacNearbyViewModel? = nil,
+         recordingsModel: ScarecrowMacRecordingsViewModel? = nil,
          initialDestination: ScarecrowDesign.Destination = .capture) {
         self.model = model
         _selection = State(initialValue: initialDestination)
@@ -198,7 +198,7 @@ public struct ScarecrowMacContentView: View {
         let directory = (recordingsDirectory ?? ScarecrowMacLibraryLocation.resolve()).standardizedFileURL
         _recordingsDirectory = State(initialValue: directory)
         _shareExporter = State(initialValue: ScarecrowMacShareExporter(recordingsDirectory: directory))
-        let recordingsModel = ScarecrowMacRecordingsViewModel(recordingsDirectory: directory)
+        let recordingsModel = recordingsModel ?? ScarecrowMacRecordingsViewModel(recordingsDirectory: directory)
         _recordings = StateObject(wrappedValue: recordingsModel)
         _nearby = StateObject(wrappedValue: nearbyModel ?? ScarecrowMacNearbyViewModel(
             recordingsDirectory: directory,
@@ -284,11 +284,26 @@ public struct ScarecrowMacContentView: View {
             {
                 resetAnnotationPaneForSessionBoundary(startsFreshSession: startsFreshSession)
             }
+            // A new recording outranks landing on the last one.
+            if startsFreshSession { recordings.cancelOpenRequest() }
         }
         .onChange(of: model.legacyRecoveryNotice) { previous, notice in
             if (previous == nil) != (notice == nil) { recordings.refresh() }
         }
-        .onChange(of: model.pipelineFinishedRevision) { _, _ in recordings.refresh() }
+        .onChange(of: model.pipelineFinishedRevision) { _, _ in
+            // Land on the finished recording's Summary once the refreshed catalog lists it.
+            if let address = model.finishedRecordingAddress {
+                recordings.requestOpen(address: address, tab: "Summary", reviewTimedOut: model.reviewTimedOut)
+            } else {
+                recordings.cancelOpenRequest()
+                recordings.refresh()
+            }
+        }
+        .onChange(of: recordings.openRequest) { _, request in
+            if request != nil { selection = .recordings }
+        }
+        // Going somewhere else before the catalog answers withdraws the landing.
+        .onChange(of: selection) { _, _ in recordings.cancelPendingOpen() }
         .onChange(of: recordings.isRefreshing) { wasRefreshing, isRefreshing in
             if wasRefreshing && !isRefreshing && recordings.errorMessage == nil {
                 reconcileLegacyRecoveryNotice()

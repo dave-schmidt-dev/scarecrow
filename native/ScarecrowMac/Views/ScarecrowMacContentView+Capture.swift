@@ -275,7 +275,9 @@ extension ScarecrowMacContentView {
             .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 12))
 
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                if let request = model.pendingDecision,
+                if model.reviewTimedOut {
+                    expiredReviewPage
+                } else if let request = model.pendingDecision,
                    request.kind.caseInsensitiveCompare("summary") == .orderedSame {
                     summaryReviewPage(request)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)

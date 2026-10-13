@@ -195,6 +195,7 @@ TEST_FILES=(
   tests/test_native_runtime_input_switch.py
   tests/test_native_runtime_rotation_boundary.py
   tests/test_native_runtime_stop_metrics.py
+  tests/test_native_runtime_postprocessing.py
   tests/test_native_runtime_recall.py
   tests/test_native_runtime_response_status.py
   tests/test_native_runtime_terminal_latch.py
@@ -272,6 +273,7 @@ TEST_FILES=(
   tests/test_legacy_summary_producers.py
   tests/test_task_review.py
   tests/test_followup_time.py
+  tests/test_entity_reconcile.py
   tests/test_processing_steps.py
   tests/test_sys_audio.py
   tests/test_system_audio_terminal_integrity.py

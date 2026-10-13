@@ -232,9 +232,33 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
             )
         return super().request(request)
 
+    def _forget_withdrawn(self) -> None:
+        """Drop pending requests whose journal file was withdrawn (lock held).
+
+        A superseded request moves out of the journal; it must no longer replay
+        or accept an answer.
+        """
+        journal = self._journal_dir
+        if journal is None:
+            return
+        withdrawn = {
+            request.request_id
+            for request in self._pending
+            if not (journal / f"{request.request_id}.json").exists()
+        }
+        for request_id in withdrawn:
+            future = self._futures.pop(request_id, None)
+            if future is not None:
+                future.cancel()
+        if withdrawn:
+            self._pending = deque(
+                r for r in self._pending if r.request_id not in withdrawn
+            )
+
     def replay(self) -> list[DecisionRequest]:
         """Return each unresolved request once for the current connection."""
         with self._lock:
+            self._forget_withdrawn()
             requests = [
                 request
                 for request in self._pending
@@ -250,6 +274,7 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
 
     def resolve(self, result: DecisionResult) -> bool:
         with self._lock:
+            self._forget_withdrawn()
             journal = self._journal_dir
             request_path = journal / f"{result.request_id}.json" if journal else None
             resolved_path = (

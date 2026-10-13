@@ -1,0 +1,41 @@
+{
+  "request": {
+    "event": "decision_request",
+    "payload": {
+      "request_id": "review-v2-<sha256 of the reviewed version id>-0",
+      "kind": "summary",
+      "prompt": "Review the summary and tasks",
+      "options": [
+        "accept",
+        "edit"
+      ],
+      "context": {
+        "summary": "## Summary\n\nSynthetic summary.",
+        "tasks": [
+          {
+            "text": "synthetic task",
+            "owner": null,
+            "source": "explicit"
+          },
+          {
+            "text": "send the synthetic deck",
+            "owner": null,
+            "source": "generated"
+          }
+        ],
+        "substitutions": [],
+        "notice": null,
+        "round": 0
+      }
+    }
+  },
+  "response": {
+    "protocol": "scarecrow.native.bridge",
+    "version": 1,
+    "type": "decision",
+    "request_id": "review-v2-<sha256 of the reviewed version id>-0",
+    "kind": "summary",
+    "value": "{\"action\":\"edit\",\"feedback\":\"Name the synthetic owner on the deck task.\",\"tasks\":[{\"text\":\"send the synthetic deck\",\"owner\":\"Alderwood\"}],\"summary\":null}",
+    "accepted": true
+  }
+}

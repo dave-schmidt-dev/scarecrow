@@ -21,12 +21,17 @@ public struct ScarecrowBridgeDecisionSuggestion: Equatable, Sendable {
 }
 
 public struct ScarecrowBridgeDecisionRequest: Equatable, Sendable, Identifiable {
+    /// The review context's `notice` after a correction that could not be applied.
+    public static let correctionFailedNotice = "correction_failed"
+
     public let id: String
     public let kind: String
     public let prompt: String
     public let options: [String]
     public let summary: String?
-    public let tasks: [String]?
+    public let tasks: [ScarecrowReviewTask]?
+    public let substitutions: [ScarecrowReviewSubstitution]
+    public let notice: String?
     public let suggestion: ScarecrowBridgeDecisionSuggestion?
     public let prefill: String?
 
@@ -36,7 +41,9 @@ public struct ScarecrowBridgeDecisionRequest: Equatable, Sendable, Identifiable 
         prompt: String,
         options: [String],
         summary: String? = nil,
-        tasks: [String]? = nil,
+        tasks: [ScarecrowReviewTask]? = nil,
+        substitutions: [ScarecrowReviewSubstitution] = [],
+        notice: String? = nil,
         suggestion: ScarecrowBridgeDecisionSuggestion? = nil,
         prefill: String? = nil
     ) {
@@ -46,9 +53,17 @@ public struct ScarecrowBridgeDecisionRequest: Equatable, Sendable, Identifiable 
         self.options = options
         self.summary = summary
         self.tasks = tasks
+        self.substitutions = substitutions
+        self.notice = notice
         self.suggestion = suggestion
         self.prefill = prefill
     }
+
+    /// The one after-Stop review of the summary and its tasks.
+    public var isReview: Bool { kind.caseInsensitiveCompare("summary") == .orderedSame }
+
+    /// A re-ask after the previous correction could not be applied.
+    public var hasFailedCorrection: Bool { notice == Self.correctionFailedNotice }
 }
 
 public struct ScarecrowBridgeInputDevice: Equatable, Sendable, Identifiable {
@@ -168,6 +183,9 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
     public let summarySkipped: Bool?
     public let processingSkipped: Bool?
     public let discarded: Bool?
+    /// The finished recording's folder name on `pipeline_finished`; nil when nothing remains.
+    public let recordingAddress: String?
+    public let reviewTimedOut: Bool?
     public let recallHint: String?
     public let recallPriorSession: String?
     public let annotations: [ScarecrowBridgeAnnotation]?
@@ -213,6 +231,8 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         summarySkipped: Bool? = nil,
         processingSkipped: Bool? = nil,
         discarded: Bool? = nil,
+        recordingAddress: String? = nil,
+        reviewTimedOut: Bool? = nil,
         recallHint: String? = nil,
         recallPriorSession: String? = nil,
         annotations: [ScarecrowBridgeAnnotation]? = nil,
@@ -255,6 +275,8 @@ public struct ScarecrowBridgeEvent: Equatable, Sendable {
         self.summarySkipped = summarySkipped
         self.processingSkipped = processingSkipped
         self.discarded = discarded
+        self.recordingAddress = recordingAddress
+        self.reviewTimedOut = reviewTimedOut
         self.recallHint = recallHint
         self.recallPriorSession = recallPriorSession
         self.responseCommand = responseCommand
