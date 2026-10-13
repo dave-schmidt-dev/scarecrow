@@ -208,12 +208,9 @@ public struct ScarecrowLiveSummary: Equatable, Sendable {
         return shown
     }
 
-    /// `m:ss` under an hour, `h:mm:ss` from one hour.
+    /// Shared elapsed recording time as `MM:SS`, or `H:MM:SS` past an hour.
     public static func formatElapsed(_ seconds: Double) -> String {
-        let total = seconds.isFinite ? max(0, Int(min(seconds, 359_999))) : 0
-        let (hours, minutes, secs) = (total / 3600, (total % 3600) / 60, total % 60)
-        if hours > 0 { return String(format: "%d:%02d:%02d", hours, minutes, secs) }
-        return String(format: "%d:%02d", minutes, secs)
+        ScarecrowTranscriptBucket.elapsedLabel(seconds)
     }
 
     /// Elapsed time for VoiceOver, such as "1 hour 2 minutes 5 seconds", so a

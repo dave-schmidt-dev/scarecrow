@@ -328,8 +328,24 @@ final class ScarecrowLiveSummaryTests: XCTestCase {
         XCTAssertEqual(ScarecrowLiveSummary.labelIndexes(unstamped), [1])
     }
 
+    func testAllElapsedFormattersSharePaddedMinutesAndHours() {
+        for (seconds, expected) in [(5.0, "00:05"), (65.0, "01:05"),
+                                    (600.0, "10:00"), (3725.0, "1:02:05")] {
+            XCTAssertEqual(ScarecrowTranscriptBucket.elapsedLabel(seconds), expected)
+            XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(seconds), expected)
+            XCTAssertEqual(ScarecrowMacContentView.formatElapsed(seconds), expected)
+        }
+    }
+
+    func testCanonicalElapsedFormatterClampsBeforeIntegerConversion() {
+        for seconds in [Double.infinity, -.infinity, .nan, -1e30] {
+            XCTAssertEqual(ScarecrowTranscriptBucket.elapsedLabel(seconds), "00:00")
+        }
+        XCTAssertEqual(ScarecrowTranscriptBucket.elapsedLabel(1e30), "99:59:59")
+    }
+
     func testElapsedFormatsMinutesThenHours() {
-        XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(59), "0:59")
+        XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(59), "00:59")
         XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(754), "12:34")
         XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(3725), "1:02:05")
     }
@@ -519,7 +535,7 @@ final class ScarecrowLiveSummaryTests: XCTestCase {
             ]],
         ])
         XCTAssertEqual(summary.keyPoints.map(\.t), [nil, nil, nil])
-        XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(.infinity), "0:00")
+        XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(.infinity), "00:00")
         XCTAssertEqual(ScarecrowLiveSummary.spokenElapsed(.nan), "0 seconds")
         XCTAssertEqual(ScarecrowLiveSummary.formatElapsed(1e30), "99:59:59")
     }

@@ -241,6 +241,7 @@ def test_native_selection_regressions_execute(tmp_path):
         "native/ScarecrowMac/Models/ScarecrowBridgeAudioControls.swift",
         "native/ScarecrowMac/Models/ScarecrowLiveRecordingTypes.swift",
         "native/ScarecrowMac/Models/ScarecrowLiveSpeakerTypes.swift",
+        "native/ScarecrowMac/Models/ScarecrowTranscriptTypes.swift",
         "native/ScarecrowMac/Models/ScarecrowLiveSummary.swift",
         "native/ScarecrowMac/Models/ScarecrowLiveSummaryAssembly.swift",
         "native/ScarecrowMac/Models/ScarecrowSpeakerTurn.swift",
@@ -261,6 +262,17 @@ def test_native_selection_regressions_execute(tmp_path):
     parts = []
     for model_path in paths:
         part = (root / model_path).read_text()
+        if model_path.endswith("ScarecrowTranscriptTypes.swift"):
+            # Summary delegates to the canonical Foundation elapsed formatter.
+            # Telemetry below it belongs to the full AppKit/SwiftUI app graph.
+            boundary = "\n@MainActor\npublic final class ScarecrowMacCaptureTelemetry"
+            assert part.count(boundary) == 1
+            part = part.split(boundary, 1)[0]
+            part = "\n".join(
+                line
+                for line in part.splitlines()
+                if not line.startswith("import ") or line == "import Foundation"
+            )
         if model_path.endswith("ScarecrowTranscriptFormat.swift"):
             # Include the production Foundation value/validator/display model;
             # its separate recorder extension requires the full AppKit VM graph.

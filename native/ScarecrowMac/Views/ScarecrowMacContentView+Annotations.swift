@@ -488,7 +488,7 @@ extension ScarecrowMacContentView {
     }
 
     static func formatElapsed(_ value: Double) -> String {
-        String(format: "%02d:%02d", Int(value) / 60, Int(value) % 60)
+        ScarecrowTranscriptBucket.elapsedLabel(value)
     }
 
     var textSize: ScarecrowMacTextSize {

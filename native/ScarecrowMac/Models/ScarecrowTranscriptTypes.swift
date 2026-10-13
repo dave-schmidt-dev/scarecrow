@@ -108,7 +108,7 @@ public struct ScarecrowTranscriptBucket: Equatable, Identifiable {
 
     /// Elapsed recording time as `MM:SS`, or `H:MM:SS` past an hour.
     public static func elapsedLabel(_ seconds: Double) -> String {
-        let total = Int(max(0, seconds))
+        let total = seconds.isFinite ? Int(max(0, min(seconds, 359_999))) : 0
         let hours = total / 3600
         let minutes = (total % 3600) / 60
         let secs = total % 60
