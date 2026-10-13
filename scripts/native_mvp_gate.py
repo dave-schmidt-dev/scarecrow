@@ -21,6 +21,11 @@ from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
+try:
+    from scripts import native_defaults_guard as defaults_guard
+except ModuleNotFoundError:  # run as a script: scripts/ is sys.path[0]
+    import native_defaults_guard as defaults_guard
+
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "native" / "ScarecrowMVP.xcodeproj"
 MODES = {"shared", "ios", "mac", "companion", "all", "cleanup", "mac-ui"}
@@ -771,6 +776,7 @@ def main() -> int:
             progress("iOS target is predeclared; app lane source is not present yet")
     if args.mode in {"mac", "all"}:
         if has_swift_sources("ScarecrowMac", "ScarecrowMacTests"):
+            leaked_before = defaults_guard.count_test_keys()
             run_with_native_temp_hygiene(
                 lambda: run_tests(
                     "ScarecrowMacTests",
@@ -779,6 +785,7 @@ def main() -> int:
                     xcode_timeout=xcode_timeout,
                 )
             )
+            defaults_guard.require_no_new_test_keys(leaked_before)
         else:
             progress("Mac target is predeclared; app lane source is not present yet")
     if args.mode == "all":

@@ -2755,8 +2755,11 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(summary.recordingsDirectory.path, "/tmp/recordings")
     }
 
-    func testNearbyRefreshRestoresExplicitUnpairedStateAndStatus() {
-        let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)")
+    func testNearbyRefreshRestoresExplicitUnpairedStateAndStatus() throws {
+        let suiteName = "scarecrow-mac-pair-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)", defaults: defaults)
         let model = ScarecrowMacNearbyViewModel(keychain: keychain)
         model.refresh()
         XCTAssertEqual(model.state, .notPaired)
@@ -2831,14 +2834,17 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertEqual(bridge.reconfiguredDirectories, ["/tmp/new-library"])
     }
 
-    func testCatalogAndNearbyModelsReconfigureTheirRecordingRoot() {
+    func testCatalogAndNearbyModelsReconfigureTheirRecordingRoot() throws {
         let first = URL(fileURLWithPath: "/tmp/recordings")
         let selected = URL(fileURLWithPath: "/tmp/recordings/../new-library")
         let catalog = ScarecrowMacRecordingsViewModel(recordingsDirectory: first)
         catalog.reconfigure(recordingsDirectory: selected)
         XCTAssertEqual(catalog.recordingsDirectory.path, "/tmp/new-library")
 
-        let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)")
+        let suiteName = "scarecrow-mac-pair-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)", defaults: defaults)
         let nearby = ScarecrowMacNearbyViewModel(keychain: keychain, recordingsDirectory: first)
         nearby.reconfigure(recordingsDirectory: selected)
         XCTAssertEqual(nearby.recordingsDirectory.path, "/tmp/new-library")

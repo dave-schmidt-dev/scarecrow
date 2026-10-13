@@ -673,9 +673,17 @@ def test_ui_cleanup_is_nonce_pid_and_url_bounded(tmp_path, monkeypatch) -> None:
     assert not directory.exists() and not calls
 
 
-def test_publication_and_normal_mac_modes_exclude_root_ui_journeys(monkeypatch) -> None:
+def test_publication_and_normal_mac_modes_exclude_root_ui_journeys(
+    monkeypatch, tmp_path
+) -> None:
     from scripts import native_mvp_gate as gate
+    from tests._native_defaults_fake import fake_defaults_env, install_fake_defaults
 
+    # The Mac lane reads the app's defaults domain; only a fake may answer here.
+    install_fake_defaults(tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    for name, value in fake_defaults_env(tmp_path).items():
+        monkeypatch.setenv(name, value)
     calls = []
     monkeypatch.setattr(
         gate, "_exec_under_ui_lock", lambda mode: calls.append(("lock", mode))

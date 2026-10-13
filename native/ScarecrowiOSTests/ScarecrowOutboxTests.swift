@@ -255,7 +255,9 @@ final class ScarecrowOutboxTests: XCTestCase {
                 expiresAt: now.addingTimeInterval(-1), idle: 5, now: now),
             0)
 
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: "scarecrow-pairing-timeout-\(UUID().uuidString)"))
+        let suiteName = "scarecrow-pairing-timeout-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let client = ScarecrowNearbyPairingClient(
             keychain: ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests", defaults: defaults))
         let started = Date()
