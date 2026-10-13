@@ -303,9 +303,13 @@ def test_five_faint_voices_each_get_a_cluster_under_a_five_member_pool(tmp_path,
 def test_a_line_resembling_no_cluster_does_not_inherit_the_previous_one(
     tmp_path, rig, sys_members
 ):
-    """All similarities near 0 and a top-two margin under 0.05 is no evidence."""
+    """A low-similarity line is not ambiguous inheritance evidence."""
     probe = np.zeros(256)
     probe[1], probe[50] = 0.03, np.sqrt(1 - 0.03**2)  # 0.03 to cluster 1, 0 to 2
+    if sys_members == 2:
+        # At capacity, preserve this test's forced-nearest intent above the new
+        # placeholder threshold while remaining below the unchanged join bar.
+        probe[1], probe[50] = 0.35, np.sqrt(1 - 0.35**2)
     items = [
         Item(f"line_{n}", "sys", "?", "normal", tone(2), words(6), vector)
         for n, vector in ((1, unit(1)), (2, unit(2)), (3, probe))
@@ -322,7 +326,7 @@ def test_a_line_resembling_no_cluster_does_not_inherit_the_previous_one(
         assert [o["cluster"] for o in r.ops() if o["op"] == "bind"][-1] == "c:sys:3"
     else:  # at capacity: forced into the nearest cluster, at its real similarity
         assert last["cluster"] == "c:sys:1"
-        assert last["confidence"] == pytest.approx(0.03, abs=1e-3)
+        assert last["confidence"] == pytest.approx(0.35, abs=1e-3)
 
 
 def test_one_pick_flips_a_swapped_voice_earlier_and_later(tmp_path, rig):

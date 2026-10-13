@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from scarecrow.live_speaker_labels import append_op
 from scarecrow.summarizer import (
     _generate,
     _write_error_summary,
@@ -13,7 +14,7 @@ from scarecrow.summarizer import (
     summarize_session_segments,
 )
 from scarecrow.summarizer.backends import bind_summary_job
-from scarecrow.summarizer.generation import admit_generation
+from scarecrow.summarizer.generation import admit_generation, overlay_live_speakers
 from tests.test_summary_requests import (
     ExistingOwner,
     FakeCompletion,
@@ -167,3 +168,66 @@ def test_bound_qualified_intent_cannot_discover_legacy_without_admission(
         assert summarize_session(session) is None
         assert summarize_session_segments(session, 2) is None
     assert all((session / name).read_bytes() == data for name, data in before.items())
+
+
+def test_roster_placeholders_use_automatic_overlay_rule(tmp_path):
+    session = tmp_path / "session"
+    session.mkdir()
+    journal_entries = [(f"e{index}", "sys") for index in range(3)]
+    append_op(
+        session,
+        {
+            "op": "roster",
+            "members": [
+                {"id": "ls:1", "name": "Avery", "home": "sys"},
+                {"id": "ls:2", "name": "Blake", "home": "sys"},
+            ],
+        },
+        entries=journal_entries,
+    )
+    for entry_id, speaker_id, cluster in (
+        ("e0", "ls:voice:sys:3", "c:sys:3"),
+        ("e1", "ls:voice:sys:3", "c:sys:3"),
+        ("e2", "ls:1", "c:sys:1"),
+    ):
+        append_op(
+            session,
+            {
+                "op": "detect",
+                "entry_id": entry_id,
+                "speaker_id": speaker_id,
+                "cluster": cluster,
+                "confidence": 1.0,
+            },
+            entries=journal_entries,
+        )
+    projection = {
+        "entries": [
+            {
+                "entry_id": f"e{index}",
+                "source": "sys",
+                "entry_type": "transcript",
+                "source_digest": f"d{index}",
+            }
+            for index in range(3)
+        ]
+    }
+    events = [
+        {"type": "transcript", "_source_entry_digest": "d0"},
+        {"type": "transcript", "speaker": "Diarized", "_source_entry_digest": "d1"},
+        {
+            "type": "transcript",
+            "speaker": "Diarized",
+            "speaker_auto": True,
+            "_source_entry_digest": "d2",
+        },
+    ]
+    result = overlay_live_speakers(events, projection, session)
+    lines = {
+        event.get("_source_entry_digest"): event
+        for event in result
+        if event.get("type") == "transcript"
+    }
+    assert lines["d0"]["speaker"] == "Speaker 1" and lines["d0"]["speaker_auto"] is True
+    assert lines["d1"]["speaker"] == "Diarized" and "speaker_auto" not in lines["d1"]
+    assert lines["d2"]["speaker"] == "Avery" and "speaker_auto" not in lines["d2"]

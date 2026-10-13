@@ -85,10 +85,10 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
     only where no speaker exists. Lines the owner removed are dropped, so they
     reach neither summary nor tasks.
 
-    With a roster the set is closed: a CONTEXT note lists every attendee in
-    roster order (silent members included) and each roster name sets
-    ``speaker`` over any diarization name, without ``speaker_auto``. A missing
-    or unusable journal is a no-op.
+    With a roster a CONTEXT note lists every attendee in roster order (silent
+    members included). Attendee names override diarization; unmatched
+    placeholder names follow the automatic open-set rule and only fill an empty
+    event speaker. A missing or unusable journal is a no-op.
     """
     from scarecrow.live_speaker_labels import JOURNAL_FILENAME, read_ops
     from scarecrow.recording_voice_assignments import live_journal_view
@@ -130,7 +130,7 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
         keep = not is_line or event.get("_human_voice_override")
         if hit is None or keep:
             result.append(event)
-        elif view.attendees:  # roster names override diarization names
+        elif view.attendees and hit[0] in view.attendees:
             result.append(
                 {
                     **{k: v for k, v in event.items() if k != "speaker_auto"},

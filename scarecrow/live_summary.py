@@ -19,10 +19,9 @@ import os
 import signal
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from pathlib import Path
 
-from scarecrow.live_speaker_changes import active_ops, canonicalizer
 from scarecrow.live_speaker_labels import LiveSpeakerState, fold, read_ops
 from scarecrow.live_summary_activity import LiveSummaryActivityMixin
 from scarecrow.live_summary_annotations import LiveSummaryAnnotationMixin
@@ -76,21 +75,6 @@ _NAME_OPS = frozenset({"label", "merge", "undo", "roster", "bind", "exclude"})
 _REEMIT_OPS = _NAME_OPS | {"assign", "unsplit"}
 _ANNOTATION_TYPES = frozenset({"note", "annotation_update", "annotation_delete"})
 EmitCallback = Callable[[dict[str, object]], object]
-
-
-def _is_automatic_library_name(info: Mapping) -> bool:
-    """True for a roster name that came only from a high-tier voice-library match.
-
-    The detector writes a ``detect`` op ``name`` only for a ``high`` tier library
-    match of a cluster centroid, so a non-default, non-human, non-provisional
-    speaker carries exactly that evidence. Human labels are handled separately and
-    always override this name in the fold.
-    """
-    return (
-        info.get("human") is not True
-        and info.get("default") is False
-        and bool(str(info.get("name", "")).strip())
-    )
 
 
 def _finite_elapsed(value: object) -> float:
@@ -698,16 +682,3 @@ class LiveSummaryScheduler(
             return dict(self._projection_speakers)
         state = self._fold(ops, entries)
         return {eid: str(state.assignments.get(eid, "unknown")) for eid, _ in entries}
-
-    def _name_index(self) -> tuple[dict[str, str], Callable[[str], str]]:
-        with self._lock:
-            entries, ops = list(self._entries), list(self._speaker_ops)
-        state = self._fold(ops, entries)
-        names = {
-            str(sid): str(info.get("name", sid))
-            for sid, info in state.speakers.items()
-            if isinstance(info, Mapping)
-            and info.get("provisional") is not True
-            and (info.get("human") is True or _is_automatic_library_name(info))
-        }
-        return names, canonicalizer(active_ops(ops))

@@ -274,9 +274,10 @@ def live_journal_view(ops: list[dict], entries) -> LiveJournalView:
     defaults, provisional speakers, and split lines (parent and every ``~k``
     sub-entry) are never returned, nor are removed (``exclude``) lines.
 
-    With a roster every kept line has a member name; only the entries in
-    ``human_entries`` (a human pick of that line) are human, so one pick no
-    longer marks every line of a voice human.
+    With a roster every kept line has a member or placeholder name. A bound
+    placeholder resolves to its member; an unbound one is an automatic
+    ``Speaker N`` name. Only entries in ``human_entries`` are human, so one pick
+    no longer marks every line of a voice human.
     """
     from .live_speaker_changes import active_ops, canonicalizer
     from .live_speaker_labels import fold, speaker_entries
@@ -287,7 +288,11 @@ def live_journal_view(ops: list[dict], entries) -> LiveJournalView:
     if state.roster:
         picked = state.human_entries
         roster_names = {
-            entry_id: (str(state.speakers[member]["name"]), entry_id not in picked)
+            entry_id: (
+                str(state.speakers[member]["name"]),
+                bool(state.speakers[member].get("placeholder"))
+                or entry_id not in picked,
+            )
             for entry_id, member in state.assignments.items()
             if entry_id not in hidden and member in state.speakers
         }

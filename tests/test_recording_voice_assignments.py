@@ -198,3 +198,28 @@ def test_identical_source_cannot_borrow_foreign_recording_assignments(tmp_path):
     )
     with pytest.raises(DocumentSourceConflictError, match="foreign voice"):
         store.load_document("other")
+
+
+def test_roster_view_names_unbound_placeholders_as_automatic(tmp_path):
+    from types import SimpleNamespace
+
+    from scarecrow.live_speaker_roster import placeholder_id
+    from scarecrow.recording_voice_assignments import live_journal_view
+
+    entries = [SimpleNamespace(entry_id="e1", source="sys", entry_type="transcript")]
+    roster = {
+        "op": "roster",
+        "members": [
+            {"id": "ls:1", "name": "Avery", "home": "sys"},
+            {"id": "ls:2", "name": "Blake", "home": "sys"},
+        ],
+    }
+    detect = {
+        "op": "detect",
+        "entry_id": "e1",
+        "speaker_id": placeholder_id("sys", 3),
+        "cluster": "c:sys:3",
+    }
+    view = live_journal_view([roster, detect], entries)
+    assert view.names == {"e1": ("Speaker 1", True)}
+    assert view.attendees == ("Avery", "Blake")

@@ -14,9 +14,16 @@ polls the journal and calls these helpers with its lock held:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
-from scarecrow.live_speaker_roster import ROSTER_OPS
+from scarecrow.live_speaker_changes import active_ops, canonicalizer
+from scarecrow.live_speaker_roster import (
+    ROSTER_OPS,
+    active_members,
+    effective_bindings,
+    is_placeholder_id,
+    member_resolver,
+)
 
 ATTRIBUTION_MAY_LAG = "attribution_may_lag"
 _MOVING_OPS = frozenset({"roster", "bind"})
@@ -24,6 +31,49 @@ _MOVING_OPS = frozenset({"roster", "bind"})
 
 class LiveSummaryRosterMixin:
     """Journal-driven history and pending-line upkeep for the live scheduler."""
+
+    def _name_index(self) -> tuple[dict[str, str], Callable[[str], str]]:
+        """Return current labels and canonicalize named placeholders to members."""
+        with self._lock:
+            entries, ops = list(self._entries), list(self._speaker_ops)
+        state = self._fold(ops, entries)
+        names = {
+            str(sid): str(info.get("name", sid))
+            for sid, info in state.speakers.items()
+            if isinstance(info, Mapping)
+            and info.get("provisional") is not True
+            and (
+                info.get("human") is True
+                or info.get("placeholder") is True
+                or _is_automatic_library_name(info)
+            )
+        }
+
+        active = active_ops(ops)
+        base_canonical = canonicalizer(active)
+        members = active_members(active)
+        bindings = effective_bindings(
+            active, member_resolver(active, members, base_canonical)
+        )
+        placeholder_members = {}
+        for op in active:
+            speaker_id, cluster = op.get("speaker_id"), op.get("cluster")
+            if op.get("op") != "detect" or not is_placeholder_id(speaker_id):
+                continue
+            if not isinstance(cluster, str):
+                continue
+            parts = cluster.split(":")
+            if len(parts) != 3 or parts[0] != "c":
+                continue
+            bound = bindings.get((parts[1], cluster))
+            if bound is not None:
+                placeholder_members[str(speaker_id)] = bound[0]
+
+        def canonical(speaker_id: str) -> str:
+            current = base_canonical(speaker_id)
+            return placeholder_members.get(current, current)
+
+        return names, canonical
 
     def _note_roster_history(
         self, new_ops: Sequence[Mapping], ops: Sequence[Mapping]
@@ -88,3 +138,12 @@ class LiveSummaryRosterMixin:
         self._pending_words = sum(
             len(line.text.split()) for line in self._pending_lines
         )
+
+
+def _is_automatic_library_name(info: Mapping) -> bool:
+    """True for a folded non-default, non-human detected library name."""
+    return (
+        info.get("human") is not True
+        and info.get("default") is False
+        and bool(str(info.get("name", "")).strip())
+    )

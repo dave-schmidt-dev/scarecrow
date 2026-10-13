@@ -2,7 +2,8 @@
 
 A ``roster`` op declares the meeting's participants (0 to 12 members). While the
 latest non-undone roster op has members, the fold is closed: every transcript
-entry resolves to exactly one member and ``speakers`` lists only the members.
+entry resolves to a member or an unmatched placeholder voice and ``speakers``
+lists the members followed by visible placeholders.
 An empty roster, or one undone, returns the journal to open-set behavior.
 
 Journaled shapes (``op``, ``op_id`` and ``ts`` as for every journal op):
@@ -16,12 +17,14 @@ Journaled shapes (``op``, ``op_id`` and ``ts`` as for every journal op):
   Admission refuses a split child id (``<parent>~<k>``): remove the whole line.
   A child ``exclude`` already journaled still folds (it hides that part live).
 
-Resolution per entry, strongest first: line-only human ``assign`` to a member,
-latest human ``bind`` of the entry's cluster, latest auto ``bind``, the
-``detect`` speaker when it is a member, a casefolded name match of the entry's
-pre-roster speaker, the previous same-source entry's member, then the source
-prior. Ids of members from superseded roster ops resolve to the current member
-with the same casefolded name, so editing the roster keeps earlier evidence.
+At a full source pool, a line below cosine 0.30 from every cluster opens an
+unbound placeholder voice (up to eight per source); a human bind can name that
+voice later. Resolution per entry, strongest first: line-only human ``assign``,
+latest human ``bind``, latest auto ``bind``, a placeholder ``detect`` speaker,
+the member ``detect`` speaker, a casefolded name match of the entry's pre-roster
+speaker, the previous same-source member, then the source prior. Placeholder ids
+never resolve as roster members. Member ids from superseded roster ops resolve
+to the current member with the same casefolded name.
 
 A human ``bind`` of a cluster to a member displaces the other clusters of its
 source that an auto ``bind`` holds on that member: they take the member the
@@ -52,6 +55,28 @@ _ID_KEYS = ("speaker_id", "from_speaker_id", "into_speaker_id", "member")
 # Ops that create or reshape speakers; a closed set rejects them at admission.
 _OPEN_SET_ONLY = frozenset({"label", "merge", "split", "unsplit"})
 PROCESSING_REFUSAL = "Speaker changes are unavailable while the recording processes."
+
+
+def placeholder_id(source: str, number: int) -> str:
+    """Return the stable speaker id for one source's numbered placeholder."""
+    if source not in BIND_SOURCES or number < 1:
+        raise ValueError("placeholder needs a mic/sys source and positive number")
+    return f"ls:voice:{source}:{number}"
+
+
+def is_placeholder_id(speaker_id: object) -> bool:
+    """True for a well-formed placeholder id, which can never be a member id."""
+    if not isinstance(speaker_id, str):
+        return False
+    parts = speaker_id.split(":")
+    return (
+        len(parts) == 4
+        and parts[:2] == ["ls", "voice"]
+        and parts[2] in BIND_SOURCES
+        and parts[3].isascii()
+        and parts[3].isdigit()
+        and int(parts[3]) > 0
+    )
 
 
 class RosterFold(NamedTuple):
@@ -145,6 +170,21 @@ def active_members(active: Sequence[Mapping[str, object]]) -> list[dict[str, str
         if op.get("op") == "roster":
             members = members_of(op)
     return members
+
+
+def member_resolver(
+    active: Sequence[Mapping[str, object]],
+    members: Sequence[Mapping[str, str]],
+    canon: Callable[[str], str] | None = None,
+) -> Callable[[object], str | None]:
+    """Resolve historical roster ids to current ids by name and canonical id."""
+    by_name = {m["name"].casefold(): m["id"] for m in members}
+    historic: dict[str, str] = {}
+    for op in active:
+        if op.get("op") == "roster":
+            historic.update({m["id"]: m["name"].casefold() for m in members_of(op)})
+    canonicalize = canon if canon is not None else lambda value: value
+    return lambda raw: by_name.get(historic.get(canonicalize(str(raw)), ""))
 
 
 def current_members(ops: Sequence[Mapping[str, object]]) -> list[dict[str, str]]:
@@ -305,28 +345,39 @@ def fold_roster(
     entry and display name per speaker id; they only feed the name match and
     never gate the roster evidence read from ``active`` directly.
     """
-    by_name = {m["name"].casefold(): m["id"] for m in members}
-    historic: dict[str, str] = {}
-    for op in active:
-        historic.update({m["id"]: m["name"].casefold() for m in members_of(op)})
-
-    def member_for(raw_id: object) -> str | None:
-        folded = historic.get(canon(str(raw_id)))
-        return by_name.get(folded) if folded else None
+    by_name = {member["name"].casefold(): member["id"] for member in members}
+    member_for = member_resolver(active, members, canon)
 
     detected: dict[str, str] = {}
+    placeholder_detected: dict[str, str] = {}
+    placeholder_order: dict[str, int] = {}
     cluster_of: dict[str, str] = {}
     pinned: dict[str, str] = {}
     for op in active:
         kind, entry_id = op.get("op"), str(op.get("entry_id", ""))
-        member = member_for(op.get("speaker_id", ""))
         if kind == "detect":
-            if member is not None:
-                detected[entry_id] = member
+            raw_speaker = op.get("speaker_id", "")
+            if is_placeholder_id(raw_speaker):
+                placeholder_order.setdefault(
+                    str(raw_speaker), len(placeholder_order) + 1
+                )
+                placeholder_detected[entry_id] = str(raw_speaker)
+                detected.pop(entry_id, None)
+            else:
+                member = member_for(raw_speaker)
+                if member is not None:
+                    detected[entry_id] = member
+                else:
+                    detected.pop(entry_id, None)
+                placeholder_detected.pop(entry_id, None)
             if isinstance(op.get("cluster"), str):
                 cluster_of[entry_id] = str(op["cluster"])
-        elif kind == "assign" and member is not None:
-            pinned[entry_id] = member
+        elif kind == "assign":
+            raw_speaker = op.get("speaker_id", "")
+            if not is_placeholder_id(raw_speaker):
+                member = member_for(raw_speaker)
+                if member is not None:
+                    pinned[entry_id] = member
     bound = effective_bindings(active, member_for)
 
     prior = source_priors(members)
@@ -345,7 +396,11 @@ def fold_roster(
                 human.add(entry_id)
         else:
             name = old_names.get(old_assignments.get(entry_id, ""), "")
-            member = detected.get(entry_id) or by_name.get(name.casefold())
+            member = (
+                placeholder_detected.get(entry_id)
+                or detected.get(entry_id)
+                or by_name.get(name.casefold())
+            )
         member = member or previous.get(source) or prior.get(source, prior["sys"])
         assignments[entry_id] = member
         if entry_id not in hidden:
@@ -363,4 +418,20 @@ def fold_roster(
         }
         for index, m in enumerate(members)
     }
+    visible_placeholders = {
+        assignments[entry_id]
+        for entry_id, _ in entry_list
+        if entry_id not in hidden and is_placeholder_id(assignments[entry_id])
+    }
+    for speaker_id, number in placeholder_order.items():
+        if speaker_id in visible_placeholders:
+            speakers[speaker_id] = {
+                "name": f"Speaker {number}",
+                "human": False,
+                "color_index": len(members) + number - 1,
+                "default": True,
+                "provisional": False,
+                "roster": False,
+                "placeholder": True,
+            }
     return RosterFold(assignments, speakers, roster, prior, frozenset(human))

@@ -12,24 +12,24 @@ into voices instead:
   of 0.53-0.69, so a 0.55 join opens duplicate clusters of one voice, those
   fill the capacity, and a real voice never gets a cluster of its own, while a
   0.70 change bar almost never adapts a centroid.
-  A source holds at most one cluster per pool member: the members whose home is
-  that source or ``any``, or the whole roster when none match. Beyond that the
-  vector is forced into the nearest cluster.
+  A source holds at most one member cluster per pool member: the members whose
+  home is that source or ``any``, or the whole roster when none match. At
+  capacity, a vector below ``ROSTER_NEW_VOICE`` opens an unbound placeholder
+  (up to ``MAX_PLACEHOLDERS``); other vectors are forced into the nearest cluster.
 * A new cluster gets an auto ``bind`` to the best library match among the
   pool members no cluster of the source holds yet (library evidence is
   optional and may be empty), else the next such member in roster order.
-* Every entry gets a ``detect`` with the cluster key and the cluster's
-  currently bound member. A line with fewer than 3 words or under 1.5 s of
-  speech inherits the previous same-source entry's cluster instead of joining
-  or creating by vector. So does a top-two cluster margin under 0.05, but only
-  when the best cluster reaches the join bar: a line that resembles no cluster
-  carries no evidence to inherit, so it opens a cluster or, at capacity, is
-  forced into the nearest one.
+* Every entry gets a ``detect`` with its cluster key and either the bound member
+  or that cluster's ``ls:voice:<source>:<n>`` placeholder id. A line with fewer
+  than 3 words or under 1.5 s of speech inherits the previous same-source entry's
+  cluster instead of joining or creating by vector. So does a top-two cluster
+  margin under 0.05, but only when the best cluster reaches the join bar.
 
 Bindings are never cached: each transaction re-derives them from the reconciled
 journal (latest human bind, else latest auto bind, superseded member ids mapped
-by name), so a roster edit rebuilds them and a cluster whose member left the
-roster is rebound. Clusters learn labels only from human provenance
+by name), so a roster edit rebuilds them. A regular cluster whose member left
+the roster is rebound; an originally-placeholder cluster stays unbound if its
+human-picked member leaves. Clusters learn labels only from human provenance
 (``LiveSpeakerState.human_entries``): a line-only human ``assign`` seeds a
 pinned cluster from that line's cached vector; auto binds and detects never
 teach a cluster anything. A removed line (an active ``exclude``, split children
@@ -57,7 +57,12 @@ import numpy as np
 
 from .live_speaker_changes import active_ops, speech_seconds, unit
 from .live_speaker_labels import append_op, fold, journal_transaction, read_ops
-from .live_speaker_roster import active_members, effective_bindings, members_of
+from .live_speaker_roster import (
+    active_members,
+    effective_bindings,
+    member_resolver,
+    placeholder_id,
+)
 from .live_speaker_split import split_parent
 
 VECTOR_CACHE_SIZE = 2000
@@ -66,6 +71,8 @@ MIN_SPEECH_SECONDS = 1.5
 MIN_MARGIN = 0.05
 ROSTER_JOIN = 0.45  # cosine to join a cluster; the open-set 0.55 starves capacity
 ROSTER_CHANGE = 0.50  # cosine at which a cluster's centroid adapts
+ROSTER_NEW_VOICE = 0.30  # below this at capacity, open an unmatched placeholder
+MAX_PLACEHOLDERS = 8
 _KEY = re.compile(r"^c:(?:mic|sys):(\d+)$")
 
 
@@ -86,6 +93,7 @@ class RosterCluster:
     centroid: np.ndarray
     count: int = 1
     pin: str | None = None
+    placeholder: bool = False
 
 
 @dataclass
@@ -110,16 +118,6 @@ def is_short(words: Sequence | None, audio: np.ndarray, rate: int) -> bool:
 def pool_for(members: Sequence[Mapping[str, str]], source: str):
     """Members a source can hold: home matches, else the whole roster."""
     return [m for m in members if m["home"] in (source, "any")] or list(members)
-
-
-def member_resolver(active: Sequence[Mapping[str, object]], members):
-    """Map a member id of any roster op to the current member with its name."""
-    by_name = {m["name"].casefold(): m["id"] for m in members}
-    historic: dict[str, str] = {}
-    for op in active:
-        if op.get("op") == "roster":
-            historic.update({m["id"]: m["name"].casefold() for m in members_of(op)})
-    return lambda raw: by_name.get(historic.get(str(raw), ""))
 
 
 def current_bindings(active, resolve) -> dict[tuple[str, str], tuple[str, str]]:
@@ -222,8 +220,15 @@ def _load(source: str, clusters, bindings) -> Counter:
     )
 
 
-def _plan(rs: RosterState, source: str, vector, short: bool, capacity: int):
-    """``(target, confidence, adapt, inherited)``; no target opens a cluster."""
+def _plan(
+    rs: RosterState,
+    source: str,
+    vector,
+    short: bool,
+    capacity: int,
+    bound_clusters: set[str],
+):
+    """Return target and whether a new placeholder should open."""
     clusters = rs.clusters.setdefault(source, [])
     sims = [float(np.dot(c.centroid, vector)) for c in clusters]
     ranked = sorted(range(len(sims)), key=sims.__getitem__, reverse=True)
@@ -231,12 +236,28 @@ def _plan(rs: RosterState, source: str, vector, short: bool, capacity: int):
     previous = next((c for c in clusters if c.key == rs.last_cluster.get(source)), None)
     ambiguous = margin < MIN_MARGIN and sims[ranked[0]] >= rs.join
     if previous is not None and (short or ambiguous):
-        return previous, sims[clusters.index(previous)], False, True
-    regular = sum(1 for c in clusters if c.pin is None)
-    if ranked and (sims[ranked[0]] >= rs.join or regular >= capacity):
+        return previous, sims[clusters.index(previous)], False, True, False
+    member_clusters = sum(
+        1
+        for c in clusters
+        if c.pin is None and (not c.placeholder or c.key in bound_clusters)
+    )
+    placeholder_count = sum(c.placeholder for c in clusters)
+    if ranked and sims[ranked[0]] >= rs.join:
         best = sims[ranked[0]]
-        return clusters[ranked[0]], best, best >= rs.change, False
-    return None, 1.0, False, False
+        return clusters[ranked[0]], best, best >= rs.change, False, False
+    if member_clusters < capacity:
+        return None, 1.0, False, False, False
+    if (
+        ranked
+        and sims[ranked[0]] < ROSTER_NEW_VOICE
+        and placeholder_count < MAX_PLACEHOLDERS
+    ):
+        return None, 1.0, False, False, True
+    if ranked:
+        best = sims[ranked[0]]
+        return clusters[ranked[0]], best, best >= rs.change, False, False
+    return None, 1.0, False, False, False
 
 
 def emit_roster_detect(
@@ -273,9 +294,9 @@ def emit_roster_detect(
         def write(op: dict[str, object]) -> None:
             append_op(session_dir, op, entries=entries, transaction=tx)
 
-        for home, found in rs.clusters.items():  # voices of a member who left
+        for home, found in rs.clusters.items():  # member voices of a member who left
             load = _load(home, found, bindings)
-            for cluster in (c for c in found if c.pin is None):
+            for cluster in (c for c in found if c.pin is None and not c.placeholder):
                 if (home, cluster.key) not in bindings:
                     pool = pool_for(members, home)
                     member = _choose_member(pool, load, cluster.centroid, library)
@@ -284,18 +305,29 @@ def emit_roster_detect(
                     load[member] += 1
 
         pool = pool_for(members, source)
-        target, confidence, adapt, inherited = _plan(
-            rs, source, vector, short, len(pool)
+        bound_clusters = {
+            cluster for bound_source, cluster in bindings if bound_source == source
+        }
+        target, confidence, adapt, inherited, open_placeholder = _plan(
+            rs, source, vector, short, len(pool), bound_clusters
         )
         if target is None:
             key = f"c:{source}:{rs.issued.get(source, 0) + 1}"
-            load = _load(source, rs.clusters[source], bindings)
-            owner = _choose_member(pool, load, vector, library)
-            write(_auto_bind(source, key, owner))
+            if open_placeholder:
+                owner = placeholder_id(source, rs.issued.get(source, 0) + 1)
+            else:
+                load = _load(source, rs.clusters[source], bindings)
+                owner = _choose_member(pool, load, vector, library)
+                write(_auto_bind(source, key, owner))
         else:
             key = target.key
             bound = bindings.get((source, key))
-            owner = bound[0] if bound else pins.get(key, pool[0]["id"])
+            if bound:
+                owner = bound[0]
+            elif target.placeholder:
+                owner = placeholder_id(source, int(target.key.rsplit(":", 1)[1]))
+            else:
+                owner = pins.get(key, pool[0]["id"])
         write(
             {
                 "op": "detect",
@@ -306,7 +338,9 @@ def emit_roster_detect(
             }
         )
         if target is None:
-            rs.clusters[source].append(RosterCluster(key, vector.copy()))
+            rs.clusters[source].append(
+                RosterCluster(key, vector.copy(), placeholder=open_placeholder)
+            )
             rs.issued[source] = rs.issued.get(source, 0) + 1
         elif (
             adapt
