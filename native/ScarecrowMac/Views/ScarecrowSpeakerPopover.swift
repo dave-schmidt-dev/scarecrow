@@ -370,22 +370,8 @@ public struct ScarecrowSpeakerPopover: View {
                 Button {
                     Task { await viewModel.assignTurn(to: member.id) }
                 } label: {
-                    HStack(spacing: ScarecrowDesign.Spacing.s) {
-                        Circle()
-                            .fill(Color.scarecrowSpeakerColor(index: member.colorIndex))
-                            .frame(width: 8, height: 8)
-                        Text(member.name)
-                            .scarecrowFont(ScarecrowFont.body)
-                            .foregroundStyle(Color.scarecrowTextPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer(minLength: ScarecrowDesign.Spacing.m)
-                        if isCurrent {
-                            Image(systemName: "checkmark")
-                                .foregroundStyle(Color.scarecrowAccent)
-                        }
-                    }
-                    .contentShape(Rectangle())
+                    ScarecrowSpeakerRosterMemberLabel(
+                        name: member.name, colorIndex: member.colorIndex, isCurrent: isCurrent)
                 }
                 .buttonStyle(.plain)
                 .help(member.name)
