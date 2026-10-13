@@ -73,6 +73,32 @@ def _strip_unmapped_markers(text: str, speaker_ids: set[str]) -> str:
     )
 
 
+def _strip_repeated_display_name(
+    body: str, identity: str, speaker_names: Mapping[str, str]
+) -> str | None:
+    """Drop a body-leading repeat of this speaker's own display name.
+
+    ``None`` means the body does not open with the same speaker's name as a
+    whole word. The remainder keeps its separator: a single space for a plain
+    repeat and the possessive suffix itself for ``Avery's``. Because the
+    ``[S:id]`` marker stays, a later rename still renders the new name.
+    """
+    name = str(speaker_names.get(identity) or "").strip()
+    if not name:
+        return None
+    match = re.match(
+        re.escape(name) + r"(?P<poss>['\u2019]s\b)?(?=\s|$)",
+        body,
+        re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    rest = body[match.end() :]
+    if match.group("poss") is not None:
+        return match.group("poss") + rest
+    return " " + rest.lstrip()
+
+
 def _name_later_markers(text: str, speaker_names: Mapping[str, str]) -> str:
     """Keep each leading marker once; spell any later or repeated one as a name."""
     body, _ = _strip_leading_speaker_prefix(text)
@@ -111,13 +137,23 @@ def _canonicalize_pass_a_text(
         body = _REDUNDANT_SPEAKER_WORDS.sub("", body).strip()
         if not body:
             return ""
+        if len(leading_ids) == 1:
+            rest = _strip_repeated_display_name(body, leading_ids[0], speaker_names)
+            if rest is not None:
+                repeated = f"{prefix}{rest}"
+                return repeated if repeated.strip() != prefix.strip() else ""
         return f"{prefix}: {body}"
 
     label = _leading_display_label(text, speaker_names)
     if label is not None:
         identity_matches = _speaker_label_ids(label[0], speaker_names)
         if len(identity_matches) == 1 and identity_matches[0] in speaker_ids:
-            return f"[S:{identity_matches[0]}]: {label[1]}"
+            identity = identity_matches[0]
+            rest = _strip_repeated_display_name(label[1], identity, speaker_names)
+            if rest is not None:
+                repeated = f"[S:{identity}]{rest}"
+                return repeated if repeated.strip() != f"[S:{identity}]" else ""
+            return f"[S:{identity}]: {label[1]}"
         return label[1].strip()
     unsupported = _UNSUPPORTED_SPEAKER_LABEL.match(text)
     if unsupported is not None:

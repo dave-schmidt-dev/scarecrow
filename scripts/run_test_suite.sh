@@ -467,6 +467,7 @@ TEST_FILES=(
   tests/test_live_summary_child.py
   tests/test_live_summary_grammar.py
   tests/test_host_tested_versions.py
+  tests/test_live_summary_label_names.py
   tests/test_live_summary_requests.py
   tests/test_live_summary_speaker_prefix.py
   tests/test_live_summary_structural_scope.py
