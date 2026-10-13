@@ -312,7 +312,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "unified_review_decision.json"
 SEEDED = ["synthetic task", "send the synthetic deck"]
 
 
-def native(root, *outputs, events=None):
+def native(root, *outputs, events=None, initial=INITIAL):
     """Generate one real version; ``outputs`` answer the correction calls."""
     root.mkdir(parents=True, exist_ok=True)
     store, session, job = synthetic(root)
@@ -323,7 +323,7 @@ def native(root, *outputs, events=None):
     admission = admit_generation(
         store, session.name, 0, job, admission_id="unified", context_budget=4096
     )
-    owner = ExistingOwner(FakeCompletion(outputs=[INITIAL, *outputs]))
+    owner = ExistingOwner(FakeCompletion(outputs=[initial, *outputs]))
     first = generate_summary_version(
         store, admission, owner=owner, select=True, pdf_adapter=fake_pdf
     ).version
@@ -562,18 +562,44 @@ def test_failed_correction_reasks_with_notice_and_keeps_prior_tasks(tmp_path):
     assert "Synthetic summary." in final.read_text()
 
 
-@pytest.mark.parametrize("failed_correction", [False, True])
+@pytest.mark.parametrize(
+    "expiry_case",
+    [
+        "untouched",
+        "failed_correction",
+        "task_note",
+        "spelling",
+        "row_edit",
+        "body_edit",
+        "regenerated",
+    ],
+)
 def test_expiry_finishes_stopped_keeps_selected_work_and_content_free_receipt(
-    tmp_path, monkeypatch, failed_correction
+    tmp_path, monkeypatch, expiry_case
 ):
     from scarecrow.native_runtime import RuntimeCoordinator, RuntimeState
     from scarecrow.pipeline import run_native_post_session_pipeline
     from tests.test_summary_pipeline_consumers import Session
 
+    source_events = [{"type": "transcript", "text": "synthetic words", "source": "sys"}]
+    initial = INITIAL
+    if expiry_case == "task_note":
+        source_events.append(
+            {"type": "note", "tag": "TASK", "text": "Extra synthetic task"}
+        )
+    elif expiry_case == "spelling":
+        initial = INITIAL.replace("synthetic deck", "deck to Jonathon")
+        source_events.append(
+            {"type": "note", "tag": "SPEAKERS", "text": "sys:Jonathan Whitaker"}
+        )
+    revised = INITIAL + "\n- [ ] send the regenerated synthetic report"
     case = native(
         tmp_path,
-        RuntimeError("synthetic correction failure"),
-        events=[{"type": "transcript", "text": "synthetic words", "source": "sys"}],
+        revised
+        if expiry_case == "regenerated"
+        else RuntimeError("synthetic correction failure"),
+        events=source_events,
+        initial=initial,
     )
     from scarecrow.native_runtime.summary_versions import (
         persist_admission,
@@ -596,6 +622,8 @@ def test_expiry_finishes_stopped_keeps_selected_work_and_content_free_receipt(
     events = []
     generated = []
     asks = []
+    expiry_versions = set()
+    model_paths = [case.path]
     monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *a, **k: False)
     monkeypatch.setattr(
         "scarecrow.native_runtime.postprocessing_decisions.MAX_DECISION_WAIT_SECONDS", 0
@@ -603,12 +631,31 @@ def test_expiry_finishes_stopped_keeps_selected_work_and_content_free_receipt(
 
     def decision(kind, prompt, **kwargs):
         asks.append(kwargs)
-        if failed_correction and len(asks) == 1:
-            return SimpleNamespace(
-                accepted=True,
-                value={"action": "edit", "feedback": "synthetic correction"},
-                note=None,
-            )
+        if len(asks) == 1 and expiry_case in {
+            "failed_correction",
+            "row_edit",
+            "body_edit",
+            "regenerated",
+        }:
+            value = {"action": "edit"}
+            if expiry_case in {"failed_correction", "regenerated"}:
+                value["feedback"] = "synthetic correction"
+            elif expiry_case == "row_edit":
+                value["tasks"] = ["Unaccepted synthetic row"]
+            else:
+                value["summary"] = "## Summary\nUnaccepted synthetic body."
+            return SimpleNamespace(accepted=True, value=value, note=None)
+        expiry_versions.update(
+            p.name for p in (case.session / "summary_versions").iterdir() if p.is_dir()
+        )
+        if expiry_case == "spelling":
+            assert kwargs["context"]["tasks"][0]["text"].endswith("Jonathan")
+        if expiry_case == "regenerated":
+            model_paths[:] = [
+                case.session / "summary_versions" / version_id / "summary.md"
+                for version_id in expiry_versions
+                if version_id != case.path.parent.name
+            ]
         return runtime.request_decision(kind, prompt, **kwargs)
 
     def begin(complete):
@@ -653,19 +700,24 @@ def test_expiry_finishes_stopped_keeps_selected_work_and_content_free_receipt(
     assert not [
         event for event in events if event.name.value in {"error", "command_error"}
     ]
-    assert generated == [case.path]
+    assert generated == model_paths
+    assert {
+        p.name for p in (case.session / "summary_versions").iterdir() if p.is_dir()
+    } == expiry_versions
     assert case.path.read_bytes() == original
     selected = case.store.snapshot_for_job(
         case.session.name, case.store.load_document(case.session.name).revision
     ).selected_summary_version_id
-    assert selected == case.path.parent.name
+    assert selected == model_paths[0].parent.name
     receipt = json.loads((case.session / "task_review.json").read_text())
     assert receipt["review_timed_out"] is True
-    assert receipt["task_count"] == 1
+    assert receipt["task_count"] == model_paths[0].read_text().count("- [ ]")
     assert receipt["version_id"] == selected
     assert "tasks" not in receipt and "summary" not in receipt
     assert "synthetic" not in json.dumps(receipt)
-    assert "send the synthetic deck" in generated[0].read_text()
-    assert len(case.owner.llm.calls) == (2 if failed_correction else 1)
-    if failed_correction:
+    assert "Unaccepted synthetic" not in generated[0].read_text()
+    assert len(case.owner.llm.calls) == (
+        2 if expiry_case in {"failed_correction", "regenerated"} else 1
+    )
+    if expiry_case == "failed_correction":
         assert asks[-1]["context"]["notice"] == "correction_failed"

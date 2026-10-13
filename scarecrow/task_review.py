@@ -191,11 +191,12 @@ def write_reviewed_tasks(
     *,
     preserve_generated: bool = False,
 ) -> None:
-    """Write reviewed action items into the summary and the task receipt."""
-    sources = sources or ["reviewed"] * len(tasks)
-    # Expiry never creates a human revision merely to reformat untouched tasks.
-    existing = [item["text"] for item in _extract_action_item_details(summary_path)]
-    if not preserve_generated or existing != tasks:
+    """Write reviewed tasks, or receipt the unchanged generated items on expiry."""
+    if preserve_generated:
+        tasks = [item["text"] for item in _extract_action_item_details(summary_path)]
+        sources = ["generated"] * len(tasks)
+    else:
+        sources = sources or ["reviewed"] * len(tasks)
         rewrite_summary_action_items(summary_path, tasks)
     save_task_review(
         session_dir,

@@ -573,7 +573,8 @@ def review_summary_and_tasks(
     ``substitutions`` lists every distinct spelling change reconciliation made
     during the review. ``request_decision`` receives ``request_id=str(round)``,
     a new round for every ask; the caller maps it into its namespace. Expiry
-    keeps the current generated work; an explicit rejection still raises
+    keeps the last model-generated version and its own action items, discarding
+    unaccepted row and human body edits; an explicit rejection still raises
     :class:`NativePipelineIncompleteError`.
     """
     from scarecrow.review_rows import (
@@ -605,6 +606,7 @@ def review_summary_and_tasks(
     rounds: list[str] = []
     dropped: set[str] = set()
     notice, manual, round_no = None, False, 0
+    generated_path = summary_path
     while True:
         result = request_decision(
             "summary",
@@ -621,7 +623,9 @@ def review_summary_and_tasks(
         )
         attempt, round_no = round_no, round_no + 1
         if result is None:
-            return UnifiedReviewOutcome(summary_path, rows, substitutions, True)
+            return UnifiedReviewOutcome(
+                generated_path, collect(generated_path, False), substitutions, True
+            )
         if not result.accepted:
             raise NativePipelineIncompleteError("summary review was not accepted")
         answer = parse_review_value(result.value, result.note, rows)
@@ -657,7 +661,7 @@ def review_summary_and_tasks(
                 notice = CORRECTION_FAILED
                 continue
             _review_root(regenerated, store, recording_id)
-            path = regenerated
+            path = generated_path = regenerated
             rounds.append(answer.feedback)
             candidates = [row for row in edited if row["source"] != "generated"]
             candidates += collect(path, False)

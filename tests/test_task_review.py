@@ -18,6 +18,7 @@ from scarecrow.task_review import (
     review_tasks_with_decision,
     rewrite_summary_action_items,
     save_task_review,
+    write_reviewed_tasks,
 )
 
 
@@ -436,3 +437,32 @@ def test_refine_tasks_with_feedback_injects_permanent_context(
         in captured_system_prompts[0]
     )
     assert any(item["text"] == "Send recap to Dave" for item in result)
+
+
+@pytest.mark.parametrize(
+    "generated", [[], ["Send the generated recap", "(Jonathan) Check the deck"]]
+)
+def test_expiry_receipts_only_generated_items_without_rewriting(
+    tmp_path, monkeypatch, generated
+):
+    summary = tmp_path / "summary.md"
+    original = "## Summary\nSynthetic body.\n\n## Action Items\n" + "".join(
+        f"- [ ] {text}\n" for text in generated
+    )
+    summary.write_text(original)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("expiry must never rewrite the summary")
+
+    monkeypatch.setattr("scarecrow.task_review.rewrite_summary_action_items", forbidden)
+    write_reviewed_tasks(
+        tmp_path,
+        summary,
+        ["Unaccepted row"],
+        ["explicit", "reviewed"],
+        preserve_generated=True,
+    )
+    assert summary.read_text() == original
+    receipt = json.loads((tmp_path / "task_review.json").read_text())
+    assert [row["text"] for row in receipt["tasks"]] == generated
+    assert all(row["sources"] == ["generated"] for row in receipt["tasks"])
