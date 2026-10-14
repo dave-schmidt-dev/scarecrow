@@ -6,26 +6,26 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
-- The Context editor's Save action keeps its accessibility identifier inside the editor container.
-- The Capture Follow footer remains available while the transcript is scrolled up; activating it returns to the newest rows.
+- Mac 0.5.5: The Context editor's Save action keeps its accessibility identifier inside the editor container.
+- Mac 0.5.5: The Capture Follow footer remains available while the transcript is scrolled up; activating it returns to the newest rows.
 - Capture preserves its 352-point minimum transcript reading width when Participants moves into the secondary actions menu.
 - A fresh recovery or reprocessing run clears the prior summary-review timeout state before showing the new run's processing steps.
-- Processing-step updates keep the latest state for each step when the bridge queue is busy. The process overlay yields during interactive review or while a timed-out review is still processing; after a run ends, a failed step remains visible. The old live-summary pane stays hidden during review so it does not duplicate the final summary.
+- Mac 0.5.5: Processing-step updates keep the latest state for each step when the bridge queue is busy. The process overlay yields during interactive review or while a timed-out review is still processing; after a run ends, a failed step remains visible. The old live-summary pane stays hidden during review so it does not duplicate the final summary.
 - Live summary Pass A prompts with selected transcript lines, only their speakers' identities/names, and current Context notes; stale-result checks fence the same selection and DEBUG stale reasons contain no transcript or speaker-name text.
-- Live summary speaker attribution markers survive possessive names through refresh, rename and context rebase.
+- Mac 0.5.5: Live summary speaker attribution markers survive possessive names through refresh, rename and context rebase.
 - With the live summary open on a narrower window, Capture keeps Start beside the meters instead of on a row of its own.
-- With Participants entered, live speaker detection no longer folds one voice into another: each person's lines stay with their own speaker instead of being absorbed into someone else's, and a line that sounds like nobody is no longer attached to the previous speaker.
-- The live summary now says in plain words when earlier notes could not be updated for new context or speaker names, when it stopped because the model rejected its output format (recording continues), and when notes and tasks can't be folded in for the rest of the recording.
-- Live summary items no longer repeat the displayed speaker name in their text or also say “the speaker” or “this speaker”.
-- Live summary speaker names stay attached to their items across refreshes, context changes and renames.
+- Mac 0.5.5: With Participants entered, live speaker detection no longer folds one voice into another: each person's lines stay with their own speaker instead of being absorbed into someone else's, and a line that sounds like nobody is no longer attached to the previous speaker.
+- Mac 0.5.5: The live summary now says in plain words when earlier notes could not be updated for new context or speaker names, when it stopped because the model rejected its output format (recording continues), and when notes and tasks can't be folded in for the rest of the recording.
+- Mac 0.5.5: Live summary items no longer repeat the displayed speaker name in their text or also say “the speaker” or “this speaker”.
+- Mac 0.5.5: Live summary speaker names stay attached to their items across refreshes, context changes and renames.
 - The selected participant's check appears beside their name on a tinted row.
 - A partial Participants list leaves unmatched voices as stable Speaker N labels instead of forcing them onto a named person.
 - For unmatched voices, live Speaker N placeholders no longer overwrite available final diarization or voice-library names; named roster attendees keep precedence.
 - Process steps float over the transcript without moving it; completed or skipped-only runs hide the panel, while a failed step leaves it dismissible. Stale Skip replies cannot replace the finished recording state or a newer Discard error.
-- Capture transcript rows keep a stable order: by elapsed time, with ties in arrival order, so a late row lands in time order; notes and dividers break blocks at their elapsed position.
-- After Stop, Capture keeps the speaker transcript visible while it resynchronizes, and notes use elapsed-time labels like speaker turns.
-- A failed correction is shown above Corrections on the review page; the prior summary, tasks and your draft are kept.
-- If review times out, Process finishes with the generated summary and tasks kept and a notice explaining what happened.
+- Mac 0.5.5: Capture transcript rows keep a stable order: by elapsed time, with ties in arrival order, so a late row lands in time order; notes and dividers break blocks at their elapsed position.
+- Mac 0.5.5: After Stop, Capture keeps the speaker transcript visible while it resynchronizes, and notes use elapsed-time labels like speaker turns.
+- Mac 0.5.5: A failed correction is shown above Corrections on the review page; the prior summary, tasks and your draft are kept.
+- Mac 0.5.5: If review times out, Process finishes with the generated summary and tasks kept and a notice explaining what happened.
 - Task name spellings are reconciled with Participants, notes and the summary; spelling changes are listed, and ambiguous or unknown names stay unchanged.
 - Mac 0.5.4: Participants are entered one person per row, each with a name and a Mic or System side, instead of typed `mic:`/`sys:` text. Return moves to the next row (adding one, up to 12) instead of saving and closing; names with spaces need no quotes. Reopening during a recording, or opening any Participants note in the transcript, shows the current list (the newest note); saving edits that list rather than replacing it with only the newest names, and Delete removes that list, not an older note that was selected. Names keep their colons (`Research: Alpha`).
 - Mac 0.5.4: Naming a live speaker no longer pulls other voices under that name. A line that only carried a default or carried-over speaker now moves to a newly detected voice, so a second or third person gets their own row instead of joining the first named speaker. Lines the detector placed on a named speaker stay put.
@@ -45,6 +45,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Mac 0.5.3: A single sub-0.15 s microphone token is dropped before transcription output, and the slow-capture warning no longer counts the window's own length.
 
 ### Changed
+- Mac 0.5.5: The Mac app package version is 0.5.5.
 - Current-source Capture uses one microphone selector, separate source gain and mute controls with gold selected-state styling, and concise pending/unknown/failure notices; ineffective app-routing selectors are omitted. Saved Mic-people preferences only bias microphone speaker labels for high-profile ties within 1e-6; invalid saved names are filtered, and preferences do not add Participants membership. A manually chosen mic participant list, an unscoped list, or an explicit empty list overrides that preference; a system-only list leaves it independent and preserves open-set Mic identity while System assignments remain rostered.
 - While you are scrolled up in the Capture transcript, the view holds still: new rows append below, late rows that belong earlier wait, and Jump to latest shows how many are waiting; scrolling back to the bottom or jumping shows them.
 - The live summary, notes and transcript rows show elapsed time in one format: MM:SS, or H:MM:SS past an hour.
