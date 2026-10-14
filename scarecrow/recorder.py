@@ -17,6 +17,7 @@ from scarecrow import config
 from scarecrow.audio_util import ChunkBuffer
 from scarecrow.config import Config
 from scarecrow.recorder_stream import RecorderStreamClosure
+from scarecrow.recorder_writer import RecorderWriterMixin
 from scarecrow.source_clock_feed import PassiveSourceClock
 
 if TYPE_CHECKING:
@@ -24,17 +25,7 @@ if TYPE_CHECKING:
     import soundfile as sf
 
 
-def _is_soundfile_write_error(exc: Exception) -> bool:
-    """Return whether SoundFile.write raised a known persistence error."""
-    if isinstance(exc, (OSError, AssertionError)):
-        return True
-    import soundfile as sf
-
-    soundfile_error = getattr(sf, "SoundFileError", None)
-    return isinstance(soundfile_error, type) and isinstance(exc, soundfile_error)
-
-
-class AudioRecorder(RecorderStreamClosure):
+class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
     """Records audio from microphone to WAV file.
 
     Also maintains an in-memory buffer of audio for VAD-based batch
@@ -122,6 +113,8 @@ class AudioRecorder(RecorderStreamClosure):
         # Passive source clock (None => legacy explicit-unknown spans).
         self._clock_context = None
         self._clock = None
+        self._archive_registry = None
+        self._written_frames = 0
 
     # -- backward-compat accessors ---------------------------------------
     # tests/test_recorder.py, tests/test_app_vad_events.py reach into these
@@ -180,13 +173,21 @@ class AudioRecorder(RecorderStreamClosure):
                 return
             if self._paused:
                 silence = np.zeros_like(indata)
+                ticket = (
+                    self._clock.prepare(len(silence), audible=False)
+                    if self._clock
+                    else None
+                )
                 queued = True
                 try:
-                    self._write_queue.put_nowait(("silence", silence))
+                    self._write_queue.put_nowait(
+                        ("silence", silence, ticket) if ticket else ("silence", silence)
+                    )
                 except queue.Full:
                     queued = False
-                if self._clock is not None:
-                    self._clock.callback(len(silence), queued=queued, audible=False)
+                    self._disk_write_failed = True
+                if ticket is not None and not queued:
+                    ticket.clock.discard(ticket)
                 self._peak_level = 0.0
             else:
                 # raw: pre-gain copy of the PortAudio buffer view — written to
@@ -200,9 +201,14 @@ class AudioRecorder(RecorderStreamClosure):
                     ).astype(np.int16)
                 else:
                     data_copy = raw
+                ticket = (
+                    self._clock.prepare(len(raw), audible=True) if self._clock else None
+                )
                 queued = True
                 try:
-                    self._write_queue.put_nowait(("audio", raw))
+                    self._write_queue.put_nowait(
+                        ("audio", raw, ticket) if ticket else ("audio", raw)
+                    )
                 except queue.Full:
                     queued = False
                     if not self._disk_write_failed:
@@ -222,84 +228,19 @@ class AudioRecorder(RecorderStreamClosure):
                 # Compute RMS for VAD (pre-gain, matches FLAC replay level)
                 rms = float(np.sqrt(np.mean((raw.astype(np.float32) / 32768.0) ** 2)))
                 # Buffer for batch transcription (post-gain, as Parakeet hears)
-                self._buffer_chunk(data_copy, rms, len(raw), queued)
+                self._buffer_chunk(data_copy, rms, len(raw), queued, ticket)
 
-    def _writer_loop(self) -> None:
-        """Dedicated thread: pulls audio from queue, writes to SoundFile."""
-        log = logging.getLogger(__name__)
-        try:
-            while True:
-                if self._shutdown_requested.is_set():
-                    try:
-                        item = self._write_queue.get_nowait()
-                    except queue.Empty:
-                        break
-                else:
-                    item = self._write_queue.get()
-                if item is None:
-                    # Sentinel: drain remaining items, then close file
-                    while True:
-                        try:
-                            remaining = self._write_queue.get_nowait()
-                        except queue.Empty:
-                            break
-                        if remaining is not None:
-                            self._write_chunk(remaining[1], log)
-                    break
-                _tag, data = item
-                self._write_chunk(data, log)
-        except Exception:
-            self._writer_crashed = True
-            self._disk_write_failed = True
-            self._last_warning = (
-                "Audio writer thread crashed — recording may be incomplete"
-            )
-            log.exception("Writer thread crashed")
-        finally:
-            # Writer is the SOLE owner of the SoundFile handle (INV-2)
-            closed_ok = True
-            if self._sound_file is not None:
-                try:
-                    self._sound_file.close()
-                except Exception:
-                    closed_ok = False
-                    self._close_failed = True
-                    self._disk_write_failed = True
-                    log.exception("Failed to close sound file")
-                self._sound_file = None
-            if closed_ok and not self._writer_crashed:
-                self._durable_close = True
-                if self._incomplete_marker_path is not None:
-                    with contextlib.suppress(OSError):
-                        self._incomplete_marker_path.unlink()
-
-    def _write_chunk(self, data: np.ndarray, log: logging.Logger) -> None:
-        """Write a single audio chunk to the SoundFile."""
-        try:
-            if self._sound_file is not None:
-                self._sound_file.write(data)
-                with self._progress_lock:
-                    self._write_count += 1
-                    self._last_write_at = time.monotonic()
-                self._ack_write(len(data), True)
-            else:
-                self._ack_write(0, False)
-        except Exception as exc:
-            if not _is_soundfile_write_error(exc):
-                raise
-            self._ack_write(0, False)
-            if not self._disk_write_failed:
-                self._disk_write_failed = True
-                self._last_warning = "Audio file write failed — disk may be full"
-                log.exception("Failed to write audio to file")
-
-    def _buffer_chunk(self, data, rms, frames: int, queued: bool) -> None:
+    def _buffer_chunk(self, data, rms, frames: int, queued: bool, ticket=None) -> None:
         """Buffer one chunk with its clock span; any clock fault keeps the chunk
         as legacy explicit-unknown rather than losing transcription audio."""
         clock = self._clock
         if clock is not None:
             try:
-                span = clock.callback(frames, queued=queued, audible=True)
+                span = (
+                    (ticket.span if queued else clock.discard(ticket))
+                    if ticket
+                    else clock.callback(frames, queued=queued, audible=True)
+                )
                 if span is not None:
                     self._buffer.append_with_spans(data, rms, span)
                     return
@@ -309,9 +250,22 @@ class AudioRecorder(RecorderStreamClosure):
                 )
         self._buffer.append(data, rms)
 
-    def bind_source_clock(self, context) -> None:
+    def bind_source_clock(self, context, registry=None) -> None:
         """Supply the owner's clock identity; spans stay unknown until bound."""
+        if self._recording:
+            raise RuntimeError("cannot rebind an active source clock")
         self._clock_context = context
+        self._archive_registry = registry
+
+    @property
+    def source_clock_ack(self):
+        """Exact latest ledger-minted acknowledgement, or no current proof."""
+        return self._clock.latest_ack if self._clock else None
+
+    @property
+    def source_clock_ledger(self):
+        """Owner ledger; acknowledged object identity is never recreated."""
+        return self._clock.ledger if self._clock else None
 
     def _ack_write(self, frames: int, ok: bool) -> None:
         clock = self._clock
@@ -345,13 +299,22 @@ class AudioRecorder(RecorderStreamClosure):
                 raise RuntimeError(msg)
             self._writer_thread = None
 
-        self._sound_file = sf.SoundFile(
-            self._output_path,
-            mode="w",
-            samplerate=self._sample_rate,
-            channels=self._channels,
-            subtype=self._cfg.SUBTYPE,
-        )
+        if self._archive_registry is not None:
+            self._archive_registry.register(self._clock_context)
+        self._written_frames = 0
+
+        try:
+            self._sound_file = sf.SoundFile(
+                self._output_path,
+                mode="w",
+                samplerate=self._sample_rate,
+                channels=self._channels,
+                subtype=self._cfg.SUBTYPE,
+            )
+        except Exception:
+            if self._archive_registry is not None:
+                self._archive_registry.failed_start(self._clock_context, opened=False)
+            raise
 
         # Reset durable-close flags for this recording run
         self._durable_close = False
@@ -423,6 +386,9 @@ class AudioRecorder(RecorderStreamClosure):
             # Signal the writer to drain + close the SoundFile it owns, then join it.
             if self._writer_thread is not None:
                 self._bounded_writer_shutdown()
+            self._durable_close = False
+            if self._archive_registry is not None:
+                self._archive_registry.failed_start(self._clock_context, opened=True)
             raise
 
     def set_device(self, device_id: int) -> None:
@@ -588,6 +554,22 @@ class AudioRecorder(RecorderStreamClosure):
         error = self._close_stream()
         if self._writer_thread is not None:
             self._bounded_writer_shutdown(deadline)
+        if self._archive_registry is not None:
+            complete = (
+                error is None and self._durable_close and not self._disk_write_failed
+            )
+            try:
+                self._archive_registry.terminal(
+                    self._clock_context, self._written_frames, complete
+                )
+                if complete and self._incomplete_marker_path is not None:
+                    self._incomplete_marker_path.unlink(missing_ok=True)
+            except Exception:
+                self._durable_close = False
+                self._disk_write_failed = True
+                raise
+            if not complete:
+                self._durable_close = False
         if error is not None:
             raise error
         return self._output_path

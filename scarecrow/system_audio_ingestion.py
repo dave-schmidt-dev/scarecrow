@@ -99,17 +99,25 @@ class SystemAudioIngestionMixin:
                 archive_data = np.zeros_like(archive_data)
             # raw holds pre-gain audio and is written to disk so replaying the
             # archive produces the same signal levels as the live session.
+            clock = self._clock
+            ticket = clock.prepare(len(raw), audible=not paused) if clock else None
+            queued = True
             try:
-                self._write_queue.put_nowait(
-                    ("silence" if paused else "audio", archive_data)
-                )
+                item = ("silence" if paused else "audio", archive_data)
+                self._write_queue.put_nowait((*item, None, ticket) if ticket else item)
             except queue.Full:
+                queued = False
                 self._frames_dropped += 1
+            span = (
+                ticket.span
+                if ticket and queued
+                else (clock.discard(ticket) if ticket else None)
+            )
 
         if not paused:
-            self._ingest_tail(raw)
+            self._ingest_tail(raw, span) if span is not None else self._ingest_tail(raw)
 
-    def _ingest_tail(self, raw: np.ndarray) -> None:
+    def _ingest_tail(self, raw: np.ndarray, span=None) -> None:
         """Meter + transcription-buffer work that follows the writer hand-off.
 
         Runs outside the handoff lock while public source admission remains
@@ -143,4 +151,7 @@ class SystemAudioIngestionMixin:
         # The aggregate is mono, so no channel downmix is required.
         mono = data_copy.reshape(-1)
 
-        self._transcription_buffer.append(mono, rms)
+        if span is None:
+            self._transcription_buffer.append(mono, rms)
+        else:
+            self._transcription_buffer.append_with_spans(mono, rms, span)

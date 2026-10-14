@@ -1,0 +1,484 @@
+"""Archive producer/reader durability, using generated PCM and no owner data."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from dataclasses import replace
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from scarecrow.session import Session
+from scarecrow.session.archive_spans import (
+    ArchiveSpanError,
+    ArchiveUnavailableError,
+    load_archive_spans,
+    resolve_archive_asset,
+    validate_archive_interval,
+)
+from scarecrow.session.archive_turn_spans import (
+    JOURNAL_NAME,
+    MARKER_NAME,
+    ArchiveTurnJournal,
+    load_archive_turn_spans,
+)
+from scarecrow.source_sample_clock import ClockContext, ClockEnvelope
+from scarecrow.source_span_buffer import FrozenSpanMap
+
+
+def context(asset="audio", source="mic", segment="1", epoch="epoch"):
+    return ClockContext(
+        "recording",
+        1,
+        source,
+        segment,
+        asset,
+        epoch,
+        48000,
+        ("ch0",),
+        "a" * 64,
+        None,
+        None,
+        epoch,
+    )
+
+
+def mapping(ctx=None, start=0, count=480):
+    return FrozenSpanMap(
+        (
+            ClockEnvelope(
+                ctx or context(),
+                count,
+                start,
+                availability="partial",
+                evidence_kind="archive_write_ack",
+            ),
+        )
+    ).to_dict()
+
+
+def archive(tmp_path, assets=("audio",)):
+    session = Session(base_dir=tmp_path)
+    registry = session.begin_archive_spans("recording")
+    for stem in assets:
+        source = "sys" if "_sys" in stem else "mic"
+        segment = stem.split("_seg")[-1] if "_seg" in stem else "1"
+        ctx = context(stem, source, segment, epoch=stem)
+        registry.register(ctx)
+        sf.write(
+            session.session_dir / (stem + ".wav"),
+            np.zeros(480, dtype=np.int16),
+            48000,
+            subtype="PCM_16",
+        )
+        registry.terminal(ctx, 480, True)
+    session.drain_archive_spans(time.monotonic() + 2)
+    return session
+
+
+def test_roundtrip_segments_compression_and_restart(tmp_path):
+    session = archive(tmp_path, ("audio", "audio_sys", "audio_seg2", "audio_sys_seg2"))
+    session.compress_audio_segment(1)
+    session.compress_sys_audio_segment(1)
+    session.compress_audio_segment(2)
+    session.compress_sys_audio_segment(2)
+    reopened = Session.open_existing(session.session_dir)
+    registry = load_archive_spans(reopened.session_dir, "recording")
+    assert len(registry["assets"]) == 4
+    ctx = context("audio_sys_seg2", "sys", "2", epoch="audio_sys_seg2")
+    env = ClockEnvelope(
+        ctx, 123, 21, availability="partial", evidence_kind="archive_write_ack"
+    )
+    path, start, end = validate_archive_interval(reopened.session_dir, registry, env)
+    assert path.name == "audio_sys_seg2.flac" and (start, end) == (21, 144)
+    assert (
+        resolve_archive_asset(reopened.session_dir, registry, "audio_sys_seg2.wav")
+        == path
+    )
+    assert not (reopened.session_dir / "audio_sys_seg2.wav").exists()
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda v: v.update(schema_version=True),
+        lambda v: v.update(schema_version=2),
+        lambda v: v.update(recording_id="other"),
+        lambda v: v["assets"][0].update(audio_asset_id="../audio"),
+        lambda v: v["assets"][0].update(written_frames=True),
+        lambda v: v["assets"][0].update(written_frames=481),
+        lambda v: v["assets"][0].update(sample_rate=16000),
+        lambda v: v["assets"].append(v["assets"][0]),
+        lambda v: v["assets"][0].update(
+            terminal_status="incomplete", unknown_reason="failed"
+        ),
+        lambda v: v["assets"][0]["contexts"].append(v["assets"][0]["contexts"][0]),
+    ],
+)
+def test_invalid_registries_never_authorize(tmp_path, mutate):
+    session = archive(tmp_path)
+    path = session.session_dir / "archive_spans.json"
+    value = json.loads(path.read_text())
+    mutate(value)
+    path.write_text(json.dumps(value))
+    with pytest.raises(ArchiveSpanError):
+        load_archive_spans(session.session_dir, "recording")
+
+
+def test_legacy_missing_corrupt_marker_and_symlink_assets(tmp_path):
+    with pytest.raises(ArchiveSpanError):
+        load_archive_spans(tmp_path, "recording")
+    session = archive(tmp_path)
+    path = session.session_dir / "audio.wav"
+    marker = path.with_name(path.name + ".incomplete")
+    marker.touch()
+    with pytest.raises(ArchiveUnavailableError):
+        load_archive_spans(session.session_dir, "recording")
+    marker.unlink()
+    path.rename(path.with_suffix(".original"))
+    path.symlink_to(path.with_suffix(".original"))
+    with pytest.raises(ArchiveSpanError):
+        load_archive_spans(session.session_dir, "recording")
+    (session.session_dir / "archive_spans.json").write_text('{"schema_version":')
+    with pytest.raises(ArchiveSpanError):
+        load_archive_spans(session.session_dir, "recording")
+
+
+def test_interval_requires_exact_context_and_ack(tmp_path):
+    session = archive(tmp_path)
+    registry = load_archive_spans(session.session_dir, "recording")
+    env = ClockEnvelope(
+        context(epoch="audio"),
+        480,
+        0,
+        availability="partial",
+        evidence_kind="archive_write_ack",
+    )
+    assert validate_archive_interval(session.session_dir, registry, env)[1:] == (0, 480)
+    alias = replace(env, context=replace(env.context, audio_asset_id="audio.wav"))
+    assert validate_archive_interval(session.session_dir, registry, alias)[1:] == (
+        0,
+        480,
+    )
+    for bad in (
+        replace(env, sample_count=481),
+        replace(env, evidence_kind="archive_reservation"),
+        replace(env, context=replace(env.context, clock_epoch_id="other")),
+    ):
+        with pytest.raises(ArchiveSpanError):
+            validate_archive_interval(session.session_dir, registry, bad)
+
+
+def test_journal_async_order_duplicates_and_machine_eviction_independence(tmp_path):
+    session = Session(base_dir=tmp_path)
+    session.begin_archive_spans("recording")
+    journal = session.archive_turn_journal
+    # Larger than the UI machine projection's 512 KiB cap, without overflowing
+    # the journal handoff: wait on bookkeeping only in this synthetic producer.
+    expected = {}
+    for i in range(800):
+        rowmap = mapping(context(epoch=f"epoch-{i}"))
+        while journal._pending_turns > 12:
+            time.sleep(0.001)
+        key = f"turn-{i}"
+        assert journal.submit(key, "b" * 64, rowmap) == "queued"
+        expected[key] = rowmap
+    assert journal.submit("turn-0", "b" * 64, expected["turn-0"]) == "duplicate"
+    session.drain_archive_spans(time.monotonic() + 5)
+    assert (session.session_dir / JOURNAL_NAME).stat().st_size > 512 * 1024
+    rows = load_archive_turn_spans(session.session_dir, "recording")
+    assert list(rows) == list(expected)
+    assert all(rows[k]["span_map"] == v for k, v in expected.items())
+
+
+def test_slow_fsync_overflow_stop_deadline_retains_ownership(tmp_path, monkeypatch):
+    session = Session(base_dir=tmp_path)
+    journal = ArchiveTurnJournal(session, "recording")
+    entered, release = threading.Event(), threading.Event()
+    actual = os.fsync
+
+    def slow(fd):
+        entered.set()
+        assert release.wait(3)
+        return actual(fd)
+
+    monkeypatch.setattr(os, "fsync", slow)
+    try:
+        assert journal.submit("turn-0", "b" * 64, mapping()) == "queued"
+        assert entered.wait(1)
+        for i in range(1, 32):
+            assert journal.submit(f"turn-{i}", "b" * 64, mapping()) == "queued"
+        assert journal.submit("overflow", "b" * 64, mapping()) == "unavailable"
+        with pytest.raises(ArchiveUnavailableError):
+            journal.close(time.monotonic() + 0.01)
+        assert journal._thread.is_alive()
+        assert (session.session_dir / MARKER_NAME).exists()
+    finally:
+        release.set()
+        journal._thread.join(3)
+    assert not journal._thread.is_alive()
+    with pytest.raises(ArchiveUnavailableError):
+        load_archive_turn_spans(session.session_dir, "recording")
+
+
+def test_failing_fsync_conflict_and_rename_fence(tmp_path, monkeypatch):
+    session = Session(base_dir=tmp_path)
+    session.begin_archive_spans("recording")
+    journal = session.archive_turn_journal
+    with pytest.raises(RuntimeError, match="drain"):
+        session.rename("synthetic")
+
+    def fail(fd):
+        raise OSError("synthetic failure")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    assert journal.submit("turn", "b" * 64, mapping()) == "queued"
+    with pytest.raises(ArchiveUnavailableError):
+        journal.close(time.monotonic() + 2)
+    assert (
+        not journal._thread.is_alive() and (session.session_dir / MARKER_NAME).exists()
+    )
+
+
+def test_rename_rebinds_registry_paths_after_drained_journal(tmp_path):
+    session = archive(tmp_path)
+    old = session.session_dir
+    session.rename("synthetic")
+    assert session.session_dir != old
+    assert (
+        load_archive_spans(session.session_dir, "recording")["recording_id"]
+        == "recording"
+    )
+    assert load_archive_turn_spans(session.session_dir, "recording") == {}
+
+
+def test_journal_conflicting_identity_and_caps_remain_incomplete(tmp_path, monkeypatch):
+    from scarecrow.session import archive_turn_spans as module
+
+    session = Session(base_dir=tmp_path)
+    journal = ArchiveTurnJournal(session, "recording")
+    assert journal.submit("turn", "b" * 64, mapping()) == "queued"
+    assert journal.submit("turn", "c" * 64, mapping()) == "unavailable"
+    with pytest.raises(ArchiveUnavailableError):
+        journal.close(time.monotonic() + 2)
+    assert not journal._thread.is_alive()
+    session2 = Session(base_dir=tmp_path)
+    journal2 = ArchiveTurnJournal(session2, "recording")
+    monkeypatch.setattr(module, "MAX_JOURNAL_BYTES", 100)
+    assert journal2.submit("turn", "b" * 64, mapping()) == "unavailable"
+    with pytest.raises(ArchiveUnavailableError):
+        journal2.close(time.monotonic() + 2)
+    assert not journal2._thread.is_alive()
+
+
+def test_audio_fsync_failure_never_publishes_terminal_complete(tmp_path, monkeypatch):
+    from scarecrow import recorder_writer
+    from scarecrow.config import Config
+    from scarecrow.recorder import AudioRecorder
+    from scarecrow.recorder_writer import RecorderWriterMixin
+
+    session = Session(base_dir=tmp_path)
+    registry = session.begin_archive_spans("recording")
+    ctx = context()
+    registry.register(ctx)
+    rec = AudioRecorder(session.audio_path, 48000, 1, cfg=Config())
+    rec.bind_source_clock(ctx, registry)
+    rec._sound_file = sf.SoundFile(
+        session.audio_path, "w", samplerate=48000, channels=1, subtype="PCM_16"
+    )
+    rec._incomplete_marker_path = session.audio_path.with_name("audio.wav.incomplete")
+    rec._incomplete_marker_path.touch()
+    rec._write_queue.put(None)
+
+    def fail(path):
+        raise OSError("synthetic sync failure")
+
+    monkeypatch.setattr(recorder_writer, "fsync_audio", fail)
+    RecorderWriterMixin._writer_loop(rec)
+    assert not rec.is_durably_closed
+    assert rec._incomplete_marker_path.exists()
+    with pytest.raises(ArchiveUnavailableError):
+        load_archive_spans(session.session_dir, "recording")
+    session.drain_archive_spans(time.monotonic() + 2)
+
+
+def test_backlog_rejection_does_not_poison_later_turns_or_finalize(
+    tmp_path, monkeypatch
+):
+    from scarecrow.session import archive_turn_spans as module
+
+    session = Session(base_dir=tmp_path)
+    session.begin_archive_spans("recording")
+    journal = session.archive_turn_journal
+    monkeypatch.setattr(module, "MAX_PENDING_TURNS", 0)
+    assert journal.submit("rejected", "b" * 64, mapping()) == "unavailable"
+    assert journal.error is None
+    monkeypatch.setattr(module, "MAX_PENDING_TURNS", 32)
+    assert journal.submit("accepted", "b" * 64, mapping()) == "queued"
+    assert session.drain_archive_spans(time.monotonic() + 2) is False
+    assert not journal.worker_alive and journal.error is None
+    assert (session.session_dir / MARKER_NAME).exists()
+    rows = [
+        json.loads(line)
+        for line in (session.session_dir / JOURNAL_NAME).read_text().splitlines()
+    ]
+    assert [row["turn_id"] for row in rows] == ["accepted"]
+    session.finalize()
+    session.rename("unavailable-maps")
+    assert session._finalized
+    with pytest.raises(ArchiveUnavailableError):
+        load_archive_turn_spans(session.session_dir, "recording")
+
+
+def test_fsync_worker_failure_allows_finalize_after_worker_termination(
+    tmp_path, monkeypatch
+):
+    session = Session(base_dir=tmp_path)
+    session.begin_archive_spans("recording")
+    journal = session.archive_turn_journal
+    actual = os.fsync
+
+    def fail(fd):
+        raise OSError("synthetic failure")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    assert journal.submit("turn", "b" * 64, mapping()) == "queued"
+    journal._thread.join(2)
+    assert not journal.worker_alive and journal.error
+    monkeypatch.setattr(os, "fsync", actual)
+    session.finalize()
+    session.rename("failed-journal")
+    assert (session.session_dir / MARKER_NAME).exists()
+
+
+def test_live_worker_timeout_retains_address_and_blocks_finalize(tmp_path, monkeypatch):
+    from scarecrow.batch_jobs.live_sink import LiveSessionBinder
+    from scarecrow.native_runtime.live_publication import LivePublisher
+
+    session = Session(base_dir=tmp_path)
+    binder = LiveSessionBinder(LivePublisher(lambda **kwargs: None))
+    binder.begin("recording", session.session_dir.name, session)
+    journal = session.archive_turn_journal
+    entered, release = threading.Event(), threading.Event()
+    actual = os.fsync
+
+    def slow(fd):
+        entered.set()
+        assert release.wait(3)
+        return actual(fd)
+
+    monkeypatch.setattr(os, "fsync", slow)
+    try:
+        assert journal.submit("turn", "b" * 64, mapping()) == "queued"
+        assert entered.wait(1)
+        before = session.session_dir
+        with pytest.raises(ArchiveUnavailableError):
+            binder.end(deadline=time.monotonic() + 0.01)
+        assert binder._session is session and binder._live is not None
+        assert journal.worker_alive and not session._finalized
+        with pytest.raises(RuntimeError, match="drain"):
+            session.rename("must-not-move")
+        assert session.session_dir == before
+    finally:
+        release.set()
+        journal._thread.join(3)
+    binder.end(deadline=time.monotonic() + 2)
+    assert binder._session is None
+    session.finalize()
+    session.rename("worker-stopped")
+    assert (session.session_dir / MARKER_NAME).exists()
+
+
+@pytest.mark.parametrize("source", ["mic", "sys"])
+def test_failed_preopen_is_incomplete_and_retry_never_overwrites_assets(
+    tmp_path, monkeypatch, source
+):
+    from scarecrow.config import Config
+    from scarecrow.recorder import AudioRecorder
+    from scarecrow.sys_audio import SystemAudioCapture
+
+    session = Session(base_dir=tmp_path)
+    registry = session.begin_archive_spans("recording")
+    stem = "audio" if source == "mic" else "audio_sys"
+    ctx = context(stem, source)
+    path = session.session_dir / (stem + ".wav")
+    resource = (
+        AudioRecorder(path, 48000, 1, cfg=Config())
+        if source == "mic"
+        else SystemAudioCapture(path, sample_rate=48000)
+    )
+    resource.bind_source_clock(ctx, registry)
+
+    def fail_open(*args, **kwargs):
+        raise OSError("synthetic pre-open failure")
+
+    real_soundfile = sf.SoundFile
+    monkeypatch.setattr(sf, "SoundFile", fail_open)
+    with pytest.raises(OSError):
+        resource.start()
+    assert registry.assets[stem]["terminal_status"] == "incomplete"
+    assert registry.can_retry_start(ctx) and not path.exists()
+    with pytest.raises(OSError):
+        resource.start()
+    assert registry.can_retry_start(ctx)
+    monkeypatch.setattr(sf, "SoundFile", real_soundfile)
+    sf.write(path, np.full(480, 7, dtype=np.int16), 48000, subtype="PCM_16")
+    before = path.read_bytes()
+    assert not registry.can_retry_start(ctx)
+    with pytest.raises((ArchiveSpanError, RuntimeError)):
+        resource.start()
+    assert path.read_bytes() == before
+    session.drain_archive_spans(time.monotonic() + 2)
+
+
+@pytest.mark.parametrize("subtype", ["PCM_32", "FLOAT"])
+def test_legacy_unrepresentable_subtype_rejects_before_derivative_creation(
+    tmp_path, monkeypatch, subtype
+):
+    from scarecrow.legacy_summary.pipeline import compress_legacy_audio
+
+    source = tmp_path / "audio.wav"
+    sf.write(source, np.zeros(480), 48000, subtype=subtype)
+    original = source.read_bytes()
+    actual = sf.SoundFile
+
+    def source_only(path, *args, **kwargs):
+        assert kwargs.get("mode", args[0] if args else "r") == "r", (
+            "unsupported source reached encoder"
+        )
+        return actual(path, *args, **kwargs)
+
+    monkeypatch.setattr(sf, "SoundFile", source_only)
+    messages = []
+    assert compress_legacy_audio(tmp_path, source, messages.append) is None
+    assert source.read_bytes() == original
+    assert not list(tmp_path.rglob("*.flac"))
+    assert any("unavailable" in message for message in messages)
+
+
+def test_legacy_derivative_failure_cleans_partial_and_preserves_source(
+    tmp_path, monkeypatch
+):
+    from scarecrow.legacy_summary.pipeline import compress_legacy_audio
+
+    source = tmp_path / "audio.wav"
+    sf.write(source, np.zeros(480), 48000, subtype="PCM_16")
+    original = source.read_bytes()
+    actual = sf.SoundFile
+    partials = []
+
+    def failed_encoder(path, *args, **kwargs):
+        if kwargs.get("mode", args[0] if args else "r") == "w":
+            path.write_bytes(b"synthetic-partial")
+            partials.append(path)
+            raise OSError("synthetic encoder failure")
+        return actual(path, *args, **kwargs)
+
+    monkeypatch.setattr(sf, "SoundFile", failed_encoder)
+    assert compress_legacy_audio(tmp_path, source, lambda message: None) is None
+    assert source.read_bytes() == original and len(partials) == 1
+    assert not partials[0].exists()

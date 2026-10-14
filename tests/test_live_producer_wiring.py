@@ -5,6 +5,7 @@ import json
 from dataclasses import replace
 
 import numpy as np
+import pytest
 
 from scarecrow.audio_util import ChunkBuffer
 from scarecrow.batch_jobs import BatchCoordinatorBindings, _BatchCoordinatorCore
@@ -416,4 +417,216 @@ def test_persisted_turn_pcm_reaches_detector_with_document_entry_id(tmp_path):
     )
     binder.end()
     assert det.lifecycle[-1] == ("end",)
+    session.finalize()
+
+
+def test_authoritative_journal_survives_live_projection_eviction(tmp_path):
+    import time
+
+    from scarecrow.batch_jobs.turn_clock import BatchTurn
+    from scarecrow.session.archive_turn_spans import load_archive_turn_spans
+    from scarecrow.source_sample_clock import ClockContext, ClockEnvelope
+    from scarecrow.source_span_buffer import FrozenSpanMap
+
+    runtime, binder, session, rid = bound(tmp_path)
+    live = runtime.live_publisher._streams[rid].projector.live
+    # Force the existing projection's normal bounded eviction at a small budget;
+    # the independent journal retains every accepted turn beyond that boundary.
+    live.machine.max_bytes = 4096
+    live.machine.delta_budget = 1024
+    expected = []
+    for i in range(40):
+        while session.archive_turn_journal._pending_turns > 12:
+            time.sleep(0.001)
+        event = transcript_event(f"synthetic-{i}", i)
+        session.append_event(event)
+        turn_id = f"line-{live.count - 1}"
+        ctx = ClockContext(
+            rid,
+            1,
+            "mic",
+            "1",
+            "audio",
+            f"epoch-{i}",
+            RATE,
+            ("ch0",),
+            "a" * 64,
+            None,
+            None,
+            f"resource-{i}",
+        )
+        span_map = FrozenSpanMap(
+            (
+                ClockEnvelope(
+                    ctx,
+                    160,
+                    i * 160,
+                    availability="partial",
+                    evidence_kind="archive_write_ack",
+                ),
+            )
+        )
+        binder(BatchTurn("mic", event["text"], i, span_map))
+        expected.append(turn_id)
+    assert len(live.machine.effective()) < len(expected)
+    binder.end(deadline=time.monotonic() + 3)
+    durable = load_archive_turn_spans(session.session_dir, rid)
+    assert list(durable) == expected
+    assert all(
+        durable[key]["source_digest"] == live._line_digests[key] for key in expected
+    )
+    session.finalize()
+
+
+def test_active_reattach_is_idempotent_closed_reattach_rejects_before_mutation(
+    tmp_path,
+):
+    import pytest
+
+    from scarecrow.session.archive_spans import ArchiveSpanError
+    from scarecrow.session.archive_turn_spans import JOURNAL_NAME
+
+    runtime, binder, session, rid = bound(tmp_path)
+    journal, live = session.archive_turn_journal, binder._live
+    session.append_event(transcript_event("synthetic", 1))
+    prefix = live.source_bytes()
+    binder.begin(rid, rid, session)
+    assert binder._live is live and live.source_bytes() == prefix
+    assert session.archive_turn_journal is journal and journal.worker_alive
+    binder.end()
+    before = (session.session_dir / JOURNAL_NAME).read_bytes()
+    with pytest.raises(ArchiveSpanError, match="closed"):
+        binder.begin(rid, rid, session)
+    assert binder._session is None and binder._live is None
+    assert (session.session_dir / JOURNAL_NAME).read_bytes() == before
+    assert rid not in runtime.live_publisher._streams
+    session.finalize()
+
+
+def test_turn_admission_seals_before_drain_and_late_turns_never_touch_disk(
+    tmp_path, monkeypatch
+):
+    import threading
+    import time
+    from pathlib import Path
+
+    from scarecrow.batch_jobs.turn_clock import BatchTurn
+    from scarecrow.session.archive_turn_spans import (
+        MARKER_NAME,
+        load_archive_turn_spans,
+    )
+
+    runtime, binder, session, rid = bound(tmp_path)
+    event = transcript_event("synthetic", 1)
+    session.append_event(event)
+    env = span(0, 160, RATE).envelopes[0]
+    env = replace(env, context=replace(env.context, recording_id=rid))
+    turn = BatchTurn("mic", event["text"], 1, FrozenSpanMap((env,)))
+    entered, release, drained = threading.Event(), threading.Event(), threading.Event()
+    original = runtime.live_publisher.update
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(2)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runtime.live_publisher, "update", blocked)
+    thread = threading.Thread(target=lambda: binder(turn))
+    thread.start()
+    assert entered.wait(1)
+    drain = threading.Thread(
+        target=lambda: (
+            session.drain_archive_spans(time.monotonic() + 2),
+            drained.set(),
+        )
+    )
+    drain.start()
+    assert not drained.wait(0.03)
+    release.set()
+    thread.join(2)
+    drain.join(2)
+    assert drained.is_set() and not session.archive_turn_journal.worker_alive
+    assert not (session.session_dir / MARKER_NAME).exists()
+    rows = load_archive_turn_spans(session.session_dir, rid)
+    assert len(rows) == 1
+
+    def no_io(*args, **kwargs):
+        raise AssertionError("late turn attempted filesystem IO")
+
+    with monkeypatch.context() as late:
+        late.setattr(Path, "open", no_io)
+        late.setattr(Path, "write_text", no_io)
+        assert binder(turn)["kind"] == "sealed"
+        assert (
+            session.archive_turn_journal.submit(
+                "late", "b" * 64, next(iter(rows.values()))["span_map"]
+            )
+            == "closed"
+        )
+    assert not (session.session_dir / MARKER_NAME).exists()
+    binder.end()
+    session.finalize()
+
+
+@pytest.mark.parametrize("failure", ["invalid_map", "missing_digest", "journal_error"])
+def test_ancillary_archive_failure_preserves_publication_observer_detector(
+    tmp_path, monkeypatch, failure
+):
+    import time
+    from types import SimpleNamespace
+
+    from scarecrow.batch_jobs import live_sink as module
+    from scarecrow.batch_jobs.live_sink import LiveTurnSink, PersistedEvents
+    from scarecrow.batch_jobs.turn_clock import BatchTurn
+    from scarecrow.session.archive_turn_spans import MARKER_NAME
+
+    session = Session(base_dir=tmp_path)
+    session.begin_archive_spans("recording")
+    live = LiveRecording("recording")
+    live._line_digests["line-1"] = "b" * 64
+    persisted = PersistedEvents()
+    event = transcript_event("synthetic", 1)
+    persisted.record(event, "line-1")
+    published, observed, detected = [], [], []
+
+    def publish(*args, **kwargs):
+        published.append((args, kwargs))
+        return {"kind": "delta"}
+
+    publisher = SimpleNamespace(update=publish)
+    detector = SimpleNamespace(
+        submit=lambda *args, **kwargs: detected.append((args, kwargs))
+    )
+    sink = LiveTurnSink(
+        publisher,
+        live,
+        persisted,
+        lambda *args: observed.append(args),
+        detector,
+        session.archive_turn_journal,
+    )
+    span_map = FrozenSpanMap(span(0, 160, RATE).envelopes)
+    original = span_map.to_dict()
+    if failure == "invalid_map":
+        original = {"frozen": True, "spans": [{"invalid": True}], "digest": "invalid"}
+    elif failure == "missing_digest":
+        live._line_digests.pop("line-1")
+    else:
+
+        def broken(*args, **kwargs):
+            raise OSError("synthetic journal hand-off failure")
+
+        monkeypatch.setattr(session.archive_turn_journal, "submit", broken)
+    monkeypatch.setattr(module, "span_map_for_recording", lambda *args: original)
+    turn = BatchTurn(
+        "mic", event["text"], 1, span_map, pcm=np.zeros(160), sample_rate=RATE
+    )
+    result = sink(turn)
+    assert result == {"kind": "delta", "archive_span_status": "unavailable"}
+    assert published[0][0][2] == {"span_map": original}
+    assert observed == [(turn, "line-1")]
+    assert detected[0][0][:2] == ("line_1", "mic")
+    assert session.archive_turn_journal.unavailable_reason
+    assert session.drain_archive_spans(time.monotonic() + 2) is False
+    assert (session.session_dir / MARKER_NAME).exists()
     session.finalize()

@@ -264,3 +264,39 @@ def source_drain(
             output_rate,
         ),
     )
+
+
+def compact_acknowledged_spans(span_map):
+    """Losslessly join only contiguous acknowledged same-context intervals.
+
+    Unknown gaps, context epochs, timing boundaries and evidence differences
+    remain explicit. This bounds long raw turns without pruning their maps.
+    """
+    merged = []
+    for env in span_map.spans:
+        previous = merged[-1] if merged else None
+        if (
+            previous is not None
+            and env.evidence_kind == previous.evidence_kind == "archive_write_ack"
+            and env.context == previous.context
+            and env.availability == previous.availability
+            and env.unknown_reason == previous.unknown_reason
+            and previous.archive_sample_start is not None
+            and env.archive_sample_start is not None
+            and previous.sample_count is not None
+            and env.sample_count is not None
+            and previous.archive_sample_start + previous.sample_count
+            == env.archive_sample_start
+            and previous.monotonic_end_ns == env.monotonic_start_ns
+            and (previous.monotonic_start_ns is None)
+            == (env.monotonic_start_ns is None)
+            and (previous.monotonic_end_ns is None) == (env.monotonic_end_ns is None)
+        ):
+            merged[-1] = replace(
+                previous,
+                sample_count=previous.sample_count + env.sample_count,
+                monotonic_end_ns=env.monotonic_end_ns,
+            )
+        else:
+            merged.append(env)
+    return FrozenSpanMap(tuple(merged))

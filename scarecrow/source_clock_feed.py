@@ -1,21 +1,10 @@
-"""Passive callback-to-archive clock feed for a 1:1 archived source.
-
-The source's transcription buffer maps one-to-one onto its archive writes.
-
-Used by the raw mic recorder, where every callback chunk is queued to the
-archive writer in order. Archive sample positions come only from the writer:
-a position is published after the writer acknowledges exactly the reserved
-frames (``SourceClockLedger``). Wall-clock bounds are not measured here, so
-spans are ``partial`` with an explicit reason, never ``available``. Any
-discontinuity (a paused-silence stretch, a full write queue) makes the next
-buffer span explicit-unknown rather than bridging it.
-"""
+"""Nonblocking reservation handoff and writer-measured raw archive positions."""
 
 from __future__ import annotations
 
 import threading
 from collections import deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from scarecrow.source_sample_clock import (
     ArchiveReservation,
@@ -24,110 +13,128 @@ from scarecrow.source_sample_clock import (
     ClockContext,
     SourceClockLedger,
 )
-from scarecrow.source_span_buffer import FrozenSpanMap, SourceDrain, SourceSpan
+from scarecrow.source_span_buffer import FrozenSpanMap, SourceSpan
 
 PROVISIONAL = "archive_reservation"
-# Unresolved acknowledgements are kept for this much source audio behind the
-# newest one; resolution pops them, so only drains that bypass ``resolve``
-# (legacy flushes) ever reach this bound.
-_FINAL_WINDOW_SECONDS = 600
+
+
+@dataclass(frozen=True)
+class WriteTicket:
+    """Exact in-process reservation, tagged before queue publication."""
+
+    clock: object
+    reservation: ArchiveReservation
+    span: SourceSpan | None
+    audible: bool
 
 
 class PassiveSourceClock:
-    """Receipt bookkeeping for one archived source; thread-safe."""
+    """One resource epoch; queued writes cannot acknowledge another clock."""
 
-    def __init__(self, context: ClockContext) -> None:
+    def __init__(self, context: ClockContext):
         self._ledger = SourceClockLedger(context)
         self._lock = threading.Lock()
-        self._seq = 0
-        self._next_start = 0
-        self._discontinuity = False
-        self._pending: deque[tuple[str, int, int, bool]] = deque()
-        self._final: dict[int, object] = {}
-        # Reserved frames the writer never wrote; later chunks land earlier.
-        self._shortfall = 0
-        self._write_gap = False
+        self._seq = self._next_start = 0
+        self._discontinuity = self._write_gap = False
+        self._pending = deque()  # compatibility for explicit sequential callers
+        self._tickets = {}
+        self._final = {}
+        self._latest_ack = None
 
-    def _unknown(self, frames: int, reason: str, evidence: str) -> SourceSpan:
-        env = self._ledger.receive(self._extent(frames))
-        return SourceSpan(
-            (replace(env, unknown_reason=reason, evidence_kind=evidence),)
-        )
+    @property
+    def ledger(self):
+        """Owner ledger for object-identity admission; never decode its evidence."""
+        return self._ledger
 
-    def _extent(self, frames: int) -> CallbackExtent:
-        self._seq += 1
-        return CallbackExtent(self._ledger.context, f"cb-{self._seq}", frames)
-
-    def callback(
-        self, frames: int, *, queued: bool, audible: bool
-    ) -> SourceSpan | None:
-        """Account one callback chunk; return its buffer span when ``audible``.
-
-        ``queued`` is whether the chunk reached the archive write queue; a
-        paused chunk is queued as silence (``audible`` False): it occupies
-        archive positions but has no buffer entry.
-        """
-        if frames < 1:
-            return None
+    @property
+    def latest_ack(self):
+        """Exact ledger-minted latest write evidence, never a decoded copy."""
         with self._lock:
-            extent = self._extent(frames)
-            envelope = self._ledger.receive(extent)
-            if not queued:
-                self._discontinuity = True
-                gap = self._ledger.drop(extent.receipt_id, "archive write queue full")
-                return SourceSpan((gap,)) if audible else None
+            return self._latest_ack
+
+    def prepare(self, frames, *, audible):
+        """Reserve before queue handoff; no file or hardware calls occur here."""
+        if frames < 1:
+            raise ValueError("invalid frames")
+        with self._lock:
+            self._seq += 1
+            extent = CallbackExtent(self._ledger.context, f"cb-{self._seq}", frames)
+            env = self._ledger.receive(extent)
             start = self._next_start
             self._next_start += frames
-            reservation = f"rs-{self._seq}"
-            self._ledger.reserve(
-                ArchiveReservation(
-                    self._ledger.context, reservation, extent.receipt_id, start, frames
-                )
+            reservation = ArchiveReservation(
+                self._ledger.context,
+                f"rs-{self._seq}",
+                extent.receipt_id,
+                start,
+                frames,
             )
-            self._pending.append((reservation, start, frames, audible))
-            if not audible:
-                self._discontinuity = True
-                return None
-            if self._discontinuity:
-                self._discontinuity = False
-                return SourceSpan(
-                    (
-                        replace(
-                            envelope,
-                            unknown_reason="archive gap precedes this chunk",
-                            evidence_kind="archive_discontinuity",
-                        ),
+            self._ledger.reserve(reservation)
+            span = None
+            if audible:
+                if self._discontinuity:
+                    env = replace(
+                        env,
+                        unknown_reason="archive gap precedes this chunk",
+                        evidence_kind="archive_discontinuity",
                     )
-                )
-            return SourceSpan(
-                (
-                    replace(
-                        envelope,
-                        archive_sample_start=start,
-                        unknown_reason="archive write not acknowledged",
-                        evidence_kind=PROVISIONAL,
-                    ),
-                )
-            )
+                    self._discontinuity = False
+                else:
+                    env = replace(
+                        env, archive_sample_start=start, evidence_kind=PROVISIONAL
+                    )
+                span = SourceSpan((env,))
+            else:
+                self._discontinuity = True
+            ticket = WriteTicket(self, reservation, span, audible)
+            self._tickets[reservation.receipt_id] = ticket
+            return ticket
 
-    def written(self, frames_written: int, ok: bool) -> None:
-        """Writer acknowledgement for the oldest queued chunk (queue order)."""
+    def discard(self, ticket):
+        """A full queue leaves an explicit gap; retain no unaccepted reservation."""
         with self._lock:
-            if not self._pending:
-                return
-            reservation, start, frames, audible = self._pending.popleft()
-            final = self._ledger.acknowledge(
+            if self._tickets.pop(ticket.reservation.receipt_id, None) is not ticket:
+                raise ValueError("stale queue ticket")
+            self._discontinuity = True
+            env = self._ledger.drop(
+                ticket.reservation.callback_receipt_id, "archive write queue full"
+            )
+            return SourceSpan((env,)) if ticket.audible else None
+
+    def callback(self, frames, *, queued, audible):
+        if frames < 1:
+            return None
+        ticket = self.prepare(frames, audible=audible)
+        if not queued:
+            return self.discard(ticket)
+        self._pending.append(ticket)
+        return ticket.span
+
+    def acknowledge(self, ticket, archive_start, frames_written, ok):
+        """Consume only this exact queued ticket, using physical file cursors."""
+        with self._lock:
+            reservation = ticket.reservation
+            if (
+                ticket.clock is not self
+                or self._tickets.get(reservation.receipt_id) is not ticket
+            ):
+                raise ValueError("stale or foreign queue ticket")
+            self._tickets.pop(reservation.receipt_id)
+            final = self._ledger.acknowledge_measured(
                 ArchiveWriteAck(
-                    self._ledger.context, reservation, start, frames_written, ok
+                    self._ledger.context,
+                    reservation.receipt_id,
+                    archive_start
+                    if archive_start is not None
+                    else reservation.archive_sample_start,
+                    frames_written,
+                    bool(ok and archive_start is not None),
                 )
             )
+            self._latest_ack = final if self._ledger.minted(final) else None
             if final.archive_sample_start is None:
-                # The file did not grow by the reserved frames: every later
-                # write lands that much earlier than its reservation.
-                self._shortfall += frames - min(max(frames_written, 0), frames)
                 self._write_gap = True
-            elif audible and self._write_gap:
-                # Same rule as any discontinuity: never bridge a failed write.
+            elif ticket.audible and self._write_gap:
                 self._write_gap = False
                 final = replace(
                     final,
@@ -136,22 +143,30 @@ class PassiveSourceClock:
                     unknown_reason="archive gap precedes this chunk",
                     evidence_kind="archive_discontinuity",
                 )
-            elif self._shortfall:
-                final = replace(final, archive_sample_start=start - self._shortfall)
-            if audible:
-                self._final[start] = final  # keyed by reservation, never reused
+            if ticket.audible:
+                self._final[reservation.archive_sample_start] = final
                 horizon = (
-                    start - _FINAL_WINDOW_SECONDS * self._ledger.context.sample_rate
+                    reservation.archive_sample_start
+                    - 600 * self._ledger.context.sample_rate
                 )
                 while self._final and next(iter(self._final)) < horizon:
                     self._final.pop(next(iter(self._final)))
 
-    def resolve(self, drain: SourceDrain | None) -> SourceDrain | None:
-        """Replace provisional spans with their acknowledged envelopes.
+    def written(self, frames_written, ok, *, archive_start=None):
+        """Compatibility sequential writer seam; production carries WriteTicket."""
+        if self._pending:
+            ticket = self._pending.popleft()
+            self.acknowledge(
+                ticket,
+                ticket.reservation.archive_sample_start
+                if archive_start is None
+                else archive_start,
+                frames_written,
+                ok,
+            )
 
-        A provisional span whose write was never acknowledged loses its
-        position and becomes explicit-unknown.
-        """
+    def resolve(self, drain):
+        """Freeze acknowledged evidence; a still-pending write stays unavailable."""
         if drain is None:
             return None
         spans = []
@@ -159,13 +174,12 @@ class PassiveSourceClock:
             for env in drain.span_map.spans:
                 if env.evidence_kind == PROVISIONAL:
                     final = self._final.pop(env.archive_sample_start, None)
-                    if final is not None and final.sample_count == env.sample_count:
-                        env = final
-                    else:
-                        env = replace(
-                            env,
-                            archive_sample_start=None,
-                            availability="unavailable",
+                    env = (
+                        final
+                        if final is not None and final.sample_count == env.sample_count
+                        else replace(
+                            env, archive_sample_start=None, availability="unavailable"
                         )
+                    )
                 spans.append(env)
         return replace(drain, span_map=FrozenSpanMap(tuple(spans)))

@@ -368,43 +368,10 @@ class MonitoringMixin:
         self._bind_mic_clock(recorder, session, cfg)
         return recorder
 
-    def _bind_mic_clock(self, recorder, session, cfg) -> None:
-        """Give the raw mic recorder its source-clock identity (native path only).
+    def _bind_mic_clock(self, recorder, session, cfg, segment=1):
+        from .source_clocks import bind_source_clock
 
-        Only the first segment's raw mic recorder is bound. The system capture
-        (placeholder frames share its archive queue) and the AEC-cleaned
-        capture (cleaned/resampled audio, no proven archive alignment) have no
-        trustworthy callback-to-archive mapping and stay explicit-unknown, as
-        do recorders rebuilt by rotation or a device switch.
-        """
-        binder = getattr(self, "live_turn_sink", None)
-        live = binder.live_recording_id if binder is not None else None
-        bind = getattr(recorder, "bind_source_clock", None)
-        if live is None or not callable(bind):
-            return
-        import uuid
-
-        from scarecrow.source_sample_clock import ClockContext, canonical_digest
-
-        channels = getattr(recorder, "_channels", 1)
-        bind(
-            ClockContext(
-                recording_id=live,
-                capture_generation=self._capture_generation + 1,
-                source="mic",
-                segment_id="1",
-                audio_asset_id=Path(session.audio_path).name,
-                clock_epoch_id=uuid.uuid4().hex,
-                sample_rate=int(cfg.RECORDING_SAMPLE_RATE),
-                channel_layout=tuple(f"ch{i}" for i in range(channels)),
-                config_digest=canonical_digest(
-                    {"rate": cfg.RECORDING_SAMPLE_RATE, "channels": channels}
-                ),
-                routing_revision=None,
-                aec_revision=None,
-                resource_incarnation=f"mic-{uuid.uuid4().hex}",
-            )
-        )
+        bind_source_clock(self, recorder, session, "mic", segment=segment)
 
     def _prepare_tap(self):
         if self._mic_tap_handle is not None:
@@ -437,6 +404,9 @@ class MonitoringMixin:
         capture = self._sys_capture_factory(
             output_path=session.audio_sys_path, sample_rate=int(sample_rate)
         )
+        from .source_clocks import bind_source_clock
+
+        bind_source_clock(self, capture, session, "sys")
         capture._gain = self._default_cfg().SYS_GAIN
         return capture
 

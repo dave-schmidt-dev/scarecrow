@@ -163,6 +163,8 @@ TEST_FILES=(
   tests/test_speaker_library_legacy_writer.py
   tests/test_speaker_identity_migration.py
   tests/test_capture_controls.py
+  tests/test_capture_callback_controls.py
+  tests/test_archive_spans.py
   tests/test_capture_compatibility.py
   tests/test_capture_preferences.py
   tests/test_component_readiness.py

@@ -146,6 +146,65 @@ class Session(SessionMarkerMixin, RenameMixin, AudioCompressionMixin):
         instance._pending_slug = None
         return instance
 
+    def validate_archive_attachment(self, recording_id):
+        """Reject closed-session reuse before any binder or journal mutation."""
+        from .archive_spans import ArchiveSpanError
+
+        with self._mutation_lock:
+            existing = getattr(self, "archive_registry", None)
+            journal = getattr(self, "archive_turn_journal", None)
+            if self._finalized or (
+                journal is not None and (journal._closing or journal._closed)
+            ):
+                raise ArchiveSpanError("archive session is closed to new turns")
+            if existing is not None and existing.recording_id != recording_id:
+                raise ArchiveSpanError("archive recording identity changed")
+
+    def begin_archive_spans(self, recording_id):
+        """Attach registry and authoritative journal under session ownership."""
+        from .archive_spans import ArchiveRegistry
+        from .archive_turn_spans import ArchiveTurnJournal
+
+        with self._mutation_lock:
+            self.validate_archive_attachment(recording_id)
+            existing = getattr(self, "archive_registry", None)
+            if existing is not None:
+                return existing
+            self.archive_registry = ArchiveRegistry(self, recording_id)
+            self.archive_turn_journal = ArchiveTurnJournal(self, recording_id)
+            return self.archive_registry
+
+    def drain_archive_spans(self, deadline):
+        """Join the owned journal before finalization, detach or address changes."""
+        from .archive_spans import ArchiveUnavailableError
+
+        sealer = getattr(self, "_archive_turn_admission_sealer", None)
+        if sealer is not None:
+            sealer(deadline)
+        journal = getattr(self, "archive_turn_journal", None)
+        if journal is not None:
+            try:
+                journal.close(deadline)
+            except ArchiveUnavailableError as exc:
+                if journal.worker_alive:
+                    raise
+                self._archive_spans_unavailable = str(exc)
+                return False
+        return True
+
+    def rename(self, name):
+        self._guard_archive_rename()
+        return super().rename(name)
+
+    def finalize_rename(self):
+        self._guard_archive_rename()
+        return super().finalize_rename()
+
+    def _guard_archive_rename(self):
+        journal = getattr(self, "archive_turn_journal", None)
+        if journal is not None and journal.worker_alive:
+            raise RuntimeError("archive journal must drain before rename")
+
     @property
     def session_dir(self) -> Path:
         """Returns the session directory."""
@@ -276,6 +335,11 @@ class Session(SessionMarkerMixin, RenameMixin, AudioCompressionMixin):
         ``release_active_marker()`` once phase-2 has actually completed (or
         been skipped for good, e.g. a discard).
         """
+        import time
+
+        journal = getattr(self, "archive_turn_journal", None)
+        if journal is not None and (not journal._closed or journal.error):
+            self.drain_archive_spans(time.monotonic() + 5.0)
         with self._mutation_lock:
             self._finalized = True
             if self._transcript_file is not None:
