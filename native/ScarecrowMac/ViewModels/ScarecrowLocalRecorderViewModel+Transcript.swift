@@ -148,7 +148,9 @@ extension ScarecrowLocalRecorderViewModel {
         taskText = ""
         speakerHints = ""
         stagedParticipants = nil
+        participantsWereExplicitlyStaged = false
         participantsFlushFailed = false
+        stagedMeetingType = nil
         noteText = ""
         // decisionText and reviewDraft are deliberately absent: they belong to
         // the decision lifecycle, which sets them when a request arrives and

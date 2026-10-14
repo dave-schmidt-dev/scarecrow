@@ -12,7 +12,8 @@ extension ScarecrowMacContentView {
         .accessibilityIdentifier("scarecrow.audio.entry")
         .popover(isPresented: $model.showsAudioControls) {
             ScarecrowCaptureAudioPopover(model: model)
-                .frame(width: 400, height: 520)
+                .frame(minWidth: 280, idealWidth: 380, maxWidth: 380,
+                       minHeight: 320, idealHeight: 480, maxHeight: 560)
         }
     }
 }
@@ -27,55 +28,35 @@ struct ScarecrowCaptureAudioPopover: View {
             HStack {
                 Text("Audio").scarecrowFont(ScarecrowFont.section)
                 Spacer(minLength: 0)
-                action("Refresh", id: "refresh", enabled: model.connectionState == .connected && model.capabilities.contains("capture_snapshot")) {
+                action("", id: "refresh", symbolName: "arrow.clockwise",
+                       accessibilityLabel: "Refresh audio state",
+                       enabled: model.connectionState == .connected && model.capabilities.contains("capture_snapshot")) {
                     model.requestCaptureSnapshot()
-                }.frame(width: 70 * textScale)
-                action("Done", id: "dismiss", key: "\u{1b}") { model.showsAudioControls = false }
-                    .frame(width: 60 * textScale)
+                }.frame(width: max(ScarecrowDesign.Metrics.minimumHitTarget,
+                                   ScarecrowDesign.Metrics.minimumHitTarget * textScale),
+                        height: max(ScarecrowDesign.Metrics.minimumHitTarget,
+                                    ScarecrowDesign.Metrics.minimumHitTarget * textScale))
+                action("", id: "dismiss", key: "\u{1b}", symbolName: "xmark",
+                       accessibilityLabel: "Close audio controls") { model.showsAudioControls = false }
+                    .frame(width: max(ScarecrowDesign.Metrics.minimumHitTarget,
+                                      ScarecrowDesign.Metrics.minimumHitTarget * textScale),
+                           height: max(ScarecrowDesign.Metrics.minimumHitTarget,
+                                       ScarecrowDesign.Metrics.minimumHitTarget * textScale))
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                    Text("Microphone").scarecrowFont(.headline)
-                    ScarecrowCaptureInputPicker(model: model).frame(height: 28 * textScale)
-                    Text(model.activeInputLabel).fixedSize(horizontal: false, vertical: true)
-                    channel("Microphone", source: "mic")
-                    channel("System", source: "sys")
+                    channel("Microphone", source: "mic", includesInputPicker: true)
                     Divider()
-                    if model.isAppInventoryAvailable {
-                        Text("Remembered app routing").scarecrowFont(.headline)
-                        notice("Saved preferences only. Runtime filtering unsupported; applied routing and source timing unavailable.", id: "scarecrow.audio.routing.unsupported")
-                        HStack {
-                            action("Include", id: "mode.include", enabled: model.canEditCapturePreferences) {
-                                model.selectRoutingMode(.include)
-                            }
-                            action("Exclude", id: "mode.exclude", enabled: model.canEditCapturePreferences) {
-                                model.selectRoutingMode(.exclude)
-                            }
-                        }
-                        notice(savedRoutingPreferenceLabel, id: "scarecrow.audio.saved-routing")
-                        notice(model.captureInventoryLabel, id: "scarecrow.audio.inventory", font: .callout,
-                               textColor: NSColor(Color.scarecrowTextPrimary))
-                        ForEach(model.captureApps) { app in
-                            let mode = model.desiredRoutingMode == .all ? ScarecrowCaptureRoutingMode.exclude : model.desiredRoutingMode
-                            let selected = model.selectedCaptureApps(mode: mode).contains(app.bundleID)
-                            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                                action((selected ? "✓ " : "") + app.bundleID, id: "app.\(app.bundleID)",
-                                       enabled: model.canEditCapturePreferences && (app.isSelectable || selected)
-                                        && app.bundleID != "com.zerodelta.scarecrow.mac") {
-                                    model.selectCaptureApp(app, selected: !selected)
-                                }
-                                Text(appLabel(app)).scarecrowFont(.caption).fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        notice("Saved exclusions are not applied during capture.", id: "scarecrow.audio.self-exclusion")
-                        notice("Physical microphone can still hear speakers. Saved app preferences do not filter capture.", id: "scarecrow.audio.physical-mic-warning")
-                    } else {
-                        notice("App filtering isn't available yet. Scarecrow records all system audio.",
-                               id: "scarecrow.capture.app-filtering-unavailable", font: .callout,
+                    channel("System audio", source: "sys")
+                    Divider()
+                    notice("System audio includes all apps.",
+                           id: "scarecrow.capture.app-filtering-unavailable", font: .callout,
+                           textColor: NSColor(Color.scarecrowTextSecondary))
+                    if model.microphonePermissionState != .allowed {
+                        notice(model.microphonePermissionState.detail,
+                               id: "scarecrow.audio.permission", font: .callout,
                                textColor: NSColor(Color.scarecrowTextSecondary))
                     }
-                    notice("Microphone permission: \(model.microphonePermissionState.label). Level meters show detected sound.",
-                           id: "scarecrow.audio.permission")
                     if let notice = model.captureNotice { Text(notice).foregroundStyle(Color.scarecrowWarning) }
                 }
                 .scarecrowFont(.callout)
@@ -93,35 +74,84 @@ struct ScarecrowCaptureAudioPopover: View {
         .onExitCommand { model.showsAudioControls = false }
     }
 
-    private var savedRoutingPreferenceLabel: String {
-        switch model.captureSnapshot?.preferences?.routingMode {
-        case .all?: "Saved preference: all apps"
-        case .include?: "Saved preference: include selected apps"
-        case .exclude?: "Saved preference: exclude selected apps"
-        case nil: "Saved app preference unavailable"
-        }
-    }
-
-    private func channel(_ title: String, source: String) -> some View {
+    private func channel(_ title: String, source: String, includesInputPicker: Bool = false) -> some View {
         let muted = source == "mic" ? model.captureSnapshot?.mute?.mic?.applied : model.captureSnapshot?.mute?.sys?.applied
-        let gain = source == "mic" ? model.appliedMicGain : model.appliedSystemGain
         let pendingMute = source == "mic" ? model.pendingMicMute : model.pendingSystemMute
+        let legacyMute = source == "mic" ? model.micMuted : model.systemMuted
+        let targetMute = pendingMute ?? muted ?? legacyMute
+        let muteState = pendingMute != nil ? "Changing" : muted.map { $0 ? "Muted" : "On" } ?? "Unknown"
+        let muteSelected = pendingMute ?? muted ?? false
+        let muteAction = targetMute ? "Unmute" : "Mute"
+        let selectedGain = model.desiredGain(source: source)
+            ?? preset(for: source == "mic" ? model.appliedMicGain : model.appliedSystemGain)
+        let gainPending = isGainPending(source: source)
+        let gainStatus = gainStatusText(source: source, pending: gainPending)
         return VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            action("\(title) mute: \(muted.map { $0 ? "on" : "off" } ?? "unknown")", id: "\(source).mute", enabled: model.canSendMute) {
-                let legacy = source == "mic" ? model.micMuted : model.systemMuted
-                model.setMuted(source: source, muted: !(pendingMute ?? muted ?? legacy))
+            Text(title).scarecrowFont(.headline)
+            if includesInputPicker {
+                ScarecrowCaptureInputPicker(model: model).frame(height: max(36, 36 * textScale))
+                if let inputStatus = microphoneInputStatus {
+                    notice(inputStatus, id: "scarecrow.audio.input.status", font: .caption,
+                           textColor: NSColor(Color.scarecrowTextSecondary))
+                }
+            }
+            HStack(spacing: ScarecrowDesign.Spacing.s) {
+                action(muteAction, id: "\(source).mute", symbolName: targetMute
+                    ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                       accessibilityLabel: "\(muteAction) \(source == "mic" ? "microphone" : "system audio")",
+                       accessibilityValue: muteState, selected: muteSelected,
+                       enabled: model.canSendMute) {
+                    model.setMuted(source: source, muted: !(pendingMute ?? muted ?? legacyMute))
+                }
+                Text(muteState).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityHidden(true)
             }
             HStack(spacing: ScarecrowDesign.Spacing.xs) {
                 ForEach([ScarecrowCaptureGainPreset.low, .normal, .high], id: \.rawValue) { preset in
                     action(preset.rawValue.capitalized, id: "\(source).gain.\(preset.rawValue)",
+                           accessibilityValue: selectedGain == preset ? (gainPending ? "Selected; updating" : "Selected") : "Not selected",
+                           selected: selectedGain == preset,
                            enabled: model.canSetGain) {
                         model.setGain(source: source, preset: preset.rawValue)
                     }
                 }
             }
-            Text("Desired \(model.desiredGain(source: source)?.rawValue ?? "unknown"); applied \(gain.map { String($0) } ?? "unknown")\(pendingMute == nil ? "" : "; mute pending")")
-                .scarecrowFont(.caption).fixedSize(horizontal: false, vertical: true)
+            if let gainStatus {
+                Text(gainStatus).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.audio.\(source).gain.status")
+            }
         }
+    }
+
+    private var microphoneInputStatus: String? {
+        if model.pendingInputID != nil { return "Switching microphone…" }
+        guard model.connectionState == .connected else { return "Microphone unavailable" }
+        guard model.hasLoadedInputDevices else { return "Finding microphones…" }
+        guard !model.inputDevices.isEmpty else { return "No microphone available" }
+        guard let selected = model.selectedInputID else { return "No active microphone" }
+        return model.inputDevices.contains { $0.id == selected } ? nil : "Selected microphone unavailable"
+    }
+
+    private func preset(for applied: Double?) -> ScarecrowCaptureGainPreset? {
+        guard let applied else { return nil }
+        return [ScarecrowCaptureGainPreset.low, .normal, .high].first { $0.value == applied }
+    }
+
+    private func isGainPending(source: String) -> Bool {
+        let queued = source == "mic" ? model.queuedCaptureEdit?.micGain : model.queuedCaptureEdit?.sysGain
+        if queued != nil { return true }
+        guard model.captureRequest?.command == "capture_preferences_update" else { return false }
+        return source == "mic" ? model.captureIntent.micGain != nil : model.captureIntent.sysGain != nil
+    }
+
+    private func gainStatusText(source: String, pending: Bool) -> String? {
+        if pending { return "Updating gain…" }
+        let applied = source == "mic" ? model.appliedMicGain : model.appliedSystemGain
+        guard let applied, let appliedPreset = preset(for: applied) else { return "Applied gain unknown" }
+        if let desired = model.desiredGain(source: source), desired != appliedPreset {
+            return "Applied gain differs from selection"
+        }
+        return nil
     }
 
     private func notice(_ text: String, id: String, font: ScarecrowFont = .body,
@@ -130,16 +160,17 @@ struct ScarecrowCaptureAudioPopover: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func appLabel(_ app: ScarecrowCaptureApp) -> String {
-        if app.bundleID == "com.zerodelta.scarecrow.mac" { return "Self playback · exclusion unavailable · nonselectable" }
-        return "\(app.running == true ? "Running" : app.running == false ? "Not running" : "Running unknown") · output \(app.outputActive.map { $0 ? "active" : "inactive" } ?? "unknown") · eligibility \(app.selectable.map { $0 ? "selectable" : "unavailable" } ?? "unknown")"
-    }
-
-    private func action(_ title: String, id: String, key: String = "", enabled: Bool = true,
+    private func action(_ title: String, id: String, key: String = "", symbolName: String? = nil,
+                        accessibilityLabel: String? = nil, accessibilityValue: String? = nil,
+                        selected: Bool = false, enabled: Bool = true,
                         perform: @escaping @MainActor () -> Void) -> some View {
         ScarecrowCaptureAction(title: title, identifier: "scarecrow.audio.\(id)", key: key,
+                               symbolName: symbolName, accessibilityLabel: accessibilityLabel,
+                               accessibilityValue: accessibilityValue, selected: selected,
                                enabled: enabled, perform: perform)
-            .frame(maxWidth: .infinity).frame(height: 28 * textScale)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: max(ScarecrowDesign.Metrics.minimumHitTarget,
+                                 ScarecrowDesign.Metrics.minimumHitTarget * textScale))
     }
 }
 
@@ -148,11 +179,16 @@ struct ScarecrowCaptureAction: NSViewRepresentable {
     let title: String
     let identifier: String
     let key: String
+    var symbolName: String? = nil
+    var accessibilityLabel: String? = nil
+    var accessibilityValue: String? = nil
+    var selected = false
     let enabled: Bool
     let perform: @MainActor () -> Void
 
     final class Button: NSButton {
         var perform: (@MainActor () -> Void)?
+        var isSelected = false
         override var acceptsFirstResponder: Bool { isEnabled }
         @objc func invoke() { perform?() }
         override func accessibilityPerformPress() -> Bool {
@@ -168,7 +204,8 @@ struct ScarecrowCaptureAction: NSViewRepresentable {
     func makeNSView(context: Context) -> Button {
         let button = Button(title: title, target: nil, action: #selector(Button.invoke))
         button.target = button
-        button.bezelStyle = .rounded
+        button.isBordered = false
+        button.wantsLayer = true
         button.font = ScarecrowFont.system(size: 12).nsFont(scale: context.environment.scarecrowTextScale)
         button.lineBreakMode = .byTruncatingMiddle
         button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -177,14 +214,27 @@ struct ScarecrowCaptureAction: NSViewRepresentable {
     func updateNSView(_ button: Button, context: Context) {
         button.title = title
         button.font = ScarecrowFont.system(size: 12).nsFont(scale: context.environment.scarecrowTextScale)
+        button.image = symbolName.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: accessibilityLabel) }
+        button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
         button.identifier = .init(identifier)
         button.setAccessibilityIdentifier(identifier)
-        button.setAccessibilityLabel(title)
+        button.setAccessibilityLabel(accessibilityLabel ?? title)
+        button.setAccessibilityValue(accessibilityValue as NSString?)
         button.keyEquivalent = key
         button.keyEquivalentModifierMask = []
         button.isEnabled = enabled
+        button.isSelected = selected
         button.perform = perform
+        button.layer?.cornerRadius = ScarecrowDesign.Metrics.controlCornerRadius
+        button.layer?.borderWidth = 1
+        button.layer?.backgroundColor = nsColor(selected && enabled ? Color.scarecrowAccent
+            : enabled ? Color.scarecrowSurface : Color.scarecrowDisabledBackground).cgColor
+        button.layer?.borderColor = nsColor(selected && enabled ? Color.scarecrowAccent : Color.scarecrowBorder).cgColor
+        button.contentTintColor = nsColor(selected && enabled ? Color.scarecrowAccentInk
+            : enabled ? Color.scarecrowTextPrimary : Color.scarecrowDisabledForeground)
     }
+
+    private func nsColor(_ color: Color) -> NSColor { NSColor(color) }
 }
 
 struct ScarecrowCaptureInputPicker: NSViewRepresentable {

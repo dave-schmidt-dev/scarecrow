@@ -370,51 +370,8 @@ struct ScarecrowLiveSummaryPanel: View {
         _ key: String, title: String, items: [ScarecrowLiveSummaryItem]
     ) -> some View {
         if !items.isEmpty {
-            let labelled = ScarecrowLiveSummary.labelIndexes(items)
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                Text(title)
-                    .scarecrowFont(ScarecrowFont.label)
-                    .foregroundStyle(Color.scarecrowTextPrimary)
-                    .accessibilityAddTraits(.isHeader)
-                let rows = zip(ScarecrowLiveSummary.itemIdentities(items), items.indices).map {
-                    SummaryRowIdentity(id: $0.0, index: $0.1)
-                }
-                ForEach(rows) { row in
-                    itemRow(items[row.index], showsTime: labelled.contains(row.index))
-                }
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(title)
-            .accessibilityIdentifier("scarecrow.liveSummary.section.\(key)")
+            ScarecrowLiveSummaryItemList(key: key, title: title, items: items)
         }
-    }
-
-    /// A bulleted item, preceded by a small elapsed-time label when it starts a
-    /// new stretch of the meeting.
-    private func itemRow(_ item: ScarecrowLiveSummaryItem, showsTime: Bool) -> some View {
-        let t = showsTime ? item.t : nil
-        let time = t.map(ScarecrowLiveSummary.formatElapsed)
-        return VStack(alignment: .leading, spacing: 0) {
-            if let time {
-                Text(time)
-                    .scarecrowFont(ScarecrowFont.caption.monospacedDigit())
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                    .padding(.top, ScarecrowDesign.Spacing.xs)
-            }
-            HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
-                Text("•")
-                    .scarecrowFont(ScarecrowFont.body)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                Text(item.text)
-                    .scarecrowFont(ScarecrowFont.body)
-                    .foregroundStyle(Color.scarecrowTextPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(
-            t.map { "\(ScarecrowLiveSummary.spokenElapsed($0)) into the recording: \(item.text)" }
-                ?? item.text)
     }
 
     @ViewBuilder
@@ -471,11 +428,6 @@ struct ScarecrowLiveSummaryPanel: View {
         case "summary_child_unstable": return "Live notes paused: the summary model kept failing. The transcript is unaffected."
         default: return nil
         }
-    }
-
-    private struct SummaryRowIdentity: Identifiable {
-        let id: String
-        let index: Int
     }
 
     static func updatedText(since updatedAt: Date, now: Date, compact: Bool = false) -> String {

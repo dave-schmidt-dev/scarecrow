@@ -83,6 +83,20 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertEqual(decision["accepted"] as? Bool, true)
     }
 
+    func testStartFrameDecodesMicSpeakerDefaultsAsAnOrderedJSONArray() throws {
+        let command = try XCTUnwrap(JSONSerialization.jsonObject(with: ScarecrowBridgeFrameParser.command(
+            "start", payload: ["mic_speaker_defaults": #"["Ada Quill","Bo Reyes"]"#], requestID: "start-defaults")) as? [String: Any])
+        let payload = try XCTUnwrap(command["payload"] as? [String: Any])
+        XCTAssertEqual(payload["mic_speaker_defaults"] as? [String], ["Ada Quill", "Bo Reyes"])
+    }
+
+    func testStartFrameRejectsMalformedOrWrongTypeMicSpeakerDefaults() {
+        for encoded in ["not-json", #"{"name":"Ada"}"#, #""Ada""#] {
+            XCTAssertThrowsError(try ScarecrowBridgeFrameParser.command(
+                "start", payload: ["mic_speaker_defaults": encoded], requestID: "invalid-start-defaults"))
+        }
+    }
+
     func testDecisionFrameCarriesOptionalFeedbackNote() throws {
         let request = ScarecrowBridgeDecisionRequest(id: "d2", kind: "summary", prompt: "Review", options: [])
         let decision = try XCTUnwrap(JSONSerialization.jsonObject(with: ScarecrowBridgeFrameParser.decision(

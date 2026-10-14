@@ -165,7 +165,9 @@ def test_effective_edit_split_and_speaker_changes_invalidate_window_revision(
     calls = []
     original = module.windows
     monkeypatch.setattr(
-        module, "windows", lambda *args: (calls.append(1), original(*args))[1]
+        module,
+        "windows",
+        lambda *args, **kwargs: (calls.append(1), original(*args, **kwargs))[1],
     )
     scheduler._poll_effective_document()
     first = scheduler._format_windows()[0]["window_id"]

@@ -85,7 +85,8 @@ struct ScarecrowMacApp: App {
                 socketPath: ScarecrowBridgeConfiguration.socketPath(),
                 environment: ScarecrowBridgeConfiguration.environment(
                     byInjectingRecordingsDirectory: recordingsDirectory,
-                    into: ProcessInfo.processInfo.environment)))
+                    into: ProcessInfo.processInfo.environment)),
+            recordingDefaults: .standard)
         _recorder = StateObject(wrappedValue: recorder)
     }
 

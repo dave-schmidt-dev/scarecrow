@@ -405,6 +405,12 @@ extension ScarecrowLocalRecorderViewModel {
         runtimeState = state
         if state != .recording { isPausing = false }
         if state == .paused { clearTransientRecorderTimeout(command: "pause") }
+        if state == .processing {
+            // Reprocessing/recovery can begin without a new recording state. An
+            // expired review belongs to the previous run and must not hide this one.
+            reviewTimedOut = false
+            reviewTimedOutSummary = nil
+        }
         if state == .recording || Self.terminalRuntimeStates.contains(state) {
             isStarting = false
         }

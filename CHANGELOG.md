@@ -6,6 +6,13 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- The Context editor's Save action keeps its accessibility identifier inside the editor container.
+- The Capture Follow footer remains available while the transcript is scrolled up; activating it returns to the newest rows.
+- Capture preserves its 352-point minimum transcript reading width when Participants moves into the secondary actions menu.
+- A fresh recovery or reprocessing run clears the prior summary-review timeout state before showing the new run's processing steps.
+- Processing-step updates keep the latest state for each step when the bridge queue is busy. The process overlay yields during interactive review or while a timed-out review is still processing; after a run ends, a failed step remains visible. The old live-summary pane stays hidden during review so it does not duplicate the final summary.
+- Live summary Pass A prompts with selected transcript lines, only their speakers' identities/names, and current Context notes; stale-result checks fence the same selection and DEBUG stale reasons contain no transcript or speaker-name text.
+- Live summary speaker attribution markers survive possessive names through refresh, rename and context rebase.
 - With the live summary open on a narrower window, Capture keeps Start beside the meters instead of on a row of its own.
 - With Participants entered, live speaker detection no longer folds one voice into another: each person's lines stay with their own speaker instead of being absorbed into someone else's, and a line that sounds like nobody is no longer attached to the previous speaker.
 - The live summary now says in plain words when earlier notes could not be updated for new context or speaker names, when it stopped because the model rejected its output format (recording continues), and when notes and tasks can't be folded in for the rest of the recording.
@@ -38,10 +45,11 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Mac 0.5.3: A single sub-0.15 s microphone token is dropped before transcription output, and the slow-capture warning no longer counts the window's own length.
 
 ### Changed
+- Current-source Capture uses one microphone selector, separate source gain and mute controls with gold selected-state styling, and concise pending/unknown/failure notices; ineffective app-routing selectors are omitted. Saved Mic-people preferences only bias microphone speaker labels for high-profile ties within 1e-6; invalid saved names are filtered, and preferences do not add Participants membership. A manually chosen mic participant list, an unscoped list, or an explicit empty list overrides that preference; a system-only list leaves it independent and preserves open-set Mic identity while System assignments remain rostered.
 - While you are scrolled up in the Capture transcript, the view holds still: new rows append below, late rows that belong earlier wait, and Jump to latest shows how many are waiting; scrolling back to the bottom or jumping shows them.
 - The live summary, notes and transcript rows show elapsed time in one format: MM:SS, or H:MM:SS past an hour.
 - Summary and tasks share one review page with owners on task rows, one Corrections box and a "No tasks" button; row edits and removals save directly, and corrections revise summary and tasks together.
-- After Process finishes, Recordings opens the finished recording on its Summary tab.
+- After Process finishes, the app stays in its current destination and refreshes the Recordings catalog; choose the finished recording there to open its saved Summary.
 - Speaker edits are locked while the recording processes, with a visible explanation.
 - Mac 0.5.2: iOS uses shared dark tokens (`#17191c` background, `#232529` surface, neutral text/borders, gold actions and coral recording); the dark UI stripe and Mac/iOS launcher icons use the charcoal `#17191c` field while preserving the textured tan artwork. Gold action accents are unchanged; the coral recording accent is lightly tuned to `#db7059` for 4.732:1 contrast on the surface.
 - Mac 0.5.2: Capture groups consecutive speaker turns, keeps original edits stable while detections arrive, and gives transcript and summary independent follow controls. Summary resizing and collapsed updates remain visible at narrow widths; annotation Enter saves only after success and Shift+Enter adds a line.
@@ -52,9 +60,13 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Mac 0.5.2: Unreadable or over-capacity transcript evidence rejects speaker changes without stopping recording or retaining an unpublished voice allocation; retryable concurrent reads have a finite budget.
 
 ### Added
+- Choose General, Class or Work summary focus for a recording and save a default for future recordings in Settings. While idle, Context can select the next recording's type; annotation writes still require an active or paused recording. The session-start type remains fixed for live summary passes and final corrections.
+- Live summary speaker attribution is shown separately from item text; adjacent items with matching attribution are grouped unless a time marker separates them, while VoiceOver and full-text output retain each complete item.
+- Display punctuation processes closed transcript windows and seals an unchanged trailing window after six seconds of quiet instead of resubmitting a growing prefix.
+- **Capture actions** provides access to the canonical Participants editor from the secondary menu; **Add person** remains available from a speaker popup.
 - Debug tool `scripts/analyze_capture_quality.py <session_dir>` counts capture-quality signals for one recording (row order inversions, rows missing a speaker, lines per minute, detection work lost at Stop, slow-capture warnings, mic drain gates); it prints counts and timings only, never transcript text, speaker names or paths.
 - A speaker popup can add a person to Participants and assign the line to them; existing names are reused case-insensitively, and adding is unavailable when the list is full.
-- In Participants mode, a short reply may automatically split across roster speakers when the voice changes. Rejoin original line recombines the parts; manual splitting is unavailable, and the split remains live-only.
+- In the current source candidate, a short reply may automatically split across roster speakers when the voice changes. Rejoin original line recombines the parts; manual splitting is unavailable and the split remains live-only. Longer-reply and new-voice cases remain under implementation and are not qualified.
 - Process shows an ordered, animated step list with each step's state, position (i of n), elapsed time and error, plus a small swaying scarecrow beside the running step; Reduce Motion keeps it still.
 - Mac 0.5.4: Participants mode. List up to 12 known names in the Participants note before Record; use bare names or `mic:` / `sys:` lines to identify each person's side. Lines matching a listed voice use that person's name, while unmatched voices can keep automatic Speaker N labels. Picking a listed name relabels that voice's earlier and later lines, and Undo restores its placeholder identity and number. Summaries, tasks, the finished recording and exports use selected participant names, and the post-stop summary lists named attendees. With no list, or more than 12 names, Capture works as before.
 - Mac 0.5.4: Remove line. Hover a transcript line, or use its context menu, to remove a stray line; Undo brings it back. Removed lines are left out of summaries, tasks, the finished recording and exports, and voices are not learned from them. After Process they can be restored from the recording's history.
@@ -82,6 +94,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - One-pass allowlisted summary templates, exact stored-request inspection (paged, digest-bound cursors) and a context plan that rejects overflow, chunks oversized input losslessly and synthesizes hierarchically without truncation; the Mac detail version list shows exact requests.
 
 ### Fixed
+- Mic-default validation filters malformed names, and system-only rosters preserve uncovered Mic identities in the speaker journal. Live-summary attribution keeps ordinary words such as “will,” “may” and “mark” intact even when a speaker has one of those names.
 - Mac 0.5.2: Speaker chips retain full names, transcript scrolling holds its reading position and offers Jump to latest, and a successful command clears its transient busy warning.
 - Mac 0.5.2: Default microphone and system speaker identities can be renamed directly; global merges remain limited to confirmed numbered voices.
 - Mac 0.5.2: A new live voice stays Unidentified after one observation, receives a provisional Speaker N label after another distinct turn, and is promoted after a third when confirmed capacity remains. A full pool leaves it provisional instead of forcing it onto another voice; human names remain authoritative in the summary.

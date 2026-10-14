@@ -21,8 +21,10 @@ from .manifest import validate_excerpt
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_HASHES = {
     "scarecrow/native_bridge/framing.py": "e325fab59e787c3c98945cefc27a5adb20789d631732e92cb37a790bdf6aa582",
-    "scarecrow/runtime_protocol.py": "7c8106bcc0408246676a67ecd6a5297770d057eff7fdff9afdb2bff81510a4c0",
+    "scarecrow/runtime_protocol.py": "fce82f2e5a42875b083b886b9704db1d8da05886ec39650e1ec0b21d831c3bdf",
     "scarecrow/__init__.py": "54415bb0c355b090a68f0982d5a20dc31781465af3e4f6a42a74f73f57206c8c",
+    "scarecrow/meeting_types.py": "5fa8f529f6c31677b352cc8fe8898a6c9902a8928d8f7344f76459841780548c",
+    "scarecrow/mic_speaker_defaults.py": "26d33b9f2bab785bbb47c17043b15b1b07cda2f77dd8b16acafc6c49a810d958",
 }
 FROZEN_HASHES = {
     "benchmarks/_pipeline_qualification/__init__.py": "ce003877908a2b168dce955ad58decf6faf9585d8e196d50fe3bd179b20a76be",
@@ -69,17 +71,40 @@ def load_framer() -> tuple[ModuleType, dict]:
     require(hashes == SOURCE_HASHES, "baseline source drift")
     frozen = {name: _sha((ROOT / name).read_bytes()) for name in FROZEN_HASHES}
     require(frozen == FROZEN_HASHES, "frozen schema source drift")
-    names = ("scarecrow", "scarecrow.runtime_protocol", "_task32_prep_framing")
+    names = (
+        "scarecrow",
+        "scarecrow.meeting_types",
+        "scarecrow.mic_speaker_defaults",
+        "scarecrow.runtime_protocol",
+        "_task32_prep_framing",
+    )
     previous = {name: sys.modules.get(name) for name in names}
     try:
-        _load(names[0], ROOT / "scarecrow/__init__.py", package=True)
-        _load(names[1], ROOT / "scarecrow/runtime_protocol.py")
-        framing = _load(names[2], ROOT / "scarecrow/native_bridge/framing.py")
+        package = _load(names[0], ROOT / "scarecrow/__init__.py", package=True)
+        meeting_types = _load(names[1], ROOT / "scarecrow/meeting_types.py")
+        mic_defaults = _load(names[2], ROOT / "scarecrow/mic_speaker_defaults.py")
+        # Manual source loading bypasses import machinery, so attach only these
+        # two hash-pinned pure helpers before executing runtime_protocol.
+        package.meeting_types = meeting_types
+        package.mic_speaker_defaults = mic_defaults
+        _load(names[3], ROOT / "scarecrow/runtime_protocol.py")
+        framing = _load(names[4], ROOT / "scarecrow/native_bridge/framing.py")
         require(framing.MAX_FRAME_BYTES == 262144, "framer cap drift")
         identity = {
             "module": framing.__name__,
             "filename": framing.__file__,
             "source_hashes": hashes,
+            "dependency_identities": {
+                name: {
+                    "filename": str(ROOT / name),
+                    "sha256": hashes[name],
+                }
+                for name in (
+                    "scarecrow/meeting_types.py",
+                    "scarecrow/mic_speaker_defaults.py",
+                )
+            },
+            "session_defaults_reader": "loaded, never invoked",
             "frozen_hashes": frozen,
             "historical_base": "1bdc0cf31d3a60cb1b7c68b25d6b54b7e017e247",
             "proof": "bound Main snapshot serializer functions only; no qualification",

@@ -35,87 +35,88 @@ extension ScarecrowMacContentView {
                     transcriptEmptyState
                 }
                 ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                            if model.captureSpeakerTurns != nil {
-                                LazyVStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                                    ForEach(items) { item in
-                                        switch item {
-                                        case .block(let block):
-                                            ScarecrowSpeakerBlockRow(
-                                                block: block,
-                                                otherSpeakers: model.liveSpeakers?.pickerSpeakers ?? [],
-                                                lastHumanOpID: model.lastHumanOpID,
-                                                newSpeakerID: model.liveSpeakers?.nextSpeakerID(),
-                                                onSpeakerOp: sessionBoundSpeakerOp(
-                                                    sessionID: model.annotationSessionID, epoch: model.annotationEpoch),
-                                                onAddPerson: sessionBoundAddPerson(
-                                                    sessionID: model.annotationSessionID, epoch: model.annotationEpoch),
-                                                onEditSpeaker: presentSpeakerEditor,
-                                                onRemoveLine: { id in Task { await model.removeLine(id) } })
-                                            .disabled(model.speakerEditsUnavailableReason != nil)
-                                        case .annotation(let annotation):
-                                            // Same row layout and elapsed-only time as the turns
-                                            // around it; the clock column belongs to the lane grid.
-                                            // The top inset lines the time up with the note band's text.
-                                            ScarecrowTranscriptRowLayout {
-                                                Text(ScarecrowSpeakerTurnRow.elapsedLabel(annotation.elapsed))
-                                                    .scarecrowFont(.caption.monospaced())
-                                                    .foregroundStyle(Color.scarecrowTextSecondary)
-                                                    .fixedSize()
-                                                    .padding(.top, ScarecrowDesign.Spacing.s)
-                                                annotationRowCell(annotation)
+                    VStack(alignment: .trailing, spacing: ScarecrowDesign.Spacing.m) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+                                if model.captureSpeakerTurns != nil {
+                                    LazyVStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+                                        ForEach(items) { item in
+                                            switch item {
+                                            case .block(let block):
+                                                ScarecrowSpeakerBlockRow(
+                                                    block: block,
+                                                    otherSpeakers: model.liveSpeakers?.pickerSpeakers ?? [],
+                                                    lastHumanOpID: model.lastHumanOpID,
+                                                    newSpeakerID: model.liveSpeakers?.nextSpeakerID(),
+                                                    onSpeakerOp: sessionBoundSpeakerOp(
+                                                        sessionID: model.annotationSessionID, epoch: model.annotationEpoch),
+                                                    onAddPerson: sessionBoundAddPerson(
+                                                        sessionID: model.annotationSessionID, epoch: model.annotationEpoch),
+                                                    onEditSpeaker: presentSpeakerEditor,
+                                                    onRemoveLine: { id in Task { await model.removeLine(id) } })
+                                                .disabled(model.speakerEditsUnavailableReason != nil)
+                                            case .annotation(let annotation):
+                                                // Same row layout and elapsed-only time as the turns
+                                                // around it; the clock column belongs to the lane grid.
+                                                // The top inset lines the time up with the note band's text.
+                                                ScarecrowTranscriptRowLayout {
+                                                    Text(ScarecrowSpeakerTurnRow.elapsedLabel(annotation.elapsed))
+                                                        .scarecrowFont(.caption.monospaced())
+                                                        .foregroundStyle(Color.scarecrowTextSecondary)
+                                                        .fixedSize()
+                                                        .padding(.top, ScarecrowDesign.Spacing.s)
+                                                    annotationRowCell(annotation)
+                                                }
                                             }
                                         }
                                     }
+                                } else {
+                                    transcriptRows
                                 }
-                            } else {
-                                transcriptRows
+                            }
+                            .background(ScarecrowScrollFollowObserver(
+                                paneID: "transcript", preservePosition: !model.isFollowingTranscript,
+                                onViewportScroll: { scrolling, atBottom in
+                                    model.setIsFollowingTranscript(ScarecrowTranscriptFollow.next(
+                                        isFollowing: model.isFollowingTranscript, atBottom: atBottom,
+                                        userIsScrolling: scrolling))
+                                }, onProgrammaticScroll: {
+                                    liveTranscriptUserIsScrolling = false
+                                }, onScroll: { liveTranscriptUserIsScrolling = $0 }
+                            ).allowsHitTesting(false))
+                            .accessibilityIdentifier("live-transcript")
+                            Color.clear
+                                .frame(height: 1)
+                                .id("scarecrow.mac.liveTranscript.bottom")
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .onAppear {
+                            if model.isFollowingTranscript { scrollTranscriptToLatest(proxy) }
+                        }
+                        .onChange(of: model.transcriptAppendRevision) { _, newRevision in
+                            model.recordTranscriptAppendRevisionObserved(
+                                appendRevision: newRevision,
+                                lineCount: model.transcriptLines.count)
+                            if model.isFollowingTranscript {
+                                scrollTranscriptToLatest(proxy)
                             }
                         }
-                        .background(ScarecrowScrollFollowObserver(
-                            paneID: "transcript", preservePosition: !model.isFollowingTranscript,
-                            onViewportScroll: { scrolling, atBottom in
-                                model.setIsFollowingTranscript(ScarecrowTranscriptFollow.next(
-                                    isFollowing: model.isFollowingTranscript, atBottom: atBottom,
-                                    userIsScrolling: scrolling))
-                            }, onProgrammaticScroll: {
-                                liveTranscriptUserIsScrolling = false
-                            }, onScroll: { liveTranscriptUserIsScrolling = $0 }
-                        ).allowsHitTesting(false))
-                        .accessibilityIdentifier("live-transcript")
-                        Color.clear
-                            .frame(height: 1)
-                            .id("scarecrow.mac.liveTranscript.bottom")
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .onAppear {
-                        if model.isFollowingTranscript { scrollTranscriptToLatest(proxy) }
-                    }
-                    .onChange(of: model.transcriptAppendRevision) { _, newRevision in
-                        model.recordTranscriptAppendRevisionObserved(
-                            appendRevision: newRevision,
-                            lineCount: model.transcriptLines.count)
-                        if model.isFollowingTranscript {
-                            scrollTranscriptToLatest(proxy)
+                        .onChange(of: model.liveMirrors) { _, _ in
+                            if model.isFollowingTranscript {
+                                scrollTranscriptToLatest(proxy)
+                            }
                         }
-                    }
-                    .onChange(of: model.liveMirrors) { _, _ in
-                        if model.isFollowingTranscript {
-                            scrollTranscriptToLatest(proxy)
+                        .onChange(of: model.savedAnnotations.count) { _, _ in
+                            if model.isFollowingTranscript {
+                                scrollTranscriptToLatest(proxy)
+                            }
                         }
-                    }
-                    .onChange(of: model.savedAnnotations.count) { _, _ in
-                        if model.isFollowingTranscript {
-                            scrollTranscriptToLatest(proxy)
+                        .onChange(of: model.isFollowingTranscript) { _, following in
+                            if following {
+                                scrollTranscriptToLatest(proxy)
+                            }
                         }
-                    }
-                    .onChange(of: model.isFollowingTranscript) { _, following in
-                        if following {
-                            scrollTranscriptToLatest(proxy)
-                        }
-                    }
-                    .safeAreaInset(edge: .bottom, spacing: ScarecrowDesign.Spacing.m) {
+                        // Keep the control outside the native scroll view so its hit target is not intercepted.
                         VStack(alignment: .trailing, spacing: ScarecrowDesign.Spacing.s) {
                             let hasContent = (model.captureSpeakerTurns.map { !$0.isEmpty } ?? !model.transcriptLines.isEmpty)
                                 || !model.savedAnnotations.isEmpty

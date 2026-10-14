@@ -1,0 +1,211 @@
+import Foundation
+import XCTest
+@testable import ScarecrowMac
+
+/// Saved recording defaults are local, isolated preferences; Mic suggestions travel separately
+/// from the manually staged Participants annotation.
+final class ScarecrowRecordingDefaultsTests: XCTestCase {
+    private func makeDefaults() throws -> (UserDefaults, String) {
+        let suite = "ScarecrowRecordingDefaults.\(UUID().uuidString)"
+        return (try XCTUnwrap(UserDefaults(suiteName: suite)), suite)
+    }
+
+    func testMicSpeakerPreferenceIsCanonicalMicOnlyAndEmptyClearsIt() throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ScarecrowRecordingDefaults(defaults: defaults)
+
+        try store.saveMicSpeakers([" Ada Quill ", "ADA QUILL", "Bo Reyes", "  "])
+
+        XCTAssertEqual(store.micSpeakers, ["Ada Quill", "Bo Reyes"])
+        XCTAssertEqual(defaults.string(forKey: ScarecrowRecordingDefaults.micSpeakersKey),
+                       #"mic:"Ada Quill","Bo Reyes""#)
+        try store.saveMicSpeakers([" \n\t"])
+        XCTAssertNil(defaults.object(forKey: ScarecrowRecordingDefaults.micSpeakersKey))
+        XCTAssertEqual(store.micSpeakers, [])
+    }
+
+    func testStoredMeetingTypeRoundTripsAndUnknownValuesUseGeneral() throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ScarecrowRecordingDefaults(defaults: defaults)
+
+        XCTAssertEqual(store.meetingType, .general)
+        store.saveMeetingType(.classSession)
+        XCTAssertEqual(defaults.string(forKey: ScarecrowRecordingDefaults.meetingTypeKey), "class")
+        XCTAssertEqual(store.meetingType, .classSession)
+        store.saveMeetingType(.work)
+        XCTAssertEqual(store.meetingType, .work)
+        defaults.set("future-value", forKey: ScarecrowRecordingDefaults.meetingTypeKey)
+        XCTAssertEqual(store.meetingType, .general)
+    }
+
+    func testInvalidStorageDoesNotLeakAcrossUnconfiguredFixtures() throws {
+        let store = ScarecrowRecordingDefaults(defaults: nil)
+        XCTAssertEqual(store.micSpeakers, [])
+        XCTAssertEqual(store.meetingType, .general)
+        XCTAssertThrowsError(try store.saveMicSpeakers(["Ada"])) {
+            XCTAssertEqual($0 as? ScarecrowRecordingDefaults.StoreError, .unavailable)
+        }
+    }
+
+    func testInvalidPersistedMicNamesAreDroppedBeforeAStartPayload() throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ScarecrowRecordingDefaults(defaults: defaults)
+        let compatibilityExpansion = String(repeating: "\u{FDFA}", count: 5)
+        let malformed = "mic:\"Valid\",\"bad\u{0001}\",\"\(compatibilityExpansion)\""
+        defaults.set(malformed, forKey: ScarecrowRecordingDefaults.micSpeakersKey)
+
+        let names = store.micSpeakers
+        XCTAssertEqual(names, ["Valid"])
+        XCTAssertEqual(
+            ScarecrowRecordingDefaults.micSpeakerDefaultsForStart(
+                defaultMicSpeakers: names, staged: nil, wasExplicitlyStaged: false),
+            ["Valid"])
+    }
+
+    func testSavingInvalidMicNamesStoresOnlyWireSafeNames() throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ScarecrowRecordingDefaults(defaults: defaults)
+        let compatibilityExpansion = String(repeating: "\u{FDFA}", count: 5)
+
+        try store.saveMicSpeakers(["Valid", "bad\u{0001}", compatibilityExpansion])
+
+        XCTAssertEqual(store.micSpeakers, ["Valid"])
+        XCTAssertEqual(
+            defaults.string(forKey: ScarecrowRecordingDefaults.micSpeakersKey),
+            #"mic:"Valid""#)
+    }
+
+    func testSavingMoreThanTwelveUniqueMicNamesFailsWithoutReplacingTheSavedValue() throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ScarecrowRecordingDefaults(defaults: defaults)
+        try store.saveMicSpeakers(["Ada"])
+        let tooMany = (1...13).map { "Guest \($0)" }
+
+        XCTAssertThrowsError(try store.saveMicSpeakers(tooMany)) {
+            XCTAssertEqual($0 as? ScarecrowRecordingDefaults.StoreError, .tooManyMicSpeakers)
+        }
+        XCTAssertEqual(store.micSpeakers, ["Ada"])
+    }
+
+    func testSystemOnlyStageKeepsDefaultMicPreferenceIndependent() {
+        let staged = #"sys:"Room Guest""#
+        XCTAssertEqual(
+            ScarecrowRecordingDefaults.micSpeakerDefaultsForStart(
+                defaultMicSpeakers: ["Ada"], staged: staged, wasExplicitlyStaged: true),
+            ["Ada"])
+        XCTAssertEqual(staged, #"sys:"Room Guest""#, "The staged annotation remains unchanged")
+    }
+
+    func testManualMicRowsSuppressDefaultWhileSystemRowsStayInManualStage() {
+        let staged = #"mic:"Bea" sys:"Room Guest""#
+        XCTAssertEqual(
+            ScarecrowRecordingDefaults.micSpeakerDefaultsForStart(
+                defaultMicSpeakers: ["Ada"], staged: staged, wasExplicitlyStaged: true),
+            [])
+        XCTAssertEqual(staged, #"mic:"Bea" sys:"Room Guest""#)
+    }
+
+    func testExplicitEmptyOrAnyManualStageSuppressesSavedMicNamesForThisRecording() {
+        XCTAssertEqual(ScarecrowRecordingDefaults.micSpeakerDefaultsForStart(
+            defaultMicSpeakers: ["Ada"], staged: nil, wasExplicitlyStaged: true), [])
+        XCTAssertEqual(
+            ScarecrowRecordingDefaults.micSpeakerDefaultsForStart(
+                defaultMicSpeakers: ["Ada"], staged: "Manual Speaker", wasExplicitlyStaged: true),
+            [], "A bare/Any name suppresses the preference")
+        XCTAssertEqual(
+            ScarecrowRecordingDefaults.micSpeakerDefaultsForStart(
+                defaultMicSpeakers: ["Ada"],
+                staged: #"sys:"Room Guest" Manual Speaker"#,
+                wasExplicitlyStaged: true),
+            [], "A bare/Any name suppresses the preference even beside System rows")
+        XCTAssertEqual(ScarecrowRecordingDefaults.micSpeakerDefaultsForStart(
+            defaultMicSpeakers: ["Ada"], staged: nil, wasExplicitlyStaged: false), ["Ada"],
+            "An untouched stage uses the saved preference")
+    }
+
+    func testMicPreferenceLimitIsIndependentOfStagedSystemRows() {
+        let defaults = (1...12).map { "Mic \($0)" }
+        let systems = (1...2).map { "sys:\"Guest \($0)\"" }.joined(separator: " ")
+        XCTAssertEqual(ScarecrowRecordingDefaults.micSpeakerDefaultsForStart(
+            defaultMicSpeakers: defaults, staged: systems, wasExplicitlyStaged: true), defaults)
+    }
+}
+
+@MainActor
+final class ScarecrowRecordingDefaultsRetryTests: XCTestCase {
+    private func waitUntil(_ condition: @MainActor () -> Bool) async {
+        for _ in 0..<200 {
+            if condition() { return }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    private func micDefaults(in command: FakeBridge.SentCommand) throws -> [String]? {
+        guard let encoded = command.payload["mic_speaker_defaults"] else { return nil }
+        return try JSONDecoder().decode([String].self, from: Data(encoded.utf8))
+    }
+
+    func testFailedStartRetryReappliesNewDefaultWithoutOverridingLaterManualMicEdit() async throws {
+        let suite = "ScarecrowRecordingDefaultsRetry.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ScarecrowRecordingDefaults(defaults: defaults)
+        try store.saveMicSpeakers(["Old Default"])
+
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true),
+            recordingDefaults: defaults)
+        bridge.emitConnection(.connected)
+        model.stageParticipants(#"sys:"Room Guest""#)
+        bridge.commandErrors["start"] = ScarecrowBridgeClientError.commandFailed("synthetic start failure")
+        var startAttempts = 0
+        bridge.beforeCommandReturns = { command in
+            guard command == "start" else { return }
+            startAttempts += 1
+            if startAttempts > 1 {
+                bridge.emit(.init(
+                    name: "meter", state: .recording, text: nil, source: nil,
+                    micLevel: 0.1, systemLevel: 0.1, elapsed: 1, decision: nil))
+            }
+        }
+
+        model.start()
+        await waitUntil {
+            bridge.commands.contains { $0.name == "start" }
+                && !model.isStarting && model.errorMessage != nil
+        }
+        XCTAssertEqual(try micDefaults(in: XCTUnwrap(bridge.commands.first { $0.name == "start" })), ["Old Default"])
+        XCTAssertEqual(model.stagedParticipants, #"sys:"Room Guest""#, "A failed start keeps the user's original stage")
+        try model.saveDefaultMicSpeakers(["Updated Default"])
+        bridge.commandErrors["start"] = nil
+
+        model.start()
+        await waitUntil { bridge.commands.filter { $0.name == "start" }.count == 2 }
+        await waitUntil { bridge.commands.contains { $0.name == "speaker" } && model.stagedParticipants == nil }
+        XCTAssertEqual(try micDefaults(in: XCTUnwrap(bridge.commands.filter { $0.name == "start" }.last)), ["Updated Default"])
+        XCTAssertEqual(
+            bridge.commands.first { $0.name == "speaker" }?.payload["text"],
+            #"sys:"Room Guest""#,
+            "Saved Mic names travel in Start and never become the Participants note")
+
+        bridge.emit(.init(
+            name: "meter", state: .stopped, text: nil, source: nil,
+            micLevel: 0.1, systemLevel: 0.1, elapsed: 1, decision: nil))
+        model.stageParticipants(#"mic:"Manual Choice" sys:"Room Guest""#)
+        model.start()
+        await waitUntil { bridge.commands.filter { $0.name == "speaker" }.count == 2 }
+        let finalStart = try XCTUnwrap(bridge.commands.filter { $0.name == "start" }.last)
+        XCTAssertNil(finalStart.payload["mic_speaker_defaults"], "A manual Mic roster suppresses saved defaults")
+        XCTAssertEqual(
+            bridge.commands.filter { $0.name == "speaker" }.last?.payload["text"],
+            #"mic:"Manual Choice" sys:"Room Guest""#,
+            "An explicit mic row still overrides the saved default")
+    }
+}

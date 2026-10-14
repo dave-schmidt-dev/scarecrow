@@ -56,10 +56,40 @@ def test_system_audio_guidance_never_claims_a_preflight_status() -> None:
 def test_start_requests_microphone_before_bridge_start_command() -> None:
     source = mac_source()
     start = source.index("public func start()")
-    request = source.index("requestMicrophonePermission(startPayload: payload)", start)
-    request_body = source[request : source.index("public func pause()", request)]
+    permission_helper = source.index(
+        "private func requestMicrophonePermission(\n        startPayload:", start
+    )
+    start_body = source[start:permission_helper]
+    assert "let micSpeakerSnapshot = defaultMicSpeakers" in start_body
+    assert "let meetingTypeSnapshot = nextMeetingType" in start_body
+    assert "startPayload: payload" in start_body
+    assert "defaultMicSpeakers: micSpeakerSnapshot" in start_body
+    assert "meetingType: meetingTypeSnapshot" in start_body
+
+    request_body = source[
+        permission_helper : source.index("public func pause()", permission_helper)
+    ]
+    permission_request = request_body.index(
+        "let granted = await microphonePermission.requestRecordingPermission()"
+    )
+    granted_guard = request_body.index("guard granted else {")
+    payload_snapshot = request_body.index("var startCommandPayload = startPayload")
+    defaults_encode = request_body.index('startCommandPayload["mic_speaker_defaults"]')
+    command_start = re.search(
+        r'command\(\s*"start"\s*,\s*payload:\s*startCommandPayload\b',
+        request_body,
+    )
+    assert command_start is not None
+    assert permission_request < granted_guard < payload_snapshot < defaults_encode
+    assert defaults_encode < command_start.start()
+    assert "ScarecrowRecordingDefaults.micSpeakerDefaultsForStart(" in request_body
+    assert "defaultMicSpeakers: defaultMicSpeakers ?? []" in request_body
+    assert "staged: stagedParticipants" in request_body
+    assert "wasExplicitlyStaged: participantsWereExplicitlyStaged" in request_body
     assert re.search(
-        r'command\(\s*"start"\s*,\s*payload:\s*startPayload\b', request_body
+        r'startCommandPayload\["mic_speaker_defaults"\]\s*=\s*'
+        r"String\(decoding:\s*encoded,\s*as:\s*UTF8\.self\)",
+        request_body,
     )
 
 

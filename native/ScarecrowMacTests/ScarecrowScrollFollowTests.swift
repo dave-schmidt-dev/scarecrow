@@ -159,6 +159,96 @@ final class ScarecrowScrollFollowTests: XCTestCase {
         XCTAssertTrue(ScarecrowScrollFollowObserver.isAtBottom(scroll))
     }
 
+    func testSyntheticPointerClickActivatesSwiftUIButtonInUnorderedFixture() async throws {
+        enableAccessibility()
+        let probe = PointerActionProbe()
+        let host = NSHostingView(rootView: Button("Synthetic pointer probe") {
+            probe.didFire = true
+        }.accessibilityIdentifier("scarecrow.test.pointerProbe"))
+        host.frame = .init(x: 0, y: 0, width: 320, height: 120)
+        let window = mount(host)
+        defer { window.contentView = nil; window.close() }
+        await settle(host)
+        XCTAssertFalse(window.isVisible, "Pointer calibration must not order the fixture window")
+        XCTAssertFalse(window.isKeyWindow, "Pointer calibration must not key or focus the fixture window")
+
+        let probeButton = try XCTUnwrap(accessibilityObjects(host).first {
+            value($0, "accessibilityIdentifier") as? String == "scarecrow.test.pointerProbe"
+        })
+        let bounds = try XCTUnwrap(frame(of: probeButton, in: host))
+        let point = CGPoint(x: bounds.midX, y: bounds.midY)
+        let contentView = try XCTUnwrap(window.contentView)
+        let hitPoint = host.convert(point, to: contentView.superview)
+        let hitTarget = try XCTUnwrap(contentView.hitTest(hitPoint), "Probe button center hit no fixture NSView")
+
+        try sendPointerClick(at: host.convert(point, to: nil), in: window)
+        await settle(host)
+        guard probe.didFire else {
+            throw XCTSkip("Synthetic pointer delivery cannot activate a SwiftUI button in this unordered fixture")
+        }
+        XCTAssertFalse(window.isKeyWindow, "Synthetic dispatch must not focus or key the fixture window")
+    }
+
+    func testProductionPaneFollowsAfterAccessibilityPress() async throws {
+        enableAccessibility()
+        let model = CaptureFakeBridge.model(CaptureFakeBridge())
+        var rows = syntheticRows(36)
+        try publish(rows, to: model)
+        let host = NSHostingView(rootView: ScarecrowMacContentView(
+            model: model, recordingsDirectory: URL(fileURLWithPath: NSTemporaryDirectory())).transcript)
+        host.frame = .init(x: 0, y: 0, width: 680, height: 320)
+        let window = mount(host)
+        defer { window.contentView = nil; window.close() }
+        await settle(host)
+        let anchor = try XCTUnwrap(descendants(host).compactMap {
+            $0 as? ScarecrowScrollFollowObserver.Anchor
+        }.first)
+        let scroll = try XCTUnwrap(anchor.enclosingScrollView)
+        let clip = scroll.contentView
+        model.jumpToLatestTranscript()
+        await settle(host)
+        anchor.noteUserInput()
+        clip.scroll(to: .init(x: 0, y: scroll.documentView!.bounds.height * 0.4))
+        scroll.reflectScrolledClipView(clip)
+        await settle(host)
+        XCTAssertFalse(model.isFollowingTranscript)
+
+        rows += syntheticRows(12, start: 36)
+        try publish(rows, to: model)
+        await settle(host)
+        rows.append(.init(entryID: "late", entryType: "transcript", source: "sys",
+                          elapsed: 16.5, text: "Synthetic historical backfill"))
+        try publish(rows, to: model)
+        await settle(host)
+        XCTAssertEqual(labels(host)["scarecrow.mac.liveTranscript.jumpToLatest"], "Jump to latest (1 queued)")
+        rows.append(.init(entryID: "newest-tail", entryType: "transcript", source: "mic",
+                          elapsed: 48, text: "Synthetic newest tail"))
+        try publish(rows, to: model)
+        await settle(host)
+        XCTAssertEqual(labels(host)["scarecrow.mac.liveTranscript.jumpToLatest"], "Jump to latest (1 queued)",
+                       "The chronological newest tail appends while only the historical backfill stays queued")
+
+        let jump = try XCTUnwrap(accessibilityObjects(host).first {
+            value($0, "accessibilityIdentifier") as? String == "scarecrow.mac.liveTranscript.jumpToLatest"
+        })
+        let jumpFrame = try XCTUnwrap(frame(of: jump, in: host), "Follow button needs rendered bounds")
+        XCTAssertTrue(host.bounds.insetBy(dx: -1, dy: -1).contains(jumpFrame),
+                      "Follow button bounds must be inside the mounted pane: \(jumpFrame)")
+        let scrollFrame = host.convert(scroll.bounds, from: scroll)
+        XCTAssertFalse(jumpFrame.intersects(scrollFrame),
+                       "Follow footer must not overlap the native transcript scroll view: \(jumpFrame), \(scrollFrame)")
+        let pressSelector = NSSelectorFromString("accessibilityPerformPress")
+        XCTAssertTrue(jump.responds(to: pressSelector), "Follow exposes its real accessibility press action")
+        typealias Press = @convention(c) (AnyObject, Selector) -> Bool
+        XCTAssertTrue(unsafeBitCast(jump.method(for: pressSelector), to: Press.self)(jump, pressSelector))
+        await settle(host)
+        XCTAssertTrue(model.isFollowingTranscript, "Accessibility press resumes production transcript follow")
+        XCTAssertNil(labels(host)["scarecrow.mac.liveTranscript.jumpToLatest"])
+        XCTAssertTrue(ScarecrowScrollFollowObserver.isAtBottom(scroll), "Follow action did not scroll to bottom")
+        XCTAssertTrue(renderedText(host).contains { $0.contains("Synthetic newest tail") },
+                      "Following reached the bottom without rendering the newest tail")
+    }
+
     func testProductionPaneAppliesEditsInPlaceAndClearsHeldRecording() async throws {
         enableAccessibility()
         let model = CaptureFakeBridge.model(CaptureFakeBridge())
@@ -366,6 +456,29 @@ final class ScarecrowScrollFollowTests: XCTestCase {
         return result
     }
 
+    private func frame(of object: NSObject, in host: NSView) -> CGRect? {
+        if let view = object as? NSView, view.window === host.window {
+            return host.convert(view.bounds, from: view)
+        }
+        guard let window = host.window,
+              let element = object as? any NSAccessibilityElementProtocol else { return nil }
+        let screen = element.accessibilityFrame()
+        guard !screen.isEmpty else { return nil }
+        return host.convert(window.convertFromScreen(screen), from: nil)
+    }
+
+    private func sendPointerClick(at point: CGPoint, in window: NSWindow) throws {
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        let down = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: point, modifierFlags: [], timestamp: timestamp,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        let up = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: point, modifierFlags: [], timestamp: timestamp + 0.001,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0))
+        window.sendEvent(down)
+        window.sendEvent(up)
+    }
+
     private func descendants(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap(descendants)
     }
@@ -381,5 +494,9 @@ final class ScarecrowScrollFollowTests: XCTestCase {
         view.layoutSubtreeIfNeeded()
         view.window?.displayIfNeeded()
         _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002))
+    }
+
+    private final class PointerActionProbe {
+        var didFire = false
     }
 }

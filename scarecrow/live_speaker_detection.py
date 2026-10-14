@@ -55,7 +55,12 @@ from scarecrow.live_speaker_roster_detection import (
     is_removed,
     is_short,
 )
+from scarecrow.live_speaker_roster_split_detection import emit_roster_midline_split
 from scarecrow.live_speaker_split import sub_entry_ids
+from scarecrow.mic_speaker_defaults import (
+    read_session_mic_speaker_defaults,
+    select_high_library_name,
+)
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.speaker_library.primitives import EMBEDDING_MODEL_ID
 
@@ -83,6 +88,14 @@ def load_owner_library():
         return None
 
 
+def _uses_roster_mode(members, source: str, mic_defaults: tuple[str, ...]) -> bool:
+    """Keep a Mic-only soft preference from borrowing a SYS-only closed roster."""
+    source_has_member = any(member["home"] in (source, "any") for member in members)
+    if source == "mic" and mic_defaults and not source_has_member:
+        return False
+    return bool(members)
+
+
 @dataclass
 class _Cluster:
     centroid: np.ndarray
@@ -106,6 +119,7 @@ class _Session:
     job_ids: list[str] = field(default_factory=list)  # in-flight job's line ids
     covered: set[str] = field(default_factory=set)  # those with a detect op
     lost: Counter = field(default_factory=Counter)  # work lost to invalidation
+    mic_speaker_defaults: tuple[str, ...] = ()
 
 
 class LiveSpeakerDetector:
@@ -149,7 +163,12 @@ class LiveSpeakerDetector:
 
     def begin(self, session_dir: Path | str) -> None:
         self.end()
-        state = _Session(Path(session_dir), queue.Queue(self._queue_size))
+        path = Path(session_dir)
+        state = _Session(
+            path,
+            queue.Queue(self._queue_size),
+            mic_speaker_defaults=read_session_mic_speaker_defaults(path),
+        )
         thread = threading.Thread(
             target=self._run, args=(state,), name="live-speaker", daemon=True
         )
@@ -296,18 +315,36 @@ class LiveSpeakerDetector:
         if embedder is None:
             return
         duration = len(audio) / rate
-        roster = bool(current_members(read_ops(state.session_dir)[0]))
-        splittable = (
-            not roster and self._split_enabled and words is not None and len(words) >= 2
-        )
+        members = current_members(read_ops(state.session_dir)[0])
+        roster = _uses_roster_mode(members, source, state.mic_speaker_defaults)
+        splittable = self._split_enabled and words is not None and len(words) >= 2
         if splittable and SPLIT_MIN_LINE_SECONDS <= duration < DETECTION_PCM_SECONDS:
             try:
-                at_words = self._split_changes(embedder, audio, rate, words, duration)
+                at_words = self._split_changes(
+                    state, embedder, audio, rate, words, duration
+                )
                 if at_words and self._current(state):
-                    self._emit_split(state, job, audio, at_words, embedder)
-                    return
+                    if roster:
+                        if emit_roster_midline_split(
+                            self,
+                            state,
+                            entry_id,
+                            source,
+                            audio,
+                            rate,
+                            words,
+                            at_words,
+                            embedder,
+                        ):
+                            self._snapshot()
+                            return
+                    else:
+                        self._emit_split(state, job, audio, at_words, embedder)
+                        return
             except Exception:
                 log.debug("Live speaker split failed", exc_info=True)
+            if not self._current(state):
+                return
         vector = unit(embedder.embed(window, rate))
         with self._lock:
             self.embeddings += 1
@@ -360,7 +397,9 @@ class LiveSpeakerDetector:
             return None
         return state.roster
 
-    def _split_changes(self, embedder, audio, rate, words, duration) -> list[int]:
+    def _split_changes(
+        self, state: _Session, embedder, audio, rate, words, duration
+    ) -> list[int]:
         """Word gaps where the windowed voice changes, ``[]`` when it is flat."""
         width, hop = int(SPLIT_WINDOW_SECONDS * rate), int(SPLIT_HOP_SECONDS * rate)
         count = int((duration - SPLIT_WINDOW_SECONDS) // SPLIT_HOP_SECONDS) + 1
@@ -368,7 +407,7 @@ class LiveSpeakerDetector:
         deadline = time.monotonic() + max(0.0, budget)
         vectors = []
         for index in range(min(SPLIT_MAX_WINDOWS, count)):
-            if time.monotonic() > deadline:
+            if time.monotonic() > deadline or not self._current(state):
                 return []
             start = index * hop
             vectors.append(embedder.embed(audio[start : start + width], rate))
@@ -460,7 +499,7 @@ class LiveSpeakerDetector:
                     # Preserve the existing owner-library fast path: a high-tier
                     # match is independent identity evidence, not novelty guesswork.
                     library_candidate = _Cluster(vector)
-                    library_name = self._library_name(state, library_candidate)
+                    library_name = self._library_name(state, library_candidate, source)
                     if library_name:
                         name = library_name
                         library_candidate.speaker_id = state.name_speakers.get(name)
@@ -492,7 +531,7 @@ class LiveSpeakerDetector:
                         provisional = stable and not promotion
                         if promotion:
                             cluster = _Cluster(voice.centroid, speaker_id=speaker_id)
-                            name = self._library_name(state, cluster)
+                            name = self._library_name(state, cluster, source)
                             speaker_id = speaker_id or state.name_speakers.get(
                                 name or ""
                             )
@@ -517,7 +556,7 @@ class LiveSpeakerDetector:
                 if cluster is not None:
                     speaker_id = speaker_id or cluster.speaker_id
                     if not name:
-                        name = self._library_name(state, cluster)
+                        name = self._library_name(state, cluster, source)
                     speaker_id = speaker_id or state.name_speakers.get(name or "")
                 if speaker_id is not None:
                     speaker_id = canon(speaker_id)
@@ -543,6 +582,12 @@ class LiveSpeakerDetector:
                     op["provisional"] = True
                 elif promotion:
                     op["promotion"] = True
+                roster_members = current_members(ops)
+                open_source = bool(roster_members) and not _uses_roster_mode(
+                    roster_members, source, state.mic_speaker_defaults
+                )
+                if open_source:
+                    op["open_source"] = True
                 if not self._current(state):
                     restore_unpublished()
                     return
@@ -711,7 +756,9 @@ class LiveSpeakerDetector:
                 log.debug("Live speaker library load failed", exc_info=True)
         return state.library
 
-    def _library_name(self, state: _Session, cluster: _Cluster) -> str | None:
+    def _library_name(
+        self, state: _Session, cluster: _Cluster, source: str
+    ) -> str | None:
         """Owner-library name for a ``high`` tier match of the centroid only."""
         try:
             if self._usable_library(state) is None:
@@ -720,9 +767,12 @@ class LiveSpeakerDetector:
         except Exception:
             log.debug("Live speaker library naming failed", exc_info=True)
             return None
-        if matches and matches[0].tier == "high":
-            return str(matches[0].name)
-        return None
+        preferences = (
+            state.mic_speaker_defaults
+            if source == "mic" and cluster.speaker_id is None
+            else ()
+        )
+        return select_high_library_name(matches, preferences)
 
 
 def detector_for_runtime(runtime, cfg) -> LiveSpeakerDetector | None:

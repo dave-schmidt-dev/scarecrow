@@ -1,12 +1,14 @@
 import Foundation
 import CryptoKit
 import XCTest
+import Darwin
 
 /// Runner-local transport. Only this process reads or removes its protected scratch.
 @MainActor
 enum RootFixtureEvidence {
     // Run-directory cleanup keys on this list: it must equal the gate's CASES.
-    static let cases = ["testRootHelpFocusRecovery", "testRootLegacyRecoverySuccess"]
+    static let cases = ["testRootHelpFocusRecovery", "testRootLegacyRecoverySuccess",
+                        "testRootCaptureFollowAndParticipants"]
     private static var retained: Set<String> = []
     private static var activeRun: String?
     static func finish(test: XCTestCase, directory: URL, receipt: URL, nonce: String,
@@ -16,6 +18,7 @@ enum RootFixtureEvidence {
         let runID = String(run.lastPathComponent.dropFirst("scarecrow-mac-ui-".count))
         let method = try required(cases.first { test.name.contains($0) }, "Unknown journey")
         let binding: [String: Any] = ["v": 1, "run_id": runID, "nonce": nonce, "case": method]
+        var retiredRunIDs: [String]?
         func attach(_ body: [String: Any], kind: String) throws {
             var envelope = binding; envelope.merge(body) { _, new in new }; envelope["kind"] = kind
             let bytes = try JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys])
@@ -29,6 +32,18 @@ enum RootFixtureEvidence {
             try validate()
             try require(activeRun == nil || activeRun == runID, "Runner switched run identity")
             activeRun = runID
+            if let rawRetiredRunIDs = ProcessInfo.processInfo.environment["SCARECROW_UI_RETIRED_RUN_IDS"] {
+                let requested = try parseRetiredRunIDs(rawRetiredRunIDs, currentRunID: runID)
+                let temporary = run.deletingLastPathComponent()
+                let expectedTemporary = try required(
+                    ProcessInfo.processInfo.environment["SCARECROW_UI_EXPECTED_TMP"],
+                    "Missing expected Runner temporary root"
+                )
+                try require(temporary.path == expectedTemporary, "Runner temporary root mismatch")
+                retiredRunIDs = try retireEmptyRunnerRoots(
+                    requested, currentRunID: runID, temporary: temporary
+                )
+            }
             _ = try validatedRecords(directory: directory, method: method)
             let children = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
                 .filter { $0.lastPathComponent != "recordings" }
@@ -65,6 +80,7 @@ enum RootFixtureEvidence {
         } catch { retentionError = error }
         var cleanup: [String: Any] = ["case_removed": false, "run_removed": false,
                                      "fixture_terminated": true, "errors": [String]()]
+        if let retiredRunIDs { cleanup["retired_run_ids"] = retiredRunIDs }
         do {
             try validate()
             _ = try validatedRecords(directory: directory, method: method)
@@ -126,7 +142,8 @@ enum RootFixtureEvidence {
     // BEGIN ROOT FIXTURE RECORDS
     static let scenarios = ["testRootMetadataDraftRetry": "metadata-retry",
         "testRootVoiceDraftRetry": "voices-retry", "testRootLegacyRecoverySuccess": "recovery-success",
-        "testRootLegacyRecoveryRefusal": "recovery-refusal"]
+        "testRootLegacyRecoveryRefusal": "recovery-refusal",
+        "testRootCaptureFollowAndParticipants": "capture-follow"]
     static let sessions = ["metadata-retry": "2026-10-08_12-00-01",
         "recovery-success": "2026-10-08_12-00-03", "recovery-refusal": "2026-10-08_12-00-04"]
     static let recordLimits = ["audio.wav": 64, "transcript.jsonl": 1024, ".active": 4096,
@@ -142,7 +159,8 @@ enum RootFixtureEvidence {
         let data = try recordBytes(file, maximum: 4096)
         let body = try required(try JSONSerialization.jsonObject(with: data) as? [String: String], "Invalid control")
         let operation = body["operation"] ?? ""
-        let allowed = scenario == "metadata-retry" ? Set(["release-metadata-blocker"]) :
+        let allowed = scenario == "capture-follow" ? Set(["append-late-transcript", "enter-idle"]) :
+            scenario == "metadata-retry" ? Set(["release-metadata-blocker"]) :
             scenario == "recovery-success" ? Set(["remove-manual-fixture-marker", "release-recovery-validation"]) :
             scenario == "recovery-refusal" ? Set(["release-recovery-validation"]) : Set<String>()
         try require(allowed.contains(operation), "Foreign control scenario or operation")
@@ -162,6 +180,59 @@ enum RootFixtureEvidence {
         let bytes = try Data(contentsOf: url)
         try require(bytes.count <= maximum, "Oversized recording leaf")
         return bytes
+    }
+    static func parseRetiredRunIDs(_ raw: String, currentRunID: String) throws -> [String] {
+        try require(UUID(uuidString: currentRunID)?.uuidString == currentRunID, "Invalid current Runner ID")
+        try require(raw.utf8.count <= 1024, "Oversized Runner retirement request")
+        let value = try JSONSerialization.jsonObject(with: Data(raw.utf8))
+        guard let ids = value as? [String] else {
+            throw NSError(domain: "RootFixtureEvidence", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Runner retirement request must be a JSON array"])
+        }
+        try require(ids.count <= 8, "Too many Runner retirement IDs")
+        var seen = Set<String>()
+        for id in ids {
+            try require(UUID(uuidString: id)?.uuidString == id && id != currentRunID && seen.insert(id).inserted,
+                        "Invalid, active, or duplicate Runner retirement ID")
+        }
+        return ids
+    }
+    static func retireEmptyRunnerRoots(_ ids: [String], currentRunID: String, temporary: URL) throws -> [String] {
+        let fm = FileManager.default
+        try require(UUID(uuidString: currentRunID)?.uuidString == currentRunID &&
+                    ids.count <= 8 && Set(ids).count == ids.count, "Invalid Runner retirement request")
+        try recordDirectory(temporary)
+        var retired: [String] = []
+        for id in ids {
+            try require(UUID(uuidString: id)?.uuidString == id && id != currentRunID,
+                        "Invalid or active Runner retirement ID")
+            let run = temporary.appendingPathComponent("scarecrow-mac-ui-\(id)")
+            if !fm.fileExists(atPath: run.path) {
+                try require(run.resolvingSymlinksInPath().path == run.path, "Redirected absent Runner root")
+                retired.append(id)
+                continue
+            }
+            try recordDirectory(run)
+            try require(Set(try fm.contentsOfDirectory(atPath: run.path)) ==
+                        Set(["runner.json", "cases", "ownership", "renders"]), "Unexpected Runner root contents")
+            let folders = ["cases", "ownership", "renders"].map { run.appendingPathComponent($0) }
+            for folder in folders {
+                try recordDirectory(folder)
+                try require(try fm.contentsOfDirectory(atPath: folder.path).isEmpty, "Runner root is not empty")
+            }
+            let manifest = run.appendingPathComponent("runner.json")
+            let identity = try JSONSerialization.jsonObject(with: recordBytes(manifest, maximum: 1024)) as? [String: String]
+            try require(identity == ["run_id": id, "temporary_root": temporary.path,
+                                    "bundle_id": "com.zerodelta.scarecrow.mac.project-root-ui-tests.xctrunner"],
+                        "Foreign Runner identity manifest")
+            for folder in folders {
+                try require(folder.path.withCString({ rmdir($0) }) == 0, "Could not remove empty Runner folder")
+            }
+            try require(manifest.path.withCString({ unlink($0) }) == 0 &&
+                        run.path.withCString({ rmdir($0) }) == 0, "Could not remove empty Runner root")
+            retired.append(id)
+        }
+        return retired
     }
     static func recordInventory(directory: URL, method: String) throws -> [[String: Any]] {
         try recordDirectory(directory)

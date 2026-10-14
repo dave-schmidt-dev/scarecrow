@@ -50,6 +50,7 @@ from scarecrow.live_summary_sections import (
 )
 from scarecrow.live_transcript_format import LiveTranscriptFormatMixin
 from scarecrow.live_transcript_projection import project_document
+from scarecrow.meeting_types import meeting_type_from_events, summary_policy
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +85,19 @@ def _finite_elapsed(value: object) -> float:
         return 0.0
     stamp = float(value)
     return stamp if math.isfinite(stamp) and stamp >= 0 else 0.0
+
+
+def _initial_meeting_type(session_dir: Path) -> str:
+    """Read only the durable first start event; missing legacy data is General."""
+    try:
+        with (session_dir / TRANSCRIPT_FILENAME).open("rb") as handle:
+            raw = handle.readline(65537)
+        if len(raw) > 65536:
+            return "general"
+        event = json.loads(raw)
+    except (OSError, ValueError):
+        return "general"
+    return meeting_type_from_events([event])
 
 
 class LiveSummaryScheduler(
@@ -146,6 +160,7 @@ class LiveSummaryScheduler(
         self._child_failed = self._child_stopped = self._in_flight = False
         self._abandoned_current = self._annotation_dirty = False
         self._session_dir = self._emit_callback = self._thread = self._worker = None
+        self._meeting_type = "general"
         self._child = self._stopped_since = None
         self._stored_state = self._display_source = self._annotated = None
         self._speaker_signature = None
@@ -184,13 +199,27 @@ class LiveSummaryScheduler(
         with self._lock:
             return self._revision
 
+    def _meeting_system_prompt(
+        self, system: str, meeting_type: str | None = None
+    ) -> str:
+        policy = summary_policy(
+            self._meeting_type if meeting_type is None else meeting_type
+        )
+        return (
+            system + "\n\nMeeting type summary priorities:\n" + policy
+            if policy
+            else system
+        )
+
     def begin(self, session_dir: Path | str, emit: EmitCallback | None = None) -> None:
         """Start tailing ``session_dir``; ``emit`` gets each published payload."""
         self.end()
         directory = Path(session_dir)
+        meeting_type = _initial_meeting_type(directory)
         with self._lock:
             self._reset_state()
             self._session_dir = directory
+            self._meeting_type = meeting_type
             self._emit_callback = emit
             self._last_refresh = self._clock()
             self._seed_speaker_ops(directory)

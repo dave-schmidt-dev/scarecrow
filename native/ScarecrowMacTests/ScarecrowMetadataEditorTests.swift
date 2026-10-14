@@ -308,7 +308,13 @@ final class ScarecrowMetadataEditorTests: XCTestCase {
         // Notice is shown
         let notice = findView(in: host, identifier: "scarecrow.capture.app-filtering-unavailable")
         XCTAssertNotNil(notice)
-        XCTAssertEqual(notice?.accessibilityLabel(), "App filtering isn't available yet. Scarecrow records all system audio.")
+        XCTAssertEqual(notice?.accessibilityLabel(), "System audio includes all apps.")
+        let inputStatus = findView(in: host, identifier: "scarecrow.audio.input.status")
+        XCTAssertEqual((inputStatus as? NSTextField)?.stringValue, "No active microphone",
+                       "The enabled picker lets the user choose an input when none is active")
+        let inputPicker = findView(in: host, identifier: "scarecrow.audio.input") as? ScarecrowCaptureInputPicker.Picker
+        XCTAssertEqual(inputPicker?.numberOfItems, 2, "System app inventory does not hide microphone devices")
+        XCTAssertTrue(inputPicker?.isEnabled == true)
 
         // Picker controls and remembered routing are hidden
         XCTAssertNil(findView(in: host, identifier: "scarecrow.audio.mode.include"))

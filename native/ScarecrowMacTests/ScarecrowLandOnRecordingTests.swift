@@ -82,15 +82,23 @@ private enum LandingWire {
     static let otherFolder = "2026-10-11_09-00-00"
     static let nextSessionPath = "/synthetic/recordings/2026-10-12_11-00-00"
     static let summaryText = "Synthetic finished summary"
+    static let oldLiveSummaryText = "Old live summary stays off the review surface"
     static let transcriptText = "Synthetic transcript line"
 
     static func state(_ sessionID: String) -> [String: Any] {
         ["session_id": sessionID, "started_at": sessionID.isEmpty ? 0.0 : startedAt]
     }
 
-    static func finished(address: Any, success: Bool = true, discarded: Bool = false) -> [String: Any] {
+    static func finished(address: Any, success: Bool = true, discarded: Bool = false,
+                         reviewTimedOut: Bool = false) -> [String: Any] {
         ["success": success, "error": NSNull(), "summary_skipped": false, "processing_skipped": false,
-         "discarded": discarded, "recording_address": address]
+         "discarded": discarded, "recording_address": address, "review_timed_out": reviewTimedOut]
+    }
+
+    static func summaryReview() -> [String: Any] {
+        ["request_id": "synthetic-summary-review", "kind": "summary",
+         "prompt": "Review the synthetic summary", "options": ["accept", "edit"],
+         "context": ["summary": summaryText, "tasks": []] as [String: Any]]
     }
 
     static func row(_ folder: String, recordedAt seconds: TimeInterval) -> ScarecrowMacRecordingRow {
@@ -116,37 +124,77 @@ final class ScarecrowLandOnRecordingTests: XCTestCase {
 
     // MARK: Root view
 
-    func testFinishedRecordingOpensOnSummaryAfterTheCatalogDeliversIt() async throws {
-        try await assertLands(address: LandingWire.folder)
-    }
-
-    /// A full path still lands: only its folder name is matched against the catalog.
-    func testFullPathAddressLandsOnItsFolder() async throws {
-        try await assertLands(address: LandingWire.sessionPath)
-    }
-
-    func testExpiryLandsOnSummaryWithTheNoticeRenderedOnceAndConsumesIt() async throws {
+    func testReviewHidesLiveSummaryAndCompletionRefreshesWithoutNavigation() async throws {
+        enableAccessibility()
         let mounted = try mount()
         await drain(mounted.host)
-        try replayThroughFinish(mounted.bridge, address: LandingWire.folder, reviewTimedOut: true)
+        try replayToSummaryReview(mounted.bridge)
+        mounted.model.liveSummary = .init(sessionID: LandingWire.sessionPath, revision: 1,
+            updatedAt: Date(timeIntervalSince1970: LandingWire.startedAt),
+            overview: LandingWire.oldLiveSummaryText)
         await drain(mounted.host)
-        mounted.gate.release()
-        let copy = "Review timed out. The generated summary and tasks were kept."
-        let landed = await waitUntil(mounted.host) {
-            (try? ScarecrowRenderedText.read(mounted.host).contains(LandingWire.summaryText)) == true
+
+        let beforeReview = Accessibility(mounted.host)
+        XCTAssertTrue(beforeReview.identifiers.contains("scarecrow.liveSummary.panel"))
+        XCTAssertTrue(beforeReview.text.contains(LandingWire.oldLiveSummaryText))
+
+        try mounted.bridge.emit("decision_request", state: "processing", LandingWire.summaryReview())
+        await drain(mounted.host)
+        var tree = Accessibility(mounted.host)
+        XCTAssertTrue(tree.identifiers.contains("scarecrow.summary-review"), tree.diagnostic)
+        XCTAssertFalse(tree.identifiers.contains("scarecrow.liveSummary.panel"), tree.diagnostic)
+        XCTAssertFalse(tree.text.contains(LandingWire.oldLiveSummaryText), tree.diagnostic)
+        XCTAssertTrue(tree.identifiers.contains("scarecrow.page.capture"), tree.diagnostic)
+        XCTAssertFalse(tree.identifiers.contains("scarecrow.processing.panel"), tree.diagnostic)
+        XCTAssertNil(mounted.recordings.openRequest)
+        let interactiveSummary = try ScarecrowRenderedText.read(mounted.host)
+        XCTAssertEqual(interactiveSummary.components(separatedBy: LandingWire.summaryText).count - 1, 1,
+                       interactiveSummary)
+
+        try finishReview(mounted.bridge, address: LandingWire.folder, reviewTimedOut: true)
+        let refreshStarted = await waitUntil(mounted.host) {
+            mounted.gate.loads == 1 && mounted.recordings.isRefreshing
         }
-        XCTAssertTrue(landed)
+        XCTAssertTrue(refreshStarted, "Completion starts one catalog refresh")
+        await drain(mounted.host)
+        let copy = "Review timed out. The generated summary and tasks were kept."
+        tree = Accessibility(mounted.host)
+        XCTAssertEqual(mounted.model.finishedRecordingAddress, LandingWire.folder)
+        XCTAssertEqual(mounted.model.reviewTimedOutSummary, LandingWire.summaryText)
+        XCTAssertTrue(tree.identifiers.contains("scarecrow.page.capture"), tree.diagnostic)
+        XCTAssertFalse(tree.identifiers.contains("scarecrow.page.recordings"), tree.diagnostic)
+        XCTAssertFalse(tree.identifiers.contains("scarecrow.liveSummary.panel"), tree.diagnostic)
+        XCTAssertTrue(tree.text.contains(LandingWire.summaryText), tree.diagnostic)
+        XCTAssertFalse(tree.text.contains(LandingWire.oldLiveSummaryText), tree.diagnostic)
+        XCTAssertNil(mounted.recordings.openRequest)
+        XCTAssertTrue(mounted.bridge.documentReads.isEmpty)
         let text = try ScarecrowRenderedText.read(mounted.host)
         XCTAssertTrue(text.contains(copy), text)
         XCTAssertEqual(text.components(separatedBy: copy).count - 1, 1, text)
-        XCTAssertNil(mounted.recordings.openRequest, "Consuming the request clears its timeout flag too")
-        XCTAssertEqual(mounted.bridge.documentReads, [LandingWire.folder])
+        XCTAssertEqual(text.components(separatedBy: LandingWire.summaryText).count - 1, 1, text)
 
-        // Reopening the same recording later must not replay the one-time notice.
-        mounted.recordings.requestOpen(address: LandingWire.folder)
-        await settle(mounted.recordings)
-        await drain(mounted.host)
-        XCTAssertFalse(try ScarecrowRenderedText.read(mounted.host).contains(copy))
+        mounted.gate.release()
+        let catalogRefreshed = await waitUntil(mounted.host) {
+            mounted.recordings.rows.count == 2 && !mounted.recordings.isRefreshing
+        }
+        XCTAssertTrue(catalogRefreshed, "The finished recording appears in the refreshed catalog")
+        tree = Accessibility(mounted.host)
+        XCTAssertTrue(tree.identifiers.contains("scarecrow.page.capture"), tree.diagnostic)
+        XCTAssertNil(mounted.recordings.openRequest)
+        XCTAssertTrue(mounted.bridge.documentReads.isEmpty)
+
+        // Explicit library navigation and saved-summary access remain available.
+        mounted.recordings.requestOpen(address: LandingWire.folder, tab: "Summary", reviewTimedOut: true)
+        let explicitlyOpened = await waitUntil(mounted.host) {
+            let current = Accessibility(mounted.host)
+            return current.identifiers.contains("scarecrow.page.recordings")
+                && mounted.bridge.documentReads == [LandingWire.folder]
+                && ((try? ScarecrowRenderedText.read(mounted.host).contains(LandingWire.summaryText)) == true)
+        }
+        XCTAssertTrue(explicitlyOpened, "An explicit library open still reads the saved summary")
+        let detail = try ScarecrowRenderedText.read(mounted.host)
+        XCTAssertTrue(detail.contains(copy), detail)
+        XCTAssertTrue(detail.contains("Legacy original-source snapshot"), detail)
     }
 
     func testDroppedExpiryRequestCannotCarryItsNoticeIntoALaterOpen() async throws {
@@ -159,48 +207,6 @@ final class ScarecrowLandOnRecordingTests: XCTestCase {
         await settle(library)
         XCTAssertEqual(library.consumeOpenRequest()?.reviewTimedOut, false)
         XCTAssertNil(library.consumeOpenRequest())
-    }
-
-    private func assertLands(address: String) async throws {
-        let mounted = try mount()
-        await drain(mounted.host)
-        try replayThroughFinish(mounted.bridge, address: address)
-        await drain(mounted.host)
-
-        // Kept across the STOPPED reset; nothing lands before the catalog answers.
-        XCTAssertEqual(mounted.model.runtimeState, .stopped)
-        XCTAssertEqual(mounted.model.finishedRecordingAddress, address)
-        XCTAssertEqual(mounted.gate.loads, 1, "The finish starts one refresh, held by the gate")
-        XCTAssertTrue(mounted.recordings.rows.isEmpty)
-        XCTAssertNil(mounted.recordings.openRequest)
-        var tree = Accessibility(mounted.host)
-        XCTAssertFalse(tree.text.contains(LandingWire.folder), "Root stays on Capture until rows arrive")
-
-        mounted.gate.release()
-        let landed = await waitUntil(mounted.host) {
-            Accessibility(mounted.host).text.contains(LandingWire.summaryText)
-        }
-        tree = Accessibility(mounted.host)
-        XCTAssertTrue(landed, "The finished recording's summary must render: \(tree.diagnostic)")
-        assertSummaryDetail(tree)
-        XCTAssertEqual(mounted.bridge.documentReads, [LandingWire.folder])
-        XCTAssertNil(mounted.recordings.openRequest, "The library consumes the request once")
-
-        // The library's own mount refresh delivers rows again; the selection stays.
-        let refreshed = await waitUntil(mounted.host) { mounted.gate.loads >= 2 && !mounted.recordings.isRefreshing }
-        XCTAssertTrue(refreshed)
-        await drain(mounted.host)
-        assertSummaryDetail(Accessibility(mounted.host))
-    }
-
-    /// The finished recording's detail on its Summary tab: its folder heads the page, the summary
-    /// and its provenance render, and neither the transcript line nor the catalog list does.
-    private func assertSummaryDetail(_ tree: Accessibility, line: UInt = #line) {
-        XCTAssertTrue(tree.text.contains(LandingWire.folder), tree.diagnostic, line: line)
-        XCTAssertTrue(tree.text.contains(LandingWire.summaryText), tree.diagnostic, line: line)
-        XCTAssertTrue(tree.text.contains("Legacy original-source snapshot"), "Summary tab provenance", line: line)
-        XCTAssertFalse(tree.text.contains(LandingWire.transcriptText), "Summary tab, not Transcript", line: line)
-        XCTAssertFalse(tree.text.contains(LandingWire.otherFolder), "Detail, not the catalog list", line: line)
     }
 
     func testNewRecordingBeforeTheCatalogAnswersStaysOnCapture() async throws {
@@ -311,14 +317,27 @@ final class ScarecrowLandOnRecordingTests: XCTestCase {
     // MARK: Harness
 
     private func replayThroughFinish(_ bridge: LandingBridge, address: String, reviewTimedOut: Bool = false) throws {
-        var finish = LandingWire.finished(address: address)
-        if reviewTimedOut { finish["review_timed_out"] = true }
         try bridge.emit("state", state: "recording", LandingWire.state(LandingWire.sessionPath))
         try bridge.emit("state", state: "processing", LandingWire.state(LandingWire.sessionPath))
         try bridge.emit("lifecycle", state: "processing", ["action": "capture_closed"])
         try bridge.emit("state", state: "processing", LandingWire.state(""))
         try bridge.emit("state", state: "stopped", LandingWire.state(""))
-        try bridge.emit("pipeline_finished", state: "stopped", finish)
+        try bridge.emit("pipeline_finished", state: "stopped",
+                        LandingWire.finished(address: address, reviewTimedOut: reviewTimedOut))
+        try bridge.emit("lifecycle", state: "stopped", ["action": "stopped"])
+    }
+
+    private func replayToSummaryReview(_ bridge: LandingBridge) throws {
+        try bridge.emit("state", state: "recording", LandingWire.state(LandingWire.sessionPath))
+        try bridge.emit("state", state: "processing", LandingWire.state(LandingWire.sessionPath))
+    }
+
+    private func finishReview(_ bridge: LandingBridge, address: String, reviewTimedOut: Bool) throws {
+        try bridge.emit("lifecycle", state: "processing", ["action": "capture_closed"])
+        try bridge.emit("state", state: "processing", LandingWire.state(""))
+        try bridge.emit("state", state: "stopped", LandingWire.state(""))
+        try bridge.emit("pipeline_finished", state: "stopped",
+                        LandingWire.finished(address: address, reviewTimedOut: reviewTimedOut))
         try bridge.emit("lifecycle", state: "stopped", ["action": "stopped"])
     }
 
@@ -381,6 +400,16 @@ final class ScarecrowLandOnRecordingTests: XCTestCase {
         return Mounted(bridge: bridge, model: model, recordings: recordings, gate: gate, host: host)
     }
 
+    /// SwiftUI builds no accessibility tree here until an assistive client asks for one.
+    private func enableAccessibility() {
+        let attribute = "AXEnhancedUserInterface" as NSString
+        let set = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        let get = NSSelectorFromString("accessibilityAttributeValue:")
+        let prior = NSApp.perform(get, with: attribute)?.takeUnretainedValue() ?? NSNumber(value: false)
+        _ = NSApp.perform(set, with: NSNumber(value: true), with: attribute)
+        addTeardownBlock { @MainActor in _ = NSApp.perform(set, with: prior, with: attribute) }
+    }
+
     /// SwiftUI needs AppKit run-loop turns, not just Task yields, to apply model changes.
     private func drain(_ host: NSView) async {
         let deadline = Date().addingTimeInterval(0.25)
@@ -414,6 +443,7 @@ final class ScarecrowLandOnRecordingTests: XCTestCase {
 @MainActor
 private struct Accessibility {
     private var strings: [String] = []
+    var identifiers: [String] = []
     var text: String { strings.joined(separator: "\n") }
     var diagnostic: String { "text=\(strings.suffix(40))" }
 
@@ -427,6 +457,9 @@ private struct Accessibility {
 
     private mutating func walk(_ object: NSObject, depth: Int, seen: inout Set<ObjectIdentifier>) {
         guard depth < 40, seen.count < 4_000, seen.insert(ObjectIdentifier(object)).inserted else { return }
+        if let identifier = Self.value(object, "accessibilityIdentifier") as? String {
+            identifiers.append(identifier)
+        }
         for key in ["accessibilityLabel", "accessibilityValue", "accessibilityTitle"] {
             let actual = Self.value(object, key)
             if let string = actual as? String { strings.append(string) }

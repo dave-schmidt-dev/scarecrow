@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 @_spi(Testing) import ScarecrowShared
 
@@ -101,6 +102,7 @@ private final class FixtureOwner: ObservableObject {
     let destination: ScarecrowDesign.Destination
     let width: CGFloat
     private var renderedRequests: Set<String> = []
+    private var followTransitionObservation: AnyCancellable?
     var title: String { "Scarecrow Root Fixture \(nonce)" }
 
     init() {
@@ -136,6 +138,7 @@ private final class FixtureOwner: ObservableObject {
         }
         width = env["SCARECROW_UI_WIDTH"] == "1040" ? 1040 : 720
         switch scenarioValue {
+        case .captureFollow: destination = .capture
         case .metadataRetry, .recoverySuccess, .recoveryRefusal: destination = .recordings
         case .voicesRetry: destination = .settings
         case nil: destination = env["SCARECROW_UI_DESTINATION"] == "capture" ? .capture : .settings
@@ -146,6 +149,11 @@ private final class FixtureOwner: ObservableObject {
         let keychain = ScarecrowNearbyKeychain(service: suite, defaults: defaults, useVolatileStore: true)
         nearby = ScarecrowMacNearbyViewModel(keychain: keychain, recordingsDirectory: recordingsURL)
         precondition(nearby.state == .notPaired)
+        if scenarioValue == .captureFollow {
+            followTransitionObservation = recorder.$isFollowingTranscript.removeDuplicates().sink {
+                [weak bridge] following in bridge?.recordCaptureFollowTransition(following)
+            }
+        }
         bridge.audit()
     }
 
@@ -164,14 +172,39 @@ private final class FixtureOwner: ObservableObject {
                 }
             }
             .onAppear {
-                // Only this test application's exact titled window is touched.
-                for window in NSApp.windows where window.title == self.title {
-                    guard window.accessibilityIdentifier() != "scarecrow.root.fixture.\(self.nonce)" else { continue }
-                    window.setContentSize(NSSize(width: self.width, height: 800))
-                    window.setAccessibilityIdentifier("scarecrow.root.fixture.\(self.nonce)")
-                }
+                self.qualifyOwnedWindow()
             }
     }
+
+    private func qualifyOwnedWindow() {
+        let matches = NSApp.windows.filter { $0.title == title }
+        guard matches.count == 1, let window = matches.first else {
+            fatalError("The nonce-owned fixture window is absent or ambiguous")
+        }
+        let identifier = "scarecrow.root.fixture.\(nonce)"
+        guard window.accessibilityIdentifier() != identifier else { return }
+        window.isRestorable = false
+        window.setContentSize(NSSize(width: width, height: 800))
+        window.setAccessibilityIdentifier(identifier)
+        guard let screen = NSScreen.screens.first else {
+            fatalError("The fixture requires a primary display")
+        }
+        let visible = screen.visibleFrame
+        let frame = window.frame
+        guard frame.width <= visible.width, frame.height <= visible.height else {
+            fatalError("The fixture window does not fit the primary visible frame")
+        }
+        window.setFrameOrigin(NSPoint(x: visible.midX - frame.width / 2,
+                                      y: visible.midY - frame.height / 2))
+        guard visible.contains(window.frame) else {
+            fatalError("The centered fixture window is outside the primary visible frame")
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        bridge.recordCaptureFollowWindowGeometry(screenFrame: screen.frame,
+            visibleFrame: visible, windowFrame: window.frame)
+    }
+
     /// Render the existing mounted content only. No WindowServer or replacement view.
     private func renderPendingRequests() {
         bridge.processPendingControlRequests()

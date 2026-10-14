@@ -141,11 +141,20 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public internal(set) var isFollowingTranscript = true
 
     @Published public var sessionName = ""
+    /// Saved defaults applied only to a new recording started from Capture.
+    @Published public internal(set) var defaultMicSpeakers: [String] = []
+    @Published public internal(set) var defaultMeetingType: ScarecrowMeetingType = .general
+    /// A per-recording choice staged before Start; nil means use the saved default.
+    @Published public internal(set) var stagedMeetingType: ScarecrowMeetingType?
+    /// The type snapshotted by this VM's explicit fresh Start, never inferred from new defaults.
+    @Published public internal(set) var recordingMeetingType: ScarecrowMeetingType?
     @Published public var contextText = ""
     @Published public var taskText = ""
     @Published public var speakerHints = ""
     /// Participants typed before Record. Sent once when the first recording state arrives.
     @Published public internal(set) var stagedParticipants: String?
+    /// Distinguishes no staged choice from an explicitly saved empty list for this recording.
+    var participantsWereExplicitlyStaged = false
     /// The recorder reported more participants than a roster can hold, so speakers stay open-set.
     @Published public internal(set) var participantsOverLimit = false
     /// The Participants were saved but the recorder could not switch speaker labels to the list.
@@ -217,18 +226,41 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
 
     let bridge: any ScarecrowBridgeServing
     let microphonePermission: any ScarecrowMacMicrophonePermissionProviding
+    let recordingDefaultsStore: ScarecrowRecordingDefaults
+
+    public var nextMeetingType: ScarecrowMeetingType {
+        stagedMeetingType ?? defaultMeetingType
+    }
 
     public init(
         bridge: any ScarecrowBridgeServing,
         microphonePermission: any ScarecrowMacMicrophonePermissionProviding = LiveScarecrowMacMicrophonePermissionProvider(),
-        telemetry: ScarecrowMacCaptureTelemetry = ScarecrowMacCaptureTelemetry()
+        telemetry: ScarecrowMacCaptureTelemetry = ScarecrowMacCaptureTelemetry(),
+        recordingDefaults: UserDefaults? = nil
     ) {
         self.bridge = bridge
         self.microphonePermission = microphonePermission
         self.telemetry = telemetry
+        let recordingDefaultsStore = ScarecrowRecordingDefaults(defaults: recordingDefaults)
+        self.recordingDefaultsStore = recordingDefaultsStore
+        _defaultMicSpeakers = Published(initialValue: recordingDefaultsStore.micSpeakers)
+        _defaultMeetingType = Published(initialValue: recordingDefaultsStore.meetingType)
         microphonePermissionState = microphonePermission.recordingPermission
         bridge.onConnectionState = { [weak self] state in self?.apply(connection: state) }
         bridge.onEvent = { [weak self] event in self?.apply(event: event) }
+    }
+
+    /// Persists the default mic group. Invalid rosters leave both storage and the current value
+    /// untouched so the Settings editor can keep its draft and show the validation error.
+    public func saveDefaultMicSpeakers(_ names: [String]) throws {
+        try recordingDefaultsStore.saveMicSpeakers(names)
+        defaultMicSpeakers = recordingDefaultsStore.micSpeakers
+    }
+
+    /// Persists the meeting type for future explicit starts.
+    public func setDefaultMeetingType(_ type: ScarecrowMeetingType) {
+        recordingDefaultsStore.saveMeetingType(type)
+        defaultMeetingType = type
     }
 
 }

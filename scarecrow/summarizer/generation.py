@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
+from scarecrow.meeting_types import meeting_type_from_events
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.recording_document_projection import project_events
 from scarecrow.recording_document_snapshot import RecordingJobSnapshot
@@ -26,7 +27,7 @@ from .backends import (
 from .context_plan import SYNTHESIS_SEPARATOR, group_outputs, plan_prompts
 from .footer import log
 from .postprocess import render_version_exports
-from .prompts import _SYNTHESIS_PROMPT, _build_prompt
+from .prompts import _SYNTHESIS_PROMPT, _append_meeting_policy, _build_prompt
 from .requests import (
     RequestJournal,
     bind_request_journal,
@@ -148,7 +149,13 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
     return result
 
 
-def summary_events(raw: bytes, projection: dict, session: Path) -> list[dict]:
+def summary_events(
+    raw: bytes,
+    projection: dict,
+    session: Path,
+    *,
+    source_events: list[dict] | None = None,
+) -> list[dict]:
     """Effective events every summary version is built from and exported with.
 
     The recording projection plus the live journal overlay (roster names,
@@ -156,7 +163,11 @@ def summary_events(raw: bytes, projection: dict, session: Path) -> list[dict]:
     revisions share this one path, so a correction round never brings back a
     removed line or drops roster names.
     """
-    events = [json.loads(line) for line in raw.splitlines() if line]
+    events = (
+        source_events
+        if source_events is not None
+        else [json.loads(line) for line in raw.splitlines() if line]
+    )
     return overlay_live_speakers(
         project_events(events, projection), projection, session
     )
@@ -197,7 +208,9 @@ def admit_generation(
     raw = transcript.read_bytes()
     if digest(raw) != projection["source_digest"]:
         raise ValueError("source_drift")
-    events = summary_events(raw, projection, session)
+    source_events = [json.loads(line) for line in raw.splitlines() if line]
+    meeting_type = meeting_type_from_events(source_events)
+    events = summary_events(raw, projection, session, source_events=source_events)
     n_segments = 1 + sum(e.get("type") == "segment_boundary" for e in events)
     parts = _extract_segment_events(events, n_segments)
     prompts = []
@@ -208,6 +221,7 @@ def admit_generation(
             task_guidance=task_guidance,
             live_draft=live_draft,
             template=template,
+            meeting_type=meeting_type,
         )
         if user.strip():
             prompts.append({"system": system, "user": user})
@@ -223,11 +237,14 @@ def admit_generation(
             context_budget = _compute_ctx_size(
                 max(_estimate_tokens(p["system"] + p["user"]) for p in prompts)
             )
-    synthesis_prompt = (
-        _SYNTHESIS_PROMPT
-        + ("\n\nPermanent context:\n" + context if context else "")
-        + ("\n\nTask guidance:\n" + task_guidance if task_guidance else "")
-        + ("\n\n" + live_draft if live_draft else "")
+    synthesis_prompt = _append_meeting_policy(
+        (
+            _SYNTHESIS_PROMPT
+            + ("\n\nPermanent context:\n" + context if context else "")
+            + ("\n\nTask guidance:\n" + task_guidance if task_guidance else "")
+            + ("\n\n" + live_draft if live_draft else "")
+        ),
+        meeting_type,
     )
     prompts, context_plan = plan_prompts(
         prompts,
@@ -253,6 +270,8 @@ def admit_generation(
     }
     if live_draft:
         value["live_draft"] = live_draft
+    if meeting_type != "general":
+        value["meeting_type"] = meeting_type
     return GenerationAdmission(canonical(value))
 
 

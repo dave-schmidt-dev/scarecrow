@@ -8,6 +8,23 @@ import SwiftUI
 import ScarecrowShared
 
 extension ScarecrowLocalRecorderViewModel {
+    /// Whether a meeting type can be staged for the next fresh recording.
+    public var canStageMeetingType: Bool {
+        canStageParticipants && !isStarting
+    }
+
+    /// Chooses a meeting type for the next fresh recording without changing the saved default.
+    public func stageMeetingType(_ type: ScarecrowMeetingType) {
+        guard canStageMeetingType else { return }
+        stagedMeetingType = type
+    }
+
+    /// Returns the next recording to the saved meeting type.
+    public func clearStagedMeetingType() {
+        guard canStageMeetingType else { return }
+        stagedMeetingType = nil
+    }
+
     public var canStart: Bool {
         !isRequestingMicrophonePermission
             && !isCheckingLegacyRecording
@@ -71,13 +88,25 @@ extension ScarecrowLocalRecorderViewModel {
 
     public func start() {
         guard canStart else { return }
-        let payload = sessionName.isEmpty ? [:] : ["session_name": sessionName]
+        let micSpeakerSnapshot = defaultMicSpeakers
+        let meetingTypeSnapshot = nextMeetingType
+        var payload = sessionName.isEmpty ? [:] : ["session_name": sessionName]
+        if meetingTypeSnapshot != .general {
+            payload["meeting_type"] = meetingTypeSnapshot.rawValue
+        }
         isStarting = true
         startLifecycleLeaseActive = true
-        requestMicrophonePermission(startPayload: payload)
+        requestMicrophonePermission(
+            startPayload: payload,
+            defaultMicSpeakers: micSpeakerSnapshot,
+            meetingType: meetingTypeSnapshot)
     }
 
-    private func requestMicrophonePermission(startPayload: [String: String]?) {
+    private func requestMicrophonePermission(
+        startPayload: [String: String]?,
+        defaultMicSpeakers: [String]? = nil,
+        meetingType: ScarecrowMeetingType? = nil
+    ) {
         isRequestingMicrophonePermission = true
         errorMessage = nil
         status = "Requesting microphone access…"
@@ -112,12 +141,35 @@ extension ScarecrowLocalRecorderViewModel {
                 finishStartLifecycleLease()
                 return
             }
+            var startCommandPayload = startPayload
+            let micDefaults = ScarecrowRecordingDefaults.micSpeakerDefaultsForStart(
+                defaultMicSpeakers: defaultMicSpeakers ?? [],
+                staged: stagedParticipants,
+                wasExplicitlyStaged: participantsWereExplicitlyStaged)
+            if !micDefaults.isEmpty {
+                do {
+                    let encoded = try JSONEncoder().encode(micDefaults)
+                    startCommandPayload["mic_speaker_defaults"] = String(decoding: encoded, as: UTF8.self)
+                } catch {
+                    isStarting = false
+                    finishStartLifecycleLease()
+                    errorMessage = error.localizedDescription
+                    return
+                }
+            }
+            let previousRecordingMeetingType = recordingMeetingType
+            if let meetingType {
+                recordingMeetingType = meetingType
+            }
             command(
                 "start",
-                payload: startPayload,
+                payload: startCommandPayload,
                 onFailure: { [weak self] in
                     guard let self else { return }
                     isStarting = false
+                    if !Self.activeRuntimeStates.contains(runtimeState) {
+                        recordingMeetingType = previousRecordingMeetingType
+                    }
                     finishStartLifecycleLease()
                 },
                 onSuccess: { [weak self] in

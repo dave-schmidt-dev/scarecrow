@@ -1,5 +1,5 @@
-import SwiftUI
 import ScarecrowShared
+import SwiftUI
 
 /// The Participants editor: one row per person, with a name and the side they are heard on.
 ///
@@ -8,16 +8,19 @@ import ScarecrowShared
 struct ScarecrowParticipantRowsEditor: View {
     @Binding var rows: ScarecrowParticipantRows
     let enabled: Bool
+    var fixedSide: ScarecrowParticipantRow.Side?
     @FocusState private var focusedRow: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            Text(ScarecrowParticipantRow.sidesHelp)
-                .scarecrowFont(.callout)
-                .foregroundStyle(Color.scarecrowTextSecondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("scarecrow.participants.sides")
+            if fixedSide == nil {
+                Text(ScarecrowParticipantRow.sidesHelp)
+                    .scarecrowFont(.callout)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("scarecrow.participants.sides")
+            }
             ForEach(Array(rows.rows.enumerated()), id: \.element.id) { index, row in
                 rowView(row, number: index + 1)
             }
@@ -30,16 +33,22 @@ struct ScarecrowParticipantRowsEditor: View {
             .buttonStyle(ScarecrowMacActionButtonStyle())
             .disabled(!rows.canAddRow)
             .help(rows.canAddRow ? "Add person" : "Participants hold at most \(ScarecrowParticipantRows.maximumRows) people.")
-            .accessibilityIdentifier("scarecrow.participants.add")
+            .accessibilityIdentifier(fixedSide == nil
+                ? "scarecrow.participants.add"
+                : "scarecrow.settings.recordingDefaults.addMic")
         }
         .disabled(!enabled)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Participants editor")
-        .accessibilityIdentifier("scarecrow.annotation-pane.editor")
+        .accessibilityLabel(fixedSide == nil ? "Participants editor" : "Default mic speakers editor")
+        .accessibilityIdentifier(fixedSide == nil
+            ? "scarecrow.annotation-pane.editor"
+            : "scarecrow.settings.recordingDefaults.micRows")
         .onAppear {
             // Only an empty row takes focus: focusing a named row selects its text, and the
             // next keystroke would replace the name.
-            if let empty = rows.rows.first(where: { $0.name.isEmpty }) { focus(empty.id) }
+            if let empty = rows.rows.first(where: { $0.name.isEmpty }) {
+                focus(empty.id)
+            }
         }
     }
 
@@ -53,35 +62,48 @@ struct ScarecrowParticipantRowsEditor: View {
                     guard enabled, let next = rows.returnPressed(in: row.id) else { return }
                     focus(next)
                 }
-                .accessibilityLabel("Participant \(number) name")
-                .accessibilityIdentifier("scarecrow.participants.name.\(number)")
-            // A tokenized button pair, not a segmented Picker, which paints the system accent.
-            HStack(spacing: ScarecrowDesign.Spacing.xs) {
-                ForEach(ScarecrowParticipantRow.Side.allCases, id: \.self) { side in
-                    Button(side.title) { rows.setSide(side, for: row.id) }
-                        .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: row.side == side ? .prominent : .standard))
-                        .accessibilityAddTraits(row.side == side ? [.isSelected] : [])
-                        .accessibilityIdentifier("scarecrow.participants.side.\(number).\(side.rawValue)")
+                .accessibilityLabel(fixedSide == nil
+                    ? "Participant \(number) name"
+                    : "Default mic speaker \(number)")
+                .accessibilityIdentifier(fixedSide == nil
+                    ? "scarecrow.participants.name.\(number)"
+                    : "scarecrow.settings.recordingDefaults.mic.\(number)")
+            if fixedSide == nil {
+                // A tokenized button pair, not a segmented Picker, which paints the system accent.
+                HStack(spacing: ScarecrowDesign.Spacing.xs) {
+                    ForEach(ScarecrowParticipantRow.Side.allCases, id: \.self) { side in
+                        Button(side.title) { rows.setSide(side, for: row.id) }
+                            .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: row.side == side ? .prominent : .standard))
+                            .accessibilityAddTraits(row.side == side ? [.isSelected] : [])
+                            .accessibilityIdentifier("scarecrow.participants.side.\(number).\(side.rawValue)")
+                    }
                 }
+                .fixedSize()
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Participant \(number) side")
+                .accessibilityIdentifier("scarecrow.participants.side.\(number)")
             }
-            .fixedSize()
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("Participant \(number) side")
-            .accessibilityIdentifier("scarecrow.participants.side.\(number)")
             Button {
                 rows.removeRow(row.id)
             } label: {
                 Image(systemName: "minus.circle")
                     .foregroundStyle(Color.scarecrowTextSecondary)
-                    .frame(width: 28, height: 28)
+                    .frame(
+                        width: ScarecrowDesign.Metrics.minimumHitTarget,
+                        height: ScarecrowDesign.Metrics.minimumHitTarget)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(rows.rows.count == 1 && row.name.isEmpty)
-            .help("Remove")
-            .accessibilityLabel("Remove participant \(number)")
-            .accessibilityIdentifier("scarecrow.participants.remove.\(number)")
+            .help(fixedSide == nil ? "Remove" : "Remove name")
+            .accessibilityLabel(fixedSide == nil
+                ? "Remove participant \(number)"
+                : "Remove default mic speaker \(number)")
+            .accessibilityIdentifier(fixedSide == nil
+                ? "scarecrow.participants.remove.\(number)"
+                : "scarecrow.settings.recordingDefaults.removeMic.\(number)")
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.participants.row.\(number)")
     }
 
@@ -93,7 +115,8 @@ struct ScarecrowParticipantRowsEditor: View {
     private func nameBinding(_ id: UUID) -> Binding<String> {
         Binding(
             get: { rows.rows.first { $0.id == id }?.name ?? "" },
-            set: { rows.setName($0, for: id) })
+            set: { rows.setName($0, for: id) }
+        )
     }
 }
 
@@ -104,12 +127,14 @@ extension ScarecrowMacContentView {
         if model.participantsOverLimit {
             participantsWarningLabel(
                 ScarecrowLocalRecorderViewModel.participantsOverLimitCopy,
-                identifier: "scarecrow.participants.overLimit")
+                identifier: "scarecrow.participants.overLimit"
+            )
         }
         if model.participantsRosterUnavailable {
             participantsWarningLabel(
                 ScarecrowLocalRecorderViewModel.participantsRosterUnavailableCopy,
-                identifier: "scarecrow.participants.rosterUnavailable")
+                identifier: "scarecrow.participants.rosterUnavailable"
+            )
         }
     }
 

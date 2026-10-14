@@ -173,7 +173,9 @@ class LiveSummaryActivityMixin:
                     log.warning("Live summary activity emit failed", exc_info=True)
             return
         names, canonical = self._name_index()
-        display = _substitute_names(sections, names, canonical)
+        display = _substitute_names(
+            sections, names, canonical, include_attribution=True
+        )
         if content:
             self._display_source = dict(sections) if sections is not None else None
             self._status = status

@@ -30,6 +30,7 @@ from .live_speaker_roster import (
     excluded_entries,
     fold_roster,
     human_bind_seed_entries,
+    is_open_source_detection,
     referenced_ids,
     validate_roster_fields,
 )
@@ -50,6 +51,7 @@ _OP_KEYS = {
         "provisional",
         "promotion",
         "cluster",
+        "open_source",
     },
     "label": {"op", "op_id", "ts", "speaker_id", "name"},
     "assign": {"op", "op_id", "ts", "entry_id", "speaker_id", "scope"},
@@ -131,7 +133,7 @@ def validate_op(op: Mapping[str, object]) -> dict[str, object]:
         res["confidence"] = float(c)
         if "name" in op:
             res["name"] = _check_str(op["name"], "name", MAX_NAME_LENGTH)
-        for flag in ("provisional", "promotion"):
+        for flag in ("provisional", "promotion", "open_source"):
             if flag in op:
                 if type(op[flag]) is not bool:
                     raise ValueError(f"{flag} must be a boolean")
@@ -391,7 +393,8 @@ def append_op(
     ops, entries, source_entries = _append_context(session_dir, entries)
     assigned = {**op}
     if create_new:
-        if current_members(ops):
+        members = current_members(ops)
+        if members and not is_open_source_detection(assigned, members, dict(entries)):
             raise ValueError("create_new is not allowed while a roster is active")
         if assigned.get("op") not in {"assign", "detect"} or "speaker_id" in assigned:
             raise ValueError(

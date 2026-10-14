@@ -8,6 +8,7 @@ enum FixtureScenario: String {
     case voicesRetry = "voices-retry"
     case recoverySuccess = "recovery-success"
     case recoveryRefusal = "recovery-refusal"
+    case captureFollow = "capture-follow"
 
     static func resolve(_ environment: [String: String]) -> FixtureScenario? {
         guard let value = environment["SCARECROW_UI_SCENARIO"], !value.isEmpty else { return nil }
@@ -22,7 +23,7 @@ enum FixtureScenario: String {
         case .metadataRetry: return "2026-10-08_12-00-01"
         case .recoverySuccess: return "2026-10-08_12-00-03"
         case .recoveryRefusal: return "2026-10-08_12-00-04"
-        case .voicesRetry: return nil
+        case .voicesRetry, .captureFollow: return nil
         }
     }
 
@@ -157,11 +158,27 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
     private var manualMarkerCleanup: [String: Any]?
     private var recoveryValidationRelease: [String: Any]?
     private var recoveryValidationContinuation: CheckedContinuation<Void, Error>?
+    private var captureFollowAudit: [String: Any]?
+    private var captureFollowSeededRows = false
+    private var captureFollowState: ScarecrowBridgeRuntimeState = .idle
 
     init(directory: URL, recordingsDirectory: URL, nonce: String,
          scenario: FixtureScenario?, extremes: Bool) {
         self.directory = directory; self.recordingsDirectory = recordingsDirectory
         self.nonce = nonce; self.scenario = scenario; self.extremes = extremes
+        if scenario == .captureFollow {
+            captureFollowAudit = ["seeded_rows": 0, "appended_rows": 0,
+                "seed_batches": 0,
+                "append_request_id": NSNull(), "idle_entered": false,
+                "idle_request_id": NSNull(), "annotation_snapshot_reads": 0,
+                "follow_transitions": [Bool](),
+                "screen_frame": NSNull(), "visible_frame": NSNull(), "window_frame": NSNull(),
+                "annotation_snapshot_payload_shape": NSNull(),
+                "session_id": "capture-follow", "live_speaker_snapshot_reads": 0,
+                "live_speaker_snapshot_payload_shape": NSNull(),
+                "live_summary_snapshot_reads": 0,
+                "live_summary_snapshot_payload_shape": NSNull()]
+        }
         if scenario == .recoverySuccess || scenario == .recoveryRefusal {
             let sessionID = scenario!.sessionID!
             let markerURL = recordingsDirectory.appendingPathComponent(sessionID).appendingPathComponent(".active")
@@ -182,6 +199,14 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
     func connect() async {
         onConnectionState?(.connected)
         for callback in listeners.values { callback(.connected) }
+        if scenario == .captureFollow, !captureFollowSeededRows {
+            captureFollowSeededRows = true
+            captureFollowState = .recording
+            emitCaptureFollowRows(1...80)
+            captureFollowAudit?["seeded_rows"] = 80
+            captureFollowAudit?["seed_batches"] = 1
+            audit()
+        }
         if scenario == .voicesRetry {
             onEvent?(.init(name: "capabilities", state: .idle, text: nil, source: nil,
                 micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
@@ -202,6 +227,20 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
     }
 
     func send(command: String, payload: [String: String]) async throws {
+        if scenario == .captureFollow, command == "annotations" {
+            guard payload.isEmpty,
+                  let reads = nextCaptureFollowRead("annotation_snapshot_reads") else {
+                fatalError("Forbidden Capture follow annotation request shape")
+            }
+            captureFollowAudit?["annotation_snapshot_reads"] = reads
+            captureFollowAudit?["annotation_snapshot_payload_shape"] = "empty"
+            onEvent?(.init(name: "annotation_snapshot", state: captureFollowState, text: nil, source: nil,
+                micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                success: true, annotations: [], annotationRevision: 1,
+                annotationSessionID: "capture-follow", responseCommand: "annotations"))
+            audit()
+            return
+        }
         guard command == "recover", scenario == .recoverySuccess || scenario == .recoveryRefusal,
               let sessionID = scenario?.sessionID, payload.count == 3,
               payload["session_dir"] == sessionID, payload["action"] == "reprocess_legacy",
@@ -239,6 +278,32 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
         -> ScarecrowRecordingDocumentResponse {
         if name == ScarecrowVoiceWire.referenceCommand, scenario == .voicesRetry {
             return try voiceResponse(payload: payload, requestID: requestID)
+        }
+        if scenario == .captureFollow, name == "live_speaker_op" {
+            guard UUID(uuidString: requestID)?.uuidString == requestID,
+                  payload.count == 1, payload["op"] as? String == "snapshot",
+                  let reads = nextCaptureFollowRead("live_speaker_snapshot_reads") else {
+                fatalError("Forbidden Capture follow speaker request shape")
+            }
+            captureFollowAudit?["live_speaker_snapshot_reads"] = reads
+            captureFollowAudit?["live_speaker_snapshot_payload_shape"] = "snapshot"
+            audit()
+            return .init(requestID: requestID, command: name, ok: true, state: captureFollowState.rawValue,
+                payload: ["session_id": "capture-follow", "op_id": NSNull(),
+                    "speakers": [[String: Any]](), "assignments": [String: String](),
+                    "notices": 0, "splits": [String: Any]()])
+        }
+        if scenario == .captureFollow, name == "live_summary_snapshot" {
+            guard UUID(uuidString: requestID)?.uuidString == requestID,
+                  payload.count == 1, payload["session_id"] as? String == "capture-follow",
+                  let reads = nextCaptureFollowRead("live_summary_snapshot_reads") else {
+                fatalError("Forbidden Capture follow summary request shape")
+            }
+            captureFollowAudit?["live_summary_snapshot_reads"] = reads
+            captureFollowAudit?["live_summary_snapshot_payload_shape"] = "session-id-only"
+            audit()
+            return .init(requestID: requestID, command: name, ok: true, state: captureFollowState.rawValue,
+                payload: ["ok": true, "revision": 0])
         }
         if name == "recording_document", let sessionID = payload["session_id"] as? String,
            scenario?.visibleSessionIDs.contains(sessionID) == true {
@@ -288,7 +353,8 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
     }
 
     func processPendingControlRequests() {
-        guard scenario == .metadataRetry || scenario == .recoverySuccess || scenario == .recoveryRefusal,
+        guard scenario == .captureFollow || scenario == .metadataRetry
+                || scenario == .recoverySuccess || scenario == .recoveryRefusal,
               let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         else { return }
         for file in files where file.lastPathComponent.hasPrefix("fixture-control-")
@@ -304,6 +370,19 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
                    "scenario": FixtureScenario.metadataRetry.rawValue,
                    "operation": "release-metadata-blocker"] {
                 releaseMetadataBlocker(requestID: requestID, requestFile: file)
+            } else if scenario == .captureFollow,
+                      captureFollowAudit?["appended_rows"] as? Int == 0,
+                      request == ["nonce": nonce, "request_id": requestID,
+                          "scenario": FixtureScenario.captureFollow.rawValue,
+                          "operation": "append-late-transcript"] {
+                appendLateCaptureFollowRows(requestID: requestID, requestFile: file)
+            } else if scenario == .captureFollow,
+                      captureFollowAudit?["appended_rows"] as? Int == 2,
+                      captureFollowAudit?["idle_entered"] as? Bool == false,
+                      request == ["nonce": nonce, "request_id": requestID,
+                          "scenario": FixtureScenario.captureFollow.rawValue,
+                          "operation": "enter-idle"] {
+                enterIdleCaptureFollow(requestID: requestID, requestFile: file)
             } else if scenario == .recoverySuccess,
                       request == ["nonce": nonce, "request_id": requestID,
                           "scenario": FixtureScenario.recoverySuccess.rawValue,
@@ -337,9 +416,124 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
             body["voice_library"] = ["capability_advertised": true, "initial_name": "Ada",
                 "rename_attempts": voiceRenameAttempts, "final_name": voiceName]
         }
+        if let captureFollowAudit { body["capture_follow"] = captureFollowAudit }
         do { try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]).write(
             to: directory.appendingPathComponent("audit.json"), options: .atomic) }
         catch { fatalError("Cannot retain fixture audit") }
+    }
+
+    func recordCaptureFollowTransition(_ following: Bool) {
+        guard scenario == .captureFollow,
+              var transitions = captureFollowAudit?["follow_transitions"] as? [Bool],
+              transitions.last != following else { return }
+        guard transitions.count < 16 else { fatalError("Capture follow trace exceeded its bound") }
+        transitions.append(following)
+        captureFollowAudit?["follow_transitions"] = transitions
+        audit()
+    }
+
+    func recordCaptureFollowWindowGeometry(screenFrame: CGRect, visibleFrame: CGRect,
+                                           windowFrame: CGRect) {
+        guard scenario == .captureFollow else { return }
+        captureFollowAudit?["screen_frame"] = captureFollowFrame(screenFrame)
+        captureFollowAudit?["visible_frame"] = captureFollowFrame(visibleFrame)
+        captureFollowAudit?["window_frame"] = captureFollowFrame(windowFrame)
+        audit()
+    }
+
+    private func captureFollowFrame(_ frame: CGRect) -> [String: Double] {
+        ["x": Double(frame.origin.x), "y": Double(frame.origin.y),
+         "width": Double(frame.size.width), "height": Double(frame.size.height)]
+    }
+
+    private func nextCaptureFollowRead(_ key: String) -> Int? {
+        let current = captureFollowAudit?[key] as? Int ?? 0
+        guard (0..<3).contains(current) else { return nil }
+        return current + 1
+    }
+
+    private func emitCaptureFollowRows(_ rows: ClosedRange<Int>) {
+        let isSeed = rows.lowerBound == 1
+        let baseCount = isSeed ? 0 : rows.lowerBound - 1
+        let basePrefix = "capture-follow-prefix-\(baseCount)"
+        let baseProjection = "capture-follow-projection-\(baseCount)"
+        let count = rows.upperBound
+        let prefix = "capture-follow-prefix-\(count)"
+        let projection = "capture-follow-projection-\(count)"
+        let recordingID = "capture-follow"
+
+        if isSeed {
+            // A real live mirror is resolved only after the session state arrives.
+            onEvent?(.init(name: "state", state: .recording, text: nil, source: nil,
+                micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                annotationSessionID: recordingID))
+        }
+
+        var delta: [String: Any] = [
+            "projection_digest": projection,
+            "changed": rows.map { number in
+                ["entry_id": "capture-follow-row-\(number)", "entry_type": "transcript",
+                 "source": number.isMultiple(of: 2) ? "sys" : "mic", "elapsed": Double(number),
+                 "text": String(format: "Synthetic follow row %03d", number), "is_deleted": false] as [String: Any]
+            },
+            "removed": [String](), "truncated": false]
+        if !isSeed { delta["base_projection_digest"] = baseProjection }
+        let payload: [String: Any] = [
+            "kind": "delta", "recording_id": recordingID, "address": recordingID,
+            "seq": isSeed ? 1 : 2, "generation": 0, "count": count,
+            "prefix_digest": prefix, "base_count": baseCount, "base_prefix_digest": basePrefix,
+            "delta": delta]
+        do {
+            let update = try ScarecrowLiveUpdate.decode(payload)
+            onEvent?(.init(name: "recording_live", state: nil, text: nil, source: nil,
+                micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                annotationSessionID: recordingID, liveUpdate: update))
+        } catch {
+            fatalError("Invalid synthetic live-mirror fixture update: \(error)")
+        }
+    }
+
+    private func appendLateCaptureFollowRows(requestID: String, requestFile: URL) {
+        emitCaptureFollowUpdate(row: 81, elapsed: 15.5, baseCount: 80)
+        emitCaptureFollowUpdate(row: 82, elapsed: 82, baseCount: 81)
+        captureFollowAudit?["seeded_rows"] = 80
+        captureFollowAudit?["appended_rows"] = 2
+        captureFollowAudit?["append_request_id"] = requestID
+        do { try FileManager.default.removeItem(at: requestFile); audit() }
+        catch { fatalError("Cannot consume Capture follow fixture control") }
+    }
+
+    private func emitCaptureFollowUpdate(row: Int, elapsed: Double, baseCount: Int) {
+        let delta: [String: Any] = [
+            "base_projection_digest": "capture-follow-projection-\(baseCount)",
+            "projection_digest": "capture-follow-projection-\(row)",
+            "changed": [["entry_id": "capture-follow-row-\(row)", "entry_type": "transcript",
+                "source": row.isMultiple(of: 2) ? "sys" : "mic", "elapsed": elapsed,
+                "text": String(format: "Synthetic follow row %03d", row), "is_deleted": false]],
+            "removed": [String](), "truncated": false]
+        let payload: [String: Any] = ["kind": "delta", "recording_id": "capture-follow",
+            "address": "capture-follow", "seq": row == 81 ? 2 : 3, "generation": 0,
+            "count": row, "prefix_digest": "capture-follow-prefix-\(row)",
+            "base_count": baseCount, "base_prefix_digest": "capture-follow-prefix-\(baseCount)",
+            "delta": delta]
+        do {
+            let update = try ScarecrowLiveUpdate.decode(payload)
+            onEvent?(.init(name: "recording_live", state: nil, text: nil, source: nil,
+                micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                annotationSessionID: "capture-follow", liveUpdate: update))
+        } catch {
+            fatalError("Invalid synthetic live-mirror append: \(error)")
+        }
+    }
+
+    private func enterIdleCaptureFollow(requestID: String, requestFile: URL) {
+        captureFollowState = .idle
+        captureFollowAudit?["idle_entered"] = true
+        captureFollowAudit?["idle_request_id"] = requestID
+        onEvent?(.init(name: "state", state: .idle, text: nil, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        do { try FileManager.default.removeItem(at: requestFile); audit() }
+        catch { fatalError("Cannot consume Capture follow idle control") }
     }
 
     private func voiceResponse(payload: [String: Any], requestID: String) throws

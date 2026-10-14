@@ -1,0 +1,104 @@
+import Foundation
+
+/// The kind of meeting a new recording is for. This preference informs summaries; it never
+/// changes speaker detection or disables recognition of other voices.
+public enum ScarecrowMeetingType: String, CaseIterable, Identifiable, Sendable {
+    case general
+    case classSession = "class"
+    case work
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .general: return "General"
+        case .classSession: return "Class"
+        case .work: return "Work"
+        }
+    }
+}
+
+/// Local preferences applied only when the owner explicitly starts a fresh recording.
+public struct ScarecrowRecordingDefaults {
+    public static let micSpeakersKey = "ScarecrowDefaultMicSpeakers"
+    public static let meetingTypeKey = "ScarecrowDefaultMeetingType"
+
+    public enum StoreError: LocalizedError, Equatable {
+        case unavailable
+        case tooManyMicSpeakers
+
+        public var errorDescription: String? {
+            switch self {
+            case .unavailable:
+                return "Recording defaults are unavailable in this test or preview."
+            case .tooManyMicSpeakers:
+                return "A default can include at most \(ScarecrowParticipantRows.maximumRows) mic speakers."
+            }
+        }
+    }
+
+    private let defaults: UserDefaults?
+
+    private static func safeMicNames(in note: String) -> [String] {
+        ScarecrowParticipantRows.parse(note).compactMap { row in
+            guard row.side == .mic else { return nil }
+            let normalized = row.name.precomposedStringWithCompatibilityMapping
+            guard !normalized.unicodeScalars.contains(where: {
+                $0.properties.generalCategory == .control
+            }) else { return nil }
+            let display = normalized.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard !display.isEmpty,
+                  display.unicodeScalars.count <= ScarecrowParticipantRows.maximumNameLength
+            else { return nil }
+            return display
+        }
+    }
+
+    public init(defaults: UserDefaults?) {
+        self.defaults = defaults
+    }
+
+    public var micSpeakers: [String] {
+        guard let note = defaults?.string(forKey: Self.micSpeakersKey) else { return [] }
+        return Self.safeMicNames(in: note)
+    }
+
+    public var meetingType: ScarecrowMeetingType {
+        guard let rawValue = defaults?.string(forKey: Self.meetingTypeKey) else { return .general }
+        return ScarecrowMeetingType(rawValue: rawValue) ?? .general
+    }
+
+    /// Saves the canonical, mic-only roster. Empty or blank input removes the preference.
+    public func saveMicSpeakers(_ names: [String]) throws {
+        guard let defaults else { throw StoreError.unavailable }
+        let rows = names.map { ScarecrowParticipantRow(name: $0, side: .mic) }
+        let note = ScarecrowParticipantRows.serialize(rows)
+        let canonical = Self.safeMicNames(in: note).map {
+            ScarecrowParticipantRow(name: $0, side: .mic)
+        }
+        guard canonical.count <= ScarecrowParticipantRows.maximumRows else {
+            throw StoreError.tooManyMicSpeakers
+        }
+        guard !canonical.isEmpty else {
+            defaults.removeObject(forKey: Self.micSpeakersKey)
+            return
+        }
+        defaults.set(ScarecrowParticipantRows.serialize(canonical), forKey: Self.micSpeakersKey)
+    }
+
+    public func saveMeetingType(_ type: ScarecrowMeetingType) {
+        defaults?.set(type.rawValue, forKey: Self.meetingTypeKey)
+    }
+
+    /// Resolves saved Mic names for a fresh start without changing the staged Participants note.
+    /// A manually chosen Mic roster or explicit empty stage suppresses the preference; staged
+    /// System-only rows leave it eligible. The saved names never become Participants membership.
+    static func micSpeakerDefaultsForStart(
+        defaultMicSpeakers: [String], staged: String?, wasExplicitlyStaged: Bool
+    ) -> [String] {
+        guard wasExplicitlyStaged else { return defaultMicSpeakers }
+        let (mic, system, bare) = ScarecrowParticipantRows.scan(staged ?? "")
+        guard mic.isEmpty, bare.isEmpty, !system.isEmpty else { return [] }
+        return defaultMicSpeakers
+    }
+}

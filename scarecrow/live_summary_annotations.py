@@ -45,6 +45,7 @@ from scarecrow.live_summary_sections import (
     stamp_sections,
 )
 from scarecrow.live_summary_sections import PASS_B_SYSTEM as ANNOTATION_SYSTEM
+from scarecrow.meeting_types import summary_policy
 
 
 def annotation_revisions(events) -> dict[str, tuple[str, dict]]:
@@ -151,6 +152,8 @@ class LiveSummaryAnnotationMixin:
             events = list(self._annotation_events)
             names, canonical = self._name_index()
             prior_speaker_map = dict(self._context_applied_speaker_map)
+            meeting_type = self._meeting_type
+            meeting_policy = summary_policy(meeting_type)
         speaker_names = speaker_name_map(names, canonical)
         current_contexts = _context_revisions(annotation_revisions(events))
         signature = context_signature(current_contexts, speaker_names)
@@ -225,6 +228,8 @@ class LiveSummaryAnnotationMixin:
                 "speaker_changes": speaker_changes,
                 "context_data": context_data,
                 "speaker_names": speaker_names,
+                "meeting_type": meeting_type,
+                "meeting_policy": meeting_policy,
                 "evidence_signature": evidence_signature,
                 "covered_entry_ids": included,
                 "covered_items": items,
@@ -373,7 +378,9 @@ class LiveSummaryAnnotationMixin:
             chunk = job["chunks"][index]
             include_overview = "overview_index" in chunk
             request = Request(
-                context_rebase_system(chunk),
+                self._meeting_system_prompt(
+                    context_rebase_system(chunk), job["meeting_type"]
+                ),
                 prompt,
                 context_rebase_schema(
                     include_overview=include_overview,
@@ -600,7 +607,7 @@ class LiveSummaryAnnotationMixin:
                 {"tag": note.get("tag"), "text": text}, ensure_ascii=False
             )
             request = Request(
-                ANNOTATION_SYSTEM,
+                self._meeting_system_prompt(ANNOTATION_SYSTEM),
                 f"Transcript-only summary (read-only):\n{recent_context(stored)}\n\n"
                 f"Current annotation:\n{annotation_json}",
                 output_schema(annotation=True),

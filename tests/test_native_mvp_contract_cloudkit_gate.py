@@ -517,7 +517,7 @@ def test_ui_scheme_targets_owned_fixture_and_registers_three_cases(tmp_path) -> 
         ).read_text()
     )
     assert set(re.findall(r"func (test\w+)\(", journeys)) == set(CASES)
-    assert len(CASES) == 2
+    assert len(CASES) == 3
     assert "XCTSkip" not in source
     assert "XCUIApplication(url: url)" in source
     assert 'app!.typeText("-focus-probe")' in source

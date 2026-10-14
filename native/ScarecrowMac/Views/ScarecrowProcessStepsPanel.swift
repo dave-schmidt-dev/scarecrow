@@ -15,12 +15,14 @@ struct ScarecrowProcessStepsOverlay: View {
     let reduceMotion: Bool
     @Binding var isHidden: Bool
 
-    /// Shown while the runtime reports Processing; after the run ends only a
-    /// failed step keeps it, so completed and skipped-only runs retire with
-    /// the run and their stored outcomes stay untouched.
+    /// An interactive summary always owns the review surface. During Processing,
+    /// an expired review also suppresses the overlay; after the run, failures stay visible.
     private var isVisible: Bool {
-        guard !isHidden else { return false }
+        guard !isHidden,
+              model.pendingDecision?.kind.caseInsensitiveCompare("summary") != .orderedSame
+        else { return false }
         if model.runtimeState == .processing {
+            guard !model.reviewTimedOut else { return false }
             return !model.processingSteps.isEmpty || progress != nil
         }
         return model.processingSteps.contains { $0.state == .failed }

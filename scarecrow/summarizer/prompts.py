@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from scarecrow.annotations import project_annotations
+from scarecrow.meeting_types import summary_policy
 from scarecrow.task_review import load_task_review
 
 from .events import _IGNORED_EVENT_TYPES
@@ -47,6 +48,17 @@ _SYSTEM_PROMPT_TEMPLATE = (
     "context; use it to inform the Summary but not as a standalone point.\n\n"
     "Output ONLY the three sections above. Do not add any other sections."
 )
+
+
+def _append_meeting_policy(system_prompt: str, meeting_type: str) -> str:
+    """Add recording-bound priorities, preserving the General prompt bytewise."""
+    policy = summary_policy(meeting_type)
+    return (
+        system_prompt + "\n\nMeeting type summary priorities:\n" + policy
+        if policy
+        else system_prompt
+    )
+
 
 _PERMANENT_CONTEXT_FILENAME = "permanent-context.md"
 
@@ -174,6 +186,7 @@ def _build_prompt(
     task_guidance: str = "",
     live_draft: str = "",
     template: str | None = None,
+    meeting_type: str = "general",
 ) -> tuple[str, str, int]:
     """Build a summary prompt from active transcript semantics only."""
     events = project_annotations(events)
@@ -292,6 +305,8 @@ def _build_prompt(
         )
         system_prompt += context_block
 
+    system_prompt = _append_meeting_policy(system_prompt, meeting_type)
+
     return system_prompt, user_content, elapsed_seconds
 
 
@@ -330,7 +345,9 @@ def _validated_task_guidance(session_dir: Path) -> str:
     )
 
 
-def _targeted_edit_prompt(current_body: str, rounds: list[str]) -> tuple[str, str]:
+def _targeted_edit_prompt(
+    current_body: str, rounds: list[str], *, meeting_type: str = "general"
+) -> tuple[str, str]:
     """Return (system_prompt, user_content) for targeted-edit mode.
 
     Args:
@@ -373,4 +390,4 @@ def _targeted_edit_prompt(current_body: str, rounds: list[str]) -> tuple[str, st
         numbered = "\n\n".join(f"Round {i}:\n{r}" for i, r in enumerate(clean, 1))
         user += f"\n\nUser feedback rounds:\n{numbered}"
 
-    return system, user
+    return _append_meeting_policy(system, meeting_type), user

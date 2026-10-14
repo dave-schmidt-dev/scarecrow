@@ -324,6 +324,7 @@ final class ScarecrowGGUFSelectionTransportTests: XCTestCase {
 
     @MainActor
     func testHermeticSettingsMountReloadAndReconnectUseSameBridge() async throws {
+        ScarecrowHostingAccessibility.enable(for: self)
         let bridge = ComponentWireBridge()
         let fixture = try hermeticSettingsMount(bridge: bridge)
         defer { fixture.cleanup() }
@@ -331,25 +332,43 @@ final class ScarecrowGGUFSelectionTransportTests: XCTestCase {
         let host = NSHostingView(rootView: view.defaultAppStorage(fixture.preferences))
         host.frame = NSRect(x: 0, y: 0, width: 720, height: 620)
         host.appearance = NSAppearance(named: .darkAqua)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
         host.layoutSubtreeIfNeeded()
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        await drain()
+        await ScarecrowHostingAccessibility.drain(host)
+        let mountedModelControl = await ScarecrowHostingAccessibility.scrollUntilElement(
+            "models.gguf.reload", in: host, scrollViewIdentifier: "scarecrow.page.settings")
+        let modelControl = try XCTUnwrap(
+            mountedModelControl, "Scrolling Settings must materialize the Models reload control")
+        XCTAssertEqual(ScarecrowHostingAccessibility.value(modelControl, "accessibilityIdentifier") as? String,
+                       "models.gguf.reload")
+        await ScarecrowHostingAccessibility.drain(host)
         XCTAssertEqual(bridge.calls.count, 1)
-        XCTAssertEqual(bridge.calls[0].name, "component_settings")
-        bridge.reply(0, revision: 4); await drain()
-        bridge.state(.connected); await drain()
+        let initialSettingsCall = try XCTUnwrap(bridge.calls.first, "Settings mount must request component settings")
+        XCTAssertEqual(initialSettingsCall.name, "component_settings")
+        bridge.reply(0, revision: 4); await ScarecrowHostingAccessibility.drain(host)
+        bridge.state(.connected); await ScarecrowHostingAccessibility.drain(host)
         XCTAssertEqual(bridge.calls.count, 2)
-        XCTAssertEqual(bridge.calls[1].name, "component_settings")
-        bridge.reply(1, revision: 5); await drain()
-        host.layoutSubtreeIfNeeded()
-        func descendants(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(descendants) }
-        let reload = try XCTUnwrap(descendants(host).compactMap { $0 as? ScarecrowModelsAction.Button }
-            .first { $0.identifier?.rawValue == "models.gguf.reload" })
-        XCTAssertTrue(reload.accessibilityPerformPress())
-        await drain()
+        let reconnectSettingsCall = try XCTUnwrap(
+            bridge.calls.dropFirst().first, "Reconnect must request a second component settings snapshot")
+        XCTAssertEqual(reconnectSettingsCall.name, "component_settings")
+        bridge.reply(1, revision: 5); await ScarecrowHostingAccessibility.drain(host)
+        let mountedReload = await ScarecrowHostingAccessibility.element("models.gguf.reload", in: host)
+        let reload = try XCTUnwrap(mountedReload, "Reload must remain a mounted Models control")
+        XCTAssertTrue(ScarecrowHostingAccessibility.performPress(reload) ?? false)
+        await ScarecrowHostingAccessibility.drain(host)
         XCTAssertEqual(bridge.calls.count, 3)
-        bridge.reply(2, revision: 5); await drain()
+        let reloadSettingsCall = try XCTUnwrap(
+            bridge.calls.dropFirst(2).first, "Reload must request a third component settings snapshot")
+        XCTAssertEqual(reloadSettingsCall.name, "component_settings")
+        bridge.reply(2, revision: 5); await ScarecrowHostingAccessibility.drain(host)
         XCTAssertNotNil(bridge.onEvent)
         XCTAssertNotNil(bridge.onConnectionState)
         if let directory = ProcessInfo.processInfo.environment["SCARECROW_MODELS_RENDER_DIR"] {

@@ -9,9 +9,11 @@ import pytest
 from scarecrow.live_summary_requests import MAX_TRANSPORT_ATTEMPTS
 from scarecrow.live_summary_sections import _Line
 from scarecrow.live_transcript_format import (
+    FORMAT_QUIET_SECONDS,
     MAX_ATTEMPTS,
     MAX_CACHE_BYTES,
     MAX_CACHE_WINDOWS,
+    MAX_WINDOW_LINES,
     exact_grammar,
     parse_format,
     validate_text,
@@ -98,16 +100,149 @@ def test_windows_bind_splits_speakers_source_and_corrected_text():
     assert first[0]["window_id"] != windows(lines, speakers, {})[0]["window_id"]
 
 
+def test_open_tail_coalesces_until_quiet_and_seal_preserves_cached_prefix(tmp_path):
+    scheduler, clock, _, _, _, _, child = formatting_bound(tmp_path)
+    for index, text in enumerate(("alpha", "bravo", "charlie")):
+        line = _Line(f"line_{index}", "mic", text, index)
+        scheduler._all_lines.append(line)
+        scheduler._entries.append((line.entry_id, "mic"))
+        scheduler._invalidate_format_windows()
+        scheduler._maybe_start_refresh()
+        assert child.kinds == []
+        if index < 2:
+            clock.advance(2)
+
+    assert child.kinds == []
+    clock.advance(FORMAT_QUIET_SECONDS)
+    scheduler._maybe_start_refresh()
+    finish(scheduler)
+    assert child.kinds == ["format"]
+    sealed = scheduler._format_window_list[-1]
+    sealed_id = sealed["window_id"]
+    assert child.requests[0].prompt == "alpha bravo charlie"
+
+    added = _Line("line_3", "mic", "delta", 3)
+    scheduler._all_lines.append(added)
+    scheduler._entries.append((added.entry_id, "mic"))
+    scheduler._invalidate_format_windows()
+    scheduler._format_reconcile()
+    assert sealed_id in scheduler._format_cache
+    assert scheduler._format_cache[sealed_id]["members"] == sealed["members"]
+    scheduler._maybe_start_refresh()
+    assert child.kinds == ["format"]
+
+    clock.advance(FORMAT_QUIET_SECONDS)
+    scheduler._maybe_start_refresh()
+    finish(scheduler)
+    assert child.kinds == ["format", "format"]
+    assert child.requests[1].prompt == "delta"
+
+    for _ in range(4):
+        clock.advance(FORMAT_QUIET_SECONDS)
+        scheduler._maybe_start_refresh()
+        assert scheduler._worker is None or not scheduler._worker.is_alive()
+    assert child.kinds == ["format", "format"]
+
+
+@pytest.mark.parametrize("boundary", ["source", "speaker", "capacity"])
+def test_source_speaker_and_cap_closures_are_immediately_eligible(tmp_path, boundary):
+    scheduler, _, _, _, _, _, _ = formatting_bound(tmp_path)
+    if boundary == "capacity":
+        lines = [_Line(f"line_{n}", "mic", "word", n) for n in range(16)]
+        scheduler._all_lines = lines
+        scheduler._entries = [(line.entry_id, line.source) for line in lines]
+    elif boundary == "speaker":
+        scheduler._document_provider = object()
+        scheduler._projection_speakers = {"a": "ls:one", "b": "ls:two"}
+        scheduler._all_lines = [
+            _Line("a", "mic", "alpha", 0),
+            _Line("b", "mic", "beta", 1),
+        ]
+        scheduler._entries = [
+            (line.entry_id, line.source) for line in scheduler._all_lines
+        ]
+    else:
+        scheduler._all_lines = [
+            _Line("a", "mic", "alpha", 0),
+            _Line("b", "sys", "beta", 1),
+        ]
+        scheduler._entries = [
+            (line.entry_id, line.source) for line in scheduler._all_lines
+        ]
+    scheduler._invalidate_format_windows()
+
+    candidate = scheduler._format_candidate()
+    assert candidate is not None
+    if boundary == "capacity":
+        assert len(candidate["members"]) == 16
+    else:
+        assert candidate["members"] == scheduler._format_window_list[0]["members"]
+
+
+@pytest.mark.parametrize("replacement", [[], [_Line("b~1", "mic", "beta", 1)]])
+def test_removed_or_split_sealed_member_drops_its_boundary(tmp_path, replacement):
+    scheduler, clock, *_ = formatting_bound(tmp_path)
+    original = [_Line("a", "mic", "alpha", 0), _Line("b", "mic", "beta", 1)]
+    scheduler._all_lines = original
+    scheduler._entries = [(line.entry_id, line.source) for line in original]
+    scheduler._format_windows()
+    clock.advance(FORMAT_QUIET_SECONDS)
+    assert scheduler._format_candidate() is not None
+    assert "b" in scheduler._format_sealed_after
+
+    scheduler._all_lines = [original[0], *replacement]
+    scheduler._entries = [(line.entry_id, line.source) for line in scheduler._all_lines]
+    scheduler._invalidate_format_windows()
+    scheduler._format_windows()
+    assert "b" not in scheduler._format_sealed_after
+
+
+def test_sealed_boundary_history_stays_within_cache_horizon(tmp_path):
+    scheduler, _, *_ = formatting_bound(tmp_path)
+    anchor = _Line("quiet_anchor", "mic", "anchor", 0)
+    lines = [
+        anchor,
+        *(
+            _Line(f"line_{n}", "mic", "word", n + 1)
+            for n in range(MAX_WINDOW_LINES * (MAX_CACHE_WINDOWS * 2 + 4))
+        ),
+    ]
+    scheduler._all_lines = lines
+    scheduler._entries = [(line.entry_id, line.source) for line in lines]
+    scheduler._format_sealed_after = {
+        anchor.entry_id: (anchor.entry_id, anchor.source, "ls:mic", anchor.text)
+    }
+
+    expected = windows(
+        lines,
+        scheduler._speaker_ids(),
+        scheduler._projection_parents,
+        sealed_after=scheduler._format_sealed_after,
+    )
+    recent_ids = [w["window_id"] for w in expected[-MAX_CACHE_WINDOWS * 2 :]]
+    cached_ids = [w["window_id"] for w in expected[-MAX_CACHE_WINDOWS:]]
+    scheduler._format_cache = {key: {"window_id": key} for key in cached_ids}
+
+    windows_now = scheduler._format_windows()
+    assert [w["window_id"] for w in windows_now[-MAX_CACHE_WINDOWS * 2 :]] == recent_ids
+    assert anchor.entry_id in scheduler._format_sealed_after
+    assert len(scheduler._format_sealed_after) <= MAX_CACHE_WINDOWS * 2 + 1
+    scheduler._format_reconcile()
+    assert set(cached_ids) <= set(scheduler._format_cache)
+
+
 class FormattingChild(FakeChild):
     def __init__(self, gate=None):
         super().__init__()
         self.kinds = []
+        self.requests = []
         self.format_gate = gate
         self.entered = threading.Event()
         self.invalid = False
 
     def generate_request(self, request, **kwargs):
         self.kinds.append(request.kind)
+        self.requests.append(request)
         if request.kind == "format":
             assert request.grammar
             self.entered.set()
@@ -155,6 +290,7 @@ def test_continuously_due_summaries_have_finite_format_slots_one_child(tmp_path)
         clock.advance(5)
         scheduler._maybe_start_refresh()
         finish(scheduler)
+        clock.advance(FORMAT_QUIET_SECONDS)
         scheduler._maybe_start_refresh()
         finish(scheduler)
     assert child.kinds == ["summary", "format"] * 4
@@ -166,19 +302,23 @@ def test_continuously_due_summaries_have_finite_format_slots_one_child(tmp_path)
 def test_human_edit_during_inference_and_stop_fence_late_output(tmp_path):
     gate = threading.Event()
     child = FormattingChild(gate)
-    scheduler, _, _, _, _, emitted, _ = formatting_bound(tmp_path, child)
+    scheduler, clock, _, _, _, emitted, _ = formatting_bound(tmp_path, child)
     scheduler._all_lines = [_Line("a", "mic", "original", 0)]
     scheduler._entries = [("a", "mic")]
+    scheduler._format_windows()
+    clock.advance(FORMAT_QUIET_SECONDS)
     scheduler._maybe_start_refresh()
     assert child.entered.wait(2)
     scheduler._all_lines = [_Line("a", "mic", "human edited", 0)]
     scheduler._invalidate_format_windows()
+    scheduler._format_reconcile()
     gate.set()
     finish(scheduler)
     assert not emitted
     gate.clear()
     child.entered.clear()
     scheduler._format_next = 0
+    clock.advance(FORMAT_QUIET_SECONDS)
     scheduler._maybe_start_refresh()
     assert child.entered.wait(2)
     scheduler._session_epoch += 1
@@ -198,6 +338,8 @@ def test_load_deferral_abandonment_does_not_spend_content_attempts(tmp_path):
     scheduler._maybe_start_refresh()
     assert scheduler._worker is None
     transcriber.pending = 0
+    scheduler._format_windows()
+    clock.advance(FORMAT_QUIET_SECONDS)
     scheduler._maybe_start_refresh()
     assert child.entered.wait(2)
     transcriber.pending = 1
@@ -217,8 +359,9 @@ def test_content_retries_and_transport_budgets_are_independent(tmp_path):
     scheduler, clock, _, _, _, emitted, _ = formatting_bound(tmp_path, child)
     scheduler._all_lines = [_Line("a", "mic", "hello", 0)]
     scheduler._entries = [("a", "mic")]
-    for _ in range(MAX_ATTEMPTS):
-        clock.advance(5)
+    scheduler._format_windows()
+    for attempt in range(MAX_ATTEMPTS):
+        clock.advance(FORMAT_QUIET_SECONDS if attempt == 0 else 5)
         scheduler._maybe_start_refresh()
         finish(scheduler)
     assert scheduler._format_candidate() is None
@@ -322,7 +465,9 @@ def test_window_memo_idle_and_real_append_edit_regroup_invalidation(
     calls = []
     original = module.windows
     monkeypatch.setattr(
-        module, "windows", lambda *args: (calls.append(1), original(*args))[1]
+        module,
+        "windows",
+        lambda *args, **kwargs: (calls.append(1), original(*args, **kwargs))[1],
     )
     for _ in range(20):
         scheduler._format_reconcile()

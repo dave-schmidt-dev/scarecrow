@@ -281,26 +281,54 @@ def _replace_placeholders(
 
 
 def _substitute_names(
-    sections: object, names: Mapping[str, str], canonical: Callable[[str], str]
+    sections: object,
+    names: Mapping[str, str],
+    canonical: Callable[[str], str],
+    *,
+    include_attribution: bool = False,
 ) -> dict[str, object]:
-    """Apply name substitution to every string in a section object."""
+    """Apply name substitution and optionally attach structured item attribution."""
     if not isinstance(sections, Mapping):
         return dict(_EMPTY_SECTIONS)
+    # This local import keeps the marker parser beside speaker-label rules
+    # without creating a module import cycle.
+    from scarecrow.live_summary_labels import _display_attributed_text
+
     result: dict[str, object] = {}
     for key, value in sections.items():
         if isinstance(value, str):
-            result[key] = _replace_placeholders(value, names, canonical)
+            result[key] = _display_attributed_text(
+                value,
+                names,
+                canonical,
+                include_attribution=False,
+            )[0]
         elif isinstance(value, list):
             out: list[object] = []
             for item in value:
                 if isinstance(item, str):
-                    out.append(_replace_placeholders(item, names, canonical))
+                    out.append(
+                        _display_attributed_text(
+                            item,
+                            names,
+                            canonical,
+                            include_attribution=False,
+                        )[0]
+                    )
                 elif isinstance(item, dict):
                     new_item = dict(item)
                     if isinstance(new_item.get("text"), str):
-                        new_item["text"] = _replace_placeholders(
-                            new_item["text"], names, canonical
+                        display_text, attribution = _display_attributed_text(
+                            new_item["text"],
+                            names,
+                            canonical,
+                            include_attribution=include_attribution,
                         )
+                        new_item["text"] = display_text
+                        if include_attribution:
+                            new_item.pop("attribution", None)
+                            if attribution is not None:
+                                new_item["attribution"] = attribution
                     out.append(new_item)
                 else:
                     out.append(item)

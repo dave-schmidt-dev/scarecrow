@@ -323,6 +323,11 @@ def test_context_rebase_rewrites_history_with_renameable_ids_and_keeps_task_over
             "id": "point-1",
             "text": "Matt: The guest discusses attending the convention.",
             "t": 17.0,
+            "attribution": {
+                "speaker_ids": ["ls:sys"],
+                "label": "Matt",
+                "body": "The guest discusses attending the convention.",
+            },
         }
     ]
     assert events[-1]["sections"]["action_items"][0]["text"] == ("Send the follow-up")

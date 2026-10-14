@@ -149,12 +149,15 @@ extension ScarecrowMacContentView {
         .accessibilityIdentifier(destination.pageIdentifier)
     }
 
-    /// Capture keeps the live summary on its trailing edge; other destinations
-    /// never compose it.
+    /// Capture keeps the live summary on its trailing edge except while the
+    /// generated summary owns the review surface; other destinations never compose it.
+    @ViewBuilder
     var captureDestination: some View {
         HStack(spacing: 0) {
             captureScreen
-            liveSummaryTrailingColumn
+            if !model.reviewTimedOut && model.pendingDecision?.isReview != true {
+                liveSummaryTrailingColumn
+            }
         }
     }
 
@@ -227,7 +230,7 @@ extension ScarecrowMacContentView {
 
     var captureAnnotationStrip: some View {
         HStack(spacing: ScarecrowDesign.Spacing.s) {
-            ForEach(ScarecrowMacAnnotationCategory.allCases) { category in
+            ForEach(ScarecrowMacAnnotationCategory.allCases.filter { $0 != .speakers }) { category in
                 Button {
                     openAnnotationPane(category)
                 } label: {
@@ -246,14 +249,28 @@ extension ScarecrowMacContentView {
                 .accessibilityIdentifier("annotation-\(category.rawValue)")
                 .disabled(model.isAnnotationMutationInFlight)
             }
+            Menu {
+                Button {
+                    openAnnotationPane(.speakers)
+                } label: {
+                    Label("Participants", systemImage: ScarecrowMacAnnotationCategory.speakers.symbolName)
+                }
+                .accessibilityIdentifier("capture-actions.participants")
+            } label: {
+                Image(systemName: "ellipsis")
+                    .scarecrowFont(.system(.headline, design: .default, weight: .medium))
+                    .frame(
+                        minWidth: ScarecrowDesign.Metrics.minimumHitTarget,
+                        minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .disabled(model.isAnnotationMutationInFlight)
+            .help("Capture actions")
+            .accessibilityLabel("Capture actions")
+            .accessibilityIdentifier("capture-actions.menu")
         }
         .fixedSize(horizontal: true, vertical: false)
-        .popover(isPresented: annotationPopoverBinding, arrowEdge: .bottom) {
-            if let category = annotationPane.selectedCategory {
-                annotationEditor(category)
-                    .frame(width: 380)
-            }
-        }
     }
 
     var audioControlStrip: some View {
@@ -289,13 +306,11 @@ extension ScarecrowMacContentView {
 
     static let horizontalCaptureControlsMinimumWidth: CGFloat = 840
 
-    /// One annotation category button's minimum width; the strip cannot lay
-    /// out below five of these plus the gaps between them.
+    /// One annotation category's minimum width at the original Capture floor.
     static let captureAnnotationButtonMinimumWidth: CGFloat = 64
 
-    /// Capture's floor, derived from the annotation strip's fixed geometry:
-    /// five 64pt category buttons plus the 8pt gaps between them. The live
-    /// summary yields to its rail rather than pushing the strip below this.
+    /// Preserve Capture's 352pt transcript reading floor when controls move into
+    /// the secondary menu; compact controls do not narrow the transcript.
     static let captureMinimumWidth: CGFloat =
         CGFloat(ScarecrowMacAnnotationCategory.allCases.count)
             * captureAnnotationButtonMinimumWidth

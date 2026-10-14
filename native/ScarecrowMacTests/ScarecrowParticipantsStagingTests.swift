@@ -2,6 +2,25 @@ import Foundation
 import XCTest
 @testable import ScarecrowMac
 
+@MainActor
+private final class DeferredRecordingPermission: ScarecrowMacMicrophonePermissionProviding {
+    private(set) var recordingPermission: ScarecrowMacMicrophonePermissionState = .notRequested
+    private(set) var didRequest = false
+    private var continuation: CheckedContinuation<Bool, Never>?
+
+    func requestRecordingPermission() async -> Bool {
+        didRequest = true
+        return await withCheckedContinuation { continuation = $0 }
+    }
+
+    func allow() {
+        recordingPermission = .allowed
+        let pending = continuation
+        continuation = nil
+        pending?.resume(returning: true)
+    }
+}
+
 /// Participants typed before Record, the over-limit warning, recall, and the new summary warnings.
 /// Synthetic participants only.
 @MainActor
@@ -109,6 +128,130 @@ final class ScarecrowParticipantsStagingTests: XCTestCase {
         await waitUntil { !self.speakerCommands(bridge).isEmpty }
         XCTAssertEqual(speakerCommands(bridge).count, 1)
         XCTAssertEqual(speakerCommands(bridge)[0].payload["text"], roster)
+    }
+
+    func testMeetingTypeStageIsCapturedAtFreshStartAndRosterCanChangeDuringPermission() async throws {
+        let suite = "ScarecrowMeetingTypeStart.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let saved = ScarecrowRecordingDefaults(defaults: defaults)
+        try saved.saveMicSpeakers(["Ada Quill"])
+        saved.saveMeetingType(.work)
+
+        let bridge = FakeBridge()
+        let permission = DeferredRecordingPermission()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge, microphonePermission: permission, recordingDefaults: defaults)
+        bridge.emitConnection(.connected)
+        XCTAssertEqual(model.defaultMeetingType, .work)
+        XCTAssertEqual(model.nextMeetingType, .work)
+        XCTAssertTrue(model.canStageMeetingType)
+
+        model.stageMeetingType(.classSession)
+        XCTAssertEqual(model.nextMeetingType, .classSession)
+        model.start()
+        await waitUntil { permission.didRequest }
+        XCTAssertFalse(model.canStageMeetingType, "The type choice is frozen for this start attempt")
+        model.stageMeetingType(.general)
+        model.clearStagedMeetingType()
+        model.setDefaultMeetingType(.general)
+        model.stageParticipants(#"sys:"Room Guest""#)
+        try model.saveDefaultMicSpeakers(["Later Default"])
+        XCTAssertEqual(model.nextMeetingType, .classSession)
+
+        bridge.beforeCommandReturns = { name in
+            if name == "start" { self.report(.recording, on: bridge) }
+        }
+        permission.allow()
+        await waitUntil { bridge.commands.contains { $0.name == "start" } }
+        await waitUntil { !self.speakerCommands(bridge).isEmpty }
+
+        let start = try XCTUnwrap(bridge.commands.first { $0.name == "start" })
+        XCTAssertEqual(start.payload["meeting_type"], "class")
+        let encodedDefaults = try XCTUnwrap(start.payload["mic_speaker_defaults"])
+        XCTAssertEqual(
+            try JSONDecoder().decode([String].self, from: Data(encodedDefaults.utf8)),
+            ["Ada Quill"], "The Mic preference is snapshotted before permission is requested")
+        XCTAssertEqual(model.recordingMeetingType, .classSession)
+        XCTAssertFalse(model.canStageMeetingType, "An active recording keeps its type fixed")
+        XCTAssertEqual(model.defaultMeetingType, .general, "A setting change affects later starts only")
+        XCTAssertEqual(model.defaultMicSpeakers, ["Later Default"], "The new saved default is for a later start")
+        XCTAssertEqual(model.stagedParticipants, nil, "The in-flight stage flushes after Start completes")
+        XCTAssertEqual(speakerCommands(bridge).first?.payload["text"], #"sys:"Room Guest""#)
+    }
+
+    func testManualMicStageDuringPermissionSuppressesSnapshottedDefault() async throws {
+        let suite = "ScarecrowManualMicDuringPermission.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try ScarecrowRecordingDefaults(defaults: defaults).saveMicSpeakers(["Saved Default"])
+
+        let bridge = FakeBridge()
+        let permission = DeferredRecordingPermission()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge, microphonePermission: permission, recordingDefaults: defaults)
+        bridge.emitConnection(.connected)
+        model.start()
+        await waitUntil { permission.didRequest }
+
+        model.stageParticipants(#"mic:"Manual Choice" sys:"Room Guest""#)
+        bridge.beforeCommandReturns = { name in
+            if name == "start" { self.report(.recording, on: bridge) }
+        }
+        permission.allow()
+        await waitUntil { bridge.commands.contains { $0.name == "start" } }
+        await waitUntil { !self.speakerCommands(bridge).isEmpty }
+
+        let start = try XCTUnwrap(bridge.commands.first { $0.name == "start" })
+        XCTAssertNil(start.payload["mic_speaker_defaults"], "The current explicit Mic edit suppresses saved defaults")
+        XCTAssertEqual(speakerCommands(bridge).first?.payload["text"], #"mic:"Manual Choice" sys:"Room Guest""#)
+    }
+
+    func testExplicitEmptyStageDuringPermissionSuppressesSavedMicDefaults() async throws {
+        let suite = "ScarecrowEmptyMicStageDuringPermission.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try ScarecrowRecordingDefaults(defaults: defaults).saveMicSpeakers(["Saved Default"])
+
+        let bridge = FakeBridge()
+        let permission = DeferredRecordingPermission()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge, microphonePermission: permission, recordingDefaults: defaults)
+        bridge.emitConnection(.connected)
+        model.start()
+        await waitUntil { permission.didRequest }
+        model.stageParticipants("  ")
+        permission.allow()
+        await waitUntil { bridge.commands.contains { $0.name == "start" } }
+
+        let start = try XCTUnwrap(bridge.commands.first { $0.name == "start" })
+        XCTAssertNil(start.payload["mic_speaker_defaults"])
+        XCTAssertTrue(speakerCommands(bridge).isEmpty, "An explicit empty stage does not become an annotation")
+    }
+
+    func testMeetingTypeStageResetsWithSessionDraftsAndRecoveryDoesNotReadDefaultsAsRecordingType() throws {
+        let suite = "ScarecrowMeetingTypeRecovery.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true),
+            recordingDefaults: defaults)
+        bridge.emitConnection(.connected)
+        model.setDefaultMeetingType(.work)
+        model.stageMeetingType(.classSession)
+
+        report(.processing, on: bridge)
+        XCTAssertEqual(model.defaultMeetingType, .work)
+        XCTAssertNil(model.recordingMeetingType, "Recovered processing never inherits a future preference")
+        XCTAssertFalse(model.canStageMeetingType)
+
+        model.runtimeState = .recording
+        model.stagedMeetingType = .classSession
+        model.applyRuntimeState(.stopped)
+        XCTAssertNil(model.stagedMeetingType, "A completed recording clears its per-recording choice")
+        XCTAssertEqual(model.defaultMeetingType, .work, "The saved default survives session cleanup")
     }
 
     func testBusyRecorderGetsOneResendOfTheSameAnnotation() async {

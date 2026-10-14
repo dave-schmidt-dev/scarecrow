@@ -552,6 +552,21 @@ def test_live_transcript_pane_is_unframed_and_full_width() -> None:
     assert ".padding(.horizontal" not in lower_workspace
 
 
+def test_live_transcript_follow_footer_sits_outside_scroll_view() -> None:
+    source = mac_source()
+    transcript_start = source.index("    var transcript: some View {")
+    transcript_end = source.index("    private func scrollTranscriptToLatest")
+    transcript = source[transcript_start:transcript_end]
+
+    scroll_reader = transcript.index("ScrollViewReader { proxy in")
+    scroll_view = transcript.index("ScrollView {", scroll_reader)
+    follow_footer = transcript.index(
+        "VStack(alignment: .trailing, spacing: ScarecrowDesign.Spacing.s)", scroll_view
+    )
+    assert scroll_view < follow_footer
+    assert ".safeAreaInset(edge: .bottom" not in transcript
+
+
 def test_live_transcript_follow_observes_every_append_revision() -> None:
     """Retention trimming cannot suppress the follow and timing observation hook."""
     source = mac_source()
@@ -569,8 +584,8 @@ def test_live_transcript_follow_observes_every_append_revision() -> None:
 
 
 def test_annotation_editor_is_a_popover_not_a_bottom_pane() -> None:
-    """Metadata controls open in a popover on the annotation strip, never as a
-    transcript-docked pane, and the popover closes on save and on dismissal.
+    """Metadata controls use one popover on the shared Capture row, never a
+    transcript-docked pane; the popover closes on save and on dismissal.
     """
     source = mac_source()
     transcript_start = source.index("    var transcript: some View {")
@@ -581,10 +596,26 @@ def test_annotation_editor_is_a_popover_not_a_bottom_pane() -> None:
     assert "annotationEditor" not in transcript
     assert "scarecrow.mac.inlineAnnotationEditor" not in source
 
+    controls_start = source.index("    private var captureControlRow: some View")
+    controls_end = source.index("    private var recordingRail", controls_start)
+    controls = source[controls_start:controls_end]
+    utility_start = source.index("    var captureUtilityStrip: some View")
+    utility_end = source.index("    var audioControlStrip", utility_start)
+    utility = source[utility_start:utility_end]
     strip_start = source.index("    var captureAnnotationStrip: some View")
-    strip = source[strip_start : source.index("    var audioControlStrip")]
-    assert ".popover(isPresented: annotationPopoverBinding" in strip
-    assert "annotationEditor(category)" in strip
+    strip = source[strip_start:utility_end]
+
+    presenter = ".popover(isPresented: annotationPopoverBinding, arrowEdge: .bottom)"
+    assert source.count(presenter) == 1
+    assert controls.count(presenter) == 1
+    assert (
+        "        }\n        .popover(isPresented: annotationPopoverBinding" in controls
+    )
+    assert "annotationEditor(category)" in controls
+    assert ".frame(width: 380)" in controls
+    assert presenter not in utility
+    assert presenter not in strip
+    assert ".popover(" not in strip
 
     binding_start = source.index("    var annotationPopoverBinding")
     binding = source[binding_start : source.index("    private func annotationDetail")]
@@ -596,8 +627,16 @@ def test_annotation_editor_is_a_popover_not_a_bottom_pane() -> None:
 
 
 def test_native_audio_popover_uses_one_entry_and_authoritative_owner() -> None:
-    """The real native popover binds the dock VM, with discrete desired controls."""
+    """Audio controls stay truthful, styled, bounded, and bound to the dock VM."""
     source = mac_source()
+    audio_path = (
+        Path(__file__).resolve().parents[1]
+        / "native"
+        / "ScarecrowMac"
+        / "Views"
+        / "ScarecrowMacContentView+AudioControls.swift"
+    )
+    audio = audio_path.read_text(encoding="utf-8")
     layout = source[
         source.index("    var audioControlStrip") : source.index(
             "    /// Leading clearance"
@@ -609,11 +648,17 @@ def test_native_audio_popover_uses_one_entry_and_authoritative_owner() -> None:
     assert ".popover(isPresented: $model.showsAudioControls)" in source
     assert "ScarecrowCaptureAudioPopover(model: model)" in source
     assert "struct ScarecrowCaptureAudioPopover: View" in source
-    assert "[ScarecrowCaptureGainPreset.low, .normal, .high]" in source
-    assert "scarecrow.audio.physical-mic-warning" in source
-    assert "scarecrow.audio.self-exclusion" in source
-    assert "scarecrow.audio.routing.unsupported" in source
-    assert "scarecrow.audio.input" in source
+    assert "[ScarecrowCaptureGainPreset.low, .normal, .high]" in audio
+    assert 'channel("Microphone", source: "mic", includesInputPicker: true)' in audio
+    assert 'channel("System audio", source: "sys")' in audio
+    assert '"System audio includes all apps."' in audio
+    assert "activeInputLabel" not in audio
+    assert "selectRoutingMode(" not in audio
+    assert "selectCaptureApp(" not in audio
+    assert "mode.include" not in audio and "mode.exclude" not in audio
+    assert "audio.app." not in audio
+    assert "Desired " not in audio and "Applied: " not in audio
+    assert "if model.microphonePermissionState != .allowed" in audio
     assert (
         "ScrollView {" in source[source.index("struct ScarecrowCaptureAudioPopover") :]
     )
@@ -621,7 +666,15 @@ def test_native_audio_popover_uses_one_entry_and_authoritative_owner() -> None:
     assert "model.switchInput(to: $0)" in source
     assert "model.setMuted(source: source" in source
     assert "model.setGain(source: source" in source
-    assert "model.selectCaptureApp(app" in source
+    assert "model.canSendMute" in audio and "model.canSetGain" in audio
+    assert "ScarecrowDesign.Metrics.minimumHitTarget" in audio
+    assert "Color.scarecrowAccent" in audio and "Color.scarecrowSurface" in audio
+    assert 'symbolName: "arrow.clockwise"' in audio
+    assert 'symbolName: "xmark"' in audio
+    assert "accessibilityValue: muteState" in audio
+    assert '"Applied gain unknown"' in audio
+    assert '"Applied gain differs from selection"' in audio
+    assert '"Updating gain…"' in audio
     event = source[source.index("    func apply(event:") :]
     assert event.index("consumeCaptureReply(event)") < event.index(
         "applyRuntimeState(state)"
@@ -683,11 +736,14 @@ def test_live_summary_panel_is_capture_only_and_identified() -> None:
     assert source.count("liveSummaryTrailingColumn") == 2
     views = Path(__file__).resolve().parents[1] / "native" / "ScarecrowMac" / "Views"
     panel = (views / "ScarecrowLiveSummaryPanel.swift").read_text(encoding="utf-8")
+    item_list = (views / "ScarecrowLiveSummaryItemList.swift").read_text(
+        encoding="utf-8"
+    )
     assert "ScarecrowLiveSummaryPanel(" in panel
     assert "NSCursor.resizeLeftRight" in panel
     assert "scarecrow.liveSummary.panel" in panel
     assert "scarecrow.liveSummary.toggle" in panel
-    assert "scarecrow.liveSummary.section.\\(key)" in panel
+    assert "scarecrow.liveSummary.section.\\(key)" in item_list
     assert '"live_summary_snapshot"' in source
     assert source.count('@AppStorage("ScarecrowMacLiveSummary') == 2
 

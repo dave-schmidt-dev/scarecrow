@@ -78,7 +78,9 @@ extension ScarecrowMacContentView {
             Image(systemName: "sidebar.leading")
                 .scarecrowFont(.system(.title2, design: .default, weight: .semibold))
                 .foregroundStyle(Color.scarecrowTextSecondary)
-                .frame(width: 30, height: 30)
+                .frame(
+                    width: ScarecrowDesign.Metrics.minimumHitTarget,
+                    height: ScarecrowDesign.Metrics.minimumHitTarget)
                 .contentShape(Rectangle())
         }
         .offset(y: Self.trafficLightControlOffset)
@@ -311,58 +313,66 @@ extension ScarecrowMacContentView {
     /// cannot hold both, so the ring never moves when the actions appear.
     @ViewBuilder
     private var captureControlRow: some View {
-        if captureLayout.controlsComposition == .stacked {
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
-                        captureMetricsStrip
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                        captureMetricsStrip
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        HStack(spacing: ScarecrowDesign.Spacing.m) {
-                            Spacer(minLength: 0)
+        Group {
+            if captureLayout.controlsComposition == .stacked {
+                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
+                            captureMetricsStrip
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
                                 .fixedSize(horizontal: true, vertical: false)
                         }
-                    }
-                }
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
-                        captureAnnotationStrip
-                        Spacer(minLength: 0)
-                        // An empty group adds no row and no gap while recording.
-                        if model.canResume || model.runtimeState == .processing {
-                            recordingTerminalActions
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                        captureAnnotationStrip
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if model.canResume || model.runtimeState == .processing {
+                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                            captureMetricsStrip
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             HStack(spacing: ScarecrowDesign.Spacing.m) {
                                 Spacer(minLength: 0)
-                                recordingTerminalActions
+                                recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
                                     .fixedSize(horizontal: true, vertical: false)
                             }
                         }
                     }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
+                            captureAnnotationStrip
+                            Spacer(minLength: 0)
+                            // An empty group adds no row and no gap while recording.
+                            if model.canResume || model.runtimeState == .processing {
+                                recordingTerminalActions
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                            captureAnnotationStrip
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if model.canResume || model.runtimeState == .processing {
+                                HStack(spacing: ScarecrowDesign.Spacing.m) {
+                                    Spacer(minLength: 0)
+                                    recordingTerminalActions
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
+                        }
+                    }
                 }
+            } else {
+                HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
+                    captureUtilityStrip
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .layoutPriority(2)
+                    Divider().frame(height: 52)
+                    recordingRail
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-        } else {
-            HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
-                captureUtilityStrip
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .layoutPriority(2)
-                Divider().frame(height: 52)
-                recordingRail
-                    .fixedSize(horizontal: true, vertical: false)
+        }
+        .popover(isPresented: annotationPopoverBinding, arrowEdge: .bottom) {
+            if let category = annotationPane.selectedCategory {
+                annotationEditor(category)
+                    .frame(width: 380)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

@@ -616,25 +616,34 @@ class LiveSummaryRequestMixin:
                 return False
             speaker_ids = self._speaker_ids()
             names, canonical = self._name_index()
-            speaker_names = speaker_name_map(names, canonical)
+            global_speaker_names = speaker_name_map(names, canonical)
+            selected_speaker_ids = {
+                line.entry_id: speaker_ids.get(line.entry_id, "unknown")
+                for line in selected
+            }
+            selected_identities = set(selected_speaker_ids.values())
+            speaker_names = {
+                identity: name
+                for identity, name in global_speaker_names.items()
+                if identity in selected_identities
+            }
             contexts = _context_revisions(annotation_revisions(self._annotation_events))
             context_notes = [
                 {"annotation_id": identity, "text": note.get("text", "")}
                 for identity, (_, note) in sorted(contexts.items())
             ]
             context_signature = _context_signature(contexts, speaker_names)
-            selected_speakers = {
-                line.entry_id: speaker_ids.get(line.entry_id, "unknown")
-                for line in selected
-            }
+            selected_entry_ids = {line.entry_id for line in selected}
         # This context is only a finite read-only dedupe hint, never the history.
         context = {"overview": recent_context(state), **{key: [] for key in _LIST_KEYS}}
         request = Request(
-            PASS_A_SYSTEM if speaker_names else PASS_A_SYSTEM_UNATTRIBUTED,
+            self._meeting_system_prompt(
+                PASS_A_SYSTEM if speaker_names else PASS_A_SYSTEM_UNATTRIBUTED
+            ),
             _build_pass_a_prompt(
                 context,
                 selected,
-                speaker_ids,
+                selected_speaker_ids,
                 speaker_names,
                 context_notes,
             ),
@@ -649,6 +658,7 @@ class LiveSummaryRequestMixin:
         )
         with self._lock:
             if not self._valid_generation(generation):
+                log.debug("Live summary Pass A stale result reason=generation")
                 return False
             if outcome == "deferred":
                 self._warnings.add("invalid_output")
@@ -662,27 +672,40 @@ class LiveSummaryRequestMixin:
                 append_reject_record(self._session_dir, category, raw, OUTPUT_BYTES)
                 self._record_rejection(anchor, category, selected)
                 return False
-            current = {line.entry_id: line for line in self._pending_lines}
-            if any(current.get(line.entry_id) != line for line in selected):
+            current_selected = [
+                line
+                for line in self._pending_lines
+                if line.entry_id in selected_entry_ids
+            ]
+            if current_selected != selected:
                 # Human edits/deletes arriving during inference fence the result.
+                log.debug("Live summary Pass A stale result reason=selected_lines")
                 return False
             current_speaker_ids = self._speaker_ids()
+            if any(
+                current_speaker_ids.get(identity, "unknown") != speaker_id
+                for identity, speaker_id in selected_speaker_ids.items()
+            ):
+                log.debug("Live summary Pass A stale result reason=selected_speakers")
+                return False
             current_names, current_canonical = self._name_index()
+            current_global_names = speaker_name_map(current_names, current_canonical)
+            current_speaker_names = {
+                identity: name
+                for identity, name in current_global_names.items()
+                if identity in selected_identities
+            }
+            if current_speaker_names != speaker_names:
+                log.debug("Live summary Pass A stale result reason=selected_names")
+                return False
             current_contexts = _context_revisions(
                 annotation_revisions(self._annotation_events)
             )
             current_context_signature = _context_signature(
-                current_contexts,
-                speaker_name_map(current_names, current_canonical),
+                current_contexts, current_speaker_names
             )
-            if (
-                any(
-                    current_speaker_ids.get(identity, "unknown") != speaker_id
-                    for identity, speaker_id in selected_speakers.items()
-                )
-                or speaker_name_map(current_names, current_canonical) != speaker_names
-                or current_context_signature != context_signature
-            ):
+            if current_context_signature != context_signature:
+                log.debug("Live summary Pass A stale result reason=context")
                 return False
             had_history = self._stored_state is not None
             self._content_failures = 0
@@ -694,12 +717,14 @@ class LiveSummaryRequestMixin:
                 self._stored_state, parsed, selected[0].elapsed
             )
             self._stored_state = item_ids(stored, "transcript")
-            self._last_pass_a_name_map = dict(speaker_names)
+            self._last_pass_a_name_map = dict(global_speaker_names)
             if not had_history and not any(
                 str(note.get("tag", "")).upper() == "CONTEXT"
                 for note in self._annotation_events
             ):
-                self._context_applied_signature = self._context_key({}, speaker_names)
+                self._context_applied_signature = self._context_key(
+                    {}, global_speaker_names
+                )
             sent = {line.entry_id for line in selected}
             self._included_entries |= sent
             self._pending_lines = [

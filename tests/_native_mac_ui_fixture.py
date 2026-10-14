@@ -29,10 +29,13 @@ def assert_fixture_scratch_ownership(source, runner, tmp_path):
         "stringValue, invalid",
     ]:
         assert assertion in checks
-    initialization = source.split(".onAppear {", 1)[1].split("\n            }", 1)[0]
-    initialization = initialization.replace("NSApp.windows", "windows").replace(
-        "self.", ""
+    ownership_method = "    private func qualifyOwnedWindow() {"
+    assert source.count(ownership_method) == 1
+    method_start = source.index(ownership_method)
+    method_end = source.index(
+        "\n    /// Render the existing mounted content only.", method_start
     )
+    initialization = source[method_start:method_end]
     program = tmp_path / "ownership.swift"
     program.write_text(
         "import Foundation\n"
@@ -131,32 +134,105 @@ print("OWNERSHIP_GUARDS_AND_SAME_RUN_REUSE_PASS")
     )
     program.write_text(
         program.read_text()
-        + """
-do {
-    final class Window {
-        let title: String
-        var identifier: String?
-        var width: CGFloat = 0
-        var initializations = 0
-        init(_ title: String) { self.title = title }
-        func accessibilityIdentifier() -> String? { identifier }
-        func setAccessibilityIdentifier(_ value: String) { identifier = value }
-        func setContentSize(_ value: NSSize) {
-            width = value.width; initializations += 1
-        }
-    }
-    let title = "Owned fixture", nonce = UUID().uuidString, width: CGFloat = 720
-    let windows = [Window(title), Window("Foreign window")]
-"""
-        + initialization
-        + """
-    windows[0].width = 1040
-"""
-        + initialization
-        + """
-    precondition(windows[0].width == 1040 && windows[0].initializations == 1)
-    precondition(windows[1].width == 0 && windows[1].identifier == nil)
+        + r"""
+struct NSSize {
+    var width: CGFloat
+    var height: CGFloat
 }
+struct NSPoint {
+    var x: CGFloat
+    var y: CGFloat
+}
+struct FixtureFrame {
+    var origin: NSPoint
+    var size: NSSize
+    var width: CGFloat { size.width }
+    var height: CGFloat { size.height }
+    var midX: CGFloat { origin.x + size.width / 2 }
+    var midY: CGFloat { origin.y + size.height / 2 }
+    func contains(_ other: FixtureFrame) -> Bool {
+        other.origin.x >= origin.x && other.origin.y >= origin.y &&
+        other.origin.x + other.width <= origin.x + width &&
+        other.origin.y + other.height <= origin.y + height
+    }
+}
+final class Window {
+    let title: String
+    var identifier: String?
+    var isRestorable = true
+    var frame: FixtureFrame
+    var contentSizeInitializations = 0
+    var frontOrders = 0
+    init(_ title: String, width: CGFloat = 500, height: CGFloat = 400) {
+        self.title = title
+        frame = FixtureFrame(origin: NSPoint(x: 20, y: 30),
+                             size: NSSize(width: width, height: height))
+    }
+    func accessibilityIdentifier() -> String? { identifier }
+    func setAccessibilityIdentifier(_ value: String) { identifier = value }
+    func setContentSize(_ value: NSSize) {
+        frame.size = value
+        contentSizeInitializations += 1
+    }
+    func setFrameOrigin(_ value: NSPoint) { frame.origin = value }
+    func makeKeyAndOrderFront(_ sender: Any?) { frontOrders += 1 }
+}
+final class Application {
+    let windows: [Window]
+    var activations = 0
+    init(_ windows: [Window]) { self.windows = windows }
+    func activate(ignoringOtherApps: Bool) { activations += 1 }
+}
+final class FixtureScreen {
+    let frame = FixtureFrame(origin: NSPoint(x: 0, y: 0),
+                             size: NSSize(width: 1200, height: 900))
+    var visibleFrame: FixtureFrame { frame }
+}
+enum NSScreen {
+    static var screens: [FixtureScreen] = []
+}
+final class GeometryBridge {
+    var recordings = 0
+    func recordCaptureFollowWindowGeometry(
+        screenFrame: FixtureFrame, visibleFrame: FixtureFrame, windowFrame: FixtureFrame
+    ) { recordings += 1 }
+}
+final class Probe {
+    let nonce: String
+    let title: String
+    let width: CGFloat
+    let bridge = GeometryBridge()
+    init(nonce: String, width: CGFloat) {
+        self.nonce = nonce
+        title = "Scarecrow Root Fixture \(nonce)"
+        self.width = width
+    }
+"""
+        + initialization
+        + r"""
+    func runQualification() { qualifyOwnedWindow() }
+}
+let windowNonce = UUID().uuidString
+let ownedTitle = "Scarecrow Root Fixture \(windowNonce)"
+let owned = Window(ownedTitle)
+let foreign = Window("Scarecrow Root Fixture \(UUID().uuidString)")
+let windows = [owned, foreign]
+let NSApp = Application(windows)
+NSScreen.screens = [FixtureScreen()]
+let probe = Probe(nonce: windowNonce, width: 720)
+probe.runQualification()
+precondition(owned.identifier == "scarecrow.root.fixture.\(windowNonce)")
+precondition(owned.isRestorable == false && owned.frame.width == 720)
+precondition(owned.contentSizeInitializations == 1 && owned.frontOrders == 1)
+precondition(
+    foreign.identifier == nil && foreign.isRestorable && foreign.frame.width == 500
+)
+precondition(NSApp.activations == 1 && probe.bridge.recordings == 1)
+owned.frame.size.width = 1040
+probe.runQualification()
+precondition(owned.frame.width == 1040 && owned.contentSizeInitializations == 1)
+precondition(owned.frontOrders == 1 && NSApp.activations == 1)
+precondition(probe.bridge.recordings == 1)
 """
     )
     result = subprocess.run(

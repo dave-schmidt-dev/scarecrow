@@ -34,7 +34,54 @@ FIXTURE_ID = "com.zerodelta.scarecrow.mac.root-ui-fixture"
 CASES = (
     "testRootHelpFocusRecovery",
     "testRootLegacyRecoverySuccess",
+    "testRootCaptureFollowAndParticipants",
 )
+RUNNER_BUNDLE_ID = "com.zerodelta.scarecrow.mac.project-root-ui-tests.xctrunner"
+
+
+def parse_retired_run_ids(raw: str | None, *, current_run_id: str) -> list[str]:
+    """Validate the bounded list of prior Runner roots eligible for in-run cleanup."""
+    if raw is None:
+        return []
+    if len(raw) > 1024:
+        raise ValueError("Runner retirement list is oversized")
+    try:
+        ids = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError("Runner retirement list must be JSON") from error
+    if not isinstance(ids, list) or len(ids) > 8:
+        raise ValueError("Runner retirement list must contain at most eight IDs")
+    if str(uuid.UUID(current_run_id)).upper() != current_run_id:
+        raise ValueError("Current Runner ID is not canonical")
+    seen = set()
+    for run_id in ids:
+        if not isinstance(run_id, str) or str(uuid.UUID(run_id)).upper() != run_id:
+            raise ValueError("Runner retirement IDs must be canonical UUIDs")
+        if run_id == current_run_id or run_id in seen:
+            raise ValueError("Runner retirement IDs must be unique and not current")
+        seen.add(run_id)
+    return ids
+
+
+def add_runner_environment(
+    target, *, product, staging, run_id, temporary, scratch, retired_run_ids
+):
+    """Bind exact fixture paths and retirement request into this xctestrun target."""
+    environment = target[SCHEME].setdefault("EnvironmentVariables", {})
+    environment.update(
+        {
+            "SCARECROW_UI_FIXTURE_APP": str(product),
+            "SCARECROW_UI_DERIVED_DATA": str(staging),
+            "SCARECROW_UI_RUN_ID": run_id,
+            "SCARECROW_UI_EXPECTED_TMP": str(temporary),
+            "SCARECROW_UI_RECEIPT_DIR": str(scratch / "ownership"),
+            "SCARECROW_UI_RENDER_DIR": str(scratch / "renders"),
+            "SCARECROW_UI_RETIRED_RUN_IDS": json.dumps(
+                retired_run_ids, separators=(",", ":")
+            ),
+        }
+    )
+    return environment
 
 
 def fixture_product(root: Path, derived_data: Path) -> Path:
@@ -311,6 +358,9 @@ def run_mac_ui_tests(
     """Build then run three real UI journeys under the caller's canonical UI lock."""
     cache = root / ".build/native-ui-derived-data"
     run_id = str(uuid.uuid4()).upper()
+    retired_run_ids = parse_retired_run_ids(
+        os.environ.get("SCARECROW_UI_RETIRED_RUN_IDS"), current_run_id=run_id
+    )
     output = root / ".logs/native-root-ui" / run_id
     output.mkdir(parents=True)
     project = root / "native/ScarecrowMVP.xcodeproj"
@@ -356,15 +406,14 @@ def run_mac_ui_tests(
         temporary = runner_temp_root(runner)
         scratch = temporary / f"scarecrow-mac-ui-{run_id}"
         target = plistlib.loads(descriptor.read_bytes())
-        target[SCHEME].setdefault("EnvironmentVariables", {}).update(
-            {
-                "SCARECROW_UI_FIXTURE_APP": str(product),
-                "SCARECROW_UI_DERIVED_DATA": str(staging),
-                "SCARECROW_UI_RUN_ID": run_id,
-                "SCARECROW_UI_EXPECTED_TMP": str(temporary),
-                "SCARECROW_UI_RECEIPT_DIR": str(scratch / "ownership"),
-                "SCARECROW_UI_RENDER_DIR": str(scratch / "renders"),
-            }
+        add_runner_environment(
+            target,
+            product=product,
+            staging=staging,
+            run_id=run_id,
+            temporary=temporary,
+            scratch=scratch,
+            retired_run_ids=retired_run_ids,
         )
         descriptor.write_bytes(plistlib.dumps(target))
         command = [

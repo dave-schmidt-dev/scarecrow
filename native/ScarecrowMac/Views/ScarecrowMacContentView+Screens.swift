@@ -157,6 +157,7 @@ extension ScarecrowMacContentView {
                 spacing: ScarecrowDesign.Spacing.l
             ) {
                 appearanceSettingsCard
+                ScarecrowRecordingDefaultsSettingsCard(model: model)
                 modelsSettingsCard
                 ScarecrowVoicesSettingsHost(bridge: model.bridge, capabilities: model.capabilities)
                 ForEach(Self.settingsCards) { card in

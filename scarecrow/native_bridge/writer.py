@@ -14,6 +14,7 @@ from queue import Empty, Full, Queue
 
 from scarecrow.runtime_protocol import (
     EventName,
+    ProcessingStepName,
 )
 
 from .framing import (
@@ -23,6 +24,17 @@ from .framing import (
     encode_frame,
 )
 from .logging_setup import log
+
+
+class _QueuedFrame(bytes):
+    """One byte-compatible frame with its local send-order position."""
+
+    order: int
+
+    def __new__(cls, frame: bytes, order: int) -> _QueuedFrame:
+        queued = super().__new__(cls, frame)
+        queued.order = order
+        return queued
 
 
 class _SocketWriter:
@@ -42,6 +54,9 @@ class _SocketWriter:
         )
         self.archive_control_queue: Queue[bytes | None] = Queue(maxsize=16)
         self.dropped = 0
+        self._outbound_lock = threading.Lock()
+        self._outbound_order = 0
+        self._pending_processing_steps: dict[ProcessingStepName, _QueuedFrame] = {}
         self._meter_lock = threading.Lock()
         self._pending_meter: bytes | None = None
         self._meter_received = 0
@@ -113,20 +128,35 @@ class _SocketWriter:
                 return True
             except Full:
                 return False
-        try:
-            self.queue.put_nowait(frame)
-            return True
-        except Full:
-            # Preserve the existing bounded-queue policy for non-meter events.
-            with contextlib.suppress(Empty):
-                self.queue.get_nowait()
-            with self._meter_lock:
-                self.dropped += 1
+        processing_step = self._processing_step(message, event_name)
+        with self._outbound_lock:
+            if self._stop.is_set():
+                return False
+            self._outbound_order += 1
+            queued = _QueuedFrame(frame, self._outbound_order)
+            if processing_step is not None:
+                if processing_step in self._pending_processing_steps:
+                    with self._meter_lock:
+                        self.dropped += 1
+                # The protocol has seven step names, so this latest-state
+                # lane remains bounded independently of the ordinary FIFO.
+                self._pending_processing_steps[processing_step] = queued
+                return True
             try:
-                self.queue.put_nowait(frame)
+                self.queue.put_nowait(queued)
                 return True
             except Full:
-                return False
+                # Preserve the existing bounded-queue policy for ordinary
+                # non-meter events.
+                with contextlib.suppress(Empty):
+                    self.queue.get_nowait()
+                with self._meter_lock:
+                    self.dropped += 1
+                try:
+                    self.queue.put_nowait(queued)
+                    return True
+                except Full:
+                    return False
 
     def close(self) -> None:
         """Stop the writer without attempting to join its own thread."""
@@ -137,6 +167,11 @@ class _SocketWriter:
                     self._pending_meter = None
                     self._meter_shutdown_dropped += 1
                     self.dropped += 1
+            with self._outbound_lock:
+                if self._pending_processing_steps:
+                    with self._meter_lock:
+                        self.dropped += len(self._pending_processing_steps)
+                    self._pending_processing_steps.clear()
             join_writer = self._thread.is_alive()
             if join_writer:
                 with contextlib.suppress(Full):
@@ -155,9 +190,10 @@ class _SocketWriter:
 
     def _run(self) -> None:
         nonmeter_frames_since_meter = 0
+        queued_frame: _QueuedFrame | None = None
         while not self._stop.is_set():
             is_meter = False
-            frame = None
+            frame: bytes | None = None
             if nonmeter_frames_since_meter >= METER_SERVICE_INTERVAL:
                 with self._meter_lock:
                     frame = self._pending_meter
@@ -167,9 +203,23 @@ class _SocketWriter:
                 else:
                     nonmeter_frames_since_meter = 0
             if frame is None:
-                try:
-                    frame = self.queue.get(timeout=0.05)
-                except Empty:
+                if queued_frame is None:
+                    try:
+                        queued_frame = self.queue.get(timeout=0.05)
+                    except Empty:
+                        pass
+                    else:
+                        if queued_frame is None:
+                            return
+                        if not isinstance(queued_frame, _QueuedFrame):
+                            queued_frame = _QueuedFrame(queued_frame, 0)
+                processing_frame = self._take_processing_step_before(queued_frame)
+                if processing_frame is not None:
+                    frame = processing_frame
+                elif queued_frame is not None:
+                    frame = queued_frame
+                    queued_frame = None
+                else:
                     with self._meter_lock:
                         frame = self._pending_meter
                         self._pending_meter = None
@@ -203,6 +253,40 @@ class _SocketWriter:
                 nonmeter_frames_since_meter = 0
             else:
                 nonmeter_frames_since_meter += 1
+
+    def _take_processing_step_before(
+        self, queued_frame: _QueuedFrame | None
+    ) -> _QueuedFrame | None:
+        """Take the oldest latest-step snapshot before the FIFO head, if any."""
+        with self._outbound_lock:
+            if not self._pending_processing_steps:
+                return None
+            step, pending = min(
+                self._pending_processing_steps.items(),
+                key=lambda item: item[1].order,
+            )
+            if queued_frame is not None and pending.order >= queued_frame.order:
+                return None
+            del self._pending_processing_steps[step]
+            return pending
+
+    @staticmethod
+    def _processing_step(
+        message: Mapping[str, object], event_name: str | None
+    ) -> ProcessingStepName | None:
+        """Return a known step key for a processing-step event."""
+        if event_name != EventName.PROCESSING_STEP.value:
+            return None
+        payload = message.get("payload")
+        if not isinstance(payload, Mapping):
+            return None
+        step = payload.get("step")
+        if not isinstance(step, str):
+            return None
+        try:
+            return ProcessingStepName(step)
+        except ValueError:
+            return None
 
     def _log_meter_stats(self, *, force: bool = False) -> None:
         """Log aggregate numeric meter transport stats at most every 30 sec."""

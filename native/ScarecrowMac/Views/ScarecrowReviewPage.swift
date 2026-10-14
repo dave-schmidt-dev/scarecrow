@@ -232,7 +232,9 @@ struct ScarecrowReviewTaskRow: View {
             }
             Button(action: onRemove) {
                 Image(systemName: "minus.circle")
-                    .frame(width: 28, height: 28)
+                    .frame(
+                        width: ScarecrowDesign.Metrics.minimumHitTarget,
+                        height: ScarecrowDesign.Metrics.minimumHitTarget)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)

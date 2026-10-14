@@ -49,6 +49,7 @@ from __future__ import annotations
 import re
 from collections import Counter, OrderedDict
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -56,7 +57,13 @@ from typing import NamedTuple
 import numpy as np
 
 from .live_speaker_changes import active_ops, speech_seconds, unit
-from .live_speaker_labels import append_op, fold, journal_transaction, read_ops
+from .live_speaker_labels import (
+    append_op,
+    append_ops,
+    fold,
+    journal_transaction,
+    read_ops,
+)
 from .live_speaker_roster import (
     active_members,
     effective_bindings,
@@ -260,6 +267,132 @@ def _plan(
     return None, 1.0, False, False, False
 
 
+def plan_roster_detect(
+    rs: RosterState,
+    ops: Sequence[Mapping[str, object]],
+    entries: list[tuple[str, str]],
+    entry_id: str,
+    source: str,
+    vector: np.ndarray,
+    *,
+    short: bool,
+    library,
+) -> tuple[bool, list[dict[str, object]]]:
+    """Plan one closed-roster detection on a caller-owned state clone.
+
+    This planner performs no I/O. Its state argument is private to the caller;
+    pass a deep copy so failed admission cannot publish partial cluster changes.
+    The operation list may include earlier staged operations from the same
+    atomic batch.
+    """
+    active = active_ops(ops)
+    members = active_members(active)
+    if not members:
+        return False, []
+    if is_removed(hidden_entries(active), entry_id):
+        return True, []  # a removed line is no evidence: no cluster, no centroid
+    if not rs.scanned:
+        _seed_issued(rs, ops)
+    bindings = current_bindings(active, member_resolver(active, members))
+    pins = _sync_pins(rs, ops, active, entries)
+    planned: list[dict[str, object]] = []
+
+    def write(op: dict[str, object]) -> None:
+        planned.append(op)
+
+    for home, found in rs.clusters.items():  # member voices of a member who left
+        load = _load(home, found, bindings)
+        for cluster in (c for c in found if c.pin is None and not c.placeholder):
+            if (home, cluster.key) not in bindings:
+                pool = pool_for(members, home)
+                member = _choose_member(pool, load, cluster.centroid, library)
+                write(_auto_bind(home, cluster.key, member))
+                bindings[(home, cluster.key)] = (member, "auto")
+                load[member] += 1
+
+    pool = pool_for(members, source)
+    bound_clusters = {
+        cluster for bound_source, cluster in bindings if bound_source == source
+    }
+    target, confidence, adapt, inherited, open_placeholder = _plan(
+        rs, source, vector, short, len(pool), bound_clusters
+    )
+    if target is None:
+        key = f"c:{source}:{rs.issued.get(source, 0) + 1}"
+        if open_placeholder:
+            owner = placeholder_id(source, rs.issued.get(source, 0) + 1)
+        else:
+            load = _load(source, rs.clusters[source], bindings)
+            owner = _choose_member(pool, load, vector, library)
+            write(_auto_bind(source, key, owner))
+    else:
+        key = target.key
+        bound = bindings.get((source, key))
+        if bound:
+            owner = bound[0]
+        elif target.placeholder:
+            owner = placeholder_id(source, int(target.key.rsplit(":", 1)[1]))
+        else:
+            owner = pins.get(key, pool[0]["id"])
+    write(
+        {
+            "op": "detect",
+            "entry_id": entry_id,
+            "speaker_id": owner,
+            "confidence": round(min(1.0, max(0.0, confidence)), 4),
+            "cluster": key,
+        }
+    )
+    if target is None:
+        rs.clusters[source].append(
+            RosterCluster(key, vector.copy(), placeholder=open_placeholder)
+        )
+        rs.issued[source] = rs.issued.get(source, 0) + 1
+    elif (
+        adapt and (merged := unit(target.centroid * target.count + vector)) is not None
+    ):
+        target.centroid, target.count = merged, target.count + 1
+    rs.last_cluster[source] = key
+    rs.vectors[entry_id] = CachedVector(source, key, vector, not inherited)
+    rs.vectors.move_to_end(entry_id)
+    while len(rs.vectors) > VECTOR_CACHE_SIZE:
+        rs.vectors.popitem(last=False)
+    return True, planned
+
+
+def publish_roster_state(target: RosterState, staged: RosterState) -> None:
+    """Commit staged roster contents while keeping existing state handles live."""
+    for source, existing in list(target.clusters.items()):
+        planned = staged.clusters.get(source)
+        if planned is None:
+            existing.clear()
+            del target.clusters[source]
+            continue
+        by_key = {cluster.key: cluster for cluster in existing}
+        published = []
+        for cluster in planned:
+            prior = by_key.get(cluster.key)
+            if prior is None:
+                published.append(cluster)
+                continue
+            prior.centroid = cluster.centroid
+            prior.count = cluster.count
+            prior.pin = cluster.pin
+            prior.placeholder = cluster.placeholder
+            published.append(prior)
+        existing[:] = published
+    for source, planned in staged.clusters.items():
+        if source not in target.clusters:
+            target.clusters[source] = planned
+    target.vectors.clear()
+    target.vectors.update(staged.vectors)
+    target.last_cluster.clear()
+    target.last_cluster.update(staged.last_cluster)
+    target.issued.clear()
+    target.issued.update(staged.issued)
+    target.scanned = staged.scanned
+
+
 def emit_roster_detect(
     rs: RosterState,
     session_dir: Path,
@@ -280,78 +413,25 @@ def emit_roster_detect(
     """
     with journal_transaction(session_dir) as tx:
         ops = read_ops(session_dir)[0]
-        active = active_ops(ops)
-        members = active_members(active)
-        if not members:
+        staged = deepcopy(rs)
+        handled, planned = plan_roster_detect(
+            staged,
+            ops,
+            entries,
+            entry_id,
+            source,
+            vector,
+            short=short,
+            library=library,
+        )
+        if not handled:
             return False
-        if is_removed(hidden_entries(active), entry_id):
-            return True  # a removed line is no evidence: no cluster, no centroid
-        if not rs.scanned:
-            _seed_issued(rs, ops)
-        bindings = current_bindings(active, member_resolver(active, members))
-        pins = _sync_pins(rs, ops, active, entries)
-
-        def write(op: dict[str, object]) -> None:
-            append_op(session_dir, op, entries=entries, transaction=tx)
-
-        for home, found in rs.clusters.items():  # member voices of a member who left
-            load = _load(home, found, bindings)
-            for cluster in (c for c in found if c.pin is None and not c.placeholder):
-                if (home, cluster.key) not in bindings:
-                    pool = pool_for(members, home)
-                    member = _choose_member(pool, load, cluster.centroid, library)
-                    write(_auto_bind(home, cluster.key, member))
-                    bindings[(home, cluster.key)] = (member, "auto")
-                    load[member] += 1
-
-        pool = pool_for(members, source)
-        bound_clusters = {
-            cluster for bound_source, cluster in bindings if bound_source == source
-        }
-        target, confidence, adapt, inherited, open_placeholder = _plan(
-            rs, source, vector, short, len(pool), bound_clusters
-        )
-        if target is None:
-            key = f"c:{source}:{rs.issued.get(source, 0) + 1}"
-            if open_placeholder:
-                owner = placeholder_id(source, rs.issued.get(source, 0) + 1)
-            else:
-                load = _load(source, rs.clusters[source], bindings)
-                owner = _choose_member(pool, load, vector, library)
-                write(_auto_bind(source, key, owner))
-        else:
-            key = target.key
-            bound = bindings.get((source, key))
-            if bound:
-                owner = bound[0]
-            elif target.placeholder:
-                owner = placeholder_id(source, int(target.key.rsplit(":", 1)[1]))
-            else:
-                owner = pins.get(key, pool[0]["id"])
-        write(
-            {
-                "op": "detect",
-                "entry_id": entry_id,
-                "speaker_id": owner,
-                "confidence": round(min(1.0, max(0.0, confidence)), 4),
-                "cluster": key,
-            }
-        )
-        if target is None:
-            rs.clusters[source].append(
-                RosterCluster(key, vector.copy(), placeholder=open_placeholder)
-            )
-            rs.issued[source] = rs.issued.get(source, 0) + 1
-        elif (
-            adapt
-            and (merged := unit(target.centroid * target.count + vector)) is not None
-        ):
-            target.centroid, target.count = merged, target.count + 1
-        rs.last_cluster[source] = key
-        rs.vectors[entry_id] = CachedVector(source, key, vector, not inherited)
-        rs.vectors.move_to_end(entry_id)
-        while len(rs.vectors) > VECTOR_CACHE_SIZE:
-            rs.vectors.popitem(last=False)
+        if not planned:
+            return True
+        written = append_ops(session_dir, planned, entries=entries, transaction=tx)
+        if len(written) != len(planned):
+            return False
+        publish_roster_state(rs, staged)
     return True
 
 

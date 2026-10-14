@@ -230,6 +230,13 @@ public enum ScarecrowBridgeFrameParser {
         var typedPayload = Dictionary(uniqueKeysWithValues: payload.map { ($0.key, $0.value as Any) })
         if let muted = payload["muted"] { typedPayload["muted"] = muted == "true" }
         if let deviceID = payload["device_id"], let value = Int(deviceID) { typedPayload["device_id"] = value }
+        if name == "start", let encodedMicDefaults = payload["mic_speaker_defaults"] {
+            guard let data = encodedMicDefaults.data(using: .utf8),
+                  let names = try? JSONDecoder().decode([String].self, from: data) else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
+            typedPayload["mic_speaker_defaults"] = names
+        }
         if name == "capture_preferences_update" {
             typedPayload = try ScarecrowCaptureWire.updatePayload(payload)
         }

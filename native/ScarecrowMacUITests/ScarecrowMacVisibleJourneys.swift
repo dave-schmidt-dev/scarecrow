@@ -6,6 +6,109 @@ extension ScarecrowMacRootFlowUITests {
     private var recoverySuccessSession: String { "2026-10-08_12-00-03" }
     private var manualReviewSession: String { "2026-10-08_12-00-05" }
 
+    private func captureFollowRow(_ number: Int, in viewport: XCUIElement) -> XCUIElement {
+        let identifier = "scarecrow.capture.turn.capture-follow-row-\(number)"
+        let text = String(format: "Synthetic follow row %03d", number)
+        return viewport.descendants(matching: .staticText).matching(NSPredicate(
+            format: "identifier == %@ AND (label CONTAINS %@ OR value CONTAINS %@)",
+            identifier, text, text)).firstMatch
+    }
+
+    private func captureFollowTail(in viewport: XCUIElement) -> XCUIElement {
+        let text = "Synthetic follow row 082"
+        return viewport.descendants(matching: .staticText).matching(NSPredicate(
+            format: "label CONTAINS %@ OR value CONTAINS %@", text, text)).firstMatch
+    }
+
+    private func assertTranscriptRowIsVisible(_ row: XCUIElement, in viewport: XCUIElement,
+                                              message: String,
+                                              file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(viewport.exists, "Missing live transcript viewport", file: file, line: line)
+        XCTAssertTrue(row.exists, "Missing transcript row", file: file, line: line)
+        let rowFrame = row.frame
+        XCTAssertFalse(rowFrame.isEmpty, "Transcript row has no AX geometry", file: file, line: line)
+        XCTAssertTrue(viewport.frame.contains(rowFrame), message, file: file, line: line)
+    }
+
+    private func assertTranscriptIsAtBottom(_ viewport: XCUIElement,
+                                            file: StaticString = #filePath, line: UInt = #line) {
+        let scrollBar = viewport.descendants(matching: .scrollBar).firstMatch
+        waitFor(scrollBar, exists: true)
+        let fraction = (scrollBar.value as? NSNumber)?.doubleValue
+            ?? (scrollBar.value as? String).flatMap { Double($0) }
+        XCTAssertGreaterThanOrEqual(fraction ?? -1, 0.99,
+                                    "Live transcript scrollbar is not at the end",
+                                    file: file, line: line)
+    }
+
+    func testRootCaptureFollowAndParticipants() throws {
+        try launch(scenario: "capture-follow")
+        let ownedWindow = ownedFixtureWindow()
+        let viewport = ownedWindow.scrollViews.containing(
+            .any, identifier: "live-transcript").firstMatch
+        waitFor(viewport, exists: true)
+        let latestSeed = captureFollowRow(80, in: viewport)
+        waitFor(latestSeed, exists: true)
+        assertTranscriptRowIsVisible(latestSeed, in: viewport,
+                                     message: "The seeded newest row is inside the visible transcript viewport")
+        assertTranscriptIsAtBottom(viewport)
+        attach("capture-follow.seeded")
+
+        let follow = appElement("scarecrow.mac.liveTranscript.jumpToLatest")
+        waitFor(follow, exists: false)
+        viewport.swipeDown()
+        waitFor(follow, exists: true)
+        XCTAssertTrue(follow.isHittable, "Scrolling to earlier transcript rows exposes Follow")
+
+        let requestID = try writeFixtureControl(
+            scenario: "capture-follow", operation: "append-late-transcript")
+        waitForAudit {
+            let proof = $0["capture_follow"] as? [String: Any]
+            return proof?["append_request_id"] as? String == requestID
+                && proof?["appended_rows"] as? Int == 2
+        }
+        let queuedLabel = NSPredicate(format: "label == %@", "Jump to latest (1 queued)")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
+            predicate: queuedLabel, object: follow)], timeout: 10), .completed,
+            "The held transcript queues its historical backfill while appending the newest tail")
+        attach("capture-follow.held-with-late-rows")
+
+        pressApp("scarecrow.mac.liveTranscript.jumpToLatest")
+        attach("capture-follow.after-follow-click")
+        waitFor(follow, exists: false)
+        let newest = captureFollowTail(in: viewport)
+        waitFor(newest, exists: true)
+        assertTranscriptRowIsVisible(newest, in: viewport,
+                                     message: "Follow brings the newest late row inside the viewport")
+        assertTranscriptIsAtBottom(viewport)
+
+        pressApp("capture-actions.menu")
+        pressApp("capture-actions.participants")
+        let editor = appElement("scarecrow.annotation-pane.editor")
+        waitFor(editor, exists: true)
+        let firstName = appElement("scarecrow.participants.name.1")
+        waitFor(firstName, exists: true)
+        XCTAssertTrue(firstName.isHittable, "Capture actions opens the canonical Participants editor")
+        attach("capture-follow.participants-editor")
+
+        pressApp("scarecrow.annotation-pane.close")
+        waitFor(editor, exists: false)
+        let idleRequestID = try writeFixtureControl(
+            scenario: "capture-follow", operation: "enter-idle")
+        waitForAudit {
+            let proof = $0["capture_follow"] as? [String: Any]
+            return proof?["idle_request_id"] as? String == idleRequestID
+                && proof?["idle_entered"] as? Bool == true
+        }
+        pressApp("capture-actions.menu")
+        pressApp("capture-actions.participants")
+        waitFor(editor, exists: true)
+        waitFor(firstName, exists: true)
+        XCTAssertTrue(firstName.isHittable, "Capture actions opens the idle Participants editor")
+        attach("capture-follow.participants-idle-editor")
+        try writeReceipt(completed: true)
+    }
+
     func testRootLegacyRecoverySuccess() throws {
         try launch(scenario: "recovery-success")
         try openLegacyRecording(recoverySuccessSession, recoveryCount: 2)

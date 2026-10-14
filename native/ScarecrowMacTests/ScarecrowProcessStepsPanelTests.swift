@@ -59,6 +59,96 @@ final class ScarecrowProcessStepsPanelTests: XCTestCase {
                        "The transcript region must not move when the step list appears")
     }
 
+    func testThePanelHidesWhenSummaryReviewIsDisplayed() async throws {
+        enableAccessibility()
+        let mounted = try mount()
+        await drain(mounted.host)
+
+        mounted.model.runtimeState = .processing
+        mounted.model.processingSteps = [
+            Self.step(.admission, .running),
+            Self.step(.compress, .pending),
+            Self.step(.diarize, .pending),
+            Self.step(.speakerReview, .pending),
+            Self.step(.generate, .done, elapsed: 12),
+            Self.step(.review, .waiting, elapsed: 15),
+            Self.step(.publish, .pending),
+        ]
+        mounted.model.pendingDecision = .init(
+            id: "synthetic-summary-review", kind: "summary", prompt: "Review the synthetic summary",
+            options: ["accept", "edit"], summary: "## Synthetic summary", tasks: [])
+        await drain(mounted.host)
+
+        var identifiers = accessibilityElements(mounted.host).compactMap {
+            axValue($0, "accessibilityIdentifier") as? String
+        }
+        XCTAssertTrue(identifiers.contains("scarecrow.summary-review"),
+                      "The interactive summary review must be rendered")
+        XCTAssertTrue(identifiers.contains("scarecrow.review.accept"),
+                      "The review action remains reachable")
+        XCTAssertFalse(identifiers.contains("scarecrow.processing.panel"),
+                       "The floating panel must not cover an interactive review")
+        XCTAssertEqual(mounted.model.processingSteps.count, 7,
+                       "Hiding the panel preserves the actual step outcomes")
+
+        mounted.model.pendingDecision = nil
+        mounted.model.reviewTimedOut = true
+        mounted.model.reviewTimedOutSummary = "## Synthetic summary"
+        mounted.model.processingSteps = [Self.step(.generate, .failed, elapsed: 12, error: "RuntimeError")]
+        await drain(mounted.host)
+
+        identifiers = accessibilityElements(mounted.host).compactMap {
+            axValue($0, "accessibilityIdentifier") as? String
+        }
+        XCTAssertFalse(identifiers.contains("scarecrow.processing.panel"),
+                       "A timed-out review replaces the overlay while processing")
+
+        mounted.model.runtimeState = .stopped
+        await drain(mounted.host)
+        identifiers = accessibilityElements(mounted.host).compactMap {
+            axValue($0, "accessibilityIdentifier") as? String
+        }
+        XCTAssertTrue(identifiers.contains("scarecrow.processing.panel"),
+                      "A failed terminal step remains visible after review timeout")
+    }
+
+    func testNewProcessingRunClearsPriorReviewTimeoutWithoutRecordingTransition() async throws {
+        enableAccessibility()
+        let mounted = try mount()
+        await drain(mounted.host)
+
+        mounted.model.applyRuntimeState(.processing)
+        mounted.model.processingSteps = [Self.step(.diarize, .running, elapsed: 4)]
+        await drain(mounted.host)
+        let firstRun = await element(["scarecrow.processing.panel"], in: mounted.host)
+        XCTAssertNotNil(firstRun, "The first processing run shows its panel")
+
+        mounted.model.reviewTimedOut = true
+        mounted.model.reviewTimedOutSummary = "## Synthetic timed-out summary"
+        mounted.model.applyRuntimeState(.processing)
+        XCTAssertTrue(mounted.model.reviewTimedOut,
+                      "A repeated processing state keeps this run's timeout")
+        XCTAssertEqual(mounted.model.reviewTimedOutSummary, "## Synthetic timed-out summary")
+
+        mounted.model.applyRuntimeState(.stopped)
+        await drain(mounted.host)
+        XCTAssertTrue(mounted.model.reviewTimedOut,
+                      "The expired review remains available after its run ends")
+        XCTAssertEqual(mounted.model.reviewTimedOutSummary, "## Synthetic timed-out summary")
+        let reviewSurface = await element(["scarecrow.processing.panel"], in: mounted.host)
+        XCTAssertNil(reviewSurface, "The timed-out review keeps its full reading surface")
+
+        // Recovery/reprocessing may enter Processing directly, without a new Recording state.
+        mounted.model.applyRuntimeState(.processing)
+        mounted.model.processingSteps = [Self.step(.compress, .running, elapsed: 1)]
+        await drain(mounted.host)
+
+        XCTAssertFalse(mounted.model.reviewTimedOut)
+        XCTAssertNil(mounted.model.reviewTimedOutSummary)
+        let nextRun = await element(["scarecrow.processing.panel"], in: mounted.host)
+        XCTAssertNotNil(nextRun, "A fresh processing run shows its panel after the old timeout")
+    }
+
     func testAFinishedRunLeavesNoPanelWhenEveryStepSucceeded() async throws {
         enableAccessibility()
         let mounted = try mount()

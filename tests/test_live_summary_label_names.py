@@ -1,14 +1,17 @@
 """Synthetic regressions for repeated speaker names in live summary items."""
 
 import json
+import threading
+from pathlib import Path
 
+from scarecrow.live_summary_activity import LiveSummaryActivityMixin
 from scarecrow.live_summary_annotations import LiveSummaryAnnotationMixin
 from scarecrow.live_summary_context import (
     context_rebase_prompt,
     strip_leading_speaker_prefix,
 )
 from scarecrow.live_summary_requests import parse_output
-from scarecrow.live_summary_sections import _replace_placeholders
+from scarecrow.live_summary_sections import _replace_placeholders, _substitute_names
 
 AVERY = {"a": "Avery"}
 
@@ -147,9 +150,11 @@ def test_a_name_that_only_prefixes_a_longer_word_is_left_alone():
     assert "Averyville" in _render(text, AVERY)
 
 
-def test_the_name_match_is_case_insensitive():
+def test_mixed_case_name_is_not_removed_as_a_duplicate():
     item = "[S:a] aVeRy notes that the budget slipped."
-    assert _canonicalize(item, AVERY) == "[S:a] notes that the budget slipped."
+    canonical = _canonicalize(item, AVERY)
+    assert canonical == "[S:a]: aVeRy notes that the budget slipped."
+    assert _render(canonical, AVERY) == "Avery: aVeRy notes that the budget slipped."
 
 
 def test_multiple_leading_markers_do_not_trigger_the_name_rule():
@@ -173,3 +178,125 @@ def test_stripped_form_accepts_marker_then_single_space():
     body, ids = strip_leading_speaker_prefix("[S:a] notes the budget.")
     assert ids == ["a"]
     assert body == "notes the budget."
+
+
+def test_duplicate_leading_ids_are_removed_instead_of_becoming_body_names():
+    assert (
+        _canonicalize("[S:a] [S:a] Avery opens class.", AVERY) == "[S:a] opens class."
+    )
+    assert (
+        _canonicalize("[S:a], [S:a]: Avery opens class.", AVERY) == "[S:a] opens class."
+    )
+
+
+def test_publish_normalizes_overview_and_emits_safe_item_attribution(tmp_path: Path):
+    class Publisher(LiveSummaryActivityMixin):
+        def __init__(self):
+            self._lock = threading.RLock()
+            self._session_dir = tmp_path
+            self._clock = lambda: 10.0
+            self._emit_callback = lambda _payload: None
+            self._warnings = set()
+            self._summary_gaps = []
+            self._overlays = {}
+            self._activity = None
+            self._revision = 0
+            self._content_updated_at = 0.0
+            self._display_source = None
+            self._stored_state = {}
+            self._status = "idle"
+            self._last_refresh = 0.0
+
+        @staticmethod
+        def _name_index():
+            return {"a": "Avery", "b": "Blake"}, lambda identity: identity
+
+    sections = {
+        "overview": "[S:a]: Avery opens class.",
+        "key_points": [
+            {"id": "item-1", "text": "[S:a]: Avery opens class.", "t": 1.0},
+            {
+                "id": "item-2",
+                "text": "[S:a], [S:b]: Avery spoke with Blake.",
+                "t": 2.0,
+            },
+            {
+                "id": "item-3",
+                "text": "[S:a]: Avery's class meets Friday.",
+                "t": 3.0,
+            },
+            {
+                "id": "item-4",
+                "text": "[S:a]'s class begins Monday.",
+                "t": 4.0,
+            },
+            {"id": "item-5", "text": "[S:missing] Unmapped item.", "t": 5.0},
+        ],
+        "decisions": [],
+        "action_items": [],
+        "open_questions": [],
+    }
+    publisher = Publisher()
+    publisher._publish(sections, sections, "running")
+
+    published = json.loads((tmp_path / "live_summary.json").read_text())
+    display = published["sections"]
+    assert display["overview"] == "Avery opens class."
+    single, joint, possessive, canonical_possessive, unmapped = display["key_points"]
+    assert single["text"] == "Avery opens class."
+    assert single["attribution"] == {
+        "speaker_ids": ["a"],
+        "label": "Avery",
+        "body": "opens class.",
+    }
+    assert joint["text"] == "Avery, Blake: Avery spoke with Blake."
+    assert joint["attribution"] == {
+        "speaker_ids": ["a", "b"],
+        "label": "Avery, Blake",
+        "body": "Avery spoke with Blake.",
+    }
+    assert possessive["text"] == "Avery's class meets Friday."
+    assert "attribution" not in possessive
+    assert canonical_possessive["text"] == "Avery's class begins Monday."
+    assert "attribution" not in canonical_possessive
+    assert unmapped["text"] == "[S:missing] Unmapped item."
+    assert "attribution" not in unmapped
+    assert published["stored_state"]["key_points"][0]["text"] == (
+        "[S:a]: Avery opens class."
+    )
+
+
+def test_lowercase_common_words_matching_speaker_names_remain_attributed_bodies():
+    names = {"w": "Will", "m": "May", "r": "Mark"}
+    cases = [
+        ("w", "will not attend the review."),
+        ("m", "may need to reschedule."),
+        ("r", "mark the exam dates."),
+    ]
+    for identity, body in cases:
+        canonical = _canonicalize(f"[S:{identity}] {body}", names)
+        assert canonical == f"[S:{identity}]: {body}"
+        rendered = _substitute_names(
+            {"key_points": [{"text": canonical}]},
+            names,
+            lambda speaker_id: speaker_id,
+            include_attribution=True,
+        )
+        [item] = rendered["key_points"]
+        assert item["text"] == f"{names[identity]}: {body}"
+        assert item["attribution"] == {
+            "speaker_ids": [identity],
+            "label": names[identity],
+            "body": body,
+        }
+
+
+def test_substitute_names_keeps_legacy_default_without_attribution_metadata():
+    result = _substitute_names(
+        {"key_points": [{"text": "[S:a] Avery opens class."}]},
+        AVERY,
+        lambda identity: identity,
+    )
+    [item] = result["key_points"]
+    assert item["text"] == "Avery opens class."
+    assert "attribution" not in item

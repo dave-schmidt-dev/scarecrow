@@ -1,9 +1,9 @@
 """Closed-set speaker roster for the live speaker journal.
 
 A ``roster`` op declares the meeting's participants (0 to 12 members). While the
-latest non-undone roster op has members, the fold is closed: every transcript
-entry resolves to a member or an unmatched placeholder voice and ``speakers``
-lists the members followed by visible placeholders.
+latest non-undone roster op has members, covered sources fold closed to a member
+or unmatched placeholder. Only validated saved-preference Mic detections with no
+Mic/Any home stay open; ``speakers`` also lists visible named open speakers.
 An empty roster, or one undone, returns the journal to open-set behavior.
 
 Journaled shapes (``op``, ``op_id`` and ``ts`` as for every journal op):
@@ -36,7 +36,9 @@ leave a stale displacement behind.
 Provenance: only a line-only human ``assign`` and the ``entry_id`` of the
 latest human ``bind`` of its own cluster are human. Every other entry, even one
 relabeled by a human bind, stays automatic. ``fold`` exposes the human set as
-``LiveSpeakerState.human_entries``.
+``LiveSpeakerState.human_entries``. Only a validated ``open_source`` Mic
+detection from a saved-preference recording stays open under a SYS-only roster;
+covered Mic/Any sources and human picks still resolve closed.
 """
 
 from __future__ import annotations
@@ -353,6 +355,27 @@ def human_bind_seed_entries(
     )
 
 
+def is_open_source_detection(
+    op: Mapping[str, object],
+    members: Sequence[Mapping[str, str]],
+    entry_sources: Mapping[str, str],
+) -> bool:
+    """Whether a flagged detection belongs to uncovered Mic under a roster."""
+    entry_id = str(op.get("entry_id", ""))
+    source = entry_sources.get(entry_id)
+    parent = split_parent(entry_id)
+    if source is None and parent is not None:
+        source = entry_sources.get(parent)
+    return (
+        op.get("op") == "detect"
+        and op.get("open_source") is True
+        and not isinstance(op.get("cluster"), str)
+        and source == "mic"
+        and bool(members)
+        and not any(member["home"] in ("mic", "any") for member in members)
+    )
+
+
 def fold_roster(
     members: Sequence[Mapping[str, str]],
     active: Sequence[Mapping[str, object]],
@@ -370,8 +393,10 @@ def fold_roster(
     """
     by_name = {member["name"].casefold(): member["id"] for member in members}
     member_for = member_resolver(active, members, canon)
+    entry_source = dict(entry_list)
 
     detected: dict[str, str] = {}
+    open_detected_entries: set[str] = set()
     placeholder_detected: dict[str, str] = {}
     placeholder_order: dict[str, int] = {}
     cluster_of: dict[str, str] = {}
@@ -379,6 +404,7 @@ def fold_roster(
     for op in active:
         kind, entry_id = op.get("op"), str(op.get("entry_id", ""))
         if kind == "detect":
+            open_detected_entries.discard(entry_id)
             raw_speaker = op.get("speaker_id", "")
             if is_placeholder_id(raw_speaker):
                 placeholder_order.setdefault(
@@ -392,6 +418,10 @@ def fold_roster(
                     detected[entry_id] = member
                 else:
                     detected.pop(entry_id, None)
+                    if isinstance(raw_speaker, str) and is_open_source_detection(
+                        op, members, entry_source
+                    ):
+                        open_detected_entries.add(entry_id)
                 placeholder_detected.pop(entry_id, None)
             if isinstance(op.get("cluster"), str):
                 cluster_of[entry_id] = str(op["cluster"])
@@ -420,6 +450,11 @@ def fold_roster(
             member = (
                 placeholder_detected.get(entry_id)
                 or detected.get(entry_id)
+                or (
+                    old_assignments.get(entry_id)
+                    if entry_id in open_detected_entries
+                    else None
+                )
                 or by_name.get(name.casefold())
             )
         member = member or previous.get(source) or prior.get(source, prior["sys"])
@@ -455,4 +490,41 @@ def fold_roster(
                 "roster": False,
                 "placeholder": True,
             }
+    open_speakers = dict.fromkeys(
+        assignments[entry_id]
+        for entry_id, _ in entry_list
+        if entry_id in open_detected_entries
+        and entry_id in assignments
+        and entry_id not in hidden
+    )
+    human_labels = {
+        canon(str(op.get("speaker_id", ""))) for op in active if op.get("op") == "label"
+    }
+    provisional_ids = {
+        canon(str(op.get("speaker_id", "")))
+        for op in active
+        if op.get("op") == "detect" and op.get("provisional") is True
+    }
+    for speaker_id in open_speakers:
+        if (
+            speaker_id in speakers
+            or is_placeholder_id(speaker_id)
+            or speaker_id.startswith("ls:unknown:")
+        ):
+            continue
+        name = old_names.get(speaker_id)
+        if not name and speaker_id.startswith("ls:") and speaker_id[3:].isdigit():
+            name = f"Speaker {int(speaker_id[3:])}"
+        if not name:
+            continue
+        speakers[speaker_id] = {
+            "name": name,
+            "human": speaker_id in human_labels,
+            "color_index": len(speakers),
+            "default": speaker_id not in old_names,
+            "provisional": (
+                speaker_id in provisional_ids and speaker_id not in human_labels
+            ),
+            "roster": False,
+        }
     return RosterFold(assignments, speakers, roster, prior, frozenset(human))

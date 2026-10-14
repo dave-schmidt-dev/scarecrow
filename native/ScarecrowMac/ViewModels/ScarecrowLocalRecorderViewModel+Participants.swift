@@ -36,10 +36,12 @@ extension ScarecrowLocalRecorderViewModel {
     public static let participantsRosterUnavailableCopy =
         "Participants were saved, but speaker labels could not switch to this list. Try saving again."
 
-    /// Holds Participants typed before Record. An empty value clears the staged list.
+    /// Holds Participants typed before Record. An empty value clears the staged list but remains
+    /// an explicit choice for this fresh start, so saved Mic preferences stay suppressed.
     public func stageParticipants(_ text: String) {
         guard canStageParticipants else { return }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        participantsWereExplicitlyStaged = true
         stagedParticipants = value.isEmpty ? nil : value
         participantsFlushFailed = false
     }
@@ -48,13 +50,15 @@ extension ScarecrowLocalRecorderViewModel {
     /// editor stops prefilling that list, and a send still waiting cannot replace the newer note.
     func participantsNoteConfirmed() {
         stagedParticipants = nil
+        participantsWereExplicitlyStaged = false
     }
 
     /// Sends the staged Participants once, as soon as the recorder is recording and has finished
     /// starting. A busy recorder gets one resend; any other failure keeps the text staged so the
     /// owner can Save it again from the pane, and nothing is retried on its own.
     func flushStagedParticipants() {
-        guard let staged = stagedParticipants, !participantsFlushInFlight, !participantsFlushFailed,
+        guard let staged = stagedParticipants,
+              !participantsFlushInFlight, !participantsFlushFailed,
               canAnnotate, !startLifecycleLeaseActive else { return }
         participantsFlushInFlight = true
         let started = createAnnotation(
@@ -62,7 +66,10 @@ extension ScarecrowLocalRecorderViewModel {
             onSuccess: { [weak self] _ in
                 guard let self else { return }
                 participantsFlushInFlight = false
-                if stagedParticipants == staged { stagedParticipants = nil }
+                if stagedParticipants == staged {
+                    stagedParticipants = nil
+                    participantsWereExplicitlyStaged = false
+                }
             },
             onFailure: { [weak self] in
                 self?.participantsFlushInFlight = false

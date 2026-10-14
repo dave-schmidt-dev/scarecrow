@@ -128,6 +128,7 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
             NSNumber(value: XCUIElement.ElementType.dialog.rawValue),
             "Scarecrow Root Fixture \(nonce)")).firstMatch
     }
+    func ownedFixtureWindow() -> XCUIElement { window }
     private var path: XCUIElement { window.textFields["models.gguf.path"] }
     private let explanation = "Refresh checks readiness without loading or downloading models. Saved GGUF references do not activate models or change work already in progress."
 
@@ -177,6 +178,8 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         self.directory = directory
         // Launch by validated URL, never by the production/shared bundle identity.
         let application = XCUIApplication(url: url); app = application
+        application.launchArguments = ["-ApplePersistenceIgnoreState", "YES",
+                                       "-NSQuitAlwaysKeepsWindows", "NO"]
         application.launchEnvironment = ["SCARECROW_UI_NONCE": nonce,
             "SCARECROW_UI_CASE_DIR": directory.path,
             "SCARECROW_UI_RUN_ID": runID, "SCARECROW_UI_RUNNER_TMP": temporary.path]
@@ -213,7 +216,8 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         print("SCARECROW_XCUI_NAVIGATION_REACHABILITY_QUALIFIED", nonce)
     }
     func writeReceipt(completed: Bool) throws {
-        let cases = ["testRootHelpFocusRecovery", "testRootLegacyRecoverySuccess"]
+        let cases = ["testRootHelpFocusRecovery", "testRootLegacyRecoverySuccess",
+                     "testRootCaptureFollowAndParticipants"]
         let method = try XCTUnwrap(cases.first { name.contains($0) })
         var body = (try? JSONSerialization.jsonObject(with: Data(contentsOf: try XCTUnwrap(receiptFile))) as? [String: Any]) ?? [:]
         body.merge( ["nonce": nonce, "directory": try XCTUnwrap(directory).path,
@@ -328,7 +332,31 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         XCTAssertEqual(path.value as? String, draft, "Deleting the focus probe changed the original draft")
     }
     func testRootHelpFocusRecovery() throws {
-        try launch(); require(path, "Models path"); enter("/synthetic/help-draft.gguf")
+        try launch()
+        pressApp("scarecrow.nav.settings")
+        let settingsScroll = window.scrollViews.firstMatch
+        require(settingsScroll, "Settings outer scroll view")
+        func logSettingsScrollState(_ phase: String) {
+            print("ROOT_HELP_SETTINGS_SCROLL_STATE", phase,
+                  "settings.exists=\(settingsScroll.exists)",
+                  "settings.hittable=\(settingsScroll.isHittable)",
+                  "settings.frame=\(settingsScroll.frame)",
+                  "path.exists=\(path.exists)",
+                  "path.hittable=\(path.isHittable)",
+                  "path.frame=\(path.frame)")
+        }
+        logSettingsScrollState("after-settings-navigation")
+        attach("help.settings.after-navigation")
+        for scroll in 0..<6 {
+            if path.exists && path.isHittable { break }
+            let deltaY: CGFloat = path.frame.midY > settingsScroll.frame.midY ? -180 : 180
+            logSettingsScrollState("before-scroll-\(scroll + 1)")
+            print("ROOT_HELP_SETTINGS_SCROLL_DIRECTION", scroll + 1, "deltaY=\(deltaY)")
+            settingsScroll.scroll(byDeltaX: 0, deltaY: deltaY)
+            logSettingsScrollState("after-scroll-\(scroll + 1)")
+            attach("help.settings.after-scroll-\(scroll + 1)")
+        }
+        require(path, "Models path"); enter("/synthetic/help-draft.gguf")
         // ScarecrowModelsRootRenderTests covers exact 720/1040 layout headlessly; this GUI journey does not drag-resize.
         path.click(); assertPathKeyboardFocus()
         let help = window.buttons["Models help"]; require(help, "Models help"); help.click()

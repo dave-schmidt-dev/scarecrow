@@ -13,8 +13,13 @@ def participants_editor_source() -> str:
 def annotation_section(source: str) -> str:
     """Return annotation pane behavior and durable annotation model."""
     start = source.index("public enum ScarecrowMacAnnotationCategory")
-    end = source.index("    private func formatElapsed")
+    end = source.index("    private func formatElapsed", start)
     return source[start:end]
+
+
+def compact_swift(source: str) -> str:
+    """Ignore source whitespace when checking a Swift expression's structure."""
+    return "".join(source.split())
 
 
 def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
@@ -61,7 +66,7 @@ def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
     # Three routes, each ending the edit only once the save is accepted: staged before
     # Record (no session to write to), an update, or a create. The pane closes in one
     # place, reached from each route.
-    stage = save[save.index("case .stage:") : save.index("case .update(let target):")]
+    stage = save[save.index("case .stage:") : save.index("case let .update(target):")]
     assert "model.stageParticipants(text)" in stage
     assert "endAnnotationEdit()" in stage
     assert (
@@ -161,7 +166,9 @@ def test_participants_warnings_show_wherever_participants_are_edited() -> None:
         '"Participants were saved, but speaker labels could not switch to this list. '
         'Try saving again."' in source
     )
-    assert "if category == .speakers { participantsWarningLabels }" in annotation
+    assert "ifcategory==.speakers{participantsWarningLabels}" in compact_swift(
+        annotation
+    )
     assert "participantsWarningLabels\n" in transcript
     for identifier in (
         "scarecrow.participants.overLimit",
@@ -223,9 +230,52 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
             "    var audioControlStrip"
         )
     ]
+    annotation_strip = utility[utility.index("    var captureAnnotationStrip") :]
 
-    assert "ForEach(ScarecrowMacAnnotationCategory.allCases)" in utility
+    presenter = ".popover(isPresented: annotationPopoverBinding, arrowEdge: .bottom)"
+    capture_control_start = source.index("    private var captureControlRow: some View")
+    capture_control_end = source.index(
+        "    private var recordingRail", capture_control_start
+    )
+    capture_control = source[capture_control_start:capture_control_end]
+    assert source.count(presenter) == 1
+    assert capture_control.count(presenter) == 1
+    assert (
+        "        }\n        .popover(isPresented: annotationPopoverBinding"
+        in capture_control
+    )
+    assert capture_control.count("captureAnnotationStrip") == 2
+    assert "captureUtilityStrip" in capture_control
+    assert presenter not in utility
+    assert ".popover(" not in annotation_strip
+
+    assert (
+        "ForEach(ScarecrowMacAnnotationCategory.allCases.filter { $0 != .speakers })"
+        in utility
+    )
     assert "openAnnotationPane(category)" in utility
+    actions_menu_start = utility.index("            Menu {")
+    actions_menu_end = utility.index(
+        "\n        }\n        .fixedSize(horizontal: true, vertical: false)",
+        actions_menu_start,
+    )
+    actions_menu = utility[actions_menu_start:actions_menu_end]
+    assert 'Label("Participants", systemImage:' in actions_menu
+    assert "openAnnotationPane(.speakers)" in actions_menu
+    assert 'accessibilityIdentifier("capture-actions.participants")' in actions_menu
+    assert 'accessibilityLabel("Capture actions")' in actions_menu
+    assert 'accessibilityIdentifier("capture-actions.menu")' in actions_menu
+    assert ".disabled(model.isAnnotationMutationInFlight)" in actions_menu
+    assert 'accessibilityIdentifier("annotation-\\(category.rawValue)")' in utility
+    assert '"annotation-speakers"' not in utility
+    floor_start = source.index("static let captureAnnotationButtonMinimumWidth")
+    floor_end = source.index("static let liveSummaryRailWidth", floor_start)
+    capture_floor = source[floor_start:floor_end]
+    assert "Capture's 352pt transcript reading floor" in capture_floor
+    assert "captureAnnotationMenuMinimumWidth" not in capture_floor
+    assert "CGFloat(ScarecrowMacAnnotationCategory.allCases.count)" in capture_floor
+    assert "captureAnnotationButtonMinimumWidth" in capture_floor
+    assert "ScarecrowMacAnnotationCategory.allCases.count - 1" in capture_floor
     for case in (".context", ".task", ".speakers", ".notes", ".name"):
         assert f"case {case}:" in annotation
     assert (
@@ -238,7 +288,7 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
         'Button("Use recalled names") { '
         "participantRows = .init(note: model.speakerHints) }" in annotation
     )
-    assert "draft: participantRows.note)" in annotation
+    assert "draft:participantRows.note" in compact_swift(annotation)
     assert "ScarecrowParticipantRows(note: model.speakerHints).summary" in annotation
     assert ".scarecrowFont(ScarecrowFont.body)" in annotation
     pane_start = source.index("    func annotationEditor")
@@ -304,9 +354,64 @@ def test_annotation_pane_stays_closed_without_an_active_session() -> None:
     recall_start = annotation.index('Button("Recall") { model.recallSpeakers() }')
     assert busy_disabled in annotation[recall_start : recall_start + 300]
     assert "|| model.isAnnotationMutationInFlight" in annotation
-    # Only Task and Context flag a moment, so `editable` equals `canAnnotate` here.
-    assert "if editable && category.flagsMomentWhenEmpty && isNew" in annotation
-    assert "let editable = canEditAnnotation(category)" in annotation
+    detail_start = annotation.index("private func annotationDetail")
+    detail_end = annotation.index("func canEditAnnotation", detail_start)
+    detail = annotation[detail_start:detail_end]
+    context_picker = detail.index("if category == .context {")
+    editable_gate = detail.index("if editable {")
+    editable_content = detail[editable_gate:]
+    assert context_picker < editable_gate
+    assert "if category.flagsMomentWhenEmpty, isNew {" in editable_content
+    assert "let editable = canEditAnnotation(category)" in detail
+    assert "ScarecrowAnnotationTextEditor(" in editable_content
+    assert 'Button("Delete", role: .destructive)' in editable_content
+    assert (
+        "Button(isNew && category.flagsMomentWhenEmpty && isEmpty ? "
+        '"Flag This Moment" : "Save")' in editable_content
+    )
+
+    # Context may open while idle for next-session type staging, but its note editor and
+    # every annotation mutation stay inside the live-session editable branch.
+    assert (
+        "(category == .context && model.canStageMeetingType) || "
+        "canEditAnnotation(category)" in annotation
+    )
+    context_picker_body = annotation[
+        annotation.index("private var contextMeetingTypeSection") : annotation.index(
+            "private func endAnnotationEdit"
+        )
+    ]
+    assert "let canStage = model.canStageMeetingType" in context_picker_body
+    assert "enabled: canStage" in context_picker_body
+    assert "model.stageMeetingType(type)" in context_picker_body
+    assert "model.createAnnotation" not in context_picker_body
+    assert "model.updateAnnotation" not in context_picker_body
+    open_start = annotation.index("func openAnnotationPane(")
+    open_end = annotation.index("private func beginNewAnnotation", open_start)
+    open_pane = annotation[open_start:open_end]
+    assert "beginNewAnnotation(category)" in open_pane
+    begin_new = annotation[
+        open_end : annotation.index("func selectAnnotation(", open_end)
+    ]
+    assert "selectedAnnotationID = nil" in begin_new
+    save_start = annotation.index("func saveAnnotation(")
+    save_end = annotation.index("private var contextMeetingTypeSection", save_start)
+    save = annotation[save_start:save_end]
+    guard = "guard canEditAnnotation(category) else { return }"
+    assert save.index(guard) < save.index("model.updateAnnotation(")
+    assert save.index(guard) < save.index("model.createAnnotation(")
+    assert (
+        "if category == .speakers {"
+        in annotation[annotation.index("func annotationSaveRoute(") : save_start]
+    )
+    controls = (
+        MAC_DIR / "ViewModels/ScarecrowLocalRecorderViewModel+Controls.swift"
+    ).read_text()
+    assert (
+        "public var canStageMeetingType: Bool {\n        "
+        "canStageParticipants && !isStarting" in controls
+    )
+    assert "guard canStageMeetingType else { return }" in controls
 
 
 def test_annotation_model_uses_durable_ids_and_append_only_mutations() -> None:

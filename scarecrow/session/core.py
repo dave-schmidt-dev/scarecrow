@@ -12,6 +12,9 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from scarecrow.meeting_types import normalize_meeting_type
+from scarecrow.mic_speaker_defaults import normalize_mic_speaker_defaults
+
 from . import audio_layout
 from .active_marker import (
     SessionMarkerMixin,
@@ -35,7 +38,15 @@ class Session(SessionMarkerMixin, RenameMixin, AudioCompressionMixin):
         *,
         cfg: Config | None = None,
         name: str | None = None,
+        meeting_type: str | None = None,
+        mic_speaker_defaults: list[str] | None = None,
     ) -> None:
+        normalized_meeting_type = normalize_meeting_type(meeting_type, strict=True)
+        normalized_mic_defaults = (
+            normalize_mic_speaker_defaults(mic_speaker_defaults)
+            if mic_speaker_defaults is not None
+            else []
+        )
         if base_dir is None:
             if cfg is not None:
                 base_dir = cfg.DEFAULT_RECORDINGS_DIR
@@ -99,14 +110,17 @@ class Session(SessionMarkerMixin, RenameMixin, AudioCompressionMixin):
         self._event_observer = None
         self._pending_name: str | None = None
         self._pending_slug: str | None = None
-        self.append_event(
-            {
-                "type": "session_start",
-                "schema_version": 1,
-                "timestamp": now.isoformat(timespec="seconds"),
-                "session_dir": str(self._session_dir),
-            }
-        )
+        start_event = {
+            "type": "session_start",
+            "schema_version": 1,
+            "timestamp": now.isoformat(timespec="seconds"),
+            "session_dir": str(self._session_dir),
+        }
+        if normalized_meeting_type != "general":
+            start_event["meeting_type"] = normalized_meeting_type
+        if normalized_mic_defaults:
+            start_event["mic_speaker_defaults"] = normalized_mic_defaults
+        self.append_event(start_event)
         with contextlib.suppress(OSError):
             marker = {
                 "pid": os.getpid(),

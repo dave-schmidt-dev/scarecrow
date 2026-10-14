@@ -224,17 +224,21 @@ def test_ordinary_appends_reuse_active_context_and_names_without_replay(tmp_path
     assert scheduler._run_pass_a(
         generation, scheduler._stored_state, scheduler._pending_lines
     )
+    assert scheduler._last_pass_a_name_map == {"ls:mic": "AP", "ls:sys": "Matt"}
     scheduler._pending_lines = [scheduler._all_lines[2]]
     assert scheduler._run_pass_a(
         generation, scheduler._stored_state, scheduler._pending_lines
     )
+    assert scheduler._last_pass_a_name_map == {"ls:mic": "AP", "ls:sys": "Matt"}
 
     prompts = pass_a_prompts(child)
     assert len(prompts) == 2
     assert "Interview between AP and Matt Dinniman." in prompts[0]
     assert "Interview between AP and Matt Dinniman." in prompts[1]
-    assert "'ls:mic': 'AP'" in prompts[0] and "'ls:sys': 'Matt'" in prompts[0]
-    assert "'ls:mic': 'AP'" in prompts[1] and "'ls:sys': 'Matt'" in prompts[1]
+    assert "'ls:sys': 'Matt'" in prompts[0]
+    assert "'ls:mic': 'AP'" not in prompts[0]
+    assert "'ls:mic': 'AP'" in prompts[1]
+    assert "'ls:sys': 'Matt'" not in prompts[1]
     assert "The guest mentions the event." in prompts[0]
     assert "The guest mentions the event." not in prompts[1]
     assert "The host asks a follow-up." in prompts[1]

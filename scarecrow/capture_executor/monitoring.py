@@ -10,6 +10,8 @@ from pathlib import Path
 
 from scarecrow.aec_capture import EchoCancelledCapture
 from scarecrow.capture_lifecycle import OperationKind
+from scarecrow.meeting_types import normalize_meeting_type
+from scarecrow.mic_speaker_defaults import normalize_mic_speaker_defaults
 
 from .primitives import log
 
@@ -327,6 +329,17 @@ class MonitoringMixin:
         return batch
 
     def _make_session(self, payload: Mapping[str, object]):
+        mic_speaker_defaults = (
+            normalize_mic_speaker_defaults(payload["mic_speaker_defaults"])
+            if "mic_speaker_defaults" in payload
+            else []
+        )
+        meeting_type = "general"
+        if "meeting_type" in payload:
+            value = payload["meeting_type"]
+            if not isinstance(value, str):
+                raise ValueError("meeting_type must be one of: general, class, work")
+            meeting_type = normalize_meeting_type(value, strict=True)
         cfg = self._default_cfg()
         name = payload.get("session_name", payload.get("name"))
         if name is not None and not isinstance(name, str):
@@ -334,11 +347,16 @@ class MonitoringMixin:
         base_dir = payload.get("recordings_dir")
         if base_dir is not None and not isinstance(base_dir, (str, Path)):
             raise ValueError("recordings_dir must be a path")
-        return self._session_factory(
-            base_dir=Path(base_dir) if base_dir is not None else None,
-            cfg=cfg,
-            name=name,
-        )
+        session_kwargs = {
+            "base_dir": Path(base_dir) if base_dir is not None else None,
+            "cfg": cfg,
+            "name": name,
+        }
+        if meeting_type != "general":
+            session_kwargs["meeting_type"] = meeting_type
+        if mic_speaker_defaults:
+            session_kwargs["mic_speaker_defaults"] = mic_speaker_defaults
+        return self._session_factory(**session_kwargs)
 
     def _make_recorder(self, session):
         cfg = self._default_cfg()

@@ -164,6 +164,9 @@ def context_rebase_prompt(job: Mapping, index: int) -> tuple[str | None, dict]:
     """Build one bounded overview-segment or stable-ID item rewrite request."""
     chunk = job["chunks"][index]
     system = context_rebase_system(chunk)
+    meeting_policy = str(job.get("meeting_policy", ""))
+    if meeting_policy:
+        system += "\n\nMeeting type summary priorities:\n" + meeting_policy
     target_state = {key: [] for key in _LIST_KEYS}
     overview_index = chunk.get("overview_index")
     if overview_index is not None:

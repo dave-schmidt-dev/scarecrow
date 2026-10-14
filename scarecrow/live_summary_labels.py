@@ -9,13 +9,13 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from scarecrow.live_summary_context import (
     strip_leading_speaker_prefix as _strip_leading_speaker_prefix,
 )
-from scarecrow.live_summary_sections import _PLACEHOLDER
+from scarecrow.live_summary_sections import _PLACEHOLDER, _replace_placeholders
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +58,118 @@ def _speaker_label_ids(label: str, speaker_names: Mapping[str, str]) -> list[str
     ]
 
 
+def _normalize_leading_speaker_markers(
+    text: str,
+) -> tuple[str, list[str], str, str] | None:
+    """Collapse repeated leading IDs while preserving the marker/body separator."""
+    candidate = text.lstrip()
+    cursor = 0
+    identities: list[str] = []
+    seen: set[str] = set()
+
+    while True:
+        marker = _PLACEHOLDER.match(candidate, cursor)
+        if marker is None:
+            return None
+        identity = marker.group(1)
+        if identity not in seen:
+            identities.append(identity)
+            seen.add(identity)
+        cursor = marker.end()
+
+        whitespace_start = cursor
+        while cursor < len(candidate) and candidate[cursor].isspace():
+            cursor += 1
+        if cursor < len(candidate) and candidate[cursor] == ",":
+            cursor += 1
+            while cursor < len(candidate) and candidate[cursor].isspace():
+                cursor += 1
+            if _PLACEHOLDER.match(candidate, cursor) is None:
+                return None
+            continue
+        if _PLACEHOLDER.match(candidate, cursor) is not None:
+            continue
+
+        if cursor < len(candidate) and candidate[cursor] == ":":
+            cursor += 1
+            while cursor < len(candidate) and candidate[cursor].isspace():
+                cursor += 1
+            separator = ": "
+        elif cursor > whitespace_start:
+            separator = " "
+        else:
+            separator = ""
+        body = candidate[cursor:]
+        prefix = ", ".join(f"[S:{speaker_id}]" for speaker_id in identities)
+        normalized = f"{prefix}{separator}{body}"
+        return normalized, identities, separator, body
+
+
+def _display_attributed_text(
+    text: str,
+    names: Mapping[str, str],
+    canonical: Callable[[str], str],
+    *,
+    include_attribution: bool,
+) -> tuple[str, dict[str, object] | None]:
+    """Render structured leading IDs and optionally expose safe item metadata."""
+    parsed = _normalize_leading_speaker_markers(text)
+    if parsed is None:
+        return _replace_placeholders(text, names, canonical), None
+
+    normalized, raw_ids, separator, body = parsed
+    raw_by_identity: dict[str, str] = {}
+    for raw_id in raw_ids:
+        raw_by_identity.setdefault(str(canonical(raw_id)), raw_id)
+    identities = list(raw_by_identity)
+    labels = [
+        str(names.get(identity) or names.get(raw_id) or "").strip()
+        for identity, raw_id in raw_by_identity.items()
+    ]
+    if (
+        not identities
+        or len(labels) != len(identities)
+        or any(
+            not label or label.casefold() in {"unknown", "unidentified"}
+            for label in labels
+        )
+    ):
+        return _replace_placeholders(normalized, names, canonical), None
+
+    label = ", ".join(labels)
+    if len(identities) == 1:
+        if not separator and re.match(r"['\u2019]s\b", body, re.IGNORECASE):
+            return f"{label}{body}", None
+        repeated = re.match(
+            r"^" + re.escape(label) + r"(?=\s|$|['\u2019]s\b|[,/&])(?P<tail>.*)$",
+            body,
+            re.DOTALL,
+        )
+        if repeated is not None:
+            remainder = repeated.group("tail").lstrip()
+            if not remainder:
+                return body.strip(), None
+            if re.match(
+                r"['\u2019]s\b|(?:and|or|nor|with|of|together|plus)\b|[,/&]",
+                remainder,
+                re.IGNORECASE,
+            ):
+                # Keep a possessive or compound subject intact; removing its
+                # leading name would leave a fragment or change who acted.
+                return body.strip(), None
+            body = remainder
+            if separator == ": ":
+                separator = " "
+
+    if not body.strip():
+        return _replace_placeholders(normalized, names, canonical), None
+    rendered = f"{label}{separator}{body}"
+    if not include_attribution:
+        return rendered, None
+    attribution = {"speaker_ids": identities, "label": label, "body": body}
+    return rendered, attribution
+
+
 def _tidy(text: str) -> str:
     """Collapse gaps left by removed markers and drop a dangling label colon."""
     text = re.sub(r"[ \t]{2,}", " ", text).strip()
@@ -90,7 +202,6 @@ def _strip_repeated_display_name(
     match = re.match(
         re.escape(name) + r"(?P<poss>['\u2019]s\b)?(?=\s|$)",
         body,
-        re.IGNORECASE,
     )
     if match is None:
         return None
@@ -130,6 +241,9 @@ def _canonicalize_pass_a_text(
     speaker_names = speaker_names or {}
     if any(identity not in speaker_ids for identity in _PLACEHOLDER.findall(text)):
         text = _strip_unmapped_markers(text, speaker_ids)
+    normalized_markers = _normalize_leading_speaker_markers(text)
+    if normalized_markers is not None:
+        text = normalized_markers[0]
     if _PLACEHOLDER.search(text):
         text = _name_later_markers(text, speaker_names)
     body, leading_ids = _strip_leading_speaker_prefix(text)

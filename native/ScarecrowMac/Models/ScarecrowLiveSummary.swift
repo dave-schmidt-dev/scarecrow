@@ -6,11 +6,15 @@ public struct ScarecrowLiveSummaryItem: Equatable, Sendable {
     public let id: String?
     /// Elapsed recording seconds; nil for items from a schema 1 sidecar.
     public let t: Double?
+    /// Explicit structured speaker attribution; nil for legacy or invalid metadata.
+    public let attribution: ScarecrowLiveSummaryAttribution?
 
-    public init(_ text: String, t: Double? = nil, id: String? = nil) {
+    public init(_ text: String, t: Double? = nil, id: String? = nil,
+                attribution: ScarecrowLiveSummaryAttribution? = nil) {
         self.id = id
         self.text = text
         self.t = t
+        self.attribution = attribution
     }
 }
 
@@ -177,7 +181,9 @@ public struct ScarecrowLiveSummary: Equatable, Sendable {
             let isBool = number.map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? true
             let t = isBool ? nil : number?.doubleValue
             return ScarecrowLiveSummaryItem(text, t: t.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil },
-                                           id: object["id"] as? String)
+                                           id: object["id"] as? String,
+                                           attribution: ScarecrowLiveSummaryAttribution.decode(
+                                               object["attribution"], fullText: text))
         } ?? []
     }
 

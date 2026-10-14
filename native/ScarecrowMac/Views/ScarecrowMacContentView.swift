@@ -290,13 +290,8 @@ public struct ScarecrowMacContentView: View {
             if (previous == nil) != (notice == nil) { recordings.refresh() }
         }
         .onChange(of: model.pipelineFinishedRevision) { _, _ in
-            // Land on the finished recording's Summary once the refreshed catalog lists it.
-            if let address = model.finishedRecordingAddress {
-                recordings.requestOpen(address: address, tab: "Summary", reviewTimedOut: model.reviewTimedOut)
-            } else {
-                recordings.cancelOpenRequest()
-                recordings.refresh()
-            }
+            // Refresh the catalog without moving the owner's current destination.
+            recordings.refresh()
         }
         .onChange(of: recordings.openRequest) { _, request in
             if request != nil { selection = .recordings }

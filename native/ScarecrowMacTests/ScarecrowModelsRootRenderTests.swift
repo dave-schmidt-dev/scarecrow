@@ -18,6 +18,7 @@ private final class RootBridge: ScarecrowBridgeServing, ScarecrowComponentComman
     var calls: [String] = []
     var revision = 0
     var asset: [String: Any]?
+    var inspectedPaths: [String] = []
     var name = "Synthetic model"
     var architecture = "gemma4"
     var license: String?
@@ -43,7 +44,9 @@ private final class RootBridge: ScarecrowBridgeServing, ScarecrowComponentComman
         let generation = payload["generation"]!
         var body: [String: Any] = ["request_id": requestID, "generation": generation]
         if name == "component_inspect" {
-            body["asset"] = makeAsset(path: payload["path"] as! String)
+            let path = payload["path"] as! String
+            inspectedPaths.append(path)
+            body["asset"] = makeAsset(path: path)
             body["load_verified"] = false
         } else {
             if name == "component_select" {
@@ -120,16 +123,21 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         let host = NSHostingView(rootView: AnyView(root.defaultAppStorage(preferences)))
         host.frame = NSRect(x: 0, y: 0, width: width, height: 800)
         host.appearance = NSAppearance(named: .darkAqua)
-        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        let orderedWindow = ordered && orderedMode
+        let styleMask: NSWindow.StyleMask = orderedWindow ? [.titled, .closable] : [.borderless]
+        let window = NSWindow(contentRect: host.bounds, styleMask: styleMask, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false; window.contentView = host
         let f = Fixture(suiteName: suiteName, defaults: preferences, directory: directory,
                         bridge: wire, recorder: recorder, nearby: nearby, window: window, host: host)
         fixtures.append(f); host.layoutSubtreeIfNeeded()
         window.identifier = NSUserInterfaceItemIdentifier(suiteName)
-        if ordered && orderedMode {
+        if orderedWindow {
             // Main runs this opt-in only while holding the canonical UI lock.
-            window.orderFront(nil); host.layoutSubtreeIfNeeded()
-            XCTAssertTrue(window.isVisible)
+            XCTAssertTrue(window.canBecomeKey)
+            ScarecrowHostingAccessibility.orderRootFixture(
+                window, title: "Scarecrow Synthetic Qualification — Models Root \(UUID().uuidString)"
+            )
+            host.layoutSubtreeIfNeeded()
             XCTAssertGreaterThan(window.windowNumber, 0)
             print("SCARECROW_ORDERED_ROOT_FIXTURES=1 OBSERVED; OWNED ORDERED ROOT WINDOW", suiteName, window.windowNumber)
         }
@@ -143,6 +151,9 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
             try? await Task.sleep(nanoseconds: 5_000_000)
         } while Date() < deadline
         host.layoutSubtreeIfNeeded()
+    }
+    private func waitForOrderedFixtureReadiness(_ f: Fixture) async -> Bool {
+        await ScarecrowHostingAccessibility.waitForOrderedRootFixtureReadiness(f.window)
     }
     private func settleAppKit(_ host: NSView) {
         host.layoutSubtreeIfNeeded()
@@ -262,10 +273,15 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
     }
     /// Polls the mounted tree until the path field is (or is no longer) present.
     private func settle(_ host: NSView, pathField present: Bool) async -> Bool {
+        if present {
+            return await ScarecrowHostingAccessibility.scrollUntilElement(
+                "models.gguf.path", in: host,
+                scrollViewIdentifier: "scarecrow.page.settings") != nil
+        }
         let deadline = Date().addingTimeInterval(10)
         repeat {
             settleAppKit(host)
-            if descendants(host).contains(where: { $0.accessibilityIdentifier() == "models.gguf.path" }) == present { return true }
+            if !descendants(host).contains(where: { $0.accessibilityIdentifier() == "models.gguf.path" }) { return true }
             try? await Task.sleep(nanoseconds: 20_000_000)
         } while Date() < deadline
         return false
@@ -325,7 +341,12 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         input.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: input))
     }
     func testRootRefreshResizePreservesDraftAndFocus() async throws {
-        let f = try fixture(); await drain(f.host); try export(f.host, "refresh.before")
+        enableAccessibility()
+        let f = try fixture(); await drain(f.host)
+        let models = await ScarecrowHostingAccessibility.scrollUntilElement(
+            "models.gguf.path", in: f.host, scrollViewIdentifier: "scarecrow.page.settings")
+        XCTAssertNotNil(models, "The Settings scroll view must materialize the Models card")
+        await drain(f.host); try export(f.host, "refresh.before")
         try enter("/synthetic/unsaved.gguf", f.host); await drain(f.host)
         let input = try field(f.host)
         XCTAssertTrue(f.window.makeFirstResponder(input))
@@ -350,7 +371,12 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         XCTAssertEqual(f.nearby.state, .notPaired)
     }
     func testRootRelaunchRestoresDraftRoleReference() async throws {
-        let first = try fixture(); await drain(first.host); try export(first.host, "relaunch.before")
+        enableAccessibility()
+        let first = try fixture(); await drain(first.host)
+        let firstModels = await ScarecrowHostingAccessibility.scrollUntilElement(
+            "models.gguf.path", in: first.host, scrollViewIdentifier: "scarecrow.page.settings")
+        XCTAssertNotNil(firstModels, "The first Settings scene must materialize the Models card")
+        await drain(first.host); try export(first.host, "relaunch.before")
         try enter("/synthetic/selected.gguf", first.host); await drain(first.host)
         XCTAssertTrue(try action("inspect", first.host).accessibilityPerformPress()); await drain(first.host)
         XCTAssertTrue(try action("save", first.host).accessibilityPerformPress()); await drain(first.host)
@@ -363,6 +389,10 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         let decoded = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
         let wire = RootBridge(); wire.asset = decoded["asset"] as? [String: Any]; wire.revision = decoded["revision"] as! Int
         let second = try fixture(bridge: wire, defaults: first.defaults, suite: first.suiteName)
+        await drain(second.host)
+        let secondModels = await ScarecrowHostingAccessibility.scrollUntilElement(
+            "models.gguf.path", in: second.host, scrollViewIdentifier: "scarecrow.page.settings")
+        XCTAssertNotNil(secondModels, "The relaunched Settings scene must materialize the Models card")
         await drain(second.host); try export(second.host, "relaunch.restored")
         XCTAssertEqual(try field(second.host).stringValue, "/synthetic/draft.gguf")
         XCTAssertEqual(wire.asset?["path"] as? String, "/synthetic/selected.gguf")
@@ -377,9 +407,20 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
     }
     func testMetadataExtremesExpandedRemainReachable() async throws {
         enableAccessibility()
-        let f = try fixture(); f.bridge.name = String(repeating: "N", count: 512)
+        let f = try fixture(ordered: true); f.bridge.name = String(repeating: "N", count: 512)
         f.bridge.architecture = String(repeating: "A", count: 512)
         f.bridge.license = String(repeating: "L", count: 512)
+        await drain(f.host)
+        if orderedMode {
+            let ready = await waitForOrderedFixtureReadiness(f)
+            XCTAssertTrue(ready, "The ordered Models fixture did not become active and key before timeout")
+            XCTAssertTrue(NSApp.isActive)
+            XCTAssertTrue(f.window.isVisible)
+            XCTAssertTrue(f.window.isKeyWindow)
+        }
+        let models = await ScarecrowHostingAccessibility.scrollUntilElement(
+            "models.gguf.path", in: f.host, scrollViewIdentifier: "scarecrow.page.settings")
+        XCTAssertNotNil(models, "The Settings scroll view must materialize the Models card")
         await drain(f.host); try enter("/" + String(repeating: "p", count: 4095), f.host); await drain(f.host)
         XCTAssertTrue(try action("inspect", f.host).accessibilityPerformPress()); await drain(f.host)
         XCTAssertEqual(try field(f.host).stringValue.utf8.count, 4096)
@@ -434,13 +475,82 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
                               "Expanded disclosure content \(frame) lies outside \(scrollID) document \(documentFrame)")
             }
         }
+        let settingsScroll = try XCTUnwrap(ScarecrowHostingAccessibility.mountedScrollView(
+            in: f.host, identifier: "scarecrow.page.settings"), "The mounted Settings scroll view is missing")
+        let settingsDocument = try XCTUnwrap(settingsScroll.documentView)
+        let currentPath = try field(f.host).stringValue
+        let hasSelectionSnapshot = f.bridge.calls.contains("component_settings")
+        let inspectedCurrentPath = f.bridge.inspectedPaths.last == currentPath
+        let hasSavedReference = f.bridge.asset != nil
+        XCTAssertTrue(hasSelectionSnapshot, "The fixture must receive the saved-reference snapshot")
+        XCTAssertTrue(inspectedCurrentPath, "The current path must have a successful inspection response")
+        XCTAssertFalse(hasSavedReference, "Inspection alone must not save a GGUF reference")
+        // The fixture component client completes synchronously; the drain above settles its reads.
+        let expectedEnabled = [
+            "refresh": true,
+            "inspect": hasSelectionSnapshot && currentPath.hasPrefix("/")
+                && currentPath.utf8.count <= 4096 && !currentPath.contains("\0"),
+            "save": hasSelectionSnapshot && inspectedCurrentPath,
+            "verify": hasSelectionSnapshot && hasSavedReference,
+            "reload": hasSelectionSnapshot,
+        ]
+        let actionIDs = ["refresh", "inspect", "save", "verify", "reload"]
+        let disabledActions = try actionIDs.filter {
+            try XCTUnwrap(expectedEnabled[$0]) == false
+        }.map { try action($0, f.host) }
         for size in ScarecrowMacTextSize.allCases {
             f.defaults.set(size.rawValue, forKey: ScarecrowMacTextSize.userDefaultsKey)
             for width in [720, 1040] {
                 f.host.frame.size.width = CGFloat(width); await drain(f.host)
-                for button in descendants(f.host).compactMap({ $0 as? ScarecrowModelsAction.Button }) {
-                    let rect = f.host.convert(button.bounds, from: button)
-                    XCTAssertTrue(f.host.bounds.contains(rect), "Expanded details hid essential action \(button.identifier?.rawValue ?? "unknown")")
+                for id in actionIDs {
+                    let element = await ScarecrowHostingAccessibility.scrollUntilElement(
+                        "models.gguf.\(id)", in: f.host,
+                        scrollViewIdentifier: "scarecrow.page.settings", timeout: 3)
+                    XCTAssertNotNil(element, "Settings action \(id) did not scroll into the mounted viewport")
+                    let button = try action(id, f.host)
+                    let shouldBeEnabled = try XCTUnwrap(expectedEnabled[id])
+                    XCTAssertEqual(button.isEnabled, shouldBeEnabled, "Unexpected enabled state for \(id)")
+                    XCTAssertEqual(button.acceptsFirstResponder, shouldBeEnabled,
+                                   "Keyboard focus availability disagreed with enabled state for \(id)")
+
+                    let hostFrame = f.host.convert(button.bounds, from: button)
+                    XCTAssertTrue(f.host.bounds.contains(hostFrame), "Settings action \(id) lies outside the host")
+                    let documentFrame = settingsDocument.convert(button.convert(button.bounds, to: nil), from: nil)
+                    XCTAssertTrue(settingsDocument.bounds.contains(documentFrame),
+                                  "Settings action \(id) lies outside the Settings document")
+                    XCTAssertTrue(settingsScroll.contentView.documentVisibleRect
+                        .insetBy(dx: -0.5, dy: -0.5).contains(documentFrame),
+                                  "Settings action \(id) is outside the actual visible viewport")
+                    XCTAssertTrue(button.visibleRect.insetBy(dx: -0.5, dy: -0.5).contains(button.bounds),
+                                  "Settings action \(id) is clipped after scrolling")
+
+                    if orderedMode {
+                        let ready = await waitForOrderedFixtureReadiness(f)
+                        XCTAssertTrue(ready, "The ordered Models fixture lost active key-window readiness")
+                        XCTAssertTrue(f.window.isVisible && f.window.isKeyWindow,
+                                      "Native hit testing requires the ordered visible fixture window")
+                        let center = CGPoint(x: button.bounds.midX, y: button.bounds.midY)
+                        let superview = try XCTUnwrap(button.superview)
+                        let pointInSuperview = button.convert(center, to: superview)
+                        XCTAssertTrue(button.hitTest(pointInSuperview) === button,
+                                      "Native Settings action \(id) does not hit-test at its center")
+                        let pointInSuperviewSuperview = superview.convert(pointInSuperview, to: superview.superview)
+                        XCTAssertTrue(superview.hitTest(pointInSuperviewSuperview) === button,
+                                      "Settings action \(id) is not hittable in its mounted parent")
+                    }
+                    let nextValidKeyView = button.nextValidKeyView
+                    XCTAssertTrue(nextValidKeyView == nil || nextValidKeyView?.acceptsFirstResponder == true,
+                                  "Settings action \(id) key loop did not resolve to a valid responder")
+                    if let nextValidKeyView {
+                        XCTAssertFalse(disabledActions.contains { $0 === nextValidKeyView },
+                                       "Settings action \(id) key loop included a disabled action")
+                    }
+                    if shouldBeEnabled {
+                        XCTAssertTrue(f.window.makeFirstResponder(button),
+                                      "Enabled Settings action \(id) is not keyboard reachable")
+                        XCTAssertTrue(f.window.firstResponder === button,
+                                      "Settings action \(id) did not receive keyboard focus")
+                    }
                 }
                 try export(f.host, "metadata.extreme.expanded.\(width).\(size.rawValue)")
             }
@@ -455,7 +565,20 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         XCTAssertTrue(unsafeBitCast(element.method(for: selector), to: Press.self)(element, selector))
     }
     func testHelpPopoverReadableAndDismissibleFromRoot() async throws {
-        let f = try fixture(ordered: true); await drain(f.host); try export(f.host, "help.closed")
+        enableAccessibility()
+        let f = try fixture(ordered: true); await drain(f.host)
+        if orderedMode {
+            let ready = await waitForOrderedFixtureReadiness(f)
+            XCTAssertTrue(ready, "The ordered Models fixture did not become active and key before timeout")
+            XCTAssertTrue(NSApp.isActive)
+            XCTAssertTrue(f.window.isVisible)
+            XCTAssertTrue(f.window.isKeyWindow)
+        }
+        let models = await ScarecrowHostingAccessibility.scrollUntilElement(
+            "models.gguf.path", in: f.host, scrollViewIdentifier: "scarecrow.page.settings")
+        XCTAssertNotNil(models, "The Settings scroll view must materialize the Models card")
+        await drain(f.host)
+        try export(f.host, "help.closed")
         guard let help = axElements(f.host).first(where: { axValue($0, "accessibilityLabel") as? String == "Models help" }) else {
             try unavailable("Fixture root exposes no SwiftUI Help AX element; popup/focus recovery remains Unverified")
             return
@@ -469,9 +592,24 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
             let popup = try XCTUnwrap(f.window.childWindows?.first(where: { $0.isVisible }),
                                      "Help did not expose a fixture-owned popover window")
             let content = try XCTUnwrap(popup.contentView)
+            let popupElements = axElements(content)
+            func boundedAXText(_ value: AnyObject?) -> String {
+                let text = value.map { String(describing: $0) } ?? "<nil>"
+                return String(decoding: text.utf8.prefix(1024), as: UTF8.self)
+            }
+            var popupDiagnostic = "MODELS_HELP_POPUP_AX windowNumber=\(popup.windowNumber) elements=\(popupElements.count)"
+            for element in popupElements.prefix(80) {
+                let line = "role=\(boundedAXText(axValue(element, "accessibilityRole"))) " +
+                    "label=\(boundedAXText(axValue(element, "accessibilityLabel"))) " +
+                    "value=\(boundedAXText(axValue(element, "accessibilityValue")))"
+                guard popupDiagnostic.utf8.count + line.utf8.count + 1 <= 8192 else { break }
+                popupDiagnostic += "\n\(line)"
+            }
+            print(popupDiagnostic)
             let explanation = "Refresh checks readiness without loading or downloading models. Saved GGUF references do not activate models or change work already in progress."
             XCTAssertTrue(axElements(content).contains {
-                axValue($0, "accessibilityLabel") as? String == explanation
+                axValue($0, "accessibilityRole") as? String == "AXStaticText" &&
+                    axValue($0, "accessibilityValue") as? String == explanation
             }, "Actual Help explanation missing")
             try export(content, "help.open.\(width)")
             let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
@@ -485,7 +623,12 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         }
     }
     func testNativeKeyboardFocusAndDisabledControlTransitions() async throws {
-        let f = try fixture(); await drain(f.host); try export(f.host, "focus.before")
+        enableAccessibility()
+        let f = try fixture(); await drain(f.host)
+        let models = await ScarecrowHostingAccessibility.scrollUntilElement(
+            "models.gguf.path", in: f.host, scrollViewIdentifier: "scarecrow.page.settings")
+        XCTAssertNotNil(models, "The Settings scroll view must materialize the Models card")
+        await drain(f.host); try export(f.host, "focus.before")
         try enter("/synthetic/keyboard.gguf", f.host); await drain(f.host)
         let inspect = try action("inspect", f.host)
         XCTAssertTrue(inspect.acceptsFirstResponder)

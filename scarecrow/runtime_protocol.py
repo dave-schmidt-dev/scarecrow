@@ -13,6 +13,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from scarecrow.meeting_types import normalize_meeting_type
+from scarecrow.mic_speaker_defaults import normalize_mic_speaker_defaults
+
 RUNTIME_PROTOCOL = "scarecrow.native.runtime"
 RUNTIME_VERSION = 1
 DEFAULT_EVENT_CAPACITY = 256
@@ -252,6 +255,17 @@ class RuntimeCommand:
     request_id: str = field(default_factory=_request_id)
     payload: dict[str, object] = field(default_factory=dict)
     version: int = RUNTIME_VERSION
+
+    def __post_init__(self) -> None:
+        """Reject invalid meeting types before a START command reaches capture."""
+        if self.name is CommandName.START and "mic_speaker_defaults" in self.payload:
+            normalize_mic_speaker_defaults(self.payload["mic_speaker_defaults"])
+        if self.name is not CommandName.START or "meeting_type" not in self.payload:
+            return
+        value = self.payload["meeting_type"]
+        if not isinstance(value, str):
+            raise ValueError("meeting_type must be one of: general, class, work")
+        normalize_meeting_type(value, strict=True)
 
     @classmethod
     def from_message(cls, message: Mapping[str, object]) -> RuntimeCommand:

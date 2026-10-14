@@ -310,11 +310,20 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "Text(model.effectiveSessionName)" in layout
     assert '"scarecrow.capture.name"' in layout
     audio = (native / "Views/ScarecrowMacContentView+AudioControls.swift").read_text()
-    assert "if model.isAppInventoryAvailable {" in audio
-    assert (
-        "App filtering isn't available yet. Scarecrow records all system audio."
-        in audio
-    )
+    assert 'notice("System audio includes all apps."' in audio
+    assert 'id: "scarecrow.capture.app-filtering-unavailable"' in audio
+    for removed_selector in (
+        "Remembered app routing",
+        "model.selectRoutingMode",
+        "model.selectedCaptureApps",
+        "model.selectCaptureApp",
+        'id: "mode.include"',
+        'id: "mode.exclude"',
+        'id: "app.\\(app.bundleID)"',
+        "ForEach(model.captureApps)",
+        "model.isAppInventoryAvailable",
+    ):
+        assert removed_selector not in audio
     transcript_vm = (
         native / "ViewModels/ScarecrowLocalRecorderViewModel+Transcript.swift"
     ).read_text()

@@ -7,22 +7,30 @@ identity/text/speaker binding so a human edit or regroup invalidates it atomical
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import logging
 import re
 from collections import OrderedDict
 
 from scarecrow.live_summary_requests import Request, StructuralError
+from scarecrow.live_transcript_windows import (
+    MAX_WINDOW_BYTES,
+    MAX_WINDOW_TOKENS,
+    prune_sealed_after,
+    valid_sealed_after,
+    window_at_capacity,
+    windows,
+)
+from scarecrow.live_transcript_windows import (
+    MAX_WINDOW_LINES as MAX_WINDOW_LINES,
+)
 
 log = logging.getLogger(__name__)
-MAX_WINDOW_BYTES = 4096
-MAX_WINDOW_LINES = 16
-MAX_WINDOW_TOKENS = 160
 MAX_CACHE_BYTES = 128 * 1024
 MAX_CACHE_WINDOWS = 128
 MAX_ATTEMPTS = 3
 FORMAT_INTERVAL = 2.0
+FORMAT_QUIET_SECONDS = 6.0
 SYSTEM = (
     "Add sentence punctuation and capitalization only. Preserve every word, "
     "number and token in order. Return only the constrained JSON text object. "
@@ -101,51 +109,6 @@ def exact_grammar(raw: str) -> str:
     return "\n".join(rules)
 
 
-def windows(lines, speakers, parents):
-    """Partition canonical ongoing same-speaker runs without splitting tokens."""
-    result, current, used, tokens = [], [], 0, 0
-
-    def finish():
-        if current:
-            members = [
-                dict(
-                    entry_id=line.entry_id,
-                    parent_id=parents.get(line.entry_id, line.entry_id),
-                    source=line.source,
-                    speaker_id=speakers.get(line.entry_id, f"ls:{line.source}"),
-                    raw=line.text,
-                )
-                for line in current
-            ]
-            fingerprint = hashlib.sha256(
-                json.dumps(
-                    members, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-                ).encode()
-            ).hexdigest()
-            result.append(dict(window_id=fingerprint, members=members))
-
-    for line in lines:
-        cost, count = len(line.text.encode()), len(line.text.split())
-        sid = speakers.get(line.entry_id, f"ls:{line.source}")
-        if current and (
-            len(current) >= MAX_WINDOW_LINES
-            or used + cost > MAX_WINDOW_BYTES
-            or tokens + count > MAX_WINDOW_TOKENS
-            or line.source != current[-1].source
-            or sid != speakers.get(current[-1].entry_id, f"ls:{current[-1].source}")
-        ):
-            finish()
-            current, used, tokens = [], 0, 0
-        current.append(line)
-        used += cost
-        tokens += count
-        if cost > MAX_WINDOW_BYTES or count > MAX_WINDOW_TOKENS:
-            finish()
-            current, used, tokens = [], 0, 0
-    finish()
-    return result
-
-
 def parse_format(raw, window, metadata=None):
     """Validate exact JSON and map accepted whitespace tokens to original entries."""
     if (
@@ -185,6 +148,9 @@ class LiveTranscriptFormatMixin:
         self._format_input_revision = 0
         self._format_windows_revision = -1
         self._format_window_list = []
+        self._format_sealed_after = OrderedDict()
+        self._format_open_window_id = None
+        self._format_open_changed_at = self._clock()
         self._format_current_ids = set()
         self._format_recent_ids = set()
         self._format_cache = OrderedDict()
@@ -234,13 +200,52 @@ class LiveTranscriptFormatMixin:
 
     def _format_windows(self):
         if self._format_windows_revision != self._format_input_revision:
-            self._format_window_list = windows(
-                self._all_lines,
+            speakers = (
                 self._projection_speakers
                 if self._document_provider
-                else self._speaker_ids(),
-                self._projection_parents,
+                else self._speaker_ids()
             )
+            parents = self._projection_parents
+            self._format_sealed_after = OrderedDict(
+                valid_sealed_after(
+                    self._all_lines,
+                    speakers,
+                    parents,
+                    self._format_sealed_after,
+                )
+            )
+            window_list = windows(
+                self._all_lines,
+                speakers,
+                parents,
+                sealed_after=self._format_sealed_after,
+            )
+            retained_boundaries = prune_sealed_after(
+                self._all_lines,
+                window_list,
+                self._format_sealed_after,
+                MAX_CACHE_WINDOWS * 2 + 1,
+            )
+            pruned = len(retained_boundaries) < len(self._format_sealed_after)
+            self._format_sealed_after = OrderedDict(retained_boundaries)
+            self._format_window_list = (
+                windows(
+                    self._all_lines,
+                    speakers,
+                    parents,
+                    sealed_after=self._format_sealed_after,
+                )
+                if pruned
+                else window_list
+            )
+            tail_id = (
+                self._format_window_list[-1]["window_id"]
+                if self._format_window_list
+                else None
+            )
+            if tail_id != self._format_open_window_id:
+                self._format_open_window_id = tail_id
+                self._format_open_changed_at = self._clock()
             self._format_current_ids = {
                 w["window_id"] for w in self._format_window_list
             }
@@ -251,6 +256,28 @@ class LiveTranscriptFormatMixin:
             self._format_windows_revision = self._format_input_revision
         return self._format_window_list
 
+    def _seal_quiet_tail(self, windows_now) -> list[dict]:
+        """Close an unchanged open tail after six seconds, preserving its ID."""
+        if not windows_now:
+            return windows_now
+        tail = windows_now[-1]
+        member = tail["members"][-1]
+        entry_id = member["entry_id"]
+        if (
+            entry_id not in self._format_sealed_after
+            and not window_at_capacity(tail)
+            and self._clock() - self._format_open_changed_at >= FORMAT_QUIET_SECONDS
+        ):
+            self._format_sealed_after[entry_id] = (
+                member["parent_id"],
+                member["source"],
+                member["speaker_id"],
+                member["raw"],
+            )
+            self._format_windows_revision = -1
+            return self._format_windows()
+        return windows_now
+
     def _format_candidate(self):
         if (
             self._format_emit is None
@@ -259,8 +286,19 @@ class LiveTranscriptFormatMixin:
             or self._clock() < self._format_next
         ):
             return None
-        current = self._format_windows()[-MAX_CACHE_WINDOWS * 2 :]
-        for window in current:
+        windows_now = self._format_windows()
+        windows_now = self._seal_quiet_tail(windows_now)
+        start = max(0, len(windows_now) - MAX_CACHE_WINDOWS * 2)
+        for index, window in enumerate(windows_now[start:], start=start):
+            is_tail = index == len(windows_now) - 1
+            last_entry_id = window["members"][-1]["entry_id"]
+            closed = (
+                not is_tail
+                or last_entry_id in self._format_sealed_after
+                or window_at_capacity(window)
+            )
+            if not closed:
+                continue
             key = window["window_id"]
             if (
                 key not in self._format_cache

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import uuid
 
@@ -18,6 +19,7 @@ SCENARIOS = {
     "testRootVoiceDraftRetry": "voices-retry",
     "testRootLegacyRecoverySuccess": "recovery-success",
     "testRootLegacyRecoveryRefusal": "recovery-refusal",
+    "testRootCaptureFollowAndParticipants": "capture-follow",
 }
 
 SESSIONS = {
@@ -44,6 +46,38 @@ def _digest(value, *, optional=False):
         raise ValueError("Invalid recording digest")
 
 
+def _valid_capture_read_count(value):
+    return type(value) is int and 1 <= value <= 3
+
+
+def _capture_frame_edges(value):
+    keys = {"x", "y", "width", "height"}
+    if type(value) is not dict or set(value) != keys:
+        return None
+    numbers = [value[key] for key in ("x", "y", "width", "height")]
+    if any(type(number) not in (int, float) for number in numbers):
+        return None
+    try:
+        if not all(math.isfinite(number) for number in numbers):
+            return None
+    except OverflowError:
+        return None
+    x, y, width, height = numbers
+    if width <= 0 or height <= 0:
+        return None
+    return x, y, x + width, y + height
+
+
+def _capture_frame_contains(outer, inner):
+    bounds, content = _capture_frame_edges(outer), _capture_frame_edges(inner)
+    return (
+        bounds is not None
+        and content is not None
+        and all(bounds[index] <= content[index] for index in (0, 1))
+        and all(content[index] <= bounds[index] for index in (2, 3))
+    )
+
+
 def validate_records_audit(audit, case):
     """Validate finite hash-only fixture inventory and terminal causal receipts."""
     permitted = {
@@ -63,12 +97,73 @@ def validate_records_audit(audit, case):
         "voice_library",
         "manual_marker_cleanup",
         "recovery_validation_release",
+        "capture_follow",
     }
     if set(audit) - permitted:
         raise ValueError("Foreign audit payload field")
     scenario = SCENARIOS.get(case)
     if audit.get("scenario") != scenario:
         raise ValueError("Foreign fixture scenario")
+    capture_follow = audit.get("capture_follow")
+    if scenario == "capture-follow":
+        if (
+            not isinstance(capture_follow, dict)
+            or set(capture_follow)
+            != {
+                "seeded_rows",
+                "appended_rows",
+                "seed_batches",
+                "append_request_id",
+                "follow_transitions",
+                "screen_frame",
+                "visible_frame",
+                "window_frame",
+                "idle_entered",
+                "idle_request_id",
+                "annotation_snapshot_reads",
+                "annotation_snapshot_payload_shape",
+                "session_id",
+                "live_speaker_snapshot_reads",
+                "live_speaker_snapshot_payload_shape",
+                "live_summary_snapshot_reads",
+                "live_summary_snapshot_payload_shape",
+            }
+            or capture_follow["seeded_rows"] != 80
+            or capture_follow["appended_rows"] != 2
+            or type(capture_follow["seed_batches"]) is not int
+            or capture_follow["seed_batches"] != 1
+            or not isinstance(capture_follow["follow_transitions"], list)
+            or len(capture_follow["follow_transitions"]) > 16
+            or any(
+                type(value) is not bool
+                for value in capture_follow["follow_transitions"]
+            )
+            or not _capture_frame_contains(
+                capture_follow["screen_frame"], capture_follow["visible_frame"]
+            )
+            or not _capture_frame_contains(
+                capture_follow["visible_frame"], capture_follow["window_frame"]
+            )
+            or capture_follow["idle_entered"] is not True
+            or not all(
+                _valid_capture_read_count(capture_follow[key])
+                for key in (
+                    "annotation_snapshot_reads",
+                    "live_speaker_snapshot_reads",
+                    "live_summary_snapshot_reads",
+                )
+            )
+            or capture_follow["annotation_snapshot_payload_shape"] != "empty"
+            or capture_follow["session_id"] != "capture-follow"
+            or capture_follow["live_speaker_snapshot_payload_shape"] != "snapshot"
+            or capture_follow["live_summary_snapshot_payload_shape"]
+            != "session-id-only"
+        ):
+            raise ValueError("Missing synthetic Capture follow proof")
+        _canonical_uuid(capture_follow["append_request_id"])
+        _canonical_uuid(capture_follow["idle_request_id"])
+    elif capture_follow is not None:
+        raise ValueError("Foreign Capture follow proof")
     records = audit.get("records_manifest")
     if not isinstance(records, list):
         raise ValueError("Missing records manifest")

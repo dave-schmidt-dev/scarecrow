@@ -55,7 +55,9 @@ def admit_targeted_edit(
     ).to_dict()
     text, parent = freeze_parent(store.validate_address(recording_id), parent_path)
     body, footer = _split_summary_footer(text)
-    system, user = _targeted_edit_prompt(body, list(rounds))
+    system, user = _targeted_edit_prompt(
+        body, list(rounds), meeting_type=base.get("meeting_type", "general")
+    )
     system += "\n\nPermanent context:\n" + context if context else ""
     system += "\n\nTask guidance:\n" + task_guidance if task_guidance else ""
     base.update(

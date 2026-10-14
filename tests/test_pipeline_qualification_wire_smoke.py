@@ -49,6 +49,11 @@ def test_maximum_stereo_roundtrip_and_real_function_identity(monkeypatch):
     spec = smoke.synthetic_fixture(30 * 48000)
     framing, identity = smoke.load_framer()
     assert identity["source_hashes"] == smoke.SOURCE_HASHES
+    assert identity["session_defaults_reader"] == "loaded, never invoked"
+    assert set(identity["dependency_identities"]) == {
+        "scarecrow/meeting_types.py",
+        "scarecrow/mic_speaker_defaults.py",
+    }
     assert framing.encode_frame.__module__ == "_task32_prep_framing"
     filename = str(smoke.ROOT / "scarecrow/native_bridge/framing.py")
     assert framing.encode_frame.__code__.co_filename == filename
@@ -300,11 +305,33 @@ def test_hermetic_loader_and_no_writes(monkeypatch):
     assert result["harness_stage_a_status"] == "COMPLETE"
     assert dict(os.environ) == environment
     assert sys.path == paths
-    for name in ("scarecrow", "scarecrow.runtime_protocol", "_task32_prep_framing"):
+    for name in (
+        "scarecrow",
+        "scarecrow.meeting_types",
+        "scarecrow.mic_speaker_defaults",
+        "scarecrow.runtime_protocol",
+        "_task32_prep_framing",
+    ):
         assert sys.modules.get(name) is modules.get(name)
     assert "scarecrow.native_bridge" not in set(sys.modules) - modules.keys()
     assert result["owned_children"] == []
     assert reads
+
+
+def test_helper_dependencies_use_verified_sources_without_session_io(monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("session defaults reader must not run")
+
+    monkeypatch.setattr(os, "open", forbidden)
+    framing, identity = smoke.load_framer()
+    assert framing.encode_frame.__code__.co_filename == str(
+        smoke.ROOT / "scarecrow/native_bridge/framing.py"
+    )
+    for source, dependency in identity["dependency_identities"].items():
+        assert dependency == {
+            "filename": str(smoke.ROOT / source),
+            "sha256": smoke.SOURCE_HASHES[source],
+        }
 
 
 def test_progress_and_failed_exception_preserve_partial(monkeypatch):
@@ -360,7 +387,13 @@ def test_source_bytes_fail_closed(source, fault, monkeypatch):
         return original(path)
 
     monkeypatch.setattr(Path, "read_bytes", changed)
-    names = ("scarecrow", "scarecrow.runtime_protocol", "_task32_prep_framing")
+    names = (
+        "scarecrow",
+        "scarecrow.meeting_types",
+        "scarecrow.mic_speaker_defaults",
+        "scarecrow.runtime_protocol",
+        "_task32_prep_framing",
+    )
     previous = {name: sys.modules.get(name) for name in names}
     result = quiet(smoke.synthetic_fixture(1))
     assert result["harness_stage_a_status"] == (

@@ -240,6 +240,7 @@ TEST_FILES=(
   tests/test_native_bridge_stop_ordering_heartbeat.py
   tests/test_native_inv3_responsiveness.py
   tests/test_native_bridge_meter_backlog_postprocessing.py
+  tests/test_native_bridge_processing_backlog.py
   tests/test_native_bridge_relaunch_handshake.py
   tests/test_native_bridge_hygiene_and_logging.py
   tests/test_native_bridge_live_speaker_op.py
@@ -264,6 +265,8 @@ TEST_FILES=(
   tests/test_native_runtime_live_publication.py
   tests/test_app.py
   tests/test_jsonl_schema.py
+  tests/test_meeting_types.py
+  tests/test_mic_speaker_defaults.py
   tests/test_recorder_lifecycle.py
   tests/test_recorder_silence_drain.py
   tests/test_recorder_writer_resilience.py
@@ -456,6 +459,7 @@ TEST_FILES=(
   tests/test_live_speaker_roster.py
   tests/test_live_speaker_roster_runtime.py
   tests/test_live_speaker_roster_detection.py
+  tests/test_live_speaker_roster_corrections.py
   tests/test_live_speaker_reply_split.py
   tests/test_live_speaker_roster_placeholders.py
   tests/test_live_speaker_split.py
@@ -472,6 +476,8 @@ TEST_FILES=(
   tests/test_host_tested_versions.py
   tests/test_live_summary_label_names.py
   tests/test_live_summary_requests.py
+  tests/test_live_summary_pass_a_stale.py
+  tests/test_meeting_type_summary_policy.py
   tests/test_live_summary_speaker_prefix.py
   tests/test_live_summary_structural_scope.py
   tests/test_live_summary_annotations.py

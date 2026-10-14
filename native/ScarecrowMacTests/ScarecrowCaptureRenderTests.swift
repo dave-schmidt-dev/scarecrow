@@ -116,9 +116,8 @@ private struct CaptureSummaryFocusFixture: View {
 
 @MainActor
 final class ScarecrowCaptureRenderTests: XCTestCase {
-    func testMountedAudioCopyDescribesSavedPreferencesAndPermissionWithoutClaimingAppliedRouting() throws {
-        for (mode, expected) in [("all", "all apps"), ("include", "include selected apps"),
-                                 ("exclude", "exclude selected apps"), ("unavailable", "unavailable")] {
+    func testMountedAudioCopyStatesSystemRoutingTruthAndActionablePermission() throws {
+        for mode in ["all", "include", "exclude", "unavailable"] {
             for permission in [ScarecrowMacMicrophonePermissionState.allowed, .notRequested, .denied] {
                 let bridge = CaptureFakeBridge()
                 let model = CaptureFakeBridge.model(bridge)
@@ -136,33 +135,33 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
                 let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
                 host.cacheDisplay(in: host.bounds, to: bitmap)
                 let displayed = displayedAudioText(in: host)
-                if mode == "unavailable" {
-                    XCTAssertTrue(displayed.contains("App filtering isn't available yet. Scarecrow records all system audio."),
-                                  "Mounted Audio AX strings: \(displayed)")
-                    XCTAssertFalse(displayed.contains("Saved app preference unavailable"))
-                    XCTAssertFalse(displayed.contains("Saved preferences only. Runtime filtering unsupported; applied routing and source timing unavailable."))
-                } else {
-                    XCTAssertTrue(displayed.contains("Saved preference: \(expected)"),
-                                  "Mounted Audio AX strings: \(displayed)")
-                    XCTAssertTrue(displayed.contains(
-                        "Saved preferences only. Runtime filtering unsupported; applied routing and source timing unavailable."))
-                }
-                XCTAssertTrue(displayed.contains(
-                    "Microphone permission: \(permission.label). Level meters show detected sound."),
+                XCTAssertTrue(displayed.contains("System audio includes all apps."),
                               "Mounted Audio AX strings: \(displayed)")
+                XCTAssertFalse(displayed.contains("Active mic:"), "The picker already names its selection")
+                XCTAssertFalse(displayed.contains("Saved preference:"))
+                XCTAssertFalse(displayed.contains("runtime filtering unsupported"))
+                XCTAssertFalse(displayed.contains("Level meters show detected sound"))
+                XCTAssertEqual(displayed.contains(permission.detail), permission != .allowed,
+                                "Only actionable permission states appear: \(displayed)")
+                let identifiers = descendants(host).map { $0.accessibilityIdentifier() }
+                XCTAssertFalse(identifiers.contains { $0.contains("mode.include") || $0.contains("mode.exclude") })
+                XCTAssertFalse(identifiers.contains { $0.contains("audio.app.") })
                 XCTAssertNil(model.captureSnapshot?.routing?.applied)
+                XCTAssertEqual(model.captureSnapshot?.preferences?.routingMode?.rawValue,
+                               mode == "unavailable" ? nil : mode)
+                XCTAssertEqual(model.captureIntent.routingMode, mode == "include" ? .exclude : .include)
                 XCTAssertTrue(bridge.calls.isEmpty)
             }
         }
     }
 
     func testActualPopoverBoundsAndAccessibleOwnerActionsAtBothWidths() async throws {
-        for width in [400, 280] {
+        for width in [380, 280] {
             let bridge = CaptureFakeBridge()
             let model = CaptureFakeBridge.model(bridge)
             try await bridge.hydrate(model)
             let host = NSHostingView(rootView: ScarecrowCaptureAudioPopover(model: model))
-            host.frame = NSRect(x: 0, y: 0, width: width, height: 520)
+            host.frame = NSRect(x: 0, y: 0, width: width, height: 480)
             let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = host
@@ -185,28 +184,18 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(rect.minX, -1, button.title)
                 XCTAssertLessThanOrEqual(rect.maxX, CGFloat(width) + 1, button.title)
             }
-            let notices = descendants(host).compactMap { $0 as? NSTextField }
-            for id in ["physical-mic-warning", "self-exclusion", "routing.unsupported"] {
-                let notice = try XCTUnwrap(notices.first { $0.accessibilityIdentifier() == "scarecrow.audio.\(id)" })
-                XCTAssertFalse(notice.stringValue.isEmpty)
-                XCTAssertEqual(notice.accessibilityLabel(), notice.stringValue)
-                let rect = host.convert(notice.bounds, from: notice)
-                XCTAssertGreaterThanOrEqual(rect.height, 20, id)
-                let font = try XCTUnwrap(notice.font)
-                let textBounds = (notice.stringValue as NSString).boundingRect(
-                    with: NSSize(width: notice.bounds.width, height: .greatestFiniteMagnitude),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
-                XCTAssertGreaterThanOrEqual(font.pointSize, NSFont.preferredFont(forTextStyle: .body).pointSize, id)
-                XCTAssertGreaterThanOrEqual(notice.bounds.height, ceil(textBounds.height), id)
-                XCTAssertGreaterThanOrEqual(rect.minX, 0, id)
-                XCTAssertLessThanOrEqual(rect.maxX, CGFloat(width), id)
-                let geometry = try revealNotice(notice, in: host, id: id)
-                try retainCapturePNG(host, model: model, width: width, scenario: "notice-\(id)",
-                                     notice: notice, scrollGeometry: geometry)
-            }
-            try retainCapturePNG(host, model: model, width: width, scenario: "routing-unsupported")
-            XCTAssertTrue(buttons.contains { $0.identifier?.rawValue == "scarecrow.audio.mode.include" })
+            let allApps = try XCTUnwrap(descendants(host).compactMap { $0 as? NSTextField }
+                .first { $0.accessibilityIdentifier() == "scarecrow.capture.app-filtering-unavailable" })
+            XCTAssertEqual(allApps.stringValue, "System audio includes all apps.")
+            XCTAssertLessThanOrEqual(host.convert(allApps.bounds, from: allApps).maxX, CGFloat(width) + 1)
+            try retainCapturePNG(host, model: model, width: width, scenario: "audio-all-apps")
+            XCTAssertFalse(buttons.contains { $0.identifier?.rawValue.contains("mode.") == true })
+            XCTAssertFalse(buttons.contains { $0.identifier?.rawValue.contains("audio.app.") == true })
             XCTAssertTrue(buttons.contains { $0.identifier?.rawValue == "scarecrow.audio.sys.mute" })
+            let normal = try XCTUnwrap(buttons.first { $0.identifier?.rawValue == "scarecrow.audio.mic.gain.normal" })
+            XCTAssertTrue(normal.isSelected)
+            XCTAssertEqual(normal.accessibilityValue() as? String, "Selected")
+            XCTAssertFalse(high.isSelected)
             XCTAssertTrue(high.accessibilityPerformPress())
             await bridge.dispatched(1)
             XCTAssertEqual(bridge.calls[1].name, "capture_preferences_update")
@@ -255,8 +244,7 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
 
     func testEveryNativeControlKeyboardAndAccessibilityActionDispatchesRealOwner() async throws {
         let choices = ["mic.mute", "sys.mute", "mic.gain.low", "mic.gain.normal", "mic.gain.high",
-                       "sys.gain.low", "sys.gain.normal", "sys.gain.high", "mode.include", "mode.exclude",
-                       "app.test.synthetic.music"]
+                       "sys.gain.low", "sys.gain.normal", "sys.gain.high"]
         for choice in choices {
             let bridge = CaptureFakeBridge(); let model = CaptureFakeBridge.model(bridge)
             try await bridge.hydrate(model)
@@ -292,25 +280,15 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
                 if choice.contains("gain") {
                     let parts = choice.split(separator: ".")
                     XCTAssertEqual(changes["\(parts[0])_gain"] as? String, String(parts[2]))
-                } else if choice.contains("mode") {
-                    XCTAssertEqual(changes["routing_mode"] as? String, String(choice.split(separator: ".").last!))
                 } else {
-                    XCTAssertEqual(changes["exclude_bundle_ids"] as? [String], ["test.synthetic.music"])
+                    XCTFail("Only a gain action sends capture preference updates: \(choice)")
                 }
                 bridge.reply(try CaptureFakeBridge.snapshot(revision: 1), command: "capture_preferences_update")
                 bridge.finish(1)
             }
             await model.automaticMetadataRefreshTask?.value
-            let selfRow = try XCTUnwrap(buttons.first { $0.identifier?.rawValue == "scarecrow.audio.app.com.zerodelta.scarecrow.mac" })
-            XCTAssertFalse(selfRow.isEnabled)
-            XCTAssertTrue(model.captureInventoryLabel.contains("unsupported"))
-            // Scrolling must reveal the last real native control in the constrained viewport.
-            let last = try XCTUnwrap(buttons.first { $0.identifier?.rawValue == "scarecrow.audio.app.test.synthetic.absent" })
-            _ = last.scrollToVisible(last.bounds)
-            host.layoutSubtreeIfNeeded()
-            let visible = last.visibleRect
-            XCTAssertGreaterThan(visible.width, 20)
-            XCTAssertGreaterThan(visible.height, 16)
+            XCTAssertFalse(buttons.contains { $0.identifier?.rawValue.contains("audio.app.") == true })
+            XCTAssertFalse(buttons.contains { $0.identifier?.rawValue.contains("mode.") == true })
         }
         let bridge = CaptureFakeBridge(); let model = CaptureFakeBridge.model(bridge)
         try await bridge.hydrate(model)

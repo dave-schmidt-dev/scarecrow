@@ -262,13 +262,13 @@ When post-processing releases the recording, names you set or confirmed are save
 
 ### Participants mode and line removal in Capture (Mac 0.5.4)
 
-Fill in the Participants note to supply the names you know. Write one name per line, or prefix lines with `mic:` or `sys:` to say which side of the call each person is on; up to 12 names. The list can be entered before Record and is sent once when recording starts. A previous recording's list is offered through "Use recalled names", only into an empty editor and only when you click it.
+Use **Capture actions** (the ellipsis beside the primary annotation buttons) to open **Participants** in the canonical annotation editor. Fill in the Participants note to supply the names you know. Write one name per line, or prefix lines with `mic:` or `sys:` to say which side of the call each person is on; up to 12 names. The list can be entered before Record and is sent once when recording starts. A previous recording's list is offered through "Use recalled names", only into an empty editor and only when you click it.
 
-The list supplies the known participant names. Voices that match nobody on the list can remain labeled with an automatically assigned Speaker N name. Choose a listed name from a line's speaker badge to name that voice; earlier and later lines from the same voice follow, and Undo restores its placeholder identity and number. Your picks are appended to `<session>/speaker_ops.jsonl` (`roster`, `bind` and `exclude` operations) and always win over detection. Named participant choices are used in summaries, tasks, the finished recording and exports. The post-stop summary lists named participants as attendees; unmatched live Speaker N placeholders do not replace available final diarization or voice-library names. With no list, or more than 12 names (a `participants_over_limit` warning), Capture uses open-set speakers as before.
+The list supplies the known participant names. Voices that match nobody on the list can remain labeled with an automatically assigned Speaker N name. Choose a listed name from a line's speaker badge to name that voice; earlier and later lines from the same voice follow, and Undo restores its placeholder identity and number. Your picks are appended to `<session>/speaker_ops.jsonl` (`roster`, `bind` and `exclude` operations) and always win over detection. Named participant choices are used in summaries, tasks, the finished recording and exports. The post-stop summary lists named participants as attendees; they keep precedence, and an unmatched live Speaker N placeholder does not replace an available final diarization or voice-library name. With no list, or more than 12 names (a `participants_over_limit` warning), Capture uses open-set speakers as before.
 
-In Participants mode, a short reply may automatically split across roster speakers when the voice changes. Existing speaker corrections are preserved; **Rejoin original line** undoes the split and recombines its parts. Manual splitting is unavailable in this mode. Splits affect the live view only and do not alter the source transcript.
+In the current source candidate, a short reply may automatically split across roster speakers when the voice changes. Existing speaker corrections are preserved; **Rejoin original line** undoes the split and recombines its parts. Manual splitting is unavailable in this mode. Splits affect the live view only and do not alter the source transcript. Longer replies and new-voice cases remain under implementation and are not qualified.
 
-Use **Add person** in a speaker popup to add the line's voice to Participants. The entry editor uses the current Participants list; Return or **Add** saves the person, with a Mic or System side choice. A name already on the list matches without regard to case and assigns that person to the line. At 12 people, the name field is disabled. Failed saves keep the draft, and session changes prevent replies for an old entry from applying. Rename or remove participants in the Participants pane.
+Use **Add person** in a speaker popup to add the line's voice to Participants. The entry editor uses the current Participants list; Return or **Add** saves the person, with a Mic or System side choice. A name already on the list matches without regard to case and assigns that person to the line. At 12 people, the name field is disabled. Failed saves keep the draft, and session changes prevent replies for an old entry from applying. Rename or remove participants in the canonical Participants editor, opened from Capture actions.
 
 "Remove line" (hover button or context menu, with Undo) excludes a stray or hallucinated line. Removed lines are left out of summaries, tasks, the finished recording and exports, and are not used to learn voices. When the recording is published they are stored as deleted corrections, restorable from the recording's history. A line the live view has split into parts cannot be removed one part at a time, because the finished recording only knows whole lines: the part's Remove line is disabled ("Rejoin the line to remove it"), and removing the whole line hides every part.
 
@@ -287,7 +287,7 @@ VoiceOver adjustable control remain available.
 
 A local Gemma GGUF (`SCARECROW_LIVE_SUMMARY_GGUF`; the default is chosen by `benchmarks/live_summary_cadence.py`) runs in a low-priority child process. It is paused whenever transcription or speaker detection has work, and a refresh paused for more than 60 seconds is abandoned. The panel is a live preview, saved to `<session>/live_summary.json` (event `live_summary`); the post-stop summary is still generated as before and remains the authoritative one. Set `SCARECROW_LIVE_SUMMARY=0` to turn it off.
 
-Ordinary refreshes append bounded critical points to the full retained history. Editing Context rebases the complete accumulated overview and every retained item in bounded chunks. Overview input is split into 512-character segments; each overview chunk uses the rewrite instruction, while item-only chunks use continuation. Combined system and user prompt text is capped at 12 KiB of UTF-8, leaving budget for the output and template; each overview result is capped at 960 characters, below the largest cap llama.cpp's grammar parser accepts. The complete replacement is staged and committed atomically. Item IDs and timestamps remain stable, and speaker identity is stored by ID and projected through current speaker names. Newly appended items remain available during a multi-chunk rebase. A unique mapped speaker name is canonicalized only when it appears as an explicit leading `Name:` attribution; ordinary prose and headings such as “we will ship,” “Decision:” and “Deadline:” remain valid even when a speaker is named Will, May or Mark. Unknown speaker attributions and malformed markers remain rejected. Notes and Tasks keep independent revision-bound contributions, and editing or deleting either removes its older contribution immediately. Human reassignment or rejoining leaves a visible attribution warning; renames and merges resolve from the journal. Three content attempts per batch/note and bounded transport retries preserve good content, expose unavailable coverage and allow later work to proceed. The header shows preparing/inference/yielding, reason and active elapsed time. Activity transitions send bounded status-only frames without rewriting history or seed files; reconnect overlays activity only on matching content identity. Six recent items per section are shown first; older history can be expanded. Each pane owns its follow/scroll state and Jump to latest control.
+Ordinary refreshes append bounded critical points to the full retained history. Pass A is prompted with the selected transcript lines, only the speaker identities and names represented in those lines, and current Context notes. Result admission fences against those selected lines, speakers and names, plus Context revisions; unrelated roster/name changes do not stale that request. DEBUG stale-result messages use safe reason codes (`generation`, `selected_lines`, `selected_speakers`, `selected_names`, `context`) without transcript or speaker-name content. Editing Context rebases the complete accumulated overview and every retained item in bounded chunks. Overview input is split into 512-character segments; each overview chunk uses the rewrite instruction, while item-only chunks use continuation. Combined system and user prompt text is capped at 12 KiB of UTF-8, leaving budget for the output and template; each overview result is capped at 960 characters, below the largest cap llama.cpp's grammar parser accepts. The complete replacement is staged and committed atomically. Item IDs and timestamps remain stable, and speaker identity is stored by ID and projected through current speaker names. Newly appended items remain available during a multi-chunk rebase. A speaker name is treated as attribution only when it appears as a matching label at the start of the text followed by a colon. Ordinary words such as “will,” “may” and “mark” remain intact even when a speaker has one of those names. Unknown speaker attributions and malformed markers remain rejected. Notes and Tasks keep independent revision-bound contributions, and editing or deleting either removes its older contribution immediately. Human reassignment or rejoining leaves a visible attribution warning; renames and merges resolve from the journal. Three content attempts per batch/note and bounded transport retries preserve good content, expose unavailable coverage and allow later work to proceed. The header shows preparing/inference/yielding, reason and active elapsed time. Activity transitions send bounded status-only frames without rewriting history or seed files; reconnect overlays activity only on matching content identity. Six recent items per section are shown first; older history can be expanded. Each pane owns its follow/scroll state and Jump to latest control.
 
 The same resident child also adds display-only punctuation and capitalization to bounded ongoing same-speaker windows, including a single entry and valid split segments. Its exact-token grammar and independent validators preserve every whitespace token, internal apostrophe/hyphen and numeric sign, decimal, grouping or percent. Capitalization changes apply to ASCII letters only; non-ASCII characters remain exact, without Unicode normalization or case expansion. Words and numbers are never corrected. Raw original text and edit addresses remain unchanged. One fair formatting slot after summary cycles, its own duty interval and finite retries keep formatting behind transcription/detection. Failed, oversized or stale windows show original text and an explicit notice.
 
@@ -630,8 +630,11 @@ Scarecrow mark and product name lead, destinations stay centered, and recorder
 state remains visible at the trailing edge. Capture is
 transcript-first: idle shows telemetry and Name / Context / Task / Speakers /
 Notes with a prominent 92-point Start that collapses to a 64-point active
-control. Those annotation controls dock an editor beneath the scrolling live
-transcript, so incoming speech never moves the input. Saved items appear as
+control. Name, Context, Task and Notes remain in the primary annotation row;
+Participants is available under Capture actions. Those annotation controls dock
+an editor beneath the scrolling live transcript, so incoming speech never moves
+the input. Capture preserves a 352-point minimum transcript reading width as
+controls move into the secondary menu. Saved items appear as
 slim timestamped rows within the transcript;
 select a row to edit or delete it. The sidebar keeps its chosen width while
 the editor is open. The transcript follows new lines even after old rows leave
@@ -644,6 +647,40 @@ over one another with the elapsed time and word count beside them; unlit
 segments stay visible with no signal, and the top two segments are the clip
 zone, so clipping is a fixed position rather than a color change. The spoken
 labels survive on the meters' accessibility elements.
+
+#### Current Mac candidate
+
+The current source candidate passed the registered Python suite (340/340 files),
+Ruff, formatting (635 files), canonical Vulture and the diff check. The full
+native Mac suite passed 799 tests with 2 existing skips and 0 failures. Three
+root XCUITest journeys passed with 0 failures; the focused visible
+CaptureActions/Context regression passed 5/5, and the registered UI-recording
+evidence contract passed. Test defaults returned to baseline and temporary root
+UI preferences were cleaned up without errors. The local delivery receipt tracks
+installation and owner-trial status. Owner acceptance, live GPU impact and real
+speaker accuracy remain separate open qualifications.
+
+Capture Audio uses one microphone selector; the selected microphone and source
+mute/gain controls use gold selection styling, with concise pending, unknown, or
+failure notices. App-routing selectors are omitted while app filtering and source
+timing are unsupported. A saved Mic-people preference can bias microphone speaker
+labels only for high-profile ties within 1e-6; it does not force an input device or
+add names to Participants. Invalid saved names are filtered when preferences are
+read or saved. Without a matching profile, speakers remain anonymous.
+A manually chosen mic participant list, an unscoped list, or an explicit empty list
+overrides the mic preference for that recording. A system-only list leaves the mic
+preference independent; open-set Mic detections retain their identity in the
+speaker journal while the System side remains rostered.
+
+Choose a summary focus of **General**, **Class** or **Work** for a recording;
+Settings can save a default for future recordings. While idle, the Context control
+can set the next recording's type; writing Context or other annotations still
+requires an active or paused recording. Once recording starts, its type stays fixed
+through live summary passes and final corrections.
+
+Live summary items keep speaker attribution separately from their wording. Adjacent items with the same attribution appear under one speaker label unless a time marker separates them; VoiceOver and full-text output retain each complete item.
+
+Display punctuation operates on closed transcript windows instead of resubmitting a growing prefix. It seals the unchanged trailing window after six seconds of quiet; source transcript text remains unchanged.
 
 Every reachable Mac action now uses the app's own warm action-button treatment,
 including artifact sharing, recorder recovery, audio controls, processing
@@ -708,9 +745,12 @@ shows an ordered step list with each step's state, position (i of n), elapsed
 time and a plain error if it fails. The running step animates beside a small
 swaying scarecrow mark; Reduce Motion keeps the indicators and mark still.
 Speaker edits are disabled while the recording processes, with a visible reason.
-Process steps float over the transcript without moving its frame. The panel hides
-when a run finishes with only completed or skipped steps; if a step fails, the
-panel stays open and can be closed.
+Process steps float over the transcript without moving its frame. Queued step
+updates retain the latest state for each step, so later states survive queue
+pressure. The process panel yields during interactive summary review or while a
+timed-out review is still processing; the old live-summary pane is hidden during
+review so it does not duplicate the final summary. After a run ends, a failed
+step remains visible; if all steps completed or skipped, the panel hides.
 
 While that native worker is active, the Mac Capture rail keeps **Skip
 Processing** and **Discard Recording** available through compression,
@@ -753,10 +793,10 @@ waiting for recorder acknowledgement, the inline editor shows Saving, Updating, 
 Deleting progress and disables annotation mutations so one click produces one
 append-only operation.
 
-When no recording is active, an annotation utility shows a `Start a recording`
-alert explaining that annotations attach to the active recording; the editor
-stays closed. Entering processing also closes an open editor. Recording and paused
-states keep the inline editor available.
+When no recording is active, the Context control can select the next
+recording's type; other annotation utilities show a `Start a recording` alert
+and keep their editors closed. Context notes and other annotation writes require
+an active or paused recording. Entering processing closes an open editor.
 
 Each Recordings row leads with the session's own date and time; the canonical
 folder name stays below it in muted monospace, because that name is the session
@@ -766,9 +806,9 @@ card inset than the capture surface so a long catalog stays scannable. Mac
 Settings shares one label column across its detail rows, and every control on
 it -- including the text-size choice -- uses the app's own button treatment
 rather than the macOS accent. Re-pair and Forget iPhone ask before removing the
-saved pairing; Cancel leaves it unchanged. Audio controls distinguish saved app
-preferences from unsupported capture filtering and show microphone permission
-alongside level-meter guidance.
+saved pairing; Cancel leaves it unchanged. Audio controls show microphone
+permission alongside level-meter guidance; app-routing selectors are omitted
+while app filtering and source timing are unsupported.
 
 The Mac Recordings catalog opens saved Transcript and Summary artifacts inside
 the app with bounded loading and visible failure state. Saved summaries are
@@ -787,8 +827,11 @@ summary, tasks and your draft available.
 
 If review times out, Process finishes with the generated summary and tasks
 kept. The app shows "Review timed out. The generated summary and tasks were
-kept." After Process finishes, Recordings opens the finished recording on its
-Summary tab, with the timeout notice there too when applicable.
+kept." A fresh recovery or reprocessing run clears that prior timeout state so
+its current processing steps can be shown. Process completion leaves the app
+in its current destination and refreshes the Recordings catalog; it does not
+open the library automatically. Choose the finished recording in Recordings to
+open its saved Summary. A review timeout does not change that navigation.
 This is local functional evidence only; signed physical-device,
 installation, transfer, and publication acceptance remain separate gates.
 
@@ -804,8 +847,9 @@ Each capture creates a sibling `.wav.incomplete` marker before audio starts. The
 
 Capture groups consecutive turns from the same speaker and source into one
 paragraph; the speaker control exposes each original turn for edits and rejoin.
-Transcript and live notes hold your reading position when you scroll up. Return
-to the bottom or use the bottom arrow (Jump to latest) to follow again.
+Transcript and live notes hold your reading position when you scroll up. The
+Follow footer stays outside the scrolling transcript; activating it returns to
+the newest rows.
 The live-summary header shows preparation, generation or yielding to transcription
 and speaker detection, its reason and active elapsed time. Progress survives
 reconnect without replacing prior notes or changing their update time. Live

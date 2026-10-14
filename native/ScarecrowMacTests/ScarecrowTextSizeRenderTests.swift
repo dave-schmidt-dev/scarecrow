@@ -139,7 +139,6 @@ final class ScarecrowTextSizeRenderTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let bridge = CaptureFakeBridge()
         let model = CaptureFakeBridge.model(bridge)
-        model.captureSnapshot = try CaptureFakeBridge.snapshot()
         defer { model.disconnect() }
         let library = ScarecrowMacRecordingsViewModel(recordingsDirectory: directory,
             initialRows: [ScarecrowRecordingDetailTests.row()])
@@ -172,9 +171,9 @@ final class ScarecrowTextSizeRenderTests: XCTestCase {
                     let fields = descendants(host).compactMap { $0 as? NSTextField }
                     let measured: [NSTextField]
                     if name == "Capture audio" {
-                        measured = fields.filter { $0.identifier?.rawValue == "scarecrow.audio.inventory" }
+                        measured = fields.filter { $0.identifier?.rawValue == "scarecrow.audio.input.status" }
                         XCTAssertEqual(measured.count, 1)
-                        XCTAssertEqual(measured.first?.stringValue, model.captureInventoryLabel)
+                        XCTAssertEqual(measured.first?.stringValue, "No active microphone")
                     } else if name == "Models Settings" {
                         let headings = fields.filter { $0.identifier?.rawValue.hasPrefix("models.role-heading.") == true }
                         XCTAssertEqual(headings.count, settings.rows.count)
@@ -199,7 +198,7 @@ final class ScarecrowTextSizeRenderTests: XCTestCase {
                         XCTAssertGreaterThanOrEqual(rendered.minX, host.bounds.minX, label)
                         XCTAssertLessThanOrEqual(rendered.maxX, host.bounds.maxX, label)
                         let role: ScarecrowFont
-                        if name == "Capture audio" { role = .callout }
+                        if name == "Capture audio" { role = .caption }
                         else if field.identifier?.rawValue.hasPrefix("component-action-") == true { role = .body }
                         else { role = .section }
                         XCTAssertEqual(font.pointSize, role.pointSize(scale: choice.scaleFactor), accuracy: 0.01)
