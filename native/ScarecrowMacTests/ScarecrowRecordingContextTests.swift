@@ -32,12 +32,26 @@ final class ScarecrowRecordingContextTests: XCTestCase {
         ScarecrowHostingAccessibility.enable(for: self)
         let fixture = try makeFixture(state: .idle, defaultType: .classSession)
         XCTAssertTrue(fixture.model.canStageMeetingType)
+        XCTAssertNil(fixture.model.stagedMeetingType)
+        XCTAssertEqual(fixture.model.nextMeetingType, .classSession)
+        XCTAssertEqual(fixture.model.defaultMeetingType, .classSession)
+        XCTAssertTrue(fixture.bridge.calls.isEmpty)
         let host = mount(fixture.root, defaults: fixture.defaults)
         await ScarecrowHostingAccessibility.drain(host)
         try await assertOrderedFixtureReady(in: host)
 
-        try await press("annotation-context", in: host)
-        let work = try await element("scarecrow.annotation-pane.meetingType.work", in: host)
+        let didPressContext = try await press("annotation-context", in: host)
+        let workCandidate = await ScarecrowHostingAccessibility.element(
+            "scarecrow.annotation-pane.meetingType.work", in: host)
+        if let reason = ScarecrowHostingAccessibility.headlessPopoverLimitation(
+            missingControl: workCandidate == nil,
+            actionSucceeded: didPressContext,
+            in: host,
+            action: "Idle Context AXPress") {
+            throw XCTSkip(reason)
+        }
+        let work = try XCTUnwrap(workCandidate,
+                                 "Missing mounted accessibility element scarecrow.annotation-pane.meetingType.work")
         XCTAssertTrue(ScarecrowHostingAccessibility.isEnabled(work) ?? false)
         XCTAssertTrue(ScarecrowHostingAccessibility.performPress(work) ?? false)
         await ScarecrowHostingAccessibility.drain(host)
@@ -70,13 +84,26 @@ final class ScarecrowRecordingContextTests: XCTestCase {
         let fixture = try makeFixture(state: .recording, defaultType: .work)
         fixture.model.recordingMeetingType = .classSession
         XCTAssertFalse(fixture.model.canStageMeetingType)
+        XCTAssertEqual(fixture.model.recordingMeetingType, .classSession)
+        XCTAssertEqual(fixture.model.defaultMeetingType, .work)
+        XCTAssertEqual(fixture.model.runtimeState, .recording)
+        XCTAssertTrue(fixture.model.canAnnotate)
+        XCTAssertTrue(fixture.root.canEditAnnotation(.context))
         let host = mount(fixture.root, defaults: fixture.defaults)
         await ScarecrowHostingAccessibility.drain(host)
         try await assertOrderedFixtureReady(in: host)
-        try await press("annotation-context", in: host)
-        await ScarecrowHostingAccessibility.drain(host)
-
-        let classChoice = try await element("scarecrow.annotation-pane.meetingType.class", in: host)
+        let didPressContext = try await press("annotation-context", in: host)
+        let classChoiceCandidate = await ScarecrowHostingAccessibility.element(
+            "scarecrow.annotation-pane.meetingType.class", in: host)
+        if let reason = ScarecrowHostingAccessibility.headlessPopoverLimitation(
+            missingControl: classChoiceCandidate == nil,
+            actionSucceeded: didPressContext,
+            in: host,
+            action: "Active Context AXPress") {
+            throw XCTSkip(reason)
+        }
+        let classChoice = try XCTUnwrap(classChoiceCandidate,
+                                        "Missing mounted accessibility element scarecrow.annotation-pane.meetingType.class")
         XCTAssertFalse(ScarecrowHostingAccessibility.isEnabled(classChoice) ?? true)
         ScarecrowHostingAccessibility.recordAnnotationPopoverSnapshot(
             "before disabled class choice press", in: host, testCase: self
@@ -216,11 +243,14 @@ final class ScarecrowRecordingContextTests: XCTestCase {
         ScarecrowHostingAccessibility.annotationPaneAccessibilityEvidence(in: host)
     }
 
-    private func press(_ identifier: String, in host: NSView) async throws {
+    @discardableResult
+    private func press(_ identifier: String, in host: NSView) async throws -> Bool {
         let control = try await element(identifier, in: host)
-        XCTAssertTrue(ScarecrowHostingAccessibility.performPress(control) ?? false,
+        let didPress = ScarecrowHostingAccessibility.performPress(control) ?? false
+        XCTAssertTrue(didPress,
                       "Mounted accessibility element does not accept a native press: \(identifier)")
         await ScarecrowHostingAccessibility.drain(host)
+        return didPress
     }
 
     private func setValue(_ value: String, for identifier: String, in host: NSView) async throws {

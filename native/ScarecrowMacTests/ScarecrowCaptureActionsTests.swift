@@ -46,9 +46,9 @@ final class ScarecrowCaptureActionsTests: XCTestCase {
                       "Context fixture must remain editable after press: \(contextStateAfterPress)")
         XCTAssertTrue(mounted.root.canEditAnnotation(.context),
                       "The existing Context route must remain enabled after press: \(contextStateAfterPress)")
-        if let reason = popoverFixtureLimitation(
-            contextPopover: editor,
-            contextPressSucceeded: didPressContext,
+        if let reason = ScarecrowHostingAccessibility.headlessPopoverLimitation(
+            missingControl: editor == nil,
+            actionSucceeded: didPressContext,
             in: mounted.host,
             action: "Context AXPress") {
             throw XCTSkip(reason)
@@ -83,7 +83,7 @@ final class ScarecrowCaptureActionsTests: XCTestCase {
                           "The primary \(category) annotation remains available in \(state)")
         }
 
-        try await selectParticipantsThroughNativeMenu(in: mounted.host)
+        let didSelectParticipants = try await selectParticipantsThroughNativeMenu(in: mounted.host)
         await drain(mounted.host)
         let menuStateAfterPress = recorderState(mounted.model)
         XCTAssertEqual(mounted.model.runtimeState, state,
@@ -93,6 +93,14 @@ final class ScarecrowCaptureActionsTests: XCTestCase {
         XCTAssertTrue(mounted.root.canEditAnnotation(.speakers),
                       "The existing Participants route must remain enabled after menu press: \(menuStateAfterPress)")
         let editor = await element("scarecrow.annotation-pane", in: mounted.host)
+        if editor == nil, state == .idle,
+           let reason = ScarecrowHostingAccessibility.headlessPopoverLimitation(
+               missingControl: true,
+               actionSucceeded: didSelectParticipants,
+               in: mounted.host,
+               action: "Participants menu dispatch") {
+            throw XCTSkip(reason)
+        }
         if editor == nil, state == .recording {
             let context = await element("annotation-context", in: mounted.host)
             let button = try XCTUnwrap(context, "The primary Context button must remain accessible")
@@ -107,9 +115,9 @@ final class ScarecrowCaptureActionsTests: XCTestCase {
                            "Recording runtime after Context calibration press: \(contextStateAfterPress)")
             XCTAssertTrue(mounted.root.canEditAnnotation(.context),
                           "The existing Context route must remain enabled after calibration press: \(contextStateAfterPress)")
-            if let reason = popoverFixtureLimitation(
-                contextPopover: contextEditor,
-                contextPressSucceeded: didPressContext,
+            if let reason = ScarecrowHostingAccessibility.headlessPopoverLimitation(
+                missingControl: contextEditor == nil,
+                actionSucceeded: didPressContext,
                 in: mounted.host,
                 action: "Participants menu dispatch and Context AXPress") {
                 throw XCTSkip(reason)
@@ -134,23 +142,6 @@ final class ScarecrowCaptureActionsTests: XCTestCase {
         XCTAssertTrue(NSApp.isActive, "The ordered Capture fixture app must be active")
         XCTAssertTrue(window.isVisible, "The ordered Capture fixture window must be visible")
         XCTAssertTrue(window.isKeyWindow, "The ordered Capture fixture window must be key")
-    }
-
-    private func popoverFixtureLimitation(
-        contextPopover: NSObject?,
-        contextPressSucceeded: Bool,
-        in host: NSView,
-        action: String
-    ) -> String? {
-        guard contextPressSucceeded,
-              contextPopover == nil,
-              let window = host.window,
-              !window.isVisible,
-              !window.isKeyWindow else { return nil }
-        return "\(action) did not expose the annotation popover in the mounted non-visible/non-key fixture " +
-            "(visible=\(window.isVisible), key=\(window.isKeyWindow), main=\(window.isMainWindow), " +
-            "windowNumber=\(window.windowNumber)). Popover visibility requires the real Capture Actions " +
-            "XCUITest milestone journey, which must verify that Participants visibly opens the editor."
     }
 
     private struct Mounted {
@@ -233,7 +224,7 @@ final class ScarecrowCaptureActionsTests: XCTestCase {
         return nil
     }
 
-    private func selectParticipantsThroughNativeMenu(in host: NSView) async throws {
+    private func selectParticipantsThroughNativeMenu(in host: NSView) async throws -> Bool {
         let match = await element("capture-actions.menu", in: host)
         let object = try XCTUnwrap(match, "The Capture actions menu must be accessible")
         let driver = CaptureActionsMenuTrackingDriver()
@@ -257,6 +248,7 @@ final class ScarecrowCaptureActionsTests: XCTestCase {
         XCTAssertTrue(driver.didTrackMenu, "The press must open the native Capture actions menu")
         XCTAssertTrue(didSelectParticipants,
                       "The native menu must contain and dispatch its Participants item")
+        return didSelectParticipants
     }
 
     private func waitForParticipantsSelection(

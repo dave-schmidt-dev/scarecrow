@@ -556,13 +556,16 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
             }
         }
     }
-    private func nativePress(_ element: NSObject) throws {
+    private func nativePress(_ element: NSObject) throws -> Bool {
         let selector = NSSelectorFromString("accessibilityPerformPress")
         guard element.responds(to: selector) else {
-            try unavailable("Actual root element has no native press action"); return
+            XCTFail("Actual root element has no native press action")
+            return false
         }
         typealias Press = @convention(c) (AnyObject, Selector) -> Bool
-        XCTAssertTrue(unsafeBitCast(element.method(for: selector), to: Press.self)(element, selector))
+        let didPress = unsafeBitCast(element.method(for: selector), to: Press.self)(element, selector)
+        XCTAssertTrue(didPress, "The native accessibility press must succeed")
+        return didPress
     }
     func testHelpPopoverReadableAndDismissibleFromRoot() async throws {
         enableAccessibility()
@@ -580,7 +583,7 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         await drain(f.host)
         try export(f.host, "help.closed")
         guard let help = axElements(f.host).first(where: { axValue($0, "accessibilityLabel") as? String == "Models help" }) else {
-            try unavailable("Fixture root exposes no SwiftUI Help AX element; popup/focus recovery remains Unverified")
+            XCTFail("Fixture root exposes no SwiftUI Help AX element")
             return
         }
         try enter("/synthetic/help-draft.gguf", f.host); await drain(f.host)
@@ -588,8 +591,17 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         let focused = f.window.firstResponder
         for width in [720, 1040] {
             f.host.frame.size.width = CGFloat(width); await drain(f.host)
-            try nativePress(help); await drain(f.host)
-            let popup = try XCTUnwrap(f.window.childWindows?.first(where: { $0.isVisible }),
+            let didPressHelp = try nativePress(help)
+            await drain(f.host)
+            let popupCandidate = f.window.childWindows?.first(where: { $0.isVisible })
+            if let reason = ScarecrowHostingAccessibility.headlessPopoverLimitation(
+                missingControl: popupCandidate == nil,
+                actionSucceeded: didPressHelp,
+                in: f.host,
+                action: "Models Help AXPress") {
+                try unavailable(reason)
+            }
+            let popup = try XCTUnwrap(popupCandidate,
                                      "Help did not expose a fixture-owned popover window")
             let content = try XCTUnwrap(popup.contentView)
             let popupElements = axElements(content)

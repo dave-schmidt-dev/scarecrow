@@ -161,6 +161,24 @@ enum ScarecrowHostingAccessibility {
         }
     }
 
+    /// Reports only the known no-presentation capability of hidden, non-key headless fixtures.
+    static func headlessPopoverLimitation(
+        missingControl: Bool,
+        actionSucceeded: Bool,
+        in host: NSView,
+        action: String
+    ) -> String? {
+        guard missingControl,
+              actionSucceeded,
+              !orderedRootFixturesEnabled,
+              let window = host.window,
+              !window.isVisible,
+              !window.isKeyWindow,
+              visibleFixturePopovers(in: host).isEmpty else { return nil }
+        return "\(action) dispatched, but no owned popover appeared in the hidden, non-key headless fixture " +
+            "(visible=\(window.isVisible), key=\(window.isKeyWindow), windowNumber=\(window.windowNumber))."
+    }
+
     private static func fixtureWindows(rootedAt root: NSWindow) -> [NSWindow] {
         var seen = Set<ObjectIdentifier>()
         var result: [NSWindow] = []
