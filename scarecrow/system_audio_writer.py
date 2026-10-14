@@ -53,6 +53,10 @@ class SystemAudioWriterMixin:
             if self._sound_file is not None:
                 try:
                     self._sound_file.close()
+                    if self._archive_registry is not None:
+                        from scarecrow.recorder_writer import fsync_audio
+
+                        fsync_audio(self._output_path)
                 except Exception:
                     self._close_failed = True
                     self._disk_write_failed = True
@@ -69,9 +73,23 @@ class SystemAudioWriterMixin:
                         event["state"] = "close_failed"
 
     def _write_item(self, item):
-        event = item[2] if len(item) == 3 else None
+        event = item[2] if len(item) >= 3 else None
+        ticket = item[3] if len(item) >= 4 else None
+        from scarecrow.recorder_writer import measured_cursor
+
+        before = measured_cursor(self._sound_file)
         failed_before = self._disk_write_failed
         self._write_chunk(item[1])
+        after = measured_cursor(self._sound_file)
+        measured = before is not None and after is not None and after >= before
+        frames = after - before if measured else 0
+        if after is not None:
+            self._written_frames = after
+        if ticket is not None:
+            ok = measured and frames == len(item[1]) and not self._disk_write_failed
+            ticket.clock.acknowledge(ticket, before, frames, ok)
+            if not ok:
+                self._disk_write_failed = True
         if event is not None:
             with self._lock:
                 event["state"] = (

@@ -297,6 +297,9 @@ class TeardownMixin:
                     "word_count": self._word_count,
                 }
             )
+            drain_archive = getattr(session, "drain_archive_spans", None)
+            if callable(drain_archive):
+                drain_archive(deadline)
             for effect in (
                 session.write_end_header,
                 session.finalize,
@@ -307,7 +310,7 @@ class TeardownMixin:
                 self._check_terminal_commit()
             binder = getattr(self, "live_turn_sink", None)
             if binder is not None:
-                binder.end()
+                binder.end(deadline=deadline)
         result = str(session.session_dir) if session is not None else None
         with self._terminal_condition:
             self._check_terminal_commit()

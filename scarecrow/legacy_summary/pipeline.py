@@ -518,6 +518,7 @@ def compress_legacy_audio(session_dir, source, progress):
     destination = None
     try:
         with sf.SoundFile(source) as src:
+            # Reject unrepresentable formats before creating any derivative.
             if src.subtype not in {"PCM_16", "PCM_24"}:
                 progress("Lossless FLAC unavailable for source subtype " + src.subtype)
                 return None
@@ -543,6 +544,24 @@ def compress_legacy_audio(session_dir, source, progress):
                         f"Compressing derivative {source.name}: "
                         f"{written}/{total} frames"
                     )
+        source_info, derivative_info = sf.info(source), sf.info(destination)
+        if (
+            source_info.frames,
+            source_info.samplerate,
+            source_info.channels,
+            source_info.subtype,
+        ) != (
+            derivative_info.frames,
+            derivative_info.samplerate,
+            derivative_info.channels,
+            derivative_info.subtype,
+        ):
+            raise ValueError("derivative extent/format mismatch")
+        from scarecrow.recorder_writer import fsync_audio
+        from scarecrow.session.archive_spans import sync_directory
+
+        fsync_audio(destination)
+        sync_directory(destination.parent)
         progress(f"Compressed derivative written to {destination}")
         return destination
     except Exception:

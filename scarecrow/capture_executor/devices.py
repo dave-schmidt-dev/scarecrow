@@ -6,6 +6,7 @@ import contextlib
 import time
 from collections.abc import Mapping
 from concurrent.futures import Future
+from dataclasses import replace
 
 from scarecrow.capture_devices import DeviceRebuildTransaction
 from scarecrow.capture_lifecycle import OperationKind, OperationToken
@@ -345,6 +346,12 @@ class DeviceControlMixin:
         # or stale switch restarts it (``_restore_retired_aec``).
         if old_aec is not None:
             old_aec.stop()
+
+        def clocked_recorder_factory(**kwargs):
+            recorder = self._recorder_factory(**kwargs)
+            self._bind_mic_clock(recorder, session, cfg, segment=next_segment)
+            return recorder
+
         new_recorder = fresh_aec = None
         try:
             self._assert_hardware_open_admitted()
@@ -352,7 +359,7 @@ class DeviceControlMixin:
                 # A failed segment reopen leaves no raw archive recorder to hand
                 # to the normal switch worker. Constructing the replacement here
                 # keeps DEVICE_SWITCH as the recovery path for that live session.
-                new_recorder = self._recorder_factory(
+                new_recorder = clocked_recorder_factory(
                     output_path=session.audio_path_for_segment(next_segment),
                     sample_rate=cfg.RECORDING_SAMPLE_RATE,
                     device=device_id,
@@ -369,7 +376,9 @@ class DeviceControlMixin:
                     old_recorder=old_recorder,
                     start_recorder=False,
                     require_old_stop=True,
-                    factories=self._factories,
+                    factories=replace(
+                        self._factories, recorder_factory=clocked_recorder_factory
+                    ),
                 )
                 new_recorder = result.mic_recorder
             self._assert_hardware_open_admitted(resource=new_recorder)

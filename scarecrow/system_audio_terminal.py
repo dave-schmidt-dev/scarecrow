@@ -57,7 +57,20 @@ class SystemAudioTerminalMixin:
 
         with self._source_condition:
             if self._terminal_error is not None:
-                raise self._terminal_error
+                if (
+                    self._archive_registry is not None
+                    and self._archive_registry.can_retry_start(self._clock_context)
+                    and self._sound_file is None
+                    and (
+                        self._writer_thread is None
+                        or not self._writer_thread.is_alive()
+                    )
+                    and not self._ingest_inflight
+                    and not self._open_inflight
+                ):
+                    self._terminal_error = None
+                else:
+                    raise self._terminal_error
             if self._terminal_running or self._open_inflight:
                 raise RuntimeError("System audio source operation is already in flight")
             if self._recording:
@@ -80,7 +93,12 @@ class SystemAudioTerminalMixin:
             self._frames_dropped = 0
             self._writer_thread = None
             self._shutdown_requested.clear()
+        registered = False
+        opened = False
         try:
+            if self._archive_registry is not None:
+                self._archive_registry.register(self._clock_context)
+                registered = True
             self._incomplete_marker_path = self._output_path.with_name(
                 self._output_path.name + ".incomplete"
             )
@@ -92,6 +110,7 @@ class SystemAudioTerminalMixin:
                 channels=self._channels,
                 subtype="PCM_16",
             )
+            opened = True
             with self._source_condition:
                 self._sound_file = sound_file
                 if self._terminal_error is not None:
@@ -99,6 +118,7 @@ class SystemAudioTerminalMixin:
                     # is no authority to resolve a failed admitted terminal.
                     self._terminal_resources += (sound_file,)
                     raise self._terminal_error
+            self._written_frames = 0
             now = time.monotonic()
             with self._progress_lock:
                 self._progress_started_at = now
@@ -126,6 +146,15 @@ class SystemAudioTerminalMixin:
                         self._recording = True
                         self._paused = False
         except BaseException as error:
+            if registered:
+                try:
+                    self._archive_registry.failed_start(
+                        self._clock_context, opened=opened
+                    )
+                except Exception as metadata_error:
+                    error.add_note(
+                        f"Failed to persist archive start failure: {metadata_error!r}"
+                    )
             with self._source_condition:
                 if error is not self._terminal_error:
                     self._open_error = error
@@ -252,6 +281,10 @@ class SystemAudioTerminalMixin:
                     "writer/file closure or archive completeness failed"
                 )
             try:
+                if self._archive_registry is not None:
+                    self._archive_registry.terminal(
+                        self._clock_context, self._written_frames, True
+                    )
                 if self._incomplete_marker_path is not None:
                     self._incomplete_marker_path.unlink(missing_ok=True)
             except OSError as error:

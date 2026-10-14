@@ -387,3 +387,27 @@ def test_producer_schema_equals_accepted_clock_fields():
     )
     for span in freeze_job_spans(None, 10, 16000).to_dict()["spans"]:
         validate_clock(span)
+
+
+def test_rejected_measured_ack_restores_exact_reservation(monkeypatch):
+    ctx = context()
+    ledger = SourceClockLedger(ctx)
+    ledger.receive(callback(ctx))
+    original = ArchiveReservation(ctx, "reserve", "callback", 1234, 480)
+    ledger.reserve(original)
+    callbacks = dict(ledger._callbacks)
+    real_acknowledge = ledger.acknowledge
+
+    def reject(ack):
+        assert ledger._reservations["reserve"].archive_sample_start == 1400
+        raise ValueError("synthetic rejection before consumption")
+
+    monkeypatch.setattr(ledger, "acknowledge", reject)
+    with pytest.raises(ValueError, match="synthetic rejection"):
+        ledger.acknowledge_measured(ArchiveWriteAck(ctx, "reserve", 1400, 480))
+    assert ledger._reservations["reserve"] is original
+    assert ledger._callbacks == callbacks
+    assert not ledger._used and not ledger._minted
+    monkeypatch.setattr(ledger, "acknowledge", real_acknowledge)
+    accepted = ledger.acknowledge(ArchiveWriteAck(ctx, "reserve", 1234, 480))
+    assert accepted.archive_sample_start == 1234 and ledger.minted(accepted)
