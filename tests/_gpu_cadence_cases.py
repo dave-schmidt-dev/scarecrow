@@ -353,7 +353,7 @@ def retained_execution(tmp_path, monkeypatch, mode="complete"):
         pid, live = 1234567, True
 
         def wait_ready(self, *, clock):
-            assert calls["preload"] == 1
+            assert calls["preload"] >= 1
             if mode == "not_ready":
                 raise TimeoutError("fixture readiness unavailable")
             events.append(("loaded", clock()))
@@ -428,6 +428,7 @@ def retained_execution(tmp_path, monkeypatch, mode="complete"):
 
     def spawn(*args):
         calls["spawn"] += 1
+        child.live = True
         return child
 
     def probe_identity():
@@ -573,3 +574,224 @@ def test_retained_replay_missing_or_drifting_boundaries_fail_closed(
         assert calls["stt"] == calls["preload"] == calls["spawn"] == 0
     else:
         assert not child.live
+
+
+def passive_snapshot():
+    """Explicit synthetic metadata, never queried from an installed service."""
+    artifact = dict(
+        resolved_path="/synthetic/model", size_bytes=10, mtime_ns=1, inode=2
+    )
+    return {
+        "runtime_provenance_schema": 1,
+        "runtime_provenance": {
+            "schema_version": 1,
+            "worker_pid": 123,
+            "worker_instance": "a" * 32,
+            "stt": [
+                {
+                    "model_id": "selected",
+                    "provenance": {
+                        "schema_version": 1,
+                        "identity_kind": "resolved_artifact_provenance",
+                        "weight_sha256": None,
+                        "artifacts": {
+                            "config": {**artifact, "sha256": "c" * 64},
+                            "weight": artifact,
+                        },
+                        "backend": {
+                            "implementation": "parakeet_mlx",
+                            "distribution_version": "fake",
+                            "mlx_version": "fake",
+                            **{
+                                k: "d" * 64
+                                for k in (
+                                    "module_sha256",
+                                    "loader_sha256",
+                                    "wrapper_sha256",
+                                )
+                            },
+                        },
+                    },
+                }
+            ],
+        },
+    }
+
+
+def test_passive_identity_requires_actual_provenance_and_freezes_at_readiness(tmp_path):
+    from benchmarks._pipeline_qualification.resources import MeasurementWindow
+    from benchmarks.gpu_efficiency import PassiveIdentityProbe
+
+    snapshot = passive_snapshot()
+    probe = PassiveIdentityProbe("a" * 64, "b" * 64, "selected", lambda **_: snapshot)
+    expected = dict(
+        probe.base, stt_model_hash=None, stt_backend_hash=None, stt_worker_identity=None
+    )
+    window = MeasurementWindow(
+        model_path=tmp_path / "model",
+        expected_identity=expected,
+        identity_probe=probe,
+        device_probe=lambda: None,
+    )
+    actual = snapshot["runtime_provenance"]
+    snapshot["runtime_provenance"] = None
+    window.preflight(bootstrap=True)
+    with pytest.raises(EvidenceError):
+        probe()
+    snapshot["runtime_provenance"] = actual
+
+    class Child:
+        pid = 42
+
+        def alive(self):
+            return True
+
+    window.ready(Child())
+    assert window.expected == probe()
+    actual["worker_pid"] += 1
+    with pytest.raises(EvidenceError):
+        window.preflight()
+
+
+@pytest.mark.parametrize("change", ["schema", "units", "timestamp", "clock", "stale"])
+def test_producer_plist_adapter_never_fabricates_boundaries(change):
+    import plistlib
+
+    from benchmarks._pipeline_qualification.resources import NulPlistDeviceProbe
+
+    now = [10.0]
+    schema = synthetic_device_schema()
+    payload = {
+        "producer": 1010.0,
+        "gpu": {"gpu_power": 100, "gpu_active_residency": 20},
+    }
+    if change == "schema":
+        schema["verification"] = "unknown"
+    if change == "units":
+        schema["power_unit"] = "unknown"
+    if change == "timestamp":
+        payload.pop("producer")
+    if change == "stale":
+        payload["producer"] -= 1
+    chunks = [plistlib.dumps(payload) + b"\0"]
+    if change == "clock":
+        chunks.append(plistlib.dumps({**payload, "producer": 1011.0}) + b"\0")
+    reads = [0]
+
+    def read():
+        reads[0] += 1
+        if change == "clock" and reads[0] == 2:
+            return b""
+        return chunks.pop(0) if chunks else b""
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    def wall():
+        return now[0] + 1000 + (1 if change == "clock" and reads[0] > 2 else 0)
+
+    if change in {"schema", "units"}:
+        with pytest.raises(EvidenceError):
+            NulPlistDeviceProbe(read, schema=schema)
+        return
+    probe = NulPlistDeviceProbe(
+        read,
+        schema=schema,
+        clock=lambda: now[0],
+        wall_clock=wall,
+        sleep=sleep,
+        timeout=0.1,
+    )
+    if change == "clock":
+        assert probe()["monotonic_seconds"] == 10
+        now[0] = 11
+        with pytest.raises(EvidenceError, match=r"^producer clock drift$"):
+            probe()
+    else:
+        reason = (
+            "producer timestamp missing"
+            if change == "timestamp"
+            else "fresh producer sample unavailable"
+        )
+        with pytest.raises((EvidenceError, ValueError), match=reason):
+            probe()
+
+
+def test_device_drain_retains_backlog_without_wait_and_schema_paths():
+    import plistlib
+
+    from benchmarks._pipeline_qualification.resources import (
+        NulPlistDeviceProbe,
+        device_cost,
+    )
+
+    schema = dict(
+        schema_version=1,
+        verification="owner_verified_sample",
+        sample_sha256="f" * 64,
+        timestamp_kind="unix_seconds",
+        timestamp_key="producer",
+        timestamp_semantics="interval_end_average",
+        power_unit="mW",
+        occupancy_unit="percent",
+        power_path=["actual", "power"],
+        occupancy_path=["actual", "busy"],
+    )
+    payload = b"".join(
+        plistlib.dumps(
+            {"producer": 1000 + stamp, "actual": {"power": power, "busy": 20}}
+        )
+        + b"\0"
+        for stamp, power in [(11, 100), (12, 300), (13, 200)]
+    )
+    chunks = [payload, b""]
+    probe = NulPlistDeviceProbe(
+        lambda: chunks.pop(0) if chunks else b"",
+        schema=schema,
+        clock=lambda: 14,
+        wall_clock=lambda: 1014,
+        sleep=lambda _: pytest.fail("regular poll waited"),
+    )
+    rows = probe.drain(after=10)
+    assert [r["monotonic_seconds"] for r in rows] == [11, 12, 13]
+    assert [r["power_mw"] for r in rows] == [100, 300, 200]
+    assert probe.drain(after=13) == []
+    samples = [
+        {
+            "elapsed_seconds": row["monotonic_seconds"] - 11,
+            **{k: v for k, v in row.items() if k != "monotonic_seconds"},
+        }
+        for row in rows
+    ]
+    assert (
+        device_cost(samples, "energy_joules_per_work", 2, 1, "interval_end_average")[
+            "value"
+        ]
+        == 0.5
+    )
+
+
+def synthetic_device_schema():
+    """Synthetic contract only; no actual producer schema has been observed."""
+    return dict(
+        schema_version=1,
+        verification="owner_verified_sample",
+        sample_sha256="f" * 64,
+        timestamp_kind="unix_seconds",
+        timestamp_semantics="instantaneous",
+        power_path=["gpu", "gpu_power"],
+        occupancy_path=["gpu", "gpu_active_residency"],
+        timestamp_key="producer",
+        power_unit="mW",
+        occupancy_unit="percent",
+    )
+
+
+def assert_measure_failure_reason(result, mode):
+    """Preserve the original cause even when exact owned cleanup also fails."""
+    expected = (
+        "cross-trial runtime identity drift"
+        if mode == "runtime"
+        else "selected GGUF stat drift"
+    )
+    assert result["failure_reason"] == expected

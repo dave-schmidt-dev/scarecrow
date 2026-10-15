@@ -419,7 +419,7 @@ def replay(
             raise ValueError(
                 "measurement requires realtime workload of at least warmup duration"
             )
-        measurement.preflight()
+        measurement.preflight(bootstrap=True)
     clock = measurement.clock if measurement else time.monotonic
     sleep = measurement.sleep if measurement else time.sleep
     evidence = ReplayEvidence(workload)

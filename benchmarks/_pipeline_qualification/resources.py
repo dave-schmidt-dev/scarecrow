@@ -133,7 +133,13 @@ def parse_device_plist(payload: bytes, elapsed_seconds: float) -> dict:
     }
 
 
-def device_cost(samples: list[dict], metric: str, duration: float, work: int) -> dict:
+def device_cost(
+    samples: list[dict],
+    metric: str,
+    duration: float,
+    work: int,
+    semantics="instantaneous",
+) -> dict:
     """Integrate full post-warmup device coverage; unavailable never becomes zero."""
     from benchmarks.live_summary_cadence import pct
 
@@ -171,10 +177,22 @@ def device_cost(samples: list[dict], metric: str, duration: float, work: int) ->
         and samples[-1]["elapsed_seconds"] == duration
         and all(v is not None for v in values)
     )
+    require(
+        semantics
+        in {"instantaneous", "interval_end_average", "interval_start_average"},
+        "device timestamp semantics",
+    )
     integral = None
     if available:
         integral = sum(
-            (a[field] + b[field]) / 2 * (b["elapsed_seconds"] - a["elapsed_seconds"])
+            (
+                b[field]
+                if semantics == "interval_end_average"
+                else a[field]
+                if semantics == "interval_start_average"
+                else (a[field] + b[field]) / 2
+            )
+            * (b["elapsed_seconds"] - a["elapsed_seconds"])
             for a, b in pairwise(samples)
         )
         integral /= work * (1000 if field == "power_mw" else 1)
@@ -384,10 +402,13 @@ class MeasurementWindow:
         )
         require(
             all(
-                isinstance(v, str)
-                and len(v) == 64
-                and all(c in "0123456789abcdef" for c in v)
-                for v in expected_identity.values()
+                (v is None and key.startswith("stt_"))
+                or (
+                    isinstance(v, str)
+                    and len(v) == 64
+                    and all(c in "0123456789abcdef" for c in v)
+                )
+                for key, v in expected_identity.items()
             ),
             "runtime identity hashes",
         )
@@ -398,6 +419,7 @@ class MeasurementWindow:
 
         self.model_path = Path(model_path).resolve()
         self.expected = dict(expected_identity)
+        self._identity_frozen = all(v is not None for v in self.expected.values())
         self.identity_probe, self.device_probe = identity_probe, device_probe
         self.clock, self.sleep = clock, sleep
         self.sampler = sampler or ResourceSampler(clock=clock)
@@ -408,22 +430,48 @@ class MeasurementWindow:
         self.samples = []
         self.failures = []
 
-    def preflight(self):
-        """Require identity evidence before constructing any inference runtime."""
+    def preflight(self, *, bootstrap=False, freeze=False):
+        """Check capability before load, then bind actual identity at readiness."""
+        if not self._identity_frozen and bootstrap:
+            require(
+                self.identity_probe.capability(),
+                "passive provenance capability unavailable",
+            )
+            return
+        actual = self.identity_probe()
         require(
-            self.identity_probe() == self.expected, "runtime identity unavailable/drift"
+            isinstance(actual, dict)
+            and set(actual) == self.IDENTITY_FIELDS
+            and all(
+                isinstance(v, str)
+                and len(v) == 64
+                and all(c in "0123456789abcdef" for c in v)
+                for v in actual.values()
+            ),
+            "runtime identity unavailable/drift",
         )
+        if not self._identity_frozen:
+            require(
+                freeze
+                and all(
+                    actual[k] == self.expected[k] for k in ("model_hash", "config_hash")
+                ),
+                "static identity drift",
+            )
+            self.expected = dict(actual)
+            self._identity_frozen = True
+        require(actual == self.expected, "runtime identity unavailable/drift")
 
     def ready(self, child):
         self.child, self.pid = child, child.pid
-        self.preflight()
+        self.preflight(freeze=True)
         require(child.alive(), "owned child not alive at readiness")
         self.ready_at = self.clock()
         self.on_boundary(
             "ready", {"monotonic_seconds": self.ready_at, "owned_pid": self.pid}
         )
 
-    def _observe(self):
+    def _observe(self, *, poll=False):
         require(
             self.child is not None
             and self.child.pid == self.pid
@@ -432,39 +480,50 @@ class MeasurementWindow:
         )
         self.preflight()
         before = self.clock()
-        row = self.device_probe()
+        previous = self.samples[-1]["monotonic_seconds"] if self.samples else None
+        if hasattr(self.device_probe, "drain"):
+            rows = (
+                self.device_probe.drain(after=previous)
+                if poll
+                else self.device_probe.boundary(after=previous)
+            )
+        else:
+            rows = [self.device_probe()]
         after = self.clock()
-        require(
-            isinstance(row, dict)
-            and set(row)
-            == {"monotonic_seconds", "scope", "power_mw", "occupancy_percent"},
-            "device sample unavailable",
-        )
-        require(
-            number(row["monotonic_seconds"])
-            and before <= row["monotonic_seconds"] <= after,
-            "unobserved device timestamp",
-        )
-        require(row["scope"] == "system_wide_device", "device scope")
-        for field in ("power_mw", "occupancy_percent"):
-            value = row[field]
-            require(value is None or (number(value) and value >= 0), "device value")
-        require(
-            row["occupancy_percent"] is None or row["occupancy_percent"] <= 100,
-            "device occupancy",
-        )
-        require(
-            row["power_mw"] is not None or row["occupancy_percent"] is not None,
-            "device counters unavailable",
-        )
-        require(
-            not self.samples
-            or row["monotonic_seconds"] > self.samples[-1]["monotonic_seconds"],
-            "device timestamp drift",
-        )
-        self.sampler.sample((self.pid,), force=True)
-        self.samples.append(dict(row))
-        return row["monotonic_seconds"]
+        require(len(self.samples) + len(rows) <= 10000, "device sample limit")
+        for row in rows:
+            require(
+                isinstance(row, dict)
+                and set(row)
+                == {"monotonic_seconds", "scope", "power_mw", "occupancy_percent"},
+                "device sample unavailable",
+            )
+            stamp = row["monotonic_seconds"]
+            require(
+                number(stamp)
+                and (previous if previous is not None else before) <= stamp <= after,
+                "unobserved device timestamp",
+            )
+            require(row["scope"] == "system_wide_device", "device scope")
+            for field in ("power_mw", "occupancy_percent"):
+                value = row[field]
+                require(value is None or (number(value) and value >= 0), "device value")
+            require(
+                row["occupancy_percent"] is None or row["occupancy_percent"] <= 100,
+                "device occupancy",
+            )
+            require(
+                row["power_mw"] is not None or row["occupancy_percent"] is not None,
+                "device counters unavailable",
+            )
+            require(
+                not self.samples or stamp > self.samples[-1]["monotonic_seconds"],
+                "device timestamp drift",
+            )
+            self.samples.append(dict(row))
+        if rows:
+            self.sampler.sample((self.pid,), force=True)
+            return rows[0 if previous is None else -1]["monotonic_seconds"]
 
     def begin(self):
         require(
@@ -479,7 +538,7 @@ class MeasurementWindow:
     def poll(self):
         """Observe intermediate counters without synthesizing interval endpoints."""
         if self.t0 is not None and self.clock() > self.samples[-1]["monotonic_seconds"]:
-            self._observe()
+            self._observe(poll=True)
 
     def finish(self):
         """Capture tf and owned resources before caller teardown; missing fails closed."""
@@ -513,6 +572,15 @@ class MeasurementWindow:
             for row in self.samples
         ]
         return {
+            **(
+                {
+                    "device_timestamp_semantics": self.device_probe.schema[
+                        "timestamp_semantics"
+                    ]
+                }
+                if hasattr(self.device_probe, "schema")
+                else {}
+            ),
             "measurement_status": "COMPLETE",
             "runtime_identity": self.expected,
             "ready_monotonic_seconds": self.ready_at,
@@ -528,3 +596,173 @@ class MeasurementWindow:
                 last["monotonic_seconds"],
             ],
         }
+
+
+class NulPlistDeviceProbe:
+    """Bounded ordered producer samples; regular drain never waits for new data."""
+
+    def __init__(
+        self,
+        read_chunk,
+        *,
+        schema,
+        clock=time.monotonic,
+        wall_clock=time.time,
+        sleep=time.sleep,
+        progress=None,
+        timeout=5.0,
+    ):
+        require(
+            isinstance(schema, dict)
+            and schema.get("schema_version") == 1
+            and schema.get("verification") == "owner_verified_sample",
+            "device schema unavailable",
+        )
+        require(
+            set(schema)
+            == {
+                "schema_version",
+                "verification",
+                "timestamp_kind",
+                "timestamp_key",
+                "timestamp_semantics",
+                "power_unit",
+                "occupancy_unit",
+                "power_path",
+                "occupancy_path",
+                "sample_sha256",
+            },
+            "device schema fields",
+        )
+        require(
+            schema.get("timestamp_kind") in {"utc_datetime", "unix_seconds"}
+            and isinstance(schema.get("timestamp_key"), str),
+            "producer timestamp schema",
+        )
+        require(
+            schema.get("timestamp_semantics")
+            in {"instantaneous", "interval_end_average", "interval_start_average"},
+            "producer timestamp semantics",
+        )
+        require(
+            schema.get("power_unit") == "mW"
+            and schema.get("occupancy_unit") == "percent",
+            "producer counter units",
+        )
+        for key in ("power_path", "occupancy_path"):
+            path = schema.get(key)
+            require(
+                isinstance(path, list)
+                and 0 < len(path) <= 8
+                and all(isinstance(k, str) and 0 < len(k) <= 100 for k in path),
+                "producer counter paths",
+            )
+        receipt = schema.get("sample_sha256")
+        require(
+            isinstance(receipt, str)
+            and len(receipt) == 64
+            and all(c in "0123456789abcdef" for c in receipt),
+            "verified sample receipt",
+        )
+        require(number(timeout) and 0 < timeout <= 30, "device read deadline")
+        self.read_chunk, self.schema = read_chunk, dict(schema)
+        self.clock, self.wall_clock, self.sleep = clock, wall_clock, sleep
+        self.progress = progress or (lambda: None)
+        self.timeout, self.buffer = timeout, b""
+        self.offset = self.last_stamp = None
+        self.calibrations = []
+
+    def _decode(self, frame):
+        import datetime
+        import plistlib
+
+        data = plistlib.loads(frame)
+        require(isinstance(data, dict), "device plist object")
+        stamp = data.get(self.schema["timestamp_key"])
+        if self.schema["timestamp_kind"] == "utc_datetime":
+            require(isinstance(stamp, datetime.datetime), "producer UTC timestamp")
+            stamp = stamp.replace(tzinfo=datetime.UTC).timestamp()
+        require(number(stamp), "producer timestamp missing")
+        before = self.clock()
+        wall = self.wall_clock()
+        after = self.clock()
+        require(after - before <= 0.01, "clock calibration uncertainty")
+        offset = wall - (before + after) / 2
+        require(
+            self.offset is None or abs(offset - self.offset) <= 0.01,
+            "producer clock drift",
+        )
+        self.offset = offset
+        sample_time = (before + after) / 2 + (stamp - wall)
+        require(sample_time <= after, "future producer timestamp")
+        require(
+            self.last_stamp is None or sample_time > self.last_stamp,
+            "producer sample order",
+        )
+        self.last_stamp = sample_time
+        values = []
+        for name in ("power_path", "occupancy_path"):
+            value = data
+            for key in self.schema[name]:
+                value = value.get(key) if isinstance(value, dict) else None
+            require(value is None or (number(value) and value >= 0), "device counter")
+            values.append(value)
+        require(values[1] is None or values[1] <= 100, "residency percent")
+        require(len(self.calibrations) < 10000, "device calibration limit")
+        self.calibrations.append(
+            dict(
+                monotonic_before=before,
+                monotonic_after=after,
+                wall_seconds=wall,
+                producer_wall_seconds=stamp,
+            )
+        )
+        return dict(
+            monotonic_seconds=sample_time,
+            scope="system_wide_device",
+            power_mw=values[0],
+            occupancy_percent=values[1],
+        )
+
+    def drain(self, *, after=None):
+        """Drain every complete ordered frame available now, with bounded work."""
+        rows = []
+        for _ in range(16):
+            chunk = self.read_chunk()
+            require(
+                isinstance(chunk, bytes) and len(chunk) <= 65536, "device read size"
+            )
+            self.buffer += chunk
+            require(len(self.buffer) <= 1024 * 1024, "device frame byte limit")
+            while b"\0" in self.buffer:
+                frame, self.buffer = self.buffer.split(b"\0", 1)
+                row = self._decode(frame)
+                if after is None or row["monotonic_seconds"] > after:
+                    rows.append(row)
+                require(len(rows) <= 256, "device poll sample limit")
+            if not chunk:
+                return rows
+        raise ValueError("device poll byte limit")
+
+    def boundary(self, *, after=None):
+        """Wait only at t0/tf, retaining intervening in-window samples as well."""
+        started = last_progress = self.clock()
+        rows = []
+        while self.clock() - started < self.timeout:
+            drained = self.drain(after=after)
+            rows.extend(
+                row
+                for row in drained
+                if after is not None or row["monotonic_seconds"] >= started
+            )
+            require(len(rows) <= 10000, "device boundary sample limit")
+            if rows and rows[-1]["monotonic_seconds"] >= started:
+                return rows
+            if self.clock() - last_progress >= 1:
+                self.progress()
+                last_progress = self.clock()
+            self.sleep(0.01)
+        raise ValueError("fresh producer sample unavailable before deadline")
+
+    def __call__(self):
+        return self.boundary()[0]

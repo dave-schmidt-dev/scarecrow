@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Content-free resource comparison adapter; never executes a replay or device probe."""
+"""Content-free comparison and owner-authorized adapter to the sole cadence replay."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
+import subprocess
 import sys
+import uuid
 from pathlib import Path
 from statistics import median
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -80,8 +85,15 @@ def validate_trial(trial: dict) -> None:
     """Reject text, unknown fields, incomplete work and invented process GPU data."""
     require(
         isinstance(trial, dict)
-        and set(trial) in (TRIAL_FIELDS, TRIAL_FIELDS | {"runtime_identity_hash"}),
+        and TRIAL_FIELDS
+        <= set(trial)
+        <= TRIAL_FIELDS | {"runtime_identity_hash", "device_timestamp_semantics"},
         "trial fields",
+    )
+    require(
+        trial.get("device_timestamp_semantics", "instantaneous")
+        in {"instantaneous", "interval_end_average", "interval_start_average"},
+        "device timestamp semantics",
     )
     if "runtime_identity_hash" in trial:
         _hash(trial["runtime_identity_hash"])
@@ -164,6 +176,7 @@ def compare(receipt: dict) -> dict:
         key = (
             tuple(trial[f] for f in (*HASH_FIELDS, "completed_work")),
             trial.get("runtime_identity_hash"),
+            trial.get("device_timestamp_semantics", "instantaneous"),
         )
         if identity is None:
             identity = key
@@ -174,6 +187,7 @@ def compare(receipt: dict) -> dict:
                 metric,
                 trial["duration_seconds"],
                 trial["completed_work"],
+                trial.get("device_timestamp_semantics", "instantaneous"),
             )
         )
     passed = []
@@ -303,6 +317,310 @@ def select_schedule_policy(
     }
 
 
+class PassiveIdentityProbe:
+    """Read supported cached metadata only; configured names cannot prove identity."""
+
+    def __init__(self, model_hash, config_hash, model_id, status=None, verify=None):
+        self.base = dict(model_hash=model_hash, config_hash=config_hash)
+        self.model_id = model_id
+        self.verify = verify or (lambda: None)
+        if status is None:
+            from speech_stack.client import status as supported_status
+
+            status = supported_status
+        self.status = status
+
+    def capability(self):
+        self.verify()
+        return self.status(timeout=2.0).get("runtime_provenance_schema") == 1
+
+    def __call__(self):
+        self.verify()
+        snapshot = self.status(timeout=2.0)
+        require(snapshot.get("runtime_provenance_schema") == 1, "identity capability")
+        runtime = snapshot.get("runtime_provenance")
+        require(
+            isinstance(runtime, dict) and runtime.get("schema_version") == 1,
+            "actual loaded STT identity unavailable",
+        )
+        require(
+            type(runtime.get("worker_pid")) is int
+            and runtime["worker_pid"] > 0
+            and isinstance(runtime.get("worker_instance"), str)
+            and len(runtime["worker_instance"]) == 32,
+            "actual worker provenance",
+        )
+        records = [
+            r for r in runtime.get("stt", []) if r.get("model_id") == self.model_id
+        ]
+        require(len(records) == 1, "selected loaded STT unavailable")
+        value = records[0].get("provenance", {})
+        require(
+            value.get("schema_version") == 1
+            and value.get("identity_kind") == "resolved_artifact_provenance"
+            and value.get("weight_sha256") is None,
+            "actual artifact provenance",
+        )
+        artifacts, backend = value.get("artifacts", {}), value.get("backend", {})
+        for name in ("config", "weight"):
+            row = artifacts.get(name, {})
+            require(
+                isinstance(row.get("resolved_path"), str)
+                and all(
+                    type(row.get(k)) is int and row[k] > 0
+                    for k in ("size_bytes", "mtime_ns", "inode")
+                ),
+                "artifact stamp",
+            )
+        _hash(artifacts["config"].get("sha256"))
+        require(
+            backend.get("implementation") == "parakeet_mlx"
+            and all(
+                isinstance(backend.get(k), str) and backend[k]
+                for k in ("distribution_version", "mlx_version")
+            ),
+            "backend provenance",
+        )
+        for key in ("module_sha256", "loader_sha256", "wrapper_sha256"):
+            _hash(backend.get(key))
+        return {
+            **self.base,
+            "stt_model_hash": digest(artifacts),
+            "stt_backend_hash": digest(backend),
+            "stt_worker_identity": digest(
+                {k: runtime[k] for k in ("worker_pid", "worker_instance")}
+            ),
+        }
+
+
+def measure(args):
+    """Execute existing replay only after explicit setup; never start a collector.
+
+    The pin reuses previously verified GGUF bytes, with a current stat bound to
+    this run. STT hashes fingerprint actual provenance, not weight-byte SHA256.
+    Identical-policy roles are a no-gain control; this applies no optimization.
+    """
+    from benchmarks import live_summary_cadence as cadence
+    from benchmarks._pipeline_qualification.resources import (
+        MeasurementWindow,
+        NulPlistDeviceProbe,
+    )
+    from scarecrow.config import Config
+
+    require(
+        os.environ.get("SCARECROW_GPU_COLLECTION_AUTHORIZED") == "1",
+        "explicit measurement authority unavailable",
+    )
+    for path in (args.model_pin, args.device_schema):
+        require(path.stat().st_size <= 1024 * 1024, "setup byte limit")
+    pin = json.loads(args.model_pin.read_text())["existing_assets_metadata_verified"]
+    schema = json.loads(args.device_schema.read_text())
+    # Validate schema before constructing a status client or loading any model.
+    NulPlistDeviceProbe(lambda: b"", schema=schema)
+    model = Path(pin["path"]).resolve()
+    _hash(pin["sha256"])
+    require(
+        all(
+            type(pin.get(k)) is int and pin[k] > 0
+            for k in ("size_bytes", "mtime_ns", "inode")
+        ),
+        "historical verification stamp unavailable",
+    )
+    stamp = model.stat()
+    require(
+        (stamp.st_size, stamp.st_mtime_ns, stamp.st_ino)
+        == (pin["size_bytes"], pin["mtime_ns"], pin["inode"]),
+        "historical GGUF pin drift",
+    )
+    require(not cadence.app_recording(), "ScarecrowMac is running")
+    cfg = Config()
+    frozen = {
+        "workload": synthetic_workload(),
+        "policy": "unchanged_defaults",
+        "chunk": 6.0,
+        "speed": 1.0,
+        "stt_model_id": cfg.PARAKEET_MODEL,
+        "model_stat": [stamp.st_size, stamp.st_mtime_ns, stamp.st_ino],
+        "device_schema_digest": digest(schema),
+    }
+    # Bounded source bytes bind effective defaults and adapter code, not environment secrets.
+    import hashlib
+
+    source_paths = [
+        Path(cadence.__file__),
+        Path(__file__),
+        Path(sys.modules[Config.__module__].__file__),
+    ]
+    source_paths += [
+        cadence.PROJECT_ROOT / "scarecrow" / name
+        for name in (
+            "live_summary.py",
+            "live_summary_scheduling.py",
+            "live_summary_requests.py",
+            "live_summary_child.py",
+        )
+    ]
+    source_paths.append(Path(__file__).parent / "_pipeline_qualification/resources.py")
+
+    def source_hashes():
+        hashes = {}
+        for path in source_paths:
+            require(
+                path.stat().st_size <= 1024 * 1024, "configuration source byte limit"
+            )
+            hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return hashes
+
+    frozen["sources"] = source_hashes()
+    plan = dry_plan(pin["sha256"], digest(frozen), args.metric, args.pairs)
+
+    def verify_static():
+        current = model.stat()
+        require(
+            (current.st_size, current.st_mtime_ns, current.st_ino)
+            == (stamp.st_size, stamp.st_mtime_ns, stamp.st_ino),
+            "selected GGUF stat drift",
+        )
+        require(source_hashes() == frozen["sources"], "configuration source drift")
+
+    probe = PassiveIdentityProbe(
+        plan["model_hash"],
+        plan["config_hash"],
+        cfg.PARAKEET_MODEL,
+        verify=verify_static,
+    )
+    initial = dict(
+        probe.base, stt_model_hash=None, stt_backend_hash=None, stt_worker_identity=None
+    )
+    scratch = descriptor = scratch_stamp = None
+    receipt = dict(schema_version=1, frozen_plan=plan, trials=[])
+    output = {
+        "status": "INCOMPLETE",
+        "receipt": receipt,
+        "metadata": {
+            "frozen_configuration": frozen,
+            "device_schema": schema,
+            "device_schema_digest": digest(schema),
+            "policy": "unchanged_defaults_no_gain_control",
+            "weight_pin_rescanned": False,
+            "cleanup_errors": [],
+        },
+    }
+    metadata = output["metadata"]
+    scratch_id = "scarecrow-gpu-" + uuid.uuid4().hex
+    base = Path(os.environ.get("TMPDIR", ""))
+    require(base.is_absolute(), "absolute TMPDIR required")
+    owned_root = base.resolve() / scratch_id
+    try:
+        descriptor = os.open(args.device_stream, os.O_RDONLY | os.O_NONBLOCK)
+
+        def read_chunk():
+            try:
+                return os.read(descriptor, 65536)
+            except BlockingIOError:
+                return b""
+
+        device = NulPlistDeviceProbe(
+            read_chunk,
+            schema=schema,
+            progress=lambda: print("waiting for producer sample", file=sys.stderr),
+        )
+        metadata["device_clock_calibrations"] = device.calibrations
+        raw = subprocess.check_output(
+            [str(Path.home() / ".agent/bin/scratch-dir"), "gpu"],
+            text=True,
+            env={
+                **os.environ,
+                "TMPDIR": str(base.resolve()),
+                "AGENT_SCRATCH_ID": scratch_id,
+            },
+        ).strip()
+        candidate = Path(raw)
+        require(
+            bool(raw)
+            and candidate.is_absolute()
+            and not candidate.is_symlink()
+            and candidate.parent == owned_root
+            and candidate.resolve() == candidate
+            and candidate.name.startswith("gpu.")
+            and len(candidate.name) > 4
+            and candidate.is_dir()
+            and candidate.stat().st_uid == os.getuid(),
+            "invalid owned scratch child",
+        )
+        scratch, scratch_stamp = candidate, candidate.stat()
+        replay_args = SimpleNamespace(
+            chunk=6.0, speed=1.0, synthetic=True, summary_timeout=60.0
+        )
+        pcm = cadence.generated_pcm(plan["workload"])
+        identity = None
+        for index, role in enumerate(plan["trial_order"]):
+            verify_static()
+            window = MeasurementWindow(
+                model_path=model,
+                expected_identity=initial,
+                identity_probe=probe,
+                device_probe=device,
+            )
+            result = cadence.replay(
+                f"{index}-{role}", model, pcm, replay_args, scratch, measurement=window
+            )
+            trial = trial_from_replay(
+                plan,
+                result,
+                role=role,
+                **{
+                    k: result[k]
+                    for k in (
+                        "warmup_seconds",
+                        "duration_seconds",
+                        "device_samples",
+                        "owned_processes",
+                    )
+                },
+            )
+            receipt["trials"].append(trial)
+            current = trial.get("runtime_identity_hash")
+            require(
+                identity is None or current == identity,
+                "cross-trial runtime identity drift",
+            )
+            identity = current
+        output["comparison"] = compare(receipt)
+        output["status"] = "COMPLETE"
+    except (
+        EvidenceError,
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RuntimeError,
+    ) as exc:
+        output["status"] = "FAILED"
+        output["failure_reason"] = (
+            str(exc) if isinstance(exc, EvidenceError) else type(exc).__name__
+        )
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                metadata["cleanup_errors"].append("device descriptor close failed")
+        if scratch is not None:
+            try:
+                require(
+                    not scratch.is_symlink()
+                    and scratch.resolve() == scratch
+                    and scratch.parent == owned_root
+                    and scratch.stat().st_ino == scratch_stamp.st_ino,
+                    "owned scratch changed before cleanup",
+                )
+                shutil.rmtree(scratch)
+            except (OSError, EvidenceError):
+                metadata["cleanup_errors"].append("owned scratch cleanup failed")
+    return output
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -313,17 +631,26 @@ def main() -> int:
     dry.add_argument("--pairs", type=int, default=3)
     check = sub.add_parser("compare")
     check.add_argument("receipt", type=Path)
+    run = sub.add_parser("measure")
+    run.add_argument("--model-pin", type=Path, required=True)
+    run.add_argument("--device-schema", type=Path, required=True)
+    run.add_argument("--device-stream", type=Path, required=True)
+    run.add_argument("--metric", choices=METRICS, required=True)
+    run.add_argument("--pairs", type=int, default=3)
     args = parser.parse_args()
     try:
         if args.command == "dry-run":
             result = dry_plan(
                 args.model_hash, args.config_hash, args.metric, args.pairs
             )
+        elif args.command == "measure":
+            result = measure(args)
         else:
             require(args.receipt.stat().st_size <= 1024 * 1024, "receipt byte limit")
-            result = compare(json.loads(args.receipt.read_text()))
+            payload = json.loads(args.receipt.read_text())
+            result = compare(payload.get("receipt", payload))
         print(json.dumps(result))
-        return 0
+        return 2 if result.get("status") == "FAILED" else 0
     except (EvidenceError, OSError, ValueError, TypeError, KeyError):
         print("Invalid or unavailable content-free receipt", file=sys.stderr)
         return 2
@@ -401,6 +728,8 @@ def trial_from_replay(
     }
     if result.get("measurement_status") == "COMPLETE":
         trial["runtime_identity_hash"] = digest(result["runtime_identity"])
+    if "device_timestamp_semantics" in result:
+        trial["device_timestamp_semantics"] = result["device_timestamp_semantics"]
     validate_trial(trial)
     return trial
 

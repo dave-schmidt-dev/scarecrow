@@ -18,4 +18,4 @@ if [[ $EUID != 0 ]]; then
   exit 2
 fi
 echo 'Collecting bounded system-wide GPU samples; no PID GPU attribution.' >&2
-exec /usr/bin/powermetrics --samplers gpu_power -i "$INTERVAL" -n "$SAMPLES" --format plist
+exec /usr/bin/powermetrics --samplers gpu_power -i "$INTERVAL" -n "$SAMPLES" --format plist --buffer-size 0
