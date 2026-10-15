@@ -265,3 +265,127 @@ def test_host_cleanup_attempts_every_resource_after_stop_restore_or_child_failur
     )
     assert probe.close() is False
     assert attempts == ["self-close", "capture-close", "child-kill", "graph-destroy"]
+
+
+@pytest.mark.parametrize(
+    "boundary,stage,kind",
+    [
+        ("aggregate_exception", "aggregate_constructor", "exception"),
+        ("aggregate_none", "aggregate_constructor", "returned_none"),
+        ("binding", "binding_read_description", "exception"),
+        ("description", "binding_read_description", "exception"),
+        ("input_construct", "input_stream", "exception"),
+        ("input_start", "input_stream", "exception"),
+        ("output_construct", "own_output", "exception"),
+        ("output_start", "own_output", "exception"),
+        ("identity_exception", "owned_identity", "exception"),
+        ("identity_timeout", "owned_identity", "timeout"),
+    ],
+)
+def test_host_startup_boundaries_emit_only_fixed_envelope_and_cleanup(
+    tmp_path, monkeypatch, boundary, stage, kind
+):
+    import sys
+    from types import SimpleNamespace
+
+    events, acquired, streams = [], [], []
+    private = "PRIVATE-exception-path-identity-pcm"
+
+    def fail():
+        raise RuntimeError(private)
+
+    def aggregate(_mic_uid):
+        if boundary == "aggregate_exception":
+            fail()
+        if boundary == "aggregate_none":
+            return None
+        acquired.append(True)
+        return SimpleNamespace(
+            tap_id=31,
+            tap_uuid="fixture",
+            aggregate_id=71,
+            device_index=0,
+            sample_rate=48000,
+            mic_channels=1,
+            tap_channels=2,
+        )
+
+    def stream(name, **kwargs):
+        if boundary == name + "_construct":
+            fail()
+        streams.append(name)
+        return SimpleNamespace(
+            start=lambda: fail() if boundary == name + "_start" else None,
+            stop=lambda: events.append(name + "_stop"),
+            close=lambda: events.append(name + "_close"),
+        )
+
+    api = SimpleNamespace(
+        supports_bundle_routing=lambda: True,
+        read_description=lambda _id: fail() if boundary == "description" else object(),
+        set_description=lambda *args: events.append("restore"),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sounddevice",
+        SimpleNamespace(
+            InputStream=lambda **kw: stream("input", **kw),
+            OutputStream=lambda **kw: stream("output", **kw),
+        ),
+    )
+    monkeypatch.setattr("scarecrow.audio_tap.create_mic_tap_aggregate", aggregate)
+    monkeypatch.setattr(
+        "scarecrow.audio_tap.existing_tap_binding",
+        lambda handle: fail() if boundary == "binding" else object(),
+    )
+    monkeypatch.setattr(
+        "scarecrow.audio_tap.destroy_mic_tap_aggregate",
+        lambda handle: events.append("destroy"),
+    )
+    monkeypatch.setattr(
+        "scarecrow.tap_routing_binding.LazyCoreAudioTapAPI", lambda: api
+    )
+    monkeypatch.setattr(
+        "scarecrow.tap_routing_binding.CATapRoutingBinding", lambda api: object()
+    )
+    monkeypatch.setattr(
+        "scarecrow.tap_routing_binding.strict_process_observations",
+        lambda: fail() if boundary == "identity_exception" else [],
+    )
+    monkeypatch.setattr(module.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        module.subprocess,
+        "Popen",
+        lambda *args, **kwargs: SimpleNamespace(
+            poll=lambda: None,
+            terminate=lambda: events.append("child_stop"),
+            wait=lambda **kw: 0,
+        ),
+    )
+    clock = iter((0, 0, 11))
+    monkeypatch.setattr(module.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    probe = module.HostToneProbe(
+        SimpleNamespace(mic_uid="synthetic"), tmp_path, lambda _: None
+    )
+    result = module.qualify(probe, candidate="a" * 40, progress=lambda _: None)
+    assert result["startup_failure"] == {"startup_stage": stage, "error_kind": kind}
+    assert result["state"] == "unavailable"
+    assert result["qualified"] is False and result["synthetic_verified"] is False
+    assert private not in json.dumps(result)
+    assert events.count("child_stop") == 2
+    assert events.count("destroy") == len(acquired)
+    assert all(name + "_close" in events for name in streams)
+
+
+def test_startup_failure_envelope_rejects_unlisted_backend_diagnostics():
+    probe = FakeProbe()
+    probe.startup_stage = {"private": "inventory"}
+    probe.startup_error_kind = "arbitrary-class-or-message"
+    probe.start = lambda: (_ for _ in ()).throw(RuntimeError("private"))
+    result = module.qualify(probe, candidate="a" * 40, progress=lambda _: None)
+    assert result["startup_failure"] == {
+        "startup_stage": "unknown",
+        "error_kind": "exception",
+    }
+    assert probe.closed and not result["qualified"]

@@ -73,6 +73,22 @@ def measure(samples, rate):
     return tones, float(math.sqrt(float((remaining**2).sum())))
 
 
+_STARTUP_STAGES = frozenset(
+    {
+        "unknown",
+        "dependencies",
+        "support",
+        "synthetic_apps",
+        "aggregate_constructor",
+        "binding_read_description",
+        "input_stream",
+        "own_output",
+        "owned_identity",
+    }
+)
+_STARTUP_ERROR_KINDS = frozenset({"exception", "returned_none", "timeout"})
+
+
 def qualify(backend, *, candidate, progress, live=False):
     """Exercise same identities throughout; fakes cannot issue live qualification."""
     from scarecrow.tap_routing_binding import native_macos_version
@@ -94,8 +110,10 @@ def qualify(backend, *, candidate, progress, live=False):
         ),
     }
     identity = None
+    starting = True
     try:
         backend.start()
+        starting = False
         identity = backend.identity()
         if len(identity) != 3 or not all(identity):
             raise ValueError("owned tap identity unavailable")
@@ -132,6 +150,17 @@ def qualify(backend, *, candidate, progress, live=False):
         result["state"] = "qualified" if result["qualified"] else "synthetic_only"
     except Exception:
         result["reason"] = "tone qualification unavailable; production remains gated"
+        if starting:
+            stage = getattr(backend, "startup_stage", "unknown")
+            kind = getattr(backend, "startup_error_kind", "exception")
+            result["startup_failure"] = {
+                "startup_stage": stage
+                if isinstance(stage, str) and stage in _STARTUP_STAGES
+                else "unknown",
+                "error_kind": kind
+                if isinstance(kind, str) and kind in _STARTUP_ERROR_KINDS
+                else "exception",
+            }
     finally:
         try:
             clean = backend.close()
@@ -163,6 +192,8 @@ class HostToneProbe:
         self.api = None
         self.original = None
         self.self_stream = None
+        self.startup_stage = "dependencies"
+        self.startup_error_kind = "exception"
 
     def start(self):
         import numpy as np
@@ -175,9 +206,11 @@ class HostToneProbe:
             strict_process_observations,
         )
 
+        self.startup_stage = "support"
         self.api = LazyCoreAudioTapAPI()
         if not self.api.supports_bundle_routing():
             raise RuntimeError("macOS 26 required")
+        self.startup_stage = "synthetic_apps"
         self.progress("Building two disposable generated-tone apps")
         source = self.scratch / "Tone.swift"
         source.write_text(TONE_SWIFT)
@@ -217,14 +250,18 @@ class HostToneProbe:
         self.progress(
             "Opening generated-tone capture; system audio permission may be requested"
         )
+        self.startup_stage = "aggregate_constructor"
         self.handle = create_mic_tap_aggregate(self.args.mic_uid)
         if self.handle is None:
+            self.startup_error_kind = "returned_none"
             raise RuntimeError("aggregate unavailable")
         from scarecrow.audio_tap import existing_tap_binding
 
+        self.startup_stage = "binding_read_description"
         self.binding = existing_tap_binding(self.handle)
         self.adapter = CATapRoutingBinding(self.api)
         self.original = self.api.read_description(self.handle.tap_id)
+        self.startup_stage = "input_stream"
         self.stream = sd.InputStream(
             device=self.handle.device_index,
             samplerate=self.handle.sample_rate,
@@ -244,10 +281,12 @@ class HostToneProbe:
             phase[0] += frames
 
         self.self_dropped = False
+        self.startup_stage = "own_output"
         self.self_stream = sd.OutputStream(
             samplerate=RATE, channels=2, callback=own_tone, dtype="float32"
         )
         self.self_stream.start()
+        self.startup_stage = "owned_identity"
         deadline = time.monotonic() + 10
         required = {app[2] for app in self.apps}
         while time.monotonic() < deadline:
@@ -262,6 +301,7 @@ class HostToneProbe:
                 self.own_ids = own
                 return
             time.sleep(0.2)
+        self.startup_error_kind = "timeout"
         raise RuntimeError("exact synthetic identities unavailable")
 
     def identity(self):
