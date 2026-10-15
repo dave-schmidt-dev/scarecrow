@@ -276,3 +276,48 @@ def test_unknown_chunks_drain_to_one_envelope_and_differing_contexts_not_merged(
     assert len(coalesced) == 2
     assert coalesced[0] == env1
     assert coalesced[1] == env2
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        ((0, None), (None, 200_000_000)),
+        ((None, 100_000_000), (100_000_000, None)),
+        ((None, None), (None, None)),
+        ((0, 100_000_000), (100_000_000, 200_000_000)),
+    ],
+)
+def test_ack_compaction_preserves_mixed_none_timing(bounds):
+    from dataclasses import replace
+
+    from scarecrow.source_span_buffer import compact_acknowledged_spans
+
+    first = span(0).envelopes[0]
+    second = span(100).envelopes[0]
+    first = replace(
+        first,
+        monotonic_start_ns=bounds[0][0],
+        monotonic_end_ns=bounds[0][1],
+        availability="partial",
+        evidence_kind="archive_write_ack",
+    )
+    second = replace(
+        second,
+        monotonic_start_ns=bounds[1][0],
+        monotonic_end_ns=bounds[1][1],
+        availability="partial",
+        evidence_kind="archive_write_ack",
+    )
+    result = compact_acknowledged_spans(FrozenSpanMap((first, second)))
+    should_merge = bounds in (
+        ((None, None), (None, None)),
+        ((0, 100_000_000), (100_000_000, 200_000_000)),
+    )
+    assert len(result.spans) == (1 if should_merge else 2)
+    if should_merge:
+        merged = result.spans[0]
+        assert merged.sample_count == 200
+        assert merged.monotonic_start_ns == first.monotonic_start_ns
+        assert merged.monotonic_end_ns == second.monotonic_end_ns
+    else:
+        assert result.spans == (first, second)

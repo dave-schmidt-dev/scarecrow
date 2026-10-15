@@ -40,6 +40,9 @@ class StartupMixin:
             try:
                 self._session = self._make_session(payload)
                 self._register_session_address(self._session)
+                from .source_clocks import bind_source_factories
+
+                bind_source_factories(self, self._session)
                 self._begin_live_summary()
                 self._assert_hardware_open_admitted()
                 self._audio_recorder = self._make_recorder(self._session)
@@ -168,7 +171,7 @@ class StartupMixin:
                 retained = True
         if self.live_turn_sink is not None:
             try:
-                self.live_turn_sink.end()
+                self.live_turn_sink.end(deadline=self._terminal_deadline())
             except Exception as cleanup_error:
                 error.add_note(f"Startup transcript cleanup failed: {cleanup_error!r}")
                 retained = True

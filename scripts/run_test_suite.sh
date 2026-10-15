@@ -146,6 +146,8 @@ run_pytest() {
 
 # --- Run all test files in parallel ---
 TEST_FILES=(
+  tests/test_recording_document_compatibility.py
+  tests/test_participant_metadata.py
   tests/test_mac_design_hygiene.py
   tests/test_summary_requests.py
   tests/test_summary_versions.py
@@ -163,6 +165,8 @@ TEST_FILES=(
   tests/test_speaker_library_legacy_writer.py
   tests/test_speaker_identity_migration.py
   tests/test_capture_controls.py
+  tests/test_capture_callback_controls.py
+  tests/test_archive_spans.py
   tests/test_capture_compatibility.py
   tests/test_capture_preferences.py
   tests/test_component_readiness.py
@@ -251,6 +255,15 @@ TEST_FILES=(
   tests/test_recording_document.py
   tests/test_ios_mac_saved_recording.py
   tests/test_recording_voice_assignments.py
+  tests/test_recording_voice_deltas.py
+  tests/test_recording_effective_snapshot.py
+  tests/test_recording_trash_admission.py
+  tests/test_recording_export.py
+  tests/test_recording_export_storage.py
+  tests/test_recording_export_subtitles.py
+  tests/test_report_templates.py
+  tests/test_report_jobs.py
+  tests/test_recording_autoname.py
   tests/test_live_speaker_publication.py
   tests/test_speaker_assignment_consumers.py
   tests/test_legacy_speaker_membership.py
@@ -382,6 +395,7 @@ TEST_FILES=(
   tests/test_live_diarization_ipc.py
   tests/test_live_diarization_worker.py
   tests/test_live_speaker_reconciliation.py
+  tests/test_poststop_reconciliation.py
   tests/test_transcript_echo_review.py
   tests/test_source_clock_feed.py
   tests/test_aec_capture_lifecycle.py
@@ -445,6 +459,8 @@ TEST_FILES=(
   tests/test_summary_pipeline_consumers.py
   tests/test_summary_projection.py
   tests/test_native_summary_versions.py
+  tests/test_archive_component_jobs.py
+  tests/test_archive_model_cancellation.py
   tests/test_summary_templates.py
   tests/test_summary_context_plan.py
   tests/test_summary_live_draft.py

@@ -24,7 +24,12 @@ _STYLE_CORE = (
     "repeated or paraphrased facts already represented. Include only material "
     "key facts, decisions, commitments/actions, and unresolved questions. All-empty "
     "output is valid when nothing material is new. Do not drop commitments or "
-    "questions to limit the count. "
+    "questions to limit the count. Group related NEW facts within this update "
+    "into fewer, fuller substantive points instead of a separate point for each "
+    "small detail. Preserve every distinct meaningful fact and keep unrelated "
+    "topics separate. Decisions and actions may remain concise when complete. "
+    "Combine only supported facts; do not invent connections or rewrite prior "
+    "items. "
 )
 _STYLE_ATTRIBUTION = (
     "Use the supplied speaker ID/name map only. "

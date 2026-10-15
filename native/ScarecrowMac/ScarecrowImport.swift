@@ -293,7 +293,28 @@ public actor ScarecrowMacCanonicalCommitter {
 
         try FileManager.default.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
         let indexURL = recordingsDirectory.appendingPathComponent(".native-import-index.json")
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss'_phone'"
+        let initialIndex = try readIndex(indexURL)
+        let address = initialIndex[document.sessionID]?.directory ?? formatter.string(from: document.createdAt)
+        if let receipt = try tombstoneReceipt(address: address, package: package) {
+            return .init(disposition: .duplicate, receipt: receipt, receiptURL: nil)
+        }
+        let permit = try ScarecrowRecordingArchiveOperations.beginRead(
+            root: recordingsDirectory, recordingID: address)
+        defer { permit.close() }
+        let lockURL = recordingsDirectory.appendingPathComponent(".native-import.lock")
+        let descriptor = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw POSIXError(.EIO) }
+        defer { Darwin.close(descriptor) }
+        guard flock(descriptor, LOCK_EX) == 0 else { throw POSIXError(.EIO) }
+        defer { flock(descriptor, LOCK_UN) }
         var index = try readIndex(indexURL)
+        guard (index[document.sessionID]?.directory ?? formatter.string(from: document.createdAt)) == address else {
+            throw ScarecrowCloudError.invalidRecord("Import address changed; retry delivery")
+        }
+        try permit.checkCurrent()
         if let prior = index[document.sessionID] {
             guard prior.matches(document: document, manifestDigest: package.manifestDigest) else {
                 return .init(disposition: .quarantined, receipt: nil, receiptURL: nil)
@@ -305,6 +326,7 @@ public actor ScarecrowMacCanonicalCommitter {
                 manifestDigest: package.manifestDigest) else {
                 return .init(disposition: .quarantined, receipt: nil, receiptURL: nil)
             }
+            try permit.checkCurrent()
             try synchronizeCanonicalDirectory(directory)
             try durability.synchronizeFile(at: indexURL)
             try durability.synchronizeDirectory(at: recordingsDirectory)
@@ -316,9 +338,6 @@ public actor ScarecrowMacCanonicalCommitter {
                 receiptURL: directory.appendingPathComponent("phone_import.json"))
         }
 
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss'_phone'"
         let destination = recordingsDirectory.appendingPathComponent(
             formatter.string(from: document.createdAt), isDirectory: true)
         if FileManager.default.fileExists(atPath: destination.path) {
@@ -335,6 +354,7 @@ public actor ScarecrowMacCanonicalCommitter {
                     eventsBytes: document.eventsBytes,
                     manifestDigest: package.manifestDigest)
                 try synchronizeCanonicalDirectory(destination)
+                try permit.checkCurrent()
                 try writeIndexDurably(index, to: indexURL)
                 ScarecrowImportMarkerRecovery(recordingsDirectory: recordingsDirectory, durability: durability)
                     .clearCompletedMarker(in: destination)
@@ -389,6 +409,7 @@ public actor ScarecrowMacCanonicalCommitter {
             let marker = try ScarecrowNativeImportMarker.make()
             try marker.data.write(to: stage.appendingPathComponent(".active"), options: .atomic)
             try synchronizeCanonicalDirectory(stage)
+            try permit.checkCurrent()
             try FileManager.default.moveItem(at: stage, to: destination)
             try durability.synchronizeDirectory(at: destination)
             try durability.synchronizeDirectory(at: recordingsDirectory)
@@ -413,6 +434,42 @@ public actor ScarecrowMacCanonicalCommitter {
             }
             throw error
         }
+    }
+
+    private func tombstoneReceipt(
+        address: String, package: ScarecrowMacCanonicalStagedPackage
+    ) throws -> PhoneImportReceipt? {
+        guard let record = try ScarecrowRecordingArchiveOperations.readLedger(
+            root: recordingsDirectory, recordingID: address),
+            !["current", "cancelled", "failed", "restored"].contains(record["state"] as? String ?? "")
+        else { return nil }
+        guard let retained = record["phone_receipt"] as? [String: Any],
+              recordingWireInteger(retained["schema"]) == 1,
+              retained["address"] as? String == address,
+              let intent = record["intent_id"] as? String,
+              retained["intent_id"] as? String == intent,
+              let source = record["source_digest"] as? String,
+              retained["source_digest"] as? String == source,
+              let encoded = retained["receipt_data"] as? String, encoded.utf8.count <= 21848,
+              let raw = Data(base64Encoded: encoded), raw.count <= 16384,
+              SHA256.hash(data: raw).map({ String(format: "%02x", $0) }).joined()
+                == retained["receipt_sha256"] as? String,
+              let receipt = try? PhoneImportReceipt.decodeCanonical(raw),
+              receipt.version == 1, receipt.status == "imported",
+              try receipt.canonicalData() == raw
+        else { throw ScarecrowCloudError.invalidRecord("Retained import receipt is unavailable") }
+        let document = package.document
+        guard receipt.sessionID == document.sessionID,
+              receipt.manifestDigest == package.manifestDigest,
+              receipt.audioSHA256 == document.chunkSHA256,
+              receipt.audioByteCount == document.chunkBytes,
+              receipt.eventsSHA256 == document.eventsSHA256,
+              receipt.eventsByteCount == document.eventsBytes else {
+            throw ScarecrowNearbyError.integrityMismatch
+        }
+        // Incoming staged bytes were independently verified before this lookup.
+        // No canonical directory is opened or republished by receipt-only replay.
+        return receipt
     }
 
     private func readIndex(_ url: URL) throws -> ScarecrowMacImportIndex {

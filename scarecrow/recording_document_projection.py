@@ -6,17 +6,21 @@ import json
 import math
 
 from .recording_document import (
-    DocumentCorruptError,
     DocumentReadOnlyError,
     DocumentSourceConflictError,
     RecordingDocument,
     compute_entry_digest,
 )
+from .recording_document_metadata import FEATURE_KEYS
+from .recording_document_metadata import (
+    validate_projection_metadata as validate_projection_metadata,
+)
 
 VOICE_KEY = "__recording_voices_v1__"
 SUMMARY_KEY = "__selected_summary_v1__"
 ROSTER_NAMES_KEY = "__recording_roster_names_v1__"
-METADATA_KEYS = frozenset({VOICE_KEY, SUMMARY_KEY, ROSTER_NAMES_KEY})
+
+METADATA_KEYS = frozenset({VOICE_KEY, SUMMARY_KEY, ROSTER_NAMES_KEY}) | FEATURE_KEYS
 
 
 def scope_key(
@@ -80,7 +84,14 @@ def project_recording_document(doc: RecordingDocument) -> dict:
         if decision and entry.membership_proven:
             value["speaker"] = decision["name"]
         explicit = doc.entry_voice_overrides.get(entry.entry_id)
-        if explicit:
+        if explicit and (
+            explicit.get("provenance") == "human"
+            or not (
+                decision
+                and decision.get("provenance") == "human"
+                and entry.membership_proven
+            )
+        ):
             value["speaker"] = explicit["name"]
         fields.append(value)
     transcript = [
@@ -104,6 +115,14 @@ def project_recording_document(doc: RecordingDocument) -> dict:
         ),
         "visibility_digest": compute_entry_digest(visibility),
     }
+    participants = doc.participant_metadata.get("participants", [])
+    if any(
+        row.get("organization") or row.get("organizationRole") != "absent"
+        for row in participants
+    ):
+        digests["participant_metadata_digest"] = compute_entry_digest(
+            {"participants": participants}
+        )
     # Input identity is content-bound; selecting metadata does not invalidate it.
     input_digest = compute_entry_digest(
         {k: v for k, v in digests.items() if k != "checkpoint_digest"}
@@ -111,7 +130,12 @@ def project_recording_document(doc: RecordingDocument) -> dict:
     selected = doc.summary_selection
     result = {
         "schema_version": 1,
-        "document_schema_version": 2,
+        "document_schema_version": 3 if doc.document_version == 3 else 2,
+        **(
+            {"participant_metadata": doc.participant_metadata}
+            if doc.document_version == 3
+            else {}
+        ),
         "recording_id": doc.session_id,
         "base_revision": doc.base_revision,
         "revision": doc.revision,
@@ -234,7 +258,19 @@ def project_events(events: list[dict], projection: dict) -> list[dict]:
             output["_human_voice_override"] = (
                 decision.get("provenance") == "human"
                 and value.get("membership_proven") is True
-            ) or value["entry_id"] in projection.get("entry_voice_overrides", {})
+            ) or projection.get("entry_voice_overrides", {}).get(
+                value["entry_id"], {}
+            ).get("provenance") == "human"
+            if not output["_human_voice_override"] and (
+                projection.get("entry_voice_overrides", {})
+                .get(value["entry_id"], {})
+                .get("provenance")
+                == "live_detect"
+                or decision.get("provenance") == "live_detect"
+            ):
+                output["speaker_auto"] = True
+            else:
+                output.pop("speaker_auto", None)
         output["_recording_projection_digest"] = projection["projection_digest"]
         result.append(output)
     for value in projection["entries"]:
@@ -257,81 +293,6 @@ def project_events(events: list[dict], projection: dict) -> list[dict]:
                 }
             )
     return result
-
-
-def validate_projection_metadata(key: str, correction: object) -> None:
-    """Reject malformed or unknown extension semantics before projecting state."""
-    if (
-        not isinstance(correction, dict)
-        or type(correction.get("metadata_version")) is not int
-        or correction.get("metadata_version") != 1
-        or not isinstance(correction.get("value"), dict)
-    ):
-        raise DocumentCorruptError("unsupported recording metadata")
-    value = correction["value"]
-    if key == ROSTER_NAMES_KEY:
-        members, lines = value.get("members"), value.get("entries")
-        if (
-            not all(
-                isinstance(value.get(k), str) for k in ("recording_id", "source_sha256")
-            )
-            or not isinstance(members, list)
-            or not all(isinstance(name, str) and name for name in members)
-            or not isinstance(lines, dict)
-            or not all(
-                isinstance(entry_id, str)
-                and type(index) is int
-                and 0 <= index < len(members)
-                for entry_id, index in lines.items()
-            )
-        ):
-            raise DocumentCorruptError("invalid roster name metadata")
-        return
-    if key == SUMMARY_KEY:
-        if not all(
-            isinstance(value.get(k), str) and value[k]
-            for k in ("version_id", "input_digest", "manifest_digest")
-        ) or not isinstance(value.get("artifacts"), dict):
-            raise DocumentCorruptError("invalid summary selection metadata")
-        if not isinstance(value.get("current_input_digest", ""), str):
-            raise DocumentCorruptError("invalid summary selection metadata")
-        return
-    if set(value) != {"assignments", "entries"}:
-        raise DocumentCorruptError("invalid voice metadata fields")
-    for bucket in ("assignments", "entries"):
-        if not isinstance(value[bucket], dict):
-            raise DocumentCorruptError("invalid voice mapping")
-        for identity, decision in value[bucket].items():
-            if not isinstance(identity, str) or not isinstance(decision, dict):
-                raise DocumentCorruptError("invalid voice identity")
-            if (
-                not all(
-                    isinstance(decision.get(k), str) and decision[k]
-                    for k in (
-                        "recording_id",
-                        "run_id",
-                        "segment_id",
-                        "source",
-                        "cluster_label",
-                        "name",
-                    )
-                )
-                or type(decision.get("remember")) is not bool
-                or decision.get("provenance") != "human"
-            ):
-                raise DocumentCorruptError("invalid human voice decision")
-            if bucket == "assignments" and identity != scope_key(
-                decision["run_id"],
-                decision["segment_id"],
-                decision["source"],
-                decision["cluster_label"],
-            ):
-                raise DocumentCorruptError("voice scope key mismatch")
-            if bucket == "entries" and (
-                decision.get("entry_id") != identity
-                or decision.get("confirm_whole_entry") is not True
-            ):
-                raise DocumentCorruptError("whole-entry confirmation missing")
 
 
 def scoped_names(

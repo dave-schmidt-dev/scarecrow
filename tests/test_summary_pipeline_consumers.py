@@ -224,3 +224,37 @@ def test_targeted_and_manual_review_carry_children_without_mutating_parents(tmp_
         == 4
     )
     assert (session / "task_review.json").exists()
+
+
+def test_automatic_pipeline_refuses_to_regenerate_selected_human_text(
+    tmp_path, monkeypatch
+):
+    from scarecrow.summarizer.targeted_edits import publish_human_revision
+
+    store, session, job = synthetic(tmp_path)
+    admission = prepare_pipeline_admission(
+        store, Session(session), job, context_budget=4096
+    )
+    owner = ExistingOwner(FakeCompletion())
+    parent = generate_summary_version(
+        store, admission, owner=owner, select=True, pdf_adapter=fake_pdf
+    ).version
+    edited = publish_human_revision(
+        store,
+        session.name,
+        session / "summary_versions" / parent.version_id / "summary.md",
+        "Owner edited synthetic body",
+        expected_revision=1,
+        admission_id="human-edited",
+        select=True,
+        pdf_adapter=fake_pdf,
+    )
+    assert edited.selection == "selected"
+    monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *a, **k: False)
+    with pytest.raises(NativePipelineIncompleteError, match="explicit guarded rebase"):
+        run(store, session, job, owner, admission)
+    assert len(owner.llm.calls) == 1
+    assert (
+        store.load_document(session.name).summary_selection["version_id"]
+        == "human-edited"
+    )

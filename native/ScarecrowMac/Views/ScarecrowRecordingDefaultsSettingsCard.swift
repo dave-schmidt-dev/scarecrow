@@ -8,6 +8,7 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
     @State private var micSaveError: String?
     @State private var meetingTypeDraft: ScarecrowMeetingType
     @State private var savedMeetingType: ScarecrowMeetingType
+    @State private var automaticTitles: Bool
     @State private var didRestoreMicDraft = false
     @State private var didRestoreMeetingTypeDraft = false
     @SceneStorage("scarecrow.settings.recordingDefaults.micDraft") private var micDraftRestoration = ""
@@ -17,6 +18,7 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
 
     init(model: ScarecrowLocalRecorderViewModel) {
         self.model = model
+        _automaticTitles = State(initialValue: model.recordingDefaultsStore.automaticTitles)
         let names = model.defaultMicSpeakers
         _micRows = State(initialValue: Self.rows(for: names))
         _savedMicNames = State(initialValue: names)
@@ -46,6 +48,11 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
+                Toggle("Automatically title completed recordings", isOn: $automaticTitles)
+                    .accessibilityIdentifier("scarecrow.settings.recordingDefaults.automaticTitles")
+                    .onChange(of: automaticTitles) { _, enabled in model.recordingDefaultsStore.saveAutomaticTitles(enabled) }
+                Text("Uses the selected local model. Manual titles are always kept.")
+                    .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
                 Divider().overlay(Color.scarecrowBorder)
 
                 VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {

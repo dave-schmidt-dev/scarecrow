@@ -666,15 +666,17 @@ labels survive on the meters' accessibility elements.
 
 #### Current Mac candidate
 
-The current source candidate passed the registered Python suite (340/340 files),
-Ruff, formatting (635 files), canonical Vulture and the diff check. The full
-native Mac suite passed 799 tests with 2 existing skips and 0 failures. Three
-root XCUITest journeys passed with 0 failures; the focused visible
-CaptureActions/Context regression passed 5/5, and the registered UI-recording
-evidence contract passed. Test defaults returned to baseline and temporary root
-UI preferences were cleaned up without errors. The local delivery receipt tracks
-installation and owner-trial status. Owner acceptance, live GPU impact and real
-speaker accuracy remain separate open qualifications.
+The accepted Batch B1–B4 source checkpoint is
+`9f8f1cbfcb517628528609932c64d0b7bd80f802`. B4 closes 356 registered Python
+file gates and 880 unique native cases by retained runs plus affected causal fixes:
+872 passed, 8 headless skips, 0 unresolved failures. These are combined receipts,
+not a fresh full all-pass run. Affected static checks and the phase review passed.
+B5 tooling and its guarded source mechanism are checkpointed at
+`e4fab1523c92fcad03d66259cc2ac2f14b761738` with 124/124 affected synthetic cases
+and a validated review with no findings. Only B5.1 tooling is accepted as a completed
+task; B5.2 measurement and actual B5.3 tuning/completion remain pending. Final B6
+integration is pending. Earlier Capture UI receipts do not qualify installation,
+owner UX, GPU cost, C live routing or real speaker accuracy. See [Batch B acceptance](docs/batch-b-owner-acceptance.md).
 
 Capture Audio uses one microphone selector; the selected microphone and source
 mute/gain controls use gold selection styling, with concise pending, unknown, or
@@ -1142,65 +1144,124 @@ tests/
 
 ### Revisioned recording library candidate
 
-Recordings provides title and corrected transcript search, lifecycle filters, and
-Transcript/Summary detail. Archived wording and Note/Task additions save through
-the revisioned Python document service; failed or uncertain saves retain drafts
-and require reload reconciliation. Change history supports additive undo. Export
-text uses the accepted document corrections. Summary Markdown, HTML, PDF and
-reports from legacy producers remain original-source snapshots. A selected
-immutable summary instead exposes its verified input identity and stale state.
-Active, processing and recovery rows remain read-only. A confirmed hello that
-lacks the `recording_documents` capability permits read-only legacy text only
-when no correction sidecar exists. Disconnected peers, unconfirmed capabilities,
-and document errors remain unavailable; corrections never silently fall back to
-raw export. Cleanup protects archived
-Tasks at proposal and again before move; `--force` includes known Tasks while
-unreadable correction evidence remains protected.
+Batch B phases 1–4 are accepted source checkpoints through
+`9f8f1cbfcb517628528609932c64d0b7bd80f802`. They are not a shipment,
+installation, live-device qualification or owner acceptance. The separate
+[Batch B acceptance record](docs/batch-b-owner-acceptance.md) lists evidence and
+pending boundaries; final B6 integration remains pending.
 
-The bridge commands `recording_edit` and `recording_undo` require
-`expected_revision` and `expected_source_sha256` from the loaded document; an
-existing-entry edit also includes its `expected_digest`. Retry an operation with
-the same `mutation_id` and original preconditions. The store checks persisted
-receipts before revision guards. An edit receipt binds the action, exact edits,
-original guards and explicit history acknowledgement in a request digest. A retry
-returns the accepted receipt only for the same verified intent; conflicting or
-unprovable legacy intent fails closed. Native reconciliation compares that digest
-with the original frozen request before treating an uncertain save as accepted. A timeout is an unknown outcome:
-reread the document and reconcile its receipts before another write. An accepted
-receipt followed by a failed reread still requires reconciliation and retains the
-draft and mutation identity. Retry save reuses the frozen mutation identity,
-preconditions and edits; a reread without a receipt never creates a fresh retry.
-Pending outcomes disable export. Discard draft abandons only local text and
-requires a reread before further editing/export. Expired or stale retry rejection
-retains the draft for copying or discarding; do not retry an expired receipt.
+Recordings supports title/corrected-transcript search, lifecycle filters, a count
+matching the query, retained selection and reading position, and Transcript/Summary
+detail. Playback and Share Audio consume every ordered segment of the selected
+Mic or System channel. Seeking uses measured audio durations; unknown duration
+or unavailable inventory does not invent a global clock or mixed channel.
+Active, incomplete, processing and recovery rows remain guarded.
 
-`document_validation` reports invalid guards, entry data or correction evidence;
-`document_capacity` reports document/history/receipt limits. Neither is `busy`,
-which indicates transient archive admission/backpressure. Show these failures
-explicitly and retain the draft; do not treat them as unsupported capabilities or
-silently export raw text.
+#### Effective snapshot, edits and receipts
 
-Automated gate receipts must identify the exact accepted source candidate.
-Synthetic normal/narrow renders establish fixture presentation only; installation,
-real model qualification and live owner acceptance remain separate. Native
-synthetic offscreen tests can preserve PNG evidence by setting
-`SCARECROW_RECORDINGS_RENDER_DIR`; otherwise test temporary images are removed.
+Search, export, report and archive-model inputs use one effective snapshot of the
+recording: source anchors, accepted text and voice corrections, participant and
+organization metadata, selected summary identity, and the latest durable human
+draft. Context-only annotations are excluded from exported public content.
+Original transcript/audio/legacy summary bytes are retained. Selected immutable
+summaries expose verified input identity and an explicit stale warning rather
+than silently falling back to the root summary.
 
-The integrated human-history source checkpoint writes document schema **2** on accepted
-mutations, keeping one effective correction state, a compacted checkpoint and
-changed-field before/after deltas. At most 100 recent human operations fit inside
-2 MiB of encoded history; the entire sidecar remains capped at 10 MiB. Reads of
-schema 1 remain compatible and never rewrite sidecar bytes. Bounded producer
-state has a separate machine revision and never consumes human undo slots.
-The detail history shows actual retained count, earliest undoable revision and
-older-history/byte-horizon compaction. An oversized individual delta is rejected
-without publication until its nonundoable explanation is explicitly acknowledged;
-acknowledgement saves the current correction as a checkpoint with no undo claim.
-Expired undo targets return unavailable/resync; stale cursors require rereading.
-`tests/test_recording_revision_capacity.py` is runner-registered. Native history
-metadata, pagination and normal/narrow label fixtures require candidate-bound
-semantic/render receipts; final shipment gates must cover the resulting source.
-Installed and live behavior remain separate. Reads do not migrate recordings.
+Click transcript, summary, archived notes or tasks to edit. Debounce saves a bounded
+durable draft outside formal Undo history; blur seals one transaction. Add note
+and Add archived task retain their annotation tags. Task editing reads only the
+canonical `## Action Items` section. Escape discards unsent text; persisted or
+unknown edits require reconciliation and, once committed, Undo. There is no manual
+Save step for these editors and no model call for wording changes.
+
+A human draft keeps one `human-<first draft_sequence>-<uuid>` intent and increasing
+per-recording sequence, with its initial revision/source/input guards. Reads return
+a payload-free descriptor with binding, payload and request digests, target IDs and
+any capacity explanation; effective text comes from document pages. Save proof,
+recording/draft/request identities and matching receipts fence late replies.
+Unknown outcomes retain the same nonce and draft for reload/retry. A definite
+history-capacity refusal retains durable text and the exact inline explanation;
+only explicit Continue without Undo acknowledges it. Retry and Cancel edit never
+auto-acknowledge or claim an unknown publication was cancelled.
+
+Feature-aware mutations use the version-3 document envelope, preserving verified
+prior sidecar bytes during migration; untouched legacy files are not rewritten.
+Unsupported readers expose anchored originals as read-only with an explicit reason.
+A peer without negotiated document support may show legacy text only when no
+correction sidecar exists; errors never silently export raw text as corrected.
+Compact human history retains at most 100 operations within 2 MiB, with a 10 MiB
+sidecar bound; machine producer revisions do not consume human Undo slots.
+History shows retained count, earliest undoable revision and compaction. Oversized
+individual changes require the exact nonundoable acknowledgement; expired targets
+are unavailable and stale cursors require rereading.
+
+Low-level `recording_edit`/`recording_undo` mutations still require loaded
+`expected_revision`/`expected_source_sha256`, and existing-entry edits carry
+`expected_digest`. Retry preserves the frozen mutation identity and original
+preconditions. Receipts bind exact intent; an accepted receipt followed by a failed
+reread remains unresolved. `document_validation` and `document_capacity` retain
+drafts and differ from transient `busy` admission/backpressure.
+
+#### Exports, reports and local workflow
+
+Export offers Markdown, TXT and JSON from one immutable snapshot, with controls for
+speakers, timestamps, summary, notes, tasks and participants. Prepare Export returns
+a contained, digest-bound artifact under the recording's `exports/`; Save a Copy
+keeps the chosen destination/name, while Reveal and Share use that verified artifact.
+Stale selected-summary warnings remain visible. Audio and text actions have
+correlated progress, cancellation and selection fencing; failed work preserves
+prior good output. Legacy HTML/PDF links remain labeled original-source snapshots.
+
+Create Report offers Meeting Report, Brief Recap, Decisions and Actions, and External
+Call, plus bounded declarative JSON templates; a GUI template editor is deferred.
+Goal and meeting cadence are optional supplied inputs, never inferred. Reports freeze
+the effective snapshot, template, model and settings, omit unsupported source/owner
+claims with a warning, and publish under `reports/`. Regeneration is explicit.
+Archive model work uses the existing processing owner with status/cancellation and
+capture priority; a missing qualified local owner is unavailable, not a fallback
+model load. Automatic titles are proposals with manual-name precedence; unknown
+existing names are treated conservatively as manual. Structured participant rows
+and reusable recording defaults remain distinct from per-recording metadata.
+
+Move to Trash requires confirmation and fences archive readers/jobs before moving
+the complete recording through macOS Trash. Source identity, movement tickets and
+durable journals protect against directory reuse, partial movement and uncertain
+outcomes. Unresolved movement stays quarantined across restart. Recovery offers
+Locate, Restore, Keep Recording, Finish Recovery or Confirm Removed only when its
+current state permits them; restore/removal require the corresponding confirmation.
+It does not delete or reconstruct individual recording files in place.
+
+#### Qualified subtitle and speaker boundaries
+
+Accepted C1 raw archive spans are included in the B4 source checkpoint; this does
+not qualify C live app routing, filtered epochs or cleaned AEC. SRT/VTT contain
+transcript cues only. They require finite original word timing,
+exact source/turn/asset membership, and one qualified raw Mic or System asset clock.
+Mixed sources, multiple separate assets without a joined clock, gaps, unknown or
+partial clocks, filtered epochs and cleaned AEC are unavailable. Text edits without
+word alignment are refused; split cues need exact retained word boundaries. Native
+prechecks do not replace backend proof. Markdown/TXT/JSON remain available when
+subtitle proof is missing.
+
+Post-stop reconciliation binds actual raw diarizer input and source-clock receipts
+to exact run/segment/source/cluster membership. Human voice assignments and names
+remain authoritative; derived matches retain automatic provenance. Legacy unbound
+sidecars, changed/foreign input, unresolved live identities, missing/failed journals,
+gaps, filtered routing and AEC do not qualify. Generated PCM with fake inference
+proves this mechanism, not real speaker accuracy or C live-route qualification.
+
+B5.1 comparable GPU-workload receipt tooling is accepted at
+`e4fab1523c92fcad03d66259cc2ac2f14b761738`: 124/124 affected synthetic cases
+passed and its validated phase review has no findings. The guarded B5.3 source
+mechanism is checkpointed, but actual tuning/completion is not accepted. B5.2
+GPU measurement remains **UNRUN and unqualified**. Baseline duty factor 2.0,
+refresh interval 30 seconds and word trigger 75 are unchanged; no policy was
+selected/applied and no measured gain, zero-cost or no-gain result is claimed.
+Refresh the source/configuration pin before a future authorized measurement.
+C live routing, final merge/publication, installation and owner qualification
+remain pending. Owner UX
+checks follow authorized shipment; they are not a prerequisite for this truthful
+source documentation.
 
 ### Canonical voice and job snapshot source checkpoint
 
@@ -1211,8 +1272,9 @@ for exact APIs, producer provenance requirements and representative synthetic
 digests. Selection never regenerates or rewrites original summaries. Unknown
 legacy runs and elapsed-only membership remain unknown. Remember defaults ON in
 the assignment/review APIs; global or explicit per-confirmation OFF prevents
-enrollment. Full Voices native playback, inference and calibration remain pending;
-these source APIs do not establish their UI or real-model qualification.
+enrollment. Existing Voices Settings controls retain their source/headless qualification;
+playback, inference and calibration still require their explicit real-wire/model
+receipts. These APIs do not establish real speaker accuracy.
 
 #### Isolated voice inference (Task 3.2, headless)
 
@@ -1307,8 +1369,8 @@ legacy output, derived legacy output, and a qualified selected immutable version
 are distinct. A legacy result without qualification remains explicitly unqualified;
 an unsupported branch reports unavailable without claiming success. Exact export
 return type and output containment are defined by the accepted compatibility
-implementation. Swift version selection transport, real-model qualification and
-future features remain separate acceptance work.
+implementation. Native version selection transport is covered by the accepted Batch B source;
+real-model qualification and deferred features remain separate acceptance work.
 
 ### Summary templates, request inspection and context planning
 

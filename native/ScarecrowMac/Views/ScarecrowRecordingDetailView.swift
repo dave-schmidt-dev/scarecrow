@@ -11,16 +11,26 @@ struct ScarecrowRecordingDetailView: View {
     var voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)?
     /// Read-only shadow candidates for an entry id; nil when none are offered.
     var shadowSuggestions: ((String) -> [ScarecrowShadowSuggestion])?
+    var readingAnchor: Binding<String?>?
+    var participantBridge: (any ScarecrowBridgeServing)?
+    @State private var participantRows = ScarecrowParticipantRows()
+    @State private var participantError: String?
+    @State private var savingParticipants = false
+    @State private var editingParticipants = false
     @State private var editing = false
     @State private var showsHistory = false
-    @State private var exportError: String?
+    @State private var showsExport = false
+    @State private var showsReport = false
     @State private var pendingLegacyReprocess: ScarecrowMacRecordingRow?
 
 
     init(detail: ScarecrowRecordingDetailViewModel, back: @escaping () -> Void,
          recover: @escaping (ScarecrowMacRecordingRow) -> Void, editing: Bool = false, runtimeState: ScarecrowBridgeRuntimeState = .idle,
+         readingAnchor: Binding<String?>? = nil, participantBridge: (any ScarecrowBridgeServing)? = nil,
          voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)? = nil,
          shadowSuggestions: ((String) -> [ScarecrowShadowSuggestion])? = nil) {
+        self.readingAnchor = readingAnchor
+        self.participantBridge = participantBridge
         self.voiceReview = voiceReview
         self.shadowSuggestions = shadowSuggestions
         self.detail = detail; self.back = back; self.recover = recover; self.runtimeState = runtimeState
@@ -58,7 +68,6 @@ struct ScarecrowRecordingDetailView: View {
             if detail.isLoading { ProgressView("Loading recording…") }
             if detail.isSaving { ProgressView("Saving durable changes…") }
             if let error = detail.errorMessage { notice(error) }
-            if let error = exportError { notice(error) }
             if let document = detail.document {
                 if !document.correctionStateAvailable {
                     notice("Available original text only · correction state unavailable. Original source is unavailable where provenance is absent. Editing and corrected export are disabled.")
@@ -85,11 +94,15 @@ struct ScarecrowRecordingDetailView: View {
                             .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                     }
                     if let summary = document.summaryText, !summary.isEmpty {
-                        ScarecrowSummaryMarkdownView(markdown: summary)
+                        ScarecrowRecordingInlineEditor(detail: detail, kind: "summary", text: summary)
                     } else { Text("No summary is available. The transcript remains available.") }
                     summaryVersionsBrowser
                 } else {
-                    transcript
+                    ScrollView {
+                        transcript.scrollTargetLayout()
+                    }.frame(minHeight: 240, maxHeight: 600)
+                     .scrollPosition(id: readingAnchor ?? .constant(nil), anchor: .top)
+                    archivedParticipants
                     if let voiceReview {
                         ForEach(speakerLabels(document), id: \.self) { label in
                             if let model = voiceReview(label) {
@@ -122,19 +135,7 @@ struct ScarecrowRecordingDetailView: View {
                     ScarecrowSummaryMarkdownView(markdown: summary)
                 } else { Text("No summary is available.").scarecrowFont(.caption) }
             }
-            if let explanation = detail.nonundoableExplanation {
-                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                    Text(explanation).fixedSize(horizontal: false, vertical: true)
-                    Button("Save without undo history") { Task { await detail.acknowledgeNonundoableSave() } }
-                    Button("Keep draft without saving") { detail.cancelNonundoableSave() }
-                }
-                .accessibilityIdentifier("scarecrow.recording.history.nonundoable")
-            } else if detail.draft.mutationID != nil {
-                HStack(spacing: ScarecrowDesign.Spacing.s) {
-                    Button("Retry save") { Task { await detail.retrySave() } }.disabled(!detail.canRetrySave)
-                    Button("Discard draft") { detail.discardDraft(); editing = false }.disabled(detail.isSaving || detail.isLoading)
-                }.buttonStyle(ScarecrowMacActionButtonStyle())
-            }
+            ScarecrowRecordingInlineStatus(detail: detail)
             if detail.hasDraft && (!editing || !detail.canEdit) {
                 DisclosureGroup("Retained draft") {
                     ForEach(detail.draft.texts.keys.sorted(), id: \.self) { key in
@@ -147,6 +148,16 @@ struct ScarecrowRecordingDetailView: View {
         .textSelection(.enabled)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.recording.detail")
+        .sheet(isPresented: $showsExport) {
+            if let model = detail.exportModel, let row = detail.row, let document = detail.document {
+                ScarecrowRecordingExportSheet(model: model, row: row, document: document)
+            }
+        }
+        .sheet(isPresented: $showsReport) {
+            if let model = detail.reportModel, let row = detail.row, let document = detail.document {
+                ScarecrowRecordingReportSheet(model: model, row: row, document: document)
+            }
+        }
         .confirmationDialog(
             "Reprocess this legacy recording?",
             isPresented: Binding(
@@ -340,7 +351,8 @@ struct ScarecrowRecordingDetailView: View {
             Button("Reload") { if let row = detail.row { Task { await detail.select(row) } } }
                 .disabled(detail.isLoading || detail.isSaving)
             Button("Change history") { showsHistory.toggle() }
-            Button("Export text") { export() }.disabled(!detail.canExport)
+            Button("Export…") { showsExport = true }.disabled(!detail.canExport || detail.exportModel == nil)
+            Button("Create Report…") { showsReport = true }.disabled(!detail.canExport || detail.reportModel == nil)
         }.buttonStyle(ScarecrowMacActionButtonStyle())
     }
     private var transcript: some View {
@@ -361,69 +373,73 @@ struct ScarecrowRecordingDetailView: View {
                                 .foregroundStyle(Self.sourceColor(entry.source))
                             if entry.isModified { Text("Corrected").scarecrowFont(.caption) }
                         }
-                        if editing && detail.canEdit {
-                            TextEditor(text: Binding(get: { detail.draft.texts[entry.id] ?? entry.text },
-                                set: { detail.setText($0, entry: entry) }))
-                                .frame(minHeight: 72).accessibilityLabel("Edit transcript wording")
-                        } else { Text(entry.text).frame(maxWidth: .infinity, alignment: .leading) }
+                        ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: entry.text, entry: entry)
                         if let shadowSuggestions {
                             ScarecrowShadowSuggestionList(suggestions: shadowSuggestions(entry.id))
                         }
                     }
-                }
+                }.id(entry.id)
             }
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 Text("Notes & Tasks").scarecrowFont(.headline)
                 ForEach(detail.notes) { note in
                     HStack(alignment: .top) {
                         Text(detail.document?.correctionStateAvailable == false ? "Annotation" : note.tag == "TASK" ? "Task" : "Note").scarecrowFont(.caption.monospaced()).foregroundStyle(Color.scarecrowAccent)
-                        if editing && detail.canEdit {
-                            TextEditor(text: Binding(get: { detail.draft.texts[note.id] ?? note.text },
-                                set: { detail.setText($0, entry: note) })).frame(minHeight: 60)
-                                .accessibilityLabel("Edit archived note wording")
-                        } else { Text(note.text) }
+                        ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: note.text, entry: note)
                     }
                 }
-                if editing && detail.canEdit {
-                    HStack(spacing: ScarecrowDesign.Spacing.s) {
-                        ForEach(["NOTE", "TASK"], id: \.self) { option in
-                            Button(option == "TASK" ? "Task" : "Note") { detail.setTag(option) }
-                                .buttonStyle(ScarecrowMacActionButtonStyle(
-                                    emphasis: detail.draft.tag == option ? .prominent : .standard))
-                                .accessibilityAddTraits(detail.draft.tag == option ? [.isSelected] : [])
-                                .accessibilityIdentifier("scarecrow.recording.annotation.\(option.lowercased())")
-                        }
-                    }
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Annotation type")
-                    TextEditor(text: Binding(get: { detail.draft.note }, set: { detail.setNote($0) }))
-                        .frame(minHeight: 60).accessibilityLabel("Add an archived note or task")
+                if let pending = detail.inlineDraft?.entry, pending.entryType == "note",
+                   !detail.notes.contains(where: { $0.id == pending.id }) {
+                    ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: "", entry: pending)
                 }
-            }
-            if editing || detail.hasDraft {
                 HStack {
-                    Button("Save changes") { Task { await detail.save(); if !detail.hasDraft { editing = false } } }
-                        .disabled(!detail.canEdit || !detail.hasDraft)
-                    Button("Cancel") { detail.cancel(); editing = false }
-                        .disabled(detail.isSaving || detail.draft.mutationID != nil)
-                }.buttonStyle(ScarecrowMacActionButtonStyle())
-            } else {
-                Button("Edit wording & notes") { editing = true }.disabled(!detail.canEdit)
-                    .buttonStyle(ScarecrowMacActionButtonStyle())
+                    Button("Add note", systemImage: "plus") { detail.beginInlineNote() }
+                    Menu("Annotation type") {
+                        Button("Add note") { detail.beginInlineNote() }
+                        Button("Add archived task") { detail.beginInlineNote(tag: "TASK") }
+                    }.labelsHidden()
+                }.buttonStyle(ScarecrowMacActionButtonStyle()).disabled(!detail.canEdit)
+                ScarecrowRecordingInlineEditor(detail: detail, kind: "tasks",
+                    text: ScarecrowRecordingDetailViewModel.taskLines(detail.document?.summaryText ?? "").joined(separator: "\n"))
             }
             Text("Legacy HTML, PDF and reports remain original-source snapshots. Selected summary freshness follows its verified input digest.")
                 .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
         }
     }
+    @ViewBuilder
+    private var archivedParticipants: some View {
+        if let bridge = participantBridge {
+            if editingParticipants {
+                ScarecrowParticipantRowsEditor(rows: $participantRows, enabled: !savingParticipants,
+                                               organizationEnabled: true, metadataOnly: true)
+                if let participantError { notice(participantError) }
+                HStack {
+                    Button(savingParticipants ? "Saving…" : "Save organization") {
+                        guard !savingParticipants else { return }; savingParticipants = true; participantError = nil
+                        let draft = participantRows
+                        Task {
+                            do { try await detail.saveArchiveParticipants(draft, bridge: bridge); editingParticipants = false }
+                            catch { participantError = "Organization could not be saved. Your draft is kept. \(error.localizedDescription)" }
+                            savingParticipants = false
+                        }
+                    }.disabled(savingParticipants || !detail.canEdit || detail.hasDraft)
+                    Button("Cancel") { editingParticipants = false }.disabled(savingParticipants)
+                }.buttonStyle(ScarecrowMacActionButtonStyle())
+            } else {
+                Button("Participant organization", systemImage: "person.2") {
+                    guard !savingParticipants else { return }; savingParticipants = true
+                    Task {
+                        do { participantRows = try await detail.participantRowsForArchive(bridge: bridge); participantError = nil; editingParticipants = true }
+                        catch { participantError = error.localizedDescription }
+                        savingParticipants = false
+                    }
+                }.buttonStyle(ScarecrowMacActionButtonStyle()).disabled(!detail.canEdit || detail.hasDraft || savingParticipants)
+                if let participantError { notice(participantError) }
+            }
+        }
+    }
     private func notice(_ text: String) -> some View {
         Text(text).scarecrowFont(.callout).foregroundStyle(Color.scarecrowError).textSelection(.enabled)
-    }
-    private func export() {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "\(detail.row?.canonicalDirectoryName ?? "recording")-corrected.txt"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try detail.exportText(to: url); exportError = nil }
-        catch { exportError = error.localizedDescription }
     }
     /// Used by the banner even when protection is read-only without a conflict.
     static func protectionReason(_ document: ScarecrowRecordingDocument) -> String? {

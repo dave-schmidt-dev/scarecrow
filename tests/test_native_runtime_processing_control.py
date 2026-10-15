@@ -27,6 +27,7 @@ from scarecrow.native_runtime import (
     ScarecrowHeadlessCaptureOwner,
     WriterLease,
 )
+from scarecrow.recording_document_store import RecordingDocumentStore
 from scarecrow.session import Session
 from scarecrow.summarizer.backends import GenerationSettings, SummaryJob
 from tests._native_runtime_support import (
@@ -130,20 +131,17 @@ def test_concrete_headless_owner_shares_capture_batching_and_marker_teardown(
 
     owner._stop_event = ManualPollEvent()
     runtime = RuntimeCoordinator(capture=owner)
-
     assert runtime.dispatch(command("start", session_name="native")).ok
     owner.poll(2)
     assert mic.started and system.started and aec.started
     assert batch.calls == ["poll"]
     assert any(event.name is EventName.METER for event in runtime.drain_events())
-
     assert runtime.dispatch(command("pause", "pause")).ok
     assert runtime.dispatch(command("resume", "resume")).ok
     assert runtime.dispatch(command("stop", "stop")).ok
     assert batch.calls[-3:] == ["pause-drain", "flush", "shutdown"]
     assert session.finalized and not session.released
     assert owner.post_processing_pending
-
     # Marker release is a phase-2 boundary, not part of audio stop or runtime
     # shutdown. The explicit completion hook closes it after post-processing.
     runtime.shutdown()
@@ -383,9 +381,10 @@ def test_summary_job_resolves_production_default_and_qualifies_frozen_asset(
     )
     session = SimpleNamespace(session_dir=tmp_path / "default-session")
     session.session_dir.mkdir()
+    runtime = SimpleNamespace(document_store=RecordingDocumentStore(tmp_path))
 
     default_job = summary_admission.capture_summary_job(
-        SimpleNamespace(), source_cfg, session, selection=Selection()
+        runtime, source_cfg, session, selection=Selection()
     )
     assert discovered == [None]
     assert default_job.selection.asset == production_asset
@@ -395,7 +394,7 @@ def test_summary_job_resolves_production_default_and_qualifies_frozen_asset(
 
     selected = Selection(revision=4, asset=explicit_asset)
     explicit_job = summary_admission.capture_summary_job(
-        SimpleNamespace(),
+        runtime,
         SimpleNamespace(
             SUMMARIZER_OUTPUT_BUDGET=33,
             SUMMARIZER_CHARS_PER_TOKEN=5,
@@ -448,7 +447,7 @@ def test_summary_job_resolves_production_default_and_qualifies_frozen_asset(
 
     invalidated = Selection(revision=5, asset=explicit_asset, invalidated=True)
     invalidated_job = summary_admission.capture_summary_job(
-        SimpleNamespace(),
+        runtime,
         SimpleNamespace(
             SUMMARIZER_OUTPUT_BUDGET=33,
             SUMMARIZER_CHARS_PER_TOKEN=5,
@@ -782,9 +781,10 @@ def test_recovered_invalidated_source_fails_closed_before_default_lookup(
     )
     persist_summary_job_snapshot(session, job)
     runtime = SimpleNamespace(
+        document_store=RecordingDocumentStore(tmp_path),
         component_selection_snapshot=lambda: pytest.fail(
             "Recovery rebound an invalidated source"
-        )
+        ),
     )
     monkeypatch.setattr(
         "scarecrow.summarizer.gguf_discovery._discover_gguf",

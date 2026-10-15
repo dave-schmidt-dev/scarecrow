@@ -3,7 +3,6 @@
 import hashlib
 import json
 import threading
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -385,41 +384,41 @@ def test_preserving_compression_subtype_chunks_and_qualified_hook(
 
     session, backend = producer
     source = session.audio_path_for_segment(1)
+    real_sound_file = soundfile.SoundFile
+    with real_sound_file(
+        source, "w", samplerate=16000, channels=1, subtype=subtype
+    ) as audio:
+        audio.write(np.zeros((70000, 1), dtype="float32"))
     raw = source.read_bytes()
     writes, options, messages = [], [], []
 
     class SoundFile:
-        samplerate = 16000
-        channels = 1
+        """Observe bounded chunks while preserving real extent/format verification."""
 
         def __init__(self, path, mode=None, **kwargs):
-            self.path = Path(path)
-            self.mode = mode
-            self.subtype = subtype
-            self.index = 0
-            options.append(kwargs)
+            self.file = real_sound_file(path, mode=mode or "r", **kwargs)
             if mode == "w":
-                self.path.write_bytes(b"synthetic flac")
+                options.append(kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self.file, name)
 
         def __enter__(self):
             return self
 
         def __exit__(self, *args):
-            pass
+            self.file.close()
 
         def __len__(self):
-            return 70000
+            return len(self.file)
 
         def read(self, frames, **kwargs):
             assert frames == 65536 and kwargs["dtype"] == "int32"
-            self.index += 1
-            return np.zeros(
-                (65536 if self.index == 1 else 4464 if self.index == 2 else 0, 1),
-                dtype="int32",
-            )
+            return self.file.read(frames, **kwargs)
 
         def write(self, chunk):
             writes.append(len(chunk))
+            self.file.write(chunk)
 
     monkeypatch.setattr(soundfile, "SoundFile", SoundFile)
     monkeypatch.setattr(

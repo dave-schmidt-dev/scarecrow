@@ -26,6 +26,39 @@ from benchmarks._pipeline_qualification.runtime_adapter import (
     FakeExecutor,
     local_preflight,
 )
+from tests._gpu_cadence_cases import (
+    assert_measure_failure_reason,
+    synthetic_device_schema,
+    test_device_drain_retains_backlog_without_wait_and_schema_paths,
+    test_gpu_cli_accepts_bounded_finished_content_free_receipt,
+    test_gpu_dry_run_no_inference_network_device_or_recording,
+    test_gpu_equal_work_alternating_pairs_and_systemwide_units,
+    test_gpu_no_gain_or_unavailable_retains_defaults,
+    test_gpu_parser_fake_plist_process_scope_and_content_allowlist,
+    test_gpu_receipt_schema_scope_and_pair_count_fail_closed,
+    test_gpu_rejects_drift_partial_work_and_unwarmed_runs,
+    test_passive_identity_requires_actual_provenance_and_freezes_at_readiness,
+    test_producer_plist_adapter_never_fabricates_boundaries,
+    test_replay_publication_receipts,
+    test_retained_replay_missing_or_drifting_boundaries_fail_closed,
+    test_retained_replay_observes_same_pid_warmup_and_pre_teardown_resources,
+)
+
+__all__ = [
+    "test_device_drain_retains_backlog_without_wait_and_schema_paths",
+    "test_gpu_cli_accepts_bounded_finished_content_free_receipt",
+    "test_gpu_dry_run_no_inference_network_device_or_recording",
+    "test_gpu_equal_work_alternating_pairs_and_systemwide_units",
+    "test_gpu_no_gain_or_unavailable_retains_defaults",
+    "test_gpu_parser_fake_plist_process_scope_and_content_allowlist",
+    "test_gpu_receipt_schema_scope_and_pair_count_fail_closed",
+    "test_gpu_rejects_drift_partial_work_and_unwarmed_runs",
+    "test_passive_identity_requires_actual_provenance_and_freezes_at_readiness",
+    "test_producer_plist_adapter_never_fabricates_boundaries",
+    "test_replay_publication_receipts",
+    "test_retained_replay_missing_or_drifting_boundaries_fail_closed",
+    "test_retained_replay_observes_same_pid_warmup_and_pre_teardown_resources",
+]
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -485,3 +518,281 @@ def test_merge_preserves_failed_cancelled_shard():
     failed = replay_shard(value, 0, 2, cancelled=lambda: True)
     second = replay_shard(value, 1, 2)
     assert merge_shards(value, [failed, second], 2)["execution_status"] == "FAILED"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "complete",
+        "drift",
+        "runtime",
+        "missing_pin",
+        "empty_scratch",
+        "relative_scratch",
+        "wrong_scratch",
+        "cleanup",
+        "cleanup_drift",
+    ],
+)
+def test_measure_production_entrypoint_bootstraps_actual_replay_offline(
+    monkeypatch, tmp_path, mode
+):
+    """Actual adapters/replay with fake STT, child, clock, descriptor and status."""
+    import plistlib
+    from types import SimpleNamespace
+
+    from benchmarks import gpu_efficiency as gpu
+    from benchmarks._pipeline_qualification import resources
+    from tests._gpu_cadence_cases import passive_snapshot, retained_execution
+
+    _run, template, _child, calls, events = retained_execution(tmp_path, monkeypatch)
+    model = tmp_path / "selected.gguf"
+    model.write_bytes(b"synthetic")
+    pin, schema_path = tmp_path / "pin.json", tmp_path / "schema.json"
+    pin.write_text(
+        json.dumps(
+            {
+                "existing_assets_metadata_verified": {
+                    "path": str(model),
+                    "size_bytes": 9,
+                    "sha256": "a" * 64,
+                    **(
+                        {}
+                        if mode == "missing_pin"
+                        else {
+                            "mtime_ns": model.stat().st_mtime_ns,
+                            "inode": model.stat().st_ino,
+                        }
+                    ),
+                }
+            }
+        )
+    )
+    schema_path.write_text(
+        json.dumps(
+            dict(
+                schema_version=1,
+                verification="owner_verified_sample",
+                sample_sha256="f" * 64,
+                timestamp_kind="unix_seconds",
+                timestamp_semantics="instantaneous",
+                power_path=["gpu", "gpu_power"],
+                occupancy_path=["gpu", "gpu_active_residency"],
+                timestamp_key="producer",
+                power_unit="mW",
+                occupancy_unit="percent",
+            )
+        )
+    )
+    snapshot = passive_snapshot()
+    from scarecrow.config import Config
+
+    snapshot["runtime_provenance"]["stt"][0]["model_id"] = Config().PARAKEET_MODEL
+
+    def status(**_):
+        events.append(("status", template.clock()))
+        if mode == "runtime" and calls["preload"] == 2:
+            snapshot["runtime_provenance"]["worker_instance"] = "b" * 32
+        return (
+            snapshot
+            if calls["preload"]
+            else {"runtime_provenance_schema": 1, "runtime_provenance": None}
+        )
+
+    monkeypatch.setitem(
+        sys.modules, "speech_stack.client", SimpleNamespace(status=status)
+    )
+    monkeypatch.setenv("SCARECROW_GPU_COLLECTION_AUTHORIZED", "1")
+    original_open, original_close, original_read = (
+        gpu.os.open,
+        gpu.os.close,
+        gpu.os.read,
+    )
+    stream_path = tmp_path / "fake-stream"
+    monkeypatch.setattr(
+        gpu.os,
+        "open",
+        lambda path, *a, **k: (
+            999 if path == stream_path else original_open(path, *a, **k)
+        ),
+    )
+    monkeypatch.setattr(
+        gpu.os,
+        "close",
+        lambda fd: (
+            events.append(("descriptor_close", fd)) if fd == 999 else original_close(fd)
+        ),
+    )
+
+    reads = [0]
+
+    def read(fd, *args):
+        if fd != 999:
+            return original_read(fd, *args)
+        reads[0] += 1
+        if reads[0] % 2 == 0:
+            return b""
+        template.sleep(0.001)
+        if mode in {"drift", "cleanup_drift"} and calls["preload"] == 6:
+            model.write_bytes(b"synthetic changed during final measured trial")
+        return (
+            plistlib.dumps(
+                {
+                    "producer": template.clock() + 1000,
+                    "gpu": {"gpu_power": 100, "gpu_active_residency": 20},
+                }
+            )
+            + b"\0"
+        )
+
+    monkeypatch.setattr(gpu.os, "read", read)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(gpu.uuid, "uuid4", lambda: SimpleNamespace(hex="synthetic"))
+    scratch = tmp_path / "scarecrow-gpu-synthetic" / "gpu.fixture"
+    scratch.mkdir(parents=True)
+    raw = {
+        "empty_scratch": "",
+        "relative_scratch": ".",
+        "wrong_scratch": str(tmp_path),
+    }.get(mode, str(scratch))
+    monkeypatch.setattr(gpu.subprocess, "check_output", lambda *a, **k: raw)
+    if mode in {"cleanup", "cleanup_drift"}:
+        monkeypatch.setattr(
+            gpu.shutil, "rmtree", lambda _: (_ for _ in ()).throw(OSError("synthetic"))
+        )
+    window_type, device_type = (
+        resources.MeasurementWindow,
+        resources.NulPlistDeviceProbe,
+    )
+
+    def window(**kwargs):
+        return window_type(
+            **kwargs,
+            clock=template.clock,
+            sleep=template.sleep,
+            sampler=template.sampler,
+            on_boundary=template.on_boundary,
+        )
+
+    def device(*args, **kwargs):
+        return device_type(
+            *args,
+            **kwargs,
+            clock=template.clock,
+            wall_clock=lambda: template.clock() + 1000,
+            sleep=template.sleep,
+        )
+
+    monkeypatch.setattr(resources, "MeasurementWindow", window)
+    monkeypatch.setattr(resources, "NulPlistDeviceProbe", device)
+    args = SimpleNamespace(
+        model_pin=pin,
+        device_schema=schema_path,
+        device_stream=tmp_path / "fake-stream",
+        metric="energy_joules_per_work",
+        pairs=3,
+    )
+    if mode == "missing_pin":
+        with pytest.raises(
+            EvidenceError, match="historical verification stamp unavailable"
+        ):
+            gpu.measure(args)
+        assert calls["preload"] == 0 and not events
+        return
+    result = gpu.measure(args)
+    if mode in {
+        "drift",
+        "cleanup_drift",
+        "runtime",
+        "empty_scratch",
+        "relative_scratch",
+        "wrong_scratch",
+    }:
+        assert result["status"] == "FAILED"
+        if mode in {"drift", "runtime", "cleanup_drift"}:
+            assert calls["preload"] == (2 if mode == "runtime" else 6)
+            assert result["receipt"]["trials"]
+            assert_measure_failure_reason(result, mode)
+            assert scratch.exists() == (mode == "cleanup_drift")
+            assert bool(result["metadata"]["cleanup_errors"]) == (
+                mode == "cleanup_drift"
+            )
+        else:
+            assert (
+                result["failure_reason"] == "invalid owned scratch child"
+                and calls["preload"] == 0
+            )
+            assert tmp_path.exists()
+        return
+    assert calls == {"preload": 6, "spawn": 6, "stt": 120}
+    assert (
+        len(result["receipt"]["trials"]) == 6
+        and result["comparison"]["decision"] == "retain_baseline"
+    )
+    assert (
+        result["metadata"]["device_clock_calibrations"]
+        and not result["metadata"]["weight_pin_rescanned"]
+    )
+    assert len([e for e, _ in events if e == "tf"]) == 6
+    assert (
+        gpu.compare(json.loads(json.dumps(result["receipt"]))) == result["comparison"]
+    )
+    metadata = result["metadata"]
+    assert metadata["device_schema_digest"] == digest(metadata["device_schema"])
+    assert (
+        metadata["device_schema_digest"]
+        == metadata["frozen_configuration"]["device_schema_digest"]
+    )
+    assert bool(result["metadata"]["cleanup_errors"]) == (mode == "cleanup")
+    assert scratch.exists() == (mode == "cleanup")
+
+
+def test_producer_plist_fragmented_observed_timestamp_and_units():
+    import plistlib
+
+    from benchmarks._pipeline_qualification.resources import NulPlistDeviceProbe
+
+    schema = synthetic_device_schema()
+    payload = (
+        plistlib.dumps(
+            {"producer": 1010.0, "gpu": {"gpu_power": 100, "gpu_active_residency": 20}}
+        )
+        + b"\0"
+    )
+    chunks = [payload[:20], payload[20:]]
+    probe = NulPlistDeviceProbe(
+        lambda: chunks.pop(0) if chunks else b"",
+        schema=schema,
+        clock=lambda: 10.0,
+        wall_clock=lambda: 10.0 + 1000,
+        sleep=lambda _: pytest.fail("fragmented data already buffered"),
+    )
+    row = probe()
+    assert row["monotonic_seconds"] == pytest.approx(10.0)
+    assert row["power_mw"] == 100 and row["occupancy_percent"] == 20
+    assert len(probe.calibrations) == 1
+
+
+def test_measure_entrypoint_fails_before_service_without_authority_or_schema(
+    monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    from benchmarks import gpu_efficiency as gpu
+    from benchmarks import live_summary_cadence as cadence
+
+    monkeypatch.delenv("SCARECROW_GPU_COLLECTION_AUTHORIZED", raising=False)
+    monkeypatch.setattr(
+        gpu, "PassiveIdentityProbe", lambda *a: pytest.fail("service access")
+    )
+    args = SimpleNamespace()
+    with pytest.raises(EvidenceError):
+        gpu.measure(args)
+    monkeypatch.setenv("SCARECROW_GPU_COLLECTION_AUTHORIZED", "1")
+    monkeypatch.setattr(cadence, "app_recording", lambda: False)
+    pin, schema = tmp_path / "pin.json", tmp_path / "schema.json"
+    pin.write_text(json.dumps({"existing_assets_metadata_verified": {}}))
+    schema.write_text("{}")
+    args.model_pin, args.device_schema = pin, schema
+    with pytest.raises(EvidenceError):
+        gpu.measure(args)

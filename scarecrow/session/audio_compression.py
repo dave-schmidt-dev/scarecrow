@@ -35,10 +35,15 @@ class AudioCompressionMixin:
         """
         import soundfile as sf
 
+        if segment_wav_is_incomplete(wav_path):
+            log.warning("Cannot compress an incomplete archive: %s", wav_path.name)
+            return None
         tmp_path = flac_path.with_name(flac_path.name + ".tmp")
         try:
+            info = sf.info(wav_path)
+            if info.subtype not in {"PCM_16", "PCM_24"}:
+                raise ValueError("source subtype has no exact FLAC representation")
             if streaming:
-                info = sf.info(wav_path)
                 with (
                     sf.SoundFile(wav_path) as src,
                     sf.SoundFile(
@@ -47,6 +52,7 @@ class AudioCompressionMixin:
                         samplerate=info.samplerate,
                         channels=info.channels,
                         format="FLAC",
+                        subtype=info.subtype,
                     ) as dst,
                 ):
                     while True:
@@ -56,9 +62,24 @@ class AudioCompressionMixin:
                         dst.write(chunk)
             else:
                 data, samplerate = sf.read(wav_path)
-                sf.write(tmp_path, data, samplerate, format="FLAC")
+                sf.write(
+                    tmp_path, data, samplerate, format="FLAC", subtype=info.subtype
+                )
 
+            source_info = sf.info(wav_path)
+            compressed_info = sf.info(tmp_path)
+            if (source_info.frames, source_info.samplerate, source_info.channels) != (
+                compressed_info.frames,
+                compressed_info.samplerate,
+                compressed_info.channels,
+            ):
+                raise ValueError("lossless conversion extent/format mismatch")
+            from .archive_spans import sync_directory
+
+            with tmp_path.open("rb") as handle:
+                os.fsync(handle.fileno())
             os.replace(tmp_path, flac_path)
+            sync_directory(flac_path.parent)
             with contextlib.suppress(OSError):
                 wav_path.unlink()
             log.info("Compressed %s → %s", wav_path.name, flac_path.name)

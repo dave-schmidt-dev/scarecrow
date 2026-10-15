@@ -13,9 +13,9 @@ from collections import OrderedDict
 from pathlib import Path
 
 from .recording_document import (
-    DOCUMENT_VERSION,
     MAX_DOCUMENT_BYTES,
     RECORDING_DOCUMENT_FILENAME,
+    SUPPORTED_DOCUMENT_VERSIONS,
     DocumentCapacityError,
     DocumentCorruptError,
     DocumentUnsupportedVersionError,
@@ -56,6 +56,42 @@ def _read_file_safe(path: Path, max_bytes: int = MAX_DOCUMENT_BYTES) -> bytes:
         os.close(fd)
 
 
+def has_retained_upgrade(session_dir: Path) -> bool:
+    """Detect only the two known bounded predecessor artifacts, including links."""
+    return any(
+        (session_dir / f".recording_document.v{version}.previous.json").exists()
+        or (session_dir / f".recording_document.v{version}.previous.json").is_symlink()
+        for version in (1, 2)
+    )
+
+
+def read_sidecar_or_recovery(session_dir: Path) -> bytes | None:
+    """Fail visibly when a crash leaves only a retained upgrade predecessor.
+
+    Recovery never promotes a predecessor over an absent successor: the new
+    edits may have existed, so only an owner-managed recovery can choose state.
+    """
+    try:
+        return _read_file_safe(session_dir / RECORDING_DOCUMENT_FILENAME)
+    except FileNotFoundError:
+        for version in (2, 1):
+            try:
+                prior = _read_file_safe(
+                    session_dir / f".recording_document.v{version}.previous.json"
+                )
+            except FileNotFoundError:
+                continue
+            from .recording_document import parse_sidecar_data
+
+            revision, digest, _, _, _ = parse_sidecar_data(prior)
+            raise DocumentUnsupportedVersionError(
+                revision,
+                digest,
+                "interrupted upgrade; retained predecessor requires explicit recovery",
+            ) from None
+        return None
+
+
 def _write_sidecar_atomic(
     session_dir: Path, payload: dict[str, object], publish=None
 ) -> None:
@@ -74,6 +110,52 @@ def _write_sidecar_atomic(
                 raise DocumentValidationError("sidecar must be a regular file")
         except FileNotFoundError:
             pass
+        if payload.get("version") == 3:
+            try:
+                prior = _read_file_safe(session_dir / RECORDING_DOCUMENT_FILENAME)
+            except FileNotFoundError:
+                prior = None
+            if prior is not None:
+                envelope = parse_sidecar_envelope(prior)
+                if envelope["version"] < 3:
+                    # The verified predecessor is durable before successor publication.
+                    # A failed upgrade leaves the canonical predecessor untouched;
+                    # a crash after publication retains these exact prior bytes.
+                    from .recording_document import parse_sidecar_data
+
+                    parse_sidecar_data(prior)
+                    backup = f".recording_document.v{envelope['version']}.previous.json"
+                    try:
+                        saved = _read_file_safe(session_dir / backup)
+                    except FileNotFoundError:
+                        saved = None
+                    if saved is not None and saved != prior:
+                        raise DocumentValidationError(
+                            "upgrade predecessor differs from retained backup"
+                        )
+                    if saved is None:
+                        backup_tmp = f".{backup}.{uuid.uuid4().hex}.tmp"
+                        try:
+                            fd = os.open(
+                                backup_tmp,
+                                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                0o600,
+                                dir_fd=directory,
+                            )
+                            with os.fdopen(fd, "wb") as handle:
+                                handle.write(prior)
+                                handle.flush()
+                                os.fsync(handle.fileno())
+                            os.replace(
+                                backup_tmp,
+                                backup,
+                                src_dir_fd=directory,
+                                dst_dir_fd=directory,
+                            )
+                            os.fsync(directory)
+                        finally:
+                            with contextlib.suppress(FileNotFoundError):
+                                os.unlink(backup_tmp, dir_fd=directory)
         descriptor = os.open(
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -286,10 +368,24 @@ def parse_sidecar_envelope(raw: bytes) -> dict:
             and (type(entry["version"]) is not int or entry["version"] < 1)
         ):
             raise DocumentCorruptError("invalid history wire version type")
-    if data["version"] not in (1, DOCUMENT_VERSION):
+    if data["version"] not in SUPPORTED_DOCUMENT_VERSIONS:
         raise DocumentUnsupportedVersionError(
             data["revision"], digest, f"unsupported document schema {data['version']}"
         )
+    from .recording_document_metadata import FEATURE_KEYS
+
+    feature_states = [data.get("corrections", {}), data.get("history_checkpoint", {})]
+    for item in data.get("history", []):
+        details = item.get("details", {}) if isinstance(item, dict) else {}
+        if isinstance(details, dict):
+            feature_states.extend(
+                [details.get("snapshot", {}), details.get("delta", {})]
+            )
+    if data["version"] < 3 and any(
+        isinstance(state, dict) and FEATURE_KEYS.intersection(state)
+        for state in feature_states
+    ):
+        raise DocumentCorruptError("feature metadata requires document schema 3")
     return data
 
 
@@ -316,7 +412,17 @@ def load_source_entries(session_dir: Path):
     except OSError as exc:
         raise DocumentCorruptError(f"could not read transcript.jsonl: {exc}") from exc
 
-    return parse_source_entries(transcript_bytes)
+    source, entries = parse_source_entries(transcript_bytes)
+    from .session.archive_turn_spans import JOURNAL_NAME
+
+    if any(
+        (session_dir / name).exists() or (session_dir / name).is_symlink()
+        for name in (JOURNAL_NAME, JOURNAL_NAME + ".incomplete")
+    ):
+        from .poststop_speaker_reconciliation import bind_archive_memberships
+
+        entries = bind_archive_memberships(session_dir, session_dir.name, entries)
+    return source, entries
 
 
 def parse_source_entries(transcript_bytes: bytes):
@@ -415,6 +521,23 @@ def parse_source_entries(transcript_bytes: bytes):
     return source_sha256, entries
 
 
+def source_entry_anchors(transcript_bytes: bytes) -> dict:
+    """Bind C journal line hashes to original canonical document entry anchors."""
+    from .recording_document import compute_digest, compute_entry_digest
+
+    result = {}
+    for index, raw in enumerate(transcript_bytes.splitlines(keepends=True)):
+        if not raw.strip():
+            continue
+        event = json.loads(raw)
+        if event.get("type") == "transcript":
+            result[f"line_{index}"] = {
+                "source_digest": compute_entry_digest(event),
+                "raw_line_digest": compute_digest(raw),
+            }
+    return result
+
+
 def display_segments_of(source: str) -> dict:
     """Map each event digest to its 1-based display segment (pure)."""
     from .recording_document import compute_entry_digest
@@ -432,6 +555,22 @@ def display_segments_of(source: str) -> dict:
 
 def load_display_evidence(session_dir: Path) -> dict:
     """Load legacy display inputs without promoting them to membership evidence."""
+    from .session.archive_turn_spans import JOURNAL_NAME
+
+    if (session_dir / JOURNAL_NAME).exists() or (
+        session_dir / JOURNAL_NAME
+    ).is_symlink():
+        from .poststop_speaker_reconciliation import reconcile_recording
+
+        receipt = reconcile_recording(session_dir, session_dir.name)
+        # Qualified-clock recordings never use legacy elapsed/nearest/ordinal
+        # diarization display fallback when exact membership is unavailable.
+        return {
+            "display_segments": {},
+            "sidecars": {},
+            "segment_map_present": True,
+            "poststop_reconciliation": receipt,
+        }
     source = _read_file_safe(session_dir / "transcript.jsonl").decode("utf-8")
     display_segments = display_segments_of(source)
     sidecars = {}

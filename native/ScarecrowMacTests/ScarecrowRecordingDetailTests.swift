@@ -41,7 +41,7 @@ final class ScarecrowRecordingDetailTests: XCTestCase {
         XCTAssertEqual(model.draft.texts["line_1"], "Corrected words")
     }
 
-    func testReceiptThenReloadClearsDraftAndExportsCorrectedText() async throws {
+    func testReceiptThenReloadClearsDraftAndRetainsEffectiveTextAfterRecreation() async throws {
         let row = Self.row()
         var stored = Self.document()
         let model = ScarecrowRecordingDetailViewModel(load: { _ in stored }, edit: { address, mutation, revision, sha, edits in
@@ -58,12 +58,7 @@ final class ScarecrowRecordingDetailTests: XCTestCase {
         XCTAssertEqual(model.document?.revision, 1)
         let restarted = Self.model(stored)
         await restarted.select(row)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let destination = directory.appendingPathComponent("corrected.txt")
-        try restarted.exportText(to: destination)
-        XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "Accepted correction")
+        XCTAssertEqual(restarted.document?.entries[0].text, "Accepted correction")
         XCTAssertEqual(restarted.document?.entries[0].originalText, "Original words")
     }
 

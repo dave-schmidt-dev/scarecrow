@@ -80,29 +80,56 @@ class LiveTurnSink:
         persisted: PersistedEvents,
         observer: Callable[[BatchTurn, str], object] | None = None,
         detector=None,
+        journal=None,
     ) -> None:
+        self._journal = journal
         self._publisher, self._live, self._persisted = publisher, live, persisted
         self._observer, self._detector = observer, detector
         self._lock = threading.Lock()
+        self._accepting = True
         self.no_pcm = 0  # persisted turns detection never saw (flush, terminal)
 
     def __call__(self, turn: BatchTurn) -> dict:
         """Publish ``turn``'s span map; a turn never persisted publishes nothing."""
         with self._lock:
             live = self._live
+            if not self._accepting:
+                return {"kind": "sealed", "recording_id": live.recording_id}
             turn_id = self._persisted.take(turn)
             if turn_id is None:
                 return {"kind": "unpersisted", "recording_id": live.recording_id}
-            span_map = span_map_for_recording(turn.span_map, live.recording_id)
+            journal_status = None
+            try:
+                span_map = span_map_for_recording(turn.span_map, live.recording_id)
+            except Exception:
+                span_map = None
+                journal_status = "unavailable"
+                self._archive_unavailable("invalid producer turn map")
+                log.debug("live turn map conversion failed", exc_info=True)
             if span_map is None:
                 result = {"kind": "no_span_map", "recording_id": live.recording_id}
+                if self._journal is not None:
+                    journal_status = "unavailable"
+                    self._archive_unavailable("persisted turn has no archive map")
             else:
-                result = self._publisher.update(
-                    live.recording_id,
-                    turn_id,
-                    {"span_map": span_map},
-                    generation=live.generation,
-                )
+                span_map, journal_status = self._archive_map(turn_id, span_map)
+                try:
+                    result = self._publisher.update(
+                        live.recording_id,
+                        turn_id,
+                        {"span_map": span_map},
+                        generation=live.generation,
+                    )
+                except Exception:
+                    journal_status = "unavailable"
+                    self._archive_unavailable("turn span publication failed")
+                    log.debug("live turn span publication failed", exc_info=True)
+                    result = {
+                        "kind": "span_publication_unavailable",
+                        "recording_id": live.recording_id,
+                    }
+            if journal_status is not None:
+                result = dict(result, archive_span_status=journal_status)
             if self._observer is not None:  # shadow suggestions: enqueue only
                 try:
                     self._observer(turn, turn_id)
@@ -116,6 +143,55 @@ class LiveTurnSink:
                 except Exception:
                     log.debug("live speaker hand-off failed", exc_info=True)
             return result
+
+    def _archive_unavailable(self, reason):
+        if self._journal is not None:
+            try:
+                self._journal.mark_unavailable(reason)
+            except Exception:
+                log.debug("archive availability hand-off failed", exc_info=True)
+
+    def _archive_map(self, turn_id, original):
+        """Ancillary failures retain the original live publication hand-off."""
+        from scarecrow.source_sample_clock import ClockEnvelope
+        from scarecrow.source_span_buffer import (
+            FrozenSpanMap,
+            compact_acknowledged_spans,
+        )
+
+        try:
+            compacted = compact_acknowledged_spans(
+                FrozenSpanMap(
+                    tuple(
+                        ClockEnvelope.from_dict(e, resource_incarnation="turn-journal")
+                        for e in original["spans"]
+                    )
+                )
+            ).to_dict()
+            status = None
+            if self._journal is not None:
+                digest = self._live._line_digests.get(turn_id)
+                if digest is None:
+                    raise ValueError("turn source digest unavailable")
+                status = self._journal.submit(turn_id, digest, compacted)
+                if status not in {"queued", "duplicate"}:
+                    self._archive_unavailable("turn journal hand-off unavailable")
+            return compacted, status
+        except Exception:
+            self._archive_unavailable("turn archive map unavailable")
+            log.debug("turn archive mapping failed", exc_info=True)
+            return original, "unavailable"
+
+    def seal(self, deadline):
+        """Fence admission, then join in-flight publication within Stop's budget."""
+        import time
+
+        from scarecrow.session.archive_spans import ArchiveUnavailableError
+
+        self._accepting = False
+        if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise ArchiveUnavailableError("turn publication remains in flight")
+        self._lock.release()
 
     def _submit_detection(self, entry_id: str, turn: BatchTurn) -> None:
         """Hand one persisted turn to detection; words travel only when present."""
@@ -149,14 +225,33 @@ class LiveSessionBinder:
 
     def begin(self, recording_id: str, address: str, session, generation: int = 0):
         """Attach a live recording and mirror ``session``'s file lines into it."""
+        validate = getattr(session, "validate_archive_attachment", None)
+        if callable(validate):
+            validate(recording_id)
+        if self._session is session and self._live is not None:
+            if (self._live.recording_id, self._live.generation) != (
+                recording_id,
+                generation,
+            ):
+                raise ValueError("live session attachment identity changed")
+            return
         self.end()
         live = LiveRecording(recording_id, generation)
+        begin_archive = getattr(session, "begin_archive_spans", None)
+        if callable(begin_archive):
+            begin_archive(recording_id)
         self._publisher.attach(live, address)
         self._live, self._session, self._diverged = live, session, False
         observer = self._observer_factory(live) if self._observer_factory else None
         self._sink = LiveTurnSink(
-            self._publisher, live, self._persisted, observer, self.detector
+            self._publisher,
+            live,
+            self._persisted,
+            observer,
+            self.detector,
+            getattr(session, "archive_turn_journal", None),
         )
+        session._archive_turn_admission_sealer = self._sink.seal
         session.observe_events(self._mirror)
         if self.detector is not None:
             try:
@@ -169,8 +264,17 @@ class LiveSessionBinder:
         """Stable id of the recording currently being mirrored, if any."""
         return None if self._live is None else self._live.recording_id
 
-    def end(self) -> None:
+    def end(self, deadline=None) -> None:
+        import time
+
+        deadline = time.monotonic() + 5.0 if deadline is None else deadline
         session, live, sink = self._session, self._live, self._sink
+        if sink is not None:
+            sink.seal(deadline)
+        if session is not None:
+            drain = getattr(session, "drain_archive_spans", None)
+            if callable(drain):
+                drain(deadline)
         if sink is not None and sink.no_pcm:
             log.warning(NO_PCM_LOG, sink.no_pcm)
         if session is not None:

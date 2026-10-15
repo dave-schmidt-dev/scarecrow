@@ -71,6 +71,14 @@ def read_active_marker(session_dir: Path) -> dict | None:
 
 def _atomic_active_marker(path: Path, data: dict) -> None:
     """Durably replace one active marker without exposing partial JSON."""
+    from .rename_handoff import RecordingFence
+
+    with RecordingFence(path.parent.parent).admission(path.parent.name):
+        _replace_active_marker(path, data)
+
+
+def _replace_active_marker(path: Path, data: dict) -> None:
+    """Replace after root admission; callers retain their session mutation lock."""
     temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     with temp.open("w", encoding="utf-8") as handle:
         json.dump(data, handle, sort_keys=True, separators=(",", ":"))

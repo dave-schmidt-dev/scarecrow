@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import stat
@@ -14,14 +15,11 @@ from dataclasses import replace
 from pathlib import Path
 
 from .recording_document import (
-    MAX_DOCUMENT_BYTES,
     MAX_HISTORY_BYTES,
     RECORDING_DOCUMENT_FILENAME,
     RECORDING_DOCUMENT_LOCK_FILENAME,
-    DocumentAction,
     DocumentCapacityError,
     DocumentConflictError,
-    DocumentNotFoundError,
     DocumentReadOnlyError,
     DocumentSourceConflictError,
     DocumentUnsupportedVersionError,
@@ -31,7 +29,6 @@ from .recording_document import (
     RecordingDocument,
     RecordingDocumentError,
     RecordingEntry,
-    RecordingEntryEdit,
     RecordingSearchPage,
     RecordingSearchResult,
     _read_file_safe,
@@ -50,9 +47,7 @@ from .recording_document_history import (
 )
 from .recording_document_io import ImportVerificationCache
 from .recording_document_mutations import (
-    build_corrections,
-    require_guards,
-    undo_request_intent,
+    RecordingMutationsMixin,
 )
 from .recording_document_projection import (
     METADATA_KEYS,
@@ -61,7 +56,6 @@ from .recording_document_projection import (
     VOICE_KEY,
     apply_projection,
 )
-from .recording_document_snapshot import snapshot_for_document
 from .recording_summary_selection import select_summary_version
 from .recording_voice_assignments import assign_voice, load_base_evidence, read_voices
 from .session.active_marker import session_awaits_decision, session_is_live
@@ -72,7 +66,7 @@ __all__ = [
 ]
 
 
-class RecordingDocumentStore:
+class RecordingDocumentStore(RecordingMutationsMixin):
     """Python-owned store for additive, revisioned recording documents."""
 
     def __init__(
@@ -88,6 +82,9 @@ class RecordingDocumentStore:
 
             target = DEFAULT_RECORDINGS_DIR
         self.recordings_root = Path(target).expanduser().resolve()
+        from .session.rename_handoff import RecordingFence
+
+        self.trash_fence = RecordingFence(self.recordings_root)
         self._commit_lock = threading.Lock()
         self._closed = threading.Event()
         self._publication_lock = threading.Lock()
@@ -116,6 +113,7 @@ class RecordingDocumentStore:
 
     def _commit(self, session_dir: Path, data: dict[str, object]) -> None:
         with self._commit_lock:
+            self.trash_fence.check(session_dir.name)
             if self._closed.is_set():
                 raise DocumentReadOnlyError("archive store is shutting down")
             current = compute_digest(_read_file_safe(session_dir / "transcript.jsonl"))
@@ -146,6 +144,12 @@ class RecordingDocumentStore:
         payload["session_id"] = session_dir.name
         self._commit(session_dir, payload)
 
+    def update_participants(self, recording_id: str, metadata: dict, **guards):
+        """Persist guarded organization metadata through the canonical history."""
+        from .recording_document_participants import update_participants
+
+        return update_participants(self, recording_id, metadata, **guards)
+
     def update_machine_state(self, address: str, state: dict[str, object]) -> int:
         """Update bounded producer state without a human operation or undo slot."""
         session_dir = self.validate_address(address)
@@ -169,6 +173,7 @@ class RecordingDocumentStore:
 
     def validate_address(self, address: str) -> Path:
         """Validate and resolve a recording catalog address."""
+        self.trash_fence.check(address)
         return validate_session_address(self.recordings_root, address)
 
     def session_lock(self, address: str):
@@ -177,14 +182,20 @@ class RecordingDocumentStore:
 
     @contextlib.contextmanager
     def _lock_session(
-        self, session_dir: Path, timeout: float = 10.0
+        self, session_dir: Path, timeout: float = 10.0, *, _trash_owner=False
     ) -> Generator[None, None, None]:
         """Advisory file lock per recording directory across processes."""
+        permit = None if _trash_owner else self.trash_fence.acquire(session_dir.name)
         lock_file = session_dir / RECORDING_DOCUMENT_LOCK_FILENAME
         flags = os.O_RDWR | os.O_CREAT
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
-        fd = os.open(lock_file, flags, 0o600)
+        try:
+            fd = os.open(lock_file, flags, 0o600)
+        except BaseException:
+            if permit is not None:
+                permit.release()
+            raise
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise DocumentValidationError("document lock must be a regular file")
@@ -209,11 +220,18 @@ class RecordingDocumentStore:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
                 os.close(fd)
+            if permit is not None:
+                permit.release()
 
     def load_document(
         self, address: str, *, _resolve_summary: bool = True
     ) -> RecordingDocument:
-        """Load the revisioned document and apply anchored corrections."""
+        """Load the revisioned document under a root-scoped read permit."""
+        with self.trash_fence.admission(address):
+            return self._load_document(address, _resolve_summary=_resolve_summary)
+
+    def _load_document(self, address: str, *, _resolve_summary=True):
+        """Project source and corrections while the caller retains admission."""
         session_dir = self.validate_address(address)
         from .recording_document_io import load_source_entries
 
@@ -258,10 +276,20 @@ class RecordingDocumentStore:
         retained_corrections: dict[str, dict[str, object]] = {}
         history_metadata = {}
         corrections = {}
+        from .recording_document_io import (
+            has_retained_upgrade,
+            read_sidecar_or_recovery,
+        )
 
-        if sidecar_path.exists() or sidecar_path.is_symlink():
-            raw_sidecar = _read_file_safe(sidecar_path, max_bytes=MAX_DOCUMENT_BYTES)
+        if (
+            sidecar_path.exists()
+            or sidecar_path.is_symlink()
+            or has_retained_upgrade(session_dir)
+        ):
             try:
+                raw_sidecar = read_sidecar_or_recovery(session_dir)
+                if raw_sidecar is None:
+                    raise DocumentValidationError("sidecar disappeared during read")
                 (
                     revision,
                     sidecar_source_sha256,
@@ -365,6 +393,7 @@ class RecordingDocumentStore:
             session_id=session_dir.name,
             source_sha256=source_sha256,
             revision=revision,
+            document_version=history_metadata.get("version", 2),
             entries=entries,
             history=history,
             receipts=receipts,
@@ -399,6 +428,14 @@ class RecordingDocumentStore:
                 ):
                     raise DocumentSourceConflictError("foreign voice assignment origin")
             doc.summary_selection = corrections.get(SUMMARY_KEY, {}).get("value", {})
+            from .recording_document_participants import load_participants
+
+            doc.participant_metadata = load_participants(doc, session_dir, corrections)
+            if doc.participant_metadata:
+                doc.document_version = 3
+            from .recording_document_metadata import feature_metadata
+
+            doc.feature_metadata = feature_metadata(corrections)
             apply_projection(doc)
         from .recording_selected_summary import resolve_selected_summary
 
@@ -416,11 +453,21 @@ class RecordingDocumentStore:
 
     def snapshot_for_job(self, recording_id: str, expected_revision: int):
         """Freeze a canonical guarded job input under the recording lock."""
-        session = self.validate_address(recording_id)
-        with self._lock_session(session):
-            return snapshot_for_document(
-                self.load_document(recording_id), expected_revision
-            )
+        from .recording_effective_snapshot import effective_snapshot
+
+        return effective_snapshot(self, recording_id, expected_revision)
+
+    def save_human_draft(self, recording_id: str, **guards) -> dict:
+        """Persist one bounded debounce without adding an Undo/history entry."""
+        from .recording_human_drafts import save_draft
+
+        return save_draft(self, recording_id, **guards)
+
+    def finish_human_draft(self, recording_id: str, **guards) -> dict:
+        """Seal/cancel/reconcile the original durable editing transaction."""
+        from .recording_human_drafts import finish_draft
+
+        return finish_draft(self, recording_id, **guards)
 
     def select_summary_version(
         self,
@@ -433,221 +480,6 @@ class RecordingDocumentStore:
         return select_summary_version(
             self, recording_id, version_id, expected_revision, mutation_id
         )
-
-    def apply_edits(
-        self,
-        address: str,
-        *,
-        edits: list[dict[str, object] | RecordingEntryEdit],
-        mutation_id: str,
-        expected_revision: int | None = None,
-        expected_source_sha256: str | None = None,
-        acknowledge_nonundoable: bool = False,
-    ) -> MutationReceipt:
-        """Apply human corrections additively to the document sidecar."""
-        if type(acknowledge_nonundoable) is not bool:
-            raise DocumentValidationError("nonundoable acknowledgement must be boolean")
-        if (
-            not isinstance(mutation_id, str)
-            or not mutation_id
-            or len(mutation_id.encode()) > 128
-        ):
-            raise DocumentValidationError("mutation_id must be a non-empty string")
-        if expected_revision is not None and (
-            type(expected_revision) is not int or expected_revision < 0
-        ):
-            raise DocumentValidationError("invalid expected revision")
-        session_dir = self.validate_address(address)
-
-        with self._lock_session(session_dir):
-            doc = self.load_document(address)
-            from .recording_document_receipts import edit_request_intent
-
-            for receipt in doc.receipts:
-                if receipt.mutation_id == mutation_id:
-                    request_digest = edit_request_intent(
-                        edits,
-                        expected_revision,
-                        expected_source_sha256,
-                        acknowledge_nonundoable,
-                    )
-                    if receipt.request_digest != request_digest:
-                        raise DocumentConflictError(
-                            "mutation intent collision or unprovable legacy receipt"
-                        )
-                    return receipt
-
-            if any(h.mutation_id == mutation_id for h in doc.history):
-                raise DocumentCapacityError(
-                    "persisted mutation receipt expired; do not retry"
-                )
-            if doc.has_conflict:
-                raise DocumentSourceConflictError(
-                    doc.conflict_reason or "source conflict"
-                )
-            if doc.is_read_only:
-                reason = doc.conflict_reason or "protected"
-                raise DocumentReadOnlyError(
-                    f"cannot edit read-only recording: {reason}"
-                )
-            require_guards(doc, expected_revision, expected_source_sha256)
-            request_digest = edit_request_intent(
-                edits,
-                expected_revision,
-                expected_source_sha256,
-                acknowledge_nonundoable,
-            )
-
-            if not isinstance(edits, list) or not edits or len(edits) > 256:
-                raise DocumentValidationError("edits must be a nonempty bounded list")
-            entries_by_id = {e.entry_id: e for e in doc.entries}
-            sidecar_path = session_dir / RECORDING_DOCUMENT_FILENAME
-            existing_corrections: dict[str, dict[str, object]] = {}
-            if sidecar_path.exists() or sidecar_path.is_symlink():
-                existing_corrections = parse_sidecar_data(
-                    _read_file_safe(sidecar_path), session_dir.name
-                )[2]
-
-            new_corrections, changes_detail = build_corrections(
-                edits, entries_by_id, existing_corrections, mutation_id
-            )
-
-            new_revision = doc.revision + 1
-            now = time.time()
-            new_history_entry = HistoryEntry(
-                revision=new_revision,
-                timestamp=now,
-                mutation_id=mutation_id,
-                action=DocumentAction.EDIT.value,
-                details={
-                    "changes": changes_detail,
-                    "snapshot": new_corrections,
-                },
-            )
-            new_receipt = MutationReceipt(
-                mutation_id=mutation_id,
-                revision=new_revision,
-                source_sha256=doc.source_sha256,
-                session_id=address,
-                timestamp=now,
-                ok=True,
-                request_digest=request_digest,
-            )
-
-            self._persist_revision(
-                session_dir,
-                doc,
-                new_history_entry,
-                new_receipt,
-                new_corrections,
-                acknowledge_nonundoable=acknowledge_nonundoable,
-            )
-            return new_receipt
-
-    def undo(
-        self,
-        address: str,
-        *,
-        mutation_id: str,
-        expected_revision: int | None = None,
-        target_revision: int | None = None,
-        expected_source_sha256: str | None = None,
-        acknowledge_nonundoable: bool = False,
-    ) -> MutationReceipt:
-        """Undo to a prior revision by recording an additive reversal."""
-        if (
-            not isinstance(mutation_id, str)
-            or not mutation_id
-            or len(mutation_id.encode()) > 128
-        ):
-            raise DocumentValidationError("mutation_id must be a non-empty string")
-        if expected_revision is not None and (
-            type(expected_revision) is not int or expected_revision < 0
-        ):
-            raise DocumentValidationError("invalid expected revision")
-        session_dir = self.validate_address(address)
-
-        with self._lock_session(session_dir):
-            doc = self.load_document(address)
-            for receipt in doc.receipts:
-                if receipt.mutation_id == mutation_id:
-                    _, request_digest = undo_request_intent(
-                        expected_revision,
-                        expected_source_sha256,
-                        target_revision,
-                        acknowledge_nonundoable,
-                    )
-                    if receipt.request_digest is None:
-                        raise DocumentConflictError(
-                            "legacy receipt cannot prove undo intent; reload/resync"
-                        )
-                    if receipt.request_digest != request_digest:
-                        raise DocumentConflictError("mutation id collision")
-                    return receipt
-
-            if any(h.mutation_id == mutation_id for h in doc.history):
-                raise DocumentCapacityError(
-                    "persisted mutation receipt expired; do not retry"
-                )
-            if doc.has_conflict:
-                raise DocumentSourceConflictError(
-                    doc.conflict_reason or "source conflict"
-                )
-            if doc.is_read_only:
-                reason = doc.conflict_reason or "protected"
-                raise DocumentReadOnlyError(
-                    f"cannot undo read-only recording: {reason}"
-                )
-            target_rev, request_digest = undo_request_intent(
-                expected_revision,
-                expected_source_sha256,
-                target_revision,
-                acknowledge_nonundoable,
-            )
-            require_guards(doc, expected_revision, expected_source_sha256)
-            if doc.revision == 0:
-                raise DocumentValidationError("no revisions available to undo")
-            if not doc.history:
-                raise DocumentNotFoundError(
-                    "undo history expired; reload/resync the document"
-                )
-
-            target_snapshot = state_at(
-                doc.history_checkpoint, doc.base_revision, doc.history, target_rev
-            )
-
-            new_revision = doc.revision + 1
-            now = time.time()
-            new_history_entry = HistoryEntry(
-                revision=new_revision,
-                timestamp=now,
-                mutation_id=mutation_id,
-                action=DocumentAction.UNDO.value,
-                details={
-                    "target_revision": target_rev,
-                    "snapshot": target_snapshot,
-                },
-                reverted_revision=target_rev,
-            )
-            new_receipt = MutationReceipt(
-                mutation_id=mutation_id,
-                revision=new_revision,
-                source_sha256=doc.source_sha256,
-                session_id=address,
-                timestamp=now,
-                ok=True,
-                request_digest=request_digest,
-            )
-
-            self._persist_revision(
-                session_dir,
-                doc,
-                new_history_entry,
-                new_receipt,
-                target_snapshot,
-                acknowledge_nonundoable=acknowledge_nonundoable,
-            )
-            return new_receipt
 
     def search(
         self,
@@ -756,6 +588,7 @@ class RecordingDocumentStore:
                         snippet=snippet,
                         match_count=len(matches),
                         revision=doc.revision,
+                        document_version=doc.document_version,
                     )
                 )
 
@@ -771,3 +604,132 @@ class RecordingDocumentStore:
             has_more=has_more,
             incomplete=is_incomplete,
         )
+
+
+TRASH_SOURCE_EXCLUDED = frozenset(
+    {".scarecrow-trash-action.json", ".recording_document.lock", ".active.claim.lock"}
+)
+
+MAX_SOURCE_BYTES = 16 * 1024**3
+MAX_SOURCE_SECONDS = 15.0
+MAX_SOURCE_ENTRIES = 8192
+MAX_SOURCE_FILES = 4096
+MAX_SOURCE_DEPTH = 8
+
+
+def source_identity(directory: Path) -> tuple[str, str]:
+    """Hash exact bounded regular-file manifest, excluding token and lock files.
+
+    SHA256 compact sorted-key JSON [{path,size,sha256},...], sorted POSIX path.
+    Limits: 16 GiB, 15 seconds, 8192 entries, 4096 files, eight directory levels.
+    Exhaustion refuses admission; it never produces an approximate digest.
+    """
+    if not directory.is_absolute() or any(
+        p.is_symlink() for p in (directory, *directory.parents)
+    ):
+        raise DocumentValidationError("Trash source must not traverse symlinks")
+    started, total, entries = time.monotonic(), 0, 0
+    manifest, directories_seen, files_seen = [], {}, {}
+
+    def stamp(path):
+        item = path.lstat()
+        return item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_mode
+
+    for current, directories, files in os.walk(directory, followlinks=False):
+        current = Path(current)
+        if len(current.relative_to(directory).parts) > MAX_SOURCE_DEPTH:
+            raise DocumentValidationError("Trash source depth exceeds bound")
+        directories_seen[current] = stamp(current)
+        if not stat.S_ISDIR(directories_seen[current][4]):
+            raise DocumentValidationError("Trash source is not a regular directory")
+        for name in directories + files:
+            entries += 1
+            if (
+                entries > MAX_SOURCE_ENTRIES
+                or time.monotonic() - started > MAX_SOURCE_SECONDS
+            ):
+                raise DocumentValidationError("Trash source entry/time bound exceeded")
+            path = current / name
+            if path.is_symlink():
+                raise DocumentValidationError("Trash source contains symlink")
+        for name in files:
+            path = current / name
+            relative = path.relative_to(directory).as_posix()
+            if relative in TRASH_SOURCE_EXCLUDED:
+                continue
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or not before.st_mode & 0o444:
+                    raise DocumentValidationError("Trash source contains special file")
+                digest = hashlib.sha256()
+                while chunk := os.read(fd, 1024 * 1024):
+                    total += len(chunk)
+                    if (
+                        total > MAX_SOURCE_BYTES
+                        or time.monotonic() - started > MAX_SOURCE_SECONDS
+                    ):
+                        raise DocumentValidationError(
+                            "Trash source byte/time bound exceeded"
+                        )
+                    digest.update(chunk)
+                after = os.fstat(fd)
+                expected = (
+                    before.st_dev,
+                    before.st_ino,
+                    before.st_size,
+                    before.st_mtime_ns,
+                    before.st_mode,
+                )
+                actual = (
+                    after.st_dev,
+                    after.st_ino,
+                    after.st_size,
+                    after.st_mtime_ns,
+                    after.st_mode,
+                )
+                if expected != actual or stamp(path) != actual:
+                    raise DocumentConflictError("Trash source changed while hashing")
+                files_seen[path] = actual
+                manifest.append(
+                    {
+                        "path": relative,
+                        "size": after.st_size,
+                        "sha256": digest.hexdigest(),
+                    }
+                )
+                if len(manifest) > MAX_SOURCE_FILES:
+                    raise DocumentValidationError("Trash source manifest exceeds bound")
+            finally:
+                os.close(fd)
+    if not directories_seen or any(
+        stamp(path) != value
+        for path, value in (*directories_seen.items(), *files_seen.items())
+    ):
+        raise DocumentConflictError("Trash source tree changed while hashing")
+    manifest.sort(key=lambda item: item["path"])
+    if not any(item["path"] == "transcript.jsonl" for item in manifest):
+        raise DocumentValidationError("Trash source transcript missing")
+    info = directories_seen[directory]
+    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest(), f"{info[0]}:{info[1]}"
+
+
+def trash_location(value):
+    from urllib.parse import unquote, urlsplit
+
+    raw = str(value)
+    parsed = urlsplit(raw)
+    if parsed.scheme:
+        if (
+            parsed.scheme != "file"
+            or parsed.netloc not in {"", "localhost"}
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise DocumentValidationError("invalid local recovery URL")
+        raw = unquote(parsed.path)
+    path = Path(raw)
+    if not path.is_absolute() or ".." in path.parts:
+        raise DocumentValidationError("explicit absolute local location required")
+    return path

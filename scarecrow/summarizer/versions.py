@@ -285,6 +285,7 @@ def publish_summary_version(
     artifacts: dict[str, bytes],
     provenance: dict,
     derivatives: dict | None = None,
+    publication_guard=None,
 ) -> SummaryVersion:
     """Stage/fsync a complete bundle, then publish exclusively under a root lock.
 
@@ -329,6 +330,8 @@ def publish_summary_version(
             ),
         }
     )
+    if publication_guard is not None:
+        publication_guard(SummaryVersion(manifest, artifacts["summary.md"]))
     staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
     try:
         for name, raw in artifacts.items():

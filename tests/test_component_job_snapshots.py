@@ -477,7 +477,8 @@ def test_invalidated_selection_preserves_failed_worker_identity(
     assert component_request(runtime, "component_settings", 2).ok
     invalidated = runtime.component_selection_snapshot()
     assert invalidated.invalidated and invalidated.asset == selected.asset
-    session = Session(base_dir=tmp_path, name="failed-admission")
+    recordings_root = tmp_path / "isolated-invalidated-recordings"
+    session = Session(base_dir=recordings_root, name="failed-admission")
     session.finalize()
     session_dir = session.session_dir
     session.release_active_marker = lambda: pytest.fail("Marker released")
@@ -521,7 +522,7 @@ def test_invalidated_selection_preserves_failed_worker_identity(
         capture=capture,
         component_settings_store=runtime.component_settings_store,
         component_processing_owner=runtime.component_processing_owner,
-        recordings_root=tmp_path / "isolated-invalidated-recordings",
+        recordings_root=recordings_root,
     )
 
     def cleanup():

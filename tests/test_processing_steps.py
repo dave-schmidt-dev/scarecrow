@@ -371,11 +371,14 @@ def native_owner(tmp_path, monkeypatch):
     from scarecrow.capture_executor import CaptureExecutor
     from scarecrow.capture_executor.postprocessing import PostprocessingMixin
     from scarecrow.capture_preferences import CapturePreferencesStore
+    from scarecrow.recording_document_store import RecordingDocumentStore
 
     directory = tmp_path / "recording"
     directory.mkdir()
     # Native diarization runs only when a transcript exists.
-    (directory / "transcript.jsonl").write_text('{"text": "synthetic"}\n')
+    (directory / "transcript.jsonl").write_text(
+        '{"type": "transcript", "text": "synthetic"}\n'
+    )
     session = FakeSession(directory)
     sink, decisions, completed = Sink(), [], []
     finished = threading.Event()
@@ -428,7 +431,7 @@ def native_owner(tmp_path, monkeypatch):
     runtime = SimpleNamespace(
         component_processing_owner=SimpleNamespace(owner_id=OWNER_ID),
         component_selection_snapshot=lambda: None,
-        document_store=SimpleNamespace(),
+        document_store=RecordingDocumentStore(tmp_path),
         decision_adapter=SimpleNamespace(),
         request_decision=request_decision,
         emit_status=lambda *_a, **_k: None,

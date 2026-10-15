@@ -1,32 +1,21 @@
 #!/bin/bash
-# Simple GPU/CPU power monitor for Apple Silicon
-# Usage: sudo ./benchmarks/gpu_monitor.sh [interval_ms]
-#
-# Shows GPU active residency %, GPU power, CPU power every interval
-
+# Task 5.2 only: explicit owner-authorized bounded system-wide collection.
+# Never escalates privileges, prompts for passwords or attributes GPU to a PID.
+set -euo pipefail
+if [[ ${SCARECROW_GPU_COLLECTION_AUTHORIZED:-0} != 1 ]]; then
+  echo 'Device metrics unavailable: Task 5.2 owner authorization required.' >&2
+  exit 2
+fi
 INTERVAL=${1:-2000}
-
-sudo powermetrics \
-  --samplers gpu_power,cpu_power \
-  -i "$INTERVAL" \
-  --format plist \
-  2>/dev/null | \
-while IFS= read -r line; do
-  case "$line" in
-    *"<key>gpu_active_residency</key>"*)
-      read -r val
-      val=$(echo "$val" | sed 's/[^0-9.]//g')
-      printf "GPU active: %6.1f%%  |  " "$val"
-      ;;
-    *"<key>gpu_power</key>"*)
-      read -r val
-      val=$(echo "$val" | sed 's/[^0-9.]//g')
-      printf "GPU: %5.0f mW  |  " "$val"
-      ;;
-    *"<key>combined_power</key>"*)
-      read -r val
-      val=$(echo "$val" | sed 's/[^0-9.]//g')
-      printf "Total: %5.0f mW\n" "$val"
-      ;;
-  esac
-done
+SAMPLES=${2:-30}
+if [[ ! $INTERVAL =~ ^[0-9]+$ || ! $SAMPLES =~ ^[0-9]+$ ]] ||
+   (( INTERVAL < 100 || INTERVAL > 60000 || SAMPLES < 1 || SAMPLES > 10000 )); then
+  echo 'Expected interval 100..60000 ms and sample count 1..10000.' >&2
+  exit 2
+fi
+if [[ $EUID != 0 ]]; then
+  echo 'Device metrics unavailable: owner must arrange privileged setup.' >&2
+  exit 2
+fi
+echo 'Collecting bounded system-wide GPU samples; no PID GPU attribution.' >&2
+exec /usr/bin/powermetrics --samplers gpu_power -i "$INTERVAL" -n "$SAMPLES" --format plist --buffer-size 0

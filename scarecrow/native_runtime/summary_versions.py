@@ -222,7 +222,7 @@ class SummaryVersionsMixin:
         return summary_list_page(p, base, session, snapshot, cursor)
 
 
-def run_native_pipeline(
+def _run_native_pipeline(
     session: Any,
     *,
     n_segments: int,
@@ -402,6 +402,19 @@ def run_native_pipeline(
     def summarize():
         from scarecrow.session import PHASE_SUMMARIZE
 
+        current_doc = document_store.load_document(session_dir.name)
+        from scarecrow.recording_human_drafts import read_draft
+
+        draft = read_draft(session_dir)
+        selected = current_doc.summary_selection.get("version_id")
+        if (draft and draft["state"] in {"saved", "sealing"}) or (
+            selected
+            and read_summary_version(session_dir, selected).manifest.get("origin")
+            == "human"
+        ):
+            raise NativePipelineIncompleteError(
+                "owner edits require explicit guarded rebase"
+            )
         session.stamp_active_phase(PHASE_SUMMARIZE)
         outcome = generate_summary_version(
             document_store,
@@ -520,3 +533,17 @@ def run_native_pipeline(
         session_dir, result.summary_path
     )
     return result
+
+
+def run_native_pipeline(session, **options):
+    """Fence raw version/checkpoint I/O throughout the existing native pipeline."""
+    store = options.get("document_store")
+    if store is None:
+        # The original implementation owns rejection of unqualified admissions;
+        # quick-stop's no-summary path may deliberately have no store.
+        return _run_native_pipeline(session, **options)
+    with store.trash_fence.acquire(session.session_dir.name) as permit:
+        permit.check_current()
+        result = _run_native_pipeline(session, **options)
+        permit.check_current()
+        return result

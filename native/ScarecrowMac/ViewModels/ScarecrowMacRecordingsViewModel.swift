@@ -23,8 +23,83 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         case interrupted = "Interrupted"
         case recovery = "Needs recovery"
     }
-    @Published public var filter: Filter = .all
+    @Published public var filter: Filter = .all {
+        didSet { if readingState.filter != filter.rawValue { readingState.filter = filter.rawValue; persistReadingState() } }
+    }
+    @Published public private(set) var readingState: ScarecrowLibraryReadingState
+    @Published public private(set) var readingStateError: String?
+    public let playback = ScarecrowRecordingPlayback()
+    private var readingStore: ScarecrowLibraryReadingStateStore
+    private var readingSaveTask: Task<Void, Never>?
+    private var pendingReadingSave: (state: ScarecrowLibraryReadingState, store: ScarecrowLibraryReadingStateStore)?
+    public var matchingCount: Int { visibleRows.count }
+    public var selectedRecording: String? { readingState.selection }
+    public func selectRecording(_ address: String?) {
+        guard address != nil || (!isRefreshing && !visibleRows.isEmpty) else { return }
+        playback.stop()
+        guard address == nil || rows.contains(where: { $0.canonicalDirectoryName == address }) else { return }
+        readingState.selection = address; persistReadingState()
+    }
+    public func setLibraryAnchor(_ address: String?) {
+        guard address == nil || rows.contains(where: { $0.canonicalDirectoryName == address }) else { return }
+        if readingState.libraryAnchor != address { readingState.libraryAnchor = address; persistReadingState() }
+    }
+    public func setDetailAnchor(_ anchor: String?, address: String) {
+        guard rows.contains(where: { $0.canonicalDirectoryName == address }) else { return }
+        readingState.setDetailAnchor(anchor, for: address); persistReadingState()
+    }
+    public func setDetailTab(_ tab: String, address: String) {
+        guard ["Transcript", "Summary"].contains(tab) else { return }
+        readingState.detailTabs[address] = tab
+        while readingState.detailTabs.count > 128, let key = readingState.detailTabs.keys.filter({ $0 != address }).sorted().first { readingState.detailTabs.removeValue(forKey: key) }
+        persistReadingState()
+    }
+    private func persistReadingState() {
+        readingState.revision += 1
+        let state = readingState; let store = readingStore
+        pendingReadingSave = (state, store)
+        readingSaveTask?.cancel()
+        readingSaveTask = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(150))
+                try Task.checkCancellation()
+                try await Task.detached { try store.save(state) }.value
+                if state == readingState, pendingReadingSave?.state == state {
+                    pendingReadingSave = nil
+                    readingStateError = nil
+                }
+            } catch is CancellationError { return }
+            catch { if state.libraryIdentity == readingState.libraryIdentity, state.revision == readingState.revision { readingStateError = "Library reading position could not be saved." } }
+        }
+    }
+    /// Publish the captured final snapshot before cancellation or leaving this library.
+    public func flushReadingState() {
+        guard let pending = pendingReadingSave else { return }
+        readingSaveTask?.cancel(); readingSaveTask = nil
+        pendingReadingSave = nil
+        let state = pending.state; let store = pending.store
+        Task { [weak self] in
+            do { try await Task.detached { try store.save(state) }.value }
+            catch {
+                if self?.readingState.libraryIdentity == state.libraryIdentity, self?.readingState.revision == state.revision {
+                    self?.readingStateError = "Library reading position could not be saved."
+                }
+            }
+        }
+    }
+    deinit {
+        readingSaveTask?.cancel()
+        if let pending = pendingReadingSave {
+            Task.detached { try? pending.store.save(pending.state) }
+        }
+    }
+    private func retainExistingReadingState() {
+        let before = readingState
+        readingState.retainExisting(Set(rows.map(\.canonicalDirectoryName)))
+        if before != readingState { playback.stop(); persistReadingState() }
+    }
     @Published public private(set) var query = ""
+    private var effectiveQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     @Published public private(set) var searchResults: [ScarecrowRecordingSearchResult] = []
     @Published public private(set) var isSearching = false
     @Published public private(set) var searchIncomplete = false
@@ -34,6 +109,9 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     private var searchOperation: ((String, String?) async throws -> ScarecrowRecordingSearchPage)?
     private var libraryGeneration = 0
     private var catalog: ScarecrowMacRecordingCatalog
+    @Published public private(set) var automaticTitleStatus: String?
+    @Published public private(set) var automaticTitleUndo: AutomaticTitleUndo?
+    private var automaticTitleTasks: [String: (UUID, Task<Void, Never>)] = [:]
     private var metadataStore: ScarecrowMacRecordingMetadataStore
     private var refreshGeneration = 0
     private var metadataSaveSessionID: String?
@@ -56,6 +134,12 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     public init(recordingsDirectory: URL, initialRows: [ScarecrowMacRecordingRow] = []) {
         let standardized = recordingsDirectory.standardizedFileURL
         self.recordingsDirectory = standardized
+        let store = ScarecrowLibraryReadingStateStore(root: standardized)
+        self.readingStore = store
+        let restored = store.load()
+        self.readingState = restored
+        self.query = restored.query
+        self.filter = Filter(rawValue: restored.filter) ?? .all
         self.rows = initialRows
         self.catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: standardized)
         self.metadataStore = ScarecrowMacRecordingMetadataStore(recordingsDirectory: standardized)
@@ -84,22 +168,23 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
                 case .none, .nativeResume, .unavailable: matchesFilter = false
                 }
             }
-            let matchesTitle = row.name.localizedCaseInsensitiveContains(query)
-            return matchesFilter && (query.isEmpty || matchesTitle || searchResults.contains { $0.address == row.canonicalDirectoryName })
+            let matchesTitle = row.name.localizedCaseInsensitiveContains(effectiveQuery)
+            return matchesFilter && (effectiveQuery.isEmpty || matchesTitle || searchResults.contains { $0.address == row.canonicalDirectoryName })
         }
     }
 
     public func search(_ text: String) {
         searchTask?.cancel(); searchGeneration += 1
         let token = searchGeneration
-        query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        query = String(text.prefix(1024))
+        if readingState.query != query { readingState.query = query; persistReadingState() }
         searchResults = []; searchError = nil; searchIncomplete = false
-        guard !query.isEmpty else { isSearching = false; return }
+        guard !effectiveQuery.isEmpty else { isSearching = false; return }
         guard let searchOperation else {
             searchError = "Transcript search is unavailable. Title matches only."
             searchIncomplete = true; isSearching = false; return
         }
-        let query = query
+        let query = effectiveQuery
         isSearching = true
         searchTask = Task {
             do {
@@ -143,6 +228,8 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     }
 
     public func reconfigure(recordingsDirectory: URL) {
+        cancelAutomaticTitles()
+        flushReadingState()
         libraryGeneration += 1
         searchTask?.cancel(); searchGeneration += 1
         query = ""; searchResults = []; searchError = nil; searchIncomplete = false; isSearching = false
@@ -151,6 +238,10 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         rows = []
         let standardized = recordingsDirectory.standardizedFileURL
         self.recordingsDirectory = standardized
+        readingSaveTask?.cancel(); playback.stop()
+        readingStore = ScarecrowLibraryReadingStateStore(root: standardized)
+        readingState = readingStore.load(); query = readingState.query
+        filter = Filter(rawValue: readingState.filter) ?? .all
         catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: standardized)
         metadataStore = ScarecrowMacRecordingMetadataStore(recordingsDirectory: standardized)
         refresh()
@@ -176,6 +267,7 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
                 }
                 guard generation == refreshGeneration else { return }
                 rows = loadedRows
+                retainExistingReadingState()
                 resolvePendingOpen(after: generation, loaded: true)
                 if !query.isEmpty { search(query) }
             } catch {
@@ -233,13 +325,13 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     /// Saves metadata and reports completion to the editor before it dismisses or clears its draft.
     /// A repeated submit while this identity is saving is rejected without starting another write.
     @discardableResult
-    public func saveMetadata(sessionID: String, displayTitle: String?, details: String?) async -> Bool {
+    public func saveMetadata(sessionID: String, displayTitle: String?, details: String?, editingTitle: Bool? = nil) async -> Bool {
         guard metadataSaveSessionID == nil else { return false }
         metadataSaveSessionID = sessionID
         metadataSavingSessionID = sessionID
         metadataSaveError = nil
         errorMessage = nil
-        let store = metadataStore
+        let store = metadataStore; let root = recordingsDirectory
         let libraryToken = libraryGeneration
         defer {
             if metadataSaveSessionID == sessionID {
@@ -249,7 +341,11 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         }
         do {
             try await Task.detached {
-                try store.update(sessionID: sessionID, displayTitle: displayTitle, details: details)
+                let lease = try ScarecrowRecordingArchiveOperations.beginRead(root: root, recordingID: sessionID)
+                defer { lease.close() }
+                try lease.validate()
+                try store.update(sessionID: sessionID, displayTitle: displayTitle, details: details,
+                                 manualTitle: editingTitle ?? true, preserveDetails: editingTitle == true)
             }.value
             guard libraryToken == libraryGeneration else {
                 metadataSaveError =
@@ -286,4 +382,119 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
 struct ScarecrowMacSharePayload: Identifiable {
     let id = UUID()
     let url: URL
+}
+
+extension ScarecrowMacRecordingsViewModel {
+    public struct AutomaticTitleUndo: Equatable, Sendable {
+        public let address: String
+        public let receipt: ScarecrowAutonameReceipt
+        public let libraryGeneration: Int
+    }
+    public var isAutomaticallyTitling: Bool { !automaticTitleTasks.isEmpty }
+    public func cancelAutomaticTitles() { for (_, task) in automaticTitleTasks.values { task.cancel() } }
+    public func automaticTitle(afterCompletion address: String?, bridge: any ScarecrowBridgeServing,
+                               preferences: ScarecrowRecordingDefaults) {
+        guard preferences.automaticTitles, let address, let folder = Self.folderName(address), automaticTitleTasks[folder] == nil else { return }
+        let token = UUID(); let generation = libraryGeneration
+        automaticTitleTasks[folder] = (token, Task { [weak self] in
+            guard let self else { return }
+            defer { if automaticTitleTasks[folder]?.0 == token { automaticTitleTasks.removeValue(forKey: folder) } }
+            await generateAutomaticTitle(folder, bridge: bridge, preferences: preferences, generation: generation)
+        })
+    }
+    private func titleCommand(_ name: String, payload: [String: Any], bridge: any ScarecrowBridgeServing) async throws -> [String: Any] {
+        let id = UUID().uuidString
+        let response = try await bridge.sendDocumentCommand(name: name, payload: payload, requestID: id)
+        guard response.ok, response.command == name, response.requestID == id else {
+            throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Automatic title request failed.", code: response.errorCode)
+        }
+        return response.payloadDictionary
+    }
+    private func titleSnapshot(_ address: String, revision: Int, bridge: any ScarecrowBridgeServing) async throws -> (String, String) {
+        let value = try await titleCommand("recording_snapshot", payload: ["recording_id": address, "expected_revision": revision], bridge: bridge)
+        guard value["recording_id"] as? String == address, recordingWireInteger(value["revision"]) == revision,
+              let source = value["source_digest"] as? String, let projection = value["projection_digest"] as? String,
+              [source, projection].allSatisfy({ $0.count == 64 && $0.allSatisfy { "0123456789abcdef".contains($0) } }) else { throw ScarecrowBridgeClientError.invalidFrame }
+        return (source, projection)
+    }
+    private func generateAutomaticTitle(_ address: String, bridge: any ScarecrowBridgeServing,
+                                        preferences: ScarecrowRecordingDefaults, generation: Int) async {
+        let store = metadataStore; let root = recordingsDirectory; let catalog = catalog
+        let intent = UUID().uuidString.lowercased()
+        var admitted = false
+        do {
+            automaticTitleStatus = "Preparing automatic title…"
+            let rows = try await Task.detached { try catalog.load() }.value
+            guard let row = rows.first(where: { $0.canonicalDirectoryName == address }), row.processingState == .complete else { throw CancellationError() }
+            let expected = try await Task.detached { try store.captureTitleGuard(sessionID: address) }.value
+            guard expected.entry?.titleOrigin != "manual" else { automaticTitleStatus = nil; return }
+            let document = try await ScarecrowRecordingDocumentClient(bridge: bridge, recordingsDirectory: root).loadDocument(sessionID: address)
+            guard !document.isReadOnly, !document.hasConflict else { throw ScarecrowBridgeClientError.invalidFrame }
+            let preview = try await titleSnapshot(address, revision: document.revision, bridge: bridge)
+            guard preview.0 == expected.sourceDigest else { throw ScarecrowBridgeClientError.invalidFrame }
+            if let receipt = expected.entry?.titleReceipt, receipt.sourceDigest == preview.0,
+               receipt.projectionDigest == preview.1, receipt.sourceFingerprint == expected.sourceFingerprint {
+                automaticTitleStatus = nil; return
+            }
+            let dateFormatter = DateFormatter(); dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+            dateFormatter.calendar = Calendar(identifier: .gregorian); dateFormatter.dateFormat = "yyyy-MM-dd"
+            let date = dateFormatter.string(from: row.recordedAt)
+            try Task.checkCancellation()
+            guard generation == libraryGeneration, preferences.automaticTitles else { throw CancellationError() }
+            let request: [String: Any] = ["recording_id": address, "expected_revision": document.revision,
+                "expected_source_sha256": preview.0, "expected_projection_digest": preview.1,
+                "intent_id": intent, "kind": "title", "system": "Return one descriptive local title.",
+                "template": ["title_contract": 1, "date": date]]
+            let admission = try await titleCommand("archive_job_admit", payload: request, bridge: bridge)
+            guard let digest = admission["intent_digest"] as? String, digest.count == 64 else { throw ScarecrowBridgeClientError.invalidFrame }
+            admitted = true
+            automaticTitleStatus = "Generating automatic title locally…"
+            var status = try await titleCommand("archive_job_start", payload: ["intent_id": intent], bridge: bridge)
+            let deadline = ContinuousClock.now + .seconds(150)
+            while true {
+                try Task.checkCancellation()
+                guard generation == libraryGeneration, preferences.automaticTitles else { throw CancellationError() }
+                guard status["intent_id"] as? String == intent, status["intent_digest"] as? String == digest,
+                      status["kind"] as? String == "title", let state = status["state"] as? String else { throw ScarecrowBridgeClientError.invalidFrame }
+                if state == "completed" { break }
+                guard ["running", "admitted", "deferred"].contains(state), ContinuousClock.now < deadline else {
+                    throw ScarecrowBridgeClientError.commandFailed("Automatic title was unavailable or cancelled.")
+                }
+                try await Task.sleep(for: .milliseconds(200))
+                status = try await titleCommand(state == "deferred" ? "archive_job_start" : "archive_job_status", payload: ["intent_id": intent], bridge: bridge)
+            }
+            guard let path = status["result_path"] as? String else { throw ScarecrowBridgeClientError.invalidFrame }
+            let title = try await Task.detached {
+                try store.titleProposal(sessionID: address, intentID: intent, path: path, intentDigest: digest,
+                                        sourceDigest: preview.0, projectionDigest: preview.1, revision: document.revision, date: date)
+            }.value
+            let current = try await titleSnapshot(address, revision: document.revision, bridge: bridge)
+            guard current == preview else { throw ScarecrowBridgeClientError.commandFailed("Recording changed before title publication.") }
+            try Task.checkCancellation()
+            guard generation == libraryGeneration, preferences.automaticTitles else { throw CancellationError() }
+            automaticTitleStatus = "Saving automatic title…"
+            let child = Task.detached {
+                try store.applyGenerated(sessionID: address, title: title, intentID: intent, projectionDigest: preview.1, guard: expected)
+            }
+            let receipt = try await withTaskCancellationHandler {
+                try await child.value
+            } onCancel: { child.cancel() }
+            automaticTitleUndo = .init(address: address, receipt: receipt, libraryGeneration: generation)
+            automaticTitleStatus = nil; refresh()
+        } catch {
+            if admitted { _ = try? await titleCommand("archive_job_cancel", payload: ["intent_id": intent], bridge: bridge) }
+            if generation == libraryGeneration { automaticTitleStatus = error is CancellationError ? nil : "Automatic title was not saved. Your existing title is kept." }
+        }
+    }
+    public func undoAutomaticTitle(_ value: AutomaticTitleUndo) async {
+        guard value.libraryGeneration == libraryGeneration else {
+            errorMessage = "The recordings library changed. Automatic title Undo was not applied."
+            return
+        }
+        let store = metadataStore; let generation = libraryGeneration
+        do {
+            try await Task.detached { try store.undoGenerated(sessionID: value.address, intentID: value.receipt.intentID) }.value
+            if generation == libraryGeneration { automaticTitleUndo = nil; refresh() }
+        } catch { if generation == libraryGeneration { errorMessage = "The title changed since automatic naming. Undo was not applied." } }
+    }
 }

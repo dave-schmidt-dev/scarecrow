@@ -183,7 +183,13 @@ def test_publication_hides_removed_lines_and_names_every_kept_line(tmp_path):
     assert shown == {"line_0": "A", "line_2": "C"}  # line_1 is gone
     assert projection["visibility"]["line_1"] is False
     # Provenance: only the picked line is a human override; the rest is automatic.
-    assert set(doc.entry_voice_overrides) == {"line_2"}
+    assert {
+        entry_id
+        for entry_id, decision in doc.entry_voice_overrides.items()
+        if decision["provenance"] == "human"
+    } == {"line_2"}
+    assert doc.entry_voice_overrides["line_0"]["provenance"] == "live_detect"
+    assert doc.entry_voice_overrides["line_0"]["remember"] is False
     assert doc.entry_voice_overrides["line_2"]["provenance"] == "human"
     assert doc.roster_names["entries"] == {"line_0": 0}
     assert [doc.roster_names["members"][i] for i in (0,)] == ["A"]
@@ -301,8 +307,8 @@ def test_removed_line_with_an_owner_edit_keeps_the_edit(tmp_path):
     assert line.is_deleted and line.text == "edited stray"
 
 
-def test_published_names_survive_a_long_call_beyond_the_voice_override_cap(tmp_path):
-    count = rva.LIVE_PUBLICATION_MAX_ENTRIES + 200
+def test_compact_publication_reloads_and_undo_restores_long_call(tmp_path):
+    count = 1500
     session = tmp_path / "long"
     session.mkdir()
     (session / "transcript.jsonl").write_text(
@@ -312,15 +318,29 @@ def test_published_names_survive_a_long_call_beyond_the_voice_override_cap(tmp_p
             for i in range(count)
         )
     )
+    original = (session / "transcript.jsonl").read_bytes()
     ops = [roster(), *[detect(f"line_{i}", A) for i in range(count)], exclude("line_7")]
     (session / JOURNAL_FILENAME).write_text("".join(json.dumps(o) + "\n" for o in ops))
     store = RecordingDocumentStore(tmp_path)
     assert rva.publish_live_speakers(store, "long", session_dir=session) is not None
-    doc = store.load_document("long")
+    restarted = RecordingDocumentStore(tmp_path)
+    doc = restarted.load_document("long")
+    assert len(doc.entry_voice_overrides) > 1000
     assert history_bytes(doc.history[-1:]) < MAX_HISTORY_BYTES
-    shown = _names(store, "long")
+    shown = _names(restarted, "long")
     assert len(shown) == count - 1 and set(shown.values()) == {"A"}
     assert "line_7" not in shown
+    restarted.undo(
+        "long",
+        mutation_id="undo-publication",
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+    )
+    restored = restarted.load_document("long")
+    assert restored.entry_voice_overrides == {} and restored.roster_names == {}
+    assert len(_names(restarted, "long")) == count
+    assert all(name is None for name in _names(restarted, "long").values())
+    assert (session / "transcript.jsonl").read_bytes() == original
 
 
 # ------------------------------------------------------------ record format

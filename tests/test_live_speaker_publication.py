@@ -39,7 +39,7 @@ def _op(op_id: str, **fields) -> dict:
 
 
 JOURNAL = [
-    # Library detect with a name on mic; not human, so deferred (validator).
+    # Library detect with a name on mic retains automatic provenance.
     _op(
         "d1",
         op="detect",
@@ -120,9 +120,14 @@ def test_publish_after_release_writes_one_bounded_revision(tmp_path):
         assert names[f"line_{i}"] == expected
     for i in range(1500, N_ENTRIES):
         assert names[f"line_{i}"] == "Library Kai"
-    # Defaults, merged-unlabeled, and library-only detections keep prior names.
+    # Defaults stay unresolved; detected names publish with automatic provenance.
+    live_names = rva.live_entry_names(JOURNAL, before.entries)
     for i in range(1200):
-        assert names[f"line_{i}"] == f"orig{i % 3}"
+        assert (
+            names[f"line_{i}"]
+            == live_names.get(f"line_{i}", (f"orig{i % 3}", False))[0]
+        )
+    assert after.entry_voice_overrides["line_100"]["provenance"] == "live_detect"
     overrides = after.entry_voice_overrides
     assert overrides["line_1300"]["name"] == "Owner Fix"
     assert overrides["line_1200"]["provenance"] == "human"
@@ -257,7 +262,7 @@ def test_default_named_speakers_are_not_published(tmp_path):
     assert store.load_document(SESSION).revision == 0
 
 
-def test_oversized_publication_is_skipped_and_later_edits_still_work(tmp_path, caplog):
+def test_large_publication_is_undoable_and_later_edits_are_compact(tmp_path):
     store, session = _seed(tmp_path)
     ops = [
         _op("l", op="label", speaker_id="ls:60", name="Human Hana"),
@@ -271,12 +276,35 @@ def test_oversized_publication_is_skipped_and_later_edits_still_work(tmp_path, c
         ),
     ]
     (session / JOURNAL_FILENAME).write_text("".join(json.dumps(o) + "\n" for o in ops))
-    revision = store.load_document(SESSION).revision
-    with caplog.at_level("WARNING"):
-        assert rva.publish_live_speakers(store, SESSION, session_dir=session) is None
-    assert "exceed" in caplog.text
-    assert store.load_document(SESSION).revision == revision
+    receipt = rva.publish_live_speakers(store, SESSION, session_dir=session)
+    assert receipt is not None
+    doc = RecordingDocumentStore(tmp_path).load_document(SESSION)
+    assert len(doc.entry_voice_overrides) > 1000
     _human_override(store, "line_1301", "Later Fix", "post-publish")
+    assert (
+        len(json.dumps(store.load_document(SESSION).history[-1].to_storage_dict()))
+        < 2500
+    )
+    doc = store.load_document(SESSION)
+    store.undo(
+        SESSION,
+        mutation_id="undo-last",
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+    )
+    assert (
+        store.load_document(SESSION).entry_voice_overrides["line_1301"]["name"]
+        == "Human Hana"
+    )
+    doc = store.load_document(SESSION)
+    store.undo(
+        SESSION,
+        mutation_id="undo-publication",
+        target_revision=0,
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+    )
+    assert store.load_document(SESSION).entry_voice_overrides == {}
 
 
 def test_provisional_named_or_assigned_evidence_is_not_published(tmp_path):

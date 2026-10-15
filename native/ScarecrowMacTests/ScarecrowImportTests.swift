@@ -411,6 +411,52 @@ final class ScarecrowImportTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: indexURL.path))
     }
 
+    func testTombstoneReplayRetainsCanonicalReceiptAndNeverRestoresDirectory() async throws {
+        let root = try temporaryImportDirectory(for: self)
+        let package = try canonicalPackage(
+            sessionID: "10000000-0000-4000-8000-000000000099",
+            audio: Data("original-audio".utf8), createdAt: 1_777_000_100)
+        let committer = ScarecrowMacCanonicalCommitter(recordingsDirectory: root)
+        let original = try await committer.commit(package, onProgress: { _ in })
+        let receiptURL = try XCTUnwrap(original.receiptURL)
+        let originalData = try Data(contentsOf: receiptURL)
+        let address = receiptURL.deletingLastPathComponent().lastPathComponent
+        let ledger = root.appendingPathComponent(".trash-intents", isDirectory: true)
+        try FileManager.default.createDirectory(at: ledger, withIntermediateDirectories: true)
+        let key = SHA256.hash(data: Data(address.utf8)).map { String(format: "%02x", $0) }.joined()
+        let intent = UUID().uuidString
+        let source = String(repeating: "a", count: 64)
+        func persist(_ raw: Data) throws {
+            let proof: [String: Any] = ["schema": 1, "address": address, "intent_id": intent,
+                "source_digest": source, "receipt_data": raw.base64EncodedString(),
+                "receipt_sha256": SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined()]
+            let record: [String: Any] = ["schema": 1, "address": address,
+                "recording_id": UUID().uuidString, "generation": UUID().uuidString,
+                "state": "trashed", "intent_id": intent, "source_digest": source, "phone_receipt": proof]
+            try JSONSerialization.data(withJSONObject: record).write(
+                to: ledger.appendingPathComponent(key + ".json"), options: .atomic)
+        }
+        try persist(originalData)
+        try FileManager.default.removeItem(at: receiptURL.deletingLastPathComponent())
+        let replay = try await committer.commit(package, onProgress: { _ in })
+        XCTAssertEqual(replay.disposition, .duplicate)
+        XCTAssertNil(replay.receiptURL)
+        XCTAssertEqual(try replay.receipt?.canonicalData(), originalData)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(address).path))
+        let conflict = try canonicalPackage(sessionID: package.document.sessionID,
+            audio: Data("changed-audio".utf8), createdAt: 1_777_000_100)
+        do {
+            _ = try await committer.commit(conflict, onProgress: { _ in })
+            XCTFail("different incoming bytes must not receive retained commitment")
+        } catch {}
+        try persist(originalData + Data("\n".utf8))
+        do {
+            _ = try await committer.commit(package, onProgress: { _ in })
+            XCTFail("noncanonical receipts cannot be reproduced exactly by the existing wire encoder")
+        } catch {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(address).path))
+    }
+
     private func canonicalPackage(
         sessionID: String,
         audio: Data,

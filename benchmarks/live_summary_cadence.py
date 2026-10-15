@@ -34,10 +34,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
-import multiprocessing
-import os
 import shutil
 import signal
 import subprocess
@@ -46,13 +45,19 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from scarecrow import live_summary_child as lsc  # noqa: E402
+from benchmarks._pipeline_qualification.resources import (  # noqa: E402
+    Tracker,
+    create_bench_child,
+    make_signal_fn,
+)
 from scarecrow.config import Config  # noqa: E402
 
 MODELS_DIR = Path.home() / "models" / "gemma-4-repaired"
@@ -74,6 +79,8 @@ MODEL_FIELDS = (
 
 def pct(values, q) -> float | None:
     """q-th percentile, or None for an empty sample."""
+    import numpy as np
+
     return float(np.percentile(values, q)) if len(values) else None
 
 
@@ -135,138 +142,158 @@ def check(path: Path) -> int:
     return 1 if problems else 0
 
 
-# --------------------------------------------------------------------- child
+def synthetic_workload(*, chunks: int = 10, chunk_seconds: float = 6.0) -> dict:
+    """Freeze a generated signal workload without reading recordings or models."""
+    from benchmarks._pipeline_qualification.manifest import digest, number, require
+
+    require(type(chunks) is int and 1 <= chunks <= 10000, "synthetic chunks")
+    require(number(chunk_seconds) and 0 < chunk_seconds <= 60, "chunk seconds")
+    body = {
+        "generator": "tone-v1",
+        "transcript_input": "generated-meeting-v1",
+        "chunks": chunks,
+        "chunk_seconds": float(chunk_seconds),
+        "sample_rate": SAMPLE_RATE,
+    }
+    return {
+        **body,
+        "workload_hash": digest(body),
+        "completed_work": chunks,
+        "summary_coverage_hash": hashlib.sha256(
+            ",".join(f"line_{i}" for i in range(1, chunks + 1)).encode()
+        ).hexdigest(),
+    }
 
 
-def _bench_child_main(conn, gguf_path: str) -> None:  # pragma: no cover - spawn
-    """Copy of the production child that streams and calibrates (see module doc)."""
-    os.nice(19)
-    import warnings
+def generated_pcm(workload: dict):
+    """Generate the frozen tone locally; this does not construct inference workers."""
+    import numpy as np
 
-    warnings.filterwarnings("ignore")
-    try:
-        from llama_cpp import Llama
-
-        model = Llama(
-            model_path=gguf_path, n_ctx=lsc.CHILD_CONTEXT, n_gpu_layers=-1,
-            n_threads=lsc.CHILD_THREADS, n_batch=lsc.CHILD_BATCH,
-            n_ubatch=lsc.CHILD_UBATCH, flash_attn=True, verbose=False,
-        )  # fmt: skip
-        tokens = model.tokenize(b"calibration text for a meeting " * 40)[:64]
-        ubatch, step = [], []
-        for _ in range(3):  # min of 3 discards runs that were SIGSTOPped
-            model.reset()
-            started = time.perf_counter()
-            model.eval(tokens)
-            ubatch.append(time.perf_counter() - started)
-            started = time.perf_counter()
-            model.eval(tokens[:1])
-            step.append(time.perf_counter() - started)
-        model.reset()
-    except Exception as exc:
-        conn.send(("error", f"{type(exc).__name__}: {exc}"))
-        return
-    conn.send(("ready", min(ubatch) * 1000, min(step) * 1000))
-    while True:
-        try:
-            message = conn.recv()
-        except (EOFError, OSError):
-            return
-        if not message or message[0] != "generate":
-            return
-        try:
-            stream = model.create_chat_completion(
-                messages=[
-                    {"role": "system", "content": message[1]},
-                    {"role": "user", "content": message[2]},
-                ],
-                max_tokens=lsc.CHILD_MAX_TOKENS, temperature=0.0, stream=True,
-            )  # fmt: skip
-            parts, first = [], True
-            for chunk in stream:
-                if first:
-                    conn.send(("phase", "generate"))
-                    first = False
-                parts.append(chunk["choices"][0]["delta"].get("content") or "")
-            conn.send(("ok", "".join(parts)))
-        except Exception as exc:
-            conn.send(("error", f"{type(exc).__name__}: {exc}"))
+    count = int(workload["chunks"] * workload["chunk_seconds"] * SAMPLE_RATE)
+    return (0.05 * np.sin(2 * np.pi * 220 * np.arange(count) / SAMPLE_RATE)).astype(
+        np.float32
+    )
 
 
-class Tracker:
-    """Logical child phase (idle/load/prompt/generate) plus calibration."""
+def cadence_receipt(
+    *,
+    workload: dict,
+    completed_work: int,
+    summary_coverage_hash: str,
+    stt_lags: list[float],
+    summary_ages: list[float],
+    lost_work: int,
+) -> dict:
+    """Content-free completion and latency definition shared by resource adapters.
 
-    def __init__(self) -> None:
-        self.name, self.ubatch_ms, self.step_ms = "idle", 0.0, 0.0
+    STT lag is chunk-complete to result; summary age is latest completed audio
+    boundary minus the audio boundary covered by the published summary.
+    """
+    from benchmarks._pipeline_qualification.manifest import number, require
 
-    def drain_ms(self, phase: str) -> float:
-        return {"prompt": self.ubatch_ms, "generate": self.step_ms}.get(phase, 0.0)
-
-
-class BenchChild(lsc.SpawnedChild):
-    """``SpawnedChild`` that tracks phases and consumes the ready message."""
-
-    def __init__(self, gguf_path, tracker: Tracker) -> None:
-        ctx = multiprocessing.get_context("spawn")
-        self._conn, child_conn = ctx.Pipe()
-        self._proc = ctx.Process(
-            target=_bench_child_main, args=(child_conn, str(gguf_path)), daemon=True
+    require(type(completed_work) is int and completed_work > 0, "completed work")
+    require(type(lost_work) is int and lost_work >= 0, "loss")
+    for values in (stt_lags, summary_ages):
+        require(
+            bool(values) and all(number(v) and v >= 0 for v in values),
+            "latency samples",
         )
-        self._tracker = tracker
-        tracker.name = "load"
-        self._proc.start()
-        child_conn.close()
-        self.pid = int(self._proc.pid)
-
-    def generate(self, system_prompt, user_content, *, timeout):
-        deadline = time.monotonic() + timeout
-        self._conn.send(("generate", system_prompt, user_content))
-        tracker = self._tracker
-        while True:
-            if not self._conn.poll(max(0.0, deadline - time.monotonic())):
-                raise TimeoutError("live summary child did not answer in time")
-            message = self._conn.recv()
-            if message[0] == "ready":
-                tracker.ubatch_ms, tracker.step_ms = message[1], message[2]
-                tracker.name = "prompt"  # the pending request starts now
-            elif message[0] == "phase":
-                tracker.name = message[1]
-            elif message[0] == "ok":
-                tracker.name = "idle"
-                return str(message[1])
-            else:
-                tracker.name = "idle"
-                raise RuntimeError(f"bench child failed: {message[1]}")
-
-    def close(self) -> None:
-        self._tracker.name = "idle"
-        super().close()
+    return {
+        "workload_hash": workload["workload_hash"],
+        "completed_work": completed_work,
+        "summary_coverage_hash": summary_coverage_hash,
+        "lost_work": lost_work,
+        "stt_lag_p95_seconds": pct(stt_lags, 95),
+        "summary_age_p95_seconds": pct(summary_ages, 95),
+    }
 
 
-def make_signal_fn(tracker: Tracker, to_t: list, quiet: list):
-    """os.kill wrapper timing SIGSTOP -> process state 'stopped'."""
-    import psutil
+class ReplayEvidence:
+    """Account actual STT returns and persisted summary coverage independently."""
 
-    def watch(pid: int, sent: float, phase: str) -> None:
-        deadline = sent + 2.0
-        while time.perf_counter() < deadline:
-            try:
-                if psutil.Process(pid).status() == psutil.STATUS_STOPPED:
-                    ms = (time.perf_counter() - sent) * 1000
-                    to_t.append(ms)
-                    quiet.append(ms + tracker.drain_ms(phase))
-                    return
-            except psutil.Error:
-                return  # child gone (abandoned/killed): not a sample
-            time.sleep(0.0002)
+    def __init__(self, workload: dict | None) -> None:
+        self.workload = workload
+        self.completed: set[int] = set()
+        self.recognized = self.errors = self.publications = 0
+        self.lines: dict[str, float] = {}
+        self.covered: set[str] = set()
+        self.lags: list[float] = []
+        self.ages: list[float] = []
+        self.lock = threading.RLock()
 
-    def send(pid: int, sig: int) -> None:
-        sent, phase = time.perf_counter(), tracker.name
-        os.kill(pid, sig)
-        if sig == signal.SIGSTOP:
-            threading.Thread(target=watch, args=(pid, sent, phase), daemon=True).start()
+    def published(self, directory: Path, revision: int, included: set[str]) -> None:
+        """Observe only a successfully persisted nonempty, gap-free publication."""
+        try:
+            data = json.loads((directory / "live_summary.json").read_text())
+        except (OSError, ValueError):
+            return
+        if (
+            data.get("revision") != revision
+            or data.get("status") != "ok"
+            or not data.get("sections")
+            or data.get("summary_gaps")
+        ):
+            return
+        with self.lock:
+            self.covered = set(included) & self.lines.keys()
+            self.publications += 1
+            self.age()
 
-    return send
+    def age(self) -> None:
+        """Sample audio-boundary age; missing or noncontiguous coverage is unknown."""
+        if self.lines:
+            ordered = sorted(self.lines, key=self.lines.get)
+            prefix = []
+            for entry in ordered:
+                if entry not in self.covered:
+                    break
+                prefix.append(entry)
+            self.ages.append(
+                max(self.lines.values()) - (self.lines[prefix[-1]] if prefix else 0)
+            )
+
+    def receipt(self, expected: int) -> dict:
+        """Emit no qualifying receipt for missing STT returns or publication work."""
+        with self.lock:
+            complete = (
+                self.workload is not None
+                and expected > 0
+                and len(self.completed) == expected
+                and not self.errors
+                and len(self.lines) == expected
+                and self.publications > 0
+                and self.covered == self.lines.keys()
+                and bool(self.ages)
+            )
+            cadence = (
+                cadence_receipt(
+                    workload=self.workload,
+                    completed_work=len(self.completed),
+                    summary_coverage_hash=hashlib.sha256(
+                        ",".join(
+                            sorted(self.covered, key=lambda x: int(x.split("_")[1]))
+                        ).encode()
+                    ).hexdigest(),
+                    stt_lags=self.lags,
+                    summary_ages=self.ages,
+                    lost_work=expected - len(self.completed),
+                )
+                if complete
+                else None
+            )
+            return {
+                "cadence_status": "COMPLETE" if complete else "UNQUALIFIED",
+                "cadence_receipt": cadence,
+                "stt_completed_chunks": len(self.completed),
+                "stt_recognized_chunks": self.recognized,
+                "stt_failed_chunks": self.errors,
+                "synthetic_input_lines": len(self.lines) if self.workload else 0,
+                "published_summary_count": self.publications,
+                "published_coverage_count": len(self.covered),
+            }
+
+
+# --------------------------------------------------------------------- child
 
 
 def build_scheduler_class():
@@ -277,6 +304,34 @@ def build_scheduler_class():
 
         records: list
         abandon_at: dict
+
+        def _publish_locked(self, sections, stored, status, *, content=True):
+            super()._publish_locked(sections, stored, status, content=content)
+            if content and self._session_dir is not None:
+                self.evidence.published(
+                    self._session_dir, self.revision, set(self._included_entries)
+                )
+
+        def retain_reset(self, directory):
+            """Reset session accounting only after workers stop; retain exact child."""
+            self._stop_event.set()
+            for handle in (self._thread, self._worker):
+                if handle is not None:
+                    handle.join(2.0)
+                    if handle.is_alive():
+                        raise RuntimeError("summary worker did not quiesce")
+            with self._lock:
+                child, self._child = self._child, None
+                paused = getattr(self, "_child_stopped", False)
+            if child is not None and paused:
+                self._signal_fn(child.pid, signal.SIGCONT)
+            try:
+                super().begin(directory)
+            finally:
+                with self._lock:
+                    self._child = child
+            if child is None or not child.alive():
+                raise RuntimeError("retained GGUF child unavailable")
 
         def _poll_admission(self):
             before = self.abandoned
@@ -302,6 +357,7 @@ def build_scheduler_class():
 
 def load_pcm(recording: Path, minutes: float, start_minute: float) -> np.ndarray:
     """First ``minutes`` of the sys track as mono 16 kHz float32 (read-only)."""
+    import numpy as np
     import soundfile as sf
     from scipy.signal import resample_poly
 
@@ -327,75 +383,218 @@ def app_recording() -> bool:
     return False
 
 
-def replay(label: str, gguf: Path | None, pcm: np.ndarray, args, scratch: Path) -> dict:
+def replay(
+    label: str,
+    gguf: Path | None,
+    pcm: np.ndarray,
+    args,
+    scratch: Path,
+    *,
+    measurement=None,
+) -> dict:
     """One full replay; ``gguf=None`` is the no-summary baseline."""
     from scarecrow.live_speaker_detection import LiveSpeakerDetector
     from scarecrow.transcriber import Transcriber
 
+    if app_recording():
+        raise RuntimeError("ScarecrowMac is running; replay not started")
+    if not 0 <= getattr(args, "summary_timeout", 60.0) <= 120:
+        raise ValueError("summary timeout must be between 0 and 120 seconds")
+    workload = (
+        synthetic_workload(
+            chunks=len(pcm) // int(args.chunk * SAMPLE_RATE), chunk_seconds=args.chunk
+        )
+        if getattr(args, "synthetic", False)
+        else None
+    )
+    if measurement is not None:
+        if gguf is None or workload is None:
+            raise ValueError("measurement requires summary-enabled synthetic replay")
+        if Path(gguf).resolve() != measurement.model_path:
+            raise ValueError("selected GGUF differs from frozen model path")
+        if (
+            args.speed != 1.0
+            or workload["chunks"] * args.chunk < measurement.warmup_seconds
+        ):
+            raise ValueError(
+                "measurement requires realtime workload of at least warmup duration"
+            )
+        measurement.preflight(bootstrap=True)
+    clock = measurement.clock if measurement else time.monotonic
+    sleep = measurement.sleep if measurement else time.sleep
+    evidence = ReplayEvidence(workload)
     session = scratch / label
     session.mkdir(parents=True)
     transcript = session / "transcript.jsonl"
     transcript.write_text(json.dumps({"type": "session_start"}) + "\n")
     state = {"lines": 1}
+    pending = {}
     write_lock = threading.Lock()
     transcriber = Transcriber(cfg=Config())
     transcriber.preload_batch_model()
     detector = LiveSpeakerDetector(library_loader=lambda: None, split_enabled=True)
     detector.begin(session)
     tracker, to_t, quiet = Tracker(), [], []
-    scheduler = None
-    if gguf is not None:
-        scheduler = build_scheduler_class()(
-            gguf_path=gguf, detector=detector, transcriber=transcriber,
-            spawn_fn=lambda path: BenchChild(path, tracker),
-            signal_fn=make_signal_fn(tracker, to_t, quiet),
-        )  # fmt: skip
-        scheduler.records, scheduler.abandon_at = [], {}
-        scheduler.begin(session)
-    lags, arrivals = [], {"load": 0, "prompt": 0, "generate": 0, "idle": 0}
+    scheduler = retained = None
+    if measurement is not None:
+        retained = create_bench_child(gguf, tracker)
+        try:
+            retained.wait_ready(clock=clock)
+            measurement.ready(retained)
+        except BaseException:
+            retained.close()
+            detector.end()
+            transcriber.shutdown()
+            raise
+    try:
+        if gguf is not None:
+            scheduler = build_scheduler_class()(
+                gguf_path=gguf, detector=detector, transcriber=transcriber,
+                spawn_fn=lambda path: retained or create_bench_child(path, tracker),
+                clock=clock,
+                signal_fn=make_signal_fn(tracker, to_t, quiet),
+            )  # fmt: skip
+            scheduler.records, scheduler.abandon_at = [], {}
+            scheduler.evidence = evidence
+            scheduler.begin(session)
+            if retained is not None:
+                with scheduler._lock:
+                    scheduler._child = retained
+    except BaseException:
+        if retained is not None:
+            retained.close()
+        detector.end()
+        transcriber.shutdown()
+        raise
+    arrivals = {"load": 0, "prompt": 0, "generate": 0, "idle": 0}
     chunk = int(args.chunk * SAMPLE_RATE)
 
     def job(index: int, due: float) -> None:
         audio = pcm[index * chunk : (index + 1) * chunk]
-        result = transcriber.transcribe_batch(
-            audio, int(index * args.chunk), source="sys", emit_callback=False,
-            with_tokens=True,
-        )  # fmt: skip
-        lags.append(time.monotonic() - due)
-        if not result or not str(result).strip():
+        try:
+            result = transcriber.transcribe_batch(
+                audio,
+                int(index * args.chunk),
+                source="sys",
+                emit_callback=False,
+                with_tokens=True,
+            )
+        except Exception:
+            with evidence.lock:
+                evidence.errors += 1
             return
-        with write_lock:  # line before submit so detector ops hit a real entry
-            entry_id = f"line_{state['lines']}"
-            state["lines"] += 1
-            event = {"type": "transcript", "text": str(result), "source": "sys"}
-            with open(transcript, "a", encoding="utf-8") as handle:
-                handle.write(json.dumps(event) + "\n")
-        detector.submit(entry_id, "sys", audio, SAMPLE_RATE, words=result.words)
+        recognized = bool(result and str(result).strip())
+        with evidence.lock:
+            evidence.completed.add(index)
+            evidence.recognized += int(recognized)
+            evidence.lags.append(max(0.0, clock() - due))
+        # Injected text is explicit benchmark input, never a speech-recognition claim.
+        text = (
+            f"Synthetic agenda item {index + 1}. "
+            + "The team reviewed progress and agreed to complete the scheduled work. "
+            * 8
+            if workload
+            else str(result)
+            if recognized
+            else ""
+        )
+        if not text:
+            return
+        with write_lock, evidence.lock:
+            pending[index] = text
+            # Synthetic line order is input order even if STT completes out of order.
+            ready = [index] if workload is None else []
+            next_index = state["lines"] - 1
+            while workload and next_index in pending:
+                ready.append(next_index)
+                next_index += 1
+            for item in ready:
+                entry_id = f"line_{state['lines']}"
+                state["lines"] += 1
+                evidence.lines[entry_id] = (item + 1) * args.chunk
+                event = {
+                    "type": "transcript",
+                    "text": pending.pop(item),
+                    "source": "sys",
+                    "elapsed": (item + 1) * args.chunk,
+                    "benchmark_input": "synthetic" if workload else "recognized_speech",
+                }
+                with open(transcript, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(event) + "\n")
+                evidence.age()
+        if recognized and workload is None:
+            detector.submit(entry_id, "sys", audio, SAMPLE_RATE, words=result.words)
 
     count = len(pcm) // chunk
-    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stt")
-    started = last_print = time.monotonic()
+    phases = ("warmup", "measured") if measurement else ("measured",)
+    boundary = {"measurement_status": "UNQUALIFIED"}
+    started = last_print = clock()
     try:
-        for index in range(count):
-            due = started + (index + 1) * args.chunk / args.speed
-            while (now := time.monotonic()) < due:
-                if now - last_print >= 10:
-                    last_print = now
-                    report_progress(label, now - started, scheduler)
-                time.sleep(min(0.05, due - now))
-            arrivals[tracker.name] += 1
-            pool.submit(job, index, due)
-        pool.shutdown(wait=True)
+        for phase in phases:
+            started = last_print = clock()
+            pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stt")
+            try:
+                for index in range(count):
+                    due = started + (index + 1) * args.chunk / args.speed
+                    while (now := clock()) < due:
+                        if measurement and phase == "measured":
+                            measurement.poll()
+                        if now - last_print >= 10:
+                            last_print = now
+                            report_progress(label, now - started, scheduler)
+                        sleep(min(1.0, due - now))
+                    arrivals[tracker.name] += 1
+                    pool.submit(job, index, due)
+            finally:
+                pool.shutdown(wait=True)
+            deadline = clock() + getattr(args, "summary_timeout", 60.0)
+            while scheduler is not None and clock() < deadline:
+                with evidence.lock:
+                    if (
+                        evidence.covered == evidence.lines.keys()
+                        and evidence.publications
+                    ):
+                        break
+                    evidence.age()
+                if measurement and phase == "measured":
+                    measurement.poll()
+                report_progress(label, clock() - started, scheduler)
+                sleep(min(1.0, max(0.0, deadline - clock())))
+            if measurement and phase == "warmup":
+                # Same complete workload has warmed both backends; never just sleep.
+                if evidence.receipt(count)["cadence_status"] != "COMPLETE":
+                    raise RuntimeError("warmup transcript/summary incomplete")
+                session = scratch / f"{label}-measured"
+                session.mkdir()
+                transcript = session / "transcript.jsonl"
+                transcript.write_text(json.dumps({"type": "session_start"}) + "\n")
+                scheduler.retain_reset(session)
+                evidence = ReplayEvidence(workload)
+                scheduler.evidence = evidence
+                scheduler.records, scheduler.abandon_at = [], {}
+                state, pending = {"lines": 1}, {}
+                arrivals = dict.fromkeys(arrivals, 0)
+                to_t.clear()
+                quiet.clear()
+                if scheduler._child is not retained:
+                    raise RuntimeError("GGUF child replaced at measured boundary")
+                measurement.begin()
+            elif measurement:
+                boundary = measurement.finish()
     finally:
-        report_progress(label, time.monotonic() - started, scheduler)
+        report_progress(label, clock() - started, scheduler)
         if scheduler is not None:
             scheduler.end()
         detector.end()
         transcriber.shutdown()
+        if retained is not None and retained.alive():
+            retained.close()
     record = {
-        "stt_lag_p95": pct(lags, 95),
+        "stt_lag_p95": pct(evidence.lags, 95),
         "chunks": count,
-        "stt_lag_samples": len(lags),
+        "stt_lag_samples": len(evidence.lags),
+        **evidence.receipt(count),
+        **(boundary if measurement else {}),
     }
     if scheduler is not None:
         done = scheduler.records
@@ -433,9 +632,15 @@ def main() -> int:
     parser.add_argument(
         "--recording",
         type=Path,
-        required=True,
         help="Recording folder to replay (contains the session audio and transcript).",
     )
+    parser.add_argument(
+        "--synthetic", action="store_true", help="generated tone workload"
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="content-free plan; no inference"
+    )
+    parser.add_argument("--summary-timeout", type=float, default=60.0)
     parser.add_argument("--models", default=",".join(n for n, _ in MODELS))
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument(
@@ -445,6 +650,25 @@ def main() -> int:
     if args.check:
         return check(args.check)
 
+    if args.recording and args.synthetic:
+        parser.error("choose recording or synthetic")
+    if not args.recording:
+        args.synthetic = True
+    if args.minutes <= 0 or args.chunk <= 0 or args.speed <= 0:
+        parser.error("minutes, chunk and speed must be positive")
+    workload = (
+        synthetic_workload(
+            chunks=max(1, int(args.minutes * 60 / args.chunk)), chunk_seconds=args.chunk
+        )
+        if args.synthetic
+        else None
+    )
+    if args.dry_run:
+        if workload is None:
+            parser.error("dry-run requires synthetic workload")
+        print(json.dumps(workload))
+        return 0
+
     previous = {}
     if args.reuse and args.out.exists():
         previous = json.loads(args.out.read_text())
@@ -453,7 +677,7 @@ def main() -> int:
         "models": list(previous.get("models", [])),
         "selected": None,
         "settings": {
-            "recording": args.recording.name, "track": "audio_sys.flac (mono, 16 kHz)",
+            "recording": args.recording.name if args.recording else "generated-tone-v1", "track": "audio_sys.flac (mono, 16 kHz)",
             "minutes": args.minutes, "start_minute": args.start_minute,
             "speed": args.speed, "chunk_seconds": args.chunk,
             "units": "refresh_* seconds; suspend_* ms; stt_lag_p95 seconds",
@@ -474,9 +698,13 @@ def main() -> int:
             [str(Path.home() / ".agent/bin/scratch-dir")], text=True
         ).strip()
     )
-    pcm = load_pcm(args.recording, args.minutes, args.start_minute)
+    pcm = (
+        generated_pcm(workload)
+        if workload
+        else load_pcm(args.recording, args.minutes, args.start_minute)
+    )
     print(
-        f"loaded {len(pcm) / SAMPLE_RATE / 60:.1f} min of {args.recording.name}",
+        f"loaded {len(pcm) / SAMPLE_RATE / 60:.1f} min of {args.recording.name if args.recording else 'generated-tone-v1'}",
         file=sys.stderr,
     )
     wanted = [m for m in MODELS if m[0] in args.models.split(",")]

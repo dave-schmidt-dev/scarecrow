@@ -136,10 +136,18 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
                 {
                     **{k: v for k, v in event.items() if k != "speaker_auto"},
                     "speaker": hit[0],
+                    **({"speaker_auto": True} if hit[1] else {}),
+                    "_human_voice_override": not hit[1],
                 }
             )
         elif not hit[1]:
-            result.append({**event, "speaker": hit[0]})
+            result.append(
+                {
+                    **{k: v for k, v in event.items() if k != "speaker_auto"},
+                    "speaker": hit[0],
+                    "_human_voice_override": True,
+                }
+            )
         elif event.get("speaker"):
             result.append(event)
         else:
@@ -515,6 +523,7 @@ def publish_admitted_summary(
     *,
     html_renderer=None,
     pdf_adapter=None,
+    publication_guard=None,
 ):
     """Publish matching derivatives from one frozen input without legacy IO."""
     provenance = {
@@ -547,6 +556,7 @@ def publish_admitted_summary(
             artifacts=artifacts,
             provenance=provenance,
             derivatives=receipts,
+            publication_guard=publication_guard,
         )
     finally:
         shutil.rmtree(staging)

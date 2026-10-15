@@ -23,6 +23,11 @@ from .framing import (
     decode_frame,
 )
 from .logging_setup import log
+from .recording_document_transport import (
+    compatible_response,
+    negotiate_document_version,
+    request_feature_error,
+)
 from .writer import _SocketWriter
 
 _UNBOUND_WRITER = object()
@@ -103,10 +108,15 @@ class ConnectionMixin:
             ):
                 raise BridgeProtocolError("bridge ownership mismatch")
             self._version = version
+            document_version, document_epoch = negotiate_document_version(hello)
+            self._document_version = document_version
+            self._document_epoch = document_epoch
             acknowledgement: dict[str, object] = {
                 "protocol": BRIDGE_PROTOCOL,
                 "version": version,
                 "type": "hello_ack",
+                "recording_document_version": document_version,
+                "recording_document_epoch": document_epoch,
                 "capabilities": [
                     "commands",
                     "component_settings_v1",
@@ -174,6 +184,8 @@ class ConnectionMixin:
             with self._shutdown_condition:
                 if self._writer is writer:
                     self._writer = None
+                    self._document_version = None
+                    self._document_epoch = None
             with contextlib.suppress(OSError):
                 conn.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(OSError):
@@ -205,6 +217,28 @@ class ConnectionMixin:
             return True
         if frame_type in {"command", "request"}:
             command = frame.get("command", frame.get("name"))
+            feature_error = request_feature_error(
+                frame,
+                getattr(self, "_document_version", None) or 2,
+                getattr(self, "_document_epoch", None),
+                self.runtime,
+            )
+            if feature_error:
+                self._safe_send(
+                    {
+                        "protocol": BRIDGE_PROTOCOL,
+                        "version": self._version or BRIDGE_VERSION,
+                        "type": "response",
+                        "command": command,
+                        "request_id": frame.get("request_id", frame.get("id", "")),
+                        "ok": False,
+                        "state": self.runtime.state.value,
+                        "payload": {},
+                        "error_code": "unsupported_version",
+                        "error": feature_error,
+                    }
+                )
+                return True
             archive_command_names = {name.value for name in ARCHIVE_COMMANDS}
             if (
                 self._stop_finalizing.is_set()
@@ -468,6 +502,11 @@ class ConnectionMixin:
         """Keep response, overload fallback and failure shutdown on one writer."""
         if writer is None:
             return False
+        message = compatible_response(
+            message,
+            getattr(self, "_document_version", None) or 2,
+            getattr(self, "runtime", None),
+        )
         sent = writer.send(message, is_archive=is_archive)
         if not sent and is_archive:
             cmd = message.get("command", "")

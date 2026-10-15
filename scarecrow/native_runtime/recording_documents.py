@@ -19,7 +19,6 @@ from scarecrow.recording_document import (
     DocumentNotFoundError,
     DocumentReadOnlyError,
     DocumentValidationError,
-    budget_document_response_payload,
     validate_fields,
 )
 from scarecrow.recording_document_store import RecordingDocumentStore
@@ -149,6 +148,12 @@ class RecordingDocumentsMixin:
         payload = command.payload
 
         try:
+            if name is CommandName.RECORDING_EXPORT or name.value.startswith(
+                "recording_trash_"
+            ):
+                from .recording_trash import archive_file_response
+
+                return archive_file_response(self.document_store, command, self.state)
             if name is CommandName.RECORDING_SEARCH:
                 validate_fields(
                     payload, {"query": str}, {"cursor": str, "batch_size": int}
@@ -167,6 +172,9 @@ class RecordingDocumentsMixin:
                         "target_revision": int,
                         "expected_source_sha256": str,
                         "edits": list,
+                        "human_draft": dict,
+                        "participant_metadata": dict,
+                        "participant_metadata_context": bool,
                         "acknowledge_nonundoable": bool,
                         "recording_id": str,
                         "run_id": str,
@@ -248,6 +256,18 @@ class RecordingDocumentsMixin:
                 cursor = int(payload.get("cursor", 0))
                 byte_budget = int(payload.get("byte_budget", DEFAULT_PAGE_BYTES))
                 doc = self.document_store.load_document(session_id)
+                from scarecrow.recording_effective_snapshot import (
+                    document_page_payload,
+                    effective_snapshot_for_document,
+                    overlay_document,
+                )
+
+                effective = effective_snapshot_for_document(
+                    doc, self.document_store.validate_address(session_id)
+                )
+                doc, human_draft = overlay_document(
+                    doc, self.document_store.validate_address(session_id)
+                )
                 if cursor == 0:
                     self.live_publisher.resync_for_read(session_id)
                 if cursor > 0 and (
@@ -255,18 +275,39 @@ class RecordingDocumentsMixin:
                     or payload.get("expected_source_sha256") != doc.source_sha256
                 ):
                     raise DocumentConflictError("document cursor identity changed")
-                response_payload = budget_document_response_payload(
-                    doc=doc,
+                response_payload = document_page_payload(
+                    doc,
+                    effective,
+                    human_draft,
                     cursor=cursor,
                     byte_budget=byte_budget,
                     request_id=command.request_id,
                     command_name=name.value,
-                    state_str=(
-                        self.state.value
-                        if hasattr(self.state, "value")
-                        else str(self.state)
-                    ),
+                    state=self.state,
                 )
+                if payload.get("participant_metadata_context") is True:
+                    if (
+                        payload.get("expected_revision") != doc.revision
+                        or payload.get("expected_source_sha256") != doc.source_sha256
+                    ):
+                        raise DocumentConflictError(
+                            "participant metadata context identity changed"
+                        )
+                    from scarecrow.recording_document_participants import (
+                        source_participants,
+                    )
+
+                    members, roster_revision, note_digest, _ = source_participants(
+                        doc, self.document_store.validate_address(session_id)
+                    )
+                    response_payload["document_feature_version"] = 3
+                    response_payload["participant_metadata_context"] = {
+                        "version": 1,
+                        "note_sha256": note_digest,
+                        "roster_revision": roster_revision,
+                    }
+                    response_payload["participant_roster"] = members
+                    response_payload["participant_metadata"] = doc.participant_metadata
                 return RuntimeResponse(
                     request_id=command.request_id,
                     ok=True,
@@ -298,16 +339,79 @@ class RecordingDocumentsMixin:
                 expected_hash = payload.get("expected_source_sha256")
                 exp_rev_int = int(expected_rev) if expected_rev is not None else None
                 exp_hash_str = str(expected_hash) if expected_hash is not None else None
-                receipt = self.document_store.apply_edits(
-                    session_id,
-                    edits=edits,
-                    mutation_id=mutation_id,
-                    expected_revision=exp_rev_int,
-                    expected_source_sha256=exp_hash_str,
-                    acknowledge_nonundoable=payload.get(
-                        "acknowledge_nonundoable", False
-                    ),
-                )
+                if "human_draft" in payload:
+                    draft = dict(payload["human_draft"])
+                    operation = draft.pop("operation", None)
+                    if edits or "participant_metadata" in payload:
+                        raise DocumentValidationError(
+                            "human draft is a separate transaction"
+                        )
+                    if operation == "save":
+                        validate_fields(
+                            draft,
+                            {
+                                "kind": str,
+                                "payload": dict,
+                                "intent_id": str,
+                                "draft_sequence": int,
+                                "expected_input_digest": str,
+                            },
+                        )
+                        result = self.document_store.save_human_draft(
+                            session_id,
+                            **draft,
+                            expected_revision=exp_rev_int,
+                            expected_source_sha256=exp_hash_str,
+                        )
+                    elif operation in {"seal", "cancel"}:
+                        validate_fields(
+                            draft, {"intent_id": str, "draft_sequence": int}
+                        )
+                        result = self.document_store.finish_human_draft(
+                            session_id,
+                            **draft,
+                            cancel=operation == "cancel",
+                            expected_revision=exp_rev_int,
+                            expected_source_sha256=exp_hash_str,
+                            acknowledge_nonundoable=payload.get(
+                                "acknowledge_nonundoable", False
+                            ),
+                        )
+                    else:
+                        raise DocumentValidationError("invalid human draft operation")
+                    if len(json.dumps(result).encode()) > DEFAULT_PAGE_BYTES:
+                        # Persistence is proven even if text cannot fit the frame.
+                        result = {k: v for k, v in result.items() if k != "payload"}
+                    return RuntimeResponse(
+                        command.request_id,
+                        True,
+                        self.state,
+                        payload=result,
+                        command=name.value,
+                    )
+                if "participant_metadata" in payload:
+                    if edits:
+                        raise DocumentValidationError(
+                            "participant metadata is a separate transaction"
+                        )
+                    receipt = self.document_store.update_participants(
+                        session_id,
+                        payload["participant_metadata"],
+                        mutation_id=mutation_id,
+                        expected_revision=exp_rev_int,
+                        expected_source_sha256=exp_hash_str,
+                    )
+                else:
+                    receipt = self.document_store.apply_edits(
+                        session_id,
+                        edits=edits,
+                        mutation_id=mutation_id,
+                        expected_revision=exp_rev_int,
+                        expected_source_sha256=exp_hash_str,
+                        acknowledge_nonundoable=payload.get(
+                            "acknowledge_nonundoable", False
+                        ),
+                    )
                 return RuntimeResponse(
                     request_id=command.request_id,
                     ok=True,

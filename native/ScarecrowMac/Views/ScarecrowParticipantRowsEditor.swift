@@ -9,6 +9,8 @@ struct ScarecrowParticipantRowsEditor: View {
     @Binding var rows: ScarecrowParticipantRows
     let enabled: Bool
     var fixedSide: ScarecrowParticipantRow.Side?
+    var organizationEnabled = false
+    var metadataOnly = false
     @FocusState private var focusedRow: UUID?
 
     var body: some View {
@@ -24,7 +26,7 @@ struct ScarecrowParticipantRowsEditor: View {
             ForEach(Array(rows.rows.enumerated()), id: \.element.id) { index, row in
                 rowView(row, number: index + 1)
             }
-            Button {
+            if !metadataOnly { Button {
                 guard let added = rows.addRow() else { return }
                 focus(added)
             } label: {
@@ -35,7 +37,7 @@ struct ScarecrowParticipantRowsEditor: View {
             .help(rows.canAddRow ? "Add person" : "Participants hold at most \(ScarecrowParticipantRows.maximumRows) people.")
             .accessibilityIdentifier(fixedSide == nil
                 ? "scarecrow.participants.add"
-                : "scarecrow.settings.recordingDefaults.addMic")
+                : "scarecrow.settings.recordingDefaults.addMic") }
         }
         .disabled(!enabled)
         .accessibilityElement(children: .contain)
@@ -53,10 +55,12 @@ struct ScarecrowParticipantRowsEditor: View {
     }
 
     private func rowView(_ row: ScarecrowParticipantRow, number: Int) -> some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
         HStack(spacing: ScarecrowDesign.Spacing.s) {
             TextField(ScarecrowMacAnnotationCategory.speakers.prompt, text: nameBinding(row.id))
                 .scarecrowFont(ScarecrowFont.body)
                 .textFieldStyle(.roundedBorder)
+                .disabled(metadataOnly)
                 .focused($focusedRow, equals: row.id)
                 .onSubmit {
                     guard enabled, let next = rows.returnPressed(in: row.id) else { return }
@@ -73,6 +77,7 @@ struct ScarecrowParticipantRowsEditor: View {
                 HStack(spacing: ScarecrowDesign.Spacing.xs) {
                     ForEach(ScarecrowParticipantRow.Side.allCases, id: \.self) { side in
                         Button(side.title) { rows.setSide(side, for: row.id) }
+                            .disabled(metadataOnly)
                             .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: row.side == side ? .prominent : .standard))
                             .accessibilityAddTraits(row.side == side ? [.isSelected] : [])
                             .accessibilityIdentifier("scarecrow.participants.side.\(number).\(side.rawValue)")
@@ -83,7 +88,7 @@ struct ScarecrowParticipantRowsEditor: View {
                 .accessibilityLabel("Participant \(number) side")
                 .accessibilityIdentifier("scarecrow.participants.side.\(number)")
             }
-            Button {
+            if !metadataOnly { Button {
                 rows.removeRow(row.id)
             } label: {
                 Image(systemName: "minus.circle")
@@ -101,7 +106,19 @@ struct ScarecrowParticipantRowsEditor: View {
                 : "Remove default mic speaker \(number)")
             .accessibilityIdentifier(fixedSide == nil
                 ? "scarecrow.participants.remove.\(number)"
-                : "scarecrow.settings.recordingDefaults.removeMic.\(number)")
+                : "scarecrow.settings.recordingDefaults.removeMic.\(number)") }
+        }
+        if organizationEnabled && fixedSide == nil {
+            HStack(spacing: ScarecrowDesign.Spacing.s) {
+                TextField("Organization", text: Binding(get: { rows.rows.first { $0.id == row.id }?.organization ?? "" },
+                                                      set: { rows.setOrganization($0, for: row.id) }))
+                    .textFieldStyle(.roundedBorder).accessibilityLabel("Participant \(number) organization")
+                Picker("Organization role", selection: Binding(get: { rows.rows.first { $0.id == row.id }?.organizationRole ?? .absent },
+                                                                set: { rows.setOrganizationRole($0, for: row.id) })) {
+                    ForEach(ScarecrowOrganizationRole.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.pickerStyle(.menu).accessibilityLabel("Participant \(number) organization role")
+            }
+        }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.participants.row.\(number)")

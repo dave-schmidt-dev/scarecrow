@@ -54,6 +54,18 @@ def make_delta(before: dict, after: dict) -> dict:
         for key in left.keys() | right.keys():
             if key in left and key in right and left[key] == right[key]:
                 continue
+            if identity == "__recording_voices_v1__" and key == "value":
+                from .recording_document_voice_deltas import make_voice_delta
+
+                fields[key] = {
+                    "voice_delta_version": 1,
+                    "before_present": key in left,
+                    "after_present": key in right,
+                    "voice_delta": make_voice_delta(
+                        left.get(key, {}), right.get(key, {})
+                    ),
+                }
+                continue
             fields[key] = {
                 "before_present": key in left,
                 "after_present": key in right,
@@ -79,6 +91,27 @@ def validate_delta(delta: object) -> None:
         for name, change in fields.items():
             if not isinstance(name, str) or not name:
                 raise DocumentCorruptError("invalid history delta field")
+            if isinstance(change, dict) and "voice_delta_version" in change:
+                from .recording_document_voice_deltas import validate_voice_delta
+
+                if (
+                    identity != "__recording_voices_v1__"
+                    or name != "value"
+                    or set(change)
+                    != {
+                        "voice_delta_version",
+                        "before_present",
+                        "after_present",
+                        "voice_delta",
+                    }
+                    or type(change["voice_delta_version"]) is not int
+                    or change["voice_delta_version"] != 1
+                    or type(change["before_present"]) is not bool
+                    or type(change["after_present"]) is not bool
+                ):
+                    raise DocumentCorruptError("invalid compact voice delta")
+                validate_voice_delta(change["voice_delta"])
+                continue
             try:
                 validate_fields(change, {"before_present": bool, "after_present": bool})
             except Exception as exc:
@@ -99,6 +132,21 @@ def apply_delta(state: dict, delta: dict) -> dict:
     for identity, fields in delta.items():
         entry = result.setdefault(identity, {})
         for key, change in fields.items():
+            if "voice_delta_version" in change:
+                from .recording_document_voice_deltas import apply_voice_delta
+
+                if (key in entry) != change["before_present"]:
+                    raise DocumentCorruptError("voice delta presence mismatch")
+                value = apply_voice_delta(entry.get(key, {}), change["voice_delta"])
+                if change["after_present"]:
+                    entry[key] = value
+                else:
+                    if any(value.values()):
+                        raise DocumentCorruptError(
+                            "removed voice delta retains decisions"
+                        )
+                    entry.pop(key, None)
+                continue
             if (key in entry) != change["before_present"] or (
                 change["before_present"] and entry[key] != change["before"]
             ):
@@ -291,8 +339,11 @@ def build_history_payload(
     receipts = [r.to_dict() for r in doc.receipts]
     if receipt is not None:
         receipts = [*receipts[-MAX_MUTATION_RECEIPTS + 1 :], receipt.to_dict()]
+    from .recording_document_metadata import FEATURE_KEYS
+
+    version = max(doc.document_version, 3 if FEATURE_KEYS & corrections.keys() else 2)
     return {
-        "version": 2,
+        "version": version,
         "history_version": 2,
         "session_id": doc.session_id,
         "source_sha256": doc.source_sha256,

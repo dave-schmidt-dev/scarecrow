@@ -22,6 +22,11 @@ from scarecrow.live_speaker_labels import (
     speaker_entries,
     validate_op,
 )
+from scarecrow.live_speaker_metadata_ops import (
+    fold_metadata,
+    require_metadata_links,
+    roster_identity,
+)
 from scarecrow.live_speaker_roster import (
     MAX_ROSTER_MEMBERS,
     check_admission,
@@ -29,7 +34,7 @@ from scarecrow.live_speaker_roster import (
     roster_op_from_names,
 )
 from scarecrow.live_speaker_roster_detection import roster_pick
-from scarecrow.recording_document import RecordingDocumentError
+from scarecrow.recording_document import RecordingDocumentError, compute_digest
 from scarecrow.runtime_protocol import EventName, RuntimeErrorCode, RuntimeState
 from scarecrow.session.active_marker import session_is_live
 
@@ -163,6 +168,16 @@ def handle_live_speaker_op(
                 payload, warnings = _roster_op_from_note(session_path, payload)
                 op_type = str(payload["op"])
             operation = dict(payload)
+            notes = [
+                e.text
+                for e in entries
+                if e.entry_type == "note" and e.tag == "SPEAKERS"
+            ]
+            note_digest = compute_digest(notes[-1] if notes else "")
+            if op_type == "participant_metadata":
+                require_metadata_links(
+                    operation, read_ops(session_path)[0], note_digest
+                )
             create_new = operation.pop("create_new", False)
             if type(create_new) is not bool or (
                 "create_new" in payload and operation.get("op") != "assign"
@@ -204,6 +219,15 @@ def handle_live_speaker_op(
         raise RuntimeCommandError(RuntimeErrorCode.INVALID_COMMAND, str(exc)) from exc
 
     snap = snapshot(speaker_state)
+    _, roster_revision = roster_identity(ops)
+    snap["participant_metadata_context"] = {
+        "version": 1,
+        "note_sha256": note_digest,
+        "roster_revision": roster_revision,
+    }
+    metadata = fold_metadata(ops, list(speaker_state.roster), note_digest)
+    if metadata:
+        snap["participant_metadata"] = metadata
     coordinator._emit(EventName.LIVE_SPEAKERS, session_id=session_id, **snap)
     # The reply names the appended op so the client can target it with undo.
     reply = {**snap, "op_id": appended_op_id, "session_id": session_id}

@@ -1,0 +1,241 @@
+"""Canonical archive snapshot including selected authority and durable human text."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import replace
+
+from .recording_document import compute_entry_digest
+from .recording_document_history import state_at
+from .recording_document_mutations import build_corrections, require_guards
+from .recording_document_projection import project_recording_document
+from .recording_document_snapshot import RecordingJobSnapshot
+from .recording_human_drafts import _receipt_digest, _require_binding, read_draft
+
+
+def action_items(text: str) -> list[str]:
+    """Read the selected summary's reviewed/generated task section only."""
+    match = re.search(r"(?ms)^## Action Items\n(.*?)(?=^## |\n---\n|\Z)", text)
+    return (
+        [
+            re.sub(r"^- \[[ xX]\]\s*", "", line.strip()).strip()
+            for line in match[1].splitlines()
+            if re.match(r"^- \[[ xX]\]", line.strip())
+        ]
+        if match
+        else []
+    )
+
+
+def overlay_document(doc, session):
+    """Detach and project durable text; source anchors survive unsupported timing."""
+    draft = read_draft(session)
+    if not draft or draft["state"] in {"committed", "cancelled"}:
+        return doc, draft
+    from .recording_summary_selection import reconcile
+
+    receipt = reconcile(doc, draft["intent_id"], _receipt_digest(draft))
+    if receipt:
+        return doc, {**draft, "state": "committed", "receipt": receipt.to_dict()}
+    _require_binding(doc, draft, session)
+    result = replace(doc, entries=list(doc.entries), document_version=3)
+    if draft["kind"] == "transcript":
+        corrections = state_at(
+            doc.history_checkpoint, doc.base_revision, doc.history, doc.revision
+        )
+        corrections, _ = build_corrections(
+            draft["payload"]["edits"],
+            {e.entry_id: e for e in doc.entries},
+            corrections,
+            draft["intent_id"],
+        )
+        result.entries = [
+            replace(
+                e,
+                text=corrections[e.entry_id]["text"],
+                is_deleted=corrections[e.entry_id]["is_deleted"],
+                is_modified=True,
+            )
+            if e.entry_id in corrections
+            else e
+            for e in doc.entries
+        ]
+    elif draft["kind"] == "summary":
+        from .summarizer.footer import _split_summary_footer
+
+        _, footer = _split_summary_footer(doc.summary_text or "")
+        tasks = action_items(doc.summary_text or "")
+        from .task_review import reviewed_tasks_text
+
+        result.summary_text = (
+            reviewed_tasks_text(draft["payload"]["text"], tasks).rstrip() + footer
+        )
+    else:
+        from .task_review import reviewed_tasks_text
+
+        result.summary_text = reviewed_tasks_text(
+            doc.summary_text or "", draft["payload"]["tasks"]
+        )
+    return result, draft
+
+
+def effective_snapshot(
+    store, recording_id, expected_revision, *, expected_source_sha256=None
+):
+    """Freeze one guarded authority for export, native reads and later reports."""
+    session = store.validate_address(recording_id)
+    with store._lock_session(session):
+        doc = store.load_document(recording_id)
+        require_guards(
+            doc, expected_revision, expected_source_sha256 or doc.source_sha256
+        )
+        return effective_snapshot_for_document(doc, session)
+
+
+def effective_snapshot_for_document(doc, session):
+    """Build the same immutable snapshot while the caller owns the session lock."""
+    doc, draft = overlay_document(doc, session)
+    result = project_recording_document(doc)
+    result.update(
+        summary_text=doc.summary_text or "",
+        tasks=action_items(doc.summary_text or ""),
+    )
+    result["human_draft"] = draft
+    result["text_edit_mapping"] = {
+        e.entry_id: {
+            "source_digest": e.source_digest,
+            "original_text": e.original_text,
+            "text": e.text,
+            "alignment_supported": not e.is_modified,
+        }
+        for e in doc.entries
+        if e.is_modified
+    }
+    if draft and draft["state"] in {"saved", "sealing"}:
+        result["projection_digest"] = compute_entry_digest(
+            {"projection": result["projection_digest"], "draft": draft}
+        )
+    _resolve_archive_transcript(doc, session, result)
+    receipt = doc.voice_evidence.get("poststop_reconciliation")
+    if receipt is not None:
+        result["poststop_reconciliation"] = receipt
+    return RecordingJobSnapshot(
+        json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
+    )
+
+
+def _resolve_archive_transcript(doc, session, result):
+    """Reuse the live split/visibility projector without copying hidden text."""
+    from .live_speaker_labels import (
+        JOURNAL_FILENAME,
+        fold,
+        speaker_entries,
+        validate_op,
+    )
+    from .live_transcript_projection import project_document
+    from .recording_document import RecordingDocumentError, _read_file_safe
+    from .recording_document_projection import project_events
+
+    path = session / JOURNAL_FILENAME
+    if not path.exists() and not path.is_symlink():
+        return
+    try:
+        raw = _read_file_safe(path, max_bytes=2 * 1024 * 1024)
+        ops = []
+        for line in raw.splitlines():
+            if line.strip():
+                if len(line) > 16384:
+                    raise ValueError("journal row capacity")
+                ops.append(validate_op(json.loads(line)))
+    except (OSError, ValueError, TypeError, KeyError, RecordingDocumentError):
+        # Existing summary admission can still inspect its frozen input. Export
+        # refuses unknown visibility rather than publishing a guessed projection.
+        result["archive_export_unavailable"] = "speaker_journal_invalid"
+        return
+    if not ops:
+        return
+    from .recording_document import compute_digest
+
+    result["archive_journal_digest"] = compute_digest(raw)
+    result["projection_digest"] = compute_entry_digest(
+        {
+            "document_projection_digest": result["projection_digest"],
+            "archive_journal_digest": result["archive_journal_digest"],
+        }
+    )
+    projected = project_events(
+        [
+            {"type": "transcript", "_source_entry_digest": e.source_digest}
+            for e in doc.entries
+            if e.entry_type == "transcript"
+        ],
+        result,
+    )
+    protected = {
+        event["_source_entry_digest"]
+        for event in projected
+        if event.get("_human_voice_override")
+    }
+    by_id = {e.entry_id: e for e in doc.entries}
+    ops = [
+        op
+        for op in ops
+        if op.get("op") != "split"
+        or by_id.get(op.get("entry_id")) is None
+        or by_id[op["entry_id"]].source_digest not in protected
+    ]
+    working = replace(
+        doc,
+        entries=[replace(e, words=None) if e.is_modified else e for e in doc.entries],
+    )
+    transcript = project_document(working, ops)
+    state = fold(ops, speaker_entries(working.entries))
+    values = {entry["entry_id"]: entry for entry in result["entries"]}
+    resolved = []
+    for line in transcript.lines:
+        parent_id = transcript.parents[line.entry_id]
+        parent = values[parent_id]
+        entry = {
+            **parent,
+            "entry_id": line.entry_id,
+            "text": line.text,
+            "elapsed": line.elapsed,
+        }
+        if line.entry_id != parent_id:
+            entry["parent_entry_id"] = parent_id
+        info = state.speakers.get(transcript.speakers[line.entry_id], {})
+        known = not (
+            info.get("default") or info.get("placeholder") or info.get("provisional")
+        )
+        if parent["source_digest"] not in protected and info.get("name") and known:
+            entry["speaker"] = info["name"]
+        resolved.append(entry)
+
+    def public_lines(entries):
+        return [
+            (v["entry_id"], v["text"], v.get("speaker"), v["elapsed"]) for v in entries
+        ]
+
+    if public_lines(resolved) != public_lines(result["effective_transcript"]):
+        if result.get("selected_summary_version_id"):
+            result["selected_summary_stale"] = True
+        result["effective_transcript"] = resolved
+
+
+def document_page_payload(doc, effective, human_draft, *, state, **page):
+    """Budget one DTO page with its existing frozen projection and draft identity."""
+    from .recording_document import budget_document_response_payload
+
+    response = budget_document_response_payload(
+        doc=doc,
+        state_str=state.value if hasattr(state, "value") else str(state),
+        **page,
+    )
+    response["projection_digest"] = effective.projection_digest
+    response["input_digest"] = effective.input_digest
+    if human_draft is not None:
+        response["human_draft"] = {
+            key: value for key, value in human_draft.items() if key != "payload"
+        }
+    return response

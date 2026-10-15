@@ -331,6 +331,8 @@ class SourceClockLedger:
         self._callbacks: dict[str, CallbackExtent] = {}
         self._reservations: dict[str, ArchiveReservation] = {}
         self._used: set[str] = set()
+        self._watermarks = {"cb": 0, "rs": 0}
+        self._identity_capacity = 8192
         # Identity (never value equality) of acknowledgements this ledger minted.
         self._minted: dict[int, weakref.ref] = {}
 
@@ -352,6 +354,43 @@ class SourceClockLedger:
         if context != self.context:
             raise ValueError("context/resource/generation mismatch")
 
+    def _stale(self, key):
+        prefix, _, number = key.partition("-")
+        return key in self._used or (
+            prefix in self._watermarks
+            and number.isdecimal()
+            and int(number) <= self._watermarks[prefix]
+        )
+
+    def _consume(self, *keys):
+        for key in keys:
+            prefix, _, number = key.partition("-")
+            if prefix in self._watermarks and number.isdecimal():
+                self._watermarks[prefix] = max(self._watermarks[prefix], int(number))
+            else:
+                self._used.add(key)
+
+    def acknowledge_measured(self, ack):
+        """Writer seam: bind measured physical start to an existing reservation.
+
+        Unlike provisional ranges, physical cursors account for preceding short
+        writes. Context and exact reservation must still match this ledger.
+        """
+        if not isinstance(ack, ArchiveWriteAck):
+            raise ValueError("invalid write acknowledgement")
+        self._match(ack.context)
+        reservation = self._reservations.get(ack.reservation_receipt_id)
+        if reservation is None:
+            raise ValueError("stale write acknowledgement")
+        self._reservations[reservation.receipt_id] = replace(
+            reservation, archive_sample_start=ack.archive_sample_start
+        )
+        try:
+            return self.acknowledge(ack)
+        except Exception:
+            self._reservations[reservation.receipt_id] = reservation
+            raise
+
     def receive(self, extent: CallbackExtent) -> ClockEnvelope:
         """Record supplied callback extent without allocating an archive position."""
         if not isinstance(extent, CallbackExtent):
@@ -359,7 +398,8 @@ class SourceClockLedger:
         self._match(extent.context)
         if (
             extent.receipt_id in self._callbacks
-            or extent.receipt_id in self._used
+            or self._stale(extent.receipt_id)
+            or len(self._used) >= self._identity_capacity
             or extent.receipt_id in self._reservations
         ):
             raise ValueError("stale callback receipt")
@@ -385,7 +425,7 @@ class SourceClockLedger:
         if (
             reservation.receipt_id in self._callbacks
             or reservation.receipt_id in self._reservations
-            or reservation.receipt_id in self._used
+            or self._stale(reservation.receipt_id)
             or any(
                 r.callback_receipt_id == reservation.callback_receipt_id
                 for r in self._reservations.values()
@@ -416,7 +456,7 @@ class SourceClockLedger:
         exact = ack.successful and ack.actual_written_frames == reservation.frame_count
         self._reservations.pop(reservation.receipt_id)
         self._callbacks.pop(extent.receipt_id)
-        self._used.update((reservation.receipt_id, extent.receipt_id))
+        self._consume(reservation.receipt_id, extent.receipt_id)
         if not exact:
             return ClockEnvelope(
                 self.context,
@@ -451,11 +491,11 @@ class SourceClockLedger:
         if extent is None:
             raise ValueError("stale callback receipt")
         self._callbacks.pop(receipt_id)
-        self._used.add(receipt_id)
+        self._consume(receipt_id)
         for key, reservation in tuple(self._reservations.items()):
             if reservation.callback_receipt_id == receipt_id:
                 self._reservations.pop(key)
-                self._used.add(key)
+                self._consume(key)
         return ClockEnvelope(
             self.context,
             extent.frame_count,

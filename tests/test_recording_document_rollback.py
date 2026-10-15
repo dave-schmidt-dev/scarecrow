@@ -133,7 +133,7 @@ def frozen_reader(raw: bytes):
     return namespace["parse_sidecar_data"](raw)
 
 
-def session(root: Path, version: int = 3, summary: bool = True):
+def session(root: Path, version: int = 4, summary: bool = True):
     directory = root / "synthetic"
     directory.mkdir()
     source = b'{"type":"transcript","text":"immutable original","elapsed":0}\n'
@@ -154,7 +154,7 @@ def session(root: Path, version: int = 3, summary: bool = True):
     return directory, RecordingDocumentStore(root), overlay, raw
 
 
-@pytest.mark.parametrize("version", [3, 4])
+@pytest.mark.parametrize("version", [4, 5])
 @pytest.mark.parametrize("summary", [False, True])
 def test_frozen_rejection_and_compatible_raw_read(tmp_path, version, summary):
     directory, store, _, raw = session(tmp_path, version, summary)

@@ -319,12 +319,16 @@ class RotationMixin:
                     capture = self._sys_capture_factory(
                         output_path=output_path, **kwargs
                     )
+                    from .source_clocks import bind_source_clock
+
+                    bind_source_clock(self, capture, session, "sys", segment=next_seg)
                     self._assert_hardware_open_admitted(token, resource=capture)
                     return capture
 
                 def guarded_recorder_factory(**kwargs):
                     self._assert_hardware_open_admitted(token)
                     recorder = self._recorder_factory(**kwargs)
+                    self._bind_mic_clock(recorder, session, cfg, segment=next_seg)
                     self._assert_hardware_open_admitted(token, resource=recorder)
                     return recorder
 

@@ -45,7 +45,13 @@ from scarecrow.runtime_protocol import (
     _request_id,
 )
 
-from .archive_operations import dispatch_archive_operation, is_read_only_snapshot
+from .archive_component_jobs import ArchiveComponentJobsMixin
+from .archive_operations import (
+    ArchiveOperationsMixin,
+    dispatch_archive_operation,
+    is_read_only_snapshot,
+    recovery_admission,
+)
 from .capture_controls import RuntimeCaptureControlsMixin
 from .command_router import CommandRouterMixin
 from .component_configuration import configure_components
@@ -60,12 +66,16 @@ from .primitives import (
     log,
 )
 from .recording_documents import RecordingDocumentsMixin
+from .summary_admission import SummaryAdmissionMixin
 from .summary_versions import SummaryVersionsMixin
 from .voice_inference import RuntimeVoiceInferenceMixin
 from .voices import RuntimeVoicesMixin
 
 
 class RuntimeCoordinator(
+    ArchiveOperationsMixin,
+    SummaryAdmissionMixin,
+    ArchiveComponentJobsMixin,
     SummaryVersionsMixin,
     RuntimeVoicesMixin,
     RuntimeVoiceInferenceMixin,
@@ -141,6 +151,7 @@ class RuntimeCoordinator(
             component_project_root,
             component_state_root,
         )
+        self._init_archive_jobs()
         bind_runtime = getattr(self.capture, "bind_runtime", None)
         if callable(bind_runtime):
             bind_runtime(self)
@@ -307,7 +318,8 @@ class RuntimeCoordinator(
                 bind(_token)
             try:
                 try:
-                    payload = self._dispatch_validated(parsed)
+                    with recovery_admission(self, parsed):
+                        payload = self._dispatch_validated(parsed)
                     return RuntimeResponse(
                         parsed.request_id,
                         True,
@@ -342,6 +354,9 @@ class RuntimeCoordinator(
                         command=parsed.name.value,
                     )
             finally:
+                if parsed.name.value in {"start", "recover"}:
+                    with self._archive_jobs_lock:
+                        self._archive_start_pending = False
                 if callable(release):
                     release(_token.operation_id)
 
@@ -393,6 +408,8 @@ class RuntimeCoordinator(
         )
 
     def shutdown(self) -> None:
+        if self._archive_jobs or self._archive_model_child is not None:
+            self.drain_archive_jobs_for_start()
         self.shutdown_voice_clips()
         self.shutdown_voice_inference()
         self.shutdown_components()

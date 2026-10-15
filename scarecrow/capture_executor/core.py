@@ -303,6 +303,67 @@ class HeadlessCaptureExecutor(
         if runtime is not None:
             runtime.emit_status(message, warning=warning, error=error)
 
+    def begin_archive_model_job(self, worker) -> bool:
+        """Use the existing post-session worker slot without a capture marker."""
+        with self._lock:
+            if (
+                self._recording
+                or self._post_processing_pending
+                or (
+                    self._pipeline_thread is not None
+                    and self._pipeline_thread.is_alive()
+                )
+            ):
+                return False
+
+            def run():
+                try:
+                    worker()
+                finally:
+                    with self._lock:
+                        self._pipeline_thread = None
+                        self._archive_pipeline_active = False
+
+            self._archive_pipeline_active = True
+            self._pipeline_thread = threading.Thread(
+                target=run, name="scarecrow-native-post-session", daemon=True
+            )
+            self._pipeline_thread.start()
+            return True
+
+    def drain_archive_model_job(self, deadline) -> bool:
+        """Join only archive work; a held post-capture pipeline keeps its lease."""
+        resident = getattr(self, "_archive_resident_child", None)
+        if resident is not None:
+            reap = getattr(resident, "terminate_and_reap", None)
+            if not callable(reap) or not reap(max(0.0, deadline - time.monotonic())):
+                return False
+            self._archive_resident_child = None
+        with self._lock:
+            archive = getattr(self, "_archive_pipeline_active", False)
+            thread = self._pipeline_thread if archive else None
+        if thread is not None:
+            thread.join(max(0.0, deadline - time.monotonic()))
+            return not thread.is_alive()
+        return True
+
+    def release_archive_resident_model(self, deadline) -> bool:
+        """Prove the existing live child released its weights before archive load."""
+        scheduler = self.live_summary_scheduler
+        if scheduler is None:
+            return True
+        with scheduler._lock:
+            child = scheduler._child
+        self._archive_resident_child = child
+        scheduler.end()
+        if child is None:
+            return True
+        reap = getattr(child, "terminate_and_reap", None)
+        released = callable(reap) and reap(max(0.0, deadline - time.monotonic()))
+        if released:
+            self._archive_resident_child = None
+        return released
+
     def _append_timeline_event(self, kind: str, *, text: str | None = None) -> None:
         """Persist recording timeline facts without changing physical outcomes."""
         with self._lock:

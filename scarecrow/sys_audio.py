@@ -75,6 +75,8 @@ class SystemAudioCapture(
         # Legacy capture remains unqualified until an owner explicitly binds
         # a strict provenance fence; no source clock is inferred here.
         self._routing_boundary = None
+        self._clock_context = self._clock = self._archive_registry = None
+        self._written_frames = 0
         self._placeholder_events = []
         # In-flight ingestion fence (AJ-1). _ingest_inflight counts ingestions
         # that passed the _recording gate and have not finished; _ingest_idle
@@ -295,7 +297,8 @@ class SystemAudioCapture(
 
     def drain_buffer_with_spans(self):
         """Flush-all drain paired atomically with its frozen source span map."""
-        return self._transcription_buffer.drain_buffer_with_spans()
+        drain = self._transcription_buffer.drain_buffer_with_spans()
+        return self._clock.resolve(drain) if self._clock else drain
 
     def drain_to_silence_with_spans(
         self,
@@ -305,12 +308,13 @@ class SystemAudioCapture(
         min_buffer_seconds: float = 0.5,
     ):
         """``drain_to_silence`` returning a ``SourceDrain`` (audio + span map)."""
-        return self._transcription_buffer.drain_to_silence_with_spans(
+        drain = self._transcription_buffer.drain_to_silence_with_spans(
             silence_threshold,
             min_silence_ms,
             max_buffer_seconds,
             min_buffer_seconds,
         )
+        return self._clock.resolve(drain) if self._clock else drain
 
     def drain_to_silence(
         self,
@@ -337,6 +341,26 @@ class SystemAudioCapture(
         """Current buffer duration in seconds."""
         return self._transcription_buffer.buffer_seconds
 
+    def bind_source_clock(self, context, registry=None):
+        """Bind owner-held raw archive identity before admitting PCM."""
+        from scarecrow.source_clock_feed import PassiveSourceClock
+
+        if self._recording:
+            raise RuntimeError("cannot rebind an active source clock")
+        self._clock_context = context
+        self._clock = PassiveSourceClock(context)
+        self._archive_registry = registry
+
+    @property
+    def source_clock_ack(self):
+        """Exact latest ledger-minted acknowledgement, or no current proof."""
+        return self._clock.latest_ack if self._clock else None
+
+    @property
+    def source_clock_ledger(self):
+        """Owner ledger; minted acknowledgements retain runtime object identity."""
+        return self._clock.ledger if self._clock else None
+
     def bind_routing_boundary(self, boundary) -> None:
         """Bind the existing owner's admission fence, without a new PCM owner."""
         self._routing_boundary = boundary
@@ -358,15 +382,23 @@ class SystemAudioCapture(
             if not self._recording or len(self._placeholder_events) >= 600:
                 return False
             self._placeholder_events.append(event)
+            ticket = (
+                self._clock.prepare(span.sample_count, audible=False)
+                if self._clock
+                else None
+            )
             try:
                 self._write_queue.put_nowait(
                     (
                         "routing_placeholder",
                         np.zeros(span.sample_count, dtype=np.int16),
                         event,
+                        ticket,
                     )
                 )
             except queue.Full:
+                if ticket:
+                    ticket.clock.discard(ticket)
                 event["state"] = "queue_failed"
                 self._frames_dropped += 1
                 return False

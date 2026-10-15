@@ -92,6 +92,7 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
     public let annotationID: String?
     public let tag: String?
     public let isSidecarAddition: Bool
+    public let words: [ScarecrowLiveWord]?
 
     // Compatibility accessors
     public var entryID: String { id }
@@ -114,7 +115,8 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
         speaker: String? = nil,
         annotationID: String? = nil,
         tag: String? = nil,
-        isSidecarAddition: Bool = false
+        isSidecarAddition: Bool = false,
+        words: [ScarecrowLiveWord]? = nil
     ) {
         self.id = id
         self.lineIndex = lineIndex
@@ -131,6 +133,7 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
         self.annotationID = annotationID
         self.tag = tag
         self.isSidecarAddition = isSidecarAddition
+        self.words = words
     }
 
     public static func fromDictionary(_ dict: [String: Any]) -> ScarecrowRecordingEntry? {
@@ -146,6 +149,26 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
         let digest = dict["source_digest"] as? String
             ?? dict["entry_digest"] as? String
             ?? ""
+        var words: [ScarecrowLiveWord]? = nil
+        if let raw = dict["words"], !(raw is NSNull) {
+            guard let rows = raw as? [Any], rows.count <= 65_536 else { return nil }
+            var decoded: [ScarecrowLiveWord] = [], previous = 0.0
+            for row in rows {
+                let values: [Any]
+                if let triple = row as? [Any], triple.count == 3 { values = triple }
+                else if let item = row as? [String: Any], Set(item.keys) == ["start", "end", "text"] {
+                    values = [item["start"]!, item["end"]!, item["text"]!]
+                } else { return nil }
+                guard let start = values[0] as? NSNumber, let end = values[1] as? NSNumber,
+                      CFGetTypeID(start) != CFBooleanGetTypeID(), CFGetTypeID(end) != CFBooleanGetTypeID(),
+                      start.doubleValue.isFinite, end.doubleValue.isFinite,
+                      previous <= start.doubleValue, start.doubleValue < end.doubleValue,
+                      let word = values[2] as? String, !word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                decoded.append(ScarecrowLiveWord(start: start.doubleValue, end: end.doubleValue, text: word))
+                previous = end.doubleValue
+            }
+            words = decoded
+        }
         return ScarecrowRecordingEntry(
             id: id,
             lineIndex: lineIndex,
@@ -161,7 +184,8 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
             speaker: dict["speaker"] as? String,
             annotationID: dict["annotation_id"] as? String,
             tag: dict["tag"] as? String,
-            isSidecarAddition: dict["is_sidecar_addition"] as? Bool ?? false
+            isSidecarAddition: dict["is_sidecar_addition"] as? Bool ?? false,
+            words: words
         )
     }
 }
@@ -258,6 +282,10 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
     public let selectedSummaryVersionID: String?
     public let selectedSummaryInputDigest: String?
     public let selectedSummaryStale: Bool
+    public let documentVersion: Int
+    public let participantMetadata: ScarecrowParticipantMetadataEnvelope?
+    public let featureMetadataData: Data
+    public let humanDraft: ScarecrowRecordingHumanDraft?
 
     public var correctionStateAvailable: Bool {
         !(conflictReason ?? "").hasPrefix("correction-state-unavailable:")
@@ -289,7 +317,9 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
         historyMetadata: ScarecrowRecordingHistoryMetadata? = nil,
         projectionDigest: String? = nil, mappingDigest: String? = nil, inputDigest: String? = nil,
         selectedSummaryVersionID: String? = nil, selectedSummaryInputDigest: String? = nil,
-        selectedSummaryStale: Bool = false
+        selectedSummaryStale: Bool = false,
+        documentVersion: Int = 2, participantMetadata: ScarecrowParticipantMetadataEnvelope? = nil, featureMetadataData: Data = Data(),
+        humanDraft: ScarecrowRecordingHumanDraft? = nil
     ) {
         self.sessionID = sessionID
         self.sourceSHA256 = sourceSHA256
@@ -311,9 +341,15 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
         self.selectedSummaryVersionID = selectedSummaryVersionID
         self.selectedSummaryInputDigest = selectedSummaryInputDigest
         self.selectedSummaryStale = selectedSummaryStale
+        self.documentVersion = documentVersion
+        self.participantMetadata = participantMetadata
+        self.featureMetadataData = featureMetadataData
+        self.humanDraft = humanDraft
     }
 
     public static func fromPayload(_ payload: [String: Any]) -> ScarecrowRecordingDocument? {
+        let humanDraft = (payload["human_draft"] as? [String: Any]).flatMap(ScarecrowRecordingHumanDraft.decode)
+        if payload["human_draft"] != nil && humanDraft == nil { return nil }
         guard let sessionID = payload["session_id"] as? String, !sessionID.isEmpty,
               let sourceSHA256 = payload["source_sha256"] as? String, !sourceSHA256.isEmpty,
               let revision = recordingWireInteger(payload["revision"]), revision >= 0,
@@ -335,6 +371,30 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
         }
         if hasMore && recordingWireInteger(payload["next_cursor"]) == nil { return nil }
         if !hasMore, let next = payload["next_cursor"], !(next is NSNull) { return nil }
+        let featureVersion = recordingWireInteger(payload["document_version"] ?? 2)
+        guard let featureVersion, featureVersion > 0 else { return nil }
+        let participantMetadata: ScarecrowParticipantMetadataEnvelope?
+        if featureVersion == 3, let raw = payload["participant_metadata"] as? [String: Any], !raw.isEmpty {
+            guard let decoded = ScarecrowParticipantMetadataEnvelope.decode(raw) else { return nil }
+            participantMetadata = decoded
+        } else { participantMetadata = nil }
+        var featureData = Data()
+        if featureVersion == 3, let features = payload["feature_metadata"] {
+            guard let features = features as? [String: Any],
+                  Set(features.keys).isSubset(of: ["__human_drafts_v1__", "__automatic_provenance_v1__"]) else { return nil }
+            for (key, raw) in features {
+                guard let wrapper = raw as? [String: Any],
+                      Set(wrapper.keys) == Set(["text", "is_deleted", "line_index", "source_digest", "metadata_version", "value"]),
+                      wrapper["text"] as? String == "", recordingWireBoolean(wrapper["is_deleted"]) == false,
+                      recordingWireInteger(wrapper["line_index"]) == -1, wrapper["source_digest"] as? String == "",
+                      recordingWireInteger(wrapper["metadata_version"]) == 1,
+                      let value = wrapper["value"] as? [String: Any], recordingWireInteger(value["version"]) == 1,
+                      Set(value.keys) == Set(["version", key == "__human_drafts_v1__" ? "drafts" : "entries"]),
+                      value[key == "__human_drafts_v1__" ? "drafts" : "entries"] is [String: Any] else { return nil }
+            }
+            guard let data = try? JSONSerialization.data(withJSONObject: features, options: [.sortedKeys]), data.count <= 128 * 1024 else { return nil }
+            featureData = data
+        }
         let decodedEntries = rawEntries.compactMap(ScarecrowRecordingEntry.fromDictionary)
         let historyVersions = [payload["history_version"] ?? 1] + rawHistory.map { $0["version"] ?? 1 }
         guard historyVersions.allSatisfy({ (recordingWireInteger($0) ?? 0) > 0 }) else { return nil }
@@ -344,7 +404,7 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
             metadata = decoded
         } else { metadata = nil }
         let supportedVersion = metadata == nil ? 1 : 2
-        let unknownHistory = historyVersions.contains { recordingWireInteger($0) != supportedVersion && recordingWireInteger($0) != 1 }
+        let unknownHistory = ![1, 2, 3].contains(featureVersion) || historyVersions.contains { recordingWireInteger($0) != supportedVersion && recordingWireInteger($0) != 1 }
         let history = unknownHistory ? [] : rawHistory.compactMap(ScarecrowRecordingHistoryEntry.fromDictionary)
         let receipts = rawReceipts.compactMap(ScarecrowRecordingMutationReceipt.fromPayload)
         guard decodedEntries.count == rawEntries.count, (unknownHistory || history.count == rawHistory.count),
@@ -393,9 +453,56 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
             inputDigest: unknownHistory ? nil : payload["input_digest"] as? String,
             selectedSummaryVersionID: unknownHistory ? nil : payload["selected_summary_version_id"] as? String,
             selectedSummaryInputDigest: unknownHistory ? nil : payload["selected_summary_input_digest"] as? String,
-            selectedSummaryStale: recordingWireBoolean(payload["selected_summary_stale"]) ?? false
+            selectedSummaryStale: recordingWireBoolean(payload["selected_summary_stale"]) ?? false,
+            documentVersion: featureVersion, participantMetadata: unknownHistory ? nil : participantMetadata,
+            featureMetadataData: unknownHistory ? Data() : featureData,
+            humanDraft: unknownHistory ? nil : humanDraft
         )
     }
+}
+
+/// Payload-free durable transaction identity; effective text is supplied by document pages.
+public struct ScarecrowRecordingHumanDraft: Equatable, Sendable {
+    public let intentID: String
+    public let sequence: Int
+    public let kind: String
+    public let state: String
+    public let bindingData: Data
+    public let bindingDigest: String
+    public let payloadDigest: String
+    public let requestDigest: String
+    public let targetEntryIDs: [String]
+    public let capacityExplanation: String?
+    public var binding: [String: Any] {
+        (try? JSONSerialization.jsonObject(with: bindingData)) as? [String: Any] ?? [:]
+    }
+    public static func decode(_ raw: [String: Any]) -> Self? {
+        guard recordingWireInteger(raw["version"]) == 1,
+              let sequence = recordingWireInteger(raw["draft_sequence"]), sequence > 0,
+              let intent = raw["intent_id"] as? String, intent.hasPrefix("human-"),
+              let kind = raw["kind"] as? String, ["transcript", "summary", "tasks"].contains(kind),
+              let state = raw["state"] as? String, ["saved", "sealing", "committed", "cancelled"].contains(state),
+              let binding = raw["binding"] as? [String: Any], binding["intent_id"] as? String == intent,
+              binding["kind"] as? String == kind,
+              let bindingDigest = raw["binding_digest"] as? String,
+              let payloadDigest = raw["payload_digest"] as? String,
+              let requestDigest = raw["request_digest"] as? String,
+              let targets = raw["target_entry_ids"] as? [String], targets.count <= 256,
+              targets.allSatisfy({ !$0.isEmpty }), Set(targets).count == targets.count,
+              [bindingDigest, payloadDigest, requestDigest].allSatisfy({ $0.count == 64 && $0.allSatisfy { "0123456789abcdef".contains($0) } }),
+              (try? ScarecrowRecordingIntent.digest(binding)) == bindingDigest,
+              let data = try? JSONSerialization.data(withJSONObject: binding, options: [.sortedKeys]) else { return nil }
+        if let value = raw["capacity_explanation"], !(value is String) { return nil }
+        return .init(intentID: intent, sequence: sequence, kind: kind, state: state,
+                     bindingData: data, bindingDigest: bindingDigest, payloadDigest: payloadDigest, requestDigest: requestDigest,
+                     targetEntryIDs: targets, capacityExplanation: raw["capacity_explanation"] as? String)
+    }
+}
+
+public enum ScarecrowHumanDraftOperation: String { case save, seal, cancel }
+public enum ScarecrowHumanDraftResult {
+    case draft(ScarecrowRecordingHumanDraft)
+    case receipt(ScarecrowRecordingMutationReceipt)
 }
 
 public struct ScarecrowRecordingEntryEdit: Equatable, Sendable {

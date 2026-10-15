@@ -84,10 +84,24 @@ class CommandName(StrEnum):
     RECORDING_VOICE_READ = "recording_voice_read"
     RECORDING_VOICE_ASSIGN = "recording_voice_assign"
     RECORDING_SNAPSHOT = "recording_snapshot"
+    RECORDING_EXPORT = "recording_export"
+    RECORDING_TRASH_PREPARE = "recording_trash_prepare"
+    RECORDING_TRASH_STATUS = "recording_trash_status"
+    RECORDING_TRASH_MOVE = "recording_trash_move"
+    RECORDING_TRASH_RESULT = "recording_trash_result"
+    RECORDING_TRASH_RECONCILE = "recording_trash_reconcile"
+    RECORDING_REPORT_TEMPLATES = "recording_report_templates"
+    RECORDING_REPORT_SUBMIT = "recording_report_submit"
+    RECORDING_REPORT_STATUS = "recording_report_status"
+    RECORDING_REPORT_CANCEL = "recording_report_cancel"
     RECORDING_SUMMARY_SELECT = "recording_summary_select"
     RECORDING_SUMMARY_ADMIT = "recording_summary_admit"
     RECORDING_SUMMARY_LIST = "recording_summary_list"
     RECORDING_SUMMARY_READ = "recording_summary_read"
+    ARCHIVE_JOB_ADMIT = "archive_job_admit"
+    ARCHIVE_JOB_START = "archive_job_start"
+    ARCHIVE_JOB_STATUS = "archive_job_status"
+    ARCHIVE_JOB_CANCEL = "archive_job_cancel"
     VOICE_CLIP_OPEN = "voice_clip_open"
     VOICE_CLIP_PAGE = "voice_clip_page"
     VOICE_CLIP_CANCEL = "voice_clip_cancel"
@@ -122,6 +136,10 @@ VOICE_INFERENCE_COMMANDS = frozenset(
 
 ARCHIVE_COMMANDS = frozenset(
     {
+        CommandName.ARCHIVE_JOB_ADMIT,
+        CommandName.ARCHIVE_JOB_START,
+        CommandName.ARCHIVE_JOB_STATUS,
+        CommandName.ARCHIVE_JOB_CANCEL,
         CommandName.RECORDING_DOCUMENT,
         CommandName.RECORDING_READ,
         CommandName.RECORDING_EDIT,
@@ -130,6 +148,16 @@ ARCHIVE_COMMANDS = frozenset(
         CommandName.RECORDING_VOICE_READ,
         CommandName.RECORDING_VOICE_ASSIGN,
         CommandName.RECORDING_SNAPSHOT,
+        CommandName.RECORDING_EXPORT,
+        CommandName.RECORDING_TRASH_PREPARE,
+        CommandName.RECORDING_TRASH_STATUS,
+        CommandName.RECORDING_TRASH_MOVE,
+        CommandName.RECORDING_TRASH_RESULT,
+        CommandName.RECORDING_TRASH_RECONCILE,
+        CommandName.RECORDING_REPORT_TEMPLATES,
+        CommandName.RECORDING_REPORT_SUBMIT,
+        CommandName.RECORDING_REPORT_STATUS,
+        CommandName.RECORDING_REPORT_CANCEL,
         CommandName.RECORDING_SUMMARY_SELECT,
         CommandName.RECORDING_SUMMARY_ADMIT,
         CommandName.RECORDING_SUMMARY_LIST,

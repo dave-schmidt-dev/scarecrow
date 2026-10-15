@@ -93,7 +93,10 @@ public final class ScarecrowRecordingDocumentClient {
                       doc.projectionDigest == first.projectionDigest, doc.mappingDigest == first.mappingDigest,
                       doc.inputDigest == first.inputDigest, doc.selectedSummaryVersionID == first.selectedSummaryVersionID,
                       doc.selectedSummaryInputDigest == first.selectedSummaryInputDigest,
-                      doc.selectedSummaryStale == first.selectedSummaryStale else { throw ScarecrowBridgeClientError.invalidFrame }
+                      doc.selectedSummaryStale == first.selectedSummaryStale,
+                      doc.documentVersion == first.documentVersion,
+                      doc.participantMetadata == first.participantMetadata,
+                      doc.featureMetadataData == first.featureMetadataData, doc.humanDraft == first.humanDraft else { throw ScarecrowBridgeClientError.invalidFrame }
             }
             allEntries.append(contentsOf: doc.entries)
             allHistory.append(contentsOf: doc.history)
@@ -144,8 +147,38 @@ public final class ScarecrowRecordingDocumentClient {
             projectionDigest: base.projectionDigest, mappingDigest: base.mappingDigest,
             inputDigest: base.inputDigest, selectedSummaryVersionID: base.selectedSummaryVersionID,
             selectedSummaryInputDigest: base.selectedSummaryInputDigest,
-            selectedSummaryStale: base.selectedSummaryStale
+            selectedSummaryStale: base.selectedSummaryStale,
+            documentVersion: base.documentVersion, participantMetadata: base.participantMetadata, featureMetadataData: base.featureMetadataData, humanDraft: base.humanDraft
         )
+    }
+
+    /// Autosave and transaction disposition share the existing correlated document transport.
+    public func humanDraft(sessionID: String, operation: ScarecrowHumanDraftOperation,
+                           intentID: String, draftSequence: Int, expectedRevision: Int,
+                           expectedSourceSHA256: String, kind: String? = nil,
+                           payload: [String: Any]? = nil, expectedInputDigest: String? = nil,
+                           acknowledgeNonundoable: Bool = false) async throws -> ScarecrowHumanDraftResult {
+        var draft: [String: Any] = ["operation": operation.rawValue, "intent_id": intentID,
+                                    "draft_sequence": draftSequence]
+        if operation == .save {
+            guard let kind, let payload, let expectedInputDigest else { throw ScarecrowBridgeClientError.invalidFrame }
+            draft["kind"] = kind; draft["payload"] = payload; draft["expected_input_digest"] = expectedInputDigest
+        }
+        let requestID = UUID().uuidString
+        let response = try await bridge.sendDocumentCommand(name: "recording_edit", payload: [
+            "session_id": sessionID, "expected_revision": expectedRevision,
+            "expected_source_sha256": expectedSourceSHA256, "human_draft": draft,
+            "acknowledge_nonundoable": acknowledgeNonundoable], requestID: requestID)
+        guard response.requestID == requestID, response.command == "recording_edit" else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        guard response.ok else {
+            throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Edit failed", code: response.errorCode)
+        }
+        let raw = response.payloadDictionary
+        if let descriptor = ScarecrowRecordingHumanDraft.decode(raw) { return .draft(descriptor) }
+        if let receipt = ScarecrowRecordingMutationReceipt.fromPayload(raw) { return .receipt(receipt) }
+        throw ScarecrowBridgeClientError.invalidFrame
     }
 
     /// Read scoped voice labels from the Python canonical projection.

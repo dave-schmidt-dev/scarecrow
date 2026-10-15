@@ -72,6 +72,7 @@ class ImportResult:
     disposition: TerminalDisposition
     session_dir: Path | None
     reason: str | None = None
+    receipt_data: bytes | None = None
 
 
 @dataclass(frozen=True)

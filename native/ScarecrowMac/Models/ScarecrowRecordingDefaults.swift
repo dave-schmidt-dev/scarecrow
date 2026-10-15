@@ -22,6 +22,7 @@ public enum ScarecrowMeetingType: String, CaseIterable, Identifiable, Sendable {
 public struct ScarecrowRecordingDefaults {
     public static let micSpeakersKey = "ScarecrowDefaultMicSpeakers"
     public static let meetingTypeKey = "ScarecrowDefaultMeetingType"
+    public static let automaticTitlesKey = "ScarecrowAutomaticRecordingTitles"
 
     public enum StoreError: LocalizedError, Equatable {
         case unavailable
@@ -67,6 +68,12 @@ public struct ScarecrowRecordingDefaults {
         guard let rawValue = defaults?.string(forKey: Self.meetingTypeKey) else { return .general }
         return ScarecrowMeetingType(rawValue: rawValue) ?? .general
     }
+
+    public var automaticTitles: Bool {
+        guard let defaults else { return true }
+        return defaults.object(forKey: Self.automaticTitlesKey) == nil || defaults.bool(forKey: Self.automaticTitlesKey)
+    }
+    public func saveAutomaticTitles(_ enabled: Bool) { defaults?.set(enabled, forKey: Self.automaticTitlesKey) }
 
     /// Saves the canonical, mic-only roster. Empty or blank input removes the preference.
     public func saveMicSpeakers(_ names: [String]) throws {

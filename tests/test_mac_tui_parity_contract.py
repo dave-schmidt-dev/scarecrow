@@ -114,6 +114,14 @@ def test_processing_controls_are_persistent_across_processing_and_review_ui() ->
         ),
     ):
         pipeline = ast.parse(function_sources(module, entry)[0])
+        if entry == "run_native_pipeline":
+            assert any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "_run_native_pipeline"
+                for node in ast.walk(pipeline)
+            )
+            pipeline = ast.parse(function_sources(module, "_run_native_pipeline")[0])
         functions = {
             node.name: node
             for node in ast.walk(pipeline)

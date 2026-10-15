@@ -22,6 +22,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .live_speaker_metadata_ops import OP_KEYS as METADATA_OP_KEYS
+from .live_speaker_metadata_ops import snapshot as snapshot
+from .live_speaker_metadata_ops import validate_metadata_op
 from .live_speaker_roster import (
     ROSTER_OPS,
     active_members,
@@ -64,6 +67,8 @@ _OP_KEYS = {
     "bind": {"op", "op_id", "ts", "source", "cluster", "member", "by", "entry_id"},
     "exclude": {"op", "op_id", "ts", "entry_id"},
 }
+
+_OP_KEYS["participant_metadata"] = METADATA_OP_KEYS
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +163,8 @@ def validate_op(op: Mapping[str, object]) -> dict[str, object]:
         res["from_speaker_id"], res["into_speaker_id"] = f_id, i_id
     elif raw_op == "undo":
         res["target_op_id"] = _check_str(op.get("target_op_id"), "target_op_id")
+    elif raw_op == "participant_metadata":
+        validate_metadata_op(op, res)
     elif raw_op in ROSTER_OPS:
         validate_roster_fields(raw_op, op, res)
     return res
@@ -748,52 +755,3 @@ def fold(
         splits=splits,
         excluded=excluded,
     )
-
-
-def snapshot(state: LiveSpeakerState, *, max_bytes: int = 65536) -> dict[str, object]:
-    """Produce the bounded snapshot payload for bridge events and responses."""
-    spk = (
-        [{"id": sid, **info} for sid, info in state.speakers.items()]
-        if isinstance(state.speakers, Mapping)
-        else list(state.speakers)
-    )
-    payload: dict[str, object] = {
-        "speakers": spk,
-        "assignments": dict(state.assignments),
-        "notices": getattr(state, "notices", 0),
-        "splits": {
-            str(parent): list(indexes)
-            for parent, indexes in getattr(state, "splits", {}).items()
-        },
-    }
-    # Roster facts are small and authoritative, so truncation never trims them.
-    if getattr(state, "roster", ()):
-        payload["roster"] = [dict(member) for member in state.roster]
-        payload["roster_prior"] = dict(state.roster_prior)
-    if getattr(state, "excluded", ()):
-        payload["excluded"] = list(state.excluded)
-
-    def _size(data: dict[str, object]) -> int:
-        return len(json.dumps(data, separators=(",", ":")).encode("utf-8"))
-
-    if _size(payload) <= max_bytes:
-        return payload
-
-    payload["truncated"] = True
-    # Unknown omitted IDs remain explicit Unidentified on clients. Preserve
-    # durable names/IDs as supplied rather than renumbering the remaining tail.
-    payload["assignments"] = {}
-    while _size(payload) > max_bytes and payload["speakers"]:
-        payload["speakers"] = payload["speakers"][1:]
-    items = list(state.assignments.items())
-    low, high, best = 0, len(items), 0
-    while low <= high:
-        mid = (low + high) // 2
-        payload["assignments"] = dict(items[-mid:] if mid else [])
-        if _size(payload) <= max_bytes:
-            best, low = mid, mid + 1
-        else:
-            high = mid - 1
-
-    payload["assignments"] = dict(items[-best:] if best else [])
-    return payload

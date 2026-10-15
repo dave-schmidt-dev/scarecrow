@@ -178,7 +178,12 @@ public enum ScarecrowBridgeFrameParser {
     public static let version = 1
 
     public static let documentCommands: Set<String> = [
-        "recording_document",
+        "recording_document", "recording_export",
+        "recording_report_templates", "recording_report_submit",
+        "recording_report_status", "recording_report_cancel",
+        "archive_job_admit", "archive_job_start", "archive_job_status", "archive_job_cancel",
+        "recording_trash_prepare", "recording_trash_status", "recording_trash_move",
+        "recording_trash_result", "recording_trash_reconcile",
         "recording_read",
         "recording_edit",
         "recording_undo",
@@ -193,7 +198,7 @@ public enum ScarecrowBridgeFrameParser {
     ]
 
     public static func hello(ownerToken: String? = nil) throws -> Data {
-        var frame: [String: Any] = ["protocol": protocolName, "type": "hello", "versions": [version]]
+        var frame: [String: Any] = ["protocol": protocolName, "type": "hello", "versions": [version], "recording_document_versions": [1, 2, 3]]
         if let ownerToken { frame["owner_token"] = ownerToken }
         return try encode(frame)
     }
@@ -205,11 +210,27 @@ public enum ScarecrowBridgeFrameParser {
     public static func validatesHelloAcknowledgement(_ data: Data, ownerToken: String? = nil) -> Bool {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
         guard object["capabilities"] == nil || object["capabilities"] is [String] else { return false }
+        if object["recording_document_version"] != nil || object["recording_document_epoch"] != nil {
+            guard let documentVersion = recordingWireInteger(object["recording_document_version"]), [1, 2, 3].contains(documentVersion),
+                  let epoch = object["recording_document_epoch"] as? String, epoch.count == 32,
+                  epoch.allSatisfy({ "0123456789abcdef".contains($0) }) else { return false }
+        }
         let ownerMatches = ownerToken == nil || object["owner_token"] as? String == ownerToken
         return ownerMatches
             && object["protocol"] as? String == protocolName
-            && object["version"] as? Int == version
+            && recordingWireInteger(object["version"]) == version
             && object["type"] as? String == "hello_ack"
+    }
+
+    public static func documentNegotiation(from data: Data) -> (version: Int, epoch: String)? {
+        guard validatesHelloAcknowledgement(data),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if object["recording_document_version"] == nil { return (2, "") }
+        guard let version = recordingWireInteger(object["recording_document_version"]),
+              [1, 2, 3].contains(version),
+              let epoch = object["recording_document_epoch"] as? String,
+              epoch.count == 32, epoch.allSatisfy({ "0123456789abcdef".contains($0) }) else { return nil }
+        return (version, epoch)
     }
 
     public static func capabilities(fromHelloAcknowledgement data: Data) -> Set<String> {
@@ -250,15 +271,17 @@ public enum ScarecrowBridgeFrameParser {
         ])
     }
 
-    public static func documentCommand(_ name: String, payload: [String: Any], requestID: String) throws -> Data {
-        return try encode([
-            "protocol": protocolName,
-            "version": version,
-            "type": "command",
-            "command": name,
-            "request_id": requestID,
-            "payload": payload,
-        ])
+    public static func documentCommand(_ name: String, payload: [String: Any], requestID: String,
+                                       negotiation: (version: Int, epoch: String)? = nil) throws -> Data {
+        let isFeature = payload["participant_metadata"] != nil || payload["op"] as? String == "participant_metadata"
+            || payload["participant_metadata_context"] as? Bool == true
+        if isFeature && negotiation?.version != 3 { throw ScarecrowBridgeClientError.unsupportedDocuments }
+        var object: [String: Any] = ["protocol": protocolName, "version": version, "type": "command",
+                                      "command": name, "request_id": requestID, "payload": payload]
+        if let negotiation, negotiation.version == 3, name.hasPrefix("recording_") || isFeature {
+            object["recording_document_epoch"] = negotiation.epoch
+        }
+        return try encode(object)
     }
 
     public static func decision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String? = nil) throws -> Data {
