@@ -9,7 +9,7 @@ public enum ScarecrowMacImportDisposition: String, Codable, Equatable, Sendable 
     case quarantined
 }
 
-private struct ScarecrowMacImportIndexEntry: Codable, Equatable {
+struct ScarecrowMacImportIndexEntry: Codable, Equatable {
     let audioSHA256: String
     let audioBytes: Int64
     let directory: String
@@ -86,7 +86,7 @@ private struct ScarecrowMacImportIndexEntry: Codable, Equatable {
     }
 }
 
-private struct ScarecrowMacImportIndex {
+struct ScarecrowMacImportIndex {
     var entries: [String: ScarecrowMacImportIndexEntry]
     /// JSON objects that could not be decoded into the typed index entry.
     /// They remain durable across a read-modify-write so a bad row is never
@@ -99,7 +99,7 @@ private struct ScarecrowMacImportIndex {
     }
 }
 
-private func decodeMacImportIndex(_ data: Data) throws -> ScarecrowMacImportIndex {
+func decodeMacImportIndex(_ data: Data) throws -> ScarecrowMacImportIndex {
     guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         throw ScarecrowCloudError.invalidRecord("native import index root is not an object")
     }
@@ -122,11 +122,6 @@ private func decodeMacImportIndex(_ data: Data) throws -> ScarecrowMacImportInde
         }
     }
     return .init(entries: decoded, preservedValues: preservedValues)
-}
-
-private struct ScarecrowNativeImportMarker {
-    let data: Data
-    let token: String
 }
 
 /// Flushes import bytes and directory metadata before durable publication.
@@ -313,6 +308,8 @@ public actor ScarecrowMacCanonicalCommitter {
             try synchronizeCanonicalDirectory(directory)
             try durability.synchronizeFile(at: indexURL)
             try durability.synchronizeDirectory(at: recordingsDirectory)
+            ScarecrowImportMarkerRecovery(recordingsDirectory: recordingsDirectory, durability: durability)
+                .clearCompletedMarker(in: directory)
             return .init(
                 disposition: .duplicate,
                 receipt: receipt,
@@ -339,6 +336,8 @@ public actor ScarecrowMacCanonicalCommitter {
                     manifestDigest: package.manifestDigest)
                 try synchronizeCanonicalDirectory(destination)
                 try writeIndexDurably(index, to: indexURL)
+                ScarecrowImportMarkerRecovery(recordingsDirectory: recordingsDirectory, durability: durability)
+                    .clearCompletedMarker(in: destination)
                 return .init(
                     disposition: .duplicate,
                     receipt: receipt,
@@ -387,7 +386,7 @@ public actor ScarecrowMacCanonicalCommitter {
                 eventCounts: eventCounts)
             try receipt.canonicalData().write(
                 to: stage.appendingPathComponent("phone_import.json"), options: .atomic)
-            let marker = try canonicalMarker()
+            let marker = try ScarecrowNativeImportMarker.make()
             try marker.data.write(to: stage.appendingPathComponent(".active"), options: .atomic)
             try synchronizeCanonicalDirectory(stage)
             try FileManager.default.moveItem(at: stage, to: destination)
@@ -402,7 +401,8 @@ public actor ScarecrowMacCanonicalCommitter {
                 eventsBytes: document.eventsBytes,
                 manifestDigest: package.manifestDigest)
             try writeIndexDurably(index, to: indexURL)
-            clearCompletedNativeImportMarker(in: destination, ownedToken: marker.token)
+            ScarecrowImportMarkerRecovery(recordingsDirectory: recordingsDirectory, durability: durability)
+                .clearCompletedMarker(in: destination, ownedToken: marker.token)
             return .init(
                 disposition: .imported,
                 receipt: receipt,
@@ -451,35 +451,6 @@ public actor ScarecrowMacCanonicalCommitter {
         try durability.synchronizeDirectory(at: directory)
     }
 
-    private func clearCompletedNativeImportMarker(in directory: URL, ownedToken: String) {
-        let markerURL = directory.appendingPathComponent(".active")
-        guard FileManager.default.fileExists(atPath: markerURL.path) else { return }
-        var info = stat()
-        guard lstat(markerURL.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
-            ScarecrowLog.shared.warning(
-                ScarecrowLogCategory.importer,
-                "Preserving non-regular active marker after durable import")
-            return
-        }
-        guard let marker = try? JSONSerialization.jsonObject(with: Data(contentsOf: markerURL)) as? [String: Any],
-              marker["owner"] as? String == "native-import-supervisor",
-              marker["phase"] as? String == "native-import-processing",
-              marker["token"] as? String == ownedToken else {
-            ScarecrowLog.shared.warning(
-                ScarecrowLogCategory.importer,
-                "Preserving foreign or unreadable active marker after durable import")
-            return
-        }
-        do {
-            try FileManager.default.removeItem(at: markerURL)
-            try? durability.synchronizeDirectory(at: directory)
-        } catch {
-            ScarecrowLog.shared.warning(
-                ScarecrowLogCategory.importer,
-                "Could not clear completed native active marker: \(error.localizedDescription)")
-        }
-    }
-
     private func verifiedReceipt(
         directory: URL,
         document: SessionManifestDocument,
@@ -506,10 +477,14 @@ public actor ScarecrowMacCanonicalCommitter {
                     bytes: bytes,
                     digest: digest)
             } else {
-                try validateFile(
-                    directory.appendingPathComponent("iphone_events.jsonl"),
-                    bytes: 0,
-                    digest: SHA256.hash(data: Data()).map { String(format: "%02x", $0) }.joined())
+                let eventsURL = directory.appendingPathComponent("iphone_events.jsonl")
+                var info = stat()
+                if lstat(eventsURL.path, &info) == 0 {
+                    try validateFile(eventsURL, bytes: 0,
+                        digest: SHA256.hash(data: Data()).map { String(format: "%02x", $0) }.joined())
+                } else if errno != ENOENT {
+                    return nil
+                }
             }
             return receipt
         } catch { return nil }
@@ -622,26 +597,6 @@ public actor ScarecrowMacCanonicalCommitter {
     private func isDirectoryWithoutFollowingSymlinks(_ url: URL) -> Bool {
         var info = stat()
         return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
-    }
-
-    private func canonicalMarker() throws -> ScarecrowNativeImportMarker {
-        let token = UUID().uuidString.lowercased()
-        var marker: [String: Any] = [
-            "owner": "native-import-supervisor",
-            "phase": "native-import-processing",
-            "token": token,
-            "pid": ProcessInfo.processInfo.processIdentifier,
-            "start": ISO8601DateFormatter().string(from: Date()),
-        ]
-        var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
-        var process = kinfo_proc()
-        var size = MemoryLayout<kinfo_proc>.stride
-        if sysctl(&mib, u_int(mib.count), &process, &size, nil, 0) == 0 {
-            let started = process.kp_proc.p_starttime
-            marker["create_time"] = TimeInterval(started.tv_sec) + TimeInterval(started.tv_usec) / 1_000_000
-        }
-        let data = try JSONSerialization.data(withJSONObject: marker, options: [.sortedKeys, .withoutEscapingSlashes])
-        return .init(data: data, token: token)
     }
 
     private func quarantine(stage: URL, sessionID: String, digest: String) throws {

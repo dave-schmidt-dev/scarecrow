@@ -162,13 +162,17 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         isRefreshing = true
         errorMessage = nil
         let catalog = catalog
+        let recordingsDirectory = recordingsDirectory
         Task {
             do {
                 let loadedRows: [ScarecrowMacRecordingRow]
                 if let loadRowsOverride {
                     loadedRows = try await loadRowsOverride()
                 } else {
-                    loadedRows = try await Task.detached { try catalog.load() }.value
+                    loadedRows = try await Task.detached {
+                        ScarecrowImportMarkerRecovery(recordingsDirectory: recordingsDirectory).recoverCompletedImports()
+                        return try catalog.load()
+                    }.value
                 }
                 guard generation == refreshGeneration else { return }
                 rows = loadedRows

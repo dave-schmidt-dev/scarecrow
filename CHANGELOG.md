@@ -6,6 +6,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- iPhone capture retains durable pending saves and surfaces incomplete/retry state; nearby-only delivery recovers missing outbox entries and lost receipts without changing source bytes. Legacy CloudKit fallback now requires explicit policy.
+- Mac Recordings repairs only verified completed-import markers with protected ownership before refresh, so finished phone imports can open without another phone replay. Original source assets stay immutable while document corrections use revision/source anchors.
 - Mac 0.5.5: The Context editor's Save action keeps its accessibility identifier inside the editor container.
 - Mac 0.5.5: The Capture Follow footer remains available while the transcript is scrolled up; activating it returns to the newest rows.
 - Capture preserves its 352-point minimum transcript reading width when Participants moves into the secondary actions menu.

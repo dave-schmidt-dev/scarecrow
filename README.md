@@ -609,6 +609,22 @@ accepts an absent domain or a structurally empty plist. Owned process and scratc
 cleanup evidence, `root.xcresult`, `scratch-evidence`, `preferences-ledger.json` and
 `cleanup.json` are retained under `.logs/native-root-ui/<run-id>/`.
 
+### iPhone → Mac saved recordings
+
+Live phone delivery and the outbox default to `.nearbyOnly`: durable local capture,
+nearby retry and exact receipt acknowledgement do not require cloud publication.
+Callers must explicitly select `.legacyCloudFallback` for the retained older
+transport; legacy uploads still have no active production Mac CloudKit consumer.
+Incomplete speech stays local, and failed enrollment keeps pending bytes and a
+visible retry notice. Completed Mac imports reconcile safe stale import markers
+before Recordings refresh without admitting processing.
+
+The [saved-recording contract](docs/ios-mac-saved-recording-contract.md) defines
+UUID/manifest/source/receipt identities, immutable originals, revisioned document
+edit/export anchors, the initial-projection trust limit and later owner-attended
+fictional-clip qualification. Native/synthetic checks, installation, physical
+nearby transfer, CloudKit and owner acceptance require separate evidence.
+
 ### iOS foreground capture and transcription
 
 The iOS app targets iOS 26 (the shared framework remains at iOS 17). Its foreground microphone engine keeps exactly one `AVAudioEngine` input tap. The render callback only copies PCM into a preallocated bounded handoff; a dedicated worker converts it to 16 kHz mono Int16, writes and durably closes the WAV, holds the level peak, and fans out frames to the on-device `SpeechAnalyzer`/`SpeechTranscriber` stream. Model-download progress and progressive time-indexed transcript replacements are surfaced by the engine.
@@ -703,8 +719,9 @@ or Extra Large (140%) and applies that choice to Capture, Recordings, Settings,
 sheets, cards, and controls. Recording metadata and voice-name editors retain
 unsaved input when a save fails, so the error can be corrected and retried. Recordings expose a
 durable catalog and retry state. Nearby transfer uses authenticated paired-peer
-Bonjour with peer-to-peer links, exact durable receipts before purge, relaunch
-cleanup, and CloudKit fallback. The Mac bridge reports heartbeat liveness and a
+Bonjour with peer-to-peer links, exact durable receipts before purge and relaunch
+cleanup. Live delivery is nearby-only; retained CloudKit fallback requires explicit
+legacy policy. The Mac bridge reports heartbeat liveness and a
 single degraded surface. Shared native UI tokens use scalable semantic roles
 and the approved charcoal scheme: backgrounds, surfaces and borders use
 charcoal neutrals with warm neutral text. The gold action accent is unchanged;

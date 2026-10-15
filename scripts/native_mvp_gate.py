@@ -30,6 +30,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "native" / "ScarecrowMVP.xcodeproj"
 MODES = {"shared", "ios", "mac", "companion", "all", "cleanup", "mac-ui"}
 LOCKED_MODES = {"shared", "ios", "mac", "all", "cleanup", "mac-ui"}
+MAC_SELECTOR = re.compile(
+    r"ScarecrowMacTests/[A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)?"
+)
 DEFAULT_XCODE_TIMEOUT_SECONDS = 600.0
 SIMULATOR_DISCOVERY_TIMEOUT_SECONDS = 30.0
 SIMULATOR_COMMAND_TIMEOUT_SECONDS = 30.0
@@ -214,33 +217,29 @@ def has_swift_sources(*directories: str) -> bool:
 
 
 def run_tests(
-    scheme: str, destination: str, *, derived_data: str, xcode_timeout: float
+    scheme: str,
+    destination: str,
+    *,
+    derived_data: str,
+    xcode_timeout: float,
+    only_testing: list[str] | None = None,
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="scarecrow-native-xcresult-") as output:
         command = [
-            "xcodebuild",
-            "test",
-            "-project",
-            str(PROJECT),
-            "-scheme",
-            scheme,
-            "-destination",
-            destination,
-            "-configuration",
-            "Debug",
-            "-derivedDataPath",
-            derived_data,
-            "-resultBundlePath",
-            str(Path(output) / "result.xcresult"),
-            "-parallel-testing-enabled",
-            "NO",
-            "CODE_SIGNING_ALLOWED=NO",
-            "CODE_SIGNING_REQUIRED=NO",
+            *("xcodebuild", "test"),
+            *("-project", str(PROJECT)),
+            *("-scheme", scheme),
+            *("-destination", destination),
+            *("-configuration", "Debug", "-parallel-testing-enabled", "NO"),
+            *("-derivedDataPath", derived_data),
+            *("-resultBundlePath", str(Path(output) / "result.xcresult")),
+            *("CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO"),
         ]
         if scheme in {"ScarecrowMacTests", "ScarecrowSharedTests", "ScarecrowiOSTests"}:
             command.append(f"CONFIGURATION_BUILD_DIR={Path(output) / 'Debug'}")
         if scheme == "ScarecrowMacTests":
             command.append("DEBUG_INFORMATION_FORMAT=dwarf-with-dsym")
+        command.extend(f"-only-testing:{selector}" for selector in only_testing or ())
         run(command, timeout=xcode_timeout)
 
 
@@ -684,7 +683,7 @@ def run_ios_tests(*, derived_data: str, xcode_timeout: float) -> None:
                 signal.signal(signum, handler)
 
 
-def _exec_under_ui_lock(mode: str) -> None:
+def _exec_under_ui_lock(mode: str, only_testing: list[str] | None = None) -> None:
     lock = Path(
         os.environ.get(
             "APPLE_UI_TEST_LOCK",
@@ -695,14 +694,12 @@ def _exec_under_ui_lock(mode: str) -> None:
         raise SystemExit(f"native gate preflight: UI-test lock unavailable: {lock}")
     command = [
         str(lock),
-        "--label",
-        "Scarecrow exclusive native gate",
+        *("--label", "Scarecrow exclusive native gate"),
         "--",
-        sys.executable,
-        str(Path(__file__).resolve()),
-        mode,
-        "--inside-ui-lock",
+        *(sys.executable, str(Path(__file__).resolve()), mode, "--inside-ui-lock"),
     ]
+    for selector in only_testing or ():
+        command.extend(("--only-testing", selector))
     progress("waiting for the exclusive Apple native gate lock")
     os.execv(str(lock), command)
 
@@ -711,13 +708,22 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=sorted(MODES))
     parser.add_argument("--inside-ui-lock", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--only-testing", action="append", help="Headless Mac tests")
     args = parser.parse_args()
+    if args.only_testing is not None and (
+        args.mode != "mac"
+        or len(args.only_testing) > 3
+        or any(MAC_SELECTOR.fullmatch(value) is None for value in args.only_testing)
+    ):
+        parser.error(
+            "--only-testing requires mac mode: ScarecrowMacTests/Class[/Method]"
+        )
     if args.inside_ui_lock and args.mode not in LOCKED_MODES:
         raise SystemExit(
             "--inside-ui-lock is only valid for serialized native gate modes"
         )
     if args.mode in LOCKED_MODES and not args.inside_ui_lock:
-        _exec_under_ui_lock(args.mode)
+        _exec_under_ui_lock(args.mode, args.only_testing)
     _install_signal_handlers()
     xcode_timeout = positive_timeout(
         "SCARECROW_NATIVE_XCODE_TIMEOUT_SECONDS", DEFAULT_XCODE_TIMEOUT_SECONDS
@@ -751,14 +757,10 @@ def main() -> int:
     # Scope the reusable cache to this checkout; keep result bundles transient.
     run(
         [
-            "xcodebuild",
-            "-list",
-            "-project",
-            str(PROJECT),
-            "-scheme",
-            "ScarecrowSharedTests",
-            "-derivedDataPath",
-            derived_data,
+            *("xcodebuild", "-list"),
+            *("-project", str(PROJECT)),
+            *("-scheme", "ScarecrowSharedTests"),
+            *("-derivedDataPath", derived_data),
         ],
         timeout=xcode_timeout,
     )
@@ -783,6 +785,7 @@ def main() -> int:
                         "platform=macOS",
                         derived_data=derived_data,
                         xcode_timeout=xcode_timeout,
+                        only_testing=args.only_testing,
                     )
                 )
         else:
