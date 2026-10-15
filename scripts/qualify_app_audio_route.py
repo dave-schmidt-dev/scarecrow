@@ -87,6 +87,25 @@ _STARTUP_STAGES = frozenset(
     }
 )
 _STARTUP_ERROR_KINDS = frozenset({"exception", "returned_none", "timeout"})
+_POLICY_ERROR_REASONS = {
+    "stale or invalid prepared description": "prepared",
+    "existing tap description readback mismatch": "readback",
+    "legacy all-mode exclusions remain": "readback",
+    "description copy/setters unavailable": "copy_setter",
+    "existing tap description setter unavailable": "copy_setter",
+    "independent owner context mismatch": "context",
+    "stale before topology read": "context",
+    "stale before description read": "context",
+    "stale after description read": "context",
+    "stale before readback": "context",
+    "stale before publication": "context",
+    "stale production publication": "context",
+    "owned aggregate topology mismatch": "topology",
+    "tap topology properties unavailable": "topology",
+}
+_POLICY_ERROR_KINDS = frozenset(
+    {"prepared", "readback", "copy_setter", "context", "topology", "unknown"}
+)
 _POSTSTART_STAGES = frozenset(
     {
         "initial_identity",
@@ -202,6 +221,13 @@ def qualify(backend, *, candidate, progress, live=False):
                     count if type(count) is int and 0 <= count <= 2 else None
                 )
         else:
+            if stage == "policy_apply":
+                kind = getattr(backend, "policy_error_kind", None)
+                error_kind = (
+                    kind
+                    if type(kind) is str and kind in _POLICY_ERROR_KINDS
+                    else "exception"
+                )
             result["qualification_failure"] = {
                 "stage": stage if stage in _POSTSTART_STAGES else "unknown",
                 "error_kind": error_kind,
@@ -389,38 +415,47 @@ class HostToneProbe:
         return self.handle.tap_id, uuid, self.handle.aggregate_id
 
     def apply(self, mode):
+        self.policy_error_kind = "unknown"
         from scarecrow.routing_activation import BindingReceipt
+        from scarecrow.tap_routing_binding import RoutingBindingUnavailableError
 
-        self.progress(f"Applying {mode} on the existing owned tap")
-        bundles = (
-            ()
-            if mode == "all"
-            else (self.apps[0][2],)
-            if mode == "include"
-            else tuple(sorted(self.own_ids | {self.apps[0][2]}))
-        )
-        desired = SimpleNamespace(
-            bundle_ids=bundles,
-            exclusive=mode != "include",
-            preferences_revision=1,
-            inventory_revision=1,
-            inventory_generation=1,
-            operation_generation=1,
-        )
-        expected = BindingReceipt(
-            self.args.candidate,
-            *self.identity(),
-            1,
-            1,
-            1,
-            1,
-            True,
-            operation_id=f"qualification-{mode}",
-            operation_generation=1,
-        )
-        self.adapter.verify_production(
-            self.binding, desired, lambda: True, expected=expected
-        )
+        try:
+            self.progress(f"Applying {mode} on the existing owned tap")
+            bundles = (
+                ()
+                if mode == "all"
+                else (self.apps[0][2],)
+                if mode == "include"
+                else tuple(sorted(self.own_ids | {self.apps[0][2]}))
+            )
+            desired = SimpleNamespace(
+                bundle_ids=bundles,
+                exclusive=mode != "include",
+                preferences_revision=1,
+                inventory_revision=1,
+                inventory_generation=1,
+                operation_generation=1,
+            )
+            expected = BindingReceipt(
+                self.args.candidate,
+                *self.identity(),
+                1,
+                1,
+                1,
+                1,
+                True,
+                operation_id=f"qualification-{mode}",
+                operation_generation=1,
+            )
+            self.adapter.verify_production(
+                self.binding, desired, lambda: True, expected=expected
+            )
+        except RoutingBindingUnavailableError as exc:
+            if len(exc.args) == 1 and type(exc.args[0]) is str:
+                self.policy_error_kind = _POLICY_ERROR_REASONS.get(
+                    exc.args[0], "unknown"
+                )
+            raise
 
     def restart_selected(self):
         child = self.children[0]

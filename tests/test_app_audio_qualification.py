@@ -30,6 +30,7 @@ class FakeProbe:
         self.closed = False
         self.restarted = False
         self.problem = None
+        self.observed = []
 
     def start(self):
         if self.problem == "permission":
@@ -44,11 +45,14 @@ class FakeProbe:
 
     def apply(self, mode):
         self.mode = mode
+        if hasattr(self, "adapter"):
+            return module.HostToneProbe.apply(self, mode)
 
     def restart_selected(self):
         self.restarted = True
 
     def observe(self):
+        self.observed.append(self.mode)
         frequencies = module.FREQUENCIES
         picked = (
             frequencies
@@ -85,16 +89,8 @@ def invoke(tmp_path, *, problem=None, extra=()):
         probes.append(probe)
         return probe
 
-    args = [
-        "--candidate",
-        "a" * 40,
-        "--owner-attended",
-        "--output",
-        str(output),
-        "--scratch-root",
-        str(scratch),
-        *extra,
-    ]
+    args = ["--candidate", "a" * 40, "--owner-attended"]
+    args += ["--output", str(output), "--scratch-root", str(scratch), *extra]
     code = module.main(
         args, backend_factory=factory, out=io.StringIO(), err=io.StringIO()
     )
@@ -170,18 +166,10 @@ def test_noninteractive_cli_never_reads_closed_stdin(tmp_path, monkeypatch):
 
 
 def test_no_attendance_is_rejected_before_output_or_backend(tmp_path):
+    args = ["--candidate", "a" * 40]
+    args += ["--output", str(tmp_path / "out"), "--scratch-root", str(tmp_path)]
     with pytest.raises(SystemExit):
-        module.main(
-            [
-                "--candidate",
-                "a" * 40,
-                "--output",
-                str(tmp_path / "out"),
-                "--scratch-root",
-                str(tmp_path),
-            ],
-            backend_factory=lambda *a: pytest.fail("host access"),
-        )
+        module.main(args, backend_factory=lambda *a: pytest.fail("host access"))
     assert not list(tmp_path.iterdir())
 
 
@@ -193,19 +181,10 @@ def test_interrupt_cleans_probe_and_cli_output(tmp_path):
         raise KeyboardInterrupt
 
     probe.start = interrupted
+    args = ["--candidate", "a" * 40, "--owner-attended"]
+    args += ["--output", str(target), "--scratch-root", str(tmp_path)]
     with pytest.raises(KeyboardInterrupt):
-        module.main(
-            [
-                "--candidate",
-                "a" * 40,
-                "--output",
-                str(target),
-                "--scratch-root",
-                str(tmp_path),
-                "--owner-attended",
-            ],
-            backend_factory=lambda *a: probe,
-        )
+        module.main(args, backend_factory=lambda *a: probe)
     assert probe.closed and not list(tmp_path.iterdir())
 
 
@@ -504,19 +483,9 @@ def test_live_dispatch_reserves_single_receipt_and_cleans_exact_scratch(
         "app_audio_recorder_host",
         SimpleNamespace(run_bundle_qualifier=dispatched),
     )
-    code = module.main(
-        [
-            "--candidate",
-            "a" * 40,
-            "--owner-attended",
-            "--output",
-            str(output),
-            "--scratch-root",
-            str(scratch),
-        ],
-        out=io.StringIO(),
-        err=io.StringIO(),
-    )
+    args = ["--candidate", "a" * 40, "--owner-attended"]
+    args += ["--output", str(output), "--scratch-root", str(scratch)]
+    code = module.main(args, out=io.StringIO(), err=io.StringIO())
     assert code == 1 and len(seen) == 1 and not seen[0].exists()
     assert not json.loads(output.read_text())["qualified"]
     assert not list(scratch.iterdir())
@@ -528,6 +497,9 @@ def test_live_dispatch_reserves_single_receipt_and_cleans_exact_scratch(
 )
 def test_poststart_exception_is_bounded_and_cleanup_preserved(monkeypatch, stage):
     probe = FakeProbe()
+    probe.policy_error_kind = (
+        {"private": "marker"} if stage == "policy_apply" else "readback"
+    )
     calls = 0
 
     def fail(*args):
@@ -767,3 +739,58 @@ def test_capture_diagnostics_failure_cannot_bypass_cleanup_or_promote():
     assert fake.closed and result["reason"] == "capture diagnostics unavailable"
     assert result["state"] == "unavailable" and not result["qualified"]
     assert not result["synthetic_verified"] and "private" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "reason,kind",
+    [
+        ("stale or invalid prepared description", "prepared"),
+        ("existing tap description readback mismatch", "readback"),
+        ("description copy/setters unavailable", "copy_setter"),
+        ("independent owner context mismatch", "context"),
+        ("owned aggregate topology mismatch", "topology"),
+        ("private /path identity=123", "unknown"),
+        (["private"], "unknown"),
+        (RuntimeError("existing tap description readback mismatch"), "unknown"),
+    ],
+)
+def test_real_apply_policy_error_is_bounded_same_object_and_never_promotes(
+    reason, kind
+):
+    from scarecrow.tap_routing_binding import RoutingBindingUnavailableError
+
+    error = (
+        reason
+        if isinstance(reason, Exception)
+        else RoutingBindingUnavailableError(reason)
+    )
+    probe, progress = FakeProbe(), []
+    vars(probe).update(
+        args=module.SimpleNamespace(candidate="a" * 40),
+        apps=[(None, None, "selected")],
+        own_ids={"recorder"},
+        binding=None,
+        progress=progress.append,
+    )
+
+    def verify(*args, **kwargs):
+        assert probe.policy_error_kind == "unknown"
+        if probe.mode == "exclude":
+            raise error
+
+    probe.adapter = module.SimpleNamespace(verify_production=verify)
+    with pytest.raises(type(error)) as caught:
+        probe.apply("exclude")
+    assert caught.value is error
+    probe.policy_error_kind = "readback"
+    result = module.qualify(
+        probe, candidate="a" * 40, progress=progress.append, live=True
+    )
+    assert result["qualification_failure"] == dict(
+        stage="policy_apply", error_kind=kind
+    )
+    assert set(result["checks"]) == {"all", "include"} and probe.closed
+    assert probe.observed == ["all", "include"]
+    assert not result["qualified"] and not result["synthetic_verified"]
+    assert result["state"] == "unavailable" and "startup_failure" not in result
+    assert "private" not in json.dumps(result) + str(progress)
