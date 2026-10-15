@@ -19,7 +19,6 @@ from scarecrow.recording_document import (
     DocumentNotFoundError,
     DocumentReadOnlyError,
     DocumentValidationError,
-    budget_document_response_payload,
     validate_fields,
 )
 from scarecrow.recording_document_store import RecordingDocumentStore
@@ -149,6 +148,10 @@ class RecordingDocumentsMixin:
         payload = command.payload
 
         try:
+            if name is CommandName.RECORDING_EXPORT:
+                from scarecrow.recording_export.storage import export_response
+
+                return export_response(self.document_store, command, self.state)
             if name is CommandName.RECORDING_SEARCH:
                 validate_fields(
                     payload, {"query": str}, {"cursor": str, "batch_size": int}
@@ -251,8 +254,15 @@ class RecordingDocumentsMixin:
                 cursor = int(payload.get("cursor", 0))
                 byte_budget = int(payload.get("byte_budget", DEFAULT_PAGE_BYTES))
                 doc = self.document_store.load_document(session_id)
-                from scarecrow.recording_effective_snapshot import overlay_document
+                from scarecrow.recording_effective_snapshot import (
+                    document_page_payload,
+                    effective_snapshot_for_document,
+                    overlay_document,
+                )
 
+                effective = effective_snapshot_for_document(
+                    doc, self.document_store.validate_address(session_id)
+                )
                 doc, human_draft = overlay_document(
                     doc, self.document_store.validate_address(session_id)
                 )
@@ -263,22 +273,16 @@ class RecordingDocumentsMixin:
                     or payload.get("expected_source_sha256") != doc.source_sha256
                 ):
                     raise DocumentConflictError("document cursor identity changed")
-                response_payload = budget_document_response_payload(
-                    doc=doc,
+                response_payload = document_page_payload(
+                    doc,
+                    effective,
+                    human_draft,
                     cursor=cursor,
                     byte_budget=byte_budget,
                     request_id=command.request_id,
                     command_name=name.value,
-                    state_str=(
-                        self.state.value
-                        if hasattr(self.state, "value")
-                        else str(self.state)
-                    ),
+                    state=self.state,
                 )
-                if human_draft is not None:
-                    response_payload["human_draft"] = {
-                        k: v for k, v in human_draft.items() if k != "payload"
-                    }
                 if payload.get("participant_metadata_context") is True:
                     if (
                         payload.get("expected_revision") != doc.revision

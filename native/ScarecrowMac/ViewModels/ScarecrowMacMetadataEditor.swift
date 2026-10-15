@@ -46,7 +46,7 @@ final class ScarecrowMacMetadataEditor: ObservableObject {
         let saved = await recordings.saveMetadata(
             sessionID: row.id,
             displayTitle: editingTitle ? submitted : row.displayTitle,
-            details: editingTitle ? row.details : submitted)
+            details: editingTitle ? row.details : submitted, editingTitle: editingTitle)
         guard started == presentation, self.row?.id == row.id, draft == submitted else { return false }
         if saved { close() }
         return saved

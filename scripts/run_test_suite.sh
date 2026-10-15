@@ -254,6 +254,11 @@ TEST_FILES=(
   tests/test_recording_voice_assignments.py
   tests/test_recording_voice_deltas.py
   tests/test_recording_effective_snapshot.py
+  tests/test_recording_export.py
+  tests/test_recording_export_storage.py
+  tests/test_report_templates.py
+  tests/test_report_jobs.py
+  tests/test_recording_autoname.py
   tests/test_live_speaker_publication.py
   tests/test_speaker_assignment_consumers.py
   tests/test_legacy_speaker_membership.py

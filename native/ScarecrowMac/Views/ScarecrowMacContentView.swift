@@ -51,6 +51,7 @@ public struct ScarecrowMacContentView: View {
     @StateObject var nearby: ScarecrowMacNearbyViewModel
     @StateObject var componentsModel: ScarecrowModelsViewModel
     @StateObject var recordings: ScarecrowMacRecordingsViewModel
+    @Environment(\.undoManager) private var undoManager
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @State var confirmsDiscard = false
@@ -284,7 +285,7 @@ public struct ScarecrowMacContentView: View {
                 resetAnnotationPaneForSessionBoundary(startsFreshSession: startsFreshSession)
             }
             // A new recording outranks landing on the last one.
-            if startsFreshSession { recordings.cancelOpenRequest() }
+            if startsFreshSession { recordings.cancelOpenRequest(); recordings.cancelAutomaticTitles() }
         }
         .onChange(of: model.legacyRecoveryNotice) { previous, notice in
             if (previous == nil) != (notice == nil) { recordings.refresh() }
@@ -292,6 +293,23 @@ public struct ScarecrowMacContentView: View {
         .onChange(of: model.pipelineFinishedRevision) { _, _ in
             // Refresh the catalog without moving the owner's current destination.
             recordings.refresh()
+            recordings.automaticTitle(afterCompletion: model.finishedRecordingAddress,
+                                      bridge: model.bridge, preferences: model.recordingDefaultsStore)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if let status = recordings.automaticTitleStatus {
+                Text(status).scarecrowFont(.caption).padding(ScarecrowDesign.Spacing.s)
+                    .background(Color.scarecrowBackground)
+                    .accessibilityIdentifier("scarecrow.automatic-title.status")
+            }
+        }
+        .onChange(of: recordings.automaticTitleUndo) { _, value in
+            if let value {
+                undoManager?.registerUndo(withTarget: recordings) { target in
+                    Task { @MainActor in await target.undoAutomaticTitle(value) }
+                }
+                undoManager?.setActionName("Automatic Recording Title")
+            }
         }
         .onChange(of: recordings.openRequest) { _, request in
             if request != nil { selection = .recordings }

@@ -34,7 +34,18 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     var acknowledgesNonundoable = false
     @Published var selectedTab = "Transcript"
     @Published var row: ScarecrowMacRecordingRow?
-    @Published var document: ScarecrowRecordingDocument?
+    @Published var document: ScarecrowRecordingDocument? {
+        didSet {
+            if oldValue?.sessionID != document?.sessionID || oldValue?.revision != document?.revision
+                || oldValue?.sourceSHA256 != document?.sourceSHA256 || oldValue?.inputDigest != document?.inputDigest
+                || oldValue?.projectionDigest != document?.projectionDigest {
+                exportModel?.navigationChanged()
+                reportModel?.navigationChanged()
+            }
+        }
+    }
+    @Published private(set) var exportModel: ScarecrowRecordingExportViewModel?
+    @Published private(set) var reportModel: ScarecrowRecordingReportViewModel?
     @Published private(set) var sourceSummary: String?
     @Published var isLoading = false
     @Published var isSaving = false
@@ -75,6 +86,8 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     private var summaryRequestsOperation: SummaryRequests?
 
     init(client: ScarecrowRecordingDocumentClient) {
+        exportModel = ScarecrowRecordingExportViewModel(client: client)
+        reportModel = ScarecrowRecordingReportViewModel(client: client)
         namespace = client.recordingsDirectory.standardizedFileURL.path
         let loader = ScarecrowMacArtifactLoader(recordingsDirectory: client.recordingsDirectory)
         summaryLoader = { row in
@@ -158,6 +171,10 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         summaryRequestInspection = nil; isLoadingSummaryRequests = false
         summarySelectionNeedsReload = false
         configureInline(client: client)
+        exportModel?.navigationChanged()
+        exportModel = ScarecrowRecordingExportViewModel(client: client)
+        reportModel?.navigationChanged()
+        reportModel = ScarecrowRecordingReportViewModel(client: client)
         namespace = client.recordingsDirectory.standardizedFileURL.path
         let loader = ScarecrowMacArtifactLoader(recordingsDirectory: client.recordingsDirectory)
         summaryLoader = { row in
@@ -184,6 +201,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     }
 
     func select(_ row: ScarecrowMacRecordingRow?) async {
+        reportModel?.navigationChanged()
         suspendInlineEditing()
         if let old = self.row { drafts[draftKey(old.canonicalDirectoryName)] = draft }
         cancelSummaryRequests()
@@ -543,8 +561,8 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         summaryVersionError = "Pending selection retry discarded locally. Reload to verify the saved selection before editing or exporting."
     }
 
+    /// Legacy synchronous callers must first use the canonical export sheet.
     func exportText(to url: URL) throws {
-        guard canExport, let document else { throw ScarecrowBridgeClientError.unavailable("Verified corrections are unavailable") }
-        try document.correctedText.write(to: url, atomically: true, encoding: .utf8)
+        throw ScarecrowBridgeClientError.unavailable("Prepare a canonical export before saving a copy.")
     }
 }

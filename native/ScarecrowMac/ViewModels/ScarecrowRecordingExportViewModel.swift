@@ -1,7 +1,9 @@
 import Combine
 import Foundation
+import CryptoKit
+import Darwin
 
-/// A navigation-scoped owner of one correlated audio export request.
+/// A navigation-scoped owner of canonical text and audio actions sharing one in-flight lease.
 @MainActor
 public final class ScarecrowRecordingExportViewModel: ObservableObject {
     public typealias Payload = ScarecrowMacShareExporter.AudioExport
@@ -12,6 +14,17 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
     private var requestID: UUID?
     private var inFlightID: UUID?
     private var task: Task<Void, Never>?
+    private static let busy = CurrentValueSubject<UUID?, Never>(nil)
+    private var busySubscription: AnyCancellable?
+    private var documentClient: ScarecrowRecordingDocumentClient?
+    var readArtifact: @Sendable (ScarecrowRecordingExportArtifact) throws -> Data = { try $0.verifiedBytes() }
+    @Published public var options = ScarecrowRecordingExportOptions() {
+        didSet { if options != oldValue { navigationChanged() } }
+    }
+    @Published public private(set) var artifact: ScarecrowRecordingExportArtifact?
+    @Published public var sharedArtifact: ScarecrowRecordingExportArtifact?
+    @Published public private(set) var statusMessage: String?
+    public var isBusy: Bool { Self.busy.value != nil }
     private let export: Export
     private let discard: @Sendable (Payload) async -> Void
 
@@ -23,11 +36,27 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
             return try await withTaskCancellationHandler { try await copy.value } onCancel: { copy.cancel() }
         }
         discard = { result in await Task.detached { exporter.discardUnpresented(result) }.value }
+        observeBusy()
     }
 
     init(export: @escaping Export, discard: @escaping @Sendable (Payload) async -> Void) {
         self.export = export; self.discard = discard
+        observeBusy()
     }
+
+    public convenience init(client: ScarecrowRecordingDocumentClient) {
+        self.init(exporter: .init(recordingsDirectory: client.recordingsDirectory))
+        documentClient = client
+    }
+
+    private func observeBusy() {
+        busySubscription = Self.busy.sink { [weak self] _ in self?.objectWillChange.send() }
+    }
+    private func acquire(_ id: UUID) -> Bool {
+        guard Self.busy.value == nil else { errorMessage = "Another export is still in progress."; return false }
+        Self.busy.send(id); return true
+    }
+    private func release(_ id: UUID) { if Self.busy.value == id { Self.busy.send(nil) } }
 
     public var isPending: Bool { pendingRecordingID != nil }
 
@@ -35,9 +64,11 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
     public func share(_ row: ScarecrowMacRecordingRow, channelName: String) {
         guard !isPending, payload == nil else { return }
         let id = UUID()
+        guard acquire(id) else { return }
         requestID = id; inFlightID = id; pendingRecordingID = row.id; errorMessage = nil
         let operation = export; let discard = discard
         task = Task { [weak self] in
+            defer { if Self.busy.value == id { Self.busy.send(nil) } }
             do {
                 let result = try await operation(row, channelName, id)
                 guard let self, self.requestID == id, !Task.isCancelled,
@@ -46,12 +77,12 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
                     self?.drained(id)
                     return
                 }
-                pendingRecordingID = nil; requestID = nil; inFlightID = nil; task = nil
+                release(id); pendingRecordingID = nil; requestID = nil; inFlightID = nil; task = nil
                 payload = result
             } catch {
                 guard let self else { return }
                 guard self.requestID == id else { self.drained(id); return }
-                pendingRecordingID = nil; requestID = nil; inFlightID = nil; task = nil
+                release(id); pendingRecordingID = nil; requestID = nil; inFlightID = nil; task = nil
                 errorMessage = error is CancellationError
                     ? "Audio sharing was cancelled. Try again."
                     : "Audio could not be shared. \(error.localizedDescription) Try again."
@@ -59,20 +90,255 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
         }
     }
 
+    /// Render once through the canonical runtime and validate its contained immutable artifact.
+    public func prepare(row: ScarecrowMacRecordingRow, document: ScarecrowRecordingDocument) {
+        guard !isPending, let client = documentClient else { return }
+        let id = UUID()
+        guard acquire(id) else { return }
+        let selectedOptions = options
+        requestID = id; inFlightID = id; pendingRecordingID = row.id
+        errorMessage = nil; artifact = nil; statusMessage = nil
+        task = Task { [weak self] in
+            defer { if Self.busy.value == id { Self.busy.send(nil) } }
+            do {
+                let selection = try ScarecrowRecordingExportSelection(row: row, document: document, root: client.recordingsDirectory)
+                let response = try await client.bridge.sendDocumentCommand(name: "recording_export", payload: [
+                    "recording_id": selection.recordingID, "expected_revision": selection.revision,
+                    "expected_source_sha256": selection.sourceSHA256,
+                    "expected_projection_digest": selection.projectionDigest, "options": selectedOptions.dictionary
+                ], requestID: id.uuidString)
+                guard response.requestID == id.uuidString, response.command == "recording_export" else {
+                    throw ScarecrowBridgeClientError.invalidFrame
+                }
+                guard response.ok else { throw ScarecrowBridgeClientError.commandFailed(
+                    response.error ?? "Export failed", code: response.errorCode) }
+                let result = try ScarecrowRecordingExportArtifact.decode(response.payloadDictionary,
+                    selection: selection, options: selectedOptions)
+                try await Task.detached { _ = try result.verifiedBytes() }.value
+                guard let self, requestID == id, options == selectedOptions, !Task.isCancelled else {
+                    self?.drained(id); return
+                }
+                artifact = result; statusMessage = "Export ready."
+                drained(id); requestID = nil
+            } catch {
+                guard let self else { return }
+                if requestID == id { errorMessage = "Export could not be prepared. \(error.localizedDescription)" }
+                drained(id); requestID = nil
+            }
+        }
+    }
+
+    public enum ArtifactAction: Sendable { case save(URL), reveal, share }
+
+    /// Nil is a cancelled save panel: no destination is opened and no action is admitted.
+    public func saveCopy(to destination: URL?) {
+        guard let destination else { return }
+        perform(.save(destination))
+    }
+
+    /// The destination panel owns the same lease as audio, rendering, copying and sharing.
+    public func chooseAndSave(_ choose: @escaping @MainActor () async -> URL?) {
+        guard !isPending, let artifact, artifact.options == options else { return }
+        let id = UUID()
+        guard acquire(id) else { return }
+        requestID = id; inFlightID = id; pendingRecordingID = artifact.selection.recordingID
+        errorMessage = nil
+        task = Task { [weak self] in
+            defer { if Self.busy.value == id { Self.busy.send(nil) } }
+            do {
+                let destination = await choose()
+                guard let self, requestID == id, self.artifact == artifact, !Task.isCancelled else {
+                    self?.drained(id); return
+                }
+                if let destination {
+                    _ = try await Self.execute(artifact, action: .save(destination), read: readArtifact)
+                    guard requestID == id else { drained(id); return }
+                    statusMessage = "Copy saved."
+                }
+                drained(id); requestID = nil
+            } catch {
+                guard let self else { return }
+                if requestID == id { errorMessage = "Copy could not be saved. \(error.localizedDescription)" }
+                drained(id); requestID = nil
+            }
+        }
+    }
+
+    private static func execute(_ artifact: ScarecrowRecordingExportArtifact, action: ArtifactAction,
+                                read: @escaping @Sendable (ScarecrowRecordingExportArtifact) throws -> Data) async throws -> URL {
+        let worker = Task.detached {
+            let data = try read(artifact)
+            try Task.checkCancellation()
+            if case .save(let destination) = action {
+                // Use the exact owner-selected URL; never substitute a name or extension.
+                if destination.standardizedFileURL != artifact.fileURL.standardizedFileURL {
+                    try data.write(to: destination, options: .atomic)
+                }
+                return destination
+            }
+            return artifact.fileURL
+        }
+        return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+    }
+
+    @discardableResult
+    public func perform(_ action: ArtifactAction) -> Task<URL?, Never>? {
+        guard !isPending, let artifact, artifact.options == options else { return nil }
+        let id = UUID()
+        guard acquire(id) else { return nil }
+        requestID = id; inFlightID = id; pendingRecordingID = artifact.selection.recordingID
+        errorMessage = nil; statusMessage = nil
+        let read = readArtifact
+        let operation = Task { [weak self] () -> URL? in
+            defer { if Self.busy.value == id { Self.busy.send(nil) } }
+            do {
+                let destination = try await Self.execute(artifact, action: action, read: read)
+                guard let self, requestID == id, self.artifact == artifact, !Task.isCancelled else {
+                    self?.drained(id); return nil
+                }
+                if case .share = action { sharedArtifact = artifact }
+                statusMessage = "Export ready."
+                drained(id); requestID = nil
+                return destination
+            } catch {
+                guard let self else { return nil }
+                if requestID == id { errorMessage = "Export action failed. \(error.localizedDescription)" }
+                drained(id); requestID = nil
+                return nil
+            }
+        }
+        task = Task {
+            await withTaskCancellationHandler { _ = await operation.value } onCancel: { operation.cancel() }
+        }
+        return operation
+    }
+
     public func cancel() {
         guard isPending else { return }
         requestID = nil; task?.cancel()
-        errorMessage = "Audio sharing was cancelled. Try again."
+        errorMessage = "Export was cancelled. Try again."
     }
 
     private func drained(_ id: UUID) {
         guard inFlightID == id else { return }
-        pendingRecordingID = nil; inFlightID = nil; task = nil
+        release(id); pendingRecordingID = nil; inFlightID = nil; task = nil
     }
 
     deinit { task?.cancel() }
 
     public func navigationChanged() {
-        cancel(); payload = nil; errorMessage = nil
+        cancel(); payload = nil; artifact = nil; sharedArtifact = nil; statusMessage = nil; errorMessage = nil
+    }
+}
+
+public struct ScarecrowRecordingExportOptions: Equatable, Sendable {
+    public enum Format: String, CaseIterable, Sendable { case md, txt, json }
+    public var format: Format = .md
+    public var speakers = true
+    public var timestamps = true
+    public var summary = true
+    public var notes = true
+    public var tasks = true
+    public var participants = true
+    public var dictionary: [String: Any] {
+        ["format": format.rawValue, "speakers": speakers, "timestamps": timestamps,
+         "summary": summary, "notes": notes, "tasks": tasks, "participants": participants]
+    }
+    var digest: String { get throws { try ScarecrowRecordingIntent.digest(dictionary) } }
+}
+
+public struct ScarecrowRecordingExportSelection: Equatable, Sendable {
+    public let root: URL
+    public let recordingID: String
+    public let revision: Int
+    public let sourceSHA256: String
+    public let inputDigest: String
+    public let projectionDigest: String
+    public init(row: ScarecrowMacRecordingRow, document: ScarecrowRecordingDocument, root: URL) throws {
+        guard row.canonicalDirectoryName == document.sessionID,
+              row.processingState == .complete, document.correctionStateAvailable,
+              document.historyComplete, !document.hasConflict, !document.isReadOnly,
+              Self.component(document.sessionID), document.revision >= 0,
+              let input = document.inputDigest, let projection = document.projectionDigest,
+              [document.sourceSHA256, input, projection].allSatisfy(Self.hex) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        self.root = root.standardizedFileURL; recordingID = document.sessionID
+        revision = document.revision; sourceSHA256 = document.sourceSHA256
+        inputDigest = input; projectionDigest = projection
+    }
+    static func hex(_ text: String) -> Bool {
+        text.count == 64 && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+    static func component(_ text: String) -> Bool {
+        !text.isEmpty && text != "." && text != ".." && !text.contains("/") && !text.contains("\\") && !text.contains("\0")
+    }
+}
+
+/// Content-free receipt with a file URL derived exclusively from trusted selection state.
+public struct ScarecrowRecordingExportArtifact: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let selection: ScarecrowRecordingExportSelection
+    public let options: ScarecrowRecordingExportOptions
+    public let byteCount: Int
+    public let sha256: String
+    public let warnings: [String]
+    public var fileURL: URL {
+        selection.root.appendingPathComponent(selection.recordingID, isDirectory: true)
+            .appendingPathComponent("exports", isDirectory: true).appendingPathComponent(id, isDirectory: true)
+            .appendingPathComponent("recording.\(options.format.rawValue)")
+    }
+    public static func decode(_ raw: [String: Any], selection: ScarecrowRecordingExportSelection,
+                              options: ScarecrowRecordingExportOptions) throws -> Self {
+        guard recordingWireInteger(raw["schema_version"]) == 1,
+              raw["recording_id"] as? String == selection.recordingID,
+              recordingWireInteger(raw["revision"]) == selection.revision,
+              raw["source_sha256"] as? String == selection.sourceSHA256,
+              raw["input_digest"] as? String == selection.inputDigest,
+              raw["projection_digest"] as? String == selection.projectionDigest,
+              raw["format"] as? String == options.format.rawValue,
+              raw["options_digest"] as? String == (try options.digest),
+              let id = raw["export_id"] as? String, ScarecrowRecordingExportSelection.hex(id),
+              raw["relative_path"] as? String == "exports/\(id)/recording.\(options.format.rawValue)",
+              let count = recordingWireInteger(raw["byte_count"]), (0...128 * 1024 * 1024).contains(count),
+              let hash = raw["sha256"] as? String, ScarecrowRecordingExportSelection.hex(hash),
+              let warnings = raw["warnings"] as? [String], warnings.count <= 64,
+              warnings.allSatisfy({ $0.utf8.count <= 1024 }) else { throw ScarecrowBridgeClientError.invalidFrame }
+        return .init(id: id, selection: selection, options: options, byteCount: count, sha256: hash, warnings: warnings)
+    }
+
+    /// Open only the receipt's contained regular file, then bind size and digest to that descriptor.
+    func verifiedBytes(didReadChunk: @Sendable () throws -> Void = {}) throws -> Data {
+        let session = selection.root.appendingPathComponent(selection.recordingID, isDirectory: true)
+        let directories = [selection.root, session, session.appendingPathComponent("exports", isDirectory: true), fileURL.deletingLastPathComponent()]
+        guard directories.allSatisfy(ScarecrowMacRecordingAudioInventory.directory),
+              ScarecrowMacRecordingAudioInventory.regular(fileURL) else { throw ScarecrowBridgeClientError.invalidFrame }
+        let directoryIdentities = try directories.map { try ScarecrowRecordingArchiveOperations.Identity(path: $0) }
+        let initial = try ScarecrowRecordingArchiveOperations.Identity(path: fileURL)
+        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw ScarecrowBridgeClientError.invalidFrame }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        guard initial.bytes == byteCount,
+              initial == (try ScarecrowRecordingArchiveOperations.Identity(descriptor: fd)) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        var data = Data()
+        while let chunk = try handle.read(upToCount: min(1024 * 1024, byteCount - data.count + 1)), !chunk.isEmpty {
+            try Task.checkCancellation()
+            data.append(chunk)
+            try didReadChunk()
+            guard try zip(directories, directoryIdentities).allSatisfy({
+                try ScarecrowRecordingArchiveOperations.Identity(path: $0.0).sameObject(as: $0.1)
+            }), data.count <= byteCount else { throw ScarecrowBridgeClientError.invalidFrame }
+        }
+        guard data.count == byteCount,
+              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == sha256,
+              initial == (try ScarecrowRecordingArchiveOperations.Identity(descriptor: fd)),
+              initial == (try ScarecrowRecordingArchiveOperations.Identity(path: fileURL)),
+              directories.allSatisfy(ScarecrowMacRecordingAudioInventory.directory) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        return data
     }
 }

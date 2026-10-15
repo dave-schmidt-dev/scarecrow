@@ -19,15 +19,20 @@ from scarecrow.summarizer.backends import GenerationSettings, SummaryJob
 from scarecrow.summarizer.requests import canonical, digest, safe_id
 from scarecrow.summarizer.versions import _read_regular, _write_exclusive
 
+from .recording_autoname import archive_source_guard, title_admission
+from .report_jobs import REPORT_COMMANDS, dispatch_report_command
 from .summary_admission import atomic_json
 
-ARCHIVE_JOB_COMMANDS = frozenset(
-    {
-        "archive_job_admit",
-        "archive_job_start",
-        "archive_job_status",
-        "archive_job_cancel",
-    }
+ARCHIVE_JOB_COMMANDS = (
+    frozenset(
+        {
+            "archive_job_admit",
+            "archive_job_start",
+            "archive_job_status",
+            "archive_job_cancel",
+        }
+    )
+    | REPORT_COMMANDS
 )
 
 
@@ -84,16 +89,16 @@ class ArchiveComponentJobsMixin:
         user_initiated=False,
         timeout=120.0,
         context_size=16384,
+        expected_source_sha256=None,
+        expected_projection_digest=None,
     ):
         """Freeze bounded input, configuration and template without loading a model.
 
         Reports require an explicit user request. Titles are proposals; this
         service never changes catalog metadata or selects a summary version.
         """
-        if kind not in {"report", "title"} or (
-            kind == "report" and user_initiated is not True
-        ):
-            raise ValueError("explicit_report_request_required")
+        requested_guard = expected_source_sha256, expected_projection_digest
+        title_admission(kind, template, user_initiated, requested_guard)
         if not isinstance(system, str) or not 0 < len(system.encode()) <= 16384:
             raise ValueError("archive_system_capacity")
         if type(timeout) not in (int, float) or not 0 < timeout <= 300:
@@ -105,6 +110,7 @@ class ArchiveComponentJobsMixin:
         intent_id = safe_id(intent_id)
         snapshot = self.document_store.snapshot_for_job(recording_id, expected_revision)
         value = snapshot.to_dict()
+        archive_source_guard(value, requested_guard)
         doc = self.document_store.load_document(recording_id)
         if doc.is_read_only or doc.has_conflict:
             raise ValueError("archive_source_unavailable")
@@ -291,11 +297,20 @@ class ArchiveComponentJobsMixin:
                 )
                 self._archive_model_child = child
             self.emit_status("Generating archived " + frozen["kind"])
+            from .recording_autoname import archive_public_request
+
+            if (
+                frozen["kind"] == "report"
+                and frozen["template"].get("report_contract") == 1
+            ):
+                from scarecrow.report_templates.jobs import model_request
+
+                system, prompt = model_request(frozen)
+            else:
+                system, prompt = archive_public_request(frozen)
             text = child.generate(
-                frozen["system"],
-                canonical(
-                    {"snapshot": frozen["snapshot"], "template": frozen["template"]}
-                ).decode(),
+                system,
+                prompt,
                 timeout=frozen["timeout"],
             )
             if (
@@ -349,31 +364,53 @@ class ArchiveComponentJobsMixin:
                 raise ValueError("archive_permit_changed")
             with store.session_lock(address):
                 doc = store.load_document(address)
-                from scarecrow.recording_effective_snapshot import overlay_document
-                from scarecrow.recording_human_drafts import read_draft
+                from scarecrow.recording_effective_snapshot import (
+                    effective_snapshot_for_document,
+                )
 
                 source = frozen["snapshot"]
-                effective, _ = overlay_document(doc, store.validate_address(address))
+                effective = effective_snapshot_for_document(
+                    doc, store.validate_address(address)
+                )
                 if (
                     doc.is_read_only
                     or doc.has_conflict
-                    or doc.revision != source["revision"]
-                    or doc.source_sha256 != source["source_digest"]
-                    or (effective.summary_text or "") != source["summary_text"]
-                    or canonical(read_draft(store.validate_address(address)))
-                    != canonical(source.get("human_draft"))
+                    or effective.canonical_json != canonical(source)
                 ):
                     raise ValueError("archive_publication_guard")
                 directory = self._archive_directory(address, frozen["intent_id"])
                 with store._publish():
+                    report = None
+                    if (
+                        frozen["kind"] == "report"
+                        and frozen["template"].get("report_contract") == 1
+                    ):
+                        from scarecrow.report_templates.jobs import publish_report
+
+                        report = publish_report(
+                            store.validate_address(address), frozen, raw, text
+                        )
+                    title = {}
+                    if (
+                        frozen["kind"] == "title"
+                        and frozen["template"].get("title_contract") == 1
+                    ):
+                        from .recording_autoname import archive_title_result
+
+                        title = archive_title_result(frozen, text)
                     atomic_json(
                         directory / "result.json",
                         {
                             "intent_digest": digest(raw),
                             "kind": frozen["kind"],
                             "source_revision": source["revision"],
+                            **title,
                             "projection_digest": source["projection_digest"],
-                            "text": text,
+                            **(
+                                {"report": report}
+                                if report is not None
+                                else {"text": text}
+                            ),
                         },
                     )
 
@@ -426,6 +463,8 @@ class ArchiveComponentJobsMixin:
 
     def dispatch_archive_job(self, command):
         """Passive admission and nonblocking start/status/cancel bridge operations."""
+        if command.name.value in REPORT_COMMANDS:
+            return dispatch_report_command(self, command)
         try:
             p = dict(command.payload)
             if command.name.value == "archive_job_admit":
@@ -439,7 +478,13 @@ class ArchiveComponentJobsMixin:
                         "system": str,
                         "template": dict,
                     },
-                    {"user_initiated": bool, "timeout": float, "context_size": int},
+                    {
+                        "user_initiated": bool,
+                        "timeout": float,
+                        "context_size": int,
+                        "expected_source_sha256": str,
+                        "expected_projection_digest": str,
+                    },
                 )
                 result = self.admit_archive_job(**p)
             else:

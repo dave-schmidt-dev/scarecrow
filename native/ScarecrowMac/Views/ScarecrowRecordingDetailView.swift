@@ -19,7 +19,8 @@ struct ScarecrowRecordingDetailView: View {
     @State private var editingParticipants = false
     @State private var editing = false
     @State private var showsHistory = false
-    @State private var exportError: String?
+    @State private var showsExport = false
+    @State private var showsReport = false
     @State private var pendingLegacyReprocess: ScarecrowMacRecordingRow?
 
 
@@ -67,7 +68,6 @@ struct ScarecrowRecordingDetailView: View {
             if detail.isLoading { ProgressView("Loading recording…") }
             if detail.isSaving { ProgressView("Saving durable changes…") }
             if let error = detail.errorMessage { notice(error) }
-            if let error = exportError { notice(error) }
             if let document = detail.document {
                 if !document.correctionStateAvailable {
                     notice("Available original text only · correction state unavailable. Original source is unavailable where provenance is absent. Editing and corrected export are disabled.")
@@ -148,6 +148,16 @@ struct ScarecrowRecordingDetailView: View {
         .textSelection(.enabled)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.recording.detail")
+        .sheet(isPresented: $showsExport) {
+            if let model = detail.exportModel, let row = detail.row, let document = detail.document {
+                ScarecrowRecordingExportSheet(model: model, row: row, document: document)
+            }
+        }
+        .sheet(isPresented: $showsReport) {
+            if let model = detail.reportModel, let row = detail.row, let document = detail.document {
+                ScarecrowRecordingReportSheet(model: model, row: row, document: document)
+            }
+        }
         .confirmationDialog(
             "Reprocess this legacy recording?",
             isPresented: Binding(
@@ -341,7 +351,8 @@ struct ScarecrowRecordingDetailView: View {
             Button("Reload") { if let row = detail.row { Task { await detail.select(row) } } }
                 .disabled(detail.isLoading || detail.isSaving)
             Button("Change history") { showsHistory.toggle() }
-            Button("Export text") { export() }.disabled(!detail.canExport)
+            Button("Export…") { showsExport = true }.disabled(!detail.canExport || detail.exportModel == nil)
+            Button("Create Report…") { showsReport = true }.disabled(!detail.canExport || detail.reportModel == nil)
         }.buttonStyle(ScarecrowMacActionButtonStyle())
     }
     private var transcript: some View {
@@ -429,13 +440,6 @@ struct ScarecrowRecordingDetailView: View {
     }
     private func notice(_ text: String) -> some View {
         Text(text).scarecrowFont(.callout).foregroundStyle(Color.scarecrowError).textSelection(.enabled)
-    }
-    private func export() {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "\(detail.row?.canonicalDirectoryName ?? "recording")-corrected.txt"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try detail.exportText(to: url); exportError = nil }
-        catch { exportError = error.localizedDescription }
     }
     /// Used by the banner even when protection is read-only without a conflict.
     static func protectionReason(_ document: ScarecrowRecordingDocument) -> String? {

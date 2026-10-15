@@ -123,6 +123,8 @@ def test_structural_budgets_fail_closed() -> None:
         "components_connections",
         "archive_operations",
         "archive_component_jobs",
+        "report_jobs",
+        "recording_autoname",
         "live_publication",
         "live_speakers",
         "live_summary_handler",

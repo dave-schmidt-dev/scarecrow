@@ -10,6 +10,17 @@ final class ScarecrowRecordingDefaultsTests: XCTestCase {
         return (try XCTUnwrap(UserDefaults(suiteName: suite)), suite)
     }
 
+    func testAutomaticTitlesDefaultOnAndUseOnlyInjectedSuite() throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ScarecrowRecordingDefaults(defaults: defaults)
+        XCTAssertTrue(store.automaticTitles)
+        store.saveAutomaticTitles(false)
+        XCTAssertFalse(ScarecrowRecordingDefaults(defaults: defaults).automaticTitles)
+        store.saveAutomaticTitles(true)
+        XCTAssertTrue(store.automaticTitles)
+    }
+
     func testMicSpeakerPreferenceIsCanonicalMicOnlyAndEmptyClearsIt() throws {
         let (defaults, suite) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }

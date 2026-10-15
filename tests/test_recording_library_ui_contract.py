@@ -39,7 +39,18 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     assert ".onExitCommand { detail.escapeInline() }" in inline
     assert "!draft.hasSent && draft.pending == nil && !draft.inFlight" in editing
     assert "await detail.undo()" in inline
-    assert "detail.exportText(to: url)" in view
+    export_sheet = (MAC / "Views/ScarecrowRecordingExportSheet.swift").read_text()
+    export_model = (
+        MAC / "ViewModels/ScarecrowRecordingExportViewModel.swift"
+    ).read_text()
+    assert "ScarecrowRecordingExportSheet(model: model" in view
+    assert "detail.exportText(to: url)" not in view
+    assert "model.prepare(row: row, document: document)" in export_sheet
+    assert "model.chooseAndSave" in export_sheet
+    assert 'name: "recording_export"' in export_model
+    assert "ScarecrowRecordingExportArtifact.decode" in export_model
+    assert "artifact.verifiedBytes()" not in model
+    assert "document.correctedText.write" not in model
 
     assert '"human_draft": draft' in client
     assert '"expected_revision": expectedRevision' in client

@@ -84,6 +84,11 @@ class CommandName(StrEnum):
     RECORDING_VOICE_READ = "recording_voice_read"
     RECORDING_VOICE_ASSIGN = "recording_voice_assign"
     RECORDING_SNAPSHOT = "recording_snapshot"
+    RECORDING_EXPORT = "recording_export"
+    RECORDING_REPORT_TEMPLATES = "recording_report_templates"
+    RECORDING_REPORT_SUBMIT = "recording_report_submit"
+    RECORDING_REPORT_STATUS = "recording_report_status"
+    RECORDING_REPORT_CANCEL = "recording_report_cancel"
     RECORDING_SUMMARY_SELECT = "recording_summary_select"
     RECORDING_SUMMARY_ADMIT = "recording_summary_admit"
     RECORDING_SUMMARY_LIST = "recording_summary_list"
@@ -138,6 +143,11 @@ ARCHIVE_COMMANDS = frozenset(
         CommandName.RECORDING_VOICE_READ,
         CommandName.RECORDING_VOICE_ASSIGN,
         CommandName.RECORDING_SNAPSHOT,
+        CommandName.RECORDING_EXPORT,
+        CommandName.RECORDING_REPORT_TEMPLATES,
+        CommandName.RECORDING_REPORT_SUBMIT,
+        CommandName.RECORDING_REPORT_STATUS,
+        CommandName.RECORDING_REPORT_CANCEL,
         CommandName.RECORDING_SUMMARY_SELECT,
         CommandName.RECORDING_SUMMARY_ADMIT,
         CommandName.RECORDING_SUMMARY_LIST,

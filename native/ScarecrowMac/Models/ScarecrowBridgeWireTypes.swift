@@ -178,7 +178,10 @@ public enum ScarecrowBridgeFrameParser {
     public static let version = 1
 
     public static let documentCommands: Set<String> = [
-        "recording_document",
+        "recording_document", "recording_export",
+        "recording_report_templates", "recording_report_submit",
+        "recording_report_status", "recording_report_cancel",
+        "archive_job_admit", "archive_job_start", "archive_job_status", "archive_job_cancel",
         "recording_read",
         "recording_edit",
         "recording_undo",

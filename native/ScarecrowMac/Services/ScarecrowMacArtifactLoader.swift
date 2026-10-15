@@ -164,15 +164,37 @@ public enum ScarecrowMacRecordingResolver {
     }
 }
 
+public struct ScarecrowAutonameReceipt: Codable, Equatable, Sendable {
+    public let intentID: String
+    public let revision: Int
+    public let previousTitle: String?
+    public let previousOrigin: String?
+    public let sourceDigest: String
+    public let projectionDigest: String
+    public let sourceFingerprint: String
+}
+
 public struct ScarecrowMacRecordingMetadata: Codable, Equatable, Sendable {
     public var displayTitle: String?
     public var details: String?
-
+    public var revision: Int
+    public var titleOrigin: String?
+    public var titleReceipt: ScarecrowAutonameReceipt?
+    enum CodingKeys: String, CodingKey { case displayTitle, details, revision, titleOrigin, titleReceipt }
     public init(displayTitle: String? = nil, details: String? = nil) {
-        self.displayTitle = Self.normalized(displayTitle)
-        self.details = Self.normalized(details)
+        self.displayTitle = Self.normalized(displayTitle); self.details = Self.normalized(details)
+        revision = 0; titleOrigin = self.displayTitle == nil ? nil : "manual"
     }
-
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(displayTitle: try values.decodeIfPresent(String.self, forKey: .displayTitle),
+                  details: try values.decodeIfPresent(String.self, forKey: .details))
+        revision = try values.decodeIfPresent(Int.self, forKey: .revision) ?? 0
+        let origin = try values.decodeIfPresent(String.self, forKey: .titleOrigin)
+        titleOrigin = origin.map { ["manual", "generated"].contains($0) } == true ? origin : (displayTitle == nil ? nil : "manual")
+        titleReceipt = try values.decodeIfPresent(ScarecrowAutonameReceipt.self, forKey: .titleReceipt)
+        guard revision >= 0 else { throw CocoaError(.fileReadCorruptFile) }
+    }
     private static func normalized(_ value: String?) -> String? {
         guard let value else { return nil }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -180,59 +202,188 @@ public struct ScarecrowMacRecordingMetadata: Codable, Equatable, Sendable {
     }
 }
 
-/// Mutable user metadata keyed by immutable recording session identity.
-/// This root sidecar is deliberately outside canonical recording directories.
+/// One library-root file lock serializes every manual, generated and Undo metadata write.
 public struct ScarecrowMacRecordingMetadataStore: Sendable {
     public static let sidecarName = ".recording-library-metadata.json"
     public let recordingsDirectory: URL
-
-    public init(recordingsDirectory: URL) { self.recordingsDirectory = recordingsDirectory }
-
+    public struct TitleGuard: Equatable, Sendable {
+        public let rootIdentity: String
+        public let sourceFingerprint: String
+        public let sourceDigest: String
+        public let entry: ScarecrowMacRecordingMetadata?
+    }
+    public init(recordingsDirectory: URL) { self.recordingsDirectory = recordingsDirectory.standardizedFileURL }
+    private func identity() throws -> String {
+        var value = stat()
+        guard lstat(recordingsDirectory.path, &value) == 0, value.st_mode & S_IFMT == S_IFDIR else { throw CocoaError(.fileReadInvalidFileName) }
+        return "\(recordingsDirectory.path)|\(value.st_dev)|\(value.st_ino)"
+    }
     public func load() throws -> [String: ScarecrowMacRecordingMetadata] {
         let url = recordingsDirectory.appendingPathComponent(Self.sidecarName)
-        guard Self.isRegularFile(url) else { return [:] }
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard data.count <= 4 * 1_024 * 1_024 else {
-            throw ScarecrowCloudError.invalidRecord("recording metadata sidecar is too large")
+        var info = stat()
+        if lstat(url.path, &info) != 0 {
+            if errno == ENOENT { return [:] }
+            throw CocoaError(.fileReadUnknown)
         }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size <= 4 * 1_024 * 1_024 else { throw CocoaError(.fileReadCorruptFile) }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: 4 * 1_024 * 1_024 + 1) ?? Data()
+        guard data.count <= 4 * 1_024 * 1_024 else { throw CocoaError(.fileReadCorruptFile) }
         return try JSONDecoder().decode([String: ScarecrowMacRecordingMetadata].self, from: data)
     }
-
-    public func update(sessionID: String, displayTitle: String?, details: String?) throws {
-        guard ScarecrowMacSessionIDValidator.isValidSessionID(sessionID) else {
-            throw ScarecrowMacError.invalidSessionID
-        }
+    private func withLock<T>(_ operation: (Int32) throws -> T) throws -> T {
         try FileManager.default.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
-        var records = try load()
-        let metadata = ScarecrowMacRecordingMetadata(displayTitle: displayTitle, details: details)
-        if metadata.displayTitle == nil && metadata.details == nil {
-            records.removeValue(forKey: sessionID)
-        } else {
-            records[sessionID] = metadata
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(records)
-        let target = recordingsDirectory.appendingPathComponent(Self.sidecarName)
-        let temporary = recordingsDirectory.appendingPathComponent(".recording-metadata-\(UUID().uuidString).tmp")
-        try data.write(to: temporary, options: .withoutOverwriting)
-        let descriptor = open(temporary.path, O_RDONLY)
-        guard descriptor >= 0 else { throw ScarecrowMacError.stagingFailed("could not open recording metadata") }
-        defer { close(descriptor) }
-        guard fsync(descriptor) == 0 else { throw ScarecrowMacError.stagingFailed("could not sync recording metadata") }
-        if FileManager.default.fileExists(atPath: target.path) {
-            _ = try FileManager.default.replaceItemAt(target, withItemAt: temporary)
-        } else {
-            try FileManager.default.moveItem(at: temporary, to: target)
-        }
-        let directoryDescriptor = open(recordingsDirectory.path, O_RDONLY)
-        guard directoryDescriptor >= 0 else { throw ScarecrowMacError.stagingFailed("could not open recordings directory") }
-        defer { close(directoryDescriptor) }
-        guard fsync(directoryDescriptor) == 0 else { throw ScarecrowMacError.stagingFailed("could not sync recordings directory") }
-    }
-
-    private static func isRegularFile(_ url: URL) -> Bool {
+        let expected = try identity()
+        let directory = open(recordingsDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard directory >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        defer { close(directory) }
+        var rootInfo = stat()
+        guard fstat(directory, &rootInfo) == 0,
+              "\(recordingsDirectory.path)|\(rootInfo.st_dev)|\(rootInfo.st_ino)" == expected else { throw CocoaError(.fileWriteInvalidFileName) }
+        let lock = openat(directory, ".recording-library-metadata.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        guard lock >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        defer { close(lock) }
         var info = stat()
-        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+        guard fstat(lock, &info) == 0, info.st_mode & S_IFMT == S_IFREG, flock(lock, LOCK_EX) == 0 else { throw CocoaError(.fileWriteNoPermission) }
+        defer { flock(lock, LOCK_UN) }
+        guard try identity() == expected else { throw CocoaError(.fileWriteInvalidFileName) }
+        return try operation(directory)
+    }
+    private func write(_ records: [String: ScarecrowMacRecordingMetadata], directory: Int32, cancellable: Bool = false) throws {
+        var descriptorInfo = stat(); var pathInfo = stat()
+        guard fstat(directory, &descriptorInfo) == 0, lstat(recordingsDirectory.path, &pathInfo) == 0,
+              descriptorInfo.st_dev == pathInfo.st_dev, descriptorInfo.st_ino == pathInfo.st_ino else { throw CocoaError(.fileWriteInvalidFileName) }
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(records)
+        guard data.count <= 4 * 1_024 * 1_024 else { throw CocoaError(.fileWriteOutOfSpace) }
+        let temporary = ".recording-metadata-\(UUID().uuidString).tmp"
+        let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        defer { close(fd); unlinkat(directory, temporary, 0) }
+        try data.withUnsafeBytes { bytes in
+            var position = 0
+            while position < bytes.count {
+                let count = Darwin.write(fd, bytes.baseAddress!.advanced(by: position), bytes.count - position)
+                guard count > 0 else { throw CocoaError(.fileWriteUnknown) }; position += count
+            }
+        }
+        guard fsync(fd) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        if cancellable { try Task.checkCancellation() }
+        guard renameat(directory, temporary, directory, Self.sidecarName) == 0,
+              fsync(directory) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    }
+    private func address(_ sessionID: String) throws -> URL {
+        guard ScarecrowMacSessionIDValidator.isValidSessionID(sessionID) else { throw ScarecrowMacError.invalidSessionID }
+        let url = recordingsDirectory.appendingPathComponent(sessionID)
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { throw CocoaError(.fileReadInvalidFileName) }
+        return url
+    }
+    private func digest(_ url: URL, required: Bool = false) throws -> String {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        if fd < 0, errno == ENOENT, !required { return "absent" }
+        guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= 128 * 1024 * 1024 else { throw CocoaError(.fileReadCorruptFile) }
+        var hash = SHA256(); var count = 0
+        while let data = try handle.read(upToCount: min(256 * 1024, 128 * 1024 * 1024 - count + 1)), !data.isEmpty {
+            count += data.count
+            guard count <= 128 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
+            hash.update(data: data)
+        }
+        var after = stat(); var pathInfo = stat()
+        guard fstat(fd, &after) == 0, lstat(url.path, &pathInfo) == 0,
+              info.st_dev == after.st_dev, info.st_ino == after.st_ino,
+              info.st_size == after.st_size, Int64(count) == info.st_size,
+              info.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+              info.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec,
+              pathInfo.st_dev == info.st_dev, pathInfo.st_ino == info.st_ino else { throw CocoaError(.fileReadCorruptFile) }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+    private func source(_ sessionID: String) throws -> (String, String) {
+        let session = try address(sessionID)
+        let transcript = try digest(session.appendingPathComponent("transcript.jsonl"), required: true)
+        let parts = try ["recording_document.json", "recording_human_draft.json", "summary.md", "speaker_ops.jsonl"].map { try digest(session.appendingPathComponent($0)) }
+        return (transcript, ([transcript] + parts).joined(separator: ":"))
+    }
+    public func captureTitleGuard(sessionID: String) throws -> TitleGuard {
+        try withLock { _ in
+            let current = try source(sessionID)
+            return .init(rootIdentity: try identity(), sourceFingerprint: current.1, sourceDigest: current.0, entry: try load()[sessionID])
+        }
+    }
+    public func update(sessionID: String, displayTitle: String?, details: String?, manualTitle: Bool = true, preserveDetails: Bool = false) throws {
+        guard ScarecrowMacSessionIDValidator.isValidSessionID(sessionID) else { throw ScarecrowMacError.invalidSessionID }
+        try withLock { directory in
+            var records = try load()
+            var entry = records[sessionID] ?? .init()
+            if manualTitle { entry.displayTitle = ScarecrowMacRecordingMetadata(displayTitle: displayTitle).displayTitle; entry.titleOrigin = "manual" }
+            if !preserveDetails { entry.details = ScarecrowMacRecordingMetadata(details: details).details }
+            entry.revision += 1; records[sessionID] = entry
+            try write(records, directory: directory)
+        }
+    }
+    @discardableResult
+    public func applyGenerated(sessionID: String, title: String, intentID: String, projectionDigest: String, guard expected: TitleGuard) throws -> ScarecrowAutonameReceipt {
+        try withLock { directory in
+            var records = try load()
+            let current = try source(sessionID)
+            guard try identity() == expected.rootIdentity, current.0 == expected.sourceDigest,
+                  current.1 == expected.sourceFingerprint, records[sessionID] == expected.entry,
+                  records[sessionID]?.titleOrigin != "manual", UUID(uuidString: intentID) != nil,
+                  title.count <= 160, title.unicodeScalars.allSatisfy({ ![.control, .format, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) }) else { throw CocoaError(.fileWriteFileExists) }
+            try Task.checkCancellation()
+            var entry = records[sessionID] ?? .init()
+            let receipt = ScarecrowAutonameReceipt(intentID: intentID, revision: entry.revision + 1,
+                previousTitle: entry.displayTitle, previousOrigin: entry.titleOrigin, sourceDigest: expected.sourceDigest,
+                projectionDigest: projectionDigest, sourceFingerprint: expected.sourceFingerprint)
+            entry.displayTitle = title; entry.titleOrigin = "generated"; entry.revision += 1; entry.titleReceipt = receipt
+            records[sessionID] = entry; try write(records, directory: directory, cancellable: true)
+            return receipt
+        }
+    }
+    public func undoGenerated(sessionID: String, intentID: String) throws {
+        try withLock { directory in
+            var records = try load()
+            guard var entry = records[sessionID], let receipt = entry.titleReceipt,
+                  receipt.intentID == intentID, entry.titleOrigin == "generated", entry.revision == receipt.revision else { throw CocoaError(.fileWriteFileExists) }
+            entry.displayTitle = receipt.previousTitle; entry.titleOrigin = receipt.previousOrigin
+            entry.revision += 1; entry.titleReceipt = nil; records[sessionID] = entry
+            try write(records, directory: directory)
+        }
+    }
+    public func titleProposal(sessionID: String, intentID: String, path: String, intentDigest: String,
+                              sourceDigest: String, projectionDigest: String, revision: Int, date: String) throws -> String {
+        guard UUID(uuidString: intentID) != nil else { throw CocoaError(.fileReadInvalidFileName) }
+        let session = try address(sessionID)
+        let namespace = session.appendingPathComponent("archive_jobs")
+        let directory = namespace.appendingPathComponent(intentID)
+        for url in [namespace, directory] {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { throw CocoaError(.fileReadInvalidFileName) }
+        }
+        let expected = directory.appendingPathComponent("result.json")
+        guard URL(fileURLWithPath: path).standardizedFileURL == expected.standardizedFileURL else { throw CocoaError(.fileReadInvalidFileName) }
+        let fd = open(expected.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true); defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= 4096,
+              let data = try handle.read(upToCount: 4097), data.count <= 4096,
+              let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              result["kind"] as? String == "title", result["intent_digest"] as? String == intentDigest,
+              result["source_digest"] as? String == sourceDigest, result["projection_digest"] as? String == projectionDigest,
+              recordingWireInteger(result["source_revision"]) == revision,
+              let proposal = result["title"] as? [String: Any], recordingWireInteger(proposal["schema_version"]) == 1,
+              proposal["date"] as? String == date, let title = proposal["title"] as? String,
+              (3...5).contains(title.split(whereSeparator: \.isWhitespace).count), title.count <= 120,
+              title.unicodeScalars.allSatisfy({ ![.control, .format, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) }),
+              let display = proposal["display_title"] as? String, display == title + " · " + date else { throw CocoaError(.fileReadCorruptFile) }
+        return display
     }
 }
