@@ -117,6 +117,95 @@ final class ScarecrowAudioControlsPresentationTests: XCTestCase {
         XCTAssertEqual(high.accessibilityValue() as? String, "Selected; updating")
     }
 
+    func testRoutingV1StatesAndExactIdentitiesStayRuntimeDerived() throws {
+        let model = CaptureFakeBridge.model(CaptureFakeBridge())
+        model.capabilities.insert("capture_routing_details_v1")
+        for state in ["pending", "active", "failed", "unsupported"] {
+            model.captureSnapshot = try routingSnapshot(state)
+            XCTAssertEqual(model.desiredRoutingMode, .include)
+            XCTAssertEqual(model.selectedCaptureApps(mode: .include), ["test.synthetic.music", "test.absent"])
+            XCTAssertFalse(try XCTUnwrap(model.captureApps.first).isSelectable)
+            XCTAssertNil(model.captureApps.first?.bundleID)
+            XCTAssertFalse(try XCTUnwrap(model.captureApps.first { $0.bundleID == "com.zerodelta.scarecrow.mac" }).isSelectable)
+            XCTAssertEqual(model.captureSnapshot?.routing?.applied != nil, state == "active")
+            XCTAssertEqual(model.captureRoutingLabel.contains("active"), state == "active")
+            if state == "pending" { XCTAssertEqual(model.captureRoutingLabel, "Updating app selection…") }
+            if state == "failed" { XCTAssertTrue(model.captureRoutingLabel.contains("failed")) }
+        }
+        model.captureSnapshot = try routingSnapshot("active")
+        model.captureRefreshRequired = true
+        XCTAssertTrue(model.captureRoutingLabel.contains("unknown"))
+    }
+
+    func testRoutingV1RejectsMissingStaleOrContradictoryEvidence() throws {
+        for field in ["preferences_revision", "inventory_revision", "inventory_generation", "capture_generation"] {
+            XCTAssertThrowsError(try routingSnapshot("active") { payload in
+                var routing = payload["routing"] as! [String: Any]
+                var receipt = routing["receipt"] as! [String: Any]
+                receipt[field] = 999; routing["receipt"] = receipt; payload["routing"] = routing
+            })
+        }
+        for key in ["receipt", "applied", "timing"] {
+            XCTAssertThrowsError(try routingSnapshot("active") { payload in
+                var routing = payload["routing"] as! [String: Any]
+                routing[key] = NSNull(); payload["routing"] = routing
+            })
+        }
+        XCTAssertThrowsError(try routingSnapshot("active") { $0["routing_details_version"] = true })
+        XCTAssertThrowsError(try routingSnapshot("active") { $0["routing_details_version"] = 2 })
+        XCTAssertThrowsError(try routingSnapshot("active") { payload in
+            var routing = payload["routing"] as! [String: Any]
+            routing["state"] = "pending"; payload["routing"] = routing
+        })
+        XCTAssertThrowsError(try routingSnapshot("active") { $0.removeValue(forKey: "routing_details_version") })
+    }
+
+    func testRoutingPickerRetainsChoicesInCompactOffscreenRender() throws {
+        let model = CaptureFakeBridge.model(CaptureFakeBridge())
+        model.capabilities.insert("capture_routing_details_v1")
+        model.captureSnapshot = try routingSnapshot("pending")
+        for width in [280, 380] {
+            let host = NSHostingView(rootView: ScarecrowCaptureAudioPopover(model: model))
+            host.frame = NSRect(x: 0, y: 0, width: width, height: 480)
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            XCTAssertEqual(bitmap.size.width, CGFloat(width))
+            XCTAssertGreaterThanOrEqual(bitmap.pixelsWide, width)
+            for button in descendants(host).compactMap({ $0 as? ScarecrowCaptureAction.Button }) {
+                let rect = host.convert(button.bounds, from: button)
+                XCTAssertGreaterThanOrEqual(rect.minX, -1)
+                XCTAssertLessThanOrEqual(rect.maxX, CGFloat(width) + 1)
+            }
+            XCTAssertEqual(model.selectedCaptureApps(mode: .include), ["test.synthetic.music", "test.absent"])
+            XCTAssertEqual(model.captureRoutingLabel, "Updating app selection…")
+        }
+    }
+
+    private func routingSnapshot(_ state: String, mutate: (inout [String: Any]) -> Void = { _ in }) throws -> ScarecrowCaptureSnapshot {
+        let selection: [String: Any] = ["routing_mode": "include", "include_bundle_ids": ["test.synthetic.music", "test.absent"], "exclude_bundle_ids": []]
+        var routing: [String: Any] = ["desired": selection, "state": state, "applied": NSNull(), "timing": ["availability": "unavailable"]]
+        if state == "active" {
+            routing["applied"] = selection
+            routing["receipt"] = ["candidate_id": String(repeating: "a", count: 40), "tap_id": 31, "tap_uuid": "synthetic", "aggregate_id": 71,
+                "preferences_revision": 7, "inventory_revision": 3, "inventory_generation": 4, "capture_generation": 41,
+                "restoration_verified": true, "evidence_kind": "catap-readback", "operation_id": "synthetic-op", "operation_generation": 1]
+            routing["timing"] = ["availability": "available", "evidence_kind": "archive_write_ack", "capture_generation": 41,
+                "routing_revision": "7", "clock_epoch_id": "synthetic-epoch", "sample_rate": 48000,
+                "sample_count": 48000, "archive_sample_start": 0, "monotonic_start_ns": 1, "monotonic_end_ns": 1000000001]
+        }
+        var payload: [String: Any] = ["routing_details_version": 1, "preferences": selection.merging(["schema_version": 1, "revision": 7]) { _, new in new },
+            "recording": true, "capture_generation": 41, "routing": routing,
+            "inventory": ["availability": "available", "revision": 3, "generation": 4, "apps": [
+                ["bundle_id": NSNull(), "selectable": false, "pids": [19]],
+                ["bundle_id": "com.zerodelta.scarecrow.mac", "selectable": true],
+                ["bundle_id": "test.synthetic.music", "selectable": true, "output_active": NSNull()]]]]
+        mutate(&payload)
+        let frame: [String: Any] = ["protocol": "scarecrow.native.bridge", "version": 1, "type": "response", "command": "capture_snapshot", "request_id": "synthetic-v1", "ok": true, "payload": payload]
+        let event = try ScarecrowBridgeFrameParser.parse(JSONSerialization.data(withJSONObject: frame))
+        return try XCTUnwrap(event?.captureSnapshot)
+    }
+
     private func descendants(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap(descendants)
     }

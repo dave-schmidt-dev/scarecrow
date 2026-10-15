@@ -407,3 +407,371 @@ def test_placeholder_unexpected_writer_error_is_never_left_queued(capture, monke
     assert error.outcome.file_closed
     assert capture.disk_write_failed
     assert capture.placeholder_events[0]["state"] == "write_failed"
+
+
+@pytest.fixture
+def staged_capture(tmp_path):
+    """Synthetic owner admission with an actual writer, never native binding proof."""
+    from scarecrow.source_sample_clock import ClockContext
+
+    capture = SystemAudioCapture(tmp_path / "audio_sys.wav", sample_rate=16000)
+    context = ClockContext(
+        "synthetic-recording",
+        1,
+        "sys",
+        "1",
+        "audio_sys",
+        "epoch-1",
+        16000,
+        ("ch0",),
+        "0" * 64,
+        "0",
+        None,
+        "synthetic-resource",
+    )
+    from types import SimpleNamespace
+
+    from scarecrow.session.archive_spans import ArchiveRegistry
+
+    session = SimpleNamespace(session_dir=tmp_path, _mutation_lock=threading.RLock())
+    capture.bind_source_clock(context, ArchiveRegistry(session, context.recording_id))
+    boundary = SystemRoutingBoundary()
+    boundary.bind(capture, generation=1, segment=1)
+    capture.start()
+    current = [True]
+    receipts = []
+    completed = threading.Event()
+
+    def acknowledged(envelope):
+        receipts.append(envelope)
+        completed.set()
+
+    yield capture, boundary, current, receipts, completed, acknowledged
+    if getattr(capture, "_fixture_expected_terminal", None) is None:
+        capture.stop()
+    else:
+        with pytest.raises(SystemAudioTerminalError):
+            capture.stop()
+
+
+def test_first_provisional_chunk_waits_for_its_writer_ack_and_retains_reference(
+    staged_capture,
+    monkeypatch,
+):
+    capture, boundary, current, receipts, completed, acknowledged = staged_capture
+    entered, release = threading.Event(), threading.Event()
+    write = capture._sound_file.write
+
+    def blocked(data):
+        entered.set()
+        assert release.wait(1)
+        write(data)
+
+    # Pre-bind raw PCM is replaced with exact-count archive-only silence.
+    import time
+
+    capture.ingest_frames(np.full(160, 0.9, np.float32))
+    assert (
+        capture.routing_writer_barrier(
+            current=lambda: True, deadline=time.monotonic() + 2
+        )
+        == 160
+    )
+    assert capture.drain_buffer() is None
+    monkeypatch.setattr(capture._sound_file, "write", blocked)
+    assert boundary.admit_intake(
+        capture._clock, current=lambda: current[0], acknowledged=acknowledged
+    )
+    assert not boundary.known
+    try:
+        capture.ingest_frames(np.full(160, 0.25, np.float32))
+        assert entered.wait(1)
+        assert boundary.reference_ready and not boundary.known
+        assert not boundary.close_requested and not receipts
+        assert capture.drain_buffer() is None
+    finally:
+        release.set()
+    assert completed.wait(1)
+    assert boundary.known and not boundary.close_requested
+    assert capture.source_clock_ledger.minted(receipts[0])
+    drained = capture.drain_buffer_with_spans()
+    assert drained is not None
+    assert drained.span_map.spans == (receipts[0],)
+    capture.stop()
+    samples, _ = sf.read(capture._output_path, dtype="int16")
+    assert len(samples) == 320 and not np.any(samples[:160])
+    assert np.all(samples[160:] == 8192)
+
+
+@pytest.mark.parametrize("failure", ["context", "epoch", "write"])
+def test_staged_completion_revoked_before_writer_ack_never_releases_stt(
+    staged_capture,
+    monkeypatch,
+    failure,
+):
+    capture, boundary, current, receipts, completed, acknowledged = staged_capture
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    write = capture._sound_file.write
+
+    def blocked(data):
+        entered.set()
+        assert release.wait(1)
+        if failure == "write":
+            raise OSError("synthetic disk failure")
+        write(data)
+
+    monkeypatch.setattr(capture._sound_file, "write", blocked)
+    original = capture._write_item
+
+    def finished_item(item):
+        try:
+            original(item)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(capture, "_write_item", finished_item)
+    assert boundary.admit_intake(
+        capture._clock, current=lambda: current[0], acknowledged=acknowledged
+    )
+    try:
+        capture.ingest_frames(np.full(160, 0.25, np.float32))
+        assert entered.wait(1)
+        if failure == "context":
+            current[0] = False
+            boundary.revoke_intake()
+        elif failure == "epoch":
+            boundary.quiesce("synthetic policy transition")
+    finally:
+        release.set()
+    assert finished.wait(1)
+    assert not receipts and not completed.is_set()
+    assert not boundary.known and boundary.close_requested
+    assert capture.drain_buffer() is None
+    if failure == "write":
+        failed_stop(capture)
+
+
+def test_selected_aec_reference_is_kept_during_ack_staging(staged_capture):
+    capture, boundary, current, _receipts, _completed, _acknowledged = staged_capture
+    assert boundary.admit_intake(capture._clock, current=lambda: current[0])
+    holder = FarFrameSinkHolder(required=True)
+    holder.target = capture.ingest_frames
+    holder.boundary = boundary
+    mic, far, muted, epoch = callback(aec(holder))
+    assert np.all(mic == 0.25) and np.all(far == 0.75) and not muted
+    assert epoch == boundary.epoch
+    boundary.quiesce("synthetic route change")
+    mic, far, _muted, _epoch = callback(aec(holder))
+    assert np.all(mic == 0.25) and not np.any(far)
+
+
+def test_epoch_barrier_after_stop_cannot_mutate_registry(staged_capture):
+    import time
+
+    capture, boundary, _current, _receipts, _completed, _acknowledged = staged_capture
+    context = capture._clock_context
+    capture.stop()
+    before = capture._archive_registry.assets["audio_sys"]["contexts"].copy()
+    with pytest.raises((TimeoutError, RuntimeError)):
+        capture.routing_writer_barrier(
+            current=lambda: True,
+            deadline=time.monotonic() + 0.02,
+            context=replace(context, clock_epoch_id="late-epoch"),
+        )
+    assert capture._clock_context is context
+    assert capture._archive_registry.assets["audio_sys"]["contexts"] == before
+    assert not boundary.reference_ready
+
+
+def test_epoch_publication_that_loses_owner_admission_is_permanently_incomplete(
+    staged_capture,
+    monkeypatch,
+):
+    import time
+
+    capture, boundary, current, _receipts, _completed, _acknowledged = staged_capture
+    registry, context = capture._archive_registry, capture._clock_context
+    publish = registry._publish
+
+    def becomes_stale():
+        publish()
+        current[0] = False
+
+    monkeypatch.setattr(registry, "_publish", becomes_stale)
+    with pytest.raises(ValueError, match="became stale"):
+        capture.routing_writer_barrier(
+            current=lambda: current[0],
+            deadline=time.monotonic() + 2,
+            context=replace(context, clock_epoch_id="stale-epoch"),
+        )
+    assert capture._clock_context is context
+    assert registry.assets["audio_sys"]["terminal_status"] == "incomplete"
+    assert not boundary.reference_ready
+    failed_stop(capture)
+
+
+def test_pending_writer_ack_precedes_same_asset_context_commit(
+    staged_capture,
+    monkeypatch,
+):
+    import time
+
+    capture, boundary, current, _receipts, _completed, _acknowledged = staged_capture
+    context = capture._clock_context
+    entered, release, switched = threading.Event(), threading.Event(), threading.Event()
+    write = capture._sound_file.write
+    results = []
+
+    def blocked(data):
+        entered.set()
+        assert release.wait(1)
+        write(data)
+
+    monkeypatch.setattr(capture._sound_file, "write", blocked)
+    assert boundary.admit_intake(capture._clock, current=lambda: current[0])
+    capture.ingest_frames(np.full(171, 0.25, np.float32))
+    assert entered.wait(1)
+    boundary.quiesce("policy edit")
+
+    def switch():
+        try:
+            results.append(
+                capture.routing_writer_barrier(
+                    current=lambda: True,
+                    deadline=time.monotonic() + 2,
+                    context=replace(
+                        context, clock_epoch_id="next-epoch", routing_revision="1"
+                    ),
+                )
+            )
+        finally:
+            switched.set()
+
+    worker = threading.Thread(target=switch)
+    worker.start()
+    try:
+        assert not switched.wait(0.02)
+        assert capture._clock_context is context
+        assert len(capture._archive_registry.assets["audio_sys"]["contexts"]) == 1
+    finally:
+        release.set()
+        worker.join(2)
+    assert not worker.is_alive() and results == [171]
+    assert capture._clock_context.clock_epoch_id == "next-epoch"
+    assert capture.drain_buffer() is None  # superseded chunk cannot leak into STT
+
+
+@pytest.mark.parametrize("failure", ["prepare", "queue", "capacity"])
+def test_fenced_reservation_errors_are_contained_and_recovery_coalesces(
+    staged_capture,
+    monkeypatch,
+    failure,
+):
+    capture, boundary, _current, _receipts, _completed, _acknowledged = staged_capture
+    original_queue = capture._write_queue
+    if failure == "prepare":
+
+        def failed(*args, **kwargs):
+            raise RuntimeError("synthetic prepare failure")
+
+        monkeypatch.setattr(capture._clock, "prepare", failed)
+    elif failure == "queue":
+        full = queue.Queue(maxsize=1)
+        full.put(None)
+        capture._write_queue = full
+    else:
+        capture._placeholder_events = [{"state": "queue_failed"}] * 600
+    try:
+        for _ in range(3):
+            capture.ingest_frames(np.full(16, 0.9, np.float32))
+        assert capture.frames_dropped == 3
+        assert not boundary.known and boundary.close_requested
+        assert boundary.take_recovery_request()
+        capture.ingest_frames(np.full(16, 0.9, np.float32))
+        assert not boundary.take_recovery_request()
+        assert capture.source_clock_ack is None and capture.drain_buffer() is None
+        if failure == "queue":
+            assert all(e["state"] == "queue_failed" for e in capture.placeholder_events)
+            assert all(e["start_sample"] is None for e in capture.placeholder_events)
+    finally:
+        capture._write_queue = original_queue
+        if failure == "capacity":
+            capture._placeholder_events.clear()
+    failed_stop(capture)
+
+
+def test_reference_reads_are_pure_and_staged_timeout_requests_once(staged_capture):
+    import time
+
+    capture, boundary, _current, _receipts, _completed, _acknowledged = staged_capture
+    calls = []
+    assert boundary.admit_intake(
+        capture._clock, current=lambda: calls.append(True) or True
+    )
+    ticket = capture._clock.prepare(160, audible=True)
+    boundary._delivery.active = True
+    assert boundary.stage_ticket(ticket, boundary.epoch)
+    boundary._delivery.active = False
+    boundary._intake_pending[id(ticket)] = (ticket, time.monotonic() - 3)
+    assert not boundary.reference_ready
+    with boundary.processing(boundary.epoch) as allowed:
+        assert not allowed
+    assert not boundary.close_requested and calls == [True]
+    capture.ingest_frames(np.full(16, 0.9, np.float32))
+    assert boundary.close_requested and boundary.take_recovery_request()
+    capture.ingest_frames(np.full(16, 0.9, np.float32))
+    assert not boundary.take_recovery_request() and calls == [True]
+    ticket.clock.discard(ticket)
+
+
+def test_placeholder_merge_uses_actual_adjacency_and_preserves_policy_edges(
+    staged_capture,
+):
+    import time
+
+    capture, boundary, _current, _receipts, _completed, _acknowledged = staged_capture
+    for epoch in (0, 0, 1, 0):
+        assert capture.ingest_fenced_frames(16, epoch)
+    capture.routing_writer_barrier(current=lambda: True, deadline=time.monotonic() + 2)
+    events = capture.placeholder_events
+    assert [
+        (e["start_sample"], e["sample_count"], e["policy_epoch"]) for e in events
+    ] == [(0, 32, 0), (32, 16, 1), (48, 16, 0)]
+    assert all(e["state"] == "written" for e in events)
+    boundary.flush_events()
+    assert capture.drain_buffer() is None
+
+
+def test_staging_capacity_failure_is_fenced_and_requests_one_recovery(staged_capture):
+    import time
+
+    capture, boundary, _current, _receipts, _completed, _acknowledged = staged_capture
+    assert boundary.admit_intake(capture._clock, current=lambda: True)
+    ticket = capture._clock.prepare(160, audible=True)
+    boundary._intake_pending = {i: (ticket, time.monotonic()) for i in range(600)}
+    boundary._delivery.active = True
+    try:
+        assert not boundary.stage_ticket(ticket, boundary.epoch)
+        assert boundary.take_recovery_request()
+        assert not boundary.stage_ticket(ticket, boundary.epoch)
+        assert not boundary.take_recovery_request()
+        assert boundary.close_requested and not boundary.known
+    finally:
+        boundary._delivery.active = False
+        boundary._intake_pending.clear()
+        ticket.clock.discard(ticket)
+
+
+def test_legacy_paused_queue_overflow_never_releases_raw_stt(capture):
+    original = capture._write_queue
+    full = queue.Queue(maxsize=1)
+    full.put(None)
+    capture._write_queue = full
+    try:
+        capture.pause()
+        capture.ingest_frames(np.full(16, 0.9, np.float32))
+        assert capture.drain_buffer() is None
+        assert capture.frames_dropped == 1
+    finally:
+        capture._write_queue = original
+    failed_stop(capture)

@@ -75,7 +75,9 @@ def test_writer_thread_flushes_on_stop(output_path: Path, mock_sd, mock_sf) -> N
     assert mock_file.write.call_count == 5
 
 
-def test_writer_thread_handles_disk_error(output_path: Path, mock_sd, mock_sf) -> None:
+def test_writer_thread_handles_disk_error(
+    output_path: Path, mock_sd, mock_sf, caplog
+) -> None:
     """Writer thread must set _disk_write_failed on OSError."""
     _, mock_file = mock_sf
     mock_file.write.side_effect = OSError("disk full")
@@ -84,10 +86,14 @@ def test_writer_thread_handles_disk_error(output_path: Path, mock_sd, mock_sf) -
 
     indata = np.ones((1024, 1), dtype="int16") * 500
     recorder._callback(indata, 1024, None, None)
+    recorder._callback(indata, 1024, None, None)
 
     recorder.stop()
 
     assert recorder.disk_write_failed is True
+    assert mock_file.write.call_count == 2
+    assert sum(r.message == "Audio file write failed" for r in caplog.records) == 1
+    assert "disk may be full" in recorder._last_warning
 
 
 def test_writer_thread_handles_assertion_error(

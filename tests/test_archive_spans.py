@@ -298,7 +298,14 @@ def test_audio_fsync_failure_never_publishes_terminal_complete(tmp_path, monkeyp
         raise OSError("synthetic sync failure")
 
     monkeypatch.setattr(recorder_writer, "fsync_audio", fail)
+    from unittest.mock import Mock
+
+    terminal = Mock(wraps=registry.terminal)
+    monkeypatch.setattr(registry, "terminal", terminal)
     RecorderWriterMixin._writer_loop(rec)
+    rec.stop()
+    assert terminal.call_count == 1
+    assert rec._archive_terminal_published
     assert not rec.is_durably_closed
     assert rec._incomplete_marker_path.exists()
     with pytest.raises(ArchiveUnavailableError):
@@ -482,3 +489,16 @@ def test_legacy_derivative_failure_cleans_partial_and_preserves_source(
     assert compress_legacy_audio(tmp_path, source, lambda message: None) is None
     assert source.read_bytes() == original and len(partials) == 1
     assert not partials[0].exists()
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_first_terminal_proof_cannot_be_replaced(tmp_path, complete):
+    session = Session(base_dir=tmp_path)
+    registry = session.begin_archive_spans("recording")
+    ctx = context()
+    registry.register(ctx)
+    registry.terminal(ctx, 4, complete)
+    registry.terminal(ctx, 9, not complete)
+    asset = registry.assets[ctx.audio_asset_id]
+    assert asset["written_frames"] == 4
+    assert asset["terminal_status"] == ("complete" if complete else "incomplete")

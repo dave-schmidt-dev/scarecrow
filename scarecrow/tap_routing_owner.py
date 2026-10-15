@@ -31,17 +31,24 @@ class OwnerTapRouting:
         self._diagnostic = {"state": "unavailable"}
         self._verified_context = None
         # Owner-held activation evidence: this owner's own CATap readback receipt
-        # and its system-source clock ledger. Neither exists in production yet.
+        # and its current system-source writer ledger. Host qualification stays
+        # separate, and no fixture readback can activate production output.
         self._binding_receipt = None
         self._expected_binding = None
         self._clock_ledger = None
         self._production_inventory = False
+        self._filter_attempted = False
+        self._baseline_restored = False
 
     def bind_existing(self, handle, resource_current) -> None:
         """Borrow identity without taking the AEC's destruction ownership."""
         from scarecrow.audio_tap import existing_tap_binding
 
+        boundary = getattr(self.owner, "_system_boundary", None)
+        if boundary is not None:
+            boundary.revoke_intake()
         with self._lock:
+            self._baseline_restored = False
             try:
                 self._binding = existing_tap_binding(handle)
             except (RuntimeError, ValueError):
@@ -49,8 +56,47 @@ class OwnerTapRouting:
             self._resource_current = resource_current
             self._diagnostic = {"state": "unavailable"}
 
-    def request_refresh(self) -> None:
-        """Coalesce process/workspace notifications without provider or HAL I/O."""
+    def preferences_changed(self, token, preferences) -> None:
+        """Use current COMMAND admission or queue intent for the owner worker.
+
+        The preference store caller has already revoked the changed full
+        revision. HAL effects require the coordinator's current worker authority.
+        """
+        boundary = getattr(self.owner, "_system_boundary", None)
+        if boundary is not None:
+            with boundary._lock:
+                boundary._recovery_used = boundary._recovery_pending = False
+        runtime = self.owner._capture_controls_runtime
+        lease = runtime.lifecycle.active if runtime is not None else None
+        if (
+            token is not None
+            and lease is not None
+            and lease.token is token
+            and token.kind is OperationKind.COMMAND
+            and not lease.expired
+            and runtime.lifecycle.accepting
+            and getattr(self.owner, "current_operation_token", None) is token
+        ):
+            self._install_boundary(preferences)
+            self.reconcile(token, preferences)
+        else:
+            with self._lock:
+                if not self._closed:
+                    self._requested += 1
+
+    def _install_boundary(self, preferences):
+        from scarecrow.system_routing_boundary import install_boundary
+
+        install_boundary(self.owner, preferences)
+
+    def request_refresh(self, *, recovery=False) -> None:
+        """Immediately revoke local permission and coalesce owner work without I/O."""
+        boundary = getattr(self.owner, "_system_boundary", None)
+        if boundary is not None:
+            boundary.revoke_intake()
+            if not recovery:
+                with boundary._lock:
+                    boundary._recovery_used = boundary._recovery_pending = False
         with self._lock:
             if not self._closed:
                 self._requested += 1
@@ -61,7 +107,6 @@ class OwnerTapRouting:
         with self._lock:
             if (
                 self._closed
-                or not (self.adapter.fixture_only or self._production_inventory)
                 or self._requested == self._consumed
                 or runtime is None
                 or not getattr(self.owner, "_recording", False)
@@ -73,9 +118,11 @@ class OwnerTapRouting:
             self._consumed = requested
 
         def admitted(token):
+            preferences = self.owner._preferences_store.snapshot()
+            self._install_boundary(preferences)
             if self.adapter.fixture_only:
                 self.owner._app_inventory.refresh()
-            return self.reconcile(token, self.owner._preferences_store.snapshot())
+            return self.reconcile(token, preferences)
 
         def completed(outcome):
             if not outcome.ok and outcome.error_code == "busy":
@@ -117,6 +164,9 @@ class OwnerTapRouting:
             capture_generation = getattr(self.owner, "_capture_generation", None)
             requested = self._requested
             self._busy = True
+            needs_restore = self._binding_receipt is not None or self._filter_attempted
+            self._binding_receipt = self._expected_binding = self._clock_ledger = None
+            self._verified_context = None
             self._diagnostic = unavailable
         try:
             if not self.adapter.fixture_only:
@@ -128,7 +178,7 @@ class OwnerTapRouting:
                     != "same-tap"
                 ):
                     return unavailable
-                if preferences.routing_mode == "all" and self._binding_receipt is None:
+                if preferences.routing_mode == "all" and not needs_restore:
                     return unavailable
                 if not self._prepare_inventory(token):
                     return unavailable
@@ -193,6 +243,9 @@ class OwnerTapRouting:
                     operation_id=token.operation_id,
                     operation_generation=token.generation,
                 )
+                if preferences.routing_mode != "all":
+                    self._filter_attempted = True
+                    self._baseline_restored = False
                 result = self.adapter.verify_production(
                     binding, desired, current, expected=expected
                 )
@@ -200,6 +253,12 @@ class OwnerTapRouting:
                 if current():
                     self._binding_receipt = result.pop("receipt", None)
                     self._expected_binding = expected
+                    if preferences.routing_mode == "all" and expected is not None:
+                        from scarecrow.routing_activation import binding_reason
+
+                        if binding_reason(self._binding_receipt, expected) is None:
+                            self._filter_attempted = False
+                            self._baseline_restored = True
                     self._diagnostic = result
                     self._verified_context = (
                         session,
@@ -262,6 +321,11 @@ class OwnerTapRouting:
         self.owner._app_inventory.refresh()
         return self.owner._app_inventory.snapshot()["availability"] == "available"
 
+    def admit_boundary(self, token, preferences):
+        from scarecrow.routing_activation import admit_owner_boundary
+
+        return admit_owner_boundary(self, token, preferences)
+
     def activation(self, clocks=None) -> dict:
         """Active-routing decision; the host gate comes only from the owner config.
 
@@ -277,6 +341,9 @@ class OwnerTapRouting:
             gate = self.owner._default_cfg().ROUTING_HOST_GATE_OPEN is True
         except Exception:
             gate = False
+        # A fixture may exercise readback and PCM causality, never publish an
+        # applied production state, even when a test supplies an open config.
+        gate = gate and not self.adapter.fixture_only
         with self._lock:
             receipt, ledger = self._binding_receipt, self._clock_ledger
             verified = self._verified_context
@@ -294,6 +361,16 @@ class OwnerTapRouting:
                         expected.preferences_revision,
                     )
                     if not self.adapter.fixture_only:
+                        capture = getattr(self.owner, "_sys_capture", None)
+                        if ledger is not None and (
+                            capture is None
+                            or ledger is not capture.source_clock_ledger
+                            or ledger.context.capture_generation
+                            != expected.capture_generation
+                            or ledger.context.routing_revision
+                            != str(expected.preferences_revision)
+                        ):
+                            raise ValueError("current system writer epoch absent")
                         snapshot = self.owner._app_inventory.snapshot()
                         if (
                             snapshot["availability"] != "available"
@@ -355,6 +432,9 @@ class OwnerTapRouting:
 
     def close(self) -> None:
         """Fence pending results; caller retains all capture resource ownership."""
+        boundary = getattr(self.owner, "_system_boundary", None)
+        if boundary is not None:
+            boundary.revoke_intake()
         with self._lock:
             self._closed = True
             self._diagnostic = {"state": "unavailable"}

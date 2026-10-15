@@ -8,7 +8,8 @@ import Darwin
 enum RootFixtureEvidence {
     // Run-directory cleanup keys on this list: it must equal the gate's CASES.
     static let cases = ["testRootHelpFocusRecovery", "testRootLegacyRecoverySuccess",
-                        "testRootCaptureFollowAndParticipants"]
+                        "testRootCaptureFollowAndParticipants",
+                        "testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn"]
     private static var retained: Set<String> = []
     private static var activeRun: String?
     static func finish(test: XCTestCase, directory: URL, receipt: URL, nonce: String,
@@ -143,7 +144,8 @@ enum RootFixtureEvidence {
     static let scenarios = ["testRootMetadataDraftRetry": "metadata-retry",
         "testRootVoiceDraftRetry": "voices-retry", "testRootLegacyRecoverySuccess": "recovery-success",
         "testRootLegacyRecoveryRefusal": "recovery-refusal",
-        "testRootCaptureFollowAndParticipants": "capture-follow"]
+        "testRootCaptureFollowAndParticipants": "capture-follow",
+        "testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn": "capture-follow"]
     static let sessions = ["metadata-retry": "2026-10-08_12-00-01",
         "recovery-success": "2026-10-08_12-00-03", "recovery-refusal": "2026-10-08_12-00-04"]
     static let recordLimits = ["audio.wav": 64, "transcript.jsonl": 1024, ".active": 4096,
@@ -159,7 +161,8 @@ enum RootFixtureEvidence {
         let data = try recordBytes(file, maximum: 4096)
         let body = try required(try JSONSerialization.jsonObject(with: data) as? [String: String], "Invalid control")
         let operation = body["operation"] ?? ""
-        let allowed = scenario == "capture-follow" ? Set(["append-late-transcript", "enter-idle"]) :
+        let allowed = method == "testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn" ? Set(["routing-active", "routing-failed"]) :
+            scenario == "capture-follow" ? Set(["append-late-transcript", "enter-idle"]) :
             scenario == "metadata-retry" ? Set(["release-metadata-blocker"]) :
             scenario == "recovery-success" ? Set(["remove-manual-fixture-marker", "release-recovery-validation"]) :
             scenario == "recovery-refusal" ? Set(["release-recovery-validation"]) : Set<String>()
@@ -279,10 +282,37 @@ enum RootFixtureEvidence {
         if scenario == "recovery-success" { try require(manualPartial, "Missing manual recovery row") }
         return entries.sorted { ($0["path"] as! String) < ($1["path"] as! String) }
     }
+    static func validateRouting(_ audit: [String: Any], method: String) throws {
+        let route = audit["capture_routing"]
+        guard scenarios[method] == "capture-follow" else {
+            try require(route == nil, "Foreign routing proof"); return
+        }
+        // Older follow fixtures may omit the new initial-only routing audit.
+        guard let route else {
+            try require(method == "testRootCaptureFollowAndParticipants", "Missing routing proof"); return
+        }
+        var expected: [String: Any] = ["synthetic_only": true, "qualified": false, "live_audio": false,
+            "revision": 0, "mode": "all", "included": [String](), "excluded": [String](),
+            "state": "unsupported", "control_request_id": NSNull(), "commands": [[String: Any]]()]
+        if method == "testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn" {
+            let value = try required(route as? [String: Any], "Invalid routing proof")
+            let request = try required(value["control_request_id"] as? String, "Missing routing control")
+            try require(UUID(uuidString: request)?.uuidString == request, "Invalid routing control identity")
+            expected["revision"] = 3; expected["state"] = "active"
+            expected["included"] = ["test.synthetic.music"]; expected["control_request_id"] = request
+            expected["commands"] = [
+                ["changes": ["routing_mode": "include"], "revision": 1],
+                ["changes": ["include_bundle_ids": ["test.synthetic.music"]], "revision": 2],
+                ["changes": ["routing_mode": "all"], "revision": 3]]
+        }
+        try require(try JSONSerialization.data(withJSONObject: route, options: [.sortedKeys]) ==
+            JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys]), "Foreign synthetic routing proof")
+    }
     static func validatedRecords(directory: URL, method: String) throws -> [[String: Any]] {
         let bytes = try recordBytes(directory.appendingPathComponent("audit.json"), maximum: 1024 * 1024)
         let audit = try required(try JSONSerialization.jsonObject(with: bytes) as? [String: Any], "Invalid audit")
         try require(audit["scenario"] as? String == scenarios[method], "Foreign fixture scenario")
+        try validateRouting(audit, method: method)
         let declared = try required(audit["records_manifest"] as? [[String: Any]], "Missing records manifest")
         let actual = try recordInventory(directory: directory, method: method)
         try require(try JSONSerialization.data(withJSONObject: declared, options: [.sortedKeys]) ==

@@ -114,9 +114,8 @@ def rig(tmp_path):
     )
     runtime = RuntimeCoordinator(capture=owner)
     handle = SimpleNamespace(tap_id=31, tap_uuid="fixture-tap", aggregate_id=71)
-    owner._recording = True
+    owner._recording, owner._capture_generation = True, 12
     owner._session = SimpleNamespace(append_event=lambda _event: None)
-    owner._capture_generation = 12
     owner._aec_capture = SimpleNamespace(_handle=handle)
     owner._tap_routing.bind_existing(
         handle, lambda: getattr(owner._aec_capture, "_handle", None) is handle
@@ -124,9 +123,7 @@ def rig(tmp_path):
     yield SimpleNamespace(
         api=api, inventory=inventory, owner=owner, runtime=runtime, handle=handle
     )
-    owner._recording = False
-    owner._session = None
-    owner._aec_capture = None
+    owner._recording, owner._session, owner._aec_capture = False, None, None
     owner.close_capture_controls()
     runtime.shutdown()
 
@@ -141,6 +138,7 @@ def update(rig, mode="include", bundles=(APP, STOPPED), revision=0):
                 "exclude_bundle_ids": [APP],
             },
             expected_revision=revision,
+            routing_details_version=1,
         )
     )
 
@@ -200,6 +198,7 @@ def test_production_default_does_not_load_framework_or_promote_fixture(
                 "capture_preferences_update",
                 changes={"routing_mode": "include"},
                 expected_revision=0,
+                routing_details_version=1,
             )
         )
         assert response.ok
@@ -488,7 +487,8 @@ def test_previous_fixture_diagnostic_reconciles_after_source_change(rig, change)
         rig.owner._session = object()
     else:
         rig.owner._aec_capture._handle = object()
-    response = rig.runtime.dispatch(command("capture_snapshot"))
+    request = command("capture_snapshot", routing_details_version=1)
+    response = rig.runtime.dispatch(request)
     assert response.ok
     assert response.payload["routing"]["binding"]["state"] == "unavailable"
     assert response.payload["routing"]["applied"] is None

@@ -25,6 +25,7 @@ from scarecrow.source_sample_clock import (
 )
 from scarecrow.sys_audio import SystemAudioCapture
 from scarecrow.system_routing_boundary import SystemRoutingBoundary
+from tests.test_system_routing_boundary import staged_capture as staged_capture
 
 CTX = ClockContext(
     "rec-1", 1, "system", "seg-1", "asset-1", "epoch-1", 16000,
@@ -239,7 +240,7 @@ def test_owner_activation_gate_comes_only_from_config_and_sys_receipts_absent():
         return routing
 
     closed, opened = owner(False), owner(True)
-    assert opened.activation([acked()])["availability"] == "active"
+    assert opened.activation([acked()])["availability"] == "unsupported"
     assert closed.activation([acked()])["availability"] == "unsupported"
     assert "absent" in opened.activation(None)["unknown_reason"]
     # Production holds no receipt or system ledger (no sys PassiveSourceClock).
@@ -287,7 +288,7 @@ def test_owner_activation_ignores_caller_fabricated_binding_and_context():
     routing.owner._capture_generation = 2
     assert routing.activation([acked()])["applied"] is None
     routing.owner._capture_generation = 1
-    assert routing.activation([acked()])["applied"] is True
+    assert routing.activation([acked()])["applied"] is None
 
 
 def test_routing_and_aec_observations_reach_session_events_unmodified(tmp_path):
@@ -354,7 +355,11 @@ def production_owner(tmp_path, monkeypatch):
     )
     runtime = RuntimeCoordinator(capture=owner)
     handle = binding.resource
-    owner._recording, owner._session, owner._capture_generation = True, object(), 1
+    owner._recording, owner._session, owner._capture_generation = (
+        True,
+        SimpleNamespace(append_event=lambda event: True),
+        1,
+    )
     owner._aec_capture = SimpleNamespace(_handle=handle)
     owner._routing_candidate_id = "a" * 40
     owner._tap_routing.bind_existing(
@@ -472,6 +477,10 @@ def test_nonfixture_activation_rechecks_current_owner_context(
     assert production_update(rig).ok
     controller = rig.owner._tap_routing
     controller._clock_ledger = SourceClockLedger(CTX)
+    # Forwarding requires the actual owner-held system writer's current ledger.
+    rig.owner._sys_capture = SimpleNamespace(
+        source_clock_ledger=controller._clock_ledger
+    )
     clocks = [acked(ledger=controller._clock_ledger)]
     monkeypatch.setattr(
         rig.owner, "_default_cfg", lambda: SimpleNamespace(ROUTING_HOST_GATE_OPEN=True)
@@ -557,3 +566,189 @@ def test_patched_actual_api_can_only_publish_synthetic_diagnostic(monkeypatch, s
     assert fake.calls == [("read", 31), ("set", 31), ("read", 31)]
     assert result["receipt"] is None
     assert result["evidence_kind"] == "synthetic-catap-readback"
+
+
+def test_explicitly_synthetic_owner_admits_writer_epoch_then_activation(
+    staged_capture,
+    monkeypatch,
+):
+    """Controlled binding policy tests integration; no production receipt is minted."""
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from scarecrow.capture_lifecycle import OperationKind
+    from scarecrow.tap_routing_owner import OwnerTapRouting
+
+    capture, boundary, _current, _receipts, _completed, _acknowledged = staged_capture
+    token = SimpleNamespace(deadline=time.monotonic() + 3, kind=OperationKind.COMMAND)
+    session = object()
+    prefs = SimpleNamespace(revision=1)
+    inventory = {"availability": "available", "revision": 3, "generation": 4}
+    owner = SimpleNamespace(
+        _system_boundary=boundary,
+        _sys_capture=capture,
+        _session=session,
+        _recording=True,
+        _capture_generation=1,
+        _qualified_app_audio_route="same-tap",
+        _default_cfg=lambda: SimpleNamespace(ROUTING_HOST_GATE_OPEN=True),
+        _app_inventory=SimpleNamespace(snapshot=lambda: inventory),
+        _preferences_store=SimpleNamespace(snapshot=lambda: prefs),
+        _capture_controls_runtime=SimpleNamespace(
+            lifecycle=SimpleNamespace(
+                active=SimpleNamespace(token=token, expired=False)
+            )
+        ),
+        _monotonic=time.monotonic,
+    )
+    controller = OwnerTapRouting(owner, adapter=SimpleNamespace(fixture_only=False))
+    receipt = BindingReceipt(
+        "synthetic",
+        7,
+        "synthetic-tap",
+        9,
+        1,
+        3,
+        4,
+        1,
+        True,
+        evidence_kind="explicit-synthetic-owner-test",
+    )
+    expected = replace(receipt)
+    # The actual policy rejects these values; the controlled predicate exercises
+    # owner/writer joining without disguising a fixture as native CATap proof.
+    from scarecrow.routing_activation import binding_reason
+
+    assert binding_reason(receipt, expected) is not None
+    monkeypatch.setattr(
+        "scarecrow.routing_activation.binding_reason",
+        lambda r, e: None if r is receipt and e is expected else "synthetic mismatch",
+    )
+    controller._binding_receipt, controller._expected_binding = receipt, expected
+    controller._binding = SimpleNamespace(
+        tap_id=7, tap_uuid="synthetic-tap", aggregate_id=9
+    )
+    controller._resource_current = lambda: True
+    controller._verified_context = (session, 1, 3, 4, 1)
+    boundary.revision = 1
+    previous_ledger = capture.source_clock_ledger
+    assert controller.admit_boundary(token, prefs)
+    assert capture._clock_context.routing_revision == "1"
+    assert capture.source_clock_ledger is not previous_ledger
+    assert boundary.reference_ready and not boundary.known
+    completed = threading.Event()
+    tail = capture._ingest_tail
+
+    def observed(*args):
+        tail(*args)
+        completed.set()
+
+    monkeypatch.setattr(capture, "_ingest_tail", observed)
+
+    # No owner predicate may be reached from callbacks, DSP properties or writes.
+    def forbidden():
+        pytest.fail("owner predicate reached from the audio path")
+
+    for name in ("_default_cfg", "_resource_current"):
+        monkeypatch.setattr(
+            owner if name == "_default_cfg" else controller, name, forbidden
+        )
+    monkeypatch.setattr(owner._app_inventory, "snapshot", forbidden)
+    monkeypatch.setattr(owner._preferences_store, "snapshot", forbidden)
+    capture.ingest_frames(np.full(160, 0.25, np.float32))
+    assert completed.wait(1) and boundary.reference_ready
+    with boundary.processing(boundary.epoch) as allowed:
+        assert allowed
+    monkeypatch.undo()
+    assert controller.activation(capture.source_clock_ack)["applied"] is None
+    # Re-enable only the explicit synthetic policy for the controlled decision.
+    monkeypatch.setattr(
+        "scarecrow.routing_activation.binding_reason",
+        lambda r, e: None if r is receipt and e is expected else "synthetic mismatch",
+    )
+    assert controller.activation(capture.source_clock_ack)["applied"] is True
+    controller._clock_ledger = previous_ledger
+    assert controller.activation(capture.source_clock_ack)["applied"] is None
+    controller.request_refresh()
+    assert not boundary.reference_ready
+
+
+def test_owner_event_during_validation_cannot_reopen_revoked_admission(staged_capture):
+    capture, boundary, _current, _receipts, _completed, _acknowledged = staged_capture
+
+    def revoked():
+        boundary.revoke_intake()
+        return True
+
+    assert not boundary.admit_intake(capture._clock, current=revoked)
+    assert not boundary.reference_ready
+
+
+@pytest.mark.parametrize("rejection", ["format", "capacity", "stale"])
+def test_epoch_precondition_rejection_preserves_exact_asset_and_stop(
+    staged_capture,
+    monkeypatch,
+    rejection,
+):
+    import copy
+    import time
+
+    from scarecrow.session.archive_spans import ArchiveSpanError
+
+    capture, _boundary, _current, _receipts, _completed, _acknowledged = staged_capture
+    registry, context = capture._archive_registry, capture._clock_context
+    before = copy.deepcopy(registry.assets)
+    path = capture._output_path.parent / "archive_spans.json"
+    before_bytes = path.read_bytes()
+    candidate = replace(
+        context,
+        clock_epoch_id="rejected-epoch",
+        sample_rate=48000 if rejection == "format" else context.sample_rate,
+    )
+    if rejection == "capacity":
+        monkeypatch.setattr("scarecrow.session.archive_spans.MAX_CONTEXTS", 0)
+    checks = []
+
+    def current():
+        checks.append(True)
+        return rejection != "stale" or len(checks) < 2
+
+    with pytest.raises((RuntimeError, ArchiveSpanError)):
+        capture.routing_writer_barrier(
+            current=current, context=candidate, deadline=time.monotonic() + 1
+        )
+    assert registry.assets == before and path.read_bytes() == before_bytes
+    assert not registry.context_commit_failed(context) and not capture.disk_write_failed
+    assert capture._clock_context is context
+    capture.stop()
+    assert capture.is_durably_closed
+
+
+@pytest.mark.parametrize("state", ["unstarted", "stopped", "dead"])
+def test_inactive_writer_barrier_rejects_without_queue_or_deadline_wait(
+    staged_capture,
+    monkeypatch,
+    state,
+):
+    import threading
+    import time
+
+    capture, _boundary, _current, _receipts, _completed, _acknowledged = staged_capture
+    if state == "stopped":
+        capture.stop()
+    elif state == "unstarted":
+        monkeypatch.setattr(capture, "_writer_thread", None)
+        monkeypatch.setattr(capture, "_recording", False)
+    else:
+        dead = threading.Thread(target=lambda: None)
+        dead.start()
+        dead.join()
+        monkeypatch.setattr(capture, "_writer_thread", dead)
+    size = capture._write_queue.qsize()
+    with pytest.raises(RuntimeError, match="inactive"):
+        capture.routing_writer_barrier(
+            current=lambda: True, deadline=time.monotonic() + 30
+        )
+    assert capture._write_queue.qsize() == size
+    monkeypatch.undo()  # Restore real writer ownership before fixture Stop.

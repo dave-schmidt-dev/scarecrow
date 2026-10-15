@@ -217,7 +217,8 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
     }
     func writeReceipt(completed: Bool) throws {
         let cases = ["testRootHelpFocusRecovery", "testRootLegacyRecoverySuccess",
-                     "testRootCaptureFollowAndParticipants"]
+                     "testRootCaptureFollowAndParticipants",
+                     "testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn"]
         let method = try XCTUnwrap(cases.first { name.contains($0) })
         var body = (try? JSONSerialization.jsonObject(with: Data(contentsOf: try XCTUnwrap(receiptFile))) as? [String: Any]) ?? [:]
         body.merge( ["nonce": nonce, "directory": try XCTUnwrap(directory).path,

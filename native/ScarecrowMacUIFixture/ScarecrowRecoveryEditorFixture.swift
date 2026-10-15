@@ -161,6 +161,7 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
     private var captureFollowAudit: [String: Any]?
     private var captureFollowSeededRows = false
     private var captureFollowState: ScarecrowBridgeRuntimeState = .idle
+    private let routingFixture = CaptureRoutingFixture()
 
     init(directory: URL, recordingsDirectory: URL, nonce: String,
          scenario: FixtureScenario?, extremes: Bool) {
@@ -199,6 +200,11 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
     func connect() async {
         onConnectionState?(.connected)
         for callback in listeners.values { callback(.connected) }
+        if scenario == .captureFollow {
+            onEvent?(.init(name: "capabilities", state: .recording, text: nil, source: nil,
+                micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+                capabilities: ["capture_snapshot", "capture_preferences_update", "capture_routing_details_v1"]))
+        }
         if scenario == .captureFollow, !captureFollowSeededRows {
             captureFollowSeededRows = true
             captureFollowState = .recording
@@ -227,6 +233,14 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
     }
 
     func send(command: String, payload: [String: String]) async throws {
+        if scenario == .captureFollow, ["capture_snapshot", "capture_preferences_update"].contains(command) {
+            let snapshot = try routingFixture.reply(command: command, payload: payload)
+            onEvent?(.init(name: "command_response", state: captureFollowState, text: nil, source: nil,
+                micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil, success: true,
+                requestID: UUID().uuidString, responseCommand: command, captureSnapshot: snapshot))
+            audit()
+            return
+        }
         if scenario == .captureFollow, command == "annotations" {
             guard payload.isEmpty,
                   let reads = nextCaptureFollowRead("annotation_snapshot_reads") else {
@@ -365,7 +379,13 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
                   file.lastPathComponent == "fixture-control-\(requestID).request.json",
                   let data = FixtureScenarioSupport.regularBytes(file, limit: 4_096),
                   let request = try? JSONSerialization.jsonObject(with: data) as? [String: String] else { continue }
-            if scenario == .metadataRetry,
+            if scenario == .captureFollow,
+               let operation = request["operation"],
+               request == ["nonce": nonce, "request_id": requestID, "scenario": "capture-follow", "operation": operation],
+               routingFixture.transition(operation, requestID: requestID) {
+                do { try FileManager.default.removeItem(at: file); audit() }
+                catch { fatalError("Cannot consume synthetic routing control") }
+            } else if scenario == .metadataRetry,
                request == ["nonce": nonce, "request_id": requestID,
                    "scenario": FixtureScenario.metadataRetry.rawValue,
                    "operation": "release-metadata-blocker"] {
@@ -417,6 +437,7 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
                 "rename_attempts": voiceRenameAttempts, "final_name": voiceName]
         }
         if let captureFollowAudit { body["capture_follow"] = captureFollowAudit }
+        if scenario == .captureFollow { body["capture_routing"] = routingFixture.audit }
         do { try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]).write(
             to: directory.appendingPathComponent("audit.json"), options: .atomic) }
         catch { fatalError("Cannot retain fixture audit") }

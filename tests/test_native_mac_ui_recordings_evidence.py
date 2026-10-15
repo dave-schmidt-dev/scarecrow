@@ -21,6 +21,41 @@ evidence = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(evidence)
 
 
+ROUTING_CASE = "testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn"
+FOLLOW_CASE = "testRootCaptureFollowAndParticipants"
+
+
+def routing_audit(final=False):
+    value = dict(
+        synthetic_only=True,
+        qualified=False,
+        live_audio=False,
+        revision=0,
+        mode="all",
+        included=[],
+        excluded=[],
+        state="unsupported",
+        control_request_id=None,
+        commands=[],
+    )
+    if final:
+        value.update(
+            revision=3,
+            included=["test.synthetic.music"],
+            state="active",
+            control_request_id=str(uuid.uuid4()).upper(),
+            commands=[
+                {"changes": {"routing_mode": "include"}, "revision": 1},
+                {
+                    "changes": {"include_bundle_ids": ["test.synthetic.music"]},
+                    "revision": 2,
+                },
+                {"changes": {"routing_mode": "all"}, "revision": 3},
+            ],
+        )
+    return value
+
+
 def synthetic_records_audit(case):
     """Transport fixture model; actual filesystem guards are separately compiled."""
     scenario = evidence.SCENARIOS.get(case)
@@ -75,6 +110,15 @@ def synthetic_records_audit(case):
             "live_summary_snapshot_reads": 1,
             "live_summary_snapshot_payload_shape": "session-id-only",
         }
+    if scenario == "capture-follow":
+        audit["capture_routing"] = routing_audit(case == ROUTING_CASE)
+    if case == ROUTING_CASE:
+        audit["capture_follow"].update(
+            appended_rows=0,
+            append_request_id=None,
+            idle_entered=False,
+            idle_request_id=None,
+        )
     if scenario in {"recovery-success", "recovery-refusal"}:
         digest = hashlib.sha256(b"{}").hexdigest()
         success = scenario == "recovery-success"
@@ -218,9 +262,7 @@ def test_capture_follow_audit_requires_exact_synthetic_proof(mutation):
 
 def test_capture_follow_audit_cannot_be_attached_to_another_case():
     audit = synthetic_records_audit("testRootLegacyRecoverySuccess")
-    audit["capture_follow"] = synthetic_records_audit(
-        "testRootCaptureFollowAndParticipants"
-    )["capture_follow"]
+    audit["capture_follow"] = synthetic_records_audit(FOLLOW_CASE)["capture_follow"]
     with pytest.raises(ValueError):
         evidence.validate_records_audit(audit, "testRootLegacyRecoverySuccess")
 
@@ -464,6 +506,19 @@ for method in cases {
     precondition(!fm.fileExists(atPath: records.path))
     try fm.removeItem(at: directory)
 }
+let routingMethod = "testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn"
+var route: [String: Any] = ["synthetic_only": true, "qualified": false, "live_audio": false, "revision": 0, "mode": "all", "included": [String](), "excluded": [String](), "state": "unsupported", "control_request_id": NSNull(), "commands": [[String: Any]]()]
+try Records.validateRouting(["capture_routing": route], method: "testRootCaptureFollowAndParticipants")
+rejected { try Records.validateRouting(["capture_routing": route], method: routingMethod) }
+route["revision"] = 3; route["state"] = "active"; route["included"] = ["test.synthetic.music"]; route["control_request_id"] = UUID().uuidString
+route["commands"] = [["changes": ["routing_mode": "include"], "revision": 1], ["changes": ["include_bundle_ids": ["test.synthetic.music"]], "revision": 2], ["changes": ["routing_mode": "all"], "revision": 3]]
+try Records.validateRouting(["capture_routing": route], method: routingMethod)
+rejected { try Records.validateRouting(["capture_routing": route], method: "testRootCaptureFollowAndParticipants") }
+var badRoute = route; badRoute["live_audio"] = true; rejected { try Records.validateRouting(["capture_routing": badRoute], method: routingMethod) }
+let routeFolder = root.appendingPathComponent("scarecrow-mac-" + UUID().uuidString); try fm.createDirectory(at: routeFolder, withIntermediateDirectories: false); let routeID = UUID().uuidString; let routeControl = routeFolder.appendingPathComponent("fixture-control-\(routeID).request.json")
+var routeBody = ["nonce": String(routeFolder.lastPathComponent.dropFirst("scarecrow-mac-".count)), "request_id": routeID, "scenario": "capture-follow", "operation": "routing-active"]; try JSONSerialization.data(withJSONObject: routeBody).write(to: routeControl); try Records.validateControl(routeControl, directory: routeFolder, method: routingMethod); rejected { try Records.validateControl(routeControl, directory: routeFolder, method: "testRootCaptureFollowAndParticipants") }
+routeBody["operation"] = "append-late-transcript"; try JSONSerialization.data(withJSONObject: routeBody).write(to: routeControl); rejected { try Records.validateControl(routeControl, directory: routeFolder, method: routingMethod) }
+try fm.removeItem(at: routeControl); try fm.removeItem(at: routeFolder)
 let remaining = try fm.contentsOfDirectory(atPath: root.path)
 precondition(remaining.isEmpty)
 print("EIGHT_CASE_FINITE_RECORD_CLEANUP_PASS")
@@ -683,3 +738,62 @@ def test_new_visible_journeys_retain_render_before_completion(case):
         assert click < rendered < disappearance
     transport = (ROOT / "scripts/native_mac_ui_evidence.py").read_text()
     assert "if not requests or referenced != set(observed):" in transport
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "qualified",
+        "live_audio",
+        "synthetic_only",
+        "revision",
+        "mode",
+        "included",
+        "excluded",
+        "state",
+        "control",
+        "commands",
+        "extra",
+        "bool_revision",
+    ],
+)
+def test_routing_journey_requires_exact_terminal_synthetic_audit(mutation):
+    audit = synthetic_records_audit(ROUTING_CASE)
+    route = audit["capture_routing"]
+    if mutation in {"qualified", "live_audio"}:
+        route[mutation] = True
+    elif mutation == "synthetic_only":
+        route[mutation] = 1
+    elif mutation == "revision":
+        route[mutation] = 2
+    elif mutation == "bool_revision":
+        route["commands"][0]["revision"] = True
+    elif mutation in {"included", "excluded"}:
+        route[mutation] = ["foreign.bundle"]
+    elif mutation in {"mode", "state"}:
+        route[mutation] = "pending"
+    elif mutation == "control":
+        route["control_request_id"] = "foreign"
+    elif mutation == "commands":
+        route["commands"].reverse()
+    else:
+        route["foreign"] = True
+    with pytest.raises(ValueError):
+        evidence.validate_records_audit(audit, ROUTING_CASE)
+
+
+def test_routing_final_proof_is_method_specific_and_follow_requires_completed_proof():
+    audit = synthetic_records_audit(ROUTING_CASE)
+    evidence.validate_records_audit(audit, ROUTING_CASE)
+    with pytest.raises(ValueError):
+        evidence.validate_records_audit(audit, FOLLOW_CASE)
+    audit = synthetic_records_audit(FOLLOW_CASE)
+    evidence.validate_records_audit(audit, FOLLOW_CASE)
+    for route in (routing_audit(True), None):
+        audit["capture_routing"] = route
+        with pytest.raises(ValueError):
+            evidence.validate_records_audit(audit, FOLLOW_CASE)
+    audit = synthetic_records_audit(ROUTING_CASE)
+    audit["capture_follow"]["appended_rows"] = 2
+    with pytest.raises(ValueError):
+        evidence.validate_records_audit(audit, ROUTING_CASE)

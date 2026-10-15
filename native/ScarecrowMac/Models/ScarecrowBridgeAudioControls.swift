@@ -39,16 +39,16 @@ public struct ScarecrowCapturePreferences: Codable, Equatable, Sendable {
 }
 
 public struct ScarecrowCaptureApp: Codable, Equatable, Sendable, Identifiable {
-    public let bundleID: String
+    public let bundleID: String?
     public let pids: [Int]?
     public let running: Bool?
     public let outputActive: Bool?
     public let selectable: Bool?
-    public var id: String { bundleID }
+    public var id: String { bundleID ?? "unattributed:\((pids ?? []).map(String.init).joined(separator: ","))" }
 
     /// Display eligibility only; this never establishes runtime routing support.
     public var isSelectable: Bool {
-        selectable == true && bundleID != "com.zerodelta.scarecrow.mac"
+        selectable == true && bundleID?.isEmpty == false && bundleID != "com.zerodelta.scarecrow.mac"
     }
 
     enum CodingKeys: String, CodingKey {
@@ -97,14 +97,53 @@ public struct ScarecrowCaptureRoutingSelection: Codable, Equatable, Sendable {
     }
 }
 
-/// No source positions or clocks exist in the verified producer.
+/// Optional writer-acknowledged positions; absence never implies availability.
 public struct ScarecrowCaptureTiming: Codable, Equatable, Sendable {
     public let availability: String?
     public let unknownReason: String?
+    public let evidenceKind: String?
+    public let captureGeneration: Int?
+    public let routingRevision: String?
+    public let clockEpochID: String?
+    public let sampleRate: Int?
+    public let sampleCount: Int?
+    public let archiveSampleStart: Int?
+    public let monotonicStartNS: Int?
+    public let monotonicEndNS: Int?
 
     enum CodingKeys: String, CodingKey {
         case availability
         case unknownReason = "unknown_reason"
+        case evidenceKind = "evidence_kind", captureGeneration = "capture_generation"
+        case routingRevision = "routing_revision", clockEpochID = "clock_epoch_id"
+        case sampleRate = "sample_rate", sampleCount = "sample_count"
+        case archiveSampleStart = "archive_sample_start"
+        case monotonicStartNS = "monotonic_start_ns", monotonicEndNS = "monotonic_end_ns"
+    }
+}
+
+/// Presentation copy of owner evidence, never authority to activate a route.
+public struct ScarecrowCaptureRoutingReceipt: Codable, Equatable, Sendable {
+    public let candidateID: String
+    public let tapID: Int
+    public let tapUUID: String
+    public let aggregateID: Int
+    public let preferencesRevision: Int
+    public let inventoryRevision: Int
+    public let inventoryGeneration: Int
+    public let captureGeneration: Int
+    public let restorationVerified: Bool
+    public let evidenceKind: String
+    public let operationID: String
+    public let operationGeneration: Int
+
+    enum CodingKeys: String, CodingKey {
+        case candidateID = "candidate_id", tapID = "tap_id", tapUUID = "tap_uuid"
+        case aggregateID = "aggregate_id", preferencesRevision = "preferences_revision"
+        case inventoryRevision = "inventory_revision", inventoryGeneration = "inventory_generation"
+        case captureGeneration = "capture_generation", restorationVerified = "restoration_verified"
+        case evidenceKind = "evidence_kind", operationID = "operation_id"
+        case operationGeneration = "operation_generation"
     }
 }
 
@@ -114,10 +153,12 @@ public struct ScarecrowCaptureRouting: Codable, Equatable, Sendable {
     public let state: String?
     public let error: String?
     public let timing: ScarecrowCaptureTiming?
+    public let receipt: ScarecrowCaptureRoutingReceipt?
 }
 
 /// Optional fields represent absent older-peer evidence, never enabled defaults.
 public struct ScarecrowCaptureSnapshot: Codable, Equatable, Sendable {
+    public let routingDetailsVersion: Int?
     public let preferences: ScarecrowCapturePreferences?
     public let inventory: ScarecrowCaptureInventory?
     public let recording: Bool?
@@ -130,6 +171,7 @@ public struct ScarecrowCaptureSnapshot: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case preferences, inventory, recording, paused, mute, gain, routing
+        case routingDetailsVersion = "routing_details_version"
         case captureGeneration = "capture_generation"
         case activeDeviceID = "active_device_id"
     }
@@ -137,7 +179,7 @@ public struct ScarecrowCaptureSnapshot: Codable, Equatable, Sendable {
     /// Remembered missing selections are retained with unknown eligibility and no PIDs.
     public var selectionApps: [ScarecrowCaptureApp] {
         var apps = inventory?.apps ?? []
-        var seen = Set(apps.map(\.bundleID))
+        var seen = Set(apps.compactMap(\.bundleID))
         let remembered = (preferences?.includeBundleIDs ?? []) + (preferences?.excludeBundleIDs ?? [])
         for bundleID in remembered where seen.insert(bundleID).inserted {
             apps.append(.init(bundleID: bundleID, pids: nil, running: false, outputActive: nil, selectable: nil))
@@ -214,8 +256,17 @@ enum ScarecrowCaptureWire {
         }
     }
 
+    static func snapshotPayload(_ payload: [String: String]) throws -> [String: Any] {
+        guard Set(payload.keys).isSubset(of: ["routing_details_version"]),
+              payload["routing_details_version"] == nil || payload["routing_details_version"] == "1" else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        return payload.isEmpty ? [:] : ["routing_details_version": 1]
+    }
+
     static func updatePayload(_ payload: [String: String]) throws -> [String: Any] {
-        guard Set(payload.keys) == ["expected_revision", "changes"],
+        guard Set(payload.keys).subtracting(["routing_details_version"]) == ["expected_revision", "changes"],
+              payload["routing_details_version"] == nil || payload["routing_details_version"] == "1",
               let revisionText = payload["expected_revision"], revisionText.utf8.count <= 32,
               let revision = Int(revisionText), revision >= 0,
               let changesText = payload["changes"], changesText.utf8.count <= capacity else {
@@ -229,7 +280,9 @@ enum ScarecrowCaptureWire {
                 throw ScarecrowBridgeClientError.invalidFrame
             }
             _ = try JSONDecoder().decode(ScarecrowCapturePreferenceEdit.self, from: boundedData(changes))
-            return ["expected_revision": revision, "changes": changes]
+            var result: [String: Any] = ["expected_revision": revision, "changes": changes]
+            if payload["routing_details_version"] != nil { result["routing_details_version"] = 1 }
+            return result
         } catch {
             throw ScarecrowBridgeClientError.invalidFrame
         }
@@ -260,25 +313,79 @@ enum ScarecrowCaptureWire {
                         snapshot.inventory?.generation, snapshot.captureGeneration, snapshot.activeDeviceID]
         guard integers.compactMap({ $0 }).allSatisfy({ $0 >= 0 }),
               (snapshot.inventory?.apps ?? []).allSatisfy({ app in
-                  !app.bundleID.isEmpty && (app.pids ?? []).allSatisfy({ $0 >= 0 })
+                  (app.bundleID == nil ? app.selectable != true : app.bundleID!.utf8.count <= 512)
+                      && (app.pids ?? []).count <= 512 && (app.pids ?? []).allSatisfy({ $0 >= 0 })
               }) else { throw ScarecrowBridgeClientError.invalidFrame }
         let gains = [snapshot.gain?.mic?.desired, snapshot.gain?.mic?.applied,
                      snapshot.gain?.sys?.desired, snapshot.gain?.sys?.applied].compactMap { $0 }
         guard gains.allSatisfy({ $0.isFinite && [0.5, 1.0, 2.0].contains($0) }) else {
             throw ScarecrowBridgeClientError.invalidFrame
         }
-        // 21.1 has no applied routing receipts or available source clock evidence.
-        guard snapshot.routing?.applied == nil,
-              snapshot.routing?.state == nil || snapshot.routing?.state == "unsupported",
-              snapshot.routing?.timing?.availability == nil || snapshot.routing?.timing?.availability == "unavailable" else {
+        guard (snapshot.inventory?.apps ?? []).count <= 512 else { throw ScarecrowBridgeClientError.invalidFrame }
+        guard let version = snapshot.routingDetailsVersion else {
+            guard snapshot.routing?.applied == nil, snapshot.routing?.receipt == nil,
+                  snapshot.routing?.state == nil || snapshot.routing?.state == "unsupported",
+                  snapshot.routing?.timing?.availability == nil || snapshot.routing?.timing?.availability == "unavailable"
+            else { throw ScarecrowBridgeClientError.invalidFrame }
+            return
+        }
+        guard version == 1, let routing = snapshot.routing,
+              ["pending", "active", "failed", "unsupported"].contains(routing.state ?? ""),
+              [routing.desired, routing.applied].compactMap({ $0 }).allSatisfy({ selection in
+                  [selection.includeBundleIDs, selection.excludeBundleIDs].compactMap { $0 }.allSatisfy {
+                      $0.count <= 256 && Set($0).count == $0.count && $0.allSatisfy { !$0.isEmpty && $0.utf8.count <= 255 }
+                  }
+              }) else { throw ScarecrowBridgeClientError.invalidFrame }
+        if routing.state != "active" {
+            guard routing.applied == nil, routing.receipt == nil,
+                  routing.timing?.availability == nil || routing.timing?.availability == "unavailable"
+            else { throw ScarecrowBridgeClientError.invalidFrame }
+            return
+        }
+        guard snapshot.recording == true,
+              let applied = routing.applied, let mode = applied.routingMode,
+              let receipt = routing.receipt, let timing = routing.timing,
+              receipt.restorationVerified, receipt.evidenceKind == "catap-readback",
+              !receipt.candidateID.isEmpty, receipt.candidateID.utf8.count <= 128,
+              !receipt.tapUUID.isEmpty, receipt.tapUUID.utf8.count <= 128,
+              !receipt.operationID.isEmpty, receipt.operationID.utf8.count <= 128,
+              [receipt.tapID, receipt.aggregateID, receipt.operationGeneration].allSatisfy({ $0 >= 0 }),
+              receipt.preferencesRevision == snapshot.preferences?.revision,
+              receipt.inventoryRevision == snapshot.inventory?.revision,
+              receipt.inventoryGeneration == snapshot.inventory?.generation,
+              receipt.captureGeneration == snapshot.captureGeneration,
+              snapshot.inventory?.availability == "available",
+              mode == snapshot.preferences?.routingMode,
+              ["available", "partial"].contains(timing.availability ?? ""), timing.evidenceKind == "archive_write_ack",
+              timing.captureGeneration == receipt.captureGeneration,
+              timing.routingRevision == String(receipt.preferencesRevision),
+              timing.clockEpochID?.isEmpty == false, (timing.clockEpochID?.utf8.count ?? 0) <= 128,
+              let rate = timing.sampleRate, (1...384000).contains(rate),
+              let count = timing.sampleCount, (1...262144).contains(count),
+              let start = timing.archiveSampleStart, start >= 0
+        else { throw ScarecrowBridgeClientError.invalidFrame }
+        if timing.availability == "available" {
+            guard let begin = timing.monotonicStartNS, let end = timing.monotonicEndNS,
+                  begin >= 0, end >= begin else { throw ScarecrowBridgeClientError.invalidFrame }
+        } else if timing.unknownReason?.isEmpty != false {
             throw ScarecrowBridgeClientError.invalidFrame
         }
+        let selected = mode == .include ? applied.includeBundleIDs : applied.excludeBundleIDs
+        let expected = mode == .include ? snapshot.preferences?.includeBundleIDs : snapshot.preferences?.excludeBundleIDs
+        let blocked = Set((snapshot.inventory?.apps ?? []).filter { $0.selectable == false }.compactMap(\.bundleID))
+            .union(["com.zerodelta.scarecrow.mac"])
+        guard mode == .all || Set(selected ?? []) == Set(expected ?? []),
+              Set(selected ?? []).isDisjoint(with: blocked),
+              mode == .include || (applied.includeBundleIDs ?? []).isEmpty,
+              mode == .exclude || (applied.excludeBundleIDs ?? []).isEmpty
+        else { throw ScarecrowBridgeClientError.invalidFrame }
+
     }
 }
 
 private extension ScarecrowCaptureSnapshot.CodingKeys {
     static var allKeys: [String] {
-        ["preferences", "inventory", "recording", "paused", "capture_generation", "active_device_id", "mute", "gain", "routing"]
+        ["routing_details_version", "preferences", "inventory", "recording", "paused", "capture_generation", "active_device_id", "mute", "gain", "routing"]
     }
 }
 

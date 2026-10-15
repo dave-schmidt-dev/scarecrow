@@ -76,11 +76,16 @@ class RecorderWriterMixin:
             complete = closed_ok and not (
                 self._writer_crashed or self._write_extent_failed
             )
-            if self._archive_registry is not None and not complete:
+            if (
+                self._archive_registry is not None
+                and not complete
+                and not self._archive_terminal_published
+            ):
                 try:
                     self._archive_registry.terminal(
                         self._clock_context, self._written_frames, False
                     )
+                    self._archive_terminal_published = True
                 except Exception:
                     log.exception("Failed to retain incomplete archive state")
             if complete:
@@ -125,7 +130,17 @@ class RecorderWriterMixin:
                 self._write_count += 1
                 self._last_write_at = time.monotonic()
         if error is not None or (self._clock is not None and not ok):
+            first_failure = not self._disk_write_failed
             self._write_extent_failed = self._disk_write_failed = True
-            self._last_warning = "Audio file write failed or extent unmeasured"
+            self._last_warning = (
+                "Audio file write failed — disk may be full"
+                if error is not None
+                else "Audio file write extent unmeasured"
+            )
+            if error is not None and first_failure:
+                log.error(
+                    "Audio file write failed",
+                    exc_info=(type(error), error, error.__traceback__),
+                )
         if error is not None and not _is_soundfile_write_error(error):
             raise error

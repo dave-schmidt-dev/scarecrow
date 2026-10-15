@@ -10,12 +10,16 @@ Passing both receipts yields ``eligible``; the host gate is a separate input.
 from __future__ import annotations
 
 import threading
+import time
 import weakref
 from collections import deque
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from scarecrow.source_sample_clock import ClockEnvelope, SourceClockLedger
-from scarecrow.system_routing_boundary import SourceSpan
+
+if TYPE_CHECKING:
+    from scarecrow.system_routing_boundary import SourceSpan
 
 PRODUCER_EVIDENCE = "archive_write_ack"
 
@@ -168,6 +172,8 @@ class ReceiptProvenance:
         return True
 
     def _span(self, envelope: ClockEnvelope, count: int, epoch: int) -> SourceSpan:
+        from scarecrow.system_routing_boundary import SourceSpan
+
         ctx = envelope.context
         return SourceSpan(
             f"{ctx.source}:{ctx.resource_incarnation}",
@@ -193,3 +199,249 @@ class ReceiptProvenance:
             if not self._queue:
                 return None
             return self._span(self._queue[0], 0, epoch)
+
+
+class WriterAcknowledgedIntakeMixin:
+    """Owner-only provisional intake; callback admission never proves application."""
+
+    def admit_intake(
+        self, clock, *, current, acknowledged=None, admission_generation=None
+    ):
+        """Admit bounded provisional PCM after owner binding/readback.
+
+        This is an owner seam, not binding proof or an activation claim. The
+        caller validates owner state once, before taking callback/DSP locks.
+        Production callers must additionally qualify the host route. No previous
+        callback acknowledgement is required for the first chunk.
+        """
+        from scarecrow.source_clock_feed import PassiveSourceClock
+
+        generation = (
+            self._admission_generation
+            if admission_generation is None
+            else admission_generation
+        )
+        if not callable(current) or current() is not True:
+            return False
+        with self.processing_lock, self._lock:
+            if (
+                not isinstance(clock, PassiveSourceClock)
+                or self._admission_generation != generation
+                or self._intake_clock is not None
+                or self.capture is None
+                or self.capture.source_clock_ledger is not clock.ledger
+                or clock.ledger.context.capture_generation != self.generation
+                or clock.ledger.context.sample_rate != self.rate
+                or clock.ledger.context.source != "sys"
+                or clock.ledger.context.segment_id != str(self.segment)
+                or clock.ledger.context.routing_revision != str(self.revision)
+            ):
+                return False
+            self._intake_clock = clock
+            self._intake_admitted = True
+            self._admission_generation += 1
+            self._recovery_used = self._recovery_pending = False
+            self._intake_ack = acknowledged
+            self.known = False
+            self.close_requested = False
+            return True
+
+    def stage_ticket(self, ticket, epoch):
+        """Register exact chunk identity before its nonblocking queue handoff."""
+        with self._lock:
+            if (
+                not self._intake_valid()
+                or epoch != self.epoch
+                or ticket.clock is not self._intake_clock
+                or not getattr(self._delivery, "active", False)
+                or len(self._intake_pending) >= 600
+            ):
+                self.fail_intake("routing staging unavailable")
+                return False
+            self._intake_pending[id(ticket)] = (ticket, time.monotonic())
+            return True
+
+    def revoke_intake(self):
+        """Immediately revoke local PCM permission without owner predicates."""
+        with self._lock:
+            self._intake_admitted = False
+            self._admission_generation += 1
+            self.known = False
+
+    def fail_intake(self, reason):
+        """Fence one failed epoch and request one owner re-admission attempt."""
+        with self._lock:
+            self.revoke_intake()
+            self.close_requested = True
+            if not self._recovery_used:
+                self._recovery_used = True
+                self._recovery_pending = True
+                self._event("routing_intake_failed", reason=reason)
+
+    def take_recovery_request(self):
+        """Consume a notification without stranding the poll on a callback."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            pending, self._recovery_pending = self._recovery_pending, False
+            return pending
+        finally:
+            self._lock.release()
+
+    def _intake_valid(self, *, allow_closing=False):
+        """Pure cheap local checks only; owner events revoke the admission flag."""
+        return (
+            self._intake_admitted
+            and not self.close_requested
+            and self._intake_clock is not None
+            and self.capture is not None
+            and self.capture.source_clock_ledger is self._intake_clock.ledger
+            and (
+                self.capture._recording
+                or (allow_closing and self.capture._source_closing)
+            )
+            and (allow_closing or not self.capture._source_closing)
+            and not self.capture.disk_write_failed
+            and (
+                not self._intake_pending
+                or time.monotonic() - next(iter(self._intake_pending.values()))[1]
+                <= 2.0
+            )
+        )
+
+    @property
+    def reference_ready(self):
+        """Fail closed while busy; observations never wait on callback locks."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self._intake_clock is not None:
+                return self._intake_valid()
+            return self.known
+        finally:
+            self._lock.release()
+
+    @property
+    def staging_epoch(self):
+        """Tag only PCM delivered within this boundary's admitted callback."""
+        with self._lock:
+            if self._intake_valid() and getattr(self._delivery, "active", False):
+                return self.epoch
+            return None
+
+    def release_written(self, ticket, envelope, epoch, release):
+        """Release only this ticket's actual writer ack in the current context."""
+        with self.processing_lock, self._lock:
+            clock = self._intake_clock
+            pending = self._intake_pending.get(id(ticket))
+            if (
+                not self._intake_valid(allow_closing=True)
+                or pending is None
+                or pending[0] is not ticket
+                or epoch != self.epoch
+                or ticket.clock is not clock
+                or ticket.reservation.context != clock.ledger.context
+                or clock_reason(envelope, clock.ledger) is not None
+                or envelope.sample_count != ticket.reservation.frame_count
+            ):
+                if (
+                    self.capture is not None
+                    and self.capture._source_closing
+                    and clock_reason(envelope, ticket.clock.ledger) is None
+                ):
+                    return False
+                self.fail_intake("routing writer acknowledgement unavailable")
+                return False
+            # This method is reached immediately after this exact queue item's
+            # synchronous writer acknowledgement, before the next writer item.
+            self._intake_pending.pop(id(ticket))
+            self.known = True
+            try:
+                release(envelope)
+                if self._intake_ack is not None:
+                    self._intake_ack(envelope)
+            except Exception:
+                self.fail_intake("routing acknowledgement delivery failed")
+                raise
+            return True
+
+
+def admit_owner_boundary(self, token, preferences):
+    """Join real readback, current owner context and same-asset writer epoch."""
+    import uuid
+    from dataclasses import replace
+
+    boundary = self.owner._system_boundary
+    capture = boundary.capture if boundary is not None else None
+    if (
+        self.adapter.fixture_only
+        or (
+            self.owner._default_cfg().ROUTING_HOST_GATE_OPEN is not True
+            and not (preferences.routing_mode == "all" and self._baseline_restored)
+        )
+        or getattr(self.owner, "_qualified_app_audio_route", None) != "same-tap"
+        or self._expected_binding is None
+        or binding_reason(self._binding_receipt, self._expected_binding) is not None
+        or capture is None
+        or capture._clock_context is None
+        or not capture._recording
+        or capture._writer_thread is None
+        or not capture._writer_thread.is_alive()
+    ):
+        return False
+    expected = self._expected_binding
+    session = self.owner._session
+
+    def current():
+        snapshot = self.owner._app_inventory.snapshot()
+        return (
+            self.owner._recording
+            and not self._closed
+            and (
+                self.owner._default_cfg().ROUTING_HOST_GATE_OPEN is True
+                or (preferences.routing_mode == "all" and self._baseline_restored)
+            )
+            and getattr(self.owner, "_qualified_app_audio_route", None) == "same-tap"
+            and self.owner._session is session
+            and self.owner._sys_capture is capture
+            and self._resource_current()
+            and self.owner._capture_generation == expected.capture_generation
+            and self.owner._preferences_store.snapshot().revision
+            == preferences.revision
+            and snapshot["availability"] == "available"
+            and snapshot["revision"] == expected.inventory_revision
+            and snapshot["generation"] == expected.inventory_generation
+            and self._binding_receipt is not None
+            and binding_reason(self._binding_receipt, expected) is None
+        )
+
+    def admitted():
+        lease = self.owner._capture_controls_runtime.lifecycle.active
+        return (
+            current()
+            and lease is not None
+            and lease.token is token
+            and not lease.expired
+            and self.owner._monotonic() < token.deadline
+        )
+
+    if not admitted():
+        return False
+    generation = boundary._admission_generation
+    context = replace(
+        capture._clock_context,
+        clock_epoch_id=uuid.uuid4().hex,
+        routing_revision=str(preferences.revision),
+    )
+    capture.routing_writer_barrier(
+        current=lambda: boundary._admission_generation == generation,
+        deadline=token.deadline,
+        context=context,
+    )
+    if not admitted():
+        boundary.revoke_intake()
+        return False
+    self._clock_ledger = capture.source_clock_ledger
+    return boundary.admit_intake(
+        capture._clock, current=lambda: True, admission_generation=generation
+    )

@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from functools import wraps
 
 from scarecrow.audio_app_inventory import AudioAppInventory
@@ -80,6 +80,9 @@ class CaptureControlsMixin:
                 if isinstance(raw, (list, tuple)) and any(x in identities for x in raw):
                     raise ValueError("self identity cannot be selected")
             desired = self._preferences_store.update(changes, expected_revision)
+            boundary = getattr(self, "_system_boundary", None)
+            if boundary is not None:
+                boundary.revoke_intake()
             # Gain remains the existing executor effect: no archive/VAD rewrite.
             if getattr(self, "_recording", False):
                 for source in ("mic", "sys"):
@@ -88,12 +91,12 @@ class CaptureControlsMixin:
                         self.set_gain(source, getattr(desired, field))
             elif hasattr(self, "_default_cfg"):
                 CaptureControlsMixin._reconcile_startup_gains(self)
-        if set(changes) & {
+        if getattr(self, "_system_boundary", None) is not None or set(changes) & {
             "routing_mode",
             "include_bundle_ids",
             "exclude_bundle_ids",
         }:
-            self._tap_routing.reconcile(
+            self._tap_routing.preferences_changed(
                 getattr(self, "current_operation_token", None), desired
             )
         return self.capture_controls_snapshot()
@@ -102,7 +105,11 @@ class CaptureControlsMixin:
         """Keep ordinary PCM unqualified; enforce policy only on explicit opt-in."""
         if type(strict_system_routing) is not bool:
             raise ValueError("strict_system_routing must be a boolean")
-        strict = strict_system_routing or system_provenance is not None
+        strict = (
+            strict_system_routing
+            or system_provenance is not None
+            or self._preferences_store.snapshot().routing_mode != "all"
+        )
         self._system_capture_mode = "strict" if strict else "legacy_unqualified"
         self._system_boundary = None
         if strict:
@@ -264,7 +271,9 @@ class CaptureControlsMixin:
             raise
         self._control_errors.pop(f"{source}_mute", None)
 
-    def capture_controls_snapshot(self) -> dict[str, object]:
+    def capture_controls_snapshot(
+        self, *, routing_details_version=None
+    ) -> dict[str, object]:
         """Reconcile from the resource owner, never presentation-side guesses."""
         with self._controls_lock, getattr(self, "_lock", self._controls_lock):
             desired = self.capture_preferences()
@@ -309,7 +318,7 @@ class CaptureControlsMixin:
                     else gain,
                     "error": self._control_errors.get(f"{source}_gain"),
                 }
-            return {
+            result = {
                 "preferences": desired,
                 "inventory": self.capture_inventory(),
                 "recording": bool(getattr(self, "_recording", False)),
@@ -337,6 +346,86 @@ class CaptureControlsMixin:
                     },
                 },
             }
+            if routing_details_version is not None:
+                if (
+                    type(routing_details_version) is not int
+                    or routing_details_version != 1
+                ):
+                    raise ValueError("routing_details_version must be integer 1")
+                result["routing_details_version"] = 1
+                result["routing"] = CaptureControlsMixin._routing_details(
+                    self, result["routing"]
+                )
+            else:
+                result["routing"].pop("binding", None)
+            return result
+
+    def _routing_details(self, legacy):
+        """Publish only current owner-admitted binding and writer-clock evidence."""
+        from dataclasses import asdict
+
+        routing = self._tap_routing
+        result = {**legacy, "receipt": None}
+        capture = getattr(self, "_sys_capture", None)
+        boundary = getattr(self, "_system_boundary", None)
+        with routing._lock:
+            gate = False
+            with suppress(AttributeError, RuntimeError):
+                gate = self._default_cfg().ROUTING_HOST_GATE_OPEN is True
+            if gate or routing._filter_attempted:
+                pending = routing._busy or (
+                    routing._pending is not None and not routing._pending.done
+                )
+                result.update(
+                    state="pending" if pending else "failed",
+                    error="App selection is updating"
+                    if pending
+                    else "App selection is unavailable",
+                )
+            if capture is None or boundary is None:
+                return result
+            with boundary._lock:
+                ack = capture.source_clock_ack
+                admitted = boundary._intake_valid() and boundary.known
+                decision = routing.activation(ack)
+                if (
+                    admitted
+                    and gate
+                    and getattr(self, "_qualified_app_audio_route", None) == "same-tap"
+                    and decision.get("applied") is True
+                    and routing._binding_receipt is not None
+                    and routing._binding_receipt.evidence_kind == "catap-readback"
+                    and ack is not None
+                ):
+                    observed = routing.diagnostic()
+                    ids, exclusive = (
+                        observed.get("bundle_ids"),
+                        observed.get("exclusive"),
+                    )
+                    if (
+                        observed.get("state") != "verified"
+                        or not isinstance(ids, list)
+                        or type(exclusive) is not bool
+                    ):
+                        return result
+                    mode = "include" if not exclusive else "exclude" if ids else "all"
+                    applied = {
+                        "routing_mode": mode,
+                        "include_bundle_ids": list(ids) if mode == "include" else [],
+                        "exclude_bundle_ids": sorted(
+                            set(ids) - self._app_inventory.self_bundle_ids
+                        )
+                        if mode == "exclude"
+                        else [],
+                    }
+                    result.update(
+                        state="active",
+                        error=None,
+                        applied=applied,
+                        receipt=asdict(routing._binding_receipt),
+                        timing=ack.to_dict(),
+                    )
+        return result
 
     def close_capture_controls(self) -> None:
         """Release only injected inventory observers, never capture resources."""

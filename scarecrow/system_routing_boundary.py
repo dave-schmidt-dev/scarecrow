@@ -1,7 +1,7 @@
 """Fail-closed PCM policy boundaries on the existing capture resource graph.
 
-The optional provenance interface is an injected fixture interface, not the
-pending production clock producer. No clock positions are inferred here.
+Legacy provenance remains injected-only. Owner-admitted intake uses exact
+writer acknowledgements; no clock positions are inferred in callbacks.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 
+from scarecrow.routing_activation import WriterAcknowledgedIntakeMixin
 from scarecrow.sys_audio import SystemAudioCapture
 from scarecrow.system_audio_terminal import SystemAudioTerminalError
 
@@ -55,7 +56,7 @@ class SourceSpan:
             raise ValueError("Invalid producer span")
 
 
-class SystemRoutingBoundary:
+class SystemRoutingBoundary(WriterAcknowledgedIntakeMixin):
     """Fence far delivery and processing without waiting on disk in callbacks.
 
     An injected fixture may implement ``callback_span(count, epoch)`` and
@@ -82,11 +83,20 @@ class SystemRoutingBoundary:
         self._events = []
         self._delivery = threading.local()
         self._placeholder_seen = {}
+        self._intake_clock = None
+        self._intake_admitted = False
+        self._admission_generation = 0
+        self._recovery_pending = self._recovery_used = False
+        self._intake_ack = None
+        self._intake_pending = {}
 
     def bind(self, capture, *, generation, segment, revision=0):
         """Bind the owner's writer; binding alone cannot authorize raw PCM."""
         with self._lock:
             self.capture = capture
+            self.revoke_intake()
+            self._intake_clock = self._intake_ack = None
+            self._intake_pending.clear()
             self.close_requested = False
             self.generation = generation
             self.segment = segment
@@ -125,16 +135,30 @@ class SystemRoutingBoundary:
         )
 
     def flush_events(self):
-        """Publish bounded callback observations on the existing owner path."""
-        with self._lock:
+        """Defer retained observations while a callback owns the policy lock."""
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
             events, self._events = self._events, []
+        finally:
+            self._lock.release()
         capture = self.capture
         if capture is not None:
             for event in getattr(capture, "placeholder_events", ()):
-                identity = (event["source_id"], event["segment"], event["start_sample"])
-                if self._placeholder_seen.get(identity) != event["state"]:
+                identity = (
+                    event["source_id"],
+                    event["segment"],
+                    event.get("clock_epoch_id"),
+                    event.get("reservation_id", event["start_sample"]),
+                )
+                observation = (
+                    event["state"],
+                    event["start_sample"],
+                    event["sample_count"],
+                )
+                if self._placeholder_seen.get(identity) != observation:
                     events.append(event)
-                    self._placeholder_seen[identity] = event["state"]
+                    self._placeholder_seen[identity] = observation
             if len(self._placeholder_seen) > 600:
                 self._placeholder_seen.clear()
         for event in events:
@@ -161,6 +185,9 @@ class SystemRoutingBoundary:
 
     def _quiesce_locked(self, reason, revision):
         self.known = False
+        self.revoke_intake()
+        self._intake_clock = self._intake_ack = None
+        self._intake_pending.clear()
         self.epoch += 1
         if revision is not None:
             self.revision = revision
@@ -218,6 +245,21 @@ class SystemRoutingBoundary:
         """Return (policy epoch, reference allowed); unknown raw is never kept."""
         with self._lock:
             count = len(frames)
+            if self._intake_clock is not None:
+                if not 0 < count <= 262144 or not self._intake_valid():
+                    self.fail_intake("routing callback admission unavailable")
+                    if self.capture is not None:
+                        self.capture.ingest_fenced_frames(count, self.epoch)
+                    return self.epoch, False
+                self._delivery.active = True
+                try:
+                    sink(frames)
+                except Exception:
+                    self.fail_intake("routing callback sink failed")
+                    return self.epoch, False
+                finally:
+                    self._delivery.active = False
+                return self.epoch, not self.close_requested
             try:
                 span = (
                     self.provenance.callback_span(count, self.epoch)
@@ -227,8 +269,11 @@ class SystemRoutingBoundary:
             except Exception:
                 span = None
             if not self._valid(span, count):
-                self.known = False
-                self.close_requested = True
+                if self.provenance is None and self.capture is not None:
+                    placeholder = getattr(self.capture, "ingest_fenced_frames", None)
+                    if callable(placeholder) and placeholder(count, self.epoch):
+                        return self.epoch, False
+                self.fail_intake("routing placeholder unavailable")
                 return self.epoch, False
             self._source = span.source_id
             self._end_sample = span.start_sample + count
@@ -248,14 +293,16 @@ class SystemRoutingBoundary:
     def raw_admission(self):
         """Synchronize direct archive ingestion with the same policy fence."""
         with self._lock:
-            yield self.known and getattr(self._delivery, "active", False)
+            ready = self.reference_ready
+            yield ready and getattr(self._delivery, "active", False)
 
     @contextmanager
     def processing(self, epoch):
         """Retire old-policy DSP before lifecycle policy advancement."""
         with self.processing_lock:
             with self._lock:
-                allowed = self.known and epoch == self.epoch
+                ready = self.reference_ready
+                allowed = ready and epoch == self.epoch
             yield allowed
 
     def close_system(self, *, deadline=None):
@@ -344,23 +391,80 @@ def attach_boundary(owner):
         boundary = getattr(owner, "_system_boundary", None)
         if boundary is None or not getattr(owner, "_recording", False):
             return original(token, preferences)
+        routing = owner._tap_routing
+        expected = routing._expected_binding
+        if (
+            preferences.routing_mode == "all"
+            and routing._baseline_restored
+            and expected is not None
+            and expected.preferences_revision == preferences.revision
+            and expected.capture_generation == owner._capture_generation
+            and boundary.reference_ready
+            and routing._clock_ledger
+            is getattr(boundary.capture, "source_clock_ledger", None)
+        ):
+            return dict(routing._diagnostic)
         boundary.quiesce("policy_transition")
         try:
+            capture = boundary.capture
+            barrier = getattr(capture, "routing_writer_barrier", None)
+            writer = getattr(capture, "_writer_thread", None)
+            if (
+                callable(barrier)
+                and getattr(capture, "_recording", False)
+                and writer is not None
+                and writer.is_alive()
+            ):
+                generation = boundary._admission_generation
+                barrier(
+                    current=lambda: boundary._admission_generation == generation,
+                    deadline=token.deadline,
+                )
             batch = getattr(owner, "_batch", None)
             drain = getattr(batch, "boundary_drain", None)
             if callable(drain):
                 drain(owner._stt_source(), owner._sys_capture, owner.elapsed)
             boundary.revision = preferences.revision
             result = original(token, preferences)
-            # Retaining a writer for placeholders requires callback provenance.
-            if result.get("state") != "verified" or boundary.provenance is None:
-                owner._close_system_boundary()
-            if result.get("state") == "verified":
-                owner._resume_system_boundary()
+            if (
+                result.get("state") == "verified"
+                and not owner._tap_routing.admit_boundary(token, preferences)
+                and boundary.provenance is not None
+            ):
+                # Old injected provenance remains a synthetic-only seam.
+                proof = boundary.fresh_proof()
+                if proof is not None:
+                    boundary.resume(proof)
         except Exception:
-            owner._close_system_boundary()
+            boundary.quiesce("policy transition failed")
             raise
         boundary.flush_events()
         return result
 
     owner._tap_routing.reconcile = reconcile
+
+
+def install_boundary(owner, preferences):
+    """Construct and publish a fully bound boundary only on the owner worker."""
+    if preferences.routing_mode == "all" or owner._system_boundary is not None:
+        return
+    boundary = SystemRoutingBoundary(
+        publish=lambda event: (
+            owner._session.append_event(event) if owner._session is not None else None
+        )
+    )
+    capture = getattr(owner, "_sys_capture", None)
+    if capture is not None:
+        boundary.bind(
+            capture,
+            generation=owner._capture_generation,
+            segment=owner._segment,
+            revision=preferences.revision,
+        )
+    with owner._controls_lock, owner._lock:
+        owner._system_boundary = boundary
+        owner._system_capture_mode = "strict"
+        holder = getattr(owner, "_far_sink_holder", None)
+        if holder is not None:
+            holder.boundary = boundary
+        attach_boundary(owner)

@@ -260,3 +260,17 @@ async def test_shutdown_context_stt_mic_source_is_raw_when_aec_dead() -> None:
         assert flush.call_count == 1 and flush.call_args.kwargs["flush"] is True
         assert batch._impl._terminal_outcome.ok and raw.is_durably_closed
         assert owner._audio_recorder is None
+
+
+async def test_bound_reference_unready_keeps_raw_mic_fallback_tail():
+    from types import SimpleNamespace
+
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        _native_aec_observation(owner, stale=False)
+        owner._system_boundary = SimpleNamespace(reference_ready=False)
+        raw = owner._audio_recorder
+        assert owner._stt_source() is raw
+        with patch.object(raw, "drain_buffer", wraps=raw.drain_buffer) as drain:
+            owner._discard_raw_if_aec_alive()
+            drain.assert_not_called()
+        owner._system_boundary = None

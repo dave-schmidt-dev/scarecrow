@@ -258,6 +258,9 @@ public enum ScarecrowBridgeFrameParser {
             }
             typedPayload["mic_speaker_defaults"] = names
         }
+        if name == "capture_snapshot" {
+            typedPayload = try ScarecrowCaptureWire.snapshotPayload(payload)
+        }
         if name == "capture_preferences_update" {
             typedPayload = try ScarecrowCaptureWire.updatePayload(payload)
         }

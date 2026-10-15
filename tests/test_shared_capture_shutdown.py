@@ -13,6 +13,7 @@ from scarecrow.native_runtime import (
     ScarecrowHeadlessCaptureOwner,
 )
 from scarecrow.session import Session
+from tests.test_system_routing_boundary import staged_capture as staged_capture
 
 
 def test_executor_repeated_stop_joins_one_terminal_operation() -> None:
@@ -184,3 +185,63 @@ def test_discard_relocation_failure_keeps_source_marker_live(
 
     assert session.active_marker_path.exists()
     assert not (tmp_path / ".discarded" / session.session_dir.name).exists()
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_normal_stop_releases_only_acknowledged_current_staged_tail(
+    staged_capture,
+    monkeypatch,
+    stale,
+):
+    import time
+
+    import numpy as np
+
+    capture, boundary, _current, _receipts, _completed, _acknowledged = staged_capture
+    assert boundary.admit_intake(capture._clock, current=lambda: True)
+    entered, release = threading.Event(), threading.Event()
+    write = capture._sound_file.write
+
+    def blocked(data):
+        entered.set()
+        assert release.wait(1)
+        write(data)
+
+    monkeypatch.setattr(capture._sound_file, "write", blocked)
+    capture.ingest_frames(np.full(160, 0.25, np.float32))
+    assert entered.wait(1)
+    if stale:
+        boundary.revoke_intake()
+    errors = []
+
+    def stop():
+        try:
+            capture.stop(deadline=time.monotonic() + 1)
+        except Exception as exc:
+            errors.append(exc)
+
+    closing = threading.Event()
+    fence = capture._fence_ingestion
+
+    def observed_fence(deadline=None):
+        closing.set()
+        return fence(deadline)
+
+    monkeypatch.setattr(capture, "_fence_ingestion", observed_fence)
+    worker = threading.Thread(target=stop)
+    worker.start()
+    assert closing.wait(1)
+    # Observe the real Stop closing gate, then prove no new PCM is accepted.
+    with capture._source_condition:
+        assert capture._source_closing
+    capture.ingest_frames(np.full(160, 0.9, np.float32))
+    release.set()
+    worker.join(2)
+    assert not worker.is_alive() and not errors and capture.is_durably_closed
+    drain = capture.drain_buffer_with_spans()
+    if stale:
+        assert drain is None
+    else:
+        assert drain is not None and len(drain.audio) == 160
+        assert drain.span_map.spans == (capture.source_clock_ack,)
+    assert not boundary.take_recovery_request()

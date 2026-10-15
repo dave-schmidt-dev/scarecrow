@@ -272,10 +272,14 @@ def test_default_tui_plane_retarget_and_recovery_gap_preserve_unqualified_pcm(tm
     assert np.array_equal(sf.read(second._output_path)[0], np.full(160, 0.25))
 
 
-def test_unsupported_routing_intent_does_not_disable_default_sys(tmp_path):
+def test_fresh_all_pcm_then_unsupported_filtered_intent_fences_sys(tmp_path):
     fixture = owner_fixture(tmp_path)
     try:
         assert fixture.runtime.dispatch(command("start")).ok
+        emit(fixture.owner._aec_capture)
+        assert np.allclose(fixture.owner._sys_capture.drain_buffer(), 0.75)
+        assert np.any(fixture.owner._aec_capture._apm.references[-1])
+        assert fixture.owner._system_boundary is None
         response = fixture.runtime.dispatch(
             command(
                 "capture_preferences_update",
@@ -291,9 +295,10 @@ def test_unsupported_routing_intent_does_not_disable_default_sys(tmp_path):
         assert response.payload["routing"]["applied"] is None
         assert response.payload["routing"]["timing"]["availability"] == "unavailable"
         emit(fixture.owner._aec_capture)
-        assert np.allclose(fixture.owner._sys_capture.drain_buffer(), 0.75)
-        assert np.any(fixture.owner._aec_capture._apm.references[0])
-        assert fixture.owner._system_boundary is None
+        assert fixture.owner._sys_capture.drain_buffer() is None
+        assert not np.any(fixture.owner._aec_capture._apm.references[-1])
+        assert fixture.owner._system_boundary is not None
+        assert not fixture.owner._system_boundary.reference_ready
     finally:
         close(fixture)
 

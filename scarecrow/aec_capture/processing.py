@@ -135,7 +135,7 @@ class ProcessingMixin:
         epoch = boundary.epoch if boundary is not None else None
         if not far_paused:
             self._tee_far_frames(far_block)
-        if boundary is not None and not boundary.known:
+        if boundary is not None and not boundary.reference_ready:
             far_block = np.zeros_like(far_block)
         if far_paused:
             far_block = np.zeros_like(far_block)

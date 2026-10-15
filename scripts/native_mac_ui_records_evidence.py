@@ -14,12 +14,15 @@ def _canonical_uuid(value: str) -> str:
     return value
 
 
+ROUTING_CASE = "testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn"
+
 SCENARIOS = {
     "testRootMetadataDraftRetry": "metadata-retry",
     "testRootVoiceDraftRetry": "voices-retry",
     "testRootLegacyRecoverySuccess": "recovery-success",
     "testRootLegacyRecoveryRefusal": "recovery-refusal",
     "testRootCaptureFollowAndParticipants": "capture-follow",
+    ROUTING_CASE: "capture-follow",
 }
 
 SESSIONS = {
@@ -78,6 +81,50 @@ def _capture_frame_contains(outer, inner):
     )
 
 
+def _validate_routing(route, case):
+    if route is None and case != ROUTING_CASE:
+        return
+    expected = dict(
+        synthetic_only=True,
+        qualified=False,
+        live_audio=False,
+        revision=0,
+        mode="all",
+        included=[],
+        excluded=[],
+        state="unsupported",
+        control_request_id=None,
+        commands=[],
+    )
+    if case == ROUTING_CASE:
+        if type(route) is not dict:
+            raise ValueError("Missing synthetic routing proof")
+        request = route.get("control_request_id")
+        if not isinstance(request, str):
+            raise ValueError("Missing routing control identity")
+        _canonical_uuid(request)
+        expected.update(
+            revision=3,
+            state="active",
+            included=["test.synthetic.music"],
+            control_request_id=request,
+            commands=[
+                {"changes": {"routing_mode": "include"}, "revision": 1},
+                {
+                    "changes": {"include_bundle_ids": ["test.synthetic.music"]},
+                    "revision": 2,
+                },
+                {"changes": {"routing_mode": "all"}, "revision": 3},
+            ],
+        )
+    import json
+
+    if type(route) is not dict or json.dumps(route, sort_keys=True) != json.dumps(
+        expected, sort_keys=True
+    ):
+        raise ValueError("Foreign synthetic routing proof")
+
+
 def validate_records_audit(audit, case):
     """Validate finite hash-only fixture inventory and terminal causal receipts."""
     permitted = {
@@ -98,14 +145,90 @@ def validate_records_audit(audit, case):
         "manual_marker_cleanup",
         "recovery_validation_release",
         "capture_follow",
+        "capture_routing",
     }
     if set(audit) - permitted:
         raise ValueError("Foreign audit payload field")
     scenario = SCENARIOS.get(case)
     if audit.get("scenario") != scenario:
         raise ValueError("Foreign fixture scenario")
-    capture_follow = audit.get("capture_follow")
+    route = audit.get("capture_routing")
+    if "capture_routing" in audit and route is None:
+        raise ValueError("Null routing proof")
     if scenario == "capture-follow":
+        _validate_routing(route, case)
+    elif route is not None:
+        raise ValueError("Foreign routing proof")
+    capture_follow = audit.get("capture_follow")
+    if case == ROUTING_CASE:
+        # This journey exercises routing only, never append/idle controls.
+        keys = {
+            "seeded_rows",
+            "seed_batches",
+            "appended_rows",
+            "append_request_id",
+            "follow_transitions",
+            "screen_frame",
+            "visible_frame",
+            "window_frame",
+            "idle_entered",
+            "idle_request_id",
+            "annotation_snapshot_reads",
+            "annotation_snapshot_payload_shape",
+            "session_id",
+            "live_speaker_snapshot_reads",
+            "live_speaker_snapshot_payload_shape",
+            "live_summary_snapshot_reads",
+            "live_summary_snapshot_payload_shape",
+        }
+        import json
+
+        fixed = dict(
+            seeded_rows=80,
+            seed_batches=1,
+            appended_rows=0,
+            append_request_id=None,
+            idle_entered=False,
+            idle_request_id=None,
+            session_id="capture-follow",
+        )
+        if (
+            type(capture_follow) is not dict
+            or set(capture_follow) != keys
+            or any(
+                json.dumps(capture_follow[key]) != json.dumps(value)
+                for key, value in fixed.items()
+            )
+        ):
+            raise ValueError("Foreign routing-only Capture follow state")
+        for key, shape in (
+            ("annotation", "empty"),
+            ("live_speaker", "snapshot"),
+            ("live_summary", "session-id-only"),
+        ):
+            count = capture_follow[key + "_snapshot_reads"]
+            if (
+                type(count) is not int
+                or not 0 <= count <= 3
+                or capture_follow[key + "_snapshot_payload_shape"] not in (None, shape)
+            ):
+                raise ValueError("Foreign routing-only snapshot state")
+        trace = capture_follow["follow_transitions"]
+        if (
+            type(trace) is not list
+            or len(trace) > 16
+            or any(type(x) is not bool for x in trace)
+        ):
+            raise ValueError("Foreign routing-only follow trace")
+        frames = [
+            capture_follow[k] for k in ("screen_frame", "visible_frame", "window_frame")
+        ]
+        if any(x is not None for x in frames) and not (
+            _capture_frame_contains(frames[0], frames[1])
+            and _capture_frame_contains(frames[1], frames[2])
+        ):
+            raise ValueError("Foreign routing-only window frame")
+    elif scenario == "capture-follow":
         if (
             not isinstance(capture_follow, dict)
             or set(capture_follow)

@@ -275,6 +275,82 @@ def _request_id(value: object | None = None) -> str:
     return result
 
 
+CAPTURE_ROUTING_DETAILS_CAPABILITY = "capture_routing_details_v1"
+
+
+def capture_routing_details_version(payload: Mapping[str, object]) -> int | None:
+    """Validate optional presentation negotiation, never routing authorization."""
+    if "routing_details_version" not in payload:
+        return None
+    value = payload["routing_details_version"]
+    if type(value) is not int or value != 1:
+        raise ValueError("routing_details_version must be integer 1")
+    return value
+
+
+def capture_control_request(name: CommandName, payload: Mapping[str, object]):
+    """Validate wire fields and decode arguments; never invoke an owner effect."""
+    action = {
+        CommandName.CAPTURE_SNAPSHOT: "capture_controls_snapshot",
+        CommandName.CAPTURE_PREFERENCES: "capture_preferences",
+        CommandName.CAPTURE_INVENTORY: "capture_inventory",
+        CommandName.CAPTURE_PREFERENCES_UPDATE: "update_capture_preferences",
+    }[name]
+    detailed = None
+    if name in (CommandName.CAPTURE_SNAPSHOT, CommandName.CAPTURE_PREFERENCES_UPDATE):
+        detailed = capture_routing_details_version(payload)
+        allowed = {"routing_details_version"}
+        if name is CommandName.CAPTURE_PREFERENCES_UPDATE:
+            allowed |= {"changes", "expected_revision"}
+        if set(payload) - allowed:
+            raise ValueError("unexpected capture control payload field")
+    if name is CommandName.CAPTURE_SNAPSHOT:
+        return (
+            action,
+            (),
+            ({"routing_details_version": 1} if detailed == 1 else {}),
+            detailed,
+        )
+    if name is CommandName.CAPTURE_PREFERENCES:
+        return action, (), {}, detailed
+    if name is CommandName.CAPTURE_INVENTORY:
+        return action, (payload.get("expected_revision"),), {}, detailed
+    changes = payload.get("changes")
+    if not isinstance(changes, Mapping):
+        raise ValueError("changes must be an object")
+    return action, (changes, payload.get("expected_revision")), {}, detailed
+
+
+def capture_control_projection(
+    name: CommandName, result: Mapping[str, object], detailed: int | None
+) -> dict[str, object]:
+    """Project negotiated diagnostics without upgrading legacy routing evidence."""
+    result = dict(result)
+    if name not in (
+        CommandName.CAPTURE_SNAPSHOT,
+        CommandName.CAPTURE_PREFERENCES_UPDATE,
+    ):
+        return result
+    if detailed == 1:
+        result["routing_details_version"] = 1
+    else:
+        result.pop("routing_details_version", None)
+        routing = result.get("routing")
+        if isinstance(routing, Mapping):
+            result["routing"] = {
+                "desired": routing.get("desired"),
+                "applied": None,
+                "state": "unsupported",
+                "error": routing.get("error")
+                if routing.get("state") == "unsupported"
+                else "app routing details unavailable on this client",
+                "timing": routing.get("timing")
+                if routing.get("timing", {}).get("availability") == "unavailable"
+                else {"availability": "unavailable"},
+            }
+    return result
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeCommand:
     """Validated command crossing the TUI/native boundary."""

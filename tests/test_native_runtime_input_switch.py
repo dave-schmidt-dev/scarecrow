@@ -453,3 +453,21 @@ def test_committed_production_switch_never_overlaps_aggregates(tmp_path, monkeyp
     assert runtime.dispatch(command("switch_input", "switch", device_id=0)).ok
     assert owner.aec_capture is replacement and original.stopped
     assert agg.peak == 1 and agg.live == 1
+
+
+def test_failed_reopen_switch_retains_the_owner_recorder_factory(tmp_path, monkeypatch):
+    owner, runtime, *_ = _switch_owner(
+        tmp_path, monkeypatch, start_input=lambda *_a, **_k: 0
+    )
+    chosen = _HeadlessResource()
+    calls = []
+
+    def chosen_factory(**kwargs):
+        calls.append(kwargs["output_path"])
+        return chosen
+
+    owner._recorder_factory = chosen_factory
+    owner._audio_recorder = None
+    assert runtime.dispatch(command("switch_input", "reopen", device_id=0)).ok
+    assert owner.audio_recorder is chosen
+    assert len(calls) == 1

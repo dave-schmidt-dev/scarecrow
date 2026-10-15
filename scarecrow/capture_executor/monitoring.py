@@ -123,13 +123,19 @@ class MonitoringMixin:
 
     def _monitor_capture_liveness(self) -> None:
         """Monitor raw/AEC ingress and archive writers while capture is expected."""
-        self._tap_routing.flush_requested()
         boundary = getattr(self, "_system_boundary", None)
+        if boundary is not None and boundary.take_recovery_request():
+            self._tap_routing.request_refresh(recovery=True)
+        self._tap_routing.flush_requested()
         if boundary is not None:
             runtime = self._runtime
             pending = getattr(self, "_system_close_pending", None)
             if (
                 boundary.close_requested
+                and (
+                    getattr(boundary.capture, "source_clock_ledger", None) is None
+                    or getattr(boundary.capture, "disk_write_failed", False)
+                )
                 and runtime is not None
                 and runtime.lifecycle.active is None
                 and (pending is None or pending.done)

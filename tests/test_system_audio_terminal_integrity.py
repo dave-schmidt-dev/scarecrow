@@ -396,6 +396,8 @@ def test_full_policy_admission_is_counted_and_postfence_calls_have_no_effect(sou
     visits = []
 
     class Boundary:
+        staging_epoch = None  # This fixture admits legacy PCM, never staged routing.
+
         @contextlib.contextmanager
         def raw_admission(self):
             visits.append(True)

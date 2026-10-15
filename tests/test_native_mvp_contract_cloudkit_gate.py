@@ -488,7 +488,7 @@ def test_fixture_target_excludes_production_entry_only(tmp_path) -> None:
     assert_fixture_scratch_ownership(source, runner, tmp_path)
 
 
-def test_ui_scheme_targets_owned_fixture_and_registers_three_cases(tmp_path) -> None:
+def test_ui_scheme_targets_owned_fixture_and_registers_release_cases(tmp_path) -> None:
     import xml.etree.ElementTree as ET
 
     scheme = MAC_TEST_SCHEME.with_name("ScarecrowMacUITests.xcscheme")
@@ -517,7 +517,8 @@ def test_ui_scheme_targets_owned_fixture_and_registers_three_cases(tmp_path) -> 
         ).read_text()
     )
     assert set(re.findall(r"func (test\w+)\(", journeys)) == set(CASES)
-    assert len(CASES) == 3
+    assert "testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn" in CASES
+    assert len(CASES) == 4
     assert "XCTSkip" not in source
     assert "XCUIApplication(url: url)" in source
     assert 'app!.typeText("-focus-probe")' in source
