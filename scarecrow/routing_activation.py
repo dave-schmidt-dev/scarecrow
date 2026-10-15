@@ -10,6 +10,7 @@ Passing both receipts yields ``eligible``; the host gate is a separate input.
 from __future__ import annotations
 
 import threading
+import weakref
 from collections import deque
 from dataclasses import dataclass
 
@@ -33,6 +34,22 @@ class BindingReceipt:
     capture_generation: int
     restoration_verified: bool
     evidence_kind: str = "catap-readback"
+    operation_id: str = ""
+    operation_generation: int = 0
+
+
+_BINDING_RECEIPTS = weakref.WeakValueDictionary()
+_BINDING_LOCK = threading.Lock()
+
+
+def _issue_binding_receipt(expected: BindingReceipt) -> BindingReceipt:
+    """Mint after real adapter readback; decoded/copied values are not proof."""
+    from dataclasses import replace
+
+    receipt = replace(expected, evidence_kind="catap-readback")
+    with _BINDING_LOCK:
+        _BINDING_RECEIPTS[id(receipt)] = receipt
+    return receipt
 
 
 def binding_reason(receipt: object, expected: BindingReceipt) -> str | None:
@@ -54,9 +71,14 @@ def binding_reason(receipt: object, expected: BindingReceipt) -> str | None:
         "inventory_revision",
         "inventory_generation",
         "capture_generation",
+        "operation_id",
+        "operation_generation",
     ):
         if getattr(receipt, name) != getattr(expected, name):
             return f"binding receipt mismatch: {name}"
+    with _BINDING_LOCK:
+        if _BINDING_RECEIPTS.get(id(receipt)) is not receipt:
+            return "binding receipt provenance unproven"
     return None
 
 

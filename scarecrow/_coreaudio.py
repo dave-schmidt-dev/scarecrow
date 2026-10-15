@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import logging
+import sys
 
 log = logging.getLogger(__name__)
 
@@ -91,6 +92,8 @@ _cf.CFStringGetCString.argtypes = [
     ctypes.c_uint32,
 ]
 _cf.CFStringGetCString.restype = ctypes.c_bool
+_cf.CFStringGetLength.argtypes = [ctypes.c_void_p]
+_cf.CFStringGetLength.restype = ctypes.c_long
 _cf.CFDictionaryCreateMutable.argtypes = [
     ctypes.c_void_p,
     ctypes.c_long,
@@ -428,38 +431,10 @@ def destroy_aggregate_device(device_id: int) -> bool:
 
 
 def get_audio_process_list(*, require_complete: bool = False) -> list[int]:
-    """Return AudioObjectIDs for all audio-capable processes on the system."""
-    prop = AudioObjectPropertyAddress(
-        PROP_PROCESS_OBJECT_LIST, SCOPE_GLOBAL, ELEMENT_MAIN
-    )
-    size = ctypes.c_uint32(0)
-    if (
-        _ca.AudioObjectGetPropertyDataSize(
-            SYSTEM_OBJECT, ctypes.byref(prop), 0, None, ctypes.byref(size)
-        )
-        != 0
-    ):
-        if require_complete:
-            raise RuntimeError("process-list size unavailable")
-        return []
-    if require_complete and size.value % ctypes.sizeof(ctypes.c_uint32):
-        raise RuntimeError("invalid process-list byte count")
-    n = size.value // 4
-    if require_complete and n > 512:
-        raise RuntimeError("process inventory exceeds capacity")
-    objs = (ctypes.c_uint32 * n)()
-    if (
-        _ca.AudioObjectGetPropertyData(
-            SYSTEM_OBJECT, ctypes.byref(prop), 0, None, ctypes.byref(size), objs
-        )
-        != 0
-    ):
-        if require_complete:
-            raise RuntimeError("process-list data unavailable")
-        return []
-    if require_complete and size.value != ctypes.sizeof(objs):
-        raise RuntimeError("process-list changed during observation")
-    return list(objs)
+    """Return audio-process AudioObjectIDs; strict reads reject partial/capped lists."""
+    from scarecrow.audio_app_inventory import process_object_list
+
+    return process_object_list(sys.modules[__name__], require_complete=require_complete)
 
 
 def get_audio_process_pid(object_id: int) -> int | None:
@@ -478,24 +453,10 @@ def get_audio_process_is_running_output(object_id: int) -> bool:
 
 
 def translate_pid_to_audio_object(pid: int) -> int | None:
-    """Return the AudioObjectID for a process by PID, or None if not found."""
-    prop = AudioObjectPropertyAddress(
-        PROP_TRANSLATE_PID_TO_PROCESS, SCOPE_GLOBAL, ELEMENT_MAIN
-    )
-    size = ctypes.c_uint32(4)
-    result = ctypes.c_uint32(0)
-    qualifier_pid = ctypes.c_int32(pid)
-    status = _ca.AudioObjectGetPropertyData(
-        SYSTEM_OBJECT,
-        ctypes.byref(prop),
-        4,
-        ctypes.byref(qualifier_pid),
-        ctypes.byref(size),
-        ctypes.byref(result),
-    )
-    if status != 0 or result.value == 0:
-        return None
-    return result.value
+    """Return the AudioObjectID for a PID, or None on failure/not found."""
+    from scarecrow.audio_app_inventory import translate_process_pid
+
+    return translate_process_pid(sys.modules[__name__], pid)
 
 
 def get_tap_description_pointer(tap_id: int) -> int:
@@ -512,3 +473,34 @@ def set_tap_description_pointer(tap_id: int, pointer_value: int) -> None:
     set_existing_description_pointer(
         _ca, AudioObjectPropertyAddress, tap_id, pointer_value
     )
+
+
+def get_audio_process_bundle_identity(object_id: int) -> str | None:
+    """Read identity strictly; successful NULL/empty is unattributed, not failure.
+
+    HAL CF-valued property getters transfer a retained reference to the caller.
+    Release it after decoding, including failed string conversion.
+    """
+    prop = AudioObjectPropertyAddress(
+        PROP_PROCESS_BUNDLE_ID, SCOPE_GLOBAL, ELEMENT_MAIN
+    )
+    size = ctypes.c_uint32(ctypes.sizeof(ctypes.c_void_p))
+    value = ctypes.c_void_p()
+    status = _ca.AudioObjectGetPropertyData(
+        object_id, ctypes.byref(prop), 0, None, ctypes.byref(size), ctypes.byref(value)
+    )
+    try:
+        if status or size.value != ctypes.sizeof(value):
+            raise RuntimeError("process identity unavailable")
+        if not value.value:
+            return None
+        # Oversized identities are observed but unsupported, not a HAL read
+        # failure. The cache maps this empty sentinel to a diagnostic row.
+        if _cf.CFStringGetLength(value) > 255:
+            return ""
+        buffer = ctypes.create_string_buffer(1024)
+        if not _cf.CFStringGetCString(value, buffer, len(buffer), CF_UTF8):
+            raise RuntimeError("process identity conversion unavailable")
+        return buffer.value.decode("utf-8") or None
+    finally:
+        cfrelease(value)

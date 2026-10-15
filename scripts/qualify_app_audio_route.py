@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""Owner-attended generated-tone feasibility probe; never opens the runtime gate.
+
+PCM stays in memory. Disposable apps and compiler output live only in the owned
+scratch directory. No real recordings, transcripts or meeting content are used.
+A successful readback alone is insufficient; each tone is measured independently.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import plistlib
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+FREQUENCIES = (719, 1237, 1879)
+RATE = 48000
+TONE_SWIFT = """import AppKit
+import AVFoundation
+import Foundation
+let app = NSApplication.shared
+let engine = AVAudioEngine()
+let frequency = Double(CommandLine.arguments[1])!
+var phase = 0.0
+let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+let node = AVAudioSourceNode { _, _, count, buffers -> OSStatus in
+    let list = UnsafeMutableAudioBufferListPointer(buffers)
+    for frame in 0..<Int(count) {
+        let value = Float(0.08 * sin(phase))
+        phase += 2 * Double.pi * frequency / 48000
+        for buffer in list {
+            buffer.mData!.assumingMemoryBound(to: Float.self)[frame] = value
+        }
+    }
+    return noErr
+}
+engine.attach(node)
+engine.connect(node, to: engine.mainMixerNode, format: format)
+try engine.start()
+RunLoop.main.run()
+"""
+
+
+def measure(samples, rate):
+    """Return content-free tone amplitudes and off-tone contamination."""
+    import numpy as np
+
+    data = np.asarray(samples, dtype=float)
+    if data.ndim == 2:
+        data = data.mean(axis=1)
+    if data.ndim != 1 or len(data) < rate or not np.isfinite(data).all():
+        raise ValueError("invalid or insufficient synthetic frames")
+    window = np.hanning(len(data))
+    spectrum = np.abs(np.fft.rfft(data * window)) * 2 / window.sum()
+    bins = np.fft.rfftfreq(len(data), 1 / rate)
+    tones = []
+    remaining = spectrum.copy()
+    for frequency in FREQUENCIES:
+        region = abs(bins - frequency) < 3
+        tones.append(float(spectrum[region].max(initial=0)))
+        remaining[abs(bins - frequency) < 8] = 0
+    return tones, float(math.sqrt(float((remaining**2).sum())))
+
+
+def qualify(backend, *, candidate, progress, live=False):
+    """Exercise same identities throughout; fakes cannot issue live qualification."""
+    from scarecrow.tap_routing_binding import native_macos_version
+
+    version = native_macos_version()
+    result = {
+        "schema_version": 1,
+        "candidate_id": candidate,
+        "os_version": ".".join(map(str, version)) if version else "unavailable",
+        "route_method": "same-tap",
+        "qualified": False,
+        "synthetic_verified": False,
+        "state": "unavailable",
+        "checks": {},
+        "microphone_acoustic_pickup": "not_measured",
+        "limitation": (
+            "Filtering direct system audio reduces cancellation of unselected "
+            "playback; microphone acoustic pickup is separate."
+        ),
+    }
+    identity = None
+    try:
+        backend.start()
+        identity = backend.identity()
+        if len(identity) != 3 or not all(identity):
+            raise ValueError("owned tap identity unavailable")
+        for mode in ("all", "include", "exclude", "relaunch"):
+            progress(f"Measuring generated tones: {mode}")
+            if mode == "relaunch":
+                backend.apply("include")
+                backend.restart_selected()
+            else:
+                backend.apply(mode)
+            block, rate, dropped = backend.observe()
+            if dropped or backend.identity() != identity:
+                raise ValueError("drop/glitch or tap identity changed")
+            tones, contamination = measure(block, rate)
+            present = [value > 0.015 for value in tones]
+            absent = [value < 0.002 for value in tones]
+            expected = {
+                "all": all(present),
+                "include": present[0] and absent[1] and absent[2],
+                "exclude": absent[0] and present[1] and absent[2],
+                "relaunch": present[0] and absent[1] and absent[2],
+            }[mode]
+            result["checks"][mode] = {
+                "selected_tone_present": present[0],
+                "other_tone_present": present[1],
+                "self_tone_present": present[2],
+                "unwanted_tones_absent": expected,
+                "contamination_absent": contamination < 0.005,
+            }
+            if not expected or contamination >= 0.005:
+                raise ValueError("ignored setter, permission failure or contamination")
+        result["synthetic_verified"] = True
+        result["qualified"] = live and type(backend) is HostToneProbe
+        result["state"] = "qualified" if result["qualified"] else "synthetic_only"
+    except Exception:
+        result["reason"] = "tone qualification unavailable; production remains gated"
+    finally:
+        try:
+            clean = backend.close()
+        except Exception:
+            clean = False
+        if clean is not True:
+            result.update(
+                qualified=False,
+                synthetic_verified=False,
+                state="unavailable",
+                reason="resource cleanup unproven",
+            )
+    return result
+
+
+class HostToneProbe:
+    """One disposable mic-clocked aggregate; no topology refresh fallback.
+
+    The invoking recorder must have a real HAL-attributed bundle identity. A bare
+    interpreter without that identity returns unavailable, never guesses one.
+    The live feasibility run requires an otherwise idle audio environment.
+    """
+
+    def __init__(self, args, scratch, progress):
+        self.args, self.scratch, self.progress = args, scratch, progress
+        self.handle = self.stream = None
+        self.children = []
+        self.apps = []
+        self.api = None
+        self.original = None
+        self.self_stream = None
+
+    def start(self):
+        import numpy as np
+        import sounddevice as sd
+
+        from scarecrow.audio_tap import create_mic_tap_aggregate
+        from scarecrow.tap_routing_binding import (
+            CATapRoutingBinding,
+            LazyCoreAudioTapAPI,
+            strict_process_observations,
+        )
+
+        self.api = LazyCoreAudioTapAPI()
+        if not self.api.supports_bundle_routing():
+            raise RuntimeError("macOS 26 required")
+        self.progress("Building two disposable generated-tone apps")
+        source = self.scratch / "Tone.swift"
+        source.write_text(TONE_SWIFT)
+        suffix = self.scratch.name.replace("-", "")
+        for index, frequency in enumerate(FREQUENCIES[:2]):
+            bundle_id = f"com.zerodelta.scarecrow.qualify.{suffix}.tone{index}"
+            app = self.scratch / f"Tone{index}.app" / "Contents"
+            binary = app / "MacOS" / "Tone"
+            binary.parent.mkdir(parents=True)
+            (app / "Info.plist").write_bytes(
+                plistlib.dumps(
+                    {
+                        "CFBundleIdentifier": bundle_id,
+                        "CFBundleExecutable": "Tone",
+                        "CFBundlePackageType": "APPL",
+                        "LSBackgroundOnly": True,
+                    }
+                )
+            )
+            subprocess.run(
+                ["xcrun", "swiftc", str(source), "-o", str(binary)],
+                check=True,
+                timeout=90,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.apps.append((binary, frequency, bundle_id))
+            self.children.append(
+                subprocess.Popen(
+                    [str(binary), str(frequency)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            )
+        # Open the sole capture graph before playback. This is the attended TCC
+        # boundary. The same tap/aggregate remain alive across every policy edit.
+        self.progress(
+            "Opening generated-tone capture; system audio permission may be requested"
+        )
+        self.handle = create_mic_tap_aggregate(self.args.mic_uid)
+        if self.handle is None:
+            raise RuntimeError("aggregate unavailable")
+        from scarecrow.audio_tap import existing_tap_binding
+
+        self.binding = existing_tap_binding(self.handle)
+        self.adapter = CATapRoutingBinding(self.api)
+        self.original = self.api.read_description(self.handle.tap_id)
+        self.stream = sd.InputStream(
+            device=self.handle.device_index,
+            samplerate=self.handle.sample_rate,
+            channels=self.handle.mic_channels + self.handle.tap_channels,
+            dtype="float32",
+        )
+        self.stream.start()
+        phase = [0]
+
+        def own_tone(out, frames, _time, status):
+            if status:
+                self.self_dropped = True
+            indices = np.arange(frames) + phase[0]
+            out[:] = (0.08 * np.sin(2 * np.pi * FREQUENCIES[2] * indices / RATE))[
+                :, None
+            ]
+            phase[0] += frames
+
+        self.self_dropped = False
+        self.self_stream = sd.OutputStream(
+            samplerate=RATE, channels=2, callback=own_tone, dtype="float32"
+        )
+        self.self_stream.start()
+        deadline = time.monotonic() + 10
+        required = {app[2] for app in self.apps}
+        while time.monotonic() < deadline:
+            rows = strict_process_observations()
+            observed = {row.bundle_id for row in rows}
+            own = {
+                row.bundle_id
+                for row in rows
+                if row.pid == os.getpid() and row.bundle_id
+            }
+            if required <= observed and len(own) == 1:
+                self.own_ids = own
+                return
+            time.sleep(0.2)
+        raise RuntimeError("exact synthetic identities unavailable")
+
+    def identity(self):
+        uuid = str(self.api.read_description(self.handle.tap_id).UUID())
+        members = self.api.aggregate_tap_uuids(self.handle.aggregate_id)
+        composition = self.api.aggregate_composition(self.handle.aggregate_id)
+        if (
+            members != (self.handle.tap_uuid,)
+            or uuid != self.handle.tap_uuid
+            or composition.get("uid") != self.handle.aggregate_uid
+            or composition.get("master") != self.handle.mic_uid
+        ):
+            raise RuntimeError("owned tap/aggregate identity changed")
+        return self.handle.tap_id, uuid, self.handle.aggregate_id
+
+    def apply(self, mode):
+        from scarecrow.routing_activation import BindingReceipt
+
+        self.progress(f"Applying {mode} on the existing owned tap")
+        bundles = (
+            ()
+            if mode == "all"
+            else (self.apps[0][2],)
+            if mode == "include"
+            else tuple(sorted(self.own_ids | {self.apps[0][2]}))
+        )
+        desired = SimpleNamespace(
+            bundle_ids=bundles,
+            exclusive=mode != "include",
+            preferences_revision=1,
+            inventory_revision=1,
+            inventory_generation=1,
+            operation_generation=1,
+        )
+        expected = BindingReceipt(
+            self.args.candidate,
+            *self.identity(),
+            1,
+            1,
+            1,
+            1,
+            True,
+            operation_id=f"qualification-{mode}",
+            operation_generation=1,
+        )
+        self.adapter.verify_production(
+            self.binding, desired, lambda: True, expected=expected
+        )
+
+    def restart_selected(self):
+        child = self.children[0]
+        child.terminate()
+        child.wait(timeout=5)
+        binary, frequency, _identity = self.apps[0]
+        self.children[0] = subprocess.Popen(
+            [str(binary), str(frequency)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def observe(self):
+        import numpy as np
+
+        # Drain transition/startup frames, then inspect only generated tones.
+        rate = int(self.handle.sample_rate)
+        _, overflow = self.stream.read(rate)
+        blocks = []
+        for _ in range(2):
+            data, dropped = self.stream.read(rate)
+            overflow = overflow or dropped
+            blocks.append(data[:, self.handle.mic_channels :])
+        return np.concatenate(blocks), rate, overflow or self.self_dropped
+
+    def close(self):
+        clean = True
+        for stream in (self.self_stream, self.stream):
+            if stream is not None:
+                for action in (stream.stop, stream.close):
+                    try:
+                        action()
+                    except Exception:
+                        clean = False
+        for child in self.children:
+            try:
+                if child.poll() is None:
+                    child.terminate()
+                child.wait(timeout=5)
+            except Exception:
+                clean = False
+                try:
+                    child.kill()
+                    child.wait(timeout=5)
+                except Exception:
+                    clean = False
+        if self.handle is not None:
+            if self.original is not None:
+                try:
+                    self.api.set_description(self.handle.tap_id, self.original)
+                except Exception:
+                    clean = False
+            try:
+                from scarecrow.audio_tap import destroy_mic_tap_aggregate
+
+                destroy_mic_tap_aggregate(self.handle)
+            except Exception:
+                clean = False
+        return clean
+
+
+def main(argv=None, *, backend_factory=None, out=None, err=None):
+    """Run only with explicit attendance; injected CLI tests never qualify live."""
+    out, err = out or sys.stdout, err or sys.stderr
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", required=True, help="Exact candidate commit SHA")
+    parser.add_argument("--owner-attended", action="store_true")
+    parser.add_argument("--mic-uid", default="BuiltInMicrophoneDevice")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--scratch-root", type=Path, required=True)
+    args = parser.parse_args(argv)
+    if (
+        len(args.candidate) != 40
+        or any(c not in "0123456789abcdef" for c in args.candidate)
+        or not args.scratch_root.is_dir()
+    ):
+        parser.error("candidate must be a commit SHA and scratch-root must exist")
+    if not args.owner_attended:
+        parser.error("--owner-attended is required; no host actions were taken")
+    # Exclusive creation prevents overwrite or a collision after a long probe.
+    try:
+        target = args.output.open("x", encoding="utf-8")
+    except OSError:
+        print("Output unavailable or already exists; no host actions taken", file=err)
+        return 2
+
+    def progress(text):
+        print(text, file=err, flush=True)
+
+    success = False
+    try:
+        with (
+            target,
+            tempfile.TemporaryDirectory(
+                prefix="app-audio-", dir=args.scratch_root
+            ) as scratch,
+        ):
+            factory = backend_factory or HostToneProbe
+            result = qualify(
+                factory(args, Path(scratch), progress),
+                candidate=args.candidate,
+                progress=progress,
+                live=backend_factory is None,
+            )
+            json.dump(result, target, sort_keys=True)
+            target.write("\n")
+            target.flush()
+            os.fsync(target.fileno())
+            success = True
+        print(result["state"], file=out, flush=True)
+        return 0 if result["qualified"] or result["synthetic_verified"] else 1
+    finally:
+        if not success:
+            args.output.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

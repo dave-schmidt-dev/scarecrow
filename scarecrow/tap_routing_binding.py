@@ -1,13 +1,13 @@
 """Lazy existing-tap CATapDescription binding, independent of audio ownership.
 
-Constructing this module or its adapters never loads a framework. The owner
-checkpoint can verify injected bindings, but cannot activate production routing.
+Constructing this module or its adapters never loads a framework. Production
+receipts require unchanged declared native methods and independent owner context;
+activation additionally requires producer evidence and the owner-held host gate.
 """
 
 from __future__ import annotations
 
 import ctypes
-from collections.abc import Callable
 from dataclasses import dataclass
 
 from scarecrow.audio_app_inventory import (
@@ -15,6 +15,20 @@ from scarecrow.audio_app_inventory import (
     AppObservation,
     AudioAppInventory,
 )
+
+
+def native_macos_version() -> tuple[int, int, int] | None:
+    """Resolve the real native OS version lazily, bypassing SDK compatibility."""
+    try:
+        from Foundation import NSProcessInfo
+
+        version = NSProcessInfo.processInfo().operatingSystemVersion()
+        values = (version.majorVersion, version.minorVersion, version.patchVersion)
+        if any(type(value) is not int or value < 0 for value in values):
+            return None
+        return values
+    except Exception:
+        return None
 
 
 class RoutingBindingUnavailableError(RuntimeError):
@@ -62,7 +76,11 @@ class LazyCoreAudioTapAPI:
         from scarecrow import _coreaudio
 
         pointer = _coreaudio.get_tap_description_pointer(tap_id)
-        return objc.objc_object(c_void_p=pointer)
+        try:
+            # The HAL getter owns +1; the copied proxy survives its release.
+            return objc.objc_object(c_void_p=pointer).copy()
+        finally:
+            _coreaudio.cfrelease(pointer)
 
     def set_description(self, tap_id: int, description) -> None:
         """Set tdsc on the same supplied AudioObjectID."""
@@ -71,6 +89,79 @@ class LazyCoreAudioTapAPI:
         from scarecrow import _coreaudio
 
         _coreaudio.set_tap_description_pointer(tap_id, objc.pyobjc_id(description))
+
+    def supports_bundle_routing(self) -> bool:
+        """Check the OS before loading ObjC's 26-only selectors."""
+        version = native_macos_version()
+        return version is not None and version >= (26, 0, 0)
+
+    def aggregate_tap_uuids(self, aggregate_id: int) -> tuple[str, ...]:
+        """Read aggregate membership, releasing the caller-owned CFArray."""
+        import objc
+
+        from scarecrow import _coreaudio
+
+        pointer = read_existing_description_pointer(
+            _coreaudio._ca,
+            _coreaudio.AudioObjectPropertyAddress,
+            aggregate_id,
+            selector=b"tap#",
+        )
+        try:
+            return tuple(str(value) for value in objc.objc_object(c_void_p=pointer))
+        finally:
+            _coreaudio.cfrelease(pointer)
+
+    def aggregate_composition(self, aggregate_id: int) -> dict:
+        """Copy the full aggregate composition while its CF owner is retained."""
+        import objc
+
+        from scarecrow import _coreaudio
+
+        pointer = read_existing_description_pointer(
+            _coreaudio._ca,
+            _coreaudio.AudioObjectPropertyAddress,
+            aggregate_id,
+            selector=b"acom",
+        )
+        try:
+
+            def plain(value):
+                if hasattr(value, "items"):
+                    return {str(key): plain(item) for key, item in value.items()}
+                if not isinstance(
+                    value, (str, bytes, int, float, bool, type(None))
+                ) and hasattr(value, "__iter__"):
+                    return tuple(plain(item) for item in value)
+                return value
+
+            return plain(objc.objc_object(c_void_p=pointer))
+        finally:
+            _coreaudio.cfrelease(pointer)
+
+
+# Freeze the declared implementations before any test/consumer overrides. These
+# distinguish ordinary injected adapters from native evidence, not hostile Python.
+_DECLARED_API_METHODS = tuple(
+    (name, getattr(LazyCoreAudioTapAPI, name))
+    for name in (
+        "read_description",
+        "set_description",
+        "aggregate_composition",
+        "aggregate_tap_uuids",
+        "supports_bundle_routing",
+    )
+)
+
+
+def _declared_native_api(api) -> bool:
+    """Deny production provenance after any instance/class method substitution."""
+    return type(api) is LazyCoreAudioTapAPI and all(
+        name not in vars(api)
+        and vars(LazyCoreAudioTapAPI).get(name) is declared
+        and getattr(getattr(api, name), "__func__", None) is declared
+        for name, declared in _DECLARED_API_METHODS
+    )
 
 
 class CATapRoutingBinding:
@@ -117,12 +208,88 @@ class CATapRoutingBinding:
                 "tap topology properties unavailable"
             ) from exc
 
-    def verify(
-        self, binding: ExistingTapBinding, desired, current: Callable[[], bool]
-    ) -> dict:
+    def verify(self, binding, desired, current):
         """Exercise property application only in an explicitly injected fixture."""
         if not self.fixture_only:
             raise RoutingBindingUnavailableError("production activation unavailable")
+        return self._verify(binding, desired, current)
+
+    def verify_production(self, binding, desired, current, *, expected):
+        """Normalize native property failures without publishing partial proof."""
+        try:
+            return self._verify_production(binding, desired, current, expected=expected)
+        except RoutingBindingUnavailableError:
+            raise
+        except Exception as exc:
+            raise RoutingBindingUnavailableError(
+                "production binding unavailable"
+            ) from exc
+
+    def _verify_production(self, binding, desired, current, *, expected):
+        """Read back this owned tap; this does not qualify acoustic live effect.
+
+        Expected context is independently captured by the owner, never derived
+        from the receipt. Injection exercises the same algorithm but cannot mint
+        real-path production evidence.
+        """
+        from scarecrow.routing_activation import BindingReceipt, _issue_binding_receipt
+
+        native_before = _declared_native_api(self.api)
+        if self.fixture_only or not self.api.supports_bundle_routing():
+            raise RoutingBindingUnavailableError(
+                "macOS 26 bundle selectors unavailable"
+            )
+        if not isinstance(expected, BindingReceipt) or (
+            expected.tap_id != binding.tap_id
+            or expected.tap_uuid != binding.tap_uuid
+            or expected.aggregate_id != binding.aggregate_id
+            or expected.preferences_revision != desired.preferences_revision
+            or expected.inventory_revision != desired.inventory_revision
+            or expected.inventory_generation != desired.inventory_generation
+            or expected.operation_generation != desired.operation_generation
+            or not expected.candidate_id
+            or not expected.operation_id
+            or expected.restoration_verified is not True
+        ):
+            raise RoutingBindingUnavailableError("independent owner context mismatch")
+
+        if not current():
+            raise RoutingBindingUnavailableError("stale before topology read")
+        topology = self.api.aggregate_composition(binding.aggregate_id)
+        if (
+            topology.get("uid") != getattr(binding.resource, "aggregate_uid", None)
+            or topology.get("master") != getattr(binding.resource, "mic_uid", None)
+            or tuple(item.get("uid") for item in topology.get("subdevices", ()))
+            != (getattr(binding.resource, "mic_uid", None),)
+            or tuple(item.get("uid") for item in topology.get("taps", ()))
+            != (binding.tap_uuid,)
+            or not current()
+        ):
+            raise RoutingBindingUnavailableError("owned aggregate topology mismatch")
+
+        def fenced():
+            if not current():
+                return False
+            members = self.api.aggregate_tap_uuids(binding.aggregate_id)
+            actual_topology = self.api.aggregate_composition(binding.aggregate_id)
+            return (
+                members == (binding.tap_uuid,)
+                and actual_topology == topology
+                and current()
+            )
+
+        result = self._verify(binding, desired, fenced, production=True)
+        if not fenced():
+            raise RoutingBindingUnavailableError("stale production publication")
+        real = native_before and _declared_native_api(self.api)
+        result["evidence_kind"] = (
+            "catap-readback" if real else "synthetic-catap-readback"
+        )
+        result["receipt"] = _issue_binding_receipt(expected) if real else None
+        return result
+
+    def _verify(self, binding, desired, current, *, production=False) -> dict:
+        """Copy, set and read back without any graph creation/destruction."""
         if not current():
             raise RoutingBindingUnavailableError("stale before description read")
         original = self.api.read_description(binding.tap_id)
@@ -136,6 +303,8 @@ class CATapRoutingBinding:
             changed = original.copy()
             if changed is original:
                 raise ValueError("description copy aliases original")
+            if production:
+                changed.setProcesses_([])
             changed.setBundleIDs_(list(desired.bundle_ids))
             changed.setExclusive_(desired.exclusive)
             changed.setProcessRestoreEnabled_(True)
@@ -176,6 +345,13 @@ class CATapRoutingBinding:
             raise RoutingBindingUnavailableError(
                 "existing tap description readback mismatch"
             )
+        if (
+            production
+            and not desired.bundle_ids
+            and desired.exclusive
+            and tuple(readback.processes())
+        ):
+            raise RoutingBindingUnavailableError("legacy all-mode exclusions remain")
         return {
             "state": "verified",
             "evidence_kind": "injected-hal-fixture",
@@ -201,12 +377,21 @@ def strict_process_observations(api=None) -> list[AppObservation]:
         objects = api.get_audio_process_list(require_complete=True)
         if len(objects) > MAX_APP_OBSERVATIONS:
             raise ValueError("process inventory exceeds capacity")
+        if len(set(objects)) != len(objects):
+            raise ValueError("duplicate process object identity")
         rows = []
         for object_id in objects:
             if type(object_id) is not int or object_id <= 0:
                 raise ValueError("invalid process object identity")
             pid = api.get_audio_process_pid(object_id)
-            bundle_id = api.get_audio_process_bundle_id(object_id)
+            strict_identity = getattr(api, "get_audio_process_bundle_identity", None)
+            if strict_identity is not None:
+                bundle_id = strict_identity(object_id)
+            else:
+                bundle_id = api.get_audio_process_bundle_id(object_id)
+                if bundle_id is None:
+                    raise ValueError("process identity read failed")
+                bundle_id = bundle_id or None
             activity = api.get_uint32_property(
                 object_id, api.PROP_PROCESS_IS_RUNNING_OUTPUT
             )
@@ -268,12 +453,14 @@ def observed_inventory(
     return inventory
 
 
-def read_existing_description_pointer(library, address_type, tap_id: int) -> int:
+def read_existing_description_pointer(
+    library, address_type, tap_id: int, *, selector=b"tdsc"
+) -> int:
     """Read pointer-sized tdsc through explicitly supplied C property symbols."""
     if type(tap_id) is not int or tap_id <= 0:
         raise RoutingBindingUnavailableError("invalid existing tap ID")
     prop = address_type(
-        int.from_bytes(b"tdsc", "big"), int.from_bytes(b"glob", "big"), 0
+        int.from_bytes(selector, "big"), int.from_bytes(b"glob", "big"), 0
     )
     pointer = ctypes.c_void_p()
     size = ctypes.c_uint32(ctypes.sizeof(pointer))

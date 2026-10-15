@@ -28,7 +28,7 @@ class CaptureControlsMixin:
         self._control_errors: dict[str, str] = {}
         self._desired_mutes: dict[str, bool] = {}
         self._applied_gains: dict[str, float] = {}
-        from scarecrow.tap_routing import OwnerTapRouting
+        from scarecrow.tap_routing_owner import OwnerTapRouting
 
         self._tap_routing = OwnerTapRouting(self)
 
@@ -88,15 +88,15 @@ class CaptureControlsMixin:
                         self.set_gain(source, getattr(desired, field))
             elif hasattr(self, "_default_cfg"):
                 CaptureControlsMixin._reconcile_startup_gains(self)
-            if set(changes) & {
-                "routing_mode",
-                "include_bundle_ids",
-                "exclude_bundle_ids",
-            }:
-                self._tap_routing.reconcile(
-                    getattr(self, "current_operation_token", None), desired
-                )
-            return self.capture_controls_snapshot()
+        if set(changes) & {
+            "routing_mode",
+            "include_bundle_ids",
+            "exclude_bundle_ids",
+        }:
+            self._tap_routing.reconcile(
+                getattr(self, "current_operation_token", None), desired
+            )
+        return self.capture_controls_snapshot()
 
     def _init_system_boundary(self, system_provenance, strict_system_routing) -> None:
         """Keep ordinary PCM unqualified; enforce policy only on explicit opt-in."""

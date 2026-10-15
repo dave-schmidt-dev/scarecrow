@@ -1,0 +1,360 @@
+"""Owner-admitted inventory and same-owned-tap routing operations."""
+
+from __future__ import annotations
+
+import threading
+
+from scarecrow.capture_lifecycle import OperationKind
+
+
+class OwnerTapRouting:
+    """Policy binding diagnostics under an existing capture/lifecycle authority.
+
+    The native binder requires owner-admitted, live-qualified same-tap routing.
+    Synthetic adapters retain diagnostic-only evidence. Observer callbacks mark
+    work; the existing poll/command path refreshes under COMMAND admission.
+    """
+
+    def __init__(self, owner, adapter=None) -> None:
+        from scarecrow.tap_routing_binding import CATapRoutingBinding
+
+        self.owner = owner
+        self.adapter = adapter if adapter is not None else CATapRoutingBinding()
+        self._binding = None
+        self._resource_current = lambda: False
+        self._lock = threading.RLock()
+        self._busy = False
+        self._closed = False
+        self._requested = 0
+        self._consumed = 0
+        self._pending = None
+        self._diagnostic = {"state": "unavailable"}
+        self._verified_context = None
+        # Owner-held activation evidence: this owner's own CATap readback receipt
+        # and its system-source clock ledger. Neither exists in production yet.
+        self._binding_receipt = None
+        self._expected_binding = None
+        self._clock_ledger = None
+        self._production_inventory = False
+
+    def bind_existing(self, handle, resource_current) -> None:
+        """Borrow identity without taking the AEC's destruction ownership."""
+        from scarecrow.audio_tap import existing_tap_binding
+
+        with self._lock:
+            try:
+                self._binding = existing_tap_binding(handle)
+            except (RuntimeError, ValueError):
+                self._binding = None
+            self._resource_current = resource_current
+            self._diagnostic = {"state": "unavailable"}
+
+    def request_refresh(self) -> None:
+        """Coalesce process/workspace notifications without provider or HAL I/O."""
+        with self._lock:
+            if not self._closed:
+                self._requested += 1
+
+    def flush_requested(self) -> None:
+        """Use the existing coordinator/executor; never wait on the poll thread."""
+        runtime = self.owner._capture_controls_runtime
+        with self._lock:
+            if (
+                self._closed
+                or not (self.adapter.fixture_only or self._production_inventory)
+                or self._requested == self._consumed
+                or runtime is None
+                or not getattr(self.owner, "_recording", False)
+                or runtime.lifecycle.active is not None
+                or (self._pending is not None and not self._pending.done)
+            ):
+                return
+            requested = self._requested
+            self._consumed = requested
+
+        def admitted(token):
+            if self.adapter.fixture_only:
+                self.owner._app_inventory.refresh()
+            return self.reconcile(token, self.owner._preferences_store.snapshot())
+
+        def completed(outcome):
+            if not outcome.ok and outcome.error_code == "busy":
+                with self._lock:
+                    self._consumed = min(self._consumed, requested - 1)
+
+        self._pending = runtime.dispatch_capture_operation(
+            OperationKind.COMMAND,
+            admitted,
+            metadata={"routing_observation": requested},
+            on_complete=completed,
+        )
+
+    def reconcile(self, token, preferences) -> dict:
+        """Validate token/session/resource at every binding boundary."""
+        from dataclasses import replace
+
+        from scarecrow.routing_activation import BindingReceipt
+        from scarecrow.tap_routing import (
+            SelfIdentityProof,
+            TapIdentity,
+            compile_description,
+        )
+
+        unavailable = {
+            "state": "unavailable",
+            "evidence_kind": (
+                "injected-hal-fixture" if self.adapter.fixture_only else "unqualified"
+            ),
+        }
+        runtime = self.owner._capture_controls_runtime
+        inventory = self.owner._app_inventory
+        with self._lock:
+            binding = self._binding
+            if self._closed or self._busy or binding is None or runtime is None:
+                return unavailable
+            lifecycle = runtime.lifecycle
+            session = getattr(self.owner, "_session", None)
+            capture_generation = getattr(self.owner, "_capture_generation", None)
+            requested = self._requested
+            self._busy = True
+            self._diagnostic = unavailable
+        try:
+            if not self.adapter.fixture_only:
+                # No real query until an admitted owner explicitly holds a live
+                # qualification and requests a filtered transition. Phase 2 does
+                # not set this capability; default all mode stays independent.
+                if (
+                    getattr(self.owner, "_qualified_app_audio_route", None)
+                    != "same-tap"
+                ):
+                    return unavailable
+                if preferences.routing_mode == "all" and self._binding_receipt is None:
+                    return unavailable
+                if not self._prepare_inventory(token):
+                    return unavailable
+                inventory = self.owner._app_inventory
+            desired = compile_description(
+                TapIdentity(str(binding.tap_id), binding.tap_uuid),
+                preferences,
+                inventory,
+                SelfIdentityProof(
+                    inventory.self_bundle_ids, inventory.snapshot()["generation"]
+                ),
+                token,
+            )
+
+            if not self.adapter.fixture_only and preferences.routing_mode == "all":
+                desired = replace(desired, bundle_ids=(), exclusive=True)
+
+            def current():
+                lease = lifecycle.active
+                snapshot = inventory.snapshot()
+                return (
+                    not self._closed
+                    and self._requested == requested
+                    and lifecycle.accepting
+                    and lease is not None
+                    and lease.token is token
+                    and not lease.expired
+                    and token.kind is OperationKind.COMMAND
+                    and lifecycle.generation == token.generation
+                    and self.owner._monotonic() < token.deadline
+                    and getattr(self.owner, "_recording", False)
+                    and getattr(self.owner, "_session", None) is session
+                    and session is not None
+                    and getattr(self.owner, "_capture_generation", None)
+                    == capture_generation
+                    and self._binding is binding
+                    and binding.resource.tap_id == binding.tap_id
+                    and binding.resource.tap_uuid == binding.tap_uuid
+                    and binding.resource.aggregate_id == binding.aggregate_id
+                    and self._resource_current()
+                    and snapshot["availability"] == "available"
+                    and snapshot["revision"] == desired.inventory_revision
+                    and snapshot["generation"] == desired.inventory_generation
+                    and self.owner._preferences_store.snapshot().revision
+                    == preferences.revision
+                )
+
+            expected = None
+            if self.adapter.fixture_only:
+                result = self.adapter.verify(binding, desired, current)
+            else:
+                expected = BindingReceipt(
+                    candidate_id=getattr(self.owner, "_routing_candidate_id", ""),
+                    tap_id=binding.tap_id,
+                    tap_uuid=binding.tap_uuid,
+                    aggregate_id=binding.aggregate_id,
+                    preferences_revision=preferences.revision,
+                    inventory_revision=desired.inventory_revision,
+                    inventory_generation=desired.inventory_generation,
+                    capture_generation=capture_generation,
+                    restoration_verified=True,
+                    operation_id=token.operation_id,
+                    operation_generation=token.generation,
+                )
+                result = self.adapter.verify_production(
+                    binding, desired, current, expected=expected
+                )
+            with self._lock:
+                if current():
+                    self._binding_receipt = result.pop("receipt", None)
+                    self._expected_binding = expected
+                    self._diagnostic = result
+                    self._verified_context = (
+                        session,
+                        capture_generation,
+                        desired.inventory_revision,
+                        desired.inventory_generation,
+                        preferences.revision,
+                    )
+                    return result
+            return unavailable
+        except Exception:
+            return unavailable
+        finally:
+            with self._lock:
+                self._busy = False
+
+    def _prepare_inventory(self, token):
+        """Attach real observers only within current COMMAND admission."""
+        runtime = self.owner._capture_controls_runtime
+        lease = runtime.lifecycle.active
+        if (
+            lease is None
+            or lease.token is not token
+            or lease.expired
+            or not runtime.lifecycle.accepting
+            or token.kind is not OperationKind.COMMAND
+            or self.owner._monotonic() >= token.deadline
+        ):
+            return False
+        if not self._production_inventory:
+            from scarecrow.audio_app_inventory import (
+                subscribe_process_list,
+                subscribe_workspace,
+            )
+            from scarecrow.tap_routing_binding import (
+                observed_inventory,
+                strict_process_observations,
+            )
+
+            inventory = observed_inventory(
+                provider=strict_process_observations,
+                process_subscribe=subscribe_process_list,
+                workspace_subscribe=subscribe_workspace,
+                on_change=self.request_refresh,
+            )
+            try:
+                inventory.start(refresh=False)
+                if not inventory._started:
+                    inventory.close()
+                    return False
+            except Exception:
+                inventory.close()
+                return False
+            old_inventory = self.owner._app_inventory
+            self.owner._app_inventory = inventory
+            self._production_inventory = True
+            old_inventory.close()
+        if not self.owner._app_inventory._started:
+            return False
+        self.owner._app_inventory.refresh()
+        return self.owner._app_inventory.snapshot()["availability"] == "available"
+
+    def activation(self, clocks=None) -> dict:
+        """Active-routing decision; the host gate comes only from the owner config.
+
+        A native binding receipt, independent expected owner context and matching
+        producer-minted clock evidence are all required. Inventory, preferences,
+        session and resource changes revoke forwarded evidence. The owner-held
+        host gate remains a separate requirement; synthetic evidence never applies.
+        """
+        from scarecrow.tap_routing import TapRoutingFixture
+
+        gate = False
+        try:
+            gate = self.owner._default_cfg().ROUTING_HOST_GATE_OPEN is True
+        except Exception:
+            gate = False
+        with self._lock:
+            receipt, ledger = self._binding_receipt, self._clock_ledger
+            verified = self._verified_context
+            if self._closed or receipt is None or verified is None:
+                receipt = ledger = None
+            else:
+                try:
+                    expected = self._expected_binding
+                    if expected is None:
+                        raise ValueError("independent expected owner context absent")
+                    current = (
+                        getattr(self.owner, "_capture_generation", None),
+                        expected.inventory_revision,
+                        expected.inventory_generation,
+                        expected.preferences_revision,
+                    )
+                    if not self.adapter.fixture_only:
+                        snapshot = self.owner._app_inventory.snapshot()
+                        if (
+                            snapshot["availability"] != "available"
+                            or snapshot["revision"] != expected.inventory_revision
+                            or snapshot["generation"] != expected.inventory_generation
+                            or self.owner._preferences_store.snapshot().revision
+                            != expected.preferences_revision
+                            or getattr(self.owner, "_session", None) is not verified[0]
+                            or not getattr(self.owner, "_recording", False)
+                            or not self._resource_current()
+                        ):
+                            raise ValueError("owner context no longer current")
+                    binding = self._binding
+                    if (
+                        tuple(verified[1:]) != current
+                        or receipt.capture_generation != current[0]
+                        or binding is None
+                        or (receipt.tap_id, receipt.tap_uuid, receipt.aggregate_id)
+                        != (binding.tap_id, binding.tap_uuid, binding.aggregate_id)
+                    ):
+                        receipt = ledger = None
+                except Exception:
+                    receipt = ledger = None
+        return TapRoutingFixture.runtime_capability(
+            receipt,
+            clocks,
+            expected_binding=self._expected_binding,
+            ledger=ledger,
+            host_gate_open=gate,
+        )
+
+    def diagnostic(self) -> dict:
+        """Return sanitized readback diagnostics while owner context stays current.
+
+        This describes binding evidence only; applied routing also needs native
+        receipt provenance, expected owner context, producer clocks and host gate.
+        """
+        with self._lock:
+            if self._diagnostic.get("state") == "verified":
+                snapshot = self.owner._app_inventory.snapshot()
+                try:
+                    current = (
+                        getattr(self.owner, "_session", None),
+                        getattr(self.owner, "_capture_generation", None),
+                        snapshot["revision"],
+                        snapshot["generation"],
+                        self.owner._preferences_store.snapshot().revision,
+                    )
+                    if (
+                        not getattr(self.owner, "_recording", False)
+                        or snapshot["availability"] != "available"
+                        or not self._resource_current()
+                        or current != self._verified_context
+                    ):
+                        return {"state": "unavailable"}
+                except Exception:
+                    return {"state": "unavailable"}
+            return dict(self._diagnostic)
+
+    def close(self) -> None:
+        """Fence pending results; caller retains all capture resource ownership."""
+        with self._lock:
+            self._closed = True
+            self._diagnostic = {"state": "unavailable"}

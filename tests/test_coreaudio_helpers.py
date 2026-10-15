@@ -241,3 +241,79 @@ class TestTranslatePidToAudioObject:
         with patch.object(_mod._ca, "AudioObjectGetPropertyData", return_value=1):
             result = _mod.translate_pid_to_audio_object(1234)
         assert result is None
+
+
+class TestStrictBundleIdentity:
+    def test_actual_release_guard_skips_null_success_and_failed_status(self):
+        import pytest
+
+        for status in (0, 1):
+
+            def empty(*args, _status=status):
+                args[5]._obj.value = None
+                return _status
+
+            with (
+                patch.object(_mod._ca, "AudioObjectGetPropertyData", side_effect=empty),
+                patch.object(_mod._cf, "CFRelease") as release,
+            ):
+                if status:
+                    with pytest.raises(RuntimeError):
+                        _mod.get_audio_process_bundle_identity(101)
+                else:
+                    assert _mod.get_audio_process_bundle_identity(101) is None
+                release.assert_not_called()
+
+    def test_failed_identity_read_raises_and_releases_returned_reference(self):
+        import pytest
+
+        def failed(*args):
+            args[5]._obj.value = 123
+            return 1
+
+        with (
+            patch.object(_mod._ca, "AudioObjectGetPropertyData", side_effect=failed),
+            patch.object(_mod._cf, "CFRelease") as release,
+        ):
+            with pytest.raises(RuntimeError):
+                _mod.get_audio_process_bundle_identity(101)
+            assert release.call_args.args[0].value == 123
+
+    def test_success_and_failed_conversion_release_cf_reference(self):
+        import pytest
+
+        def data(*args):
+            args[5]._obj.value = 123
+            return 0
+
+        def string(_value, buffer, _size, _encoding):
+            buffer.value = b"com.exact.helper"
+            return True
+
+        with (
+            patch.object(_mod._ca, "AudioObjectGetPropertyData", side_effect=data),
+            patch.object(_mod._cf, "CFStringGetCString", side_effect=string) as decode,
+            patch.object(_mod._cf, "CFStringGetLength", return_value=16),
+            patch.object(_mod._cf, "CFRelease") as release,
+        ):
+            assert _mod.get_audio_process_bundle_identity(101) == "com.exact.helper"
+            decode.side_effect = lambda *_args: False
+            with pytest.raises(RuntimeError):
+                _mod.get_audio_process_bundle_identity(101)
+            assert release.call_count == 2
+
+
+def test_oversized_successfully_read_identity_is_diagnostic_without_conversion():
+    def data(*args):
+        args[5]._obj.value = 123
+        return 0
+
+    with (
+        patch.object(_mod._ca, "AudioObjectGetPropertyData", side_effect=data),
+        patch.object(_mod._cf, "CFStringGetLength", return_value=300),
+        patch.object(_mod._cf, "CFStringGetCString") as decode,
+        patch.object(_mod._cf, "CFRelease") as release,
+    ):
+        assert _mod.get_audio_process_bundle_identity(101) == ""
+        decode.assert_not_called()
+        assert release.call_count == 1
