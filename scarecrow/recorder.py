@@ -392,6 +392,7 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
             # Signal the writer to drain + close the SoundFile it owns, then join it.
             if self._writer_thread is not None:
                 self._bounded_writer_shutdown()
+            self._durable_close = False
             if self._archive_registry is not None:
                 self._archive_registry.failed_start(self._clock_context, opened=True)
                 self._archive_start_failed = self._archive_terminal_published = True
@@ -575,8 +576,11 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
                 if complete and self._incomplete_marker_path is not None:
                     self._incomplete_marker_path.unlink(missing_ok=True)
             except Exception:
+                self._durable_close = False
                 self._disk_write_failed = True
                 raise
+            if not complete:
+                self._durable_close = False
         if error is not None:
             raise error
         return self._output_path

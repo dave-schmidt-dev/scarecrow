@@ -32,65 +32,54 @@ STOPPED = "com.example.stopped"
 
 
 class Description:
+    selectors = (
+        ("name", "setName_", "name"),
+        ("UUID", "setUUID_", "UUID"),
+        ("processes", "setProcesses_", "processes"),
+        ("bundleIDs", "setBundleIDs_", "bundles"),
+        ("isMono", "setMono_", "mono"),
+        ("isExclusive", "setExclusive_", "exclusive"),
+        ("isMixdown", "setMixdown_", "mixdown"),
+        ("isPrivate", "setPrivate_", "private"),
+        ("isProcessRestoreEnabled", "setProcessRestoreEnabled_", "restore"),
+        ("isMuted", "setMuteBehavior_", "mute"),
+        ("deviceUID", "setDeviceUID_", "device"),
+        ("stream", "setStream_", "stream"),
+    )
+
     def __init__(self):
-        self.fields = {
-            "UUID": "fixture-tap",
-            "bundles": (),
-            "exclusive": True,
-            "restore": True,
-            "mute": 0,
-            "private": True,
-            "mixdown": True,
-            "mono": False,
-            "device": "keep-device",
-            "stream": 7,
-            "unknown": {"future": [1, 2]},
-        }
+        self.fields = dict(
+            name="fixture-name",
+            UUID="fixture-tap",
+            processes=(),
+            bundles=(),
+            exclusive=True,
+            restore=True,
+            mute=0,
+            private=True,
+            mixdown=True,
+            mono=False,
+            device="keep-device",
+            stream=7,
+            unknown={"future": [1, 2]},
+        )
 
-    def copy(self):
-        return copy.deepcopy(self)
+    @classmethod
+    def alloc(cls):
+        return cls()
 
-    def UUID(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["UUID"]
+    def initStereoGlobalTapButExcludeProcesses_(self, values):  # noqa: N802
+        return self
 
-    def bundleIDs(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["bundles"]
-
-    def isExclusive(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["exclusive"]
-
-    def isProcessRestoreEnabled(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["restore"]
-
-    def isMuted(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["mute"]
-
-    def setBundleIDs_(self, values):  # noqa: N802 - actual ObjC selector seam
-        self.fields["bundles"] = tuple(values)
-
-    def setExclusive_(self, value):  # noqa: N802 - actual ObjC selector seam
-        self.fields["exclusive"] = value
-
-    def setProcessRestoreEnabled_(self, value):  # noqa: N802 - actual ObjC selector seam
-        self.fields["restore"] = value
-
-    def setMuteBehavior_(self, value):  # noqa: N802 - actual ObjC selector seam
-        self.fields["mute"] = value
-
-    def isPrivate(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["private"]
-
-    def isMono(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["mono"]
-
-    def isMixdown(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["mixdown"]
-
-    def deviceUID(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["device"]
-
-    def stream(self):
-        return self.fields["stream"]
+    def __getattr__(self, selector):
+        for getter, setter, field in self.selectors:
+            if selector == getter:
+                return lambda: self.fields[field]
+            if selector == setter:
+                return lambda value: self.fields.__setitem__(
+                    field, tuple(value) if field in ("bundles", "processes") else value
+                )
+        raise AttributeError(selector)
 
 
 class API:
@@ -126,7 +115,7 @@ def rig(tmp_path):
     runtime = RuntimeCoordinator(capture=owner)
     handle = SimpleNamespace(tap_id=31, tap_uuid="fixture-tap", aggregate_id=71)
     owner._recording = True
-    owner._session = object()
+    owner._session = SimpleNamespace(append_event=lambda _event: None)
     owner._capture_generation = 12
     owner._aec_capture = SimpleNamespace(_handle=handle)
     owner._tap_routing.bind_existing(
@@ -168,6 +157,10 @@ def update(rig, mode="include", bundles=(APP, STOPPED), revision=0):
 def test_owner_command_uses_same_tap_copy_and_retains_unavailable(
     rig, mode, bundles, exclusive
 ):
+    def unlocked_read():
+        assert not rig.owner._controls_lock._is_owned()
+
+    rig.api.on_read = unlocked_read
     original = rig.api.description
     original_fields = copy.deepcopy(original.fields)
     response = update(rig, mode, () if not bundles else (APP, STOPPED))
@@ -406,6 +399,7 @@ def test_native_low_level_functions_use_only_tdsc_with_fake_library(monkeypatch)
         "injected_coreaudio", Path(__file__).parents[1] / "scarecrow/_coreaudio.py"
     )
     module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     calls = []
 
@@ -463,6 +457,7 @@ def test_lazy_native_api_uses_injected_objc_and_property_symbols(monkeypatch):
     fake = SimpleNamespace(
         get_tap_description_pointer=lambda tap: calls.append(("get", tap)) or 12,
         set_tap_description_pointer=lambda tap, ptr: calls.append(("set", tap, ptr)),
+        cfrelease=lambda ptr: calls.append(("release", ptr)),
     )
     import scarecrow
 
@@ -477,9 +472,9 @@ def test_lazy_native_api_uses_injected_objc_and_property_symbols(monkeypatch):
         ),
     )
     api = LazyCoreAudioTapAPI()
-    assert api.read_description(31) is description
+    assert api.read_description(31).fields == description.fields
     api.set_description(31, description)
-    assert calls == [("get", 31), ("set", 31, 12)]
+    assert calls == [("get", 31), ("release", 12), ("set", 31, 12)]
 
 
 @pytest.mark.parametrize("change", ["inventory", "recording", "session", "resource"])
@@ -572,16 +567,234 @@ def test_fixture_flag_cannot_enable_default_real_framework_bindings(rig, monkeyp
         pytest.fail("unqualified native loader or property call")
 
     monkeypatch.setattr(ctypes.cdll, "LoadLibrary", forbidden)
+    routing, prefs = rig.owner._tap_routing, rig.owner._preferences_store
     for api in (None, LazyCoreAudioTapAPI()):
         adapter = CATapRoutingBinding(api, fixture_only=True)
         assert adapter.fixture_only is False
-        rig.owner._tap_routing.adapter = adapter
-        response = update(
-            rig, revision=rig.owner._preferences_store.snapshot().revision
-        )
-        assert response.ok
+        routing.adapter = adapter
+        response = update(rig, revision=prefs.snapshot().revision)
+        assert response.ok and response.payload["routing"]["applied"] is None
         assert response.payload["routing"]["binding"]["state"] == "unavailable"
-        rig.owner._tap_routing.request_refresh()
-        rig.owner._tap_routing.flush_requested()
-        assert rig.owner._tap_routing._pending is None
+        routing.request_refresh()
+        routing.flush_requested()
+        if routing._pending is not None:
+            assert routing._pending.wait(2).ok
     assert rig.api.calls == []
+
+
+class SyntheticTapAPI(API):
+    """Declared synthetic adapter, never eligible to mint native receipts."""
+
+    def supports_bundle_routing(self):
+        return True
+
+    def aggregate_tap_uuids(self, _aggregate):
+        return ("fixture-tap",)
+
+    def aggregate_composition(self, _aggregate):
+        return {
+            "uid": "aggregate-uid",
+            "master": "mic-uid",
+            "subdevices": ({"uid": "mic-uid"},),
+            "taps": ({"uid": "fixture-tap"},),
+        }
+
+
+def production_case():
+    """Exercise the production algorithm with declared synthetic diagnostics."""
+    from scarecrow.routing_activation import BindingReceipt
+
+    api = fake = SyntheticTapAPI()
+    binding = ExistingTapBinding.from_handle(
+        SimpleNamespace(
+            tap_id=31,
+            tap_uuid="fixture-tap",
+            aggregate_id=71,
+            aggregate_uid="aggregate-uid",
+            mic_uid="mic-uid",
+        )
+    )
+    desired = SimpleNamespace(
+        bundle_ids=(APP,),
+        exclusive=False,
+        preferences_revision=1,
+        inventory_revision=2,
+        inventory_generation=3,
+        operation_generation=4,
+    )
+    expected = BindingReceipt(
+        "a" * 40,
+        31,
+        "fixture-tap",
+        71,
+        1,
+        2,
+        3,
+        5,
+        True,
+        operation_id="command-1",
+        operation_generation=4,
+    )
+    return CATapRoutingBinding(api), fake, binding, desired, expected
+
+
+def test_synthetic_adapter_verifies_without_native_receipt_or_applied_claim():
+    adapter, fake, binding, desired, expected = production_case()
+    result = adapter.verify_production(
+        binding, desired, lambda: True, expected=expected
+    )
+    assert fake.calls == [("read", 31), ("set", 31), ("read", 31)]
+    assert result["receipt"] is None
+    assert result["evidence_kind"] == "synthetic-catap-readback"
+
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "read",
+        "copy",
+        "set",
+        "readback",
+        "publication",
+        "uuid",
+        "membership",
+        "topology",
+        "context",
+        "os",
+    ],
+)
+def test_production_failures_never_mint_receipt_or_create_graph(monkeypatch, stage):
+    from dataclasses import replace
+
+    adapter, fake, binding, desired, expected = production_case()
+    valid = [True]
+    if stage == "copy":
+        monkeypatch.setattr(
+            Description, "alloc", classmethod(lambda cls: fake.description)
+        )
+    elif stage == "read":
+        fake.on_read = lambda: (_ for _ in ()).throw(RuntimeError("failed read"))
+    elif stage == "set":
+        fake.on_set = lambda: (_ for _ in ()).throw(RuntimeError("failed set"))
+    elif stage in ("readback", "publication"):
+        reads = [0]
+
+        def changed():
+            reads[0] += 1
+            if reads[0] == 2:
+                if stage == "readback":
+                    fake.description.fields["restore"] = False
+                else:
+                    valid[0] = False
+
+        fake.on_read = changed
+    elif stage == "uuid":
+        fake.description.fields["UUID"] = "reused-object-id"
+    elif stage == "membership":
+        adapter.api.aggregate_tap_uuids = lambda _id: ("other-tap",)
+    elif stage == "topology":
+        adapter.api.aggregate_composition = lambda _id: {}
+    elif stage == "context":
+        expected = replace(expected, operation_generation=99)
+    else:
+        adapter.api.supports_bundle_routing = lambda: False
+    with pytest.raises(RoutingBindingUnavailableError):
+        adapter.verify_production(binding, desired, lambda: valid[0], expected=expected)
+    assert all(call[0] in ("read", "set") for call in fake.calls)
+
+
+def test_production_all_policy_restores_legacy_empty_exclusion_list(monkeypatch):
+    adapter, fake, binding, desired, expected = production_case()
+    desired.bundle_ids, desired.exclusive = (), True
+    result = adapter.verify_production(
+        binding, desired, lambda: True, expected=expected
+    )
+    assert result["bundle_ids"] == [] and result["exclusive"] is True
+    assert fake.description.processes() == ()
+    assert result["process_restore_enabled"] is True  # policy, not acoustic proof
+
+
+def test_lazy_api_releases_hal_description_even_if_clone_fails(monkeypatch):
+    import scarecrow
+
+    releases = []
+    fake = SimpleNamespace(
+        get_tap_description_pointer=lambda _tap: 99, cfrelease=releases.append
+    )
+    monkeypatch.setattr(scarecrow, "_coreaudio", fake)
+    monkeypatch.setitem(
+        sys.modules,
+        "objc",
+        SimpleNamespace(objc_object=lambda **kw: Description()),
+    )
+    monkeypatch.setattr(
+        Description,
+        "alloc",
+        classmethod(lambda cls: (_ for _ in ()).throw(ValueError())),
+    )
+    with pytest.raises(ValueError):
+        LazyCoreAudioTapAPI().read_description(31)
+    assert releases == [99]
+
+
+@pytest.mark.parametrize("failure", [None, "getter", "setter", "alias"])
+def test_clone_preserves_fields_and_original_on_failure(monkeypatch, failure):
+    from scarecrow.tap_routing_binding import clone_tap_description
+
+    original = Description()
+    original.fields.update(
+        processes=[11, 22],
+        bundles=[APP, STOPPED],
+        mono=True,
+        private=False,
+        mixdown=False,
+        restore=False,
+        mute=2,
+    )
+    before = copy.deepcopy(original.fields)
+    if failure == "getter":
+        original.stream = lambda: (_ for _ in ()).throw(ValueError())
+    elif failure == "setter":
+        broken = Description()
+        broken.setStream_ = lambda value: (_ for _ in ()).throw(ValueError())
+        monkeypatch.setattr(Description, "alloc", classmethod(lambda cls: broken))
+    elif failure == "alias":
+        monkeypatch.setattr(Description, "alloc", classmethod(lambda cls: original))
+    if failure:
+        with pytest.raises((ValueError, RoutingBindingUnavailableError)):
+            clone_tap_description(original)
+    else:
+        cloned = clone_tap_description(original)
+        assert cloned is not original
+        for getter, _setter, _field in Description.selectors:
+            old, new = getattr(original, getter)(), getattr(cloned, getter)()
+            if getter in ("processes", "bundleIDs"):
+                assert tuple(old) == tuple(new)
+            else:
+                assert old == new
+        original.fields["processes"].append(33)
+        assert tuple(cloned.processes()) == (11, 22)
+        original.fields["processes"].pop()
+    assert original.fields == before
+
+
+def test_real_owned_catap_description_clone_without_hal():
+    import CoreAudio
+
+    from scarecrow.tap_routing_binding import clone_tap_description
+
+    kind = CoreAudio.CATapDescription
+    original = kind.alloc().initStereoGlobalTapButExcludeProcesses_([11, 22])
+    original.setName_("synthetic owned clone")
+    original.setBundleIDs_([APP, STOPPED])
+    original.setProcessRestoreEnabled_(True)
+    original.setMuteBehavior_(2)
+    original.setPrivate_(True)
+    original.setDeviceUID_("synthetic-device")
+    original.setStream_(7)
+    cloned = clone_tap_description(original)
+    assert cloned is not original
+    for getter, _setter, _field in Description.selectors:
+        assert getattr(cloned, getter)() == getattr(original, getter)()
+    cloned.setProcesses_([33])
+    assert tuple(original.processes()) == (11, 22)

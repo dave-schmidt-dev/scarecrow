@@ -12,6 +12,7 @@ import soundfile as sf
 from scarecrow.routing_activation import (
     BindingReceipt,
     ReceiptProvenance,
+    _issue_binding_receipt,
     decide_activation,
 )
 from scarecrow.source_sample_clock import (
@@ -29,7 +30,9 @@ CTX = ClockContext(
     "rec-1", 1, "system", "seg-1", "asset-1", "epoch-1", 16000,
     ("mono",), "0" * 64, "1", None, "res-1",
 )  # fmt: skip
-BIND = BindingReceipt("cand-1", 7, "uuid-7", 9, 1, 3, 4, 1, True)
+BIND = _issue_binding_receipt(
+    BindingReceipt("cand-1", 7, "uuid-7", 9, 1, 3, 4, 1, True)
+)
 OWNER = SourceClockLedger(CTX)  # stands in for the owner-held producer ledger
 _IDS = itertools.count()
 
@@ -214,7 +217,7 @@ def test_owner_activation_gate_comes_only_from_config_and_sys_receipts_absent():
     from types import SimpleNamespace
 
     from scarecrow.config import Config
-    from scarecrow.tap_routing import OwnerTapRouting
+    from scarecrow.tap_routing_owner import OwnerTapRouting
 
     assert Config().ROUTING_HOST_GATE_OPEN is False
 
@@ -222,10 +225,12 @@ def test_owner_activation_gate_comes_only_from_config_and_sys_receipts_absent():
         cfg = Config()
         cfg.ROUTING_HOST_GATE_OPEN = open_
         routing = OwnerTapRouting(
-            SimpleNamespace(_default_cfg=lambda: cfg, _capture_generation=1)
+            SimpleNamespace(_default_cfg=lambda: cfg, _capture_generation=1),
+            adapter=SimpleNamespace(fixture_only=True),
         )
         if held:  # owner's own readback receipt, verified context and ledger
             routing._binding_receipt = BIND
+            routing._expected_binding = replace(BIND)
             routing._binding = SimpleNamespace(
                 tap_id=7, tap_uuid="uuid-7", aggregate_id=9
             )
@@ -247,12 +252,13 @@ def test_owner_activation_ignores_caller_fabricated_binding_and_context():
     from types import SimpleNamespace
 
     from scarecrow.config import Config
-    from scarecrow.tap_routing import OwnerTapRouting
+    from scarecrow.tap_routing_owner import OwnerTapRouting
 
     cfg = Config()
     cfg.ROUTING_HOST_GATE_OPEN = True
     routing = OwnerTapRouting(
-        SimpleNamespace(_default_cfg=lambda: cfg, _capture_generation=1)
+        SimpleNamespace(_default_cfg=lambda: cfg, _capture_generation=1),
+        adapter=SimpleNamespace(fixture_only=True),
     )
     forged_ctx = replace(CTX, resource_incarnation="forged")
     for kw in (
@@ -266,6 +272,7 @@ def test_owner_activation_ignores_caller_fabricated_binding_and_context():
     out = routing.activation([acked(ledger=caller_ledger)])
     assert out["availability"] == "unsupported" and out["applied"] is None
     routing._binding_receipt = BIND
+    routing._expected_binding = replace(BIND)
     routing._clock_ledger = OWNER
     routing._verified_context = (None, 1, 3, 4, 1)
     assert routing.activation([acked()])["applied"] is None  # no owner tap bound
@@ -307,3 +314,246 @@ def test_routing_and_aec_observations_reach_session_events_unmodified(tmp_path):
         assert event["start_sample"] is None and event["end_sample"] is None
     replayed = [json.loads(json.dumps(e)) for e in session.events]
     assert replayed == session.events
+
+
+@pytest.fixture
+def production_owner(tmp_path, monkeypatch):
+    """Run nonfixture owner branches with every host dependency replaced."""
+    from types import SimpleNamespace
+
+    from scarecrow.audio_app_inventory import AppObservation, AudioAppInventory
+    from scarecrow.capture_executor import HeadlessCaptureExecutor
+    from scarecrow.capture_preferences import CapturePreferencesStore
+    from scarecrow.native_runtime import RuntimeCoordinator
+    from tests.test_tap_routing_owner import production_case
+
+    adapter, api, binding, _desired, _expected = production_case()
+    callbacks, cleanup, observations = [], [], []
+
+    def subscribe(callback):
+        callbacks.append(callback)
+        return lambda: cleanup.append(True)
+
+    def observe():
+        observations.append(True)
+        return [AppObservation("com.example.app", 111)]
+
+    monkeypatch.setattr(
+        "scarecrow.audio_app_inventory.subscribe_process_list", subscribe
+    )
+    monkeypatch.setattr("scarecrow.audio_app_inventory.subscribe_workspace", subscribe)
+    monkeypatch.setattr(
+        "scarecrow.tap_routing_binding.strict_process_observations", observe
+    )
+    old = AudioAppInventory(lambda: [AppObservation("com.example.app", 111)])
+    old.refresh()
+    owner = HeadlessCaptureExecutor(
+        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json"),
+        app_inventory=old,
+        routing_binding=adapter,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    handle = binding.resource
+    owner._recording, owner._session, owner._capture_generation = True, object(), 1
+    owner._aec_capture = SimpleNamespace(_handle=handle)
+    owner._routing_candidate_id = "a" * 40
+    owner._tap_routing.bind_existing(
+        handle, lambda: owner._aec_capture._handle is handle
+    )
+    rig = SimpleNamespace(
+        owner=owner,
+        runtime=runtime,
+        api=api,
+        old=old,
+        callbacks=callbacks,
+        cleanup=cleanup,
+        observations=observations,
+    )
+    yield rig
+    owner._recording = False
+    owner._session = owner._aec_capture = None
+    owner.close_capture_controls()
+    runtime.shutdown()
+
+
+def production_update(rig, mode="include"):
+    from tests._native_runtime_support import command
+
+    return rig.runtime.dispatch(
+        command(
+            "capture_preferences_update",
+            changes={
+                "routing_mode": mode,
+                "include_bundle_ids": ["com.example.app"],
+            },
+            expected_revision=0,
+        )
+    )
+
+
+@pytest.mark.parametrize("qualified,mode", [(False, "include"), (True, "all")])
+def test_nonfixture_unqualified_or_fresh_all_never_starts_inventory_or_hal(
+    production_owner, qualified, mode
+):
+    rig = production_owner
+    if qualified:
+        rig.owner._qualified_app_audio_route = "same-tap"
+    previous = rig.old.snapshot()
+    result = production_update(rig, mode)
+    assert result.ok and rig.owner._tap_routing.diagnostic()["state"] == "unavailable"
+    assert not rig.api.calls and not rig.callbacks and not rig.observations
+    assert rig.owner._app_inventory is rig.old and rig.old.snapshot() == previous
+
+
+def test_nonfixture_refresh_is_requested_without_io_and_scheduled_once(
+    production_owner,
+):
+    rig = production_owner
+    rig.owner._qualified_app_audio_route = "same-tap"
+    assert production_update(rig).ok
+    controller = rig.owner._tap_routing
+    assert controller._production_inventory and rig.owner._app_inventory is not rig.old
+    assert len(rig.observations) == 1 and len(rig.api.calls) == 3
+    for callback in rig.callbacks:
+        callback()
+        callback()
+    assert len(rig.observations) == 1 and len(rig.api.calls) == 3
+    assert rig.owner._app_inventory.snapshot()["availability"] == "stale"
+    controller.flush_requested()
+    assert controller._pending.wait(2).ok
+    assert len(rig.observations) == 2 and len(rig.api.calls) == 6
+    controller.flush_requested()
+    assert len(rig.observations) == 2 and len(rig.api.calls) == 6
+
+
+@pytest.mark.parametrize("failure", ["subscribe", "start"])
+def test_nonfixture_failed_replacement_start_closes_new_and_keeps_old(
+    production_owner, monkeypatch, failure
+):
+    from types import SimpleNamespace
+
+    rig = production_owner
+    rig.owner._qualified_app_audio_route = "same-tap"
+    previous = rig.old.snapshot()
+    closed = []
+
+    def failed(*args, **kwargs):
+        raise RuntimeError("injected start failure")
+
+    if failure == "subscribe":
+        monkeypatch.setattr("scarecrow.audio_app_inventory.subscribe_workspace", failed)
+    else:
+        monkeypatch.setattr(
+            "scarecrow.tap_routing_binding.observed_inventory",
+            lambda **kw: SimpleNamespace(
+                start=failed, close=lambda: closed.append(True)
+            ),
+        )
+    assert production_update(rig).ok
+    assert rig.owner._app_inventory is rig.old
+    assert rig.old._started and rig.old.snapshot() == previous
+    assert not rig.owner._tap_routing._production_inventory
+    assert not rig.api.calls and not rig.observations
+    assert (rig.cleanup if failure == "subscribe" else closed) == [True]
+    requested = rig.owner._tap_routing._requested
+    for callback in rig.callbacks:
+        callback()
+    assert rig.owner._tap_routing._requested == requested
+
+
+@pytest.mark.parametrize("change", ["inventory", "preferences", "session", "resource"])
+def test_nonfixture_activation_rechecks_current_owner_context(
+    production_owner, monkeypatch, change
+):
+    from types import SimpleNamespace
+
+    rig = production_owner
+    rig.owner._qualified_app_audio_route = "same-tap"
+    assert production_update(rig).ok
+    controller = rig.owner._tap_routing
+    controller._clock_ledger = SourceClockLedger(CTX)
+    clocks = [acked(ledger=controller._clock_ledger)]
+    monkeypatch.setattr(
+        rig.owner, "_default_cfg", lambda: SimpleNamespace(ROUTING_HOST_GATE_OPEN=True)
+    )
+    # Synthetic readback cannot apply. Hold an unminted receipt-shaped value
+    # only to test which owner evidence would be forwarded or revoked.
+    controller._binding_receipt = replace(controller._expected_binding)
+    assert controller.activation(clocks)["applied"] is None
+    forwarded = []
+
+    def observe_forwarding(binding, clocks, **kwargs):
+        forwarded.append((binding, kwargs["ledger"]))
+        return {"applied": None}
+
+    monkeypatch.setattr(
+        "scarecrow.tap_routing.TapRoutingFixture.runtime_capability", observe_forwarding
+    )
+    controller.activation(clocks)
+    assert forwarded[-1] == (controller._binding_receipt, controller._clock_ledger)
+    if change == "inventory":
+        rig.owner._app_inventory.invalidate()
+    elif change == "preferences":
+        rig.owner._preferences_store.update({"routing_mode": "exclude"}, 1)
+    elif change == "session":
+        rig.owner._session = object()
+    else:
+        rig.owner._aec_capture._handle = object()
+    assert controller.activation(clocks)["applied"] is None
+    assert forwarded[-1] == (None, None)
+    assert len(rig.api.calls) == 3  # Activation checks cache/owner state, never HAL.
+
+
+@pytest.mark.parametrize("scope", ["instance", "class"])
+@pytest.mark.parametrize(
+    "method",
+    [
+        "read_description",
+        "set_description",
+        "aggregate_composition",
+        "aggregate_tap_uuids",
+        "supports_bundle_routing",
+    ],
+)
+def test_each_method_override_revokes_native_api_identity_without_host_calls(
+    monkeypatch, scope, method
+):
+    from scarecrow.tap_routing_binding import LazyCoreAudioTapAPI, _declared_native_api
+
+    api = LazyCoreAudioTapAPI()
+    assert _declared_native_api(api)
+    monkeypatch.setattr(
+        api if scope == "instance" else LazyCoreAudioTapAPI, method, lambda *args: None
+    )
+    assert not _declared_native_api(api)
+
+
+@pytest.mark.parametrize("scope", ["instance", "class"])
+def test_patched_actual_api_can_only_publish_synthetic_diagnostic(monkeypatch, scope):
+    from scarecrow.tap_routing_binding import CATapRoutingBinding, LazyCoreAudioTapAPI
+    from tests.test_tap_routing_owner import production_case
+
+    synthetic, fake, binding, desired, expected = production_case()
+    api = LazyCoreAudioTapAPI()
+    for name in (
+        "read_description",
+        "set_description",
+        "aggregate_composition",
+        "aggregate_tap_uuids",
+        "supports_bundle_routing",
+    ):
+        callback = getattr(synthetic.api, name)
+        if scope == "class":
+
+            def delegated(_self, *args, _callback=callback):
+                return _callback(*args)
+
+            monkeypatch.setattr(LazyCoreAudioTapAPI, name, delegated)
+        else:
+            monkeypatch.setattr(api, name, callback)
+    result = CATapRoutingBinding(api).verify_production(
+        binding, desired, lambda: True, expected=expected
+    )
+    assert fake.calls == [("read", 31), ("set", 31), ("read", 31)]
+    assert result["receipt"] is None
+    assert result["evidence_kind"] == "synthetic-catap-readback"
