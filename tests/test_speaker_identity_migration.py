@@ -649,7 +649,26 @@ def test_canonical_correction_quarantines_raw_reference_without_mutation(
             RecordingDocumentStore(tmp_path).load_document("recording")
         )
     )
-    assert len(origins) == 1 and origins[0]["provenance"] == "human"
+    assert len(origins) == 2
+    assert {origin["entry_id"] for origin in origins} == {None, "line_0"}
+    for origin in origins:
+        assert origin["provenance"] == "human"
+        assert (
+            origin["recording_id"],
+            origin["run_id"],
+            origin["segment_id"],
+            origin["source"],
+            origin["cluster_label"],
+            origin["source_sha256"],
+        ) == ("recording", "run-A", "1", "sys", "SPEAKER_00", doc.source_sha256)
+        assert [
+            match.reference_id
+            for match in lib.match_references(
+                v, compat, config_binding=cfg, corrected_origins=[origin]
+            )
+        ] == ([] if excluded else [rid])
+    anchored = next(origin for origin in origins if origin["entry_id"] == "line_0")
+    assert anchored["confirm_whole_entry"] is True
     matches = lib.match_references(
         v, compat, config_binding=cfg, corrected_origins=origins
     )

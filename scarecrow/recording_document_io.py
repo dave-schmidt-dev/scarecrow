@@ -412,7 +412,17 @@ def load_source_entries(session_dir: Path):
     except OSError as exc:
         raise DocumentCorruptError(f"could not read transcript.jsonl: {exc}") from exc
 
-    return parse_source_entries(transcript_bytes)
+    source, entries = parse_source_entries(transcript_bytes)
+    from .session.archive_turn_spans import JOURNAL_NAME
+
+    if any(
+        (session_dir / name).exists() or (session_dir / name).is_symlink()
+        for name in (JOURNAL_NAME, JOURNAL_NAME + ".incomplete")
+    ):
+        from .poststop_speaker_reconciliation import bind_archive_memberships
+
+        entries = bind_archive_memberships(session_dir, session_dir.name, entries)
+    return source, entries
 
 
 def parse_source_entries(transcript_bytes: bytes):
@@ -511,6 +521,23 @@ def parse_source_entries(transcript_bytes: bytes):
     return source_sha256, entries
 
 
+def source_entry_anchors(transcript_bytes: bytes) -> dict:
+    """Bind C journal line hashes to original canonical document entry anchors."""
+    from .recording_document import compute_digest, compute_entry_digest
+
+    result = {}
+    for index, raw in enumerate(transcript_bytes.splitlines(keepends=True)):
+        if not raw.strip():
+            continue
+        event = json.loads(raw)
+        if event.get("type") == "transcript":
+            result[f"line_{index}"] = {
+                "source_digest": compute_entry_digest(event),
+                "raw_line_digest": compute_digest(raw),
+            }
+    return result
+
+
 def display_segments_of(source: str) -> dict:
     """Map each event digest to its 1-based display segment (pure)."""
     from .recording_document import compute_entry_digest
@@ -528,6 +555,22 @@ def display_segments_of(source: str) -> dict:
 
 def load_display_evidence(session_dir: Path) -> dict:
     """Load legacy display inputs without promoting them to membership evidence."""
+    from .session.archive_turn_spans import JOURNAL_NAME
+
+    if (session_dir / JOURNAL_NAME).exists() or (
+        session_dir / JOURNAL_NAME
+    ).is_symlink():
+        from .poststop_speaker_reconciliation import reconcile_recording
+
+        receipt = reconcile_recording(session_dir, session_dir.name)
+        # Qualified-clock recordings never use legacy elapsed/nearest/ordinal
+        # diarization display fallback when exact membership is unavailable.
+        return {
+            "display_segments": {},
+            "sidecars": {},
+            "segment_map_present": True,
+            "poststop_reconciliation": receipt,
+        }
     source = _read_file_safe(session_dir / "transcript.jsonl").decode("utf-8")
     display_segments = display_segments_of(source)
     sidecars = {}

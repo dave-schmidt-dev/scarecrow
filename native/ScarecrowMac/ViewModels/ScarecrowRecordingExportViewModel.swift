@@ -22,7 +22,11 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
         didSet { if options != oldValue { navigationChanged() } }
     }
     @Published public private(set) var artifact: ScarecrowRecordingExportArtifact?
-    @Published public var sharedArtifact: ScarecrowRecordingExportArtifact?
+    @Published public var sharedArtifact: ScarecrowRecordingExportArtifact? {
+        didSet { if sharedArtifact == nil { clearSharedCopy() } }
+    }
+    @Published public private(set) var sharedURL: URL?
+    private var ownedShareCopy: ScarecrowOwnedShareCopy?
     @Published public private(set) var statusMessage: String?
     public var isBusy: Bool { Self.busy.value != nil }
     private let export: Export
@@ -165,18 +169,26 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
     }
 
     private static func execute(_ artifact: ScarecrowRecordingExportArtifact, action: ArtifactAction,
-                                read: @escaping @Sendable (ScarecrowRecordingExportArtifact) throws -> Data) async throws -> URL {
+                                read: @escaping @Sendable (ScarecrowRecordingExportArtifact) throws -> Data) async throws -> (url: URL, share: ScarecrowOwnedShareCopy?) {
         let worker = Task.detached {
+            let lease = try ScarecrowRecordingArchiveOperations.beginRead(
+                root: artifact.selection.root, recordingID: artifact.selection.recordingID)
+            defer { lease.close() }
             let data = try read(artifact)
+            try lease.validate()
             try Task.checkCancellation()
             if case .save(let destination) = action {
                 // Use the exact owner-selected URL; never substitute a name or extension.
                 if destination.standardizedFileURL != artifact.fileURL.standardizedFileURL {
                     try data.write(to: destination, options: .atomic)
                 }
-                return destination
+                return (url: destination, share: nil as ScarecrowOwnedShareCopy?)
             }
-            return artifact.fileURL
+            if case .share = action {
+                let copy = try ScarecrowOwnedShareCopy.make(data: data, format: artifact.options.format.rawValue)
+                return (url: copy.url, share: copy)
+            }
+            return (url: artifact.fileURL, share: nil as ScarecrowOwnedShareCopy?)
         }
         return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
     }
@@ -184,6 +196,7 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
     @discardableResult
     public func perform(_ action: ArtifactAction) -> Task<URL?, Never>? {
         guard !isPending, let artifact, artifact.options == options else { return nil }
+        if case .share = action, sharedArtifact != nil { return nil }
         let id = UUID()
         guard acquire(id) else { return nil }
         requestID = id; inFlightID = id; pendingRecordingID = artifact.selection.recordingID
@@ -192,14 +205,17 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
         let operation = Task { [weak self] () -> URL? in
             defer { if Self.busy.value == id { Self.busy.send(nil) } }
             do {
-                let destination = try await Self.execute(artifact, action: action, read: read)
+                let result = try await Self.execute(artifact, action: action, read: read)
                 guard let self, requestID == id, self.artifact == artifact, !Task.isCancelled else {
+                    if let owned = result.share { await Task.detached { owned.remove() }.value }
                     self?.drained(id); return nil
                 }
-                if case .share = action { sharedArtifact = artifact }
+                if case .share = action {
+                    clearSharedCopy(); ownedShareCopy = result.share; sharedURL = result.url; sharedArtifact = artifact
+                }
                 statusMessage = "Export ready."
                 drained(id); requestID = nil
-                return destination
+                return result.url
             } catch {
                 guard let self else { return nil }
                 if requestID == id { errorMessage = "Export action failed. \(error.localizedDescription)" }
@@ -224,7 +240,15 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
         release(id); pendingRecordingID = nil; inFlightID = nil; task = nil
     }
 
-    deinit { task?.cancel() }
+    private func clearSharedCopy() {
+        sharedURL = nil
+        if let owned = ownedShareCopy { Task.detached { owned.remove() } }
+        ownedShareCopy = nil
+    }
+    deinit {
+        task?.cancel()
+        if let owned = ownedShareCopy { Task.detached { owned.remove() } }
+    }
 
     public func navigationChanged() {
         cancel(); payload = nil; artifact = nil; sharedArtifact = nil; statusMessage = nil; errorMessage = nil
@@ -232,7 +256,7 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
 }
 
 public struct ScarecrowRecordingExportOptions: Equatable, Sendable {
-    public enum Format: String, CaseIterable, Sendable { case md, txt, json }
+    public enum Format: String, CaseIterable, Sendable { case md, txt, json, srt, vtt }
     public var format: Format = .md
     public var speakers = true
     public var timestamps = true
@@ -309,6 +333,8 @@ public struct ScarecrowRecordingExportArtifact: Identifiable, Equatable, Sendabl
 
     /// Open only the receipt's contained regular file, then bind size and digest to that descriptor.
     func verifiedBytes(didReadChunk: @Sendable () throws -> Void = {}) throws -> Data {
+        let lease = try ScarecrowRecordingArchiveOperations.beginRead(root: selection.root, recordingID: selection.recordingID)
+        defer { lease.close() }
         let session = selection.root.appendingPathComponent(selection.recordingID, isDirectory: true)
         let directories = [selection.root, session, session.appendingPathComponent("exports", isDirectory: true), fileURL.deletingLastPathComponent()]
         guard directories.allSatisfy(ScarecrowMacRecordingAudioInventory.directory),
@@ -325,13 +351,14 @@ public struct ScarecrowRecordingExportArtifact: Identifiable, Equatable, Sendabl
         }
         var data = Data()
         while let chunk = try handle.read(upToCount: min(1024 * 1024, byteCount - data.count + 1)), !chunk.isEmpty {
-            try Task.checkCancellation()
+            try lease.validate()
             data.append(chunk)
             try didReadChunk()
             guard try zip(directories, directoryIdentities).allSatisfy({
                 try ScarecrowRecordingArchiveOperations.Identity(path: $0.0).sameObject(as: $0.1)
             }), data.count <= byteCount else { throw ScarecrowBridgeClientError.invalidFrame }
         }
+        try lease.validate()
         guard data.count == byteCount,
               SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == sha256,
               initial == (try ScarecrowRecordingArchiveOperations.Identity(descriptor: fd)),
@@ -340,5 +367,35 @@ public struct ScarecrowRecordingExportArtifact: Identifiable, Equatable, Sendabl
             throw ScarecrowBridgeClientError.invalidFrame
         }
         return data
+    }
+}
+
+
+private struct ScarecrowOwnedShareCopy: Sendable {
+    let url: URL
+    let directory: URL
+    let identity: ScarecrowRecordingArchiveOperations.Identity
+    static func make(data: Data, format: String) throws -> Self {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("ScarecrowDocumentShare", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        guard ScarecrowMacRecordingAudioInventory.directory(root) else { throw CocoaError(.fileWriteInvalidFileName) }
+        let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        guard mkdir(directory.path, S_IRWXU) == 0 else { throw CocoaError(.fileWriteFileExists) }
+        let identity = try ScarecrowRecordingArchiveOperations.Identity(path: directory)
+        let copy = Self(url: directory.appendingPathComponent("recording.\(format)"), directory: directory, identity: identity)
+        var committed = false
+        defer { if !committed { copy.remove() } }
+        try Task.checkCancellation()
+        try data.write(to: copy.url, options: .withoutOverwriting)
+        try Task.checkCancellation()
+        committed = true
+        return copy
+    }
+    func remove() {
+        guard ScarecrowMacRecordingAudioInventory.directory(directory),
+              let current = try? ScarecrowRecordingArchiveOperations.Identity(path: directory),
+              current.sameObject(as: identity) else { return }
+        try? FileManager.default.removeItem(at: directory)
     }
 }

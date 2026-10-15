@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import stat
@@ -18,6 +19,7 @@ from .recording_document import (
     RECORDING_DOCUMENT_FILENAME,
     RECORDING_DOCUMENT_LOCK_FILENAME,
     DocumentCapacityError,
+    DocumentConflictError,
     DocumentReadOnlyError,
     DocumentSourceConflictError,
     DocumentUnsupportedVersionError,
@@ -80,6 +82,9 @@ class RecordingDocumentStore(RecordingMutationsMixin):
 
             target = DEFAULT_RECORDINGS_DIR
         self.recordings_root = Path(target).expanduser().resolve()
+        from .session.rename_handoff import RecordingFence
+
+        self.trash_fence = RecordingFence(self.recordings_root)
         self._commit_lock = threading.Lock()
         self._closed = threading.Event()
         self._publication_lock = threading.Lock()
@@ -108,6 +113,7 @@ class RecordingDocumentStore(RecordingMutationsMixin):
 
     def _commit(self, session_dir: Path, data: dict[str, object]) -> None:
         with self._commit_lock:
+            self.trash_fence.check(session_dir.name)
             if self._closed.is_set():
                 raise DocumentReadOnlyError("archive store is shutting down")
             current = compute_digest(_read_file_safe(session_dir / "transcript.jsonl"))
@@ -167,6 +173,7 @@ class RecordingDocumentStore(RecordingMutationsMixin):
 
     def validate_address(self, address: str) -> Path:
         """Validate and resolve a recording catalog address."""
+        self.trash_fence.check(address)
         return validate_session_address(self.recordings_root, address)
 
     def session_lock(self, address: str):
@@ -175,14 +182,20 @@ class RecordingDocumentStore(RecordingMutationsMixin):
 
     @contextlib.contextmanager
     def _lock_session(
-        self, session_dir: Path, timeout: float = 10.0
+        self, session_dir: Path, timeout: float = 10.0, *, _trash_owner=False
     ) -> Generator[None, None, None]:
         """Advisory file lock per recording directory across processes."""
+        permit = None if _trash_owner else self.trash_fence.acquire(session_dir.name)
         lock_file = session_dir / RECORDING_DOCUMENT_LOCK_FILENAME
         flags = os.O_RDWR | os.O_CREAT
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
-        fd = os.open(lock_file, flags, 0o600)
+        try:
+            fd = os.open(lock_file, flags, 0o600)
+        except BaseException:
+            if permit is not None:
+                permit.release()
+            raise
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise DocumentValidationError("document lock must be a regular file")
@@ -207,11 +220,18 @@ class RecordingDocumentStore(RecordingMutationsMixin):
                 fcntl.flock(fd, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
                 os.close(fd)
+            if permit is not None:
+                permit.release()
 
     def load_document(
         self, address: str, *, _resolve_summary: bool = True
     ) -> RecordingDocument:
-        """Load the revisioned document and apply anchored corrections."""
+        """Load the revisioned document under a root-scoped read permit."""
+        with self.trash_fence.admission(address):
+            return self._load_document(address, _resolve_summary=_resolve_summary)
+
+    def _load_document(self, address: str, *, _resolve_summary=True):
+        """Project source and corrections while the caller retains admission."""
         session_dir = self.validate_address(address)
         from .recording_document_io import load_source_entries
 
@@ -584,3 +604,132 @@ class RecordingDocumentStore(RecordingMutationsMixin):
             has_more=has_more,
             incomplete=is_incomplete,
         )
+
+
+TRASH_SOURCE_EXCLUDED = frozenset(
+    {".scarecrow-trash-action.json", ".recording_document.lock", ".active.claim.lock"}
+)
+
+MAX_SOURCE_BYTES = 16 * 1024**3
+MAX_SOURCE_SECONDS = 15.0
+MAX_SOURCE_ENTRIES = 8192
+MAX_SOURCE_FILES = 4096
+MAX_SOURCE_DEPTH = 8
+
+
+def source_identity(directory: Path) -> tuple[str, str]:
+    """Hash exact bounded regular-file manifest, excluding token and lock files.
+
+    SHA256 compact sorted-key JSON [{path,size,sha256},...], sorted POSIX path.
+    Limits: 16 GiB, 15 seconds, 8192 entries, 4096 files, eight directory levels.
+    Exhaustion refuses admission; it never produces an approximate digest.
+    """
+    if not directory.is_absolute() or any(
+        p.is_symlink() for p in (directory, *directory.parents)
+    ):
+        raise DocumentValidationError("Trash source must not traverse symlinks")
+    started, total, entries = time.monotonic(), 0, 0
+    manifest, directories_seen, files_seen = [], {}, {}
+
+    def stamp(path):
+        item = path.lstat()
+        return item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_mode
+
+    for current, directories, files in os.walk(directory, followlinks=False):
+        current = Path(current)
+        if len(current.relative_to(directory).parts) > MAX_SOURCE_DEPTH:
+            raise DocumentValidationError("Trash source depth exceeds bound")
+        directories_seen[current] = stamp(current)
+        if not stat.S_ISDIR(directories_seen[current][4]):
+            raise DocumentValidationError("Trash source is not a regular directory")
+        for name in directories + files:
+            entries += 1
+            if (
+                entries > MAX_SOURCE_ENTRIES
+                or time.monotonic() - started > MAX_SOURCE_SECONDS
+            ):
+                raise DocumentValidationError("Trash source entry/time bound exceeded")
+            path = current / name
+            if path.is_symlink():
+                raise DocumentValidationError("Trash source contains symlink")
+        for name in files:
+            path = current / name
+            relative = path.relative_to(directory).as_posix()
+            if relative in TRASH_SOURCE_EXCLUDED:
+                continue
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or not before.st_mode & 0o444:
+                    raise DocumentValidationError("Trash source contains special file")
+                digest = hashlib.sha256()
+                while chunk := os.read(fd, 1024 * 1024):
+                    total += len(chunk)
+                    if (
+                        total > MAX_SOURCE_BYTES
+                        or time.monotonic() - started > MAX_SOURCE_SECONDS
+                    ):
+                        raise DocumentValidationError(
+                            "Trash source byte/time bound exceeded"
+                        )
+                    digest.update(chunk)
+                after = os.fstat(fd)
+                expected = (
+                    before.st_dev,
+                    before.st_ino,
+                    before.st_size,
+                    before.st_mtime_ns,
+                    before.st_mode,
+                )
+                actual = (
+                    after.st_dev,
+                    after.st_ino,
+                    after.st_size,
+                    after.st_mtime_ns,
+                    after.st_mode,
+                )
+                if expected != actual or stamp(path) != actual:
+                    raise DocumentConflictError("Trash source changed while hashing")
+                files_seen[path] = actual
+                manifest.append(
+                    {
+                        "path": relative,
+                        "size": after.st_size,
+                        "sha256": digest.hexdigest(),
+                    }
+                )
+                if len(manifest) > MAX_SOURCE_FILES:
+                    raise DocumentValidationError("Trash source manifest exceeds bound")
+            finally:
+                os.close(fd)
+    if not directories_seen or any(
+        stamp(path) != value
+        for path, value in (*directories_seen.items(), *files_seen.items())
+    ):
+        raise DocumentConflictError("Trash source tree changed while hashing")
+    manifest.sort(key=lambda item: item["path"])
+    if not any(item["path"] == "transcript.jsonl" for item in manifest):
+        raise DocumentValidationError("Trash source transcript missing")
+    info = directories_seen[directory]
+    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest(), f"{info[0]}:{info[1]}"
+
+
+def trash_location(value):
+    from urllib.parse import unquote, urlsplit
+
+    raw = str(value)
+    parsed = urlsplit(raw)
+    if parsed.scheme:
+        if (
+            parsed.scheme != "file"
+            or parsed.netloc not in {"", "localhost"}
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise DocumentValidationError("invalid local recovery URL")
+        raw = unquote(parsed.path)
+    path = Path(raw)
+    if not path.is_absolute() or ".." in path.parts:
+        raise DocumentValidationError("explicit absolute local location required")
+    return path

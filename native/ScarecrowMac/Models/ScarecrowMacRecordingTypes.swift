@@ -23,6 +23,7 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         case rename
         case editDetails
         case shareAudio
+        case trash
         case reprocess
         case recover
     }

@@ -351,3 +351,14 @@ def test_machine_stream_rejects_applied_hidden_and_wrong_field_candidates():
                 rig.live.machine_update("t0", fields, generation=0)
     finally:
         rig.close()
+
+
+def test_poststop_membership_never_enables_live_automatic_actions():
+    from scarecrow.live_speaker_reconciliation import SuggestionConfig
+
+    with pytest.raises(ValueError):
+        SuggestionConfig("archived-invocation", "a" * 64, automatic_naming=True)
+    assert (
+        speaker_candidate(CFG, ev(clock=None), matches=[("Avery", 1.0)])["applied"]
+        is False
+    )

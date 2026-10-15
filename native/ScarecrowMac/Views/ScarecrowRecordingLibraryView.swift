@@ -1,8 +1,13 @@
+import AppKit
 import SwiftUI
 import ScarecrowShared
 
 struct ScarecrowRecordingLibraryView: View {
     @ObservedObject var library: ScarecrowMacRecordingsViewModel
+    @StateObject private var trash: ScarecrowRecordingTrash
+    @State private var confirmsTrash: ScarecrowMacRecordingRow?
+    @State private var confirmsRestore: ScarecrowRecordingTrash.Pending?
+    @State private var confirmsRemoved: ScarecrowRecordingTrash.Pending?
     @StateObject private var detail: ScarecrowRecordingDetailViewModel
     let runtimeState: ScarecrowBridgeRuntimeState
     let autoRefresh: Bool
@@ -33,10 +38,38 @@ struct ScarecrowRecordingLibraryView: View {
         self.shadowSuggestions = shadowSuggestions
         self.rename = rename; self.editDetails = editDetails; self.share = share; self.recover = recover
         _detail = StateObject(wrappedValue: ScarecrowRecordingDetailViewModel(client: client))
+        _trash = StateObject(wrappedValue: ScarecrowRecordingTrash(client: client))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+            if let error = trash.errorMessage { Text(error).foregroundStyle(Color.scarecrowError) }
+            if trash.pendingAddress != nil { ProgressView("Updating recording location…") }
+            ForEach(trash.recovery) { pending in
+                ScarecrowSessionCard {
+                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                        Text(pending.address).scarecrowFont(.headline)
+                        Text(pending.detail).foregroundStyle(Color.scarecrowTextSecondary)
+                        HStack {
+                            if pending.finalOutcome != nil {
+                                Button("Finish Recovery") { Task { await trash.finishRelease(pending); library.refresh() } }
+                            }
+                            Button("Locate…") { locate(pending) }.disabled(pending.record == nil)
+                            if ["preparing", "prepared", "moving", "recovery"].contains(pending.state) {
+                                Button("Keep Recording") {
+                                    Task {
+                                        if pending.record == nil { await trash.cancelPreparing(pending) }
+                                        else { await trash.keepOriginal(pending) }
+                                        library.refresh()
+                                    }
+                                }
+                            }
+                            Button("Restore") { confirmsRestore = pending }.disabled(pending.record == nil)
+                            Button("Confirm Removed") { confirmsRemoved = pending }
+                        }.disabled(trash.pendingAddress != nil).buttonStyle(ScarecrowMacActionButtonStyle())
+                    }
+                }.accessibilityIdentifier("scarecrow.trash.recovery.\(pending.id)")
+            }
             if selectedID != nil {
                 if landedReviewTimedOut, detail.selectedTab == "Summary" {
                     ScarecrowReviewTimeoutNotice()
@@ -89,7 +122,28 @@ struct ScarecrowRecordingLibraryView: View {
                  .scrollPosition(id: Binding(get: { library.readingState.libraryAnchor }, set: { if let anchor = $0, !library.isRefreshing { library.setLibraryAnchor(anchor) } }), anchor: .top)
             }
         }
-        .task { if autoRefresh { library.configureSearch(client: client); library.refresh() } }
+        .task { if autoRefresh { library.configureSearch(client: client); library.refresh(); await trash.refreshRecovery() } }
+        .confirmationDialog("Move recording to Trash?", isPresented: Binding(get: { confirmsTrash != nil }, set: { if !$0 { confirmsTrash = nil } }), titleVisibility: .visible) {
+            if let row = confirmsTrash {
+                Button("Move to Trash", role: .destructive) {
+                    confirmsTrash = nil
+                    Task { await trash.trash(row, confirmed: true); library.refresh() }
+                }
+            }
+            Button("Cancel", role: .cancel) { confirmsTrash = nil }
+        } message: { Text("The recording can be recovered from Trash. Active or incomplete recordings cannot be moved.") }
+        .confirmationDialog("Restore this recording?", isPresented: Binding(get: { confirmsRestore != nil }, set: { if !$0 { confirmsRestore = nil } }), titleVisibility: .visible) {
+            if let pending = confirmsRestore {
+                Button("Restore") { confirmsRestore = nil; Task { await trash.restore(pending, confirmed: true); library.refresh() } }
+            }
+            Button("Cancel", role: .cancel) { confirmsRestore = nil }
+        } message: { Text("The verified recording returns to its original library address if that address is available.") }
+        .confirmationDialog("Confirm this recording was removed?", isPresented: Binding(get: { confirmsRemoved != nil }, set: { if !$0 { confirmsRemoved = nil } }), titleVisibility: .visible) {
+            if let pending = confirmsRemoved {
+                Button("Confirm Removed", role: .destructive) { confirmsRemoved = nil; Task { await trash.confirmRemoved(pending, confirmed: true); library.refresh() } }
+            }
+            Button("Cancel", role: .cancel) { confirmsRemoved = nil }
+        } message: { Text("Confirm only after you have removed the recording yourself. This action clears its pending recovery state; it does not delete files.") }
         .onAppear {
             if consumeOpenRequest() { return }
             if let selectedID, let row = library.rows.first(where: { $0.canonicalDirectoryName == selectedID }) {
@@ -176,6 +230,7 @@ struct ScarecrowRecordingLibraryView: View {
             if row.enabledActions.contains(.rename) { Button("Rename") { rename(row) } }
             if row.enabledActions.contains(.editDetails) { Button("Edit Details") { editDetails(row) } }
             if row.enabledActions.contains(.shareAudio) { Button("Share Audio", systemImage: "square.and.arrow.up") { share(row) } }
+            if row.enabledActions.contains(.trash) { Button("Move to Trash…", role: .destructive) { confirmsTrash = row }.disabled(trash.pendingAddress != nil) }
             if row.enabledActions.contains(.recover) {
                 if case .legacyReprocess = row.recoveryDisposition {
                     Button("Review recovery options") { open(row, tab: "Transcript") }
@@ -187,6 +242,15 @@ struct ScarecrowRecordingLibraryView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.recording.\(row.id)")
+    }
+
+    private func locate(_ pending: ScarecrowRecordingTrash.Pending) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { return }
+            Task { await trash.locate(pending, selected: url); library.refresh() }
+        }
     }
 
     private var recoveryIsBusy: Bool {

@@ -303,6 +303,7 @@ final class ScarecrowRecordingDocumentTests: XCTestCase {
         XCTAssertEqual(doc.sourceSHA256, "abc123sha")
         XCTAssertFalse(doc.hasMore)
         XCTAssertEqual(doc.entries.count, 1)
+        XCTAssertNil(doc.entries[0].words) // Legacy documents remain valid without word timing.
 
         let entry = doc.entries[0]
         XCTAssertEqual(entry.entryID, "e_0")

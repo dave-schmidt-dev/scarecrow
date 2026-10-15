@@ -327,7 +327,7 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         metadataSavingSessionID = sessionID
         metadataSaveError = nil
         errorMessage = nil
-        let store = metadataStore
+        let store = metadataStore; let root = recordingsDirectory
         let libraryToken = libraryGeneration
         defer {
             if metadataSaveSessionID == sessionID {
@@ -337,6 +337,9 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         }
         do {
             try await Task.detached {
+                let lease = try ScarecrowRecordingArchiveOperations.beginRead(root: root, recordingID: sessionID)
+                defer { lease.close() }
+                try lease.validate()
                 try store.update(sessionID: sessionID, displayTitle: displayTitle, details: details,
                                  manualTitle: editingTitle ?? true, preserveDetails: editingTitle == true)
             }.value

@@ -6,6 +6,7 @@ import contextlib
 import json
 import tempfile
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
@@ -164,6 +165,16 @@ def diarize_session(
                     log.warning("Audio file not found: %s", audio)
                     continue
 
+                from scarecrow.poststop_speaker_reconciliation import (
+                    freeze_archive_input,
+                )
+
+                archive_binding = None
+                invocation_id = str(uuid.uuid4())
+                with contextlib.suppress(OSError, ValueError):
+                    archive_binding = freeze_archive_input(
+                        session_dir, audio, invocation_id, diarize_channel, str(seg)
+                    )
                 mono_audio = _diarizer_facade._prepare_mono_audio(audio, tmp_path)
 
                 t0 = time.monotonic()
@@ -179,6 +190,7 @@ def diarize_session(
                 # Write diarization sidecar JSON
                 sidecar = {
                     "version": _SCHEMA_VERSION,
+                    "run_id": invocation_id,
                     "channel": diarize_channel,
                     "segment": seg,
                     "model": model_id,
@@ -196,6 +208,24 @@ def diarize_session(
                     "wall_time_seconds": round(wall_time, 2),
                     "segments": segments,
                 }
+
+                if archive_binding is not None:
+                    from scarecrow.poststop_speaker_reconciliation import (
+                        finish_archive_input,
+                    )
+
+                    try:
+                        sidecar["archive_reconciliation"] = finish_archive_input(
+                            session_dir, audio, mono_audio, archive_binding, segments
+                        )
+                    except (OSError, ValueError, RuntimeError):
+                        sidecar["archive_reconciliation_unavailable"] = (
+                            "input_or_frame_axis_changed"
+                        )
+                else:
+                    sidecar["archive_reconciliation_unavailable"] = (
+                        "unbound_archive_input"
+                    )
 
                 out_path = _diarization_path(session_dir, diarize_channel, seg)
                 if out_path.name in protected_names:

@@ -125,6 +125,7 @@ def test_structural_budgets_fail_closed() -> None:
         "archive_component_jobs",
         "report_jobs",
         "recording_autoname",
+        "recording_trash",
         "live_publication",
         "live_speakers",
         "live_summary_handler",

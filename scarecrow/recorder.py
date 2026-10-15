@@ -79,6 +79,8 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
         self._durable_close: bool = False
         self._close_failed: bool = False
         self._writer_crashed: bool = False
+        self._write_extent_failed = False
+        self._archive_start_failed = self._archive_terminal_published = False
         self._incomplete_marker_path: Path | None = None
 
         # Writer thread: pulls audio from queue, writes to SoundFile
@@ -185,6 +187,7 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
                     )
                 except queue.Full:
                     queued = False
+                    self._write_extent_failed = True
                     self._disk_write_failed = True
                 if ticket is not None and not queued:
                     ticket.clock.discard(ticket)
@@ -211,6 +214,7 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
                     )
                 except queue.Full:
                     queued = False
+                    self._write_extent_failed = True
                     if not self._disk_write_failed:
                         self._disk_write_failed = True
                         self._last_warning = (
@@ -302,6 +306,7 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
         if self._archive_registry is not None:
             self._archive_registry.register(self._clock_context)
         self._written_frames = 0
+        self._archive_start_failed = self._archive_terminal_published = False
 
         try:
             self._sound_file = sf.SoundFile(
@@ -314,12 +319,13 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
         except Exception:
             if self._archive_registry is not None:
                 self._archive_registry.failed_start(self._clock_context, opened=False)
+                self._archive_start_failed = self._archive_terminal_published = True
             raise
 
         # Reset durable-close flags for this recording run
         self._durable_close = False
         self._close_failed = False
-        self._writer_crashed = False
+        self._writer_crashed = self._write_extent_failed = False
 
         # Create incomplete marker — present means WAV has NOT been durably closed
         self._incomplete_marker_path = self._output_path.with_name(
@@ -386,9 +392,9 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
             # Signal the writer to drain + close the SoundFile it owns, then join it.
             if self._writer_thread is not None:
                 self._bounded_writer_shutdown()
-            self._durable_close = False
             if self._archive_registry is not None:
                 self._archive_registry.failed_start(self._clock_context, opened=True)
+                self._archive_start_failed = self._archive_terminal_published = True
             raise
 
     def set_device(self, device_id: int) -> None:
@@ -554,22 +560,23 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
         error = self._close_stream()
         if self._writer_thread is not None:
             self._bounded_writer_shutdown(deadline)
-        if self._archive_registry is not None:
+        if self._archive_registry is not None and not self._archive_terminal_published:
             complete = (
-                error is None and self._durable_close and not self._disk_write_failed
+                error is None
+                and self._durable_close
+                and not self._disk_write_failed
+                and not self._archive_start_failed
             )
             try:
                 self._archive_registry.terminal(
                     self._clock_context, self._written_frames, complete
                 )
+                self._archive_terminal_published = True
                 if complete and self._incomplete_marker_path is not None:
                     self._incomplete_marker_path.unlink(missing_ok=True)
             except Exception:
-                self._durable_close = False
                 self._disk_write_failed = True
                 raise
-            if not complete:
-                self._durable_close = False
         if error is not None:
             raise error
         return self._output_path
@@ -583,9 +590,9 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
     def is_durably_closed(self) -> bool:
         """True iff the writer thread flushed and closed the WAV cleanly.
 
-        Downstream (compress/diarize/summarize) MUST NOT read the WAV until
-        this is True. False after stop() means the writer hung or the close
-        failed — the segment is incomplete and must not be treated as final.
+        Downstream MUST also honor archive completeness and incomplete markers;
+        physical closure never clears sticky loss, timeout or failed-start proof.
+        False after stop() means writer drain or durable file closure is unproven.
         """
         return self._durable_close
 

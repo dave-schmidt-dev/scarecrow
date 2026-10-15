@@ -148,10 +148,12 @@ class RecordingDocumentsMixin:
         payload = command.payload
 
         try:
-            if name is CommandName.RECORDING_EXPORT:
-                from scarecrow.recording_export.storage import export_response
+            if name is CommandName.RECORDING_EXPORT or name.value.startswith(
+                "recording_trash_"
+            ):
+                from .recording_trash import archive_file_response
 
-                return export_response(self.document_store, command, self.state)
+                return archive_file_response(self.document_store, command, self.state)
             if name is CommandName.RECORDING_SEARCH:
                 validate_fields(
                     payload, {"query": str}, {"cursor": str, "batch_size": int}

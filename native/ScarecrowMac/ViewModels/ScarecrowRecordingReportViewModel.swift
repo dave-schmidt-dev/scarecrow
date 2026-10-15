@@ -165,7 +165,11 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
         let token = generation, id = UUID(), read = readArtifact
         isPending = true; status = "Saving report…"; errorMessage = nil; copyID = id
         let worker = Task.detached {
+            let lease = try ScarecrowRecordingArchiveOperations.beginRead(
+                root: artifact.selection.root, recordingID: artifact.selection.recordingID)
+            defer { lease.close() }
             let bytes = try read(artifact)
+            try lease.validate()
             try Task.checkCancellation()
             try bytes.write(to: destination, options: .atomic)
         }
@@ -228,6 +232,8 @@ struct ScarecrowRecordingReportArtifact: Equatable, Sendable {
     }
 
     func verifiedBytes() throws -> Data {
+        let lease = try ScarecrowRecordingArchiveOperations.beginRead(root: selection.root, recordingID: selection.recordingID)
+        defer { lease.close() }
         let session = selection.root.appendingPathComponent(selection.recordingID, isDirectory: true)
         let dirs = [selection.root, session, session.appendingPathComponent("reports", isDirectory: true), fileURL.deletingLastPathComponent()]
         guard dirs.allSatisfy(ScarecrowMacRecordingAudioInventory.directory), ScarecrowMacRecordingAudioInventory.regular(fileURL) else {
@@ -243,6 +249,7 @@ struct ScarecrowRecordingReportArtifact: Equatable, Sendable {
             throw ScarecrowBridgeClientError.invalidFrame
         }
         let bytes = try handle.read(upToCount: byteCount + 1) ?? Data()
+        try lease.validate()
         guard bytes.count == byteCount, SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == sha256,
               initial == (try ScarecrowRecordingArchiveOperations.Identity(descriptor: fd)),
               initial == (try ScarecrowRecordingArchiveOperations.Identity(path: fileURL)),

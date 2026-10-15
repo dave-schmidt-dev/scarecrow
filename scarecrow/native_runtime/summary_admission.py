@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
+import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
 
+from scarecrow.archive_model_worker import drain_child
 from scarecrow.components.assets import inspect_asset, verify_with_owner
 from scarecrow.components.settings_store import Selection
 from scarecrow.session import read_active_marker
@@ -48,6 +51,13 @@ def atomic_json(path: Path, value: dict):
 
 def persist_admission(store, admission: GenerationAdmission):
     """Exclusive immutable request blob; never pre-populate the call journal."""
+    with store.trash_fence.acquire(admission.to_dict()["recording_id"]) as permit:
+        result = _persist_admission(store, admission, permit)
+        permit.check_current()
+        return result
+
+
+def _persist_admission(store, admission, permit):
     value = admission.to_dict()
     session = store.validate_address(value["recording_id"])
     directory = session / "summary_requests"
@@ -55,6 +65,7 @@ def persist_admission(store, admission: GenerationAdmission):
         raise ValueError("admission_namespace_symlink")
     directory.mkdir(mode=0o700, exist_ok=True)
     path = directory / (safe_id(value["admission_id"]) + ".admission.json")
+    permit.check_current()
     try:
         _write_exclusive(path, admission.canonical_json)
         sync_directory(directory)
@@ -67,6 +78,13 @@ def persist_admission(store, admission: GenerationAdmission):
 
 def load_admission(store, recording_id, reference):
     """Read verified immutable bytes without future configuration discovery."""
+    with store.trash_fence.acquire(recording_id) as permit:
+        result = _load_admission(store, recording_id, reference)
+        permit.check_current()
+        return result
+
+
+def _load_admission(store, recording_id, reference):
     session = store.validate_address(recording_id)
     directory = session / "summary_requests"
     if directory.is_symlink():
@@ -146,7 +164,7 @@ def _recovered_summary_job(session):
         raise ValueError(f"Persisted summary source is unusable: {exc}") from exc
 
 
-def capture_summary_job(
+def _capture_summary_job(
     runtime,
     source_cfg,
     session,
@@ -230,7 +248,7 @@ def qualify_summary_job(job, owner, *, progress=lambda _: None):
     return replace(job, selection=replace(selection, receipt=receipt))
 
 
-def prepare_pipeline_admission(
+def _prepare_pipeline_admission(
     store,
     session,
     job,
@@ -243,6 +261,7 @@ def prepare_pipeline_admission(
     n_segments=None,
     sys_audio_enabled=False,
     template=None,
+    _permit,
 ):
     """Persist frozen snapshot/job/context before the existing worker is launched."""
     from scarecrow.pipeline import NativePipelineIncompleteError
@@ -291,6 +310,7 @@ def prepare_pipeline_admission(
         template=template,
     )
     reference = persist_admission(store, admission)
+    _permit.check_current()
     atomic_json(
         checkpoint,
         {
@@ -327,7 +347,7 @@ def reference_path(session, reference):
     return session / "summary_versions" / reference["version_id"] / "summary.md"
 
 
-def select_path(store, recording_id, path, expected_revision):
+def _select_path(store, recording_id, path, expected_revision):
     from scarecrow.summarizer.generation import freeze_parent
 
     session = store.validate_address(recording_id)
@@ -344,3 +364,151 @@ def select_path(store, recording_id, path, expected_revision):
         "pipeline-select-" + digest(parent["version_id"].encode()),
     )
     return path
+
+
+def capture_summary_job(runtime, source_cfg, session, **options):
+    """Hold source ownership across checkpoint and captured-configuration reads."""
+    with runtime.document_store.trash_fence.acquire(session.session_dir.name) as permit:
+        result = _capture_summary_job(runtime, source_cfg, session, **options)
+        permit.check_current()
+        return result
+
+
+def prepare_pipeline_admission(store, session, job, **options):
+    """Fence the complete immutable admission/checkpoint transaction."""
+    if options.get("skip_summary", False):
+        return None
+    with store.trash_fence.acquire(session.session_dir.name) as permit:
+        return _prepare_pipeline_admission(
+            store, session, job, _permit=permit, **options
+        )
+
+
+def select_path(store, recording_id, path, expected_revision):
+    """Keep the verified parent read and summary selection under one permit."""
+    with store.trash_fence.acquire(recording_id) as permit:
+        result = _select_path(store, recording_id, path, expected_revision)
+        permit.check_current()
+        return result
+
+
+class SummaryAdmissionMixin:
+    """Root permits for the existing passive archive and post-session owners."""
+
+    def admit_archive_job(self, *, recording_id, **request):
+        """Retain root authority from passive admission through the actual worker."""
+        permit = self.document_store.trash_fence.acquire(recording_id)
+        try:
+            return self._admit_archive_job(
+                recording_id=recording_id, _permit=permit, **request
+            )
+        except BaseException:
+            with self._archive_jobs_lock:
+                for job in self._archive_jobs.values():
+                    if job.get("permit") is permit:
+                        job["cancel"].set()
+                        job["state"] = "failed"
+                        worker = job.get("worker")
+                        if worker is None or (
+                            not worker.is_alive() and job.get("reaped")
+                        ):
+                            job.pop("permit", None)
+            raise
+        finally:
+            with self._archive_jobs_lock:
+                if not any(
+                    job.get("permit") is permit for job in self._archive_jobs.values()
+                ):
+                    permit.release()
+
+    def start_archive_job(self, intent_id):
+        """Try the shared post-session lane; deferred jobs retain their exact intent."""
+        with self._archive_jobs_lock:
+            job = self._archive_jobs[safe_id(intent_id)]
+            frozen = json.loads(job["raw"])
+            permit = job.get("permit")
+        acquired = permit is None
+        if acquired:
+            permit = self.document_store.trash_fence.acquire(frozen["recording_id"])
+        try:
+            permit.check_current()
+            if frozen["archive_permit"] != {
+                "identity": permit.identity,
+                "address": permit.address,
+                "generation": permit.generation,
+            }:
+                raise ValueError("archive_permit_changed")
+            return self._start_archive_job(intent_id, permit)
+        finally:
+            if acquired:
+                with self._archive_jobs_lock:
+                    if job.get("permit") is not permit:
+                        permit.release()
+
+    def cancel_archive_job(self, intent_id):
+        """Signal cancellation immediately; Start performs the bounded drain."""
+        with self._archive_jobs_lock:
+            job = self._archive_jobs[safe_id(intent_id)]
+            was_running = job["state"] == "running"
+            job["cancel"].set()
+            if job["state"] != "completed":
+                job["state"] = "cancelled"
+            worker = job.get("worker")
+            if not was_running and (
+                worker is None or (not worker.is_alive() and job.get("reaped"))
+            ):
+                held = job.pop("permit", None)
+                if held is not None:
+                    held.release()
+            child = (
+                self._archive_model_child
+                if self._archive_active_intent == intent_id
+                else None
+            )
+        if child is not None:
+            # Cancellation acknowledgement never waits on the pipe or C call.
+            self._archive_executor.submit(
+                lambda: drain_child(child, time.monotonic() + 4.0)
+            )
+        return self.archive_job_status(intent_id)
+
+    def start_pending_postprocessing(self):
+        """Retain the existing post-session owner's lease through its final callback."""
+        session = getattr(self.capture, "session", None)
+        if session is None:
+            return super().start_pending_postprocessing()
+        permit = self.document_store.trash_fence.acquire(session.session_dir.name)
+        try:
+            permit.check_current()
+            started = super().start_pending_postprocessing()
+            worker = (
+                getattr(self.capture, "_pipeline_thread", None) if started else None
+            )
+            if worker is None or not worker.is_alive():
+                return started
+            with self._archive_jobs_lock:
+                if self._postprocessing_root_permit is not None:
+                    return started
+                self._postprocessing_root_permit = permit
+                self._postprocessing_root_worker = worker
+            # Submission failure retains authority until bounded explicit drain.
+            with contextlib.suppress(RuntimeError):
+                self._archive_executor.submit(
+                    lambda: self._release_postprocessing_permit(worker)
+                )
+            permit = None
+            return started
+        finally:
+            if permit is not None:
+                permit.release()
+
+    def _release_postprocessing_permit(self, worker):
+        worker.join()
+        with self._archive_jobs_lock:
+            if self._postprocessing_root_worker is worker:
+                permit = self._postprocessing_root_permit
+                self._postprocessing_root_permit = self._postprocessing_root_worker = (
+                    None
+                )
+                if permit is not None:
+                    permit.release()

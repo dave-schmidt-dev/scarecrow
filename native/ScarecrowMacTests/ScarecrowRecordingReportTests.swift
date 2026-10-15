@@ -51,6 +51,19 @@ final class ScarecrowRecordingReportTests: XCTestCase {
         XCTAssertFalse(model.isPending)
     }
 
+    func testTrashFenceRejectsCanonicalReportHandlesUntilVerifiedRelease() async throws {
+        let fixture = try fixture()
+        let artifact = try ScarecrowRecordingReportArtifact.decode(fixture.receipt(), selection: fixture.selection,
+            intentID: "report-test", intentDigest: fixture.id)
+        XCTAssertEqual(try artifact.verifiedBytes(), fixture.data)
+        let intent = UUID().uuidString.lowercased()
+        try await ScarecrowRecordingArchiveOperations.freezeAndDrain(root: fixture.root, recordingID: "session", intentID: intent)
+        XCTAssertThrowsError(try artifact.verifiedBytes())
+        let other = try ScarecrowRecordingArchiveOperations.beginRead(root: fixture.root, recordingID: "other"); other.close()
+        try ScarecrowRecordingArchiveOperations.releaseFence(root: fixture.root, recordingID: "session", intentID: intent)
+        XCTAssertEqual(try artifact.verifiedBytes(), fixture.data)
+    }
+
     func testExplicitSubmissionCarriesFrozenGuardsAndShowsWarnings() async throws {
         let f = try fixture()
         var calls: [(String, [String: Any])] = []

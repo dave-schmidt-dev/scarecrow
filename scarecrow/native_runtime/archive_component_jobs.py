@@ -1,7 +1,7 @@
 """Archive model intents run on the capture owner's existing post-session lane.
 
-Lock order: archive admission, capture owner; publication additionally takes the
-address permit, then the document session lock. Never join a child under a lock.
+Lock order: root permit, capture/archive owner, session lock, publication lock.
+Wait, join and child drain run outside all admission/owner mutexes.
 """
 
 from __future__ import annotations
@@ -13,14 +13,13 @@ import time
 
 from scarecrow.archive_model_worker import create_archive_child, drain_child
 from scarecrow.capture_executor import RuntimeCommandError
-from scarecrow.recording_document import validate_fields
-from scarecrow.runtime_protocol import RuntimeErrorCode, RuntimeResponse
+from scarecrow.runtime_protocol import RuntimeErrorCode
 from scarecrow.summarizer.backends import GenerationSettings, SummaryJob
 from scarecrow.summarizer.requests import canonical, digest, safe_id
 from scarecrow.summarizer.versions import _read_regular, _write_exclusive
 
 from .recording_autoname import archive_source_guard, title_admission
-from .report_jobs import REPORT_COMMANDS, dispatch_report_command
+from .report_jobs import REPORT_COMMANDS
 from .summary_admission import atomic_json
 
 ARCHIVE_JOB_COMMANDS = (
@@ -47,6 +46,8 @@ class ArchiveComponentJobsMixin:
         self._archive_model_child = None
         self._archive_active_intent = None
         self._archive_model_lease_owned = False
+        self._postprocessing_root_permit = self._postprocessing_root_worker = None
+        self.document_store.trash_drain = self.drain_archive_jobs_for_trash
 
     def _archive_job_binding(self):
         from scarecrow import config
@@ -77,7 +78,7 @@ class ArchiveComponentJobsMixin:
             raise ValueError("archive_namespace_symlink")
         return directory
 
-    def admit_archive_job(
+    def _admit_archive_job(
         self,
         *,
         recording_id,
@@ -91,6 +92,7 @@ class ArchiveComponentJobsMixin:
         context_size=16384,
         expected_source_sha256=None,
         expected_projection_digest=None,
+        _permit,
     ):
         """Freeze bounded input, configuration and template without loading a model.
 
@@ -141,10 +143,16 @@ class ArchiveComponentJobsMixin:
             "timeout": timeout,
             "context_size": context_size,
             "user_initiated": user_initiated,
+            "archive_permit": {
+                "identity": _permit.identity,
+                "address": _permit.address,
+                "generation": _permit.generation,
+            },
         }
         raw = canonical(frozen)
         directory = self._archive_directory(recording_id, intent_id)
         with self._archive_jobs_lock:
+            _permit.check_current()
             if not self.accepting or self._archive_shutting_down:
                 raise ValueError("archive_service_closed")
             if len(self._archive_jobs) >= 16 and intent_id not in self._archive_jobs:
@@ -165,13 +173,25 @@ class ArchiveComponentJobsMixin:
                     "state": "admitted",
                     "cancel": threading.Event(),
                     "error": None,
+                    "permit": _permit,
+                    "worker": None,
+                    "reaped": True,
+                    "child": None,
                 }
+            elif previous.get("permit") is None and previous["state"] != "completed":
+                previous["permit"] = _permit
             result_path = directory / "result.json"
             if result_path.exists():
                 result = json.loads(_read_regular(result_path))
                 if result.get("intent_digest") != digest(raw):
                     raise ValueError("archive_result_identity")
                 self._archive_jobs[intent_id]["state"] = "completed"
+                admitted = self._archive_jobs[intent_id]
+                worker = admitted.get("worker")
+                if worker is None or (not worker.is_alive() and admitted.get("reaped")):
+                    held = admitted.pop("permit", None)
+                    if held is not None:
+                        held.release()
         return self.archive_job_status(intent_id)
 
     def _register_archive_source(self, address, snapshot):
@@ -230,12 +250,13 @@ class ArchiveComponentJobsMixin:
             and not self._archive_shutting_down
         )
 
-    def start_archive_job(self, intent_id):
-        """Try the shared post-session lane; deferred jobs retain their exact intent."""
+    def _start_archive_job(self, intent_id, permit):
         with self._archive_jobs_lock, self._components_lock:
             job = self._archive_jobs[safe_id(intent_id)]
             if job["state"] in {"running", "completed"}:
                 return self.archive_job_status(intent_id)
+            if job.get("permit") is None:
+                job["permit"] = permit
             begin = getattr(self.capture, "begin_archive_model_job", None)
             if (
                 not self._archive_lane_available()
@@ -256,6 +277,9 @@ class ArchiveComponentJobsMixin:
                 self._archive_active_intent = None
                 self._component_settings_busy = False
                 self._archive_model_lease_owned = False
+            else:
+                job["worker"] = self.capture._pipeline_thread
+                job["reaped"] = False
             return self.archive_job_status(intent_id)
 
     def _archive_guards(self, frozen):
@@ -283,19 +307,25 @@ class ArchiveComponentJobsMixin:
         child = None
         job = self._archive_jobs[intent_id]
         frozen = json.loads(job["raw"])
+        with self._archive_jobs_lock:
+            job["worker"] = threading.current_thread()
+            job["reaped"] = False
         try:
+            job["permit"].check_current()
             self.emit_status("Preparing archived " + frozen["kind"])
             self._archive_guards(frozen)
             release = getattr(self.capture, "release_archive_resident_model", None)
             if not callable(release) or not release(time.monotonic() + 4.0):
                 raise ValueError("archive_resident_release_unproven")
             with self._archive_jobs_lock:
+                job["permit"].check_current()
                 if job["cancel"].is_set() or self._archive_start_pending:
                     raise InterruptedError("archive_cancelled")
                 child = self._archive_model_child_factory(
                     SummaryJob.from_payload(frozen["job"]), frozen["context_size"]
                 )
                 self._archive_model_child = child
+                job["child"] = child
             self.emit_status("Generating archived " + frozen["kind"])
             from .recording_autoname import archive_public_request
 
@@ -321,6 +351,7 @@ class ArchiveComponentJobsMixin:
                 raise ValueError("archive_output_capacity")
             self._archive_guards(frozen)
             with self._archive_jobs_lock:
+                job["permit"].check_current()
                 if job["cancel"].is_set() or self._archive_start_pending:
                     raise InterruptedError("archive_cancelled")
                 self._publish_archive_result(frozen, job["raw"], text)
@@ -338,6 +369,7 @@ class ArchiveComponentJobsMixin:
                 child is None or drain_child(child, time.monotonic() + 4.0)
             ) and not getattr(self.capture, "_archive_resident_child", None)
             with self._archive_jobs_lock:
+                job["reaped"] = bool(reaped)
                 if reaped and self._archive_model_child is child:
                     self._archive_model_child = None
                 if reaped:
@@ -350,10 +382,18 @@ class ArchiveComponentJobsMixin:
                 if not reaped:
                     job.update(state="failed", error="archive_resource_busy")
             self.emit_status("Archived " + frozen["kind"] + ": " + job["state"])
+            if reaped:
+                worker = threading.current_thread()
+                # Queue failure retains authority until an explicit bounded drain.
+                with contextlib.suppress(RuntimeError):
+                    self._archive_executor.submit(
+                        lambda: self._release_archive_worker_permit(intent_id, worker)
+                    )
 
     def _publish_archive_result(self, frozen, raw, text):
         """Commit derived output under archive permit and source mutation lock."""
         store = self.document_store
+        self._archive_jobs[frozen["intent_id"]]["permit"].check_current()
         address = frozen["recording_id"]
         book = getattr(self.capture, "_address_book", None)
         permit = (
@@ -380,6 +420,7 @@ class ArchiveComponentJobsMixin:
                     raise ValueError("archive_publication_guard")
                 directory = self._archive_directory(address, frozen["intent_id"])
                 with store._publish():
+                    self._archive_jobs[frozen["intent_id"]]["permit"].check_current()
                     report = None
                     if (
                         frozen["kind"] == "report"
@@ -414,25 +455,6 @@ class ArchiveComponentJobsMixin:
                         },
                     )
 
-    def cancel_archive_job(self, intent_id):
-        """Signal cancellation immediately; Start performs the bounded drain."""
-        with self._archive_jobs_lock:
-            job = self._archive_jobs[safe_id(intent_id)]
-            job["cancel"].set()
-            if job["state"] != "completed":
-                job["state"] = "cancelled"
-            child = (
-                self._archive_model_child
-                if self._archive_active_intent == intent_id
-                else None
-            )
-        if child is not None:
-            # Cancellation acknowledgement never waits on the pipe or C call.
-            self._archive_executor.submit(
-                lambda: drain_child(child, time.monotonic() + 4.0)
-            )
-        return self.archive_job_status(intent_id)
-
     def drain_archive_jobs_for_start(self):
         """Terminate and reap before the capture owner can open audio sources."""
         deadline = time.monotonic() + 5.0
@@ -453,6 +475,18 @@ class ArchiveComponentJobsMixin:
         with self._archive_jobs_lock:
             if self._archive_model_child is child:
                 self._archive_model_child = None
+            for job in self._archive_jobs.values():
+                worker = job.get("worker")
+                if job.get("child") is child and (
+                    worker is None or not worker.is_alive()
+                ):
+                    job["reaped"] = True
+                if job["state"] in {"completed", "failed", "cancelled"} and (
+                    worker is None or (not worker.is_alive() and job.get("reaped"))
+                ):
+                    held = job.pop("permit", None)
+                    if held is not None:
+                        held.release()
             with self._components_lock:
                 if (
                     self._archive_active_intent is None
@@ -460,54 +494,3 @@ class ArchiveComponentJobsMixin:
                 ):
                     self._component_settings_busy = False
                     self._archive_model_lease_owned = False
-
-    def dispatch_archive_job(self, command):
-        """Passive admission and nonblocking start/status/cancel bridge operations."""
-        if command.name.value in REPORT_COMMANDS:
-            return dispatch_report_command(self, command)
-        try:
-            p = dict(command.payload)
-            if command.name.value == "archive_job_admit":
-                validate_fields(
-                    p,
-                    {
-                        "recording_id": str,
-                        "expected_revision": int,
-                        "intent_id": str,
-                        "kind": str,
-                        "system": str,
-                        "template": dict,
-                    },
-                    {
-                        "user_initiated": bool,
-                        "timeout": float,
-                        "context_size": int,
-                        "expected_source_sha256": str,
-                        "expected_projection_digest": str,
-                    },
-                )
-                result = self.admit_archive_job(**p)
-            else:
-                validate_fields(p, {"intent_id": str}, {})
-                action = {
-                    "archive_job_start": self.start_archive_job,
-                    "archive_job_status": self.archive_job_status,
-                    "archive_job_cancel": self.cancel_archive_job,
-                }[command.name.value]
-                result = action(p["intent_id"])
-            return RuntimeResponse(
-                command.request_id,
-                True,
-                self.state,
-                payload=result,
-                command=command.name.value,
-            )
-        except (ValueError, TypeError, KeyError, OSError):
-            return RuntimeResponse(
-                command.request_id,
-                False,
-                self.state,
-                error_code=RuntimeErrorCode.INVALID_COMMAND,
-                error="archive_job_rejected",
-                command=command.name.value,
-            )

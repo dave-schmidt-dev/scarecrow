@@ -212,6 +212,39 @@ final class ScarecrowRecordingExportTests: XCTestCase {
         XCTAssertEqual(try fixture.artifact().verifiedBytes(), fixture.data)
     }
 
+    func testTrashFenceDrainsActualHeldCanonicalReadAndShareUsesOwnedTemporaryCopy() async throws {
+        let fixture = try fixture()
+        let bridge = ExportFixtureBridge(); bridge.payload = try fixture.receipt()
+        let model = model(fixture, bridge: bridge)
+        model.prepare(row: fixture.row, document: fixture.document)
+        await settle(model)
+        let preparedShare = await model.perform(.share)?.value
+        let shared = try XCTUnwrap(preparedShare)
+        XCTAssertNotEqual(shared, try fixture.artifact().fileURL)
+        XCTAssertEqual(try Data(contentsOf: shared), fixture.data)
+        model.sharedArtifact = nil
+        let entered = expectation(description: "Canonical descriptor held across fence")
+        let unblock = DispatchSemaphore(value: 0)
+        model.readArtifact = { artifact in try artifact.verifiedBytes {
+            entered.fulfill()
+            guard unblock.wait(timeout: .now() + 3) == .success else { throw CancellationError() }
+        } }
+        let destination = fixture.root.appendingPathComponent("must-not-save-on-fence.custom")
+        let copy = try XCTUnwrap(model.perform(.save(destination)))
+        await fulfillment(of: [entered], timeout: 1)
+        let intent = UUID().uuidString.lowercased()
+        let draining = Task { try await ScarecrowRecordingArchiveOperations.freezeAndDrain(root: fixture.root, recordingID: "session", intentID: intent) }
+        while !ScarecrowRecordingArchiveOperations.isFenced(root: fixture.root, recordingID: "session") { await Task.yield() }
+        XCTAssertThrowsError(try ScarecrowRecordingArchiveOperations.beginRead(root: fixture.root, recordingID: "session"))
+        let other = try ScarecrowRecordingArchiveOperations.beginRead(root: fixture.root, recordingID: "other"); other.close()
+        unblock.signal()
+        try await draining.value
+        let saved = await copy.value
+        XCTAssertNil(saved)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        try ScarecrowRecordingArchiveOperations.releaseFence(root: fixture.root, recordingID: "session", intentID: intent)
+    }
+
     func testFailedReceiptReadPreservesExistingOwnerCopy() async throws {
         let fixture = try fixture()
         let bridge = ExportFixtureBridge(); bridge.payload = try fixture.receipt()
@@ -231,7 +264,8 @@ final class ScarecrowRecordingExportTests: XCTestCase {
     func testExportReportAndArchiveJobReplyRegistrationRoutesRealClientConsumeToDocumentSubscribers() async throws {
         for command in ["recording_export", "recording_report_templates", "recording_report_submit",
                         "recording_report_status", "recording_report_cancel", "archive_job_admit",
-                        "archive_job_start", "archive_job_status", "archive_job_cancel"] {
+                        "archive_job_start", "archive_job_status", "archive_job_cancel", "recording_trash_prepare",
+                        "recording_trash_status", "recording_trash_move", "recording_trash_result", "recording_trash_reconcile"] {
             XCTAssertTrue(ScarecrowBridgeFrameParser.documentCommands.contains(command), command)
             let client = ScarecrowBridgeClient(socketPath: "/synthetic-unused-export.sock", bridgeCommand: ["/usr/bin/false"])
             let requestID = "canonical-\(command)-request"
@@ -265,6 +299,27 @@ final class ScarecrowRecordingExportTests: XCTestCase {
         await settle(model)
         XCTAssertNotNil(model.artifact)
         XCTAssertNil(model.errorMessage)
+    }
+
+    func testSubtitleFormatsUseCanonicalReceiptAndLegacyWordsStayOptional() throws {
+        let fixture = try fixture()
+        for format in [ScarecrowRecordingExportOptions.Format.srt, .vtt] {
+            var options = ScarecrowRecordingExportOptions(); options.format = format
+            let artifact = try fixture.artifact(options: options)
+            XCTAssertEqual(artifact.fileURL.pathExtension, format.rawValue)
+        }
+        XCTAssertNotNil(ScarecrowRecordingExportSheet.subtitleUnavailableReason(fixture.document))
+        var raw: [String: Any] = ["entry_id": "line_0", "line_index": 0,
+            "source_digest": String(repeating: "a", count: 64), "text": "One two"]
+        XCTAssertNil(try XCTUnwrap(ScarecrowRecordingEntry.fromDictionary(raw)).words)
+        raw["words"] = [[0.0, 0.1, "One"], [0.2, 0.3, "two"]]
+        XCTAssertEqual(try XCTUnwrap(ScarecrowRecordingEntry.fromDictionary(raw)).words?.count, 2)
+        let malformed: [[[Any]]] = [[[true, 0.1, "One"]], [[-1.0, 0.1, "One"]],
+            [[0.0, Double.infinity, "One"]], [[0.0, 0.2, "One"], [0.1, 0.3, "two"]]]
+        for words in malformed {
+            raw["words"] = words
+            XCTAssertNil(ScarecrowRecordingEntry.fromDictionary(raw))
+        }
     }
 
     private func settle(_ model: ScarecrowRecordingExportViewModel) async {

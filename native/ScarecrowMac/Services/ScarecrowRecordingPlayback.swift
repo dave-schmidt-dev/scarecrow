@@ -20,6 +20,7 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
     private var finishObserver: NSObjectProtocol?
     private var failureObserver: NSObjectProtocol?
     private var loadTask: Task<Void, Never>?
+    private var readLease: ScarecrowRecordingArchiveOperations.ReadLease?
     private var segmentPlayer: ((ScarecrowRecordingAudioSegment, Double, @escaping (Result<Void, Error>) -> Void) -> (() -> Void))?
     private var injectedCancel: (() -> Void)?
     public init() {}
@@ -27,16 +28,30 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
         self.segmentPlayer = segmentPlayer
     }
     func playVerifiedChannel(_ channel: ScarecrowRecordingAudioChannel, recordingID: String) {
-        stop(); self.channel = channel; self.recordingID = recordingID; channelName = channel.name; duration = channel.duration
+        stop()
+        if let session = channel.segments.first?.url.deletingLastPathComponent() {
+            do { try admit(root: session.deletingLastPathComponent(), session: session) }
+            catch { self.error = error.localizedDescription; return }
+        }
+        self.channel = channel; self.recordingID = recordingID; channelName = channel.name; duration = channel.duration
         loadSegment(0, offset: 0, token: generation)
     }
     public var canSeek: Bool { duration != nil && error == nil }
     public func play(recordingID: String, session: URL, libraryRoot: URL, channelName: String) {
         stop(); let token = generation
+        do { try admit(root: libraryRoot, session: session) }
+        catch { self.error = error.localizedDescription; return }
         self.recordingID = recordingID; self.channelName = channelName
         loadTask = Task { [weak self] in
             let inventory = await Task.detached(priority: .userInitiated) {
-                ScarecrowMacRecordingAudioInventory.scan(session: session, libraryRoot: libraryRoot)
+                // Inventory I/O has its own lease, retained even if stop cancels its awaiting task.
+                guard let scan = try? ScarecrowRecordingArchiveOperations.beginRead(
+                    root: libraryRoot, recordingID: session.lastPathComponent) else {
+                    return ScarecrowMacRecordingAudioInventory(unavailableReason: "Recording recovery is pending.")
+                }
+                defer { scan.close() }
+                guard (try? scan.validate()) != nil else { return ScarecrowMacRecordingAudioInventory(unavailableReason: "Recording recovery is pending.") }
+                return ScarecrowMacRecordingAudioInventory.scan(session: session, libraryRoot: libraryRoot)
             }.value
             guard let self, token == generation, !Task.isCancelled else { return }
             guard inventory.unavailableReason == nil,
@@ -60,7 +75,13 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
     }
     public func stop() {
         generation += 1; loadTask?.cancel(); loadTask = nil; tearDownPlayer()
+        readLease?.close(); readLease = nil
         channel = nil; recordingID = nil; channelName = nil; position = 0; duration = nil; isPlaying = false; error = nil
+    }
+    private func admit(root: URL, session: URL) throws {
+        readLease = try ScarecrowRecordingArchiveOperations.beginRead(root: root, recordingID: session.lastPathComponent) { [weak self] in
+            await self?.stop()
+        }
     }
     private func tearDownPlayer() {
         itemGeneration += 1; injectedCancel?(); injectedCancel = nil
@@ -68,6 +89,8 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
         if let clockObserver { player?.removeTimeObserver(clockObserver) }; clockObserver = nil
         if let finishObserver { NotificationCenter.default.removeObserver(finishObserver) }; finishObserver = nil
         if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }; failureObserver = nil
+        player?.currentItem?.asset.cancelLoading()
+        player?.replaceCurrentItem(with: nil)
         player = nil
     }
     private func loadSegment(_ index: Int, offset: Double, token: Int) {
@@ -75,7 +98,7 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
         tearDownPlayer()
         let itemToken = itemGeneration
         let segment = channel.segments[index]
-        guard segment.isCurrent() else { fail("Audio segment changed or is unavailable."); return }
+        guard (try? readLease?.validate()) != nil, segment.isCurrent() else { fail("Audio segment changed or is unavailable."); return }
         segmentIndex = index
         position = channel.globalPosition(index: index, localTime: offset) ?? offset
         if let segmentPlayer {

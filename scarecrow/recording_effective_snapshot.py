@@ -117,6 +117,9 @@ def effective_snapshot_for_document(doc, session):
             {"projection": result["projection_digest"], "draft": draft}
         )
     _resolve_archive_transcript(doc, session, result)
+    receipt = doc.voice_evidence.get("poststop_reconciliation")
+    if receipt is not None:
+        result["poststop_reconciliation"] = receipt
     return RecordingJobSnapshot(
         json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
     )

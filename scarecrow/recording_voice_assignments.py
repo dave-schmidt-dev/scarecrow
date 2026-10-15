@@ -43,6 +43,21 @@ LIVE_SCOPE_PLACEHOLDER = "live"
 
 
 def load_base_evidence(session: Path) -> dict:
+    """Merge qualified exact post-stop names with retained legacy display evidence."""
+    result = _load_legacy_base_evidence(session)
+    from .session.archive_turn_spans import JOURNAL_NAME
+
+    if any(
+        (session / name).exists() or (session / name).is_symlink()
+        for name in (JOURNAL_NAME, JOURNAL_NAME + ".incomplete")
+    ):
+        from .poststop_speaker_reconciliation import reconcile_recording
+
+        result.update(reconcile_recording(session, session.name)["mapping"])
+    return result
+
+
+def _load_legacy_base_evidence(session: Path) -> dict:
     """Read legacy maps as unknown-run/channel evidence, never mint identity."""
     segmented = session / "speakers_segments.json"
     flat = session / "speakers.json"
@@ -215,6 +230,15 @@ def assign_voice(
             entries[entry_id] = decision
         else:
             assignments[scope_key(run_id, segment_id, source, cluster_label)] = decision
+            # Preserve the human's currently proven members across a later
+            # post-stop invocation; this never labels an unproven legacy entry.
+            for member in candidates:
+                if member.membership_proven and member.cluster_label == cluster_label:
+                    entries[member.entry_id] = {
+                        **decision,
+                        "entry_id": member.entry_id,
+                        "confirm_whole_entry": True,
+                    }
         corrections[VOICE_KEY] = metadata_correction(
             {"assignments": assignments, "entries": entries}
         )

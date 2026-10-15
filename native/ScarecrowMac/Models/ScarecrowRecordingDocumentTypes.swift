@@ -92,6 +92,7 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
     public let annotationID: String?
     public let tag: String?
     public let isSidecarAddition: Bool
+    public let words: [ScarecrowLiveWord]?
 
     // Compatibility accessors
     public var entryID: String { id }
@@ -114,7 +115,8 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
         speaker: String? = nil,
         annotationID: String? = nil,
         tag: String? = nil,
-        isSidecarAddition: Bool = false
+        isSidecarAddition: Bool = false,
+        words: [ScarecrowLiveWord]? = nil
     ) {
         self.id = id
         self.lineIndex = lineIndex
@@ -131,6 +133,7 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
         self.annotationID = annotationID
         self.tag = tag
         self.isSidecarAddition = isSidecarAddition
+        self.words = words
     }
 
     public static func fromDictionary(_ dict: [String: Any]) -> ScarecrowRecordingEntry? {
@@ -146,6 +149,26 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
         let digest = dict["source_digest"] as? String
             ?? dict["entry_digest"] as? String
             ?? ""
+        var words: [ScarecrowLiveWord]? = nil
+        if let raw = dict["words"], !(raw is NSNull) {
+            guard let rows = raw as? [Any], rows.count <= 65_536 else { return nil }
+            var decoded: [ScarecrowLiveWord] = [], previous = 0.0
+            for row in rows {
+                let values: [Any]
+                if let triple = row as? [Any], triple.count == 3 { values = triple }
+                else if let item = row as? [String: Any], Set(item.keys) == ["start", "end", "text"] {
+                    values = [item["start"]!, item["end"]!, item["text"]!]
+                } else { return nil }
+                guard let start = values[0] as? NSNumber, let end = values[1] as? NSNumber,
+                      CFGetTypeID(start) != CFBooleanGetTypeID(), CFGetTypeID(end) != CFBooleanGetTypeID(),
+                      start.doubleValue.isFinite, end.doubleValue.isFinite,
+                      previous <= start.doubleValue, start.doubleValue < end.doubleValue,
+                      let word = values[2] as? String, !word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                decoded.append(ScarecrowLiveWord(start: start.doubleValue, end: end.doubleValue, text: word))
+                previous = end.doubleValue
+            }
+            words = decoded
+        }
         return ScarecrowRecordingEntry(
             id: id,
             lineIndex: lineIndex,
@@ -161,7 +184,8 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
             speaker: dict["speaker"] as? String,
             annotationID: dict["annotation_id"] as? String,
             tag: dict["tag"] as? String,
-            isSidecarAddition: dict["is_sidecar_addition"] as? Bool ?? false
+            isSidecarAddition: dict["is_sidecar_addition"] as? Bool ?? false,
+            words: words
         )
     }
 }

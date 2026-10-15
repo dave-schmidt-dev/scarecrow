@@ -41,7 +41,7 @@ class ExportOptions:
     participants: bool
 
     def __post_init__(self):
-        if self.format not in {"md", "txt", "json"} or any(
+        if self.format not in {"md", "txt", "json", "srt", "vtt"} or any(
             type(value) is not bool
             for key, value in asdict(self).items()
             if key != "format"
@@ -228,22 +228,43 @@ def _lines(public: dict, *, markdown: bool) -> str:
 
 
 def render_export(
-    snapshot: RecordingJobSnapshot, options: ExportOptions
+    snapshot: RecordingJobSnapshot, options: ExportOptions, *, session_dir=None
 ) -> RenderedExport:
-    """Render one immutable effective snapshot with no I/O or inference."""
+    """Render a snapshot; subtitles additionally qualify trusted raw archive I/O."""
     if not isinstance(snapshot, RecordingJobSnapshot) or not isinstance(
         options, ExportOptions
     ):
         raise DocumentValidationError("immutable snapshot and typed options required")
     value = snapshot.to_dict()
-    public = public_projection(value, options)
-    content = (
-        (
-            json.dumps(public, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
-        ).encode()
-        if options.format == "json"
-        else _lines(public, markdown=options.format == "md").encode()
-    )
+    if options.format in {"srt", "vtt"}:
+        from .subtitles import (
+            SubtitleUnavailableError,
+            qualify_subtitles,
+            render_subtitles,
+        )
+
+        if session_dir is None:
+            raise SubtitleUnavailableError(
+                "subtitle_archive_unavailable", "Trusted recording storage is required."
+            )
+        public = qualify_subtitles(session_dir, value, speakers=options.speakers)
+        public["warnings"] = (
+            ["subtitle_transcript_only"]
+            if any(
+                (options.summary, options.notes, options.tasks, options.participants)
+            )
+            else []
+        )
+        content = render_subtitles(public, options.format)
+    else:
+        public = public_projection(value, options)
+        content = (
+            (
+                json.dumps(public, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+            ).encode()
+            if options.format == "json"
+            else _lines(public, markdown=options.format == "md").encode()
+        )
     if len(content) > MAX_EXPORT_BYTES:
         raise DocumentCapacityError("export artifact exceeds byte budget")
     identity = {

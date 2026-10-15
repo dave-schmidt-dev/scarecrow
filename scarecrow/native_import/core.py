@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .commit import _CommitMixin
-from .markers import _MarkerMixin
+from .markers import _MarkerMixin, tombstoned_import_receipt
 from .models import (
     CANONICAL_EVENTS_NAME,
     LEGACY_TRANSCRIPT_NAME,
@@ -54,10 +54,40 @@ class NativeImportStore(_ValidationMixin, _CommitMixin, _ProjectionMixin, _Marke
                 return self._quarantine(package, str(exc))
             return ImportResult(TerminalDisposition.QUARANTINED, None, str(exc))
         self.recordings_dir.mkdir(parents=True, exist_ok=True)
-        with self._root_lock():
-            return self._import_package_locked(package)
+        from scarecrow.session.rename_handoff import RecordingFence
 
-    def _import_package_locked(self, package: PhonePackage) -> ImportResult:
+        # Determine the canonical address before taking the root permit: the
+        # shared order is root permit, import lock, then store publication.
+        for _ in range(3):
+            address = self._package_address(package, self._read_index())
+            try:
+                receipt = tombstoned_import_receipt(
+                    self.recordings_dir, address, package
+                )
+            except NativeImportContentError as exc:
+                return self._quarantine(package, str(exc))
+            if receipt is not None:
+                return ImportResult(
+                    TerminalDisposition.DUPLICATE, None, receipt_data=receipt
+                )
+            with (
+                RecordingFence(self.recordings_dir).acquire(address) as permit,
+                self._root_lock(),
+            ):
+                if self._package_address(package, self._read_index()) != address:
+                    continue
+                permit.check_current()
+                return self._import_package_locked(package, permit)
+        raise NativeImportContentError("phone import address changed during admission")
+
+    @staticmethod
+    def _package_address(package, index):
+        prior = index.get(package.session_id)
+        if isinstance(prior, dict):
+            return str(prior.get("directory", ""))
+        return package.created_at.astimezone().strftime("%Y-%m-%d_%H-%M-%S_phone")
+
+    def _import_package_locked(self, package: PhonePackage, permit) -> ImportResult:
         """Import while holding the recordings-root process/thread lock."""
         index = self._read_index()
         base_name = package.created_at.astimezone().strftime("%Y-%m-%d_%H-%M-%S_phone")
@@ -83,6 +113,7 @@ class NativeImportStore(_ValidationMixin, _CommitMixin, _ProjectionMixin, _Marke
                     except (json.JSONDecodeError, AttributeError):
                         exact_replay = False
                     if exact_replay:
+                        permit.check_current()
                         return ImportResult(TerminalDisposition.DUPLICATE, session_dir)
             return self._quarantine(package, "session identity conflicts with index")
 
@@ -102,6 +133,7 @@ class NativeImportStore(_ValidationMixin, _CommitMixin, _ProjectionMixin, _Marke
             except (json.JSONDecodeError, AttributeError):
                 exact_replay = False
             if exact_replay:
+                permit.check_current()
                 index[package.session_id] = self._index_entry(package, destination)
                 _atomic_json(self.index_path, index)
                 return ImportResult(TerminalDisposition.DUPLICATE, destination)
@@ -163,6 +195,7 @@ class NativeImportStore(_ValidationMixin, _CommitMixin, _ProjectionMixin, _Marke
                 return self._quarantine_stage(
                     package, stage, "canonical timestamp directory already exists"
                 )
+            permit.check_current()
             os.replace(stage, destination)
             _fsync_directory(self.recordings_dir)
 

@@ -256,8 +256,10 @@ TEST_FILES=(
   tests/test_recording_voice_assignments.py
   tests/test_recording_voice_deltas.py
   tests/test_recording_effective_snapshot.py
+  tests/test_recording_trash_admission.py
   tests/test_recording_export.py
   tests/test_recording_export_storage.py
+  tests/test_recording_export_subtitles.py
   tests/test_report_templates.py
   tests/test_report_jobs.py
   tests/test_recording_autoname.py
@@ -392,6 +394,7 @@ TEST_FILES=(
   tests/test_live_diarization_ipc.py
   tests/test_live_diarization_worker.py
   tests/test_live_speaker_reconciliation.py
+  tests/test_poststop_reconciliation.py
   tests/test_transcript_echo_review.py
   tests/test_source_clock_feed.py
   tests/test_aec_capture_lifecycle.py

@@ -45,8 +45,13 @@ from scarecrow.runtime_protocol import (
     _request_id,
 )
 
-from .archive_component_jobs import ARCHIVE_JOB_COMMANDS, ArchiveComponentJobsMixin
-from .archive_operations import dispatch_archive_operation, is_read_only_snapshot
+from .archive_component_jobs import ArchiveComponentJobsMixin
+from .archive_operations import (
+    ArchiveOperationsMixin,
+    dispatch_archive_operation,
+    is_read_only_snapshot,
+    recovery_admission,
+)
 from .capture_controls import RuntimeCaptureControlsMixin
 from .command_router import CommandRouterMixin
 from .component_configuration import configure_components
@@ -61,12 +66,15 @@ from .primitives import (
     log,
 )
 from .recording_documents import RecordingDocumentsMixin
+from .summary_admission import SummaryAdmissionMixin
 from .summary_versions import SummaryVersionsMixin
 from .voice_inference import RuntimeVoiceInferenceMixin
 from .voices import RuntimeVoicesMixin
 
 
 class RuntimeCoordinator(
+    ArchiveOperationsMixin,
+    SummaryAdmissionMixin,
     ArchiveComponentJobsMixin,
     SummaryVersionsMixin,
     RuntimeVoicesMixin,
@@ -310,9 +318,8 @@ class RuntimeCoordinator(
                 bind(_token)
             try:
                 try:
-                    if parsed.name.value in {"start", "recover"}:
-                        self.drain_archive_jobs_for_start()
-                    payload = self._dispatch_validated(parsed)
+                    with recovery_admission(self, parsed):
+                        payload = self._dispatch_validated(parsed)
                     return RuntimeResponse(
                         parsed.request_id,
                         True,
@@ -444,11 +451,6 @@ class RuntimeCoordinator(
         self._closed.set()
         if active_operation is None:
             self.lifecycle.close()
-
-    def dispatch_archive_command(self, command):
-        if command.name.value in ARCHIVE_JOB_COMMANDS:
-            return self.dispatch_archive_job(command)
-        return super().dispatch_archive_command(command)
 
     def wait_closed(self, timeout: float | None = None) -> bool:
         return self._closed.wait(timeout)

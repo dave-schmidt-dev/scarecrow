@@ -45,8 +45,10 @@ public struct ScarecrowMacArtifactLoader: Sendable {
               resolvedURL.lastPathComponent == artifact.kind.filename else {
             throw ScarecrowMacArtifactLoadError.outsideLibrary
         }
+        let session = resolvedURL.deletingLastPathComponent()
+        let lease = try ScarecrowRecordingArchiveOperations.beginRead(root: resolvedRoot, recordingID: session.lastPathComponent)
+        defer { lease.close() }
         if artifact.kind == .transcript {
-            let session = resolvedURL.deletingLastPathComponent()
             for name in ["recording_document.json", "corrections.json"] {
                 var info = stat()
                 if lstat(session.appendingPathComponent(name).path, &info) == 0 {
@@ -74,6 +76,7 @@ public struct ScarecrowMacArtifactLoader: Sendable {
             let handle = try FileHandle(forReadingFrom: resolvedURL)
             defer { try? handle.close() }
             data = try handle.read(upToCount: maximumBytes + 1) ?? Data()
+            try lease.validate()
         } catch {
             throw ScarecrowMacArtifactLoadError.invalidFile
         }
@@ -234,7 +237,9 @@ public struct ScarecrowMacRecordingMetadataStore: Sendable {
         guard data.count <= 4 * 1_024 * 1_024 else { throw CocoaError(.fileReadCorruptFile) }
         return try JSONDecoder().decode([String: ScarecrowMacRecordingMetadata].self, from: data)
     }
-    private func withLock<T>(_ operation: (Int32) throws -> T) throws -> T {
+    private func withLock<T>(lease: ScarecrowRecordingArchiveOperations.ReadLease? = nil,
+                             _ operation: (Int32) throws -> T) throws -> T {
+        if let lease { return try lease.withCurrent { try withLock(operation) } }
         try FileManager.default.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
         let expected = try identity()
         let directory = open(recordingsDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
@@ -312,25 +317,35 @@ public struct ScarecrowMacRecordingMetadataStore: Sendable {
         return (transcript, ([transcript] + parts).joined(separator: ":"))
     }
     public func captureTitleGuard(sessionID: String) throws -> TitleGuard {
-        try withLock { _ in
+        let lease = try ScarecrowRecordingArchiveOperations.beginRead(root: recordingsDirectory, recordingID: sessionID)
+        defer { lease.close() }
+        try lease.validate()
+        return try withLock { _ in
             let current = try source(sessionID)
             return .init(rootIdentity: try identity(), sourceFingerprint: current.1, sourceDigest: current.0, entry: try load()[sessionID])
         }
     }
     public func update(sessionID: String, displayTitle: String?, details: String?, manualTitle: Bool = true, preserveDetails: Bool = false) throws {
+        let lease = try ScarecrowRecordingArchiveOperations.beginRead(root: recordingsDirectory, recordingID: sessionID)
+        defer { lease.close() }
+        try lease.validate()
         guard ScarecrowMacSessionIDValidator.isValidSessionID(sessionID) else { throw ScarecrowMacError.invalidSessionID }
-        try withLock { directory in
+        try withLock(lease: lease) { directory in
             var records = try load()
             var entry = records[sessionID] ?? .init()
             if manualTitle { entry.displayTitle = ScarecrowMacRecordingMetadata(displayTitle: displayTitle).displayTitle; entry.titleOrigin = "manual" }
             if !preserveDetails { entry.details = ScarecrowMacRecordingMetadata(details: details).details }
             entry.revision += 1; records[sessionID] = entry
+            try lease.validate()
             try write(records, directory: directory)
         }
     }
     @discardableResult
     public func applyGenerated(sessionID: String, title: String, intentID: String, projectionDigest: String, guard expected: TitleGuard) throws -> ScarecrowAutonameReceipt {
-        try withLock { directory in
+        let lease = try ScarecrowRecordingArchiveOperations.beginRead(root: recordingsDirectory, recordingID: sessionID)
+        defer { lease.close() }
+        try lease.validate()
+        return try withLock(lease: lease) { directory in
             var records = try load()
             let current = try source(sessionID)
             guard try identity() == expected.rootIdentity, current.0 == expected.sourceDigest,
@@ -343,22 +358,30 @@ public struct ScarecrowMacRecordingMetadataStore: Sendable {
                 previousTitle: entry.displayTitle, previousOrigin: entry.titleOrigin, sourceDigest: expected.sourceDigest,
                 projectionDigest: projectionDigest, sourceFingerprint: expected.sourceFingerprint)
             entry.displayTitle = title; entry.titleOrigin = "generated"; entry.revision += 1; entry.titleReceipt = receipt
+            try lease.validate()
             records[sessionID] = entry; try write(records, directory: directory, cancellable: true)
             return receipt
         }
     }
     public func undoGenerated(sessionID: String, intentID: String) throws {
-        try withLock { directory in
+        let lease = try ScarecrowRecordingArchiveOperations.beginRead(root: recordingsDirectory, recordingID: sessionID)
+        defer { lease.close() }
+        try lease.validate()
+        try withLock(lease: lease) { directory in
             var records = try load()
             guard var entry = records[sessionID], let receipt = entry.titleReceipt,
                   receipt.intentID == intentID, entry.titleOrigin == "generated", entry.revision == receipt.revision else { throw CocoaError(.fileWriteFileExists) }
             entry.displayTitle = receipt.previousTitle; entry.titleOrigin = receipt.previousOrigin
             entry.revision += 1; entry.titleReceipt = nil; records[sessionID] = entry
+            try lease.validate()
             try write(records, directory: directory)
         }
     }
     public func titleProposal(sessionID: String, intentID: String, path: String, intentDigest: String,
                               sourceDigest: String, projectionDigest: String, revision: Int, date: String) throws -> String {
+        let lease = try ScarecrowRecordingArchiveOperations.beginRead(root: recordingsDirectory, recordingID: sessionID)
+        defer { lease.close() }
+        try lease.validate()
         guard UUID(uuidString: intentID) != nil else { throw CocoaError(.fileReadInvalidFileName) }
         let session = try address(sessionID)
         let namespace = session.appendingPathComponent("archive_jobs")

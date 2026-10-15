@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import threading
 import time
 from concurrent.futures import Future
 
+from scarecrow.archive_model_worker import drain_child
 from scarecrow.capture_executor import RuntimeCommandError
+from scarecrow.capture_executor.legacy_reprocessing import validate_recovery_selection
 from scarecrow.capture_lifecycle import (
     OperationHandle,
     OperationKind,
@@ -13,9 +18,16 @@ from scarecrow.capture_lifecycle import (
     OperationState,
     OperationToken,
 )
+from scarecrow.recording_document import (
+    DocumentValidationError,
+    RecordingDocumentError,
+    validate_fields,
+)
 from scarecrow.runtime_protocol import CommandName, RuntimeErrorCode, RuntimeResponse
 
+from .archive_component_jobs import ARCHIVE_JOB_COMMANDS
 from .primitives import log
+from .report_jobs import REPORT_COMMANDS, dispatch_report_command
 
 
 def is_read_only_snapshot(parsed) -> bool:
@@ -58,6 +70,93 @@ def _execute(runtime, parsed) -> RuntimeResponse:
 
 
 def dispatch_archive_operation(
+    runtime, parsed, requested_id, *, deadline=None, on_complete=None, inline=False
+) -> OperationHandle:
+    """Retain root admission through queued work and its completion callback."""
+    from scarecrow.session.rename_handoff import RecordingFence
+
+    permit = None
+    resolver = getattr(runtime, "archive_command_address", None)
+    address = (
+        resolver(parsed)
+        if resolver
+        else parsed.payload.get(
+            "address",
+            parsed.payload.get("session_id", parsed.payload.get("recording_id")),
+        )
+    )
+    store = getattr(runtime, "document_store", None)
+    if (
+        store is not None
+        and address
+        and not parsed.name.value.startswith("recording_trash_")
+    ):
+        try:
+            permit = RecordingFence(store.recordings_root).acquire(address)
+        except Exception as exc:
+            # Preserve the ordinary archive error boundary and callback outcome.
+            return _rejected_archive(runtime, parsed, requested_id, exc, on_complete)
+
+    def completed(outcome):
+        try:
+            if on_complete is not None:
+                on_complete(outcome)
+        finally:
+            if permit is not None:
+                permit.release()
+
+    try:
+        return _dispatch_archive_operation(
+            runtime,
+            parsed,
+            requested_id,
+            deadline=deadline,
+            on_complete=completed,
+            inline=inline,
+        )
+    except BaseException:
+        if permit is not None:
+            permit.release()
+        raise
+
+
+def _rejected_archive(runtime, parsed, requested_id, exc, on_complete):
+    """Produce a terminal fenced result without submitting a callback owner."""
+    now = time.monotonic()
+    response = RuntimeResponse(
+        parsed.request_id,
+        False,
+        runtime.state,
+        error_code=(
+            RuntimeErrorCode.DOCUMENT_VALIDATION
+            if isinstance(exc, DocumentValidationError)
+            else RuntimeErrorCode.INVALID_STATE
+        ),
+        error=str(exc),
+        command=parsed.name.value,
+    )
+    token = OperationToken(requested_id, 0, OperationKind.COMMAND, now, now)
+    outcome = OperationOutcome(
+        operation_id=requested_id,
+        generation=0,
+        kind=OperationKind.COMMAND,
+        state=OperationState.FAILED,
+        ok=False,
+        result=response,
+        admitted_at=now,
+        completed_at=now,
+    )
+    future = Future()
+    future.set_result(outcome)
+    if on_complete is not None:
+        try:
+            on_complete(outcome)
+        except Exception:
+            log.exception("archive rejected on_complete failed")
+    return OperationHandle(token, future)
+
+
+def _dispatch_archive_operation(
     runtime, parsed, requested_id, *, deadline=None, on_complete=None, inline=False
 ) -> OperationHandle:
     """Admit archive or read-only snapshot work without the capture lifecycle lane."""
@@ -234,3 +333,194 @@ def dispatch_archive_operation(
                 except Exception:
                     log.exception("runtime on_complete failed")
     return OperationHandle(token, future)
+
+
+class ArchiveOperationsMixin:
+    def dispatch_archive_command(self, command):
+        address = self.archive_command_address(command)
+        try:
+            with (
+                self.document_store.trash_fence.acquire(address)
+                if address
+                else contextlib.nullcontext()
+            ) as permit:
+                if permit is not None:
+                    permit.check_current()
+                if command.name.value in ARCHIVE_JOB_COMMANDS:
+                    result = self.dispatch_archive_job(command)
+                else:
+                    result = super().dispatch_archive_command(command)
+                if permit is not None:
+                    permit.check_current()
+                return result
+        except (RecordingDocumentError, OSError) as exc:
+            return RuntimeResponse(
+                command.request_id,
+                False,
+                self.state,
+                error_code=(
+                    RuntimeErrorCode.DOCUMENT_VALIDATION
+                    if isinstance(exc, DocumentValidationError)
+                    else RuntimeErrorCode.INVALID_STATE
+                ),
+                error="recording archive admission fenced",
+                command=command.name.value,
+            )
+
+    def archive_command_address(self, command):
+        """Resolve one command against its frozen target before root admission."""
+        if command.name.value.startswith("recording_trash_"):
+            return None
+        for key in ("recording_id", "session_id", "address"):
+            value = command.payload.get(key)
+            if isinstance(value, str) and value:
+                return value
+        intent = command.payload.get("intent_id")
+        if isinstance(intent, str):
+            with self._archive_jobs_lock:
+                job = self._archive_jobs.get(intent)
+                if job is not None:
+                    return json.loads(job["raw"])["recording_id"]
+        return None
+
+    def dispatch_archive_job(self, command):
+        """Passive admission and nonblocking start/status/cancel bridge operations."""
+        if command.name.value in REPORT_COMMANDS:
+            return dispatch_report_command(self, command)
+        try:
+            p = dict(command.payload)
+            if command.name.value == "archive_job_admit":
+                validate_fields(
+                    p,
+                    {
+                        "recording_id": str,
+                        "expected_revision": int,
+                        "intent_id": str,
+                        "kind": str,
+                        "system": str,
+                        "template": dict,
+                    },
+                    {
+                        "user_initiated": bool,
+                        "timeout": float,
+                        "context_size": int,
+                        "expected_source_sha256": str,
+                        "expected_projection_digest": str,
+                    },
+                )
+                result = self.admit_archive_job(**p)
+            else:
+                validate_fields(p, {"intent_id": str}, {})
+                action = {
+                    "archive_job_start": self.start_archive_job,
+                    "archive_job_status": self.archive_job_status,
+                    "archive_job_cancel": self.cancel_archive_job,
+                }[command.name.value]
+                result = action(p["intent_id"])
+            return RuntimeResponse(
+                command.request_id,
+                True,
+                self.state,
+                payload=result,
+                command=command.name.value,
+            )
+        except (ValueError, TypeError, KeyError, OSError):
+            return RuntimeResponse(
+                command.request_id,
+                False,
+                self.state,
+                error_code=RuntimeErrorCode.INVALID_COMMAND,
+                error="archive_job_rejected",
+                command=command.name.value,
+            )
+
+    def drain_archive_jobs_for_trash(self, address):
+        """Drain this record after durable freeze, outside every gate mutex."""
+        deadline = time.monotonic() + 5.0
+        with self._archive_jobs_lock:
+            jobs = [
+                (intent, job)
+                for intent, job in self._archive_jobs.items()
+                if json.loads(job["raw"])["recording_id"] == address
+            ]
+            for _, job in jobs:
+                job["cancel"].set()
+                if job["state"] in {"admitted", "deferred", "running"}:
+                    job["state"] = "cancelled"
+            permit = self._postprocessing_root_permit
+            summary_worker = (
+                self._postprocessing_root_worker
+                if permit is not None and permit.address == address
+                else None
+            )
+        for _intent, job in jobs:
+            child, worker = job.get("child"), job.get("worker")
+            if child is not None and not drain_child(child, deadline):
+                raise RuntimeError("archive child termination unproven")
+            if worker is not None:
+                if worker is threading.current_thread():
+                    raise RuntimeError("archive worker cannot drain itself")
+                worker.join(max(0.0, deadline - time.monotonic()))
+                if worker.is_alive():
+                    raise RuntimeError("archive worker drain unproven")
+            resident = getattr(self.capture, "_archive_resident_child", None)
+            if resident is not None and (
+                resident is not child
+                or not self.capture.drain_archive_model_job(deadline)
+            ):
+                raise RuntimeError("archive resident drain unproven")
+            with self._archive_jobs_lock:
+                job["reaped"] = True
+                if self._archive_model_child is child and child is not None:
+                    self._archive_model_child = None
+                    with self._components_lock:
+                        if self._archive_model_lease_owned:
+                            self._component_settings_busy = False
+                            self._archive_model_lease_owned = False
+                held = job.pop("permit", None)
+                if held is not None:
+                    held.release()
+        if summary_worker is not None:
+            if summary_worker is threading.current_thread():
+                raise RuntimeError("post-session worker cannot drain itself")
+            summary_worker.join(max(0.0, deadline - time.monotonic()))
+            if summary_worker.is_alive():
+                raise RuntimeError("post-session worker drain unproven")
+            self._release_postprocessing_permit(summary_worker)
+
+    def _release_archive_worker_permit(self, intent_id, worker):
+        worker.join()
+        with self._archive_jobs_lock:
+            job = self._archive_jobs[intent_id]
+            if (
+                job.get("worker") is worker
+                and job.get("reaped")
+                and job["state"] in {"completed", "failed", "cancelled"}
+            ):
+                held = job.pop("permit", None)
+                if held is not None:
+                    held.release()
+
+
+@contextlib.contextmanager
+def recovery_admission(runtime, parsed):
+    """Keep selected recovery I/O under root authority before owner admission."""
+    permit = None
+    try:
+        if parsed.name.value in {"start", "recover"}:
+            runtime.drain_archive_jobs_for_start()
+        if parsed.name is CommandName.RECOVER:
+            try:
+                target, _ = validate_recovery_selection(parsed.payload)
+                permit = runtime.document_store.trash_fence.acquire(target)
+            except (RecordingDocumentError, ValueError) as exc:
+                raise RuntimeCommandError(
+                    RuntimeErrorCode.INVALID_COMMAND
+                    if isinstance(exc, ValueError)
+                    else RuntimeErrorCode.INVALID_STATE,
+                    str(exc),
+                ) from exc
+        yield
+    finally:
+        if permit is not None:
+            permit.release()

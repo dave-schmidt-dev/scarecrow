@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 from scarecrow.capture_factories import CaptureFactories
@@ -108,6 +109,17 @@ def test_explicit_factory_bundle_prepares_input_switch_with_injected_kwargs(
 
     assert switch.ok
     assert owner.audio_recorder is new_mic
+    admitted_factories = switch_calls[0]["factories"]
+    assert (
+        admitted_factories.recorder_factory(
+            output_path=session.audio_path_for_segment(2)
+        )
+        is old_mic
+    )
+    assert (
+        replace(admitted_factories, recorder_factory=factories.recorder_factory)
+        == factories
+    )
     assert switch_calls == [
         {
             "new_mic_path": session.audio_path_for_segment(2),
@@ -119,7 +131,7 @@ def test_explicit_factory_bundle_prepares_input_switch_with_injected_kwargs(
             "old_recorder": old_mic,
             "start_recorder": False,
             "require_old_stop": True,
-            "factories": factories,
+            "factories": admitted_factories,
         }
     ]
 

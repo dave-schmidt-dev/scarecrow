@@ -254,7 +254,7 @@ async def test_raw_reopen_preserves_bound_archive_spans_and_capture_generation()
         assert outcome.ok and outcome.generation > capture_generation
         recorder._stream.feed(np.full((480, 1), 8000, np.int16))
         deadline = time.monotonic() + 2.0
-        while recorder._clock._pending:
+        while recorder._clock._tickets:
             assert time.monotonic() < deadline, "Archive did not acknowledge PCM"
             await asyncio.sleep(0.005)
         drain = recorder.drain_buffer_with_spans()
@@ -508,3 +508,40 @@ async def test_retired_late_reopen_cannot_escape_stop_or_close_fresh_switch(
         finally:
             for close in original_closes:
                 close()
+
+
+async def test_late_physical_close_retains_incomplete_archive_proof():
+    """A timeout can release its real file later without upgrading archive evidence."""
+    async with native_pipeline(with_runtime=True) as owner:
+        recorder, session = owner.audio_recorder, owner.session
+        registry = session.archive_registry
+        writer, file = recorder._writer_thread, recorder._sound_file
+        entered, release = threading.Event(), threading.Event()
+        close = file.close
+
+        def held_close():
+            entered.set()
+            assert release.wait(2.0)
+            close()
+
+        with (
+            patch.object(file, "close", side_effect=held_close),
+            patch.object(registry, "terminal", wraps=registry.terminal) as terminal,
+        ):
+            try:
+                recorder.stop(deadline=time.monotonic() + 0.03)
+                assert entered.is_set() and writer.is_alive()
+                assert not recorder.is_durably_closed and recorder.disk_write_failed
+            finally:
+                release.set()
+                writer.join(1.0)
+            assert not writer.is_alive() and recorder.is_durably_closed
+            assert (
+                recorder.disk_write_failed and recorder._incomplete_marker_path.exists()
+            )
+            asset = registry.assets[recorder._clock_context.audio_asset_id]
+            assert asset["terminal_status"] == "incomplete"
+            assert asset["unknown_reason"] == "writer terminal failed"
+            recorder.stop()
+            assert terminal.call_count == 1
+            assert asset["terminal_status"] == "incomplete"
