@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
 
@@ -84,6 +85,126 @@ int main(int argc, char **argv) {
     }
 }
 """
+
+
+class CaptureWindow:
+    """Continuously drain callbacks; retain exactly one bounded measured window.
+
+    One second of transition precedes two measured seconds. Callback status that
+    crosses the boundary conservatively belongs to measurement as well. Historical
+    startup/transition loss remains separate from strict measured-window loss.
+    Each PortAudio stream has one serial callback owner; success waits for both
+    owners to finish publishing loss. Timeout/cancellation never return a window.
+    """
+
+    def __init__(self, rate, channels, mic_channels):
+        import numpy as np
+
+        self.rate, self.mic_channels = int(rate), mic_channels
+        self.data = np.empty((2 * self.rate, channels - mic_channels), dtype="float32")
+        self.lock = threading.Lock()
+        self.phase = "idle"
+        self.history = dict.fromkeys(
+            ("input_status", "output_status", "capacity_loss"), False
+        )
+        self.measured = self.history.copy()
+        self.remaining = self.position = 0
+        self.input_inflight = self.output_inflight = False
+        self.measurements_started = 0
+
+    def _loss(self, name):
+        target = self.measured if self.phase == "measured" else self.history
+        target[name] = True
+
+    def input(self, data, frames, _time, status):
+        """Never wait for the consumer or queue unbounded PCM in a callback."""
+        self.input_inflight = True
+        if not self.lock.acquire(blocking=False):
+            try:
+                self._loss("capacity_loss")
+            finally:
+                self.input_inflight = False
+            return
+        try:
+            if self.phase not in ("transition", "measured"):
+                if status:
+                    self.history["input_status"] = True
+                return
+            offset = 0
+            if self.phase == "transition":
+                if status:
+                    self.history["input_status"] = True
+                offset = min(frames, self.remaining)
+                self.remaining -= offset
+                if self.remaining == 0:
+                    self.measurements_started += 1
+                    self.phase = "measured"
+            if self.phase == "measured" and offset < frames:
+                if status:
+                    self.measured["input_status"] = True
+                count = min(frames - offset, len(self.data) - self.position)
+                if frames > len(self.data) or len(data) != frames:
+                    self.measured["capacity_loss"] = True
+                    return
+                self.data[self.position : self.position + count] = data[
+                    offset : offset + count, self.mic_channels :
+                ]
+                self.position += count
+                if self.position == len(self.data):
+                    self.phase = "complete"
+        except Exception:
+            self._loss("capacity_loss")
+        finally:
+            self.lock.release()
+            self.input_inflight = False
+
+    def begin_output(self):
+        """Own this callback until status is attributed, including full overlap."""
+        self.output_inflight = True
+        return self.measurements_started, self.phase == "measured"
+
+    def end_output(self, status, entered):
+        """Publish loss before releasing snapshot ownership; never wait."""
+        try:
+            if status:
+                overlaps = (
+                    entered[1]
+                    or self.measurements_started != entered[0]
+                    or self.phase == "measured"
+                )
+                target = self.measured if overlaps else self.history
+                target["output_status"] = True
+        finally:
+            self.output_inflight = False
+
+    def collect(self, *, timeout=8, clock=time.monotonic, pause=time.sleep):
+        """Wait outside callbacks; incomplete/cancelled windows never pass."""
+        with self.lock:
+            if self.phase not in ("idle", "complete"):
+                raise RuntimeError("capture window already active")
+            self.measured = dict.fromkeys(self.history, False)
+            self.position, self.remaining = 0, self.rate
+            self.phase = "transition"
+        deadline = clock() + timeout
+        try:
+            while (
+                self.phase != "complete" or self.input_inflight or self.output_inflight
+            ):
+                if clock() >= deadline:
+                    raise TimeoutError("capture window incomplete")
+                pause(0.01)
+            with self.lock:
+                return self.data.copy(), any(self.measured.values())
+        finally:
+            with self.lock:
+                self.phase = "idle"
+
+    def diagnostics(self):
+        """Return only fixed loss flags; PCM never enters a result envelope."""
+        return {
+            "startup_transition": self.history.copy(),
+            "measured": self.measured.copy(),
+        }
 
 
 class HostUnavailableError(RuntimeError):

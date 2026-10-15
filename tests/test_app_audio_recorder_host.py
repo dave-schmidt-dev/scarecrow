@@ -308,3 +308,159 @@ def test_poststart_failure_propagates_from_embedded_child(tmp_path, monkeypatch)
         runner=lambda *a, **kw: json.dumps(result).encode(),
     )
     assert actual == result and not actual["qualified"]
+
+
+def test_capture_window_drains_delayed_startup_and_policy_without_retaining_pcm():
+    import numpy as np
+
+    capture = host.CaptureWindow(8, 3, 1)
+    original = capture.data
+    for _ in range(1000):
+        capture.input(np.ones((8, 3)), 8, None, False)
+    capture.input(np.ones((8, 3)), 8, None, True)
+    capture.end_output(True, capture.begin_output())
+    assert capture.phase == "idle" and capture.position == 0
+    assert capture.data is original and capture.data.nbytes == 16 * 2 * 4
+    calls = []
+
+    def pump(_delay):
+        calls.append(capture.phase)
+        # Unique frame values prove the entire transition is discarded and
+        # neither completed measured second is shortened or overwritten.
+        value = len(calls)
+        capture.input(np.full((8, 3), value), 8, None, False)
+
+    data, dropped = capture.collect(clock=lambda: 0, pause=pump)
+    assert calls == ["transition", "measured", "measured"]
+    assert np.array_equal(data[:, 0], np.repeat([2, 3], 8))
+    assert not dropped and capture.phase == "idle"
+    assert capture.history == {
+        "input_status": True,
+        "output_status": True,
+        "capacity_loss": False,
+    }
+    assert not any(capture.measured.values())
+
+
+@pytest.mark.parametrize(
+    "loss,expected",
+    [
+        ("transition_input", False),
+        ("transition_output", False),
+        ("measured_input", True),
+        ("measured_output", True),
+        ("capacity", True),
+        ("oversized", True),
+        ("boundary_input", True),
+    ],
+)
+def test_capture_window_loss_boundaries_preserve_strict_measured_rejection(
+    loss, expected
+):
+    import numpy as np
+
+    capture = host.CaptureWindow(8, 3, 1)
+    calls = 0
+
+    def pump(_delay):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            capture.end_output(loss == "transition_output", capture.begin_output())
+            frames = 9 if loss == "boundary_input" else 8
+            capture.input(
+                np.zeros((frames, 3)),
+                frames,
+                None,
+                loss in {"transition_input", "boundary_input"},
+            )
+            return
+        if calls == 2:
+            capture.end_output(loss == "measured_output", capture.begin_output())
+            if loss == "capacity":
+                with capture.lock:
+                    capture.input(np.zeros((8, 3)), 8, None, False)
+            if loss == "oversized":
+                capture.input(np.zeros((17, 3)), 17, None, False)
+        capture.input(np.zeros((8, 3)), 8, None, loss == "measured_input")
+
+    data, dropped = capture.collect(clock=lambda: 0, pause=pump)
+    assert data.shape == (16, 2) and dropped is expected
+    assert capture.phase == "idle"
+    diagnostics = capture.diagnostics()
+    if loss.startswith("transition"):
+        assert any(diagnostics["startup_transition"].values())
+        assert not any(diagnostics["measured"].values())
+    if loss in {"capacity", "oversized"}:
+        assert diagnostics["measured"]["capacity_loss"]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "insufficient", "cancel"])
+def test_capture_window_incomplete_or_cancelled_window_never_passes(failure):
+    import numpy as np
+
+    capture = host.CaptureWindow(8, 3, 1)
+    ticks = iter([0, 0, 9])
+
+    def pause(_delay):
+        if failure == "cancel":
+            raise KeyboardInterrupt
+        if failure == "insufficient":
+            capture.input(np.zeros((12, 3)), 12, None, False)
+
+    with pytest.raises(KeyboardInterrupt if failure == "cancel" else TimeoutError):
+        capture.collect(clock=lambda: next(ticks), pause=pause)
+    assert capture.phase == "idle" and capture.position < len(capture.data)
+
+
+def test_capture_window_waits_for_delayed_input_loss_before_snapshot(monkeypatch):
+    import threading
+
+    import numpy as np
+
+    capture = host.CaptureWindow(8, 3, 1)
+    ready, release = threading.Event(), threading.Event()
+    worker = None
+    waits = 0
+
+    def delayed_loss(name):
+        # Fault injection: completed frames exist, but this input callback still
+        # owns publication to the measured dictionary it already selected.
+        target = capture.measured
+        capture.data[:] = 0
+        capture.position, capture.phase = len(capture.data), "complete"
+        ready.set()
+        assert release.wait(2)
+        target[name] = True
+
+    monkeypatch.setattr(capture, "_loss", delayed_loss)
+
+    def pump(_delay):
+        nonlocal worker, waits
+        waits += 1
+        if waits == 1:
+            capture.input(np.zeros((8, 3)), 8, None, False)
+            with capture.lock:
+                worker = threading.Thread(
+                    target=lambda: capture.input(np.zeros((8, 3)), 8, None, False)
+                )
+                worker.start()
+                assert ready.wait(2)
+        else:
+            assert capture.phase == "complete" and capture.input_inflight
+            release.set()
+            worker.join(2)
+            assert not worker.is_alive()
+
+    try:
+        data, dropped = capture.collect(clock=lambda: 0, pause=pump)
+        snapshot = capture.diagnostics()
+        assert waits == 2 and data.shape == (16, 2) and dropped
+        assert snapshot["measured"]["capacity_loss"]
+        assert not capture.input_inflight
+    finally:
+        release.set()
+        if worker is not None:
+            worker.join(2)
+            assert not worker.is_alive()
+    assert capture.diagnostics() == snapshot

@@ -211,6 +211,16 @@ def qualify(backend, *, candidate, progress, live=False):
             clean = backend.close()
         except Exception:
             clean = False
+        if type(backend) is HostToneProbe and hasattr(backend, "capture"):
+            try:
+                result["capture_windows"] = backend.capture_diagnostics()
+            except Exception:
+                result.update(
+                    qualified=False,
+                    synthetic_verified=False,
+                    state="unavailable",
+                    reason="capture diagnostics unavailable",
+                )
         if clean is not True:
             result.update(
                 qualified=False,
@@ -309,26 +319,35 @@ class HostToneProbe:
         self.binding = existing_tap_binding(self.handle)
         self.adapter = CATapRoutingBinding(self.api)
         self.original = self.api.read_description(self.handle.tap_id)
+        from scripts.app_audio_recorder_host import CaptureWindow
+
+        self.capture = CaptureWindow(
+            self.handle.sample_rate,
+            self.handle.mic_channels + self.handle.tap_channels,
+            self.handle.mic_channels,
+        )
         self.startup_stage = "input_stream"
         self.stream = sd.InputStream(
             device=self.handle.device_index,
             samplerate=self.handle.sample_rate,
             channels=self.handle.mic_channels + self.handle.tap_channels,
             dtype="float32",
+            callback=self.capture.input,
         )
         self.stream.start()
         phase = [0]
 
         def own_tone(out, frames, _time, status):
-            if status:
-                self.self_dropped = True
-            indices = np.arange(frames) + phase[0]
-            out[:] = (0.08 * np.sin(2 * np.pi * FREQUENCIES[2] * indices / RATE))[
-                :, None
-            ]
-            phase[0] += frames
+            entered = self.capture.begin_output()
+            try:
+                indices = np.arange(frames) + phase[0]
+                out[:] = (0.08 * np.sin(2 * np.pi * FREQUENCIES[2] * indices / RATE))[
+                    :, None
+                ]
+                phase[0] += frames
+            finally:
+                self.capture.end_output(status, entered)
 
-        self.self_dropped = False
         self.startup_stage = "own_output"
         self.self_stream = sd.OutputStream(
             samplerate=RATE, channels=2, callback=own_tone, dtype="float32"
@@ -415,17 +434,12 @@ class HostToneProbe:
         )
 
     def observe(self):
-        import numpy as np
+        data, dropped = self.capture.collect()
+        return data, int(self.handle.sample_rate), dropped
 
-        # Drain transition/startup frames, then inspect only generated tones.
-        rate = int(self.handle.sample_rate)
-        _, overflow = self.stream.read(rate)
-        blocks = []
-        for _ in range(2):
-            data, dropped = self.stream.read(rate)
-            overflow = overflow or dropped
-            blocks.append(data[:, self.handle.mic_channels :])
-        return np.concatenate(blocks), rate, overflow or self.self_dropped
+    def capture_diagnostics(self):
+        """Fixed startup/transition versus measured loss flags, without PCM."""
+        return self.capture.diagnostics()
 
     def close(self):
         clean = True

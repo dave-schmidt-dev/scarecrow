@@ -561,3 +561,209 @@ def test_poststart_exception_is_bounded_and_cleanup_preserved(monkeypatch, stage
     assert result["state"] == "unavailable" and probe.closed
     assert progress[-1] == f"SC_QUALIFIER_STAGE {stage}"
     assert "private" not in json.dumps(result) + str(progress)
+
+
+@pytest.mark.parametrize("output_boundary", [False, True, "whole", "inflight"])
+def test_native_probe_continuously_drains_startup_identity_and_policy_delays(
+    tmp_path, monkeypatch, output_boundary
+):
+    import sys
+    import threading
+    from types import SimpleNamespace
+
+    ready, release = threading.Event(), threading.Event()
+    worker = None
+    probe = module.HostToneProbe(
+        SimpleNamespace(mic_uid="fixture", candidate="a" * 40), tmp_path, lambda _: None
+    )
+    callbacks, events = {}, []
+    handle = SimpleNamespace(
+        tap_id=31,
+        tap_uuid="fixture",
+        aggregate_id=71,
+        aggregate_uid="aggregate",
+        mic_uid="mic",
+        device_index=0,
+        sample_rate=8,
+        mic_channels=1,
+        tap_channels=2,
+    )
+
+    def drain(label):
+        for _ in range(50):
+            callbacks["input"](np.zeros((8, 3)), 8, None, False)
+        events.append(label)
+        assert probe.capture.position == 0 and probe.capture.phase == "idle"
+
+    def stream(kind, **kwargs):
+        callbacks[kind] = kwargs["callback"]
+
+        def start():
+            if kind == "input":
+                drain("input-start")
+            else:
+                drain("output-start")
+                callbacks[kind](np.zeros((8, 2)), 8, None, True)
+
+        return SimpleNamespace(
+            start=start,
+            stop=lambda: events.append(kind + "-stop"),
+            close=lambda: events.append(kind + "-close"),
+        )
+
+    def rows():
+        drain("identity-delay")
+        return [SimpleNamespace(pid=-1, bundle_id=app[2]) for app in probe.apps] + [
+            SimpleNamespace(pid=module.os.getpid(), bundle_id="fixture-owned")
+        ]
+
+    api = SimpleNamespace(
+        supports_bundle_routing=lambda: True,
+        read_description=lambda _: SimpleNamespace(UUID=lambda: "fixture"),
+        aggregate_tap_uuids=lambda _: ("fixture",),
+        aggregate_composition=lambda _: {"uid": "aggregate", "master": "mic"},
+        set_description=lambda *args: None,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sounddevice",
+        SimpleNamespace(
+            InputStream=lambda **kw: stream("input", **kw),
+            OutputStream=lambda **kw: stream("output", **kw),
+        ),
+    )
+    monkeypatch.setattr(
+        "scarecrow.audio_tap.create_mic_tap_aggregate", lambda _: handle
+    )
+    monkeypatch.setattr("scarecrow.audio_tap.existing_tap_binding", lambda _: object())
+    monkeypatch.setattr("scarecrow.audio_tap.destroy_mic_tap_aggregate", lambda _: None)
+    monkeypatch.setattr(
+        "scarecrow.tap_routing_binding.LazyCoreAudioTapAPI", lambda: api
+    )
+    monkeypatch.setattr(
+        "scarecrow.tap_routing_binding.strict_process_observations", rows
+    )
+    monkeypatch.setattr(
+        "scarecrow.tap_routing_binding.CATapRoutingBinding",
+        lambda _: SimpleNamespace(
+            verify_production=lambda *args, **kwargs: drain("policy-delay")
+        ),
+    )
+    monkeypatch.setattr(module.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        module.subprocess,
+        "Popen",
+        lambda *args, **kwargs: SimpleNamespace(
+            poll=lambda: 0, wait=lambda **kwargs: 0
+        ),
+    )
+    try:
+        probe.start()
+        probe.apply("all")
+        original_collect = probe.capture.collect
+        pumped = False
+
+        def pump(_delay):
+            nonlocal pumped, worker
+            if output_boundary and not pumped:
+                pumped = True
+                callbacks["input"](np.zeros((7, 3)), 7, None, False)
+                original_arange = np.arange
+
+                def crossing(*args, **kwargs):
+                    callbacks["input"](np.zeros((1, 3)), 1, None, False)
+                    if output_boundary in {"whole", "inflight"}:
+                        for _ in range(2):
+                            callbacks["input"](np.zeros((8, 3)), 8, None, False)
+                    if output_boundary == "inflight":
+                        ready.set()
+                        assert release.wait(2)
+                    monkeypatch.setattr(np, "arange", original_arange)
+                    return original_arange(*args, **kwargs)
+
+                monkeypatch.setattr(np, "arange", crossing)
+                if output_boundary == "inflight":
+                    worker = threading.Thread(
+                        target=lambda: callbacks["output"](
+                            np.zeros((8, 2)), 8, None, True
+                        )
+                    )
+                    worker.start()
+                    assert ready.wait(2)
+                else:
+                    callbacks["output"](np.zeros((8, 2)), 8, None, True)
+            elif output_boundary == "inflight":
+                assert probe.capture.phase == "complete" and worker.is_alive()
+                release.set()
+                worker.join(2)
+                assert not worker.is_alive()
+            else:
+                callbacks["input"](np.zeros((8, 3)), 8, None, False)
+
+        monkeypatch.setattr(
+            probe.capture,
+            "collect",
+            lambda: original_collect(clock=lambda: 0, pause=pump),
+        )
+        data, rate, dropped = probe.observe()
+        assert data.shape == (16, 2) and rate == 8 and dropped is bool(output_boundary)
+        assert probe.capture_diagnostics()["measured"]["output_status"] is bool(
+            output_boundary
+        )
+        assert probe.capture_diagnostics()["startup_transition"]["output_status"]
+        assert events[:4] == [
+            "input-start",
+            "output-start",
+            "identity-delay",
+            "policy-delay",
+        ]
+    finally:
+        release.set()
+        if worker is not None:
+            worker.join(2)
+            assert not worker.is_alive()
+        assert probe.close()
+    assert events[-4:] == ["output-stop", "output-close", "input-stop", "input-close"]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_window_timeout_or_cancellation_still_closes_qualification(interrupted):
+    probe = FakeProbe()
+
+    def failed_window():
+        raise KeyboardInterrupt if interrupted else TimeoutError
+
+    probe.observe = failed_window
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            module.qualify(
+                probe, candidate="a" * 40, progress=lambda _: None, live=True
+            )
+    else:
+        result = module.qualify(
+            probe, candidate="a" * 40, progress=lambda _: None, live=True
+        )
+        assert result["qualification_failure"] == {
+            "stage": "observe",
+            "error_kind": "exception",
+        }
+        assert not result["qualified"] and not result["synthetic_verified"]
+    assert probe.closed
+
+
+def test_capture_diagnostics_failure_cannot_bypass_cleanup_or_promote():
+    fake = FakeProbe()
+    probe = module.HostToneProbe(None, None, lambda _: None)
+    for name in ("start", "identity", "apply", "observe", "restart_selected", "close"):
+        setattr(probe, name, getattr(fake, name))
+    probe.capture = object()
+
+    def failed():
+        assert fake.closed
+        raise RuntimeError("private diagnostic failure")
+
+    probe.capture_diagnostics = failed
+    result = module.qualify(probe, candidate="a" * 40, progress=lambda _: None)
+    assert fake.closed and result["reason"] == "capture diagnostics unavailable"
+    assert result["state"] == "unavailable" and not result["qualified"]
+    assert not result["synthetic_verified"] and "private" not in json.dumps(result)
