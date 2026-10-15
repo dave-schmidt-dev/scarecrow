@@ -167,6 +167,8 @@ class RecordingDocumentsMixin:
                         "target_revision": int,
                         "expected_source_sha256": str,
                         "edits": list,
+                        "participant_metadata": dict,
+                        "participant_metadata_context": bool,
                         "acknowledge_nonundoable": bool,
                         "recording_id": str,
                         "run_id": str,
@@ -267,6 +269,29 @@ class RecordingDocumentsMixin:
                         else str(self.state)
                     ),
                 )
+                if payload.get("participant_metadata_context") is True:
+                    if (
+                        payload.get("expected_revision") != doc.revision
+                        or payload.get("expected_source_sha256") != doc.source_sha256
+                    ):
+                        raise DocumentConflictError(
+                            "participant metadata context identity changed"
+                        )
+                    from scarecrow.recording_document_participants import (
+                        source_participants,
+                    )
+
+                    members, roster_revision, note_digest, _ = source_participants(
+                        doc, self.document_store.validate_address(session_id)
+                    )
+                    response_payload["document_feature_version"] = 3
+                    response_payload["participant_metadata_context"] = {
+                        "version": 1,
+                        "note_sha256": note_digest,
+                        "roster_revision": roster_revision,
+                    }
+                    response_payload["participant_roster"] = members
+                    response_payload["participant_metadata"] = doc.participant_metadata
                 return RuntimeResponse(
                     request_id=command.request_id,
                     ok=True,
@@ -298,16 +323,29 @@ class RecordingDocumentsMixin:
                 expected_hash = payload.get("expected_source_sha256")
                 exp_rev_int = int(expected_rev) if expected_rev is not None else None
                 exp_hash_str = str(expected_hash) if expected_hash is not None else None
-                receipt = self.document_store.apply_edits(
-                    session_id,
-                    edits=edits,
-                    mutation_id=mutation_id,
-                    expected_revision=exp_rev_int,
-                    expected_source_sha256=exp_hash_str,
-                    acknowledge_nonundoable=payload.get(
-                        "acknowledge_nonundoable", False
-                    ),
-                )
+                if "participant_metadata" in payload:
+                    if edits:
+                        raise DocumentValidationError(
+                            "participant metadata is a separate transaction"
+                        )
+                    receipt = self.document_store.update_participants(
+                        session_id,
+                        payload["participant_metadata"],
+                        mutation_id=mutation_id,
+                        expected_revision=exp_rev_int,
+                        expected_source_sha256=exp_hash_str,
+                    )
+                else:
+                    receipt = self.document_store.apply_edits(
+                        session_id,
+                        edits=edits,
+                        mutation_id=mutation_id,
+                        expected_revision=exp_rev_int,
+                        expected_source_sha256=exp_hash_str,
+                        acknowledge_nonundoable=payload.get(
+                            "acknowledge_nonundoable", False
+                        ),
+                    )
                 return RuntimeResponse(
                     request_id=command.request_id,
                     ok=True,

@@ -17,6 +17,8 @@ from .runtime_protocol import (
 from .transcript_words import normalize_words
 
 DOCUMENT_VERSION = 2
+FEATURE_DOCUMENT_VERSION = 3
+SUPPORTED_DOCUMENT_VERSIONS = (1, 2, 3)
 RECORDING_DOCUMENT_FILENAME = "recording_document.json"
 RECORDING_DOCUMENT_LOCK_FILENAME = ".recording_document.lock"
 
@@ -543,6 +545,7 @@ class RecordingSearchResult:
     snippet: str
     match_count: int
     revision: int
+    document_version: int = 2
 
     @property
     def session_id(self) -> str:
@@ -555,6 +558,7 @@ class RecordingSearchResult:
             "snippet": self.snippet,
             "match_count": self.match_count,
             "revision": self.revision,
+            "document_version": self.document_version,
         }
 
     def __getitem__(self, item: str) -> object:
@@ -564,6 +568,7 @@ class RecordingSearchResult:
             "snippet": self.snippet,
             "match_count": self.match_count,
             "revision": self.revision,
+            "document_version": self.document_version,
         }[item]
 
     def get(self, item: str, default: object = None) -> object:
@@ -631,6 +636,9 @@ class RecordingDocument:
     entry_voice_overrides: dict = field(default_factory=dict)
     roster_names: dict = field(default_factory=dict)
     summary_selection: dict = field(default_factory=dict)
+    participant_metadata: dict = field(default_factory=dict)
+    feature_metadata: dict = field(default_factory=dict)
+    document_version: int = 2
 
     def history_metadata(self) -> dict[str, object]:
         """Versioned bounded undo horizon; checkpoint/delta bytes stay local."""
@@ -717,6 +725,17 @@ class RecordingDocument:
             }
         return {
             **metadata,
+            "document_version": self.document_version,
+            **(
+                {"feature_metadata": self.feature_metadata}
+                if self.document_version == 3
+                else {}
+            ),
+            **(
+                {"participant_metadata": self.participant_metadata}
+                if self.document_version == 3
+                else {}
+            ),
             "session_id": self.session_id,
             "source_sha256": self.source_sha256,
             "revision": self.revision,

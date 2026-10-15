@@ -13,9 +13,9 @@ from collections import OrderedDict
 from pathlib import Path
 
 from .recording_document import (
-    DOCUMENT_VERSION,
     MAX_DOCUMENT_BYTES,
     RECORDING_DOCUMENT_FILENAME,
+    SUPPORTED_DOCUMENT_VERSIONS,
     DocumentCapacityError,
     DocumentCorruptError,
     DocumentUnsupportedVersionError,
@@ -56,6 +56,42 @@ def _read_file_safe(path: Path, max_bytes: int = MAX_DOCUMENT_BYTES) -> bytes:
         os.close(fd)
 
 
+def has_retained_upgrade(session_dir: Path) -> bool:
+    """Detect only the two known bounded predecessor artifacts, including links."""
+    return any(
+        (session_dir / f".recording_document.v{version}.previous.json").exists()
+        or (session_dir / f".recording_document.v{version}.previous.json").is_symlink()
+        for version in (1, 2)
+    )
+
+
+def read_sidecar_or_recovery(session_dir: Path) -> bytes | None:
+    """Fail visibly when a crash leaves only a retained upgrade predecessor.
+
+    Recovery never promotes a predecessor over an absent successor: the new
+    edits may have existed, so only an owner-managed recovery can choose state.
+    """
+    try:
+        return _read_file_safe(session_dir / RECORDING_DOCUMENT_FILENAME)
+    except FileNotFoundError:
+        for version in (2, 1):
+            try:
+                prior = _read_file_safe(
+                    session_dir / f".recording_document.v{version}.previous.json"
+                )
+            except FileNotFoundError:
+                continue
+            from .recording_document import parse_sidecar_data
+
+            revision, digest, _, _, _ = parse_sidecar_data(prior)
+            raise DocumentUnsupportedVersionError(
+                revision,
+                digest,
+                "interrupted upgrade; retained predecessor requires explicit recovery",
+            ) from None
+        return None
+
+
 def _write_sidecar_atomic(
     session_dir: Path, payload: dict[str, object], publish=None
 ) -> None:
@@ -74,6 +110,52 @@ def _write_sidecar_atomic(
                 raise DocumentValidationError("sidecar must be a regular file")
         except FileNotFoundError:
             pass
+        if payload.get("version") == 3:
+            try:
+                prior = _read_file_safe(session_dir / RECORDING_DOCUMENT_FILENAME)
+            except FileNotFoundError:
+                prior = None
+            if prior is not None:
+                envelope = parse_sidecar_envelope(prior)
+                if envelope["version"] < 3:
+                    # The verified predecessor is durable before successor publication.
+                    # A failed upgrade leaves the canonical predecessor untouched;
+                    # a crash after publication retains these exact prior bytes.
+                    from .recording_document import parse_sidecar_data
+
+                    parse_sidecar_data(prior)
+                    backup = f".recording_document.v{envelope['version']}.previous.json"
+                    try:
+                        saved = _read_file_safe(session_dir / backup)
+                    except FileNotFoundError:
+                        saved = None
+                    if saved is not None and saved != prior:
+                        raise DocumentValidationError(
+                            "upgrade predecessor differs from retained backup"
+                        )
+                    if saved is None:
+                        backup_tmp = f".{backup}.{uuid.uuid4().hex}.tmp"
+                        try:
+                            fd = os.open(
+                                backup_tmp,
+                                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                0o600,
+                                dir_fd=directory,
+                            )
+                            with os.fdopen(fd, "wb") as handle:
+                                handle.write(prior)
+                                handle.flush()
+                                os.fsync(handle.fileno())
+                            os.replace(
+                                backup_tmp,
+                                backup,
+                                src_dir_fd=directory,
+                                dst_dir_fd=directory,
+                            )
+                            os.fsync(directory)
+                        finally:
+                            with contextlib.suppress(FileNotFoundError):
+                                os.unlink(backup_tmp, dir_fd=directory)
         descriptor = os.open(
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -286,10 +368,24 @@ def parse_sidecar_envelope(raw: bytes) -> dict:
             and (type(entry["version"]) is not int or entry["version"] < 1)
         ):
             raise DocumentCorruptError("invalid history wire version type")
-    if data["version"] not in (1, DOCUMENT_VERSION):
+    if data["version"] not in SUPPORTED_DOCUMENT_VERSIONS:
         raise DocumentUnsupportedVersionError(
             data["revision"], digest, f"unsupported document schema {data['version']}"
         )
+    from .recording_document_metadata import FEATURE_KEYS
+
+    feature_states = [data.get("corrections", {}), data.get("history_checkpoint", {})]
+    for item in data.get("history", []):
+        details = item.get("details", {}) if isinstance(item, dict) else {}
+        if isinstance(details, dict):
+            feature_states.extend(
+                [details.get("snapshot", {}), details.get("delta", {})]
+            )
+    if data["version"] < 3 and any(
+        isinstance(state, dict) and FEATURE_KEYS.intersection(state)
+        for state in feature_states
+    ):
+        raise DocumentCorruptError("feature metadata requires document schema 3")
     return data
 
 

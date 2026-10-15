@@ -1,0 +1,151 @@
+"""Synthetic feature upgrades retain exact legacy predecessor and source bytes."""
+
+import json
+from unittest.mock import patch
+
+import pytest
+
+from scarecrow.recording_document import (
+    DocumentCorruptError,
+    DocumentUnsupportedVersionError,
+    compute_digest,
+    parse_sidecar_data,
+)
+from scarecrow.recording_document_io import (
+    _write_sidecar_atomic,
+    parse_sidecar_envelope,
+)
+from scarecrow.recording_document_metadata import (
+    AUTOMATIC_PROVENANCE_KEY,
+    HUMAN_DRAFTS_KEY,
+)
+from scarecrow.recording_summary_selection import metadata_correction
+
+
+def envelope(version=2, corrections=None):
+    corrections = corrections or {}
+    return {
+        "version": version,
+        "session_id": "synthetic",
+        "revision": 0,
+        "source_sha256": compute_digest(b"source"),
+        "history_version": 2,
+        "base_revision": 0,
+        "history_checkpoint": corrections,
+        "corrections": corrections,
+        "horizon_shortened": False,
+        "history": [],
+        "receipts": [],
+    }
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_legacy_read_does_not_rewrite(tmp_path, version):
+    value = envelope(version)
+    if version == 1:
+        for key in [
+            "history_version",
+            "base_revision",
+            "history_checkpoint",
+            "horizon_shortened",
+        ]:
+            value.pop(key)
+    raw = json.dumps(value, separators=(",", ":")).encode()
+    path = tmp_path / "recording_document.json"
+    path.write_bytes(raw)
+    assert parse_sidecar_data(raw)[0] == 0
+    assert path.read_bytes() == raw
+
+
+def test_feature_round_trip_and_legacy_closed_schema():
+    corrections = {
+        HUMAN_DRAFTS_KEY: metadata_correction({"version": 1, "drafts": {}}),
+        AUTOMATIC_PROVENANCE_KEY: metadata_correction({"version": 1, "entries": {}}),
+    }
+    raw = json.dumps(envelope(3, corrections)).encode()
+    assert parse_sidecar_data(raw)[2] == corrections
+    with pytest.raises(DocumentCorruptError, match="schema 3"):
+        parse_sidecar_data(json.dumps(envelope(2, corrections)).encode())
+
+
+@pytest.mark.parametrize("version", [True, False, None, "3", 0, -1])
+def test_malformed_versions_are_not_supported(version):
+    with pytest.raises(DocumentCorruptError):
+        parse_sidecar_envelope(json.dumps(envelope(version)).encode())
+
+
+def test_future_version_is_unsupported_not_corrupt():
+    with pytest.raises(DocumentUnsupportedVersionError):
+        parse_sidecar_data(json.dumps(envelope(4)).encode())
+
+
+def test_upgrade_preserves_verified_predecessor(tmp_path):
+    prior = json.dumps(envelope(), separators=(",", ":")).encode()
+    path = tmp_path / "recording_document.json"
+    path.write_bytes(prior)
+    _write_sidecar_atomic(tmp_path, envelope(3))
+    assert (tmp_path / ".recording_document.v2.previous.json").read_bytes() == prior
+    assert json.loads(path.read_bytes())["version"] == 3
+
+
+def test_failed_upgrade_fsync_leaves_predecessor(tmp_path):
+    prior = json.dumps(envelope()).encode()
+    path = tmp_path / "recording_document.json"
+    path.write_bytes(prior)
+    with (
+        patch(
+            "scarecrow.recording_document_io.os.fsync",
+            side_effect=OSError("synthetic fsync"),
+        ),
+        pytest.raises(OSError),
+    ):
+        _write_sidecar_atomic(tmp_path, envelope(3))
+    assert path.read_bytes() == prior
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_missing_upgrade_successor_requires_explicit_recovery(tmp_path):
+    from scarecrow.recording_document import DocumentReadOnlyError
+    from scarecrow.recording_document_store import RecordingDocumentStore
+
+    session = tmp_path / "synthetic"
+    session.mkdir()
+    source = b'{"type":"transcript","text":"immutable source"}\n'
+    session.joinpath("transcript.jsonl").write_bytes(source)
+    old = envelope(2)
+    old["source_sha256"] = compute_digest(source)
+    session.joinpath("recording_document.json").write_bytes(json.dumps(old).encode())
+    successor = {**old, "version": 3}
+    _write_sidecar_atomic(session, successor)
+    session.joinpath("recording_document.json").unlink()
+    doc = RecordingDocumentStore(tmp_path).load_document("synthetic")
+    assert doc.is_read_only and not doc.correction_state_available
+    assert "requires explicit recovery" in doc.conflict_reason
+    assert doc.entries[0].text == "immutable source"
+    with pytest.raises(DocumentReadOnlyError):
+        doc.get_corrected_transcript_text()
+    assert session.joinpath(".recording_document.v2.previous.json").exists()
+    assert session.joinpath("transcript.jsonl").read_bytes() == source
+
+
+def test_legacy_positional_document_entries_remain_compatible():
+    from scarecrow.recording_document import RecordingDocument, RecordingEntry
+
+    entry = RecordingEntry("entry", 0, "anchor", text="source")
+    document = RecordingDocument("synthetic", "a" * 64, 0, [entry])
+    assert document.entries == [entry] and document.document_version == 2
+
+
+def test_search_result_emits_document_version_from_loaded_document(tmp_path):
+    from scarecrow.recording_document_store import RecordingDocumentStore
+
+    session = tmp_path / "synthetic"
+    session.mkdir()
+    source = b'{"type":"transcript","text":"immutable source"}\n'
+    session.joinpath("transcript.jsonl").write_bytes(source)
+    sidecar = envelope(3)
+    sidecar["source_sha256"] = compute_digest(source)
+    session.joinpath("recording_document.json").write_text(json.dumps(sidecar))
+    page = RecordingDocumentStore(tmp_path).search("immutable")
+    assert len(page.results) == 1
+    assert page.results[0].to_dict()["document_version"] == 3

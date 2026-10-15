@@ -23,8 +23,83 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         case interrupted = "Interrupted"
         case recovery = "Needs recovery"
     }
-    @Published public var filter: Filter = .all
+    @Published public var filter: Filter = .all {
+        didSet { if readingState.filter != filter.rawValue { readingState.filter = filter.rawValue; persistReadingState() } }
+    }
+    @Published public private(set) var readingState: ScarecrowLibraryReadingState
+    @Published public private(set) var readingStateError: String?
+    public let playback = ScarecrowRecordingPlayback()
+    private var readingStore: ScarecrowLibraryReadingStateStore
+    private var readingSaveTask: Task<Void, Never>?
+    private var pendingReadingSave: (state: ScarecrowLibraryReadingState, store: ScarecrowLibraryReadingStateStore)?
+    public var matchingCount: Int { visibleRows.count }
+    public var selectedRecording: String? { readingState.selection }
+    public func selectRecording(_ address: String?) {
+        guard address != nil || (!isRefreshing && !visibleRows.isEmpty) else { return }
+        playback.stop()
+        guard address == nil || rows.contains(where: { $0.canonicalDirectoryName == address }) else { return }
+        readingState.selection = address; persistReadingState()
+    }
+    public func setLibraryAnchor(_ address: String?) {
+        guard address == nil || rows.contains(where: { $0.canonicalDirectoryName == address }) else { return }
+        if readingState.libraryAnchor != address { readingState.libraryAnchor = address; persistReadingState() }
+    }
+    public func setDetailAnchor(_ anchor: String?, address: String) {
+        guard rows.contains(where: { $0.canonicalDirectoryName == address }) else { return }
+        readingState.setDetailAnchor(anchor, for: address); persistReadingState()
+    }
+    public func setDetailTab(_ tab: String, address: String) {
+        guard ["Transcript", "Summary"].contains(tab) else { return }
+        readingState.detailTabs[address] = tab
+        while readingState.detailTabs.count > 128, let key = readingState.detailTabs.keys.filter({ $0 != address }).sorted().first { readingState.detailTabs.removeValue(forKey: key) }
+        persistReadingState()
+    }
+    private func persistReadingState() {
+        readingState.revision += 1
+        let state = readingState; let store = readingStore
+        pendingReadingSave = (state, store)
+        readingSaveTask?.cancel()
+        readingSaveTask = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(150))
+                try Task.checkCancellation()
+                try await Task.detached { try store.save(state) }.value
+                if state == readingState, pendingReadingSave?.state == state {
+                    pendingReadingSave = nil
+                    readingStateError = nil
+                }
+            } catch is CancellationError { return }
+            catch { if state.libraryIdentity == readingState.libraryIdentity, state.revision == readingState.revision { readingStateError = "Library reading position could not be saved." } }
+        }
+    }
+    /// Publish the captured final snapshot before cancellation or leaving this library.
+    public func flushReadingState() {
+        guard let pending = pendingReadingSave else { return }
+        readingSaveTask?.cancel(); readingSaveTask = nil
+        pendingReadingSave = nil
+        let state = pending.state; let store = pending.store
+        Task { [weak self] in
+            do { try await Task.detached { try store.save(state) }.value }
+            catch {
+                if self?.readingState.libraryIdentity == state.libraryIdentity, self?.readingState.revision == state.revision {
+                    self?.readingStateError = "Library reading position could not be saved."
+                }
+            }
+        }
+    }
+    deinit {
+        readingSaveTask?.cancel()
+        if let pending = pendingReadingSave {
+            Task.detached { try? pending.store.save(pending.state) }
+        }
+    }
+    private func retainExistingReadingState() {
+        let before = readingState
+        readingState.retainExisting(Set(rows.map(\.canonicalDirectoryName)))
+        if before != readingState { playback.stop(); persistReadingState() }
+    }
     @Published public private(set) var query = ""
+    private var effectiveQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     @Published public private(set) var searchResults: [ScarecrowRecordingSearchResult] = []
     @Published public private(set) var isSearching = false
     @Published public private(set) var searchIncomplete = false
@@ -56,6 +131,12 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     public init(recordingsDirectory: URL, initialRows: [ScarecrowMacRecordingRow] = []) {
         let standardized = recordingsDirectory.standardizedFileURL
         self.recordingsDirectory = standardized
+        let store = ScarecrowLibraryReadingStateStore(root: standardized)
+        self.readingStore = store
+        let restored = store.load()
+        self.readingState = restored
+        self.query = restored.query
+        self.filter = Filter(rawValue: restored.filter) ?? .all
         self.rows = initialRows
         self.catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: standardized)
         self.metadataStore = ScarecrowMacRecordingMetadataStore(recordingsDirectory: standardized)
@@ -84,22 +165,23 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
                 case .none, .nativeResume, .unavailable: matchesFilter = false
                 }
             }
-            let matchesTitle = row.name.localizedCaseInsensitiveContains(query)
-            return matchesFilter && (query.isEmpty || matchesTitle || searchResults.contains { $0.address == row.canonicalDirectoryName })
+            let matchesTitle = row.name.localizedCaseInsensitiveContains(effectiveQuery)
+            return matchesFilter && (effectiveQuery.isEmpty || matchesTitle || searchResults.contains { $0.address == row.canonicalDirectoryName })
         }
     }
 
     public func search(_ text: String) {
         searchTask?.cancel(); searchGeneration += 1
         let token = searchGeneration
-        query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        query = String(text.prefix(1024))
+        if readingState.query != query { readingState.query = query; persistReadingState() }
         searchResults = []; searchError = nil; searchIncomplete = false
-        guard !query.isEmpty else { isSearching = false; return }
+        guard !effectiveQuery.isEmpty else { isSearching = false; return }
         guard let searchOperation else {
             searchError = "Transcript search is unavailable. Title matches only."
             searchIncomplete = true; isSearching = false; return
         }
-        let query = query
+        let query = effectiveQuery
         isSearching = true
         searchTask = Task {
             do {
@@ -143,6 +225,7 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     }
 
     public func reconfigure(recordingsDirectory: URL) {
+        flushReadingState()
         libraryGeneration += 1
         searchTask?.cancel(); searchGeneration += 1
         query = ""; searchResults = []; searchError = nil; searchIncomplete = false; isSearching = false
@@ -151,6 +234,10 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         rows = []
         let standardized = recordingsDirectory.standardizedFileURL
         self.recordingsDirectory = standardized
+        readingSaveTask?.cancel(); playback.stop()
+        readingStore = ScarecrowLibraryReadingStateStore(root: standardized)
+        readingState = readingStore.load(); query = readingState.query
+        filter = Filter(rawValue: readingState.filter) ?? .all
         catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: standardized)
         metadataStore = ScarecrowMacRecordingMetadataStore(recordingsDirectory: standardized)
         refresh()
@@ -172,6 +259,7 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
                 }
                 guard generation == refreshGeneration else { return }
                 rows = loadedRows
+                retainExistingReadingState()
                 resolvePendingOpen(after: generation, loaded: true)
                 if !query.isEmpty { search(query) }
             } catch {

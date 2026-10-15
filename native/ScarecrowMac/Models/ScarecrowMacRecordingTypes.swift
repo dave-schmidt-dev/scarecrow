@@ -73,6 +73,7 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
     public let location: Location
     public let transferBadge: TransferBadge?
     public let enabledActions: Set<Action>
+    public let audioInventory: ScarecrowMacRecordingAudioInventory
     public let audioURL: URL
     public let artifacts: [Artifact]
     public let processingPhase: String?
@@ -93,6 +94,7 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         transferBadge: TransferBadge?,
         enabledActions: Set<Action>,
         audioURL: URL,
+        audioInventory: ScarecrowMacRecordingAudioInventory = .init(),
         artifacts: [Artifact] = [],
         processingState: ProcessingState = .complete,
         processingPhase: String? = nil,
@@ -109,6 +111,7 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         self.transferBadge = transferBadge
         self.enabledActions = enabledActions
         self.audioURL = audioURL
+        self.audioInventory = audioInventory
         self.artifacts = artifacts
         self.processingState = processingState
         self.processingPhase = processingPhase

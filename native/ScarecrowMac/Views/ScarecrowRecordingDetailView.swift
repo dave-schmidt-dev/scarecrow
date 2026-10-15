@@ -11,6 +11,12 @@ struct ScarecrowRecordingDetailView: View {
     var voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)?
     /// Read-only shadow candidates for an entry id; nil when none are offered.
     var shadowSuggestions: ((String) -> [ScarecrowShadowSuggestion])?
+    var readingAnchor: Binding<String?>?
+    var participantBridge: (any ScarecrowBridgeServing)?
+    @State private var participantRows = ScarecrowParticipantRows()
+    @State private var participantError: String?
+    @State private var savingParticipants = false
+    @State private var editingParticipants = false
     @State private var editing = false
     @State private var showsHistory = false
     @State private var exportError: String?
@@ -19,8 +25,11 @@ struct ScarecrowRecordingDetailView: View {
 
     init(detail: ScarecrowRecordingDetailViewModel, back: @escaping () -> Void,
          recover: @escaping (ScarecrowMacRecordingRow) -> Void, editing: Bool = false, runtimeState: ScarecrowBridgeRuntimeState = .idle,
+         readingAnchor: Binding<String?>? = nil, participantBridge: (any ScarecrowBridgeServing)? = nil,
          voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)? = nil,
          shadowSuggestions: ((String) -> [ScarecrowShadowSuggestion])? = nil) {
+        self.readingAnchor = readingAnchor
+        self.participantBridge = participantBridge
         self.voiceReview = voiceReview
         self.shadowSuggestions = shadowSuggestions
         self.detail = detail; self.back = back; self.recover = recover; self.runtimeState = runtimeState
@@ -89,7 +98,11 @@ struct ScarecrowRecordingDetailView: View {
                     } else { Text("No summary is available. The transcript remains available.") }
                     summaryVersionsBrowser
                 } else {
-                    transcript
+                    ScrollView {
+                        transcript.scrollTargetLayout()
+                    }.frame(minHeight: 240, maxHeight: 600)
+                     .scrollPosition(id: readingAnchor ?? .constant(nil), anchor: .top)
+                    archivedParticipants
                     if let voiceReview {
                         ForEach(speakerLabels(document), id: \.self) { label in
                             if let model = voiceReview(label) {
@@ -370,7 +383,7 @@ struct ScarecrowRecordingDetailView: View {
                             ScarecrowShadowSuggestionList(suggestions: shadowSuggestions(entry.id))
                         }
                     }
-                }
+                }.id(entry.id)
             }
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 Text("Notes & Tasks").scarecrowFont(.headline)
@@ -413,6 +426,38 @@ struct ScarecrowRecordingDetailView: View {
             }
             Text("Legacy HTML, PDF and reports remain original-source snapshots. Selected summary freshness follows its verified input digest.")
                 .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
+        }
+    }
+    @ViewBuilder
+    private var archivedParticipants: some View {
+        if let bridge = participantBridge {
+            if editingParticipants {
+                ScarecrowParticipantRowsEditor(rows: $participantRows, enabled: !savingParticipants,
+                                               organizationEnabled: true, metadataOnly: true)
+                if let participantError { notice(participantError) }
+                HStack {
+                    Button(savingParticipants ? "Saving…" : "Save organization") {
+                        guard !savingParticipants else { return }; savingParticipants = true; participantError = nil
+                        let draft = participantRows
+                        Task {
+                            do { try await detail.saveArchiveParticipants(draft, bridge: bridge); editingParticipants = false }
+                            catch { participantError = "Organization could not be saved. Your draft is kept. \(error.localizedDescription)" }
+                            savingParticipants = false
+                        }
+                    }.disabled(savingParticipants || !detail.canEdit || detail.hasDraft)
+                    Button("Cancel") { editingParticipants = false }.disabled(savingParticipants)
+                }.buttonStyle(ScarecrowMacActionButtonStyle())
+            } else {
+                Button("Participant organization", systemImage: "person.2") {
+                    guard !savingParticipants else { return }; savingParticipants = true
+                    Task {
+                        do { participantRows = try await detail.participantRowsForArchive(bridge: bridge); participantError = nil; editingParticipants = true }
+                        catch { participantError = error.localizedDescription }
+                        savingParticipants = false
+                    }
+                }.buttonStyle(ScarecrowMacActionButtonStyle()).disabled(!detail.canEdit || detail.hasDraft || savingParticipants)
+                if let participantError { notice(participantError) }
+            }
         }
     }
     private func notice(_ text: String) -> some View {

@@ -182,10 +182,10 @@ def _command(gate: Path, mode: str) -> list[str]:
 
 
 def _run(
-    gate: Path, env: dict[str, str], mode: str = "mac"
+    gate: Path, env: dict[str, str], mode: str = "mac", *arguments: str
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        _command(gate, mode),
+        [*_command(gate, mode), *arguments],
         cwd=gate.parents[1],
         env=env,
         capture_output=True,
@@ -215,6 +215,10 @@ def test_gate_reuses_cache_per_checkout_and_keeps_results_transient(
     )
     assert (first_cache / "cache-sentinel").exists()
     test_entries = [row for row in first_entries if row["result"]]
+    assert all(
+        not any(str(arg).startswith("-only-testing:") for arg in row["args"])
+        for row in test_entries
+    )
     result_paths = [Path(str(row["result"])) for row in test_entries]
     assert len(result_paths) == 2
     assert all(not path.exists() for path in result_paths)
@@ -388,6 +392,99 @@ def test_shared_and_mac_gates_serialize_same_checkout_cache(tmp_path: Path) -> N
     assert not overlap.exists()
     cache = root / ".build" / "native-ui-derived-data"
     assert {entry["derived"] for entry in _entries(log)} == {str(cache)}
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        "ScarecrowMacTests/ScarecrowReviewPageTests",
+        "ScarecrowMacTests/ScarecrowReviewPageTests/testExpiry",
+    ],
+)
+def test_mac_selector_survives_lock_and_reaches_only_test_command(
+    tmp_path: Path,
+    selector: str,
+) -> None:
+    gate, log, env = _tree(tmp_path / "selected")
+    result = _run(gate, env, "mac", "--only-testing", selector)
+    assert result.returncode == 0, result.stderr
+    entries = _entries(log)
+    assert len(entries) == 2
+    assert not any(arg.startswith("-only-testing:") for arg in entries[0]["args"])
+    assert entries[1]["args"].count(f"-only-testing:{selector}") == 1
+    assert Path(env["FAKE_LOCK_EVENTS"]).read_text().splitlines() == [
+        "queued",
+        "acquired",
+    ]
+    assert not Path(entries[1]["result"]).exists()
+    assert not Path(entries[1]["products"]).exists()
+
+
+def test_three_affected_suites_share_one_locked_xcode_invocation(
+    tmp_path: Path,
+) -> None:
+    gate, log, env = _tree(tmp_path / "selected")
+    selectors = [
+        f"ScarecrowMacTests/{name}"
+        for name in [
+            "ScarecrowMacLibraryStateTests",
+            "ScarecrowReviewPageTests",
+            "ScarecrowParticipantMetadataTests",
+        ]
+    ]
+    arguments = [arg for selector in selectors for arg in ("--only-testing", selector)]
+    result = _run(gate, env, "mac", *arguments)
+    assert result.returncode == 0, result.stderr
+    commands = [entry["args"] for entry in _entries(log) if entry["result"]]
+    assert len(commands) == 1
+    assert [arg for arg in commands[0] if arg.startswith("-only-testing:")] == [
+        f"-only-testing:{selector}" for selector in selectors
+    ]
+    assert Path(env["FAKE_LOCK_EVENTS"]).read_text().splitlines() == [
+        "queued",
+        "acquired",
+    ]
+    rejected = _run(gate, env, "mac", *arguments, "--only-testing", selectors[0])
+    assert rejected.returncode == 2
+
+
+@pytest.mark.parametrize(
+    "mode,selector",
+    [
+        (mode, "ScarecrowMacTests/ScarecrowReviewPageTests")
+        for mode in ["mac-ui", "all", "ios", "shared", "companion", "cleanup"]
+    ]
+    + [
+        ("mac", selector)
+        for selector in [
+            "",
+            "ScarecrowMacTests",
+            "OtherTests/Class",
+            "ScarecrowMacTests/*",
+            "ScarecrowMacTests/../Class",
+            "ScarecrowMacTests/Class/Method/extra",
+            "ScarecrowMacTests/Class;echo",
+            "ScarecrowMacTests/Class\n",
+        ]
+    ],
+)
+def test_selector_rejects_unsafe_or_non_headless_mac_requests(
+    tmp_path: Path,
+    mode: str,
+    selector: str,
+) -> None:
+    gate, log, env = _tree(tmp_path / "invalid")
+    result = subprocess.run(
+        [sys.executable, str(gate), mode, "--only-testing", selector],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 2
+    assert "--only-testing requires mac mode" in result.stderr
+    assert not log.exists()
+    assert not Path(env["FAKE_LOCK_EVENTS"]).exists()
 
 
 def test_shared_design_source_is_staged_as_test_resource() -> None:

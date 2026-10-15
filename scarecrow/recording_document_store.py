@@ -14,7 +14,6 @@ from dataclasses import replace
 from pathlib import Path
 
 from .recording_document import (
-    MAX_DOCUMENT_BYTES,
     MAX_HISTORY_BYTES,
     RECORDING_DOCUMENT_FILENAME,
     RECORDING_DOCUMENT_LOCK_FILENAME,
@@ -146,6 +145,12 @@ class RecordingDocumentStore:
         payload["session_id"] = session_dir.name
         self._commit(session_dir, payload)
 
+    def update_participants(self, recording_id: str, metadata: dict, **guards):
+        """Persist guarded organization metadata through the canonical history."""
+        from .recording_document_participants import update_participants
+
+        return update_participants(self, recording_id, metadata, **guards)
+
     def update_machine_state(self, address: str, state: dict[str, object]) -> int:
         """Update bounded producer state without a human operation or undo slot."""
         session_dir = self.validate_address(address)
@@ -258,10 +263,20 @@ class RecordingDocumentStore:
         retained_corrections: dict[str, dict[str, object]] = {}
         history_metadata = {}
         corrections = {}
+        from .recording_document_io import (
+            has_retained_upgrade,
+            read_sidecar_or_recovery,
+        )
 
-        if sidecar_path.exists() or sidecar_path.is_symlink():
-            raw_sidecar = _read_file_safe(sidecar_path, max_bytes=MAX_DOCUMENT_BYTES)
+        if (
+            sidecar_path.exists()
+            or sidecar_path.is_symlink()
+            or has_retained_upgrade(session_dir)
+        ):
             try:
+                raw_sidecar = read_sidecar_or_recovery(session_dir)
+                if raw_sidecar is None:
+                    raise DocumentValidationError("sidecar disappeared during read")
                 (
                     revision,
                     sidecar_source_sha256,
@@ -365,6 +380,7 @@ class RecordingDocumentStore:
             session_id=session_dir.name,
             source_sha256=source_sha256,
             revision=revision,
+            document_version=history_metadata.get("version", 2),
             entries=entries,
             history=history,
             receipts=receipts,
@@ -399,6 +415,14 @@ class RecordingDocumentStore:
                 ):
                     raise DocumentSourceConflictError("foreign voice assignment origin")
             doc.summary_selection = corrections.get(SUMMARY_KEY, {}).get("value", {})
+            from .recording_document_participants import load_participants
+
+            doc.participant_metadata = load_participants(doc, session_dir, corrections)
+            if doc.participant_metadata:
+                doc.document_version = 3
+            from .recording_document_metadata import feature_metadata
+
+            doc.feature_metadata = feature_metadata(corrections)
             apply_projection(doc)
         from .recording_selected_summary import resolve_selected_summary
 
@@ -756,6 +780,7 @@ class RecordingDocumentStore:
                         snippet=snippet,
                         match_count=len(matches),
                         revision=doc.revision,
+                        document_version=doc.document_version,
                     )
                 )
 

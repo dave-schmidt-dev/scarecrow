@@ -416,6 +416,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
     public func disconnect() {
         componentTransport.reset()
         documentCapability = nil
+        documentNegotiation = nil
         generation += 1
         supervisionTask?.cancel()
         supervisionTask = nil
@@ -499,6 +500,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
     }
 
     private var documentCapability: Bool?
+    private var documentNegotiation: (version: Int, epoch: String)?
 
     public func sendDocumentCommand(
         name: String,
@@ -508,7 +510,8 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         guard let transport else { throw ScarecrowBridgeClientError.unavailable("Local recorder is disconnected.") }
         guard let documentCapability else { throw ScarecrowBridgeClientError.unavailable("Recorder capabilities are not confirmed.") }
         guard documentCapability else { throw ScarecrowBridgeClientError.unsupportedDocuments }
-        let frame = try ScarecrowBridgeFrameParser.documentCommand(name, payload: payload, requestID: requestID)
+        guard let negotiation = documentNegotiation else { throw ScarecrowBridgeClientError.unsupportedDocuments }
+        let frame = try ScarecrowBridgeFrameParser.documentCommand(name, payload: payload, requestID: requestID, negotiation: negotiation)
         return try await documentAwaiter.wait(
             requestID: requestID,
             command: name,
@@ -544,6 +547,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
                     throw lifecycle(.acknowledgement, .childExitedBeforeAcknowledgement, child: child, startedAt: startedAt)
                 }
                 guard generation == expectedGeneration, !Task.isCancelled else { return }
+                documentNegotiation = ScarecrowBridgeFrameParser.documentNegotiation(from: acknowledgement)
                 documentCapability = ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: acknowledgement).contains("recording_documents")
                 componentTransport.negotiated(Set(ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: acknowledgement)))
                 onConnectionState?(.connected)
@@ -565,6 +569,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
                 transport?.close()
                 transport = nil
                 documentCapability = nil
+                documentNegotiation = nil
                 if let child = process {
                     process = nil
                     await Self.reap(child, sleep: dependencies.sleep)

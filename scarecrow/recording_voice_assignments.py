@@ -434,7 +434,17 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
             if auto and name in view.attendees
         }
         named = view.attendees and set_roster_names(corrections, doc, automatic)
-        if not (added or removed or named):
+        from .recording_document_metadata import PARTICIPANTS_KEY
+
+        participants_changed = bool(doc.participant_metadata) and (
+            corrections.get(PARTICIPANTS_KEY, {}).get("value")
+            != doc.participant_metadata
+        )
+        if participants_changed:
+            corrections[PARTICIPANTS_KEY] = metadata_correction(
+                doc.participant_metadata
+            )
+        if not (added or removed or named or participants_changed):
             return None
         if added:
             corrections[VOICE_KEY] = metadata_correction(

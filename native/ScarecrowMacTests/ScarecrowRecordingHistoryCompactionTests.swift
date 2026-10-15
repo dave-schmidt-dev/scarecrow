@@ -139,4 +139,36 @@ final class ScarecrowRecordingHistoryCompactionTests: XCTestCase {
         XCTAssertGreaterThan(normal, 0)
         XCTAssertGreaterThan(narrow, normal)
     }
+    @MainActor
+    func testClientPreservesFeatureMetadataAndRejectsPageDisagreement() async throws {
+        let bridge = HistoryBridge()
+        var first = payload(), second = payload()
+        let participant = ScarecrowParticipantMetadata(participantID: UUID(), memberID: "ls:1", name: "Alice", home: "mic", organization: "Synthetic")
+        let metadata = ScarecrowParticipantMetadataEnvelope(noteSHA256: String(repeating: "a", count: 64), rosterRevision: "roster", participants: [participant])
+        let features: [String: Any] = ["__human_drafts_v1__": ["text": "", "is_deleted": false, "line_index": -1, "source_digest": "", "metadata_version": 1,
+                                                            "value": ["version": 1, "drafts": [:]]]]
+        for key in ["document_version", "participant_metadata", "feature_metadata"] {
+            let value: Any = key == "document_version" ? 3 : key == "participant_metadata" ? metadata.dictionary : features
+            first[key] = value; second[key] = value
+        }
+        first["history"] = [["revision": 501, "timestamp": 1.0, "mutation_id": "edit", "action": "edit"]]
+        first["has_more"] = true; first["next_cursor"] = 1
+        second["history"] = [["revision": 502, "timestamp": 2.0, "mutation_id": "undo", "action": "undo"]]
+        bridge.pages = [first, second]
+        let client = ScarecrowRecordingDocumentClient(bridge: bridge, recordingsDirectory: URL(fileURLWithPath: "/synthetic"))
+        let document = try await client.loadDocument(sessionID: "synthetic")
+        XCTAssertEqual(document.documentVersion, 3); XCTAssertEqual(document.participantMetadata, metadata)
+        XCTAssertFalse(document.featureMetadataData.isEmpty)
+        var changed = participant; changed.organization = "Changed"
+        second["participant_metadata"] = ScarecrowParticipantMetadataEnvelope(noteSHA256: metadata.noteSHA256, rosterRevision: "roster", participants: [changed]).dictionary
+        bridge.pages = [first, second]
+        do { _ = try await client.loadDocument(sessionID: "synthetic"); XCTFail("metadata page disagreement accepted") }
+        catch { XCTAssertTrue(error is ScarecrowBridgeClientError) }
+        second["participant_metadata"] = metadata.dictionary
+        second["feature_metadata"] = [:]
+        bridge.pages = [first, second]
+        do { _ = try await client.loadDocument(sessionID: "synthetic"); XCTFail("feature page disagreement accepted") }
+        catch { XCTAssertTrue(error is ScarecrowBridgeClientError) }
+    }
+
 }

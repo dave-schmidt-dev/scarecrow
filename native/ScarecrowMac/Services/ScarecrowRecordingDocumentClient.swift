@@ -93,7 +93,10 @@ public final class ScarecrowRecordingDocumentClient {
                       doc.projectionDigest == first.projectionDigest, doc.mappingDigest == first.mappingDigest,
                       doc.inputDigest == first.inputDigest, doc.selectedSummaryVersionID == first.selectedSummaryVersionID,
                       doc.selectedSummaryInputDigest == first.selectedSummaryInputDigest,
-                      doc.selectedSummaryStale == first.selectedSummaryStale else { throw ScarecrowBridgeClientError.invalidFrame }
+                      doc.selectedSummaryStale == first.selectedSummaryStale,
+                      doc.documentVersion == first.documentVersion,
+                      doc.participantMetadata == first.participantMetadata,
+                      doc.featureMetadataData == first.featureMetadataData else { throw ScarecrowBridgeClientError.invalidFrame }
             }
             allEntries.append(contentsOf: doc.entries)
             allHistory.append(contentsOf: doc.history)
@@ -144,7 +147,8 @@ public final class ScarecrowRecordingDocumentClient {
             projectionDigest: base.projectionDigest, mappingDigest: base.mappingDigest,
             inputDigest: base.inputDigest, selectedSummaryVersionID: base.selectedSummaryVersionID,
             selectedSummaryInputDigest: base.selectedSummaryInputDigest,
-            selectedSummaryStale: base.selectedSummaryStale
+            selectedSummaryStale: base.selectedSummaryStale,
+            documentVersion: base.documentVersion, participantMetadata: base.participantMetadata, featureMetadataData: base.featureMetadataData
         )
     }
 

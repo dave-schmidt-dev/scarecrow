@@ -232,3 +232,67 @@ extension ScarecrowLocalRecorderViewModel {
         }
     }
 }
+
+extension ScarecrowLocalRecorderViewModel {
+    /// Fetch source-bound metadata into an editor draft without replacing typed values.
+    func participantRowsWithMetadata(_ rows: ScarecrowParticipantRows) async throws -> ScarecrowParticipantRows {
+        guard canAnnotate, let session = annotationSessionID else { throw ScarecrowBridgeClientError.unsupportedDocuments }
+        let epoch = annotationEpoch
+        let capture = captureEpoch
+        let response = try await bridge.sendDocumentCommand(name: "live_speaker_op", payload: ["op": "snapshot"], requestID: UUID().uuidString)
+        guard response.ok, epoch == annotationEpoch, capture == captureEpoch, annotationSessionID == session,
+              let context = response.payloadDictionary["participant_metadata_context"] as? [String: Any],
+              let members = response.payloadDictionary["roster"] as? [[String: Any]] else {
+            throw ScarecrowBridgeClientError.commandFailed("Participants changed. Your draft is kept; reopen the list.", code: "stale")
+        }
+        var draft = rows
+        let metadata = (response.payloadDictionary["participant_metadata"] as? [String: Any]).flatMap(ScarecrowParticipantMetadataEnvelope.decode)
+        try draft.bindMetadata(context: context, members: members, metadata: metadata)
+        return draft
+    }
+    /// Organization-only saves emit a separate operation and retain every current ls ID.
+    func saveParticipantMetadata(_ rows: ScarecrowParticipantRows) async -> Bool {
+        guard canAnnotate, !isAnnotationMutationInFlight, let session = annotationSessionID else {
+            annotationNoticeIsError = true
+            errorMessage = "Organization could not be saved. Your draft is kept; wait for the recorder and retry."
+            return false
+        }
+        let epoch = annotationEpoch
+        let capture = captureEpoch
+        isAnnotationMutationInFlight = true
+        defer {
+            if epoch == annotationEpoch, capture == captureEpoch, annotationSessionID == session {
+                isAnnotationMutationInFlight = false
+            }
+        }
+        do {
+            let draft = try await participantRowsWithMetadata(rows)
+            let metadata = try draft.metadataEnvelope()
+            let response = try await bridge.sendDocumentCommand(name: "live_speaker_op",
+                payload: ["op": "participant_metadata", "metadata": metadata.dictionary], requestID: UUID().uuidString)
+            guard epoch == annotationEpoch, capture == captureEpoch, annotationSessionID == session, response.ok else {
+                throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Participants changed. Your organization draft is kept.", code: response.errorCode)
+            }
+            annotationNoticeIsError = false; errorMessage = nil
+            return true
+        } catch {
+            annotationNoticeIsError = true
+            errorMessage = "Organization could not be saved. Your draft is kept. \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// Annotation callbacks run before their mutation defer; resume on the next actor turn.
+    func saveParticipantMetadataAfterAnnotation(_ rows: ScarecrowParticipantRows,
+        annotation: ScarecrowMacSavedAnnotation, epoch: Int, capture: Int, session: String?) async -> Bool {
+        await Task.yield()
+        guard !Task.isCancelled, epoch == annotationEpoch, capture == captureEpoch,
+              session == annotationSessionID,
+              ScarecrowParticipantRows.latestSaved(in: savedAnnotations) == annotation else {
+            annotationNoticeIsError = true
+            errorMessage = "Participants changed before organization could be saved. Your draft is kept; review and retry."
+            return false
+        }
+        return await saveParticipantMetadata(rows)
+    }
+}

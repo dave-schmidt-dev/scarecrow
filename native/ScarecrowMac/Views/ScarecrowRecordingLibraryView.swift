@@ -15,9 +15,12 @@ struct ScarecrowRecordingLibraryView: View {
     let recover: (ScarecrowMacRecordingRow) -> Void
     /// Read-only shadow candidates by recording address and entry id.
     let shadowSuggestions: ((String, String) -> [ScarecrowShadowSuggestion])?
-    @State private var selectedID: String?
+    private var selectedID: String? {
+        get { library.selectedRecording }
+        nonmutating set { library.selectRecording(newValue) }
+    }
     @State private var landedReviewTimedOut = false
-    @State private var searchText = ""
+    private var searchText: String { library.query }
 
     init(library: ScarecrowMacRecordingsViewModel, client: ScarecrowRecordingDocumentClient,
          autoRefresh: Bool = true, capabilities: Set<String> = [], runtimeState: ScarecrowBridgeRuntimeState = .idle,
@@ -41,7 +44,10 @@ struct ScarecrowRecordingLibraryView: View {
                 ScarecrowRecordingDetailView(detail: detail, back: {
                     library.cancelOpenRequest()
                     selectedID = nil; landedReviewTimedOut = false; Task { await detail.select(nil) }
-                }, recover: recover, runtimeState: runtimeState, voiceReview: { label in
+                }, recover: recover, runtimeState: runtimeState,
+                   readingAnchor: Binding(get: { library.readingState.detailAnchors[selectedID ?? ""] },
+                                          set: { if let anchor = $0, !detail.isLoading { library.setDetailAnchor(anchor, address: selectedID ?? "") } }),
+                   participantBridge: client.bridge, voiceReview: { label in
                     voiceCache.viewModel(capabilities: capabilities, bridge: client.bridge,
                                          recordingID: selectedID ?? "", label: label)
                 }, shadowSuggestions: shadowSuggestions.map { lookup in
@@ -55,8 +61,8 @@ struct ScarecrowRecordingLibraryView: View {
                         .buttonStyle(ScarecrowMacActionButtonStyle()).disabled(library.isRefreshing)
                         .accessibilityIdentifier("scarecrow.recordings.refresh")
                 }
-                TextField("Search title or transcript", text: $searchText)
-                    .textFieldStyle(.roundedBorder).onChange(of: searchText) { _, value in library.search(value) }
+                TextField("Search title or transcript", text: Binding(get: { library.query }, set: { value in library.search(value) }))
+                    .textFieldStyle(.roundedBorder)
                 Picker("Filter", selection: $library.filter) {
                     ForEach(ScarecrowMacRecordingsViewModel.Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
@@ -71,28 +77,47 @@ struct ScarecrowRecordingLibraryView: View {
                     Text(searchText.isEmpty ? "No recordings in this filter." : (library.searchIncomplete ? "No matches in the readable results." : "No matching recordings."))
                         .accessibilityIdentifier("scarecrow.recordings.empty")
                 }
-                LazyVStack(spacing: ScarecrowDesign.Spacing.s) {
-                    ForEach(library.visibleRows) { row in
-                        recordingCard(row)
-                    }
-                }.accessibilityIdentifier("scarecrow.recordings.catalog")
+                Text("\(library.matchingCount) recording\(library.matchingCount == 1 ? "" : "s")")
+                    .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                    .accessibilityIdentifier("scarecrow.recordings.count")
+                if let error = library.readingStateError { Text(error).foregroundStyle(Color.scarecrowError) }
+                ScrollView {
+                    LazyVStack(spacing: ScarecrowDesign.Spacing.s) {
+                        ForEach(library.visibleRows) { row in recordingCard(row).id(row.canonicalDirectoryName) }
+                    }.scrollTargetLayout().accessibilityIdentifier("scarecrow.recordings.catalog")
+                }.frame(minHeight: 240, maxHeight: 600)
+                 .scrollPosition(id: Binding(get: { library.readingState.libraryAnchor }, set: { if let anchor = $0, !library.isRefreshing { library.setLibraryAnchor(anchor) } }), anchor: .top)
             }
         }
         .task { if autoRefresh { library.configureSearch(client: client); library.refresh() } }
-        .onAppear { consumeOpenRequest() }
+        .onAppear {
+            if consumeOpenRequest() { return }
+            if let selectedID, let row = library.rows.first(where: { $0.canonicalDirectoryName == selectedID }) {
+                detail.selectedTab = library.readingState.detailTabs[selectedID] ?? "Transcript"
+                Task { await detail.select(row) }
+            }
+        }
+        .onChange(of: detail.selectedTab) { _, tab in
+            if let selectedID { library.setDetailTab(tab, address: selectedID) }
+        }
+        .onDisappear { library.playback.stop(); library.flushReadingState() }
         .onChange(of: library.openRequest) { _, _ in consumeOpenRequest() }
         .onChange(of: runtimeState) { _, _ in if autoRefresh { library.refresh() } }
         .onChange(of: library.recordingsDirectory) { _, directory in
             let refreshedClient = ScarecrowRecordingDocumentClient(bridge: client.bridge, recordingsDirectory: directory)
             detail.reconfigure(client: refreshedClient)
             library.configureSearch(client: refreshedClient)
-            selectedID = nil; searchText = ""
+            Task { await detail.select(nil) }
             landedReviewTimedOut = false
         }
         .onChange(of: library.rows) { _, rows in
             if let selectedID {
                 if let row = rows.first(where: { $0.canonicalDirectoryName == selectedID }) {
-                    detail.updateRow(row)
+                    if detail.row?.canonicalDirectoryName == selectedID { detail.updateRow(row) }
+                    else {
+                        detail.selectedTab = library.readingState.detailTabs[selectedID] ?? "Transcript"
+                        Task { await detail.select(row) }
+                    }
                 } else {
                     self.selectedID = nil
                     landedReviewTimedOut = false
@@ -120,6 +145,7 @@ struct ScarecrowRecordingLibraryView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("scarecrow.recordings.row.\(row.id).open")
+                ScarecrowLibraryPlaybackControls(row: row, root: library.recordingsDirectory, playback: library.playback)
                 Text(row.processingState.libraryLabel).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
                 if let phase = row.processingPhase { Text(phase).scarecrowFont(.caption.monospaced()) }
                 if let details = row.details { Text(details).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary) }
@@ -171,17 +197,21 @@ struct ScarecrowRecordingLibraryView: View {
         library.cancelOpenRequest()
         selectedID = row.canonicalDirectoryName
         landedReviewTimedOut = false
+        library.setDetailTab(tab, address: row.canonicalDirectoryName)
         detail.selectedTab = tab
         Task { await detail.select(row) }
     }
     /// Lands on the recording the library was asked to open, on the requested tab.
-    private func consumeOpenRequest() {
+    @discardableResult
+    private func consumeOpenRequest() -> Bool {
         guard let request = library.consumeOpenRequest(),
-              let row = library.rows.first(where: { $0.canonicalDirectoryName == request.address }) else { return }
+              let row = library.rows.first(where: { $0.canonicalDirectoryName == request.address }) else { return false }
         selectedID = row.canonicalDirectoryName
         landedReviewTimedOut = request.reviewTimedOut
+        library.setDetailTab(request.tab, address: row.canonicalDirectoryName)
         detail.selectedTab = request.tab
         Task { await detail.select(row) }
+        return true
     }
     private static func locationLabel(_ row: ScarecrowMacRecordingRow) -> String {
         if row.location == .both { return "Available on Mac and iPhone" }
@@ -193,5 +223,45 @@ struct ScarecrowRecordingLibraryView: View {
     private static func recordingSubtitle(_ row: ScarecrowMacRecordingRow) -> String {
         guard row.displayTitle != nil else { return row.canonicalDirectoryName }
         return "\(row.recordedAt.formatted(date: .abbreviated, time: .shortened)) · \(row.canonicalDirectoryName)"
+    }
+}
+
+private struct ScarecrowLibraryPlaybackControls: View {
+    let row: ScarecrowMacRecordingRow
+    let root: URL
+    @ObservedObject var playback: ScarecrowRecordingPlayback
+    var body: some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            ForEach(row.audioInventory.channels, id: \.name) { channel in
+                HStack {
+                    Button {
+                        if playback.recordingID == row.canonicalDirectoryName && playback.channelName == channel.name {
+                            if playback.isPlaying { playback.pause() } else { playback.resume() }
+                        } else {
+                            playback.play(recordingID: row.canonicalDirectoryName,
+                                          session: root.appendingPathComponent(row.canonicalDirectoryName),
+                                          libraryRoot: root, channelName: channel.name)
+                        }
+                    } label: {
+                        Label(channel.name == "mic" ? "Mic" : "System",
+                              systemImage: playback.recordingID == row.canonicalDirectoryName && playback.channelName == channel.name && playback.isPlaying ? "pause.fill" : "play.fill")
+                    }.buttonStyle(ScarecrowMacArtifactChipStyle())
+                     .disabled(channel.unavailableReason != nil)
+                     .accessibilityIdentifier("scarecrow.recordings.play.\(row.canonicalDirectoryName).\(channel.name)")
+                    if let reason = channel.unavailableReason { Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError) }
+                }
+            }
+            if playback.recordingID == row.canonicalDirectoryName {
+                if let duration = playback.duration, duration > 0 {
+                    Slider(value: Binding(get: { min(playback.position, duration) }, set: { playback.seek(to: $0) }), in: 0...duration)
+                        .disabled(!playback.canSeek).accessibilityLabel("Recorded audio position")
+                    Text("\(playback.position.formatted(.number.precision(.fractionLength(1)))) / \(duration.formatted(.number.precision(.fractionLength(1)))) seconds")
+                        .scarecrowFont(.caption.monospaced())
+                } else { Text("Seeking unavailable while audio duration is unknown.").scarecrowFont(.caption) }
+                if let error = playback.error { Text(error).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError) }
+                Button("Stop", systemImage: "stop.fill") { playback.stop() }.buttonStyle(ScarecrowMacArtifactChipStyle())
+            }
+            if let reason = row.audioInventory.unavailableReason { Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted) }
+        }
     }
 }

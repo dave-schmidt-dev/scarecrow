@@ -146,6 +146,8 @@ run_pytest() {
 
 # --- Run all test files in parallel ---
 TEST_FILES=(
+  tests/test_recording_document_compatibility.py
+  tests/test_participant_metadata.py
   tests/test_mac_design_hygiene.py
   tests/test_summary_requests.py
   tests/test_summary_versions.py

@@ -16,6 +16,12 @@ public struct ScarecrowParticipantRow: Identifiable, Equatable, Sendable {
     public let id: UUID
     public var name: String
     public var side: Side
+    public var organization = ""
+    public var organizationRole: ScarecrowOrganizationRole = .absent
+    public var participantID: UUID?
+    public var metadataRevision: Int?
+    public var memberID: String?
+    public var metadataHome: String?
 
     public init(id: UUID = UUID(), name: String = "", side: Side = .system) {
         self.id = id
@@ -50,6 +56,64 @@ public struct ScarecrowParticipantRows: Equatable, Sendable {
     static let syntaxCharacters: Set<Character> = ["\"", ",", "\\"]
 
     public private(set) var rows: [ScarecrowParticipantRow]
+    public var metadataNoteSHA256: String?
+    public var metadataRosterRevision: String?
+    public var originalNote: String?
+    public var sourceNote: String?
+
+    public mutating func setOrganization(_ value: String, for id: UUID) {
+        if let index = rows.firstIndex(where: { $0.id == id }) { rows[index].organization = value }
+    }
+    public mutating func setOrganizationRole(_ value: ScarecrowOrganizationRole, for id: UUID) {
+        if let index = rows.firstIndex(where: { $0.id == id }) { rows[index].organizationRole = value }
+    }
+    public var hasOrganizationMetadata: Bool { rows.contains { !$0.organization.isEmpty || $0.organizationRole != .absent || $0.participantID != nil } }
+    public mutating func bindMetadata(context: [String: Any], members: [[String: Any]], metadata: ScarecrowParticipantMetadataEnvelope?) throws {
+        guard recordingWireInteger(context["version"]) == 1,
+              let digest = context["note_sha256"] as? String, digest.count == 64,
+              let revision = context["roster_revision"] as? String, !revision.isEmpty else { throw ScarecrowBridgeClientError.invalidFrame }
+        if let oldDigest = metadataNoteSHA256, oldDigest != digest, note == originalNote {
+            throw ScarecrowBridgeClientError.commandFailed("The source Participants note changed. Your draft is kept; reload the list.", code: "stale")
+        }
+        if let oldRevision = metadataRosterRevision, oldRevision != revision, note == originalNote {
+            throw ScarecrowBridgeClientError.commandFailed("The participant association changed. Your draft is kept; reload the Participants list.", code: "stale")
+        }
+        for index in rows.indices where !Self.canonicalName(rows[index].name).isEmpty {
+            let home = rows[index].side == .mic ? "mic" : "sys"
+            let name = Self.savedName(rows[index].name)
+            let bareName = sourceNote.map { Self.scan($0).bare.contains(name) } ?? false
+            let matches = members.filter { ($0["name"] as? String) == name && (($0["home"] as? String) == home || (bareName && ($0["home"] as? String) == "any")) }
+            guard matches.count == 1, let member = matches.first?["id"] as? String else {
+                throw ScarecrowBridgeClientError.commandFailed("The participant association changed. Your draft is kept; reload the Participants list.", code: "stale")
+            }
+            rows[index].memberID = member
+            rows[index].metadataHome = matches.first?["home"] as? String
+            if let existing = metadata?.participants.first(where: { $0.memberID == member }) {
+                if let participant = rows[index].participantID, participant != existing.participantID { throw ScarecrowBridgeClientError.invalidFrame }
+                if let revision = rows[index].metadataRevision, revision != existing.revision {
+                    throw ScarecrowBridgeClientError.commandFailed("Participant metadata changed. Your draft is kept; reload the list.", code: "stale")
+                }
+                rows[index].participantID = existing.participantID; rows[index].metadataRevision = existing.revision
+                // Populate only untouched organization fields during initial binding.
+                if originalNote == nil && rows[index].organization.isEmpty && rows[index].organizationRole == .absent {
+                    rows[index].organization = existing.organization; rows[index].organizationRole = existing.organizationRole
+                }
+            }
+        }
+        metadataNoteSHA256 = digest; metadataRosterRevision = revision
+        if originalNote == nil { originalNote = note }
+    }
+    public func metadataEnvelope() throws -> ScarecrowParticipantMetadataEnvelope {
+        guard let digest = metadataNoteSHA256, let roster = metadataRosterRevision else { throw ScarecrowBridgeClientError.invalidFrame }
+        let participants = try rows.filter { !Self.canonicalName($0.name).isEmpty }.map { row -> ScarecrowParticipantMetadata in
+            guard let member = row.memberID else { throw ScarecrowBridgeClientError.invalidFrame }
+            let value = ScarecrowParticipantMetadata(participantID: row.participantID ?? UUID(), revision: row.metadataRevision.map { $0 + 1 } ?? 0,
+                memberID: member, name: Self.savedName(row.name), home: row.metadataHome ?? (row.side == .mic ? "mic" : "sys"), organization: row.organization, organizationRole: row.organizationRole)
+            guard value.isValid else { throw ScarecrowBridgeClientError.commandFailed("Organization must be one line of at most 80 characters.", code: "invalid_command") }
+            return value
+        }
+        return .init(noteSHA256: digest, rosterRevision: roster, participants: participants)
+    }
 
     /// Starts from `rows`, or from one empty System row when there are none.
     public init(rows: [ScarecrowParticipantRow] = []) {
@@ -59,6 +123,7 @@ public struct ScarecrowParticipantRows: Equatable, Sendable {
     /// Rows for a saved, staged or recalled note.
     public init(note: String) {
         self.init(rows: Self.parse(note))
+        self.sourceNote = note
     }
 
     /// True when no row holds a name, so a save would clear the list.

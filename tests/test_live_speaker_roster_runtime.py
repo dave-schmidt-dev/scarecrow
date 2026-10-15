@@ -486,3 +486,42 @@ async def test_real_capture_owner_journals_and_clears_the_roster(tmp_path) -> No
             ["A"],
             [],
         ]
+
+
+def test_org_only_runtime_metadata_keeps_roster_and_bind_ids(tmp_path):
+    import uuid
+
+    session = _Session(tmp_path)
+    assert session.speaker(NOTE, "participants").ok
+    snap = session.snapshot()
+    member = snap["roster"][0]
+    metadata = {
+        **snap["participant_metadata_context"],
+        "participants": [
+            {
+                "participant_id": str(uuid.uuid4()),
+                "revision": 0,
+                "member_id": member["id"],
+                "name": member["name"],
+                "home": member["home"],
+                "organization": "Synthetic org",
+                "organizationRole": "internal",
+            }
+        ],
+    }
+    before = read_ops(session.dir)[0]
+    reply = handle_live_speaker_op(
+        session.coordinator, {"op": "participant_metadata", "metadata": metadata}
+    )
+    assert reply["roster"] == snap["roster"]
+    assert reply["participant_metadata"] == metadata
+    after = read_ops(session.dir)[0]
+    assert [op for op in before if op["op"] in {"roster", "bind"}] == [
+        op for op in after if op["op"] in {"roster", "bind"}
+    ]
+    with pytest.raises(RuntimeCommandError, match="stale participant revision"):
+        handle_live_speaker_op(
+            session.coordinator, {"op": "participant_metadata", "metadata": metadata}
+        )
+    assert session.update("participants", "mic:Renamed sys:B,C").ok
+    assert session.snapshot()["participant_metadata"]["participants"] == []

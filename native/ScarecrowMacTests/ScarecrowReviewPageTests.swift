@@ -20,12 +20,14 @@ private final class ReviewBridge: ScarecrowBridgeServing {
     var decisionError: Error?
     /// The `op` of every `live_speaker_op` that reached the bridge.
     var speakerOps: [String] = []
+    var noteSends: [String] = []
+    var documentOperation: ((String, [String: Any], String) throws -> ScarecrowRecordingDocumentResponse)?
     private var sequence = 0
 
     func connect() async {}
     func disconnect() {}
     func reconfigure(recordingsDirectory: URL) async {}
-    func send(command: String, payload: [String: String]) async throws {}
+    func send(command: String, payload: [String: String]) async throws { noteSends.append(command) }
     func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String,
                       accepted: Bool, note: String?) async throws {
         decisions.append(.init(request: request, value: value, accepted: accepted, note: note))
@@ -34,6 +36,7 @@ private final class ReviewBridge: ScarecrowBridgeServing {
     func sendDocumentCommand(name: String, payload: [String: Any],
                              requestID: String) async throws -> ScarecrowRecordingDocumentResponse {
         if name == "live_speaker_op" { speakerOps.append(payload["op"] as? String ?? "") }
+        if let documentOperation { return try documentOperation(name, payload, requestID) }
         throw ScarecrowBridgeClientError.unsupportedDocuments
     }
 
@@ -78,6 +81,24 @@ private enum ReviewWire {
 @MainActor
 final class ScarecrowReviewPageTests: XCTestCase {
     // MARK: Decode
+
+    func testEpochAppearsOnlyOnRecordingAndActualFeatureFrames() throws {
+        let epoch = String(repeating: "a", count: 32)
+        for (name, payload, expected) in [
+            ("live_speaker_op", ["op": "snapshot"] as [String: Any], false),
+            ("recording_read", ["session_id": "synthetic"], true),
+            ("live_speaker_op", ["op": "participant_metadata"], true),
+            ("live_speaker_op", ["participant_metadata_context": true], true),
+        ] {
+            let data = try ScarecrowBridgeFrameParser.documentCommand(name, payload: payload,
+                requestID: "request", negotiation: (3, epoch))
+            let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            var keys: Set<String> = ["protocol", "version", "type", "command", "request_id", "payload"]
+            if expected { keys.insert("recording_document_epoch") }
+            XCTAssertEqual(Set(frame.keys), keys)
+            XCTAssertEqual(frame["recording_document_epoch"] as? String, expected ? epoch : nil)
+        }
+    }
 
     func testTasksDecodeAsRowsWithAFallbackFromPlainStrings() throws {
         let (bridge, model) = makeModel()
@@ -186,7 +207,88 @@ final class ScarecrowReviewPageTests: XCTestCase {
 
     // MARK: Draft lifecycle
 
+    func testNewAndChangedParticipantsNotesSaveOrganizationAfterAnnotationGateReleases() async throws {
+        for updating in [false, true] {
+            let (bridge, model) = makeModel()
+            model.runtimeState = .recording; model.annotationSessionID = "synthetic"
+            if updating { model.savedAnnotations = [.init(command: "speaker", text: #"mic:"Old name""#, elapsed: 0)] }
+            var rows = ScarecrowParticipantRows(note: #"mic:"Alice""#)
+            rows.setOrganization("Example", for: rows.rows[0].id)
+            let note = rows.note
+            bridge.documentOperation = { name, payload, requestID in
+                XCTAssertEqual(model.savedAnnotations.last?.text, note)
+                var result: [String: Any] = [:]
+                if payload["op"] as? String == "snapshot" {
+                    result = ["participant_metadata_context": ["version": 1, "note_sha256": String(repeating: "a", count: 64), "roster_revision": "roster1"],
+                              "roster": [["id": "ls:1", "name": "Alice", "home": "mic"]]]
+                } else {
+                    let envelope = try XCTUnwrap(payload["metadata"] as? [String: Any])
+                    let metadata = try XCTUnwrap(ScarecrowParticipantMetadataEnvelope.decode(envelope))
+                    XCTAssertEqual(metadata.participants.first?.organization, "Example")
+                    XCTAssertEqual(metadata.participants.first?.memberID, "ls:1")
+                }
+                return .init(requestID: requestID, command: name, ok: true, state: "recording",
+                             payloadData: try JSONSerialization.data(withJSONObject: result))
+            }
+            ScarecrowMacContentView(model: model).saveParticipants(rows)
+            for _ in 0..<200 where !bridge.speakerOps.contains("participant_metadata") { await Task.yield() }
+            for _ in 0..<200 where model.isAnnotationMutationInFlight { await Task.yield() }
+            XCTAssertEqual(bridge.noteSends, [updating ? "annotation_update" : "speaker"])
+            XCTAssertEqual(bridge.speakerOps, ["snapshot", "participant_metadata"])
+            XCTAssertNil(model.errorMessage); XCTAssertFalse(model.isAnnotationMutationInFlight)
+            XCTAssertEqual(model.savedAnnotations.last?.text, note)
+        }
+    }
+
+    func testMetadataFollowupRejectsOldSessionCaptureAndAnnotationWithVisibleError() async throws {
+        for changed in ["session", "capture", "annotation", "busy"] {
+            let (bridge, model) = makeModel()
+            model.runtimeState = .recording; model.annotationSessionID = "old"
+            let annotation = ScarecrowMacSavedAnnotation(command: "speaker", text: #"mic:"Alice""#, elapsed: 0)
+            model.savedAnnotations = [annotation]
+            var rows = ScarecrowParticipantRows(note: annotation.text)
+            rows.setOrganization("Example", for: rows.rows[0].id)
+            let epoch = model.annotationEpoch; let capture = model.captureEpoch
+            let task = Task { await model.saveParticipantMetadataAfterAnnotation(rows,
+                annotation: annotation, epoch: epoch, capture: capture, session: "old") }
+            switch changed {
+            case "session": model.annotationEpoch += 1; model.annotationSessionID = "new"
+            case "capture": model.captureEpoch += 1
+            case "annotation": model.savedAnnotations = []
+            default: model.isAnnotationMutationInFlight = true
+            }
+            let saved = await task.value
+            XCTAssertFalse(saved); XCTAssertTrue(bridge.speakerOps.isEmpty)
+            XCTAssertNotNil(model.errorMessage); XCTAssertTrue(model.annotationNoticeIsError)
+            model.isAnnotationMutationInFlight = false
+        }
+    }
+
+    func testUnchangedPlainParticipantsSaveDoesNotRequireFeatureBridge() async throws {
+        let (bridge, model) = makeModel()
+        model.runtimeState = .recording
+        model.annotationSessionID = "synthetic"
+        let rows = ScarecrowParticipantRows(note: #"mic:"Alice" sys:"Bob""#)
+        model.savedAnnotations = [.init(command: "speaker", text: rows.note, elapsed: 0)]
+        let view = ScarecrowMacContentView(model: model)
+        view.saveParticipants(rows)
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertTrue(bridge.speakerOps.isEmpty)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.isAnnotationMutationInFlight)
+
+        // An existing identity still represents an explicit metadata-clearing draft.
+        var row = rows.rows[0]
+        row.participantID = UUID()
+        let clearing = ScarecrowParticipantRows(rows: [row, rows.rows[1]])
+        view.saveParticipants(clearing)
+        for _ in 0..<200 where bridge.speakerOps.isEmpty { await Task.yield() }
+        XCTAssertEqual(bridge.speakerOps, ["snapshot"])
+    }
+
     func testExpiryShowsKeptGeneratedSummaryAndNoticeWithoutClearingDraft() async throws {
+        XCTAssertEqual(ScarecrowLocalRecorderViewModel.reviewTimedOutCopy,
+                       "Review timed out. The generated summary and tasks were kept.")
         for acknowledged in [false, true] {
             let (bridge, model) = makeModel()
             try bridge.ask(ReviewWire.request("review-v2-expiry-0"))
@@ -207,7 +309,7 @@ final class ScarecrowReviewPageTests: XCTestCase {
             let host = mount(model, capture: true)
             for _ in 0..<20 { settle(host); try await Task.sleep(for: .milliseconds(10)) }
             let text = try ScarecrowRenderedText.read(host)
-            XCTAssertTrue(text.contains("Review timed out. The generated summary and tasks were kept."), text)
+            XCTAssertTrue(text.contains("timed out. The generated summary and tasks were kept."), text)
             XCTAssertTrue(text.contains("Synthetic summary."), text)
             XCTAssertFalse(text.contains("Unsent owner wording."), text)
             XCTAssertFalse(text.contains("Accept"), text)

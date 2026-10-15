@@ -281,8 +281,13 @@ extension ScarecrowMacContentView {
                         }
                 } else if category == .speakers {
                     ScarecrowParticipantRowsEditor(
-                        rows: $participantRows, enabled: editable && !model.isAnnotationMutationInFlight
-                    )
+                        rows: $participantRows, enabled: editable && !model.isAnnotationMutationInFlight,
+                        organizationEnabled: model.canAnnotate
+                    ).task {
+                        let original = participantRows
+                        guard model.canAnnotate, !original.isEmpty else { return }
+                        if let bound = try? await model.participantRowsWithMetadata(original), participantRows == original { participantRows = bound }
+                    }
                 } else {
                     ScarecrowAnnotationTextEditor(
                         text: $annotationDraft,
@@ -450,6 +455,10 @@ extension ScarecrowMacContentView {
         selected: ScarecrowMacSavedAnnotation? = nil
     ) {
         guard canEditAnnotation(category) else { return }
+        if category == .speakers && model.canAnnotate {
+            saveParticipants(participantRows)
+            return
+        }
         let text = category == .speakers ? participantRows.note : annotationDraft
         switch annotationSaveRoute(category, selected: selected) {
         case .stage:
@@ -461,6 +470,27 @@ extension ScarecrowMacContentView {
         case .create:
             model.createAnnotation(category, text: text) { _ in endAnnotationEdit() }
         }
+    }
+
+    /// Save the note first, and send structured metadata only when the draft carries it.
+    func saveParticipants(_ rows: ScarecrowParticipantRows) {
+        guard model.canAnnotate else { return }
+        let target = ScarecrowParticipantRows.latestSaved(in: model.savedAnnotations)
+        if let target, ScarecrowParticipantRows(note: target.text).note == rows.note {
+            guard rows.hasOrganizationMetadata else { endAnnotationEdit(); return }
+            Task { if await model.saveParticipantMetadata(rows) { endAnnotationEdit() } }
+            return
+        }
+        let epoch = model.annotationEpoch; let capture = model.captureEpoch; let session = model.annotationSessionID
+        let finish: @MainActor (ScarecrowMacSavedAnnotation) -> Void = { annotation in
+            guard rows.hasOrganizationMetadata else { endAnnotationEdit(); return }
+            Task {
+                if await model.saveParticipantMetadataAfterAnnotation(rows, annotation: annotation,
+                    epoch: epoch, capture: capture, session: session) { endAnnotationEdit() }
+            }
+        }
+        if let target { model.updateAnnotation(target, text: rows.note, onSuccess: finish) }
+        else { model.createAnnotation(.speakers, text: rows.note, onSuccess: finish) }
     }
 
     private var contextMeetingTypeSection: some View {

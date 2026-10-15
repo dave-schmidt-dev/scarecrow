@@ -192,6 +192,7 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             transferBadge: resolved.transferBadge,
             enabledActions: resolved.enabledActions,
             audioURL: audioURL,
+            audioInventory: ScarecrowMacRecordingAudioInventory.scan(session: directory, libraryRoot: recordingsDirectory),
             artifacts: canonicalArtifacts(in: directory),
             recoveryDisposition: .unavailable(
                 reason: "Imported iPhone recordings cannot use Mac legacy recovery.")
@@ -361,6 +362,7 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             transferBadge: resolved.transferBadge,
             enabledActions: enabledActions,
             audioURL: audioURL ?? directory.appendingPathComponent("audio.wav"),
+            audioInventory: ScarecrowMacRecordingAudioInventory.scan(session: directory, libraryRoot: recordingsDirectory),
             artifacts: canonicalArtifacts(in: directory),
             processingState: processingState,
             processingPhase: markerPhase,

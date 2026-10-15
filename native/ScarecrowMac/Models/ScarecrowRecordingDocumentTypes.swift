@@ -258,6 +258,9 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
     public let selectedSummaryVersionID: String?
     public let selectedSummaryInputDigest: String?
     public let selectedSummaryStale: Bool
+    public let documentVersion: Int
+    public let participantMetadata: ScarecrowParticipantMetadataEnvelope?
+    public let featureMetadataData: Data
 
     public var correctionStateAvailable: Bool {
         !(conflictReason ?? "").hasPrefix("correction-state-unavailable:")
@@ -289,7 +292,8 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
         historyMetadata: ScarecrowRecordingHistoryMetadata? = nil,
         projectionDigest: String? = nil, mappingDigest: String? = nil, inputDigest: String? = nil,
         selectedSummaryVersionID: String? = nil, selectedSummaryInputDigest: String? = nil,
-        selectedSummaryStale: Bool = false
+        selectedSummaryStale: Bool = false,
+        documentVersion: Int = 2, participantMetadata: ScarecrowParticipantMetadataEnvelope? = nil, featureMetadataData: Data = Data()
     ) {
         self.sessionID = sessionID
         self.sourceSHA256 = sourceSHA256
@@ -311,6 +315,9 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
         self.selectedSummaryVersionID = selectedSummaryVersionID
         self.selectedSummaryInputDigest = selectedSummaryInputDigest
         self.selectedSummaryStale = selectedSummaryStale
+        self.documentVersion = documentVersion
+        self.participantMetadata = participantMetadata
+        self.featureMetadataData = featureMetadataData
     }
 
     public static func fromPayload(_ payload: [String: Any]) -> ScarecrowRecordingDocument? {
@@ -335,6 +342,30 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
         }
         if hasMore && recordingWireInteger(payload["next_cursor"]) == nil { return nil }
         if !hasMore, let next = payload["next_cursor"], !(next is NSNull) { return nil }
+        let featureVersion = recordingWireInteger(payload["document_version"] ?? 2)
+        guard let featureVersion, featureVersion > 0 else { return nil }
+        let participantMetadata: ScarecrowParticipantMetadataEnvelope?
+        if featureVersion == 3, let raw = payload["participant_metadata"] as? [String: Any], !raw.isEmpty {
+            guard let decoded = ScarecrowParticipantMetadataEnvelope.decode(raw) else { return nil }
+            participantMetadata = decoded
+        } else { participantMetadata = nil }
+        var featureData = Data()
+        if featureVersion == 3, let features = payload["feature_metadata"] {
+            guard let features = features as? [String: Any],
+                  Set(features.keys).isSubset(of: ["__human_drafts_v1__", "__automatic_provenance_v1__"]) else { return nil }
+            for (key, raw) in features {
+                guard let wrapper = raw as? [String: Any],
+                      Set(wrapper.keys) == Set(["text", "is_deleted", "line_index", "source_digest", "metadata_version", "value"]),
+                      wrapper["text"] as? String == "", recordingWireBoolean(wrapper["is_deleted"]) == false,
+                      recordingWireInteger(wrapper["line_index"]) == -1, wrapper["source_digest"] as? String == "",
+                      recordingWireInteger(wrapper["metadata_version"]) == 1,
+                      let value = wrapper["value"] as? [String: Any], recordingWireInteger(value["version"]) == 1,
+                      Set(value.keys) == Set(["version", key == "__human_drafts_v1__" ? "drafts" : "entries"]),
+                      value[key == "__human_drafts_v1__" ? "drafts" : "entries"] is [String: Any] else { return nil }
+            }
+            guard let data = try? JSONSerialization.data(withJSONObject: features, options: [.sortedKeys]), data.count <= 128 * 1024 else { return nil }
+            featureData = data
+        }
         let decodedEntries = rawEntries.compactMap(ScarecrowRecordingEntry.fromDictionary)
         let historyVersions = [payload["history_version"] ?? 1] + rawHistory.map { $0["version"] ?? 1 }
         guard historyVersions.allSatisfy({ (recordingWireInteger($0) ?? 0) > 0 }) else { return nil }
@@ -344,7 +375,7 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
             metadata = decoded
         } else { metadata = nil }
         let supportedVersion = metadata == nil ? 1 : 2
-        let unknownHistory = historyVersions.contains { recordingWireInteger($0) != supportedVersion && recordingWireInteger($0) != 1 }
+        let unknownHistory = ![1, 2, 3].contains(featureVersion) || historyVersions.contains { recordingWireInteger($0) != supportedVersion && recordingWireInteger($0) != 1 }
         let history = unknownHistory ? [] : rawHistory.compactMap(ScarecrowRecordingHistoryEntry.fromDictionary)
         let receipts = rawReceipts.compactMap(ScarecrowRecordingMutationReceipt.fromPayload)
         guard decodedEntries.count == rawEntries.count, (unknownHistory || history.count == rawHistory.count),
@@ -393,7 +424,9 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
             inputDigest: unknownHistory ? nil : payload["input_digest"] as? String,
             selectedSummaryVersionID: unknownHistory ? nil : payload["selected_summary_version_id"] as? String,
             selectedSummaryInputDigest: unknownHistory ? nil : payload["selected_summary_input_digest"] as? String,
-            selectedSummaryStale: recordingWireBoolean(payload["selected_summary_stale"]) ?? false
+            selectedSummaryStale: recordingWireBoolean(payload["selected_summary_stale"]) ?? false,
+            documentVersion: featureVersion, participantMetadata: unknownHistory ? nil : participantMetadata,
+            featureMetadataData: unknownHistory ? Data() : featureData
         )
     }
 }
