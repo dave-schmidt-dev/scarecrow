@@ -6,6 +6,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Archived edits retain one durable intent through autosave, reload, capacity refusal and retry; late replies cannot clear newer typing or another recording. Undo and explicit history acknowledgement remain separate from cancelling unsent text.
+- Canonical search, exports and report jobs follow effective corrections and human voice ownership instead of rereading stale root artifacts. Task editing stays within the Action Items section.
 - Mac 0.5.5: The Context editor's Save action keeps its accessibility identifier inside the editor container.
 - Mac 0.5.5: The Capture Follow footer remains available while the transcript is scrolled up; activating it returns to the newest rows.
 - Capture preserves its 352-point minimum transcript reading width when Participants moves into the secondary actions menu.
@@ -61,6 +63,12 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Mac 0.5.2: Unreadable or over-capacity transcript evidence rejects speaker changes without stopping recording or retaining an unpublished voice allocation; retryable concurrent reads have a finite budget.
 
 ### Added
+- Recordings retains selection and reading position, shows filtered counts, and plays/shares every ordered segment of the selected audio channel with guarded progress and cancellation.
+- Click-to-edit archived transcript, summary, notes and tasks; structured participant/organization metadata and recording defaults; compact versioned correction history with safe legacy-reader behavior.
+- Snapshot-bound Markdown/TXT/JSON exports, native Save a Copy/Reveal/Share, grounded local report templates and automatic title proposals that preserve manual names.
+- Confirmed recoverable macOS Trash with archive fencing and durable recovery journals; raw-source-bound post-stop speaker reconciliation and SRT/VTT export that explicitly refuse unqualified timing, edits, mixed sources and unjoined assets.
+- Comparable GPU-workload receipt tooling and guarded cadence-selection validation; actual GPU measurement and tuning remain pending, with baseline defaults unchanged and no policy selected or applied.
+- Batch B source acceptance and owner-check documentation. GPU measurement, real speaker/live-route qualification, shipment, installation and owner acceptance remain pending; scheduling defaults are unchanged and no optimization is applied.
 - Choose General, Class or Work summary focus for a recording and save a default for future recordings in Settings. While idle, Context can select the next recording's type; annotation writes still require an active or paused recording. The session-start type remains fixed for live summary passes and final corrections.
 - Live summary speaker attribution is shown separately from item text; adjacent items with matching attribution are grouped unless a time marker separates them, while VoiceOver and full-text output retain each complete item.
 - Display punctuation processes closed transcript windows and seals an unchanged trailing window after six seconds of quiet instead of resubmitting a growing prefix.
