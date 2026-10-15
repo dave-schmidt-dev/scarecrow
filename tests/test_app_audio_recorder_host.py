@@ -232,7 +232,9 @@ print(json.dumps({'prefix': sys.prefix, 'base': sys.base_prefix, 'site': str(sit
     )
     result = json.loads(completed.stdout)
     assert result["prefix"] == result["base"]  # Causal CPython3.12 no-site condition.
-    assert Path(result["site"]) == ROOT / ".venv/lib/python3.12/site-packages"
+    assert (
+        Path(result["site"]) == (ROOT / ".venv/lib/python3.12/site-packages").resolve()
+    )
     assert result["numpy_cp312"] is True
 
 

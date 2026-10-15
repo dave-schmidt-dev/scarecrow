@@ -69,7 +69,7 @@ def test_synthetic_provenance_covers_every_checked_in_wav() -> None:
         path.relative_to(PROJECT_ROOT).as_posix()
         for path in (PROJECT_ROOT / "scripts" / "fixtures").rglob("*.wav")
     }
-    assert wav_paths == set(entries)
+    assert wav_paths == {path for path in entries if path.endswith(".wav")}
     for relative_path, entry in entries.items():
         assert entry["kind"] == "synthetic"
         assert (

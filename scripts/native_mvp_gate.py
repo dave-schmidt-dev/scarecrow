@@ -226,15 +226,15 @@ def run_tests(
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="scarecrow-native-xcresult-") as output:
         command = [
-            *("xcodebuild", "test"),
-            *("-project", str(PROJECT)),
-            *("-scheme", scheme),
-            *("-destination", destination),
-            *("-configuration", "Debug", "-parallel-testing-enabled", "NO"),
-            *("-derivedDataPath", derived_data),
-            *("-resultBundlePath", str(Path(output) / "result.xcresult")),
-            *("CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO"),
-        ]
+            "xcodebuild", "test",
+            "-project", str(PROJECT),
+            "-scheme", scheme,
+            "-destination", destination,
+            "-configuration", "Debug", "-parallel-testing-enabled", "NO",
+            "-derivedDataPath", derived_data,
+            "-resultBundlePath", str(Path(output) / "result.xcresult"),
+            "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
+        ]  # fmt: skip
         if scheme in {"ScarecrowMacTests", "ScarecrowSharedTests", "ScarecrowiOSTests"}:
             command.append(f"CONFIGURATION_BUILD_DIR={Path(output) / 'Debug'}")
         if scheme == "ScarecrowMacTests":
@@ -755,15 +755,13 @@ def main() -> int:
     Path(derived_data).mkdir(parents=True, exist_ok=True)
     # xcodebuild requires -scheme when -derivedDataPath is used with -list.
     # Scope the reusable cache to this checkout; keep result bundles transient.
-    run(
-        [
-            *("xcodebuild", "-list"),
-            *("-project", str(PROJECT)),
-            *("-scheme", "ScarecrowSharedTests"),
-            *("-derivedDataPath", derived_data),
-        ],
-        timeout=xcode_timeout,
-    )
+    command = [
+        "xcodebuild", "-list",
+        "-project", str(PROJECT),
+        "-scheme", "ScarecrowSharedTests",
+        "-derivedDataPath", derived_data,
+    ]  # fmt: skip
+    run(command, timeout=xcode_timeout)
     if args.mode in {"shared", "all"}:
         run_tests(
             "ScarecrowSharedTests",

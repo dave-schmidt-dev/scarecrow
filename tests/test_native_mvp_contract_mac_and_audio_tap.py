@@ -5,6 +5,7 @@ and Mac summary/decision/transcript/capture-ring rendering.
 
 import hashlib
 import json
+import re
 
 from tests._native_mvp_contract_support import (
     IOS_AUDIO_WORKER,
@@ -178,17 +179,16 @@ def test_the_tap_handoff_is_sized_from_the_live_session() -> None:
     )
 
     worker = IOS_AUDIO_WORKER.read_text()
-    assert "self.writtenSamples == 0 {" in worker, (
-        "A capture that wrote no samples must be treated as a failure."
-    )
-    assert 'onFailure(\n                        "Recorded no audio.' in worker, (
-        "The empty capture must reach the failure surface, not just the log."
-    )
-    marker_removal = worker.index("removeItem(at: marker)")
-    guarded = worker[worker.index("self.writtenSamples == 0 {") : marker_removal]
-    assert "} else {" in guarded, (
-        "The marker must only be cleared on the non-empty branch, or the "
-        "outbox still sees a 44-byte package as a finished recording."
+    assert re.search(
+        r"writtenSamples \+ preexistingSamples == 0\s*\{\s*outcome = \.zeroSamples",
+        worker,
+    ), "An empty new or resumed capture must publish a zero-sample outcome."
+    assert re.search(
+        r'case \.zeroSamples:\s*onFailure\("Recorded no audio\.', worker
+    ), "The empty capture must reach the failure surface."
+    assert "removeItem(at: marker)" not in worker, (
+        "Worker finalization must retain recovery evidence; the enrollment "
+        "transaction retires the marker only after its durable intent."
     )
 
 
