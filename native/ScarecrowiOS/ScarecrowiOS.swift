@@ -89,7 +89,7 @@ public final class ScarecrowiOSNearbyViewModel: ObservableObject {
     public func refresh() {
         if let pair = try? keychain.selectedPair() {
             applyPair(pair)
-            status = "Paired. Direct transfer is preferred; iCloud remains the interruption fallback."
+            status = "Paired. Send recordings when your Mac is nearby."
         } else {
             state = .notPaired
             pairedAt = nil
@@ -171,7 +171,7 @@ public extension ScarecrowiOSAudioRecording {
     /// the stronger asynchronous close acknowledgement.
     func close() async -> ScarecrowSpeechCloseOutcome {
         stop()
-        return .complete
+        return .unavailable
     }
 }
 
@@ -192,6 +192,7 @@ public protocol ScarecrowiOSAudioRecorderProviding {
 
 @MainActor
 public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
+    var canReleaseCaptureStaging: Bool { get }
     @MainActor
     func prepare() async throws
 
@@ -259,6 +260,7 @@ public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
 }
 
 public extension ScarecrowiOSUploadProviding {
+    var canReleaseCaptureStaging: Bool { false }
     @MainActor
     func prepare() async throws {}
 
@@ -536,6 +538,13 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     private let dateProvider: () -> Date
     private let recoveredRecorderProvider: (URL) throws -> any ScarecrowiOSLiveAudioRecording
     private var recorder: (any ScarecrowiOSAudioRecording)?
+    private lazy var enrollment = ScarecrowCaptureEnrollment(directory: fileDirectory)
+    @Published public private(set) var pendingSaveCount = 0
+    @Published public private(set) var pendingSaveError: String?
+    @Published public private(set) var isRetryingPendingSave = false
+    @Published public private(set) var isClosingCapture = false
+    private var closingCaptureGeneration: Int?
+    private var audioOwnershipUnproven = false
     private var recordingURL: URL?
     private var pendingUploads: [String: PendingUpload] = [:]
     private var pendingUploadOperationGenerations: [String: Int] = [:]
@@ -608,32 +617,27 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     }
 
     public var isReadyToRecord: Bool {
-        microphoneState == .authorized && captureState == .idle
+        microphoneState == .authorized && captureState == .idle && !audioOwnershipUnproven && closingCaptureGeneration == nil && incompleteCaptureForRecovery == nil
+            && !enrollment.intents.values.contains { $0.stage == .closing }
     }
 
     public var hasIncompleteCaptureForRecovery: Bool {
         incompleteCaptureForRecovery != nil
     }
 
-    private var isReadyForCloudDelivery: Bool {
-        accountState == .available
-    }
-
     public func refreshPreflight() async {
         accountState = .checking
         accountState = await account.accountState()
         microphoneState = microphone.currentState()
-        if isReadyForCloudDelivery {
-            do {
-                try await uploader.prepare()
-                await refreshRecordings()
-            } catch {
-                showDeliveryFailure(
-                    "Pending uploads could not be restored: \(error.localizedDescription)",
-                    sessionID: nil,
-                    retry: true)
-                return
-            }
+        do {
+            try await uploader.prepare()
+            await refreshRecordings()
+        } catch {
+            showDeliveryFailure(
+                "Pending uploads could not be restored: \(error.localizedDescription)",
+                sessionID: nil,
+                retry: true)
+            return
         }
         if captureState == .failure(message: errorMessage ?? "") {
             captureState = .idle
@@ -673,6 +677,8 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     public func discoverIncompleteCaptureAtLaunch() {
         guard incompleteCaptureForRecovery == nil else { return }
         do {
+            try enrollment.restore()
+            pendingSaveCount = enrollment.pendingSaves.count
             guard let captureURL = try incompleteCaptureURL() else {
                 return
             }
@@ -680,6 +686,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             recoveredRecorder = recorder
             incompleteCaptureForRecovery = captureURL
         } catch {
+            audioOwnershipUnproven = true
             showCaptureFailure("Could not inspect an interrupted recording: \(error.localizedDescription)", retry: false)
         }
     }
@@ -710,6 +717,15 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 lastSpokenCommandConfirmation = nil
                 appliedSpokenCommandTranscriptIDs = []
                 beginCaptureEvents()
+                let recoveredID = captureURL.deletingPathExtension().lastPathComponent
+                    .replacingOccurrences(of: "scarecrow-", with: "", options: .anchored)
+                if let original = enrollment.intents[recoveredID] {
+                    acceptedCaptureEvents = original.eventsAsset.events.filter { $0.kind != .lifecycle }
+                    acceptedTitle = original.displayTitle
+                    acceptedDetails = original.details
+                    nextCaptureCommitSequence = acceptedCaptureEvents.map { commitSequence(of: $0) }.max() ?? 0
+                }
+                audioOwnershipUnproven = false
                 captureState = .recording
                 scheduleElapsedTicker()
                 observeSpeechEngine(recoveredRecorder)
@@ -717,7 +733,13 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 _ = try ScarecrowSpeechEngine.recoverIncompleteCapture(at: captureURL, action: .finalize)
                 try await enrollRecoveredCapture(at: captureURL)
             case .discard:
-                _ = try ScarecrowSpeechEngine.recoverIncompleteCapture(at: captureURL, action: .discard)
+                try enrollment.discard(captureURL)
+                audioOwnershipUnproven = false
+                captureState = .idle
+                errorMessage = nil
+                canRetry = false
+                pendingSaveCount = enrollment.pendingSaves.count
+                if pendingSaveCount == 0 { pendingSaveError = nil }
             }
             incompleteCaptureForRecovery = nil
             recoveredRecorder = nil
@@ -737,6 +759,9 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             $0.pathExtension == "incomplete"
                 && $0.deletingPathExtension().pathExtension.lowercased() == "wav"
         }
+        .filter { marker in
+            !enrollment.pendingSaves.contains { $0.audioURL == marker.deletingPathExtension() }
+        }
         .sorted { $0.lastPathComponent < $1.lastPathComponent }
         .first?
         .deletingPathExtension()
@@ -746,17 +771,27 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         let sessionID = captureURL.deletingPathExtension().lastPathComponent
             .replacingOccurrences(of: "scarecrow-", with: "", options: .anchored)
         let createdAt = recoveredCaptureCreatedAt(at: captureURL)
-        try await uploader.commitRecordingToLibrary(
-            sessionID: sessionID,
-            createdAt: createdAt,
-            audioURL: captureURL,
-            displayTitle: nil,
-            details: nil,
-            isIncomplete: true,
-            eventsAsset: .init(events: [
-                .lifecycle(event: "recording_started", timestamp: createdAt),
-                .lifecycle(event: "recording_stopped", timestamp: dateProvider()),
-            ]))
+        let original = enrollment.intents[sessionID] ?? .init(
+            sessionID: sessionID, createdAt: createdAt, audioURL: captureURL,
+            stage: .closing, eventsAsset: .init(events: [
+                .lifecycle(event: "recording_started", timestamp: createdAt)]),
+            displayTitle: nil, details: nil, audioProvenClosed: false,
+            speechFinalized: false, speechFailure: nil)
+        var events = original.eventsAsset.events
+        events.append(.lifecycle(event: "recording_stopped", timestamp: dateProvider()))
+        let recoveredOutcome = ScarecrowSpeechCloseOutcome(
+            microphone: .stopped, audio: .durablyClosed,
+            speech: .incomplete(reason: "Recovered audio has no speech finalization proof."))
+        do {
+            let finalized = try enrollment.finalize(original, outcome: recoveredOutcome, eventsAsset: .init(events: events))
+            try await saveCapture(finalized)
+        } catch {
+            showPendingSaveFailure(error)
+            // Audio is closed, so failed enrollment remains a retryable save.
+            if pendingSaveCount == 0 { throw error }
+        }
+        audioOwnershipUnproven = false
+        captureState = .idle
     }
 
     private func recoveredCaptureCreatedAt(at captureURL: URL) -> Date {
@@ -769,7 +804,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             showCaptureFailure("Microphone access is required. Use Allow Microphone, then try again.", retry: false)
             return
         }
-        guard captureState == .idle else { return }
+        guard isReadyToRecord else { return }
 
         do {
             try FileManager.default.createDirectory(at: fileDirectory, withIntermediateDirectories: true)
@@ -1005,99 +1040,117 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     }
 
     public func stopRecordingAndUpload() async {
-        guard captureState == .recording, let recorder, let recordingURL, let startedAt = recordingStartedAt else {
-            return
+        guard captureState == .recording, closingCaptureGeneration == nil,
+              let recorder, let recordingURL, let startedAt = recordingStartedAt else { return }
+        let generation = captureGeneration
+        closingCaptureGeneration = generation
+        isClosingCapture = true
+        frozenCaptureGeneration = generation
+        defer {
+            if closingCaptureGeneration == generation { closingCaptureGeneration = nil; isClosingCapture = false }
         }
         elapsedTickerTask?.cancel()
         elapsedTickerTask = nil
-
-        // Fence callback delivery before awaiting the recorder. Close may
-        // finish after a new capture has started; only its explicit snapshot
-        // is allowed through this terminal boundary.
-        let closingGeneration = captureGeneration
-        frozenCaptureGeneration = closingGeneration
-
-        // Do not read/hash or package a transcript until Speech has either
-        // finalized it or explicitly reported that it is incomplete.
+        commitOpenAnnotationDrafts()
+        let sessionID = recordingURL.deletingPathExtension().lastPathComponent
+            .replacingOccurrences(of: "scarecrow-", with: "", options: .anchored)
+        let intent = ScarecrowCaptureEnrollmentIntent(
+            sessionID: sessionID, createdAt: startedAt, audioURL: recordingURL,
+            stage: .closing, eventsAsset: .init(events: [
+                .lifecycle(event: "recording_started", timestamp: startedAt)] + acceptedCaptureEvents),
+            displayTitle: acceptedTitle, details: acceptedDetails,
+            audioProvenClosed: false, speechFinalized: false, speechFailure: nil)
+        // A failed intent write must never prevent microphone shutdown. The
+        // worker retains its original marker until enrollment succeeds.
+        try? enrollment.persist(intent)
         let closeOutcome = await recorder.close()
+        // Admission cannot replace this capture while closingGeneration is
+        // reserved. A stale completion must never clear a newer recorder.
+        guard generation == captureGeneration else { return }
         self.recorder = nil
         recordingStartedAt = nil
         isRecordingPaused = false
+        guard closeOutcome.isAudioProvenClosed else {
+            audioOwnershipUnproven = true
+            showCaptureFailure("Recording closure could not be verified. Recover the recording before starting another.", retry: false)
+            discoverIncompleteCaptureAtLaunch()
+            return
+        }
         if let transcripts = closeOutcome.transcripts {
-            receiveTranscripts(transcripts, generation: closingGeneration, allowingFrozenCapture: true)
+            receiveTranscripts(transcripts, generation: generation, allowingFrozenCapture: true)
         }
         let stoppedAt = dateProvider()
         elapsedSeconds = activeElapsedSeconds(at: stoppedAt)
         accumulatedActiveSeconds = elapsedSeconds
         activeSegmentStartedAt = nil
-
-        let incompleteSpeechReason: String?
-        switch closeOutcome.speech {
-        case .finalized:
-            incompleteSpeechReason = nil
-        case let .incomplete(reason):
-            incompleteSpeechReason = reason
-        }
-
+        let events = makeEventsAsset(startedAt: startedAt, stoppedAt: stoppedAt, closeOutcome: closeOutcome)
+        // The immutable snapshot is complete. Release capture admission before
+        // awaiting storage, so a pending save cannot own the next microphone.
+        self.recordingURL = nil
+        closingCaptureGeneration = nil
+        isClosingCapture = false
+        captureState = .idle
         do {
-            let audioData = try Data(contentsOf: recordingURL, options: .mappedIfSafe)
-            guard !audioData.isEmpty else {
-                throw ScarecrowCloudError.invalidRecord("recording produced no bytes")
-            }
-            let byteCount = Int64(audioData.count)
-            let digest = SHA256.hash(data: audioData).map { String(format: "%02x", $0) }.joined()
-            let sessionID = recordingURL.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "scarecrow-", with: "", options: .anchored)
-            commitOpenAnnotationDrafts()
-            let eventsAsset = makeEventsAsset(
-                startedAt: startedAt,
-                stoppedAt: stoppedAt,
-                closeOutcome: closeOutcome)
-            // The library commit is the durable close boundary. Delivery cannot
-            // begin until the independent audio asset, event bytes, and row are
-            // persisted by the library.
-            try await uploader.commitRecordingToLibrary(
-                sessionID: sessionID,
-                createdAt: startedAt,
-                audioURL: recordingURL,
-                displayTitle: acceptedTitle,
-                details: acceptedDetails,
-                isIncomplete: incompleteSpeechReason != nil,
-                eventsAsset: eventsAsset)
-            captureState = .idle
-            if let incompleteSpeechReason {
-                // Incomplete recordings remain local and delivery-ineligible.
-                // Surface that state without trapping capture in `.failure`.
-                await refreshRecordings()
-                showDeliveryFailure(
-                    "Recording audio was saved locally, but transcription is incomplete: \(incompleteSpeechReason)",
-                    sessionID: sessionID,
-                    retry: false)
-                return
-            }
-            let pending = PendingUpload(
-                sessionID: sessionID,
-                createdAt: startedAt,
-                audioURL: recordingURL,
-                manifestURL: recordingURL.deletingPathExtension().appendingPathExtension("json"),
-                byteCount: byteCount,
-                audioSHA256: digest)
-            enqueueDelivery(pending)
+            let finalized = try enrollment.finalize(intent, outcome: closeOutcome, eventsAsset: events)
+            pendingSaveCount = enrollment.pendingSaves.count
+            try await saveCapture(finalized)
         } catch {
-            showCaptureFailure("Recording could not be closed and prepared: \(error.localizedDescription)", retry: false)
+            showPendingSaveFailure(error)
         }
+    }
+
+    private func showPendingSaveFailure(_ error: Error) {
+        pendingSaveCount = enrollment.pendingSaves.count
+        pendingSaveError = "Recording could not be saved: \(error.localizedDescription)"
+    }
+
+    public func retryPendingSaves() async {
+        guard !isRetryingPendingSave else { return }
+        isRetryingPendingSave = true
+        defer { isRetryingPendingSave = false; pendingSaveCount = enrollment.pendingSaves.count }
+        for intent in enrollment.pendingSaves {
+            do { try await saveCapture(intent) } catch { showPendingSaveFailure(error) }
+        }
+    }
+
+    private func saveCapture(_ intent: ScarecrowCaptureEnrollmentIntent) async throws {
+        let presentationGeneration = captureGeneration
+        var pendingDelivery: PendingUpload?
+        let enrolled = try await enrollment.enroll(intent, uploader: uploader) {
+            guard intent.speechFinalized else { return }
+            // Package before retiring the exact intent. A source/read failure
+            // remains a pending save that Retry can repair without microphone IO.
+            let sourceURL: URL
+            if self.uploader.canReleaseCaptureStaging {
+                sourceURL = try await self.uploader.recordingAssetURL(sessionID: intent.sessionID)
+            } else {
+                sourceURL = intent.audioURL
+            }
+            let data = try Data(contentsOf: sourceURL, options: .mappedIfSafe)
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            pendingDelivery = .init(sessionID: intent.sessionID, createdAt: intent.createdAt,
+                audioURL: sourceURL,
+                manifestURL: intent.audioURL.deletingPathExtension().appendingPathExtension("json"),
+                byteCount: Int64(data.count), audioSHA256: digest)
+        }
+        guard enrolled else { return }
+        pendingSaveCount = enrollment.pendingSaves.count
+        if pendingSaveCount == 0 { pendingSaveError = nil }
+        await refreshRecordings()
+        guard intent.speechFinalized else {
+            if captureGeneration == presentationGeneration, captureState != .recording {
+                showDeliveryFailure(
+                    "Recording audio was saved locally, but transcription is incomplete: \(intent.speechFailure ?? "Speech finalization was not proven.")",
+                    sessionID: intent.sessionID, retry: false)
+            }
+            return
+        }
+        if let pendingDelivery { enqueueDelivery(pendingDelivery) }
     }
 
     public func retryUpload() async {
         if case let .failure(sessionID?, _) = deliveryState,
            let pendingUpload = pendingUploads[sessionID] {
-            guard isReadyForCloudDelivery else {
-                await refreshPreflight()
-                guard isReadyForCloudDelivery else {
-                    showDeliveryFailure("Sign in to iCloud before retrying this upload.", sessionID: sessionID, retry: true)
-                    return
-                }
-                return await retryUpload()
-            }
             enqueueDelivery(pendingUpload)
             return
         }
@@ -1128,13 +1181,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     }
 
     private func retryPersistedUpload(sessionID: String) async {
-        if !isReadyForCloudDelivery {
-            await refreshPreflight()
-            guard isReadyForCloudDelivery else {
-                showDeliveryFailure("Sign in to iCloud before retrying this upload.", sessionID: sessionID, retry: true)
-                return
-            }
-        }
+        if case .uploading(let activeSessionID) = deliveryState, activeSessionID == sessionID { return }
         let operationGeneration = beginDeliveryOperation(sessionID: sessionID)
         errorMessage = nil
         canRetry = false
@@ -1154,6 +1201,13 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             }
             guard isCurrentDeliveryOperation(operationGeneration) else { return }
             deliveryState = .success(sessionID: result.sessionID)
+            await refreshRecordings()
+        } catch ScarecrowOutboxError.duplicatePublication(_) {
+            guard isCurrentDeliveryOperation(operationGeneration) else { return }
+            // Another owner holds this lease. Release only this presentation,
+            // allowing a later explicit retry without reporting a send failure.
+            invalidateDeliveryPresentation()
+            canRetry = true
             await refreshRecordings()
         } catch {
             guard isCurrentDeliveryOperation(operationGeneration) else { return }
@@ -1209,6 +1263,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     }
 
     private func enqueueDelivery(_ pending: PendingUpload) {
+        if case .uploading(let activeSessionID) = deliveryState, activeSessionID == pending.sessionID { return }
         let operationGeneration = beginDeliveryOperation(sessionID: pending.sessionID)
         pendingUploads[pending.sessionID] = pending
         pendingUploadOperationGenerations[pending.sessionID] = operationGeneration
@@ -1275,6 +1330,13 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             if annotationDraftSessionID == pending.sessionID {
                 clearAnnotationDrafts()
             }
+            await refreshRecordings()
+        } catch ScarecrowOutboxError.duplicatePublication(_) {
+            progressStream.continuation.finish()
+            await progressConsumer.value
+            guard isCurrentDeliveryOperation(operationGeneration) else { return }
+            invalidateDeliveryPresentation()
+            canRetry = true
             await refreshRecordings()
         } catch {
             progressStream.continuation.finish()
@@ -1402,18 +1464,11 @@ public final class ScarecrowiOSViewModel: ObservableObject {
 
 @MainActor
 public final class LiveScarecrowiOSAccountProvider: ScarecrowiOSAccountProviding {
-    private let container: CKContainer
-
-    public init(container: CKContainer = CKContainer(identifier: "iCloud.com.zerodelta.scarecrow.ios")) {
-        self.container = container
-    }
+    public init(container: CKContainer = CKContainer(identifier: "iCloud.com.zerodelta.scarecrow.ios")) {}
 
     public func accountState() async -> ScarecrowiOSAccountState {
-        do {
-            return try await container.accountStatus() == .available ? .available : .unavailable
-        } catch {
-            return .unavailable
-        }
+        // Live capture and nearby delivery have no iCloud account prerequisite.
+        .available
     }
 }
 
@@ -1473,183 +1528,6 @@ public final class LiveScarecrowiOSAudioRecorderProvider: ScarecrowiOSAudioRecor
 
     public func makeRecorder(at url: URL) throws -> any ScarecrowiOSAudioRecording {
         return try LiveScarecrowiOSAudioRecorder(url: url)
-    }
-}
-
-@MainActor
-public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUploadProviding {
-    private let outbox: ScarecrowOutbox?
-    private let recordingLibrary: ScarecrowRecordingLibrary
-    private let startRecordingLibrary: @Sendable () async throws -> Void
-    private let startOutbox: @Sendable () async throws -> Void
-    private var isRecordingLibraryPrepared = false
-    private var isOutboxPrepared = false
-
-    public init(
-        container: CKContainer = CKContainer(identifier: "iCloud.com.zerodelta.scarecrow.ios"),
-        outboxDirectory: URL? = nil
-    ) {
-        let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let scarecrowDirectory = applicationSupport.appendingPathComponent("Scarecrow", isDirectory: true)
-        let resolvedOutboxDirectory = outboxDirectory ?? scarecrowDirectory
-            .appendingPathComponent("Outbox", isDirectory: true)
-        let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.ios.nearby")
-        let recordingLibrary = ScarecrowRecordingLibrary(
-            libraryDirectory: resolvedOutboxDirectory.deletingLastPathComponent()
-                .appendingPathComponent("RecordingLibrary", isDirectory: true),
-            migratingOutboxDirectory: resolvedOutboxDirectory)
-        let outbox = ScarecrowOutbox(
-            outboxDirectory: resolvedOutboxDirectory,
-            transport: ScarecrowCloudKitDatabase(database: container.privateCloudDatabase),
-            connectivity: ScarecrowNetworkConnectivityProvider(),
-            nearbySender: ScarecrowKeychainNearbySender(keychain: keychain),
-            recordingLibrary: recordingLibrary)
-        self.recordingLibrary = recordingLibrary
-        self.outbox = outbox
-        startRecordingLibrary = { try await recordingLibrary.start() }
-        startOutbox = { try await outbox.start() }
-    }
-
-    @_spi(Testing) public init(
-        recordingLibrary: ScarecrowRecordingLibrary,
-        startRecordingLibrary: @escaping @Sendable () async throws -> Void,
-        startOutbox: @escaping @Sendable () async throws -> Void
-    ) {
-        self.recordingLibrary = recordingLibrary
-        self.outbox = nil
-        self.startRecordingLibrary = startRecordingLibrary
-        self.startOutbox = startOutbox
-    }
-
-    public func prepare() async throws {
-        try await prepareRecordingLibrary()
-        try await prepareOutbox()
-    }
-
-    public func upload(
-        sessionID: String,
-        createdAt: Date,
-        audioURL: URL,
-        manifestURL: URL,
-        byteCount: Int64,
-        audioSHA256: String,
-        onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
-    ) async throws -> ScarecrowUploadResult {
-        try await prepare()
-        let outbox = try deliveryOutbox()
-        _ = try await outbox.journalPackage(
-            sessionID: sessionID,
-            createdAt: createdAt,
-            audioSourceURL: audioURL)
-        return try await outbox.deliver(sessionID: sessionID, onProgress: onProgress)
-    }
-
-    public func recordingPackages() async throws -> [ScarecrowOutboxRecord] {
-        try await prepare()
-        let outbox = try deliveryOutbox()
-        return await outbox.allPackages()
-    }
-
-    public func recordingLibraryRecords() async throws -> [ScarecrowRecordingLibraryRecord]? {
-        try await prepareRecordingLibrary()
-        try await recordingLibrary.refreshUnavailableEventSidecars()
-        return await recordingLibrary.allRecords()
-    }
-
-    public func commitRecordingToLibrary(
-        sessionID: String,
-        createdAt: Date,
-        audioURL: URL,
-        displayTitle: String?,
-        details: String?
-    ) async throws {
-        try await commitRecordingToLibrary(
-            sessionID: sessionID,
-            createdAt: createdAt,
-            audioURL: audioURL,
-            displayTitle: displayTitle,
-            details: details,
-            isIncomplete: false)
-    }
-
-    public func commitRecordingToLibrary(
-        sessionID: String,
-        createdAt: Date,
-        audioURL: URL,
-        displayTitle: String?,
-        details: String?,
-        isIncomplete: Bool
-    ) async throws {
-        try await prepareRecordingLibrary()
-        _ = try await recordingLibrary.commitLocalRecording(
-            sessionID: sessionID,
-            createdAt: createdAt,
-            audioSourceURL: audioURL,
-            displayTitle: displayTitle,
-            details: details,
-            isIncomplete: isIncomplete)
-    }
-
-    public func commitRecordingToLibrary(
-        sessionID: String,
-        createdAt: Date,
-        audioURL: URL,
-        displayTitle: String?,
-        details: String?,
-        isIncomplete: Bool,
-        eventsAsset: ScarecrowEventsAsset?
-    ) async throws {
-        try await prepareRecordingLibrary()
-        _ = try await recordingLibrary.commitLocalRecording(
-            sessionID: sessionID,
-            createdAt: createdAt,
-            audioSourceURL: audioURL,
-            displayTitle: displayTitle,
-            details: details,
-            isIncomplete: isIncomplete,
-            eventsAsset: eventsAsset)
-    }
-
-    public func renameRecording(sessionID: String, title: String?) async throws {
-        try await recordingLibrary.rename(sessionID: sessionID, to: title)
-    }
-
-    public func editRecordingDetails(sessionID: String, details: String?) async throws {
-        try await recordingLibrary.editDetails(sessionID: sessionID, details: details)
-    }
-
-    public func recordingAssetURL(sessionID: String) async throws -> URL {
-        try await recordingLibrary.validatedAssetURL(for: sessionID)
-    }
-
-    public func retryPersistedUpload(
-        sessionID: String,
-        onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
-    ) async throws -> ScarecrowUploadResult? {
-        try await prepare()
-        _ = try await recordingLibrary.validatedEventSidecarURL(for: sessionID)
-        let outbox = try deliveryOutbox()
-        return try await outbox.deliver(sessionID: sessionID, onProgress: onProgress)
-    }
-
-    private func prepareRecordingLibrary() async throws {
-        guard !isRecordingLibraryPrepared else { return }
-        try await startRecordingLibrary()
-        isRecordingLibraryPrepared = true
-    }
-
-    private func prepareOutbox() async throws {
-        guard !isOutboxPrepared else { return }
-        try await startOutbox()
-        isOutboxPrepared = true
-    }
-
-    private func deliveryOutbox() throws -> ScarecrowOutbox {
-        guard let outbox else {
-            throw ScarecrowOutboxError.storage("Delivery outbox is unavailable")
-        }
-        return outbox
     }
 }
 
@@ -1791,7 +1669,7 @@ public struct ScarecrowiOSContentView: View {
                 Task { await model.recoverIncompleteCapture(.discard) }
             }
         } message: {
-            Text("Scarecrow found a recording that did not close. Choose whether to resume it, save the captured audio, or discard it.")
+            Text(model.errorMessage ?? "Scarecrow found a recording that did not close. Choose whether to resume it, save the captured audio, or discard it.")
         }
         .alert("Audio could not be shared", isPresented: Binding(
             get: { shareError != nil },
@@ -1858,6 +1736,34 @@ public struct ScarecrowiOSContentView: View {
 
     private var captureRail: some View {
         VStack(spacing: 0) {
+            if model.isClosingCapture {
+                ProgressView("Finishing recording…")
+                    .font(ScarecrowDesign.Typography.body)
+                    .padding(8)
+                    .accessibilityIdentifier("scarecrow.capture.finishing")
+            }
+            if model.pendingSaveCount > 0 || model.pendingSaveError != nil {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if model.pendingSaveCount > 0 {
+                            Text("\(model.pendingSaveCount) recording\(model.pendingSaveCount == 1 ? "" : "s") waiting to save")
+                        }
+                        if let message = model.pendingSaveError { Text(message) }
+                    }
+                    .font(ScarecrowDesign.Typography.body)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("Retry") { Task { await model.retryPendingSaves() } }
+                        .buttonStyle(.bordered)
+                        .tint(Color.scarecrowAccent)
+                        .disabled(model.isRetryingPendingSave || model.pendingSaveCount == 0)
+                        .accessibilityIdentifier("scarecrow.pendingSave.retry")
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .accessibilityIdentifier("scarecrow.pendingSave")
+            }
             annotationActionRow
                 .padding(.horizontal)
                 .padding(.vertical, 8)
@@ -1872,7 +1778,7 @@ public struct ScarecrowiOSContentView: View {
             isRecording: model.captureState == .recording,
             isExpanded: isStartControlExpanded,
             isEnabled: (model.captureState == .recording || model.isReadyToRecord || isSuccessful)
-                && !startControlPolicy.isPending,
+                && !startControlPolicy.isPending && !model.isClosingCapture,
             elapsed: timerText,
             accessibilityIdentifier: "scarecrow.captureRing",
             action: primaryCaptureAction
@@ -1943,13 +1849,13 @@ public struct ScarecrowiOSContentView: View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 12) {
                 settingsCardTitle(.access)
-                Text("Review the services Scarecrow uses for recording and fallback delivery.")
+                Text("Review recording access and nearby delivery.")
                     .font(ScarecrowDesign.Typography.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 ScarecrowAccessRow(
                     label: model.accountState == .available ? "READY" : "NEEDS ACTION",
-                    detail: model.accountState == .available ? "iCloud is ready" : "Sign in to iCloud to continue",
-                    symbolName: model.accountState == .available ? "checkmark.circle" : "icloud.slash",
+                    detail: "Nearby delivery does not require iCloud",
+                    symbolName: "checkmark.circle",
                     identifier: "scarecrow.icloudStatus")
                 ScarecrowAccessRow(
                     label: model.microphoneState == .authorized ? "READY" : "NEEDS ACTION",
@@ -2012,7 +1918,7 @@ public struct ScarecrowiOSContentView: View {
                         .font(ScarecrowDesign.Typography.body)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                     if !model.canRetry {
-                        Text("Open Settings to review microphone and iCloud access.")
+                        Text("Open Settings to review microphone access.")
                             .font(.caption)
                             .foregroundStyle(Color.scarecrowTextSecondary)
                     }

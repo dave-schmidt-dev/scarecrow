@@ -43,103 +43,6 @@ public enum ScarecrowSpeechRecoveryAction: Sendable {
     case discard
 }
 
-/// A contiguous portion of a capture, expressed in the WAV's 16 kHz timeline.
-public struct ScarecrowSpeechAudioRange: Equatable, Sendable {
-    public let startSeconds: Double
-    public let endSeconds: Double
-
-    public init(startSeconds: Double, endSeconds: Double) {
-        self.startSeconds = startSeconds
-        self.endSeconds = endSeconds
-    }
-}
-
-/// States which part of a durable WAV was delivered to speech analysis.
-///
-/// A transcript may be incomplete for several reasons. This keeps an
-/// unavailable analyzer from being mistaken for a transcript of the whole WAV.
-public struct ScarecrowSpeechAudioCoverage: Equatable, Sendable {
-    public let coveredAudioRange: ScarecrowSpeechAudioRange?
-    public let uncoveredAudioRange: ScarecrowSpeechAudioRange?
-
-    public init(
-        coveredAudioRange: ScarecrowSpeechAudioRange?,
-        uncoveredAudioRange: ScarecrowSpeechAudioRange?
-    ) {
-        self.coveredAudioRange = coveredAudioRange
-        self.uncoveredAudioRange = uncoveredAudioRange
-    }
-
-    public static func analyzerUnavailable(
-        capturedAudioRange: ScarecrowSpeechAudioRange
-    ) -> ScarecrowSpeechAudioCoverage {
-        .init(coveredAudioRange: nil, uncoveredAudioRange: capturedAudioRange)
-    }
-
-    static func analyzerInputCovers(
-        _ capturedAudioRange: ScarecrowSpeechAudioRange
-    ) -> ScarecrowSpeechAudioCoverage {
-        .init(coveredAudioRange: capturedAudioRange, uncoveredAudioRange: nil)
-    }
-}
-
-/// The separately observable boundaries crossed while closing a capture.
-///
-/// Audio and speech finish independently: a durable WAV does not mean that
-/// the final Speech result has arrived. Callers that package a transcript must
-/// wait for this outcome rather than treating microphone shutdown as complete.
-public struct ScarecrowSpeechCloseOutcome: Equatable, Sendable {
-    public enum MicrophoneAcknowledgement: Equatable, Sendable {
-        case stopped
-    }
-
-    public enum AudioAcknowledgement: Equatable, Sendable {
-        case durablyClosed
-    }
-
-    public enum SpeechAcknowledgement: Equatable, Sendable {
-        case finalized
-        case incomplete(reason: String)
-    }
-
-    public let microphone: MicrophoneAcknowledgement
-    public let audio: AudioAcknowledgement
-    public let speech: SpeechAcknowledgement
-    /// The final snapshot, when the recorder can supply one synchronously with
-    /// the speech acknowledgement. Legacy recorders leave this as `nil`.
-    public let transcripts: [ScarecrowSpeechTranscript]?
-    /// The durable WAV span delivered to speech analysis, if this recorder can
-    /// determine it. An unavailable analyzer explicitly leaves that span
-    /// uncovered instead of making a partial transcript look complete.
-    public let audioCoverage: ScarecrowSpeechAudioCoverage?
-    /// The durable WAV duration present before a recovered capture resumed.
-    /// This is measured at the audio-worker boundary, not inferred from
-    /// transcript timing, which remains unavailable for that prefix.
-    public let preResumeCaptureOffsetSeconds: Double?
-
-    public init(
-        microphone: MicrophoneAcknowledgement,
-        audio: AudioAcknowledgement,
-        speech: SpeechAcknowledgement,
-        transcripts: [ScarecrowSpeechTranscript]? = nil,
-        audioCoverage: ScarecrowSpeechAudioCoverage? = nil,
-        preResumeCaptureOffsetSeconds: Double? = nil
-    ) {
-        self.microphone = microphone
-        self.audio = audio
-        self.speech = speech
-        self.transcripts = transcripts
-        self.audioCoverage = audioCoverage
-        self.preResumeCaptureOffsetSeconds = preResumeCaptureOffsetSeconds
-    }
-
-    public static let complete = ScarecrowSpeechCloseOutcome(
-        microphone: .stopped,
-        audio: .durablyClosed,
-        speech: .finalized
-    )
-}
-
 /// Replaces volatile Speech results by their time range, never appending stale text.
 final class ScarecrowSpeechTranscriptStore: @unchecked Sendable {
     private let lock = NSLock()
@@ -407,9 +310,13 @@ final class ScarecrowWAVWriter: @unchecked Sendable {
     private let url: URL
     private var handle: FileHandle?
     private var pcmByteCount: UInt32 = 0
+    private let synchronizeFile: @Sendable (FileHandle) throws -> Void
     private(set) var preexistingSampleCount = 0
 
-    init(url: URL) { self.url = url }
+    init(url: URL, synchronizeFile: @escaping @Sendable (FileHandle) throws -> Void = { try $0.synchronize() }) {
+        self.url = url
+        self.synchronizeFile = synchronizeFile
+    }
 
     func open(resuming: Bool = false) throws {
         if resuming, FileManager.default.fileExists(atPath: url.path) {
@@ -442,7 +349,7 @@ final class ScarecrowWAVWriter: @unchecked Sendable {
         guard let handle else { return }
         try handle.seek(toOffset: 0)
         try handle.write(contentsOf: wavHeader(dataByteCount: pcmByteCount))
-        try handle.synchronize()
+        try synchronizeFile(handle)
         try handle.close()
         self.handle = nil
     }
@@ -451,6 +358,10 @@ final class ScarecrowWAVWriter: @unchecked Sendable {
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
         let length = (attributes[.size] as? NSNumber)?.uint32Value ?? 0
         guard length >= 44 else { throw CocoaError(.fileReadCorruptFile) }
+        guard length > 44 else {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey:
+                "Recording has no audio. Choose Resume to record audio, or Discard to remove this empty recording."])
+        }
         let writer = ScarecrowWAVWriter(url: url)
         writer.pcmByteCount = length - 44
         let handle = try FileHandle(forUpdating: url)
@@ -573,6 +484,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     /// Set only after an analyzer has been prepared to receive the stream.
     /// The stream itself is wired before the worker timer starts.
     private var analyzerInputIsAvailable = false
+    private var closeTask: Task<ScarecrowSpeechCloseOutcome, Never>?
 
     public init(url: URL, resumesExistingCapture: Bool = false) {
         outputURL = url
@@ -610,7 +522,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             return ScarecrowSpeechEngine(resumingIncompleteCaptureAt: url)
         case .finalize:
             try ScarecrowWAVWriter.finalizeIncompleteWAV(at: url)
-            try FileManager.default.removeItem(at: marker)
+            // Enrollment retires this marker only after its library journal.
             return nil
         case .discard:
             try? FileManager.default.removeItem(at: url)
@@ -659,6 +571,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             observeAudioSessionChanges()
             beginSpeechAnalysis(input: analysisInput)
             isRecording = true
+            closeTask = nil
             lifecycle.begin()
             captureState = .recording
             ScarecrowLog.shared.notice(
@@ -688,10 +601,22 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     /// Closes the microphone and WAV, then waits for Speech to emit its final
     /// result before reporting that the capture is ready to package.
     public func close() async -> ScarecrowSpeechCloseOutcome {
-        guard let closedCapture = stopMicrophoneAndCloseAudio() else { return .complete }
-        return await close(
-            capturedAudioRange: closedCapture.range,
-            preResumeCaptureOffsetSeconds: closedCapture.preResumeCaptureOffsetSeconds)
+        if let closeTask { return await closeTask.value }
+        let task = Task { @MainActor in
+            guard let closedCapture = self.stopMicrophoneAndCloseAudio() else { return ScarecrowSpeechCloseOutcome.unavailable }
+            guard closedCapture.audio == .durablyClosed else {
+                let outcome = ScarecrowSpeechCloseOutcome(
+                    microphone: .stopped, audio: closedCapture.audio,
+                    speech: .incomplete(reason: "Audio closure was not proven."))
+                self.finishClose(outcome.speech)
+                return outcome
+            }
+            return await self.close(
+                capturedAudioRange: closedCapture.range,
+                preResumeCaptureOffsetSeconds: closedCapture.preResumeCaptureOffsetSeconds)
+        }
+        closeTask = task
+        return await task.value
     }
 
     /// Completes the speech half of close after the microphone and durable WAV
@@ -733,6 +658,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     }
 
     private struct ClosedCaptureRange {
+        let audio: ScarecrowSpeechCloseOutcome.AudioAcknowledgement
         let range: ScarecrowSpeechAudioRange
         let preResumeCaptureOffsetSeconds: Double
     }
@@ -744,15 +670,16 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
         stopInput()
         removeObservers()
         let currentWorker = worker
-        currentWorker?.finish(clearingMarkerAt: incompleteURL)
+        let audio = currentWorker?.finish(clearingMarkerAt: incompleteURL) ?? .unavailable
         let capturedAudioRange = currentWorker?.capturedAudioRange()
         let preResumeCaptureOffsetSeconds = currentWorker?.preResumeCaptureOffsetSeconds()
         worker = nil
         deactivateAudioSession()
-        guard let capturedAudioRange else { return nil }
+        let range = capturedAudioRange ?? .init(startSeconds: 0, endSeconds: 0)
         return .init(
-            range: capturedAudioRange,
-            preResumeCaptureOffsetSeconds: preResumeCaptureOffsetSeconds ?? capturedAudioRange.startSeconds)
+            audio: audio,
+            range: range,
+            preResumeCaptureOffsetSeconds: preResumeCaptureOffsetSeconds ?? range.startSeconds)
     }
 
     func deactivateAudioSession() {
@@ -878,6 +805,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             @unknown default:
                 self.publishModelState(.unavailable(message: "On-device transcription status is unknown.")); return
             }
+            guard self.isRecording, !Task.isCancelled else { return }
             let analyzer = self.makeAnalyzer(modules: modules)
             do {
                 try await analyzer.prepareToAnalyze(in: AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false))

@@ -73,7 +73,7 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
         XCTAssertEqual(unverifiedSent.transferBadge, .waitingForMac)
         let awaitingReceipt = ScarecrowRecordingResolver.resolve(record(iPhone: true, mac: false, transfer: .awaitingReceipt))
         XCTAssertFalse(awaitingReceipt.enabledActions.contains(.sendToMac))
-        XCTAssertFalse(awaitingReceipt.enabledActions.contains(.retryToMac))
+        XCTAssertTrue(awaitingReceipt.enabledActions.contains(.retryToMac))
     }
 
     func testTerminalDeliveryFailureHasNoRetryAction() throws {
@@ -205,7 +205,7 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
         let resolved = ScarecrowRecordingResolver.resolve(try XCTUnwrap(migrated))
         XCTAssertEqual(resolved.transferBadge, .waitingForMac)
         XCTAssertFalse(resolved.enabledActions.contains(.sendToMac))
-        XCTAssertFalse(resolved.enabledActions.contains(.retryToMac))
+        XCTAssertTrue(resolved.enabledActions.contains(.retryToMac))
     }
 
     func testPersistedTraversalAssetNameIsQuarantinedAndCannotBeReadOrShared() async throws {

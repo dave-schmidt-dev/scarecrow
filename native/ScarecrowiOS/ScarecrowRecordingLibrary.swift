@@ -190,7 +190,7 @@ public enum ScarecrowRecordingResolver {
         let isUsableLocalAsset = record.audioFileName == "audio.wav" &&
             record.hasVerifiedIPhoneAsset && !record.isIncomplete && !record.isQuarantined
         let isDeliveryEligible = isUsableLocalAsset &&
-            !record.isEventSidecarUnavailable
+            !record.isEventSidecarUnavailable && !record.hasVerifiedMacAsset
         var actions: Set<ScarecrowRecordingAction> = []
         if !record.isIncomplete && !record.isQuarantined {
             actions.formUnion([.rename, .editDetails])
@@ -201,8 +201,8 @@ public enum ScarecrowRecordingResolver {
         if isDeliveryEligible {
             switch record.transferState {
             case .waiting: actions.insert(.sendToMac)
-            case .needsRetry: actions.insert(.retryToMac)
-            case .sending, .awaitingReceipt, .sent: break
+            case .needsRetry, .awaitingReceipt, .sending: actions.insert(.retryToMac)
+            case .sent: actions.insert(.retryToMac)
             }
         }
         return .init(location: location, transferBadge: transferBadge, enabledActions: actions)
@@ -212,14 +212,17 @@ public enum ScarecrowRecordingResolver {
 public actor ScarecrowRecordingLibrary {
     public let libraryDirectory: URL
     private let outboxDirectory: URL?
+    private let durability: ScarecrowRecordingDurability
     private var records: [String: ScarecrowRecordingLibraryRecord] = [:]
 
     private var assetsDirectory: URL { libraryDirectory.appendingPathComponent("Assets", isDirectory: true) }
     private var journalURL: URL { libraryDirectory.appendingPathComponent("recording_library.json") }
 
-    public init(libraryDirectory: URL, migratingOutboxDirectory outboxDirectory: URL? = nil) {
+    public init(libraryDirectory: URL, migratingOutboxDirectory outboxDirectory: URL? = nil,
+                durability: ScarecrowRecordingDurability = .init()) {
         self.libraryDirectory = libraryDirectory
         self.outboxDirectory = outboxDirectory
+        self.durability = durability
     }
 
     public func start() throws {
@@ -251,12 +254,13 @@ public actor ScarecrowRecordingLibrary {
         let eventData = try eventsAsset?.canonicalJSONLData()
         let eventDigest = eventData.map(Self.sha256)
 
+        let previousRecord = records[sessionID]
         if var existing = records[sessionID] {
             guard existing.audioSHA256 == digest, existing.audioByteCount == Int64(data.count) else {
                 throw ScarecrowRecordingLibraryError.corruptAsset(sessionID)
             }
             if !FileManager.default.fileExists(atPath: targetURL.path) {
-                try data.write(to: targetURL, options: .atomic)
+                try durability.write(data, to: targetURL)
             }
             if let eventData, let eventDigest {
                 try attachEventSidecar(
@@ -266,12 +270,17 @@ public actor ScarecrowRecordingLibrary {
                     sessionID: sessionID,
                     directory: recordDirectory)
                 records[sessionID] = existing
+                do { try saveJournal() } catch {
+                    records[sessionID] = previousRecord
+                    throw error
+                }
+            } else {
                 try saveJournal()
             }
             return existing
         }
 
-        try data.write(to: targetURL, options: .atomic)
+        try durability.write(data, to: targetURL)
         var record = ScarecrowRecordingLibraryRecord(
             sessionID: sessionID,
             createdAt: createdAt,
@@ -292,7 +301,10 @@ public actor ScarecrowRecordingLibrary {
         }
         record.updatedAt = Date()
         records[sessionID] = record
-        try saveJournal()
+        do { try saveJournal() } catch {
+            records[sessionID] = previousRecord
+            throw error
+        }
         return record
     }
 
@@ -587,7 +599,7 @@ public actor ScarecrowRecordingLibrary {
             return
         }
         let targetURL = directory.appendingPathComponent("iphone_events.jsonl")
-        try data.write(to: targetURL, options: .atomic)
+        try durability.write(data, to: targetURL)
         record.eventsFileName = "iphone_events.jsonl"
         record.eventsByteCount = expectedCount
         record.eventsSHA256 = digest
@@ -633,7 +645,7 @@ public actor ScarecrowRecordingLibrary {
         let targetURL = eventSidecarURL(for: source.sessionID)
         try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard !FileManager.default.fileExists(atPath: targetURL.path) else { return }
-        try bytes.write(to: targetURL, options: .atomic)
+        try durability.write(bytes, to: targetURL)
         var adopted = existing
         adopted.eventsFileName = "iphone_events.jsonl"
         adopted.eventsByteCount = expectedCount
@@ -648,43 +660,7 @@ public actor ScarecrowRecordingLibrary {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(allRecords())
-        try durableAtomicWrite(data, to: journalURL)
-    }
-
-    private func durableAtomicWrite(_ data: Data, to url: URL) throws {
-        let directory = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let temporaryURL = directory.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        let descriptor = open(temporaryURL.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
-        guard descriptor >= 0 else { throw ScarecrowRecordingLibraryError.storage("could not create journal") }
-        var openDescriptor = true
-        do {
-            try data.withUnsafeBytes { bytes in
-                var offset = 0
-                while offset < bytes.count {
-                    let count = Darwin.write(descriptor, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
-                    guard count > 0 else { throw ScarecrowRecordingLibraryError.storage("could not write journal") }
-                    offset += count
-                }
-            }
-            guard fsync(descriptor) == 0, close(descriptor) == 0 else {
-                throw ScarecrowRecordingLibraryError.storage("could not sync journal")
-            }
-            openDescriptor = false
-            guard Darwin.rename(temporaryURL.path, url.path) == 0 else {
-                throw ScarecrowRecordingLibraryError.storage("could not replace journal")
-            }
-            let directoryDescriptor = open(directory.path, O_RDONLY | O_DIRECTORY)
-            guard directoryDescriptor >= 0 else { throw ScarecrowRecordingLibraryError.storage("could not open library directory") }
-            defer { close(directoryDescriptor) }
-            guard fsync(directoryDescriptor) == 0 else {
-                throw ScarecrowRecordingLibraryError.storage("could not sync library directory")
-            }
-        } catch {
-            if openDescriptor { close(descriptor) }
-            try? FileManager.default.removeItem(at: temporaryURL)
-            throw error
-        }
+        try durability.write(data, to: journalURL)
     }
 
     private static func transferState(for record: ScarecrowOutboxRecord) -> ScarecrowRecordingTransferState {

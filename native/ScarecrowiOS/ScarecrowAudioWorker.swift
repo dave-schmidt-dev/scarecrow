@@ -63,6 +63,14 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
     private var writtenSamples = 0
     private var preexistingSamples = 0
     private var drainTicks = 0
+    private struct TerminalFailure {
+        let reason: String
+        var reported: Bool
+    }
+    private var terminalFailure: TerminalFailure?
+    private var finishOutcome: ScarecrowSpeechCloseOutcome.AudioAcknowledgement?
+    private let logger: ScarecrowLog
+    private let closeWriter: @Sendable (ScarecrowWAVWriter) throws -> Void
     private var analysisInput: AsyncStream<AnalyzerInput>.Continuation?
     /// Touched only by the owning engine, on the main actor.
     private var timer: DispatchSourceTimer?
@@ -71,12 +79,16 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         handoff: ScarecrowPCMBufferHandoff,
         counters: ScarecrowTapCounters,
         onPeak: @escaping @Sendable (Double) -> Void,
-        onFailure: @escaping @Sendable (String) -> Void
+        onFailure: @escaping @Sendable (String) -> Void,
+        closeWriter: @escaping @Sendable (ScarecrowWAVWriter) throws -> Void = { try $0.closeDurably() },
+        logger: ScarecrowLog = .shared
     ) {
         self.handoff = handoff
         self.counters = counters
         self.onPeak = onPeak
         self.onFailure = onFailure
+        self.closeWriter = closeWriter
+        self.logger = logger
     }
 
     /// Hands the open writer over and starts the drain timer. The writer is not
@@ -88,6 +100,8 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
             self.writtenSamples = 0
             self.preexistingSamples = writer.preexistingSampleCount
             self.drainTicks = 0
+            self.terminalFailure = nil
+            self.finishOutcome = nil
         }
         counters.reset()
         ScarecrowLog.shared.info(ScarecrowLogCategory.audio, "worker started, drain timer at 10ms")
@@ -123,54 +137,71 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         queue.sync { Double(preexistingSamples) / 16_000 }
     }
 
-    /// Finalization is serial and does not return until the WAV is durably
-    /// closed: drain every pending frame, patch and fsync, then clear the
-    /// marker, then end the analyzer input.
-    func finish(clearingMarkerAt marker: URL) {
+    /// Serial finalization drains pending frames, attempts WAV patch/fsync,
+    /// and ends analyzer input. Enrollment retains the marker until its durable
+    /// intent, assets and journal are committed, then retires that evidence.
+    @discardableResult
+    func finish(clearingMarkerAt marker: URL) -> ScarecrowSpeechCloseOutcome.AudioAcknowledgement {
         timer?.cancel()
         timer = nil
-        queue.sync {
-            self.drainAvailableFrames(reportingFailures: false)
-            // Report before closing: this is the line that explains an empty
-            // WAV without another device round trip. A capture that wrote no
-            // samples is a failure even though nothing threw.
-            self.counters.report("session end")
-            let level: ScarecrowLogLevel = self.writtenSamples == 0 ? .error : .info
-            ScarecrowLog.shared.log(
-                level,
-                ScarecrowLogCategory.audio,
-                "worker finished converted=\(self.convertedFrames) samplesWritten=\(self.writtenSamples)"
-            )
-            do {
-                try self.writer?.closeDurably()
-                self.writer = nil
-                if self.writtenSamples == 0 {
-                    // A capture that wrote no samples is a failure even though
-                    // nothing threw. Leaving the marker is what stops a
-                    // structurally valid, audio-free WAV from reaching the
-                    // outbox as a finished recording -- the 44-byte package
-                    // that was uploaded looked complete to every layer above
-                    // this one. The file goes in front of recovery instead.
-                    //
-                    // onFailure hops to main, which is blocked inside stop()
-                    // until this returns, so .failed lands after .finished
-                    // rather than being overwritten by it.
-                    self.onFailure(
-                        "Recorded no audio. \(self.counters.snapshot().summary)"
-                    )
-                } else {
-                    try FileManager.default.removeItem(at: marker)
-                }
-            } catch {
-                ScarecrowLog.shared.error(
-                    ScarecrowLogCategory.audio,
-                    "durable close failed: \(error)"
-                )
-                self.onFailure("WAV could not be durably closed: \(error.localizedDescription)")
+        return queue.sync {
+            if let finishOutcome { return finishOutcome }
+            drainAvailableFrames(reportingFailures: false)
+            defer {
+                analysisInput?.finish()
+                analysisInput = nil
             }
-            self.analysisInput?.finish()
-            self.analysisInput = nil
-            ScarecrowLog.shared.flush()
+            let outcome: ScarecrowSpeechCloseOutcome.AudioAcknowledgement
+            var durableCloseFailed = false
+            if let writer {
+                do {
+                    try closeWriter(writer)
+                    self.writer = nil
+                    if let terminalFailure {
+                        outcome = .failed(reason: terminalFailure.reason)
+                    } else if writtenSamples + preexistingSamples == 0 {
+                        outcome = .zeroSamples
+                    } else {
+                        // The enrollment transaction retires recovery evidence,
+                        // after its finalized intent is durable.
+                        outcome = .durablyClosed
+                    }
+                } catch {
+                    durableCloseFailed = true
+                    outcome = .failed(reason: error.localizedDescription)
+                }
+            } else {
+                outcome = .unavailable
+            }
+            finishOutcome = outcome
+            counters.report("session end")
+            let outcomeName: String
+            switch outcome {
+            case .durablyClosed: outcomeName = "durably_closed"
+            case .zeroSamples: outcomeName = "zero_samples"
+            case .failed: outcomeName = durableCloseFailed ? "close_failed" : "conversion_failed"
+            case .unavailable: outcomeName = "unavailable"
+            }
+            logger.log(outcome == .durablyClosed ? .info : .error,
+                ScarecrowLogCategory.audio,
+                "worker finished converted=\(convertedFrames) samplesWritten=\(writtenSamples) outcome=\(outcomeName)")
+            logger.flush()
+            switch outcome {
+            case .durablyClosed:
+                break
+            case .zeroSamples:
+                onFailure("Recorded no audio. \(counters.snapshot().summary)")
+            case .failed(let reason):
+                if durableCloseFailed {
+                    onFailure("WAV could not be durably closed: \(reason)")
+                } else if terminalFailure?.reported == false {
+                    onFailure(reason)
+                    terminalFailure?.reported = true
+                }
+            case .unavailable:
+                onFailure("Audio close acknowledgement is unavailable.")
+            }
+            return outcome
         }
     }
 
@@ -192,8 +223,14 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
                     ScarecrowLogCategory.audio,
                     "conversion threw at frame \(convertedFrames): \(error)"
                 )
+                if terminalFailure == nil {
+                    terminalFailure = .init(reason: "Audio conversion failed: \(error.localizedDescription)", reported: false)
+                }
                 guard reportingFailures else { continue }
-                onFailure("Audio conversion failed: \(error.localizedDescription)")
+                if let failure = terminalFailure, !failure.reported {
+                    onFailure(failure.reason)
+                    terminalFailure?.reported = true
+                }
                 return
             }
         }
@@ -225,7 +262,6 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         guard status != .error, let samples = converted.int16ChannelData?[0] else { throw conversionError ?? CocoaError(.coderInvalidValue) }
         let pointer = UnsafeBufferPointer(start: samples, count: Int(converted.frameLength))
         convertedFrames += 1
-        writtenSamples += pointer.count
         // A converter that emits zero output frames is silent by construction,
         // so say so once rather than letting it accumulate into an empty file.
         if pointer.isEmpty {
@@ -240,7 +276,9 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
                     + " -> \(pointer.count)@16000 writer=\(writer != nil)"
             )
         }
-        try writer?.append(pointer)
+        guard let writer else { throw CocoaError(.fileNoSuchFile) }
+        try writer.append(pointer)
+        writtenSamples += pointer.count
         onPeak(peakHold.observe(samples: pointer))
         analysisInput?.yield(AnalyzerInput(buffer: converted, bufferStartTime: nil))
     }

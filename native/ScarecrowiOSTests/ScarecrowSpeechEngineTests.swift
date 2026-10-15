@@ -178,7 +178,7 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         XCTAssertNotNil(try ScarecrowSpeechEngine.recoverIncompleteCapture(at: wav, action: .resume))
         XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
         XCTAssertNil(try ScarecrowSpeechEngine.recoverIncompleteCapture(at: wav, action: .finalize))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path), "Finalized audio retains recovery evidence until library enrollment succeeds.")
         XCTAssertEqual(Data(try Data(contentsOf: wav).prefix(4)), Data("RIFF".utf8))
 
         try Data("in progress".utf8).write(to: marker)
@@ -203,7 +203,7 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         try Data("capture in progress\n".utf8).write(to: marker, options: .atomic)
 
         XCTAssertNil(try ScarecrowSpeechEngine.recoverIncompleteCapture(in: directory, action: .finalize))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path), "Finalized audio retains recovery evidence until library enrollment succeeds.")
         XCTAssertEqual(Data(try Data(contentsOf: wav).prefix(4)), Data("RIFF".utf8))
         XCTAssertFalse(
             directory.standardizedFileURL.path.hasPrefix(
@@ -369,7 +369,7 @@ final class ScarecrowSpeechEngineTests: XCTestCase {
         XCTAssertFalse(observed.sawMainQueue, "Conversion and WAV I/O must not run on the main queue.")
         XCTAssertGreaterThan(observed.peak, 0, "The worker must meter the frames it converted.")
         XCTAssertNil(observed.failure)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "finish() clears the marker only after a durable close.")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path), "Worker close retains recovery evidence until library enrollment succeeds.")
         let contents = try Data(contentsOf: wav)
         XCTAssertEqual(Data(contents.prefix(4)), Data("RIFF".utf8))
         XCTAssertGreaterThan(contents.count, 44, "Converted 16 kHz samples must reach the WAV data chunk.")

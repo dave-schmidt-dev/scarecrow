@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Reject checked-in recordings and unapproved fixture media.
+"""Reject checked-in recordings and unapproved synthetic fixtures.
 
 This is a provenance gate, not a semantic PII detector.  It never decodes
 audio or attempts to infer whether speech contains a person's words.  Audio
 and video are denied by default; a checked-in fixture is permitted only when
 its exact SHA-256 and synthetic origin are recorded in the strict provenance
-manifest.  Text/session-path checks protect the common raw-export shapes, but
+manifest. Structured JSON fixtures under tests/fixtures use the same exact-byte
+provenance contract. Text/session-path checks protect common raw-export shapes, but
 credential and source-text scanning remains the responsibility of a dedicated
 secret scanner and human review.
 """
@@ -178,6 +179,11 @@ def _is_media_path(path: str) -> bool:
     return pure.suffix.lower() in MEDIA_SUFFIXES
 
 
+def _is_structured_fixture_path(path: str) -> bool:
+    pure = PurePosixPath(path)
+    return pure.parts[:2] == ("tests", "fixtures") and pure.suffix.lower() == ".json"
+
+
 def _read_blob(path: str) -> bytes:
     return subprocess.run(
         ["git", "show", path],
@@ -253,8 +259,8 @@ def _load_manifest(blob: bytes | None = None) -> dict[str, dict[str, Any]]:
         provenance_text = " ".join(str(value).lower() for value in entry.values())
         if any(marker in provenance_text for marker in PRIVATE_ORIGIN_MARKERS):
             raise GateError(f"{PROVENANCE_PATH}: private origin marker for {path}")
-        if not _is_media_path(path):
-            raise GateError(f"{PROVENANCE_PATH}: non-media path listed: {path}")
+        if not (_is_media_path(path) or _is_structured_fixture_path(path)):
+            raise GateError(f"{PROVENANCE_PATH}: unsupported fixture path: {path}")
         validated[path] = entry
     return validated
 
@@ -262,21 +268,38 @@ def _load_manifest(blob: bytes | None = None) -> dict[str, dict[str, Any]]:
 def _check_blob(
     path: str, content: bytes, manifest: dict[str, dict[str, Any]]
 ) -> str | None:
-    if _is_sensitive_text_path(path) or (
-        PurePosixPath(path).suffix.lower() == ".json"
-        and _json_has_sensitive_keys(content)
-    ):
-        return f"sensitive fixture path is not permitted: {path}"
-    if not _is_media_path(path):
+    if path == PROVENANCE_PATH:
+        # Metadata has its own strict schema. Validate each staged/historical
+        # blob too, rather than treating its fixture path keys as raw exports.
+        _load_manifest(content)
         return None
     entry = manifest.get(path)
+    structured = _is_structured_fixture_path(path) and entry is not None
+    if not structured and (
+        _is_sensitive_text_path(path)
+        or (
+            PurePosixPath(path).suffix.lower() == ".json"
+            and _json_has_sensitive_keys(content)
+        )
+    ):
+        return f"sensitive fixture path is not permitted: {path}"
+    if not _is_media_path(path) and not structured:
+        return None
+    category = "structured fixture" if structured else "media"
     if entry is None:
         return f"media is denied without synthetic provenance: {path}"
     if entry.get("kind") != "synthetic":
-        return f"media provenance is not synthetic: {path}"
+        return f"{category} provenance is not synthetic: {path}"
     digest = hashlib.sha256(content).hexdigest()
     if digest != entry["sha256"]:
-        return f"media hash does not match synthetic provenance: {path}"
+        return f"{category} hash does not match synthetic provenance: {path}"
+    if structured:
+        try:
+            value = json.loads(content.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return f"structured fixture is not valid JSON: {path}"
+        if not isinstance(value, (dict, list)):
+            return f"structured fixture must be an object or array: {path}"
     return None
 
 

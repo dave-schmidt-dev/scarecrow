@@ -45,7 +45,7 @@ final class ScarecrowiOSTests: XCTestCase {
         }
     }
 
-    func testNearbyRefreshExposesStoredPeerNameAndLegacyFallbackState() throws {
+    func testNearbyRefreshExposesStoredPeerNameAndLegacyPairState() throws {
         let namedSuite = "scarecrow-ios-named-pair-\(UUID().uuidString)"
         let namedDefaults = try XCTUnwrap(UserDefaults(suiteName: namedSuite))
         defer { namedDefaults.removePersistentDomain(forName: namedSuite) }
@@ -81,6 +81,10 @@ final class ScarecrowiOSTests: XCTestCase {
         let legacyModel = ScarecrowiOSNearbyViewModel(
             keychain: legacyKeychain, defaults: legacyDefaults, defaultDisplayName: "iPhone")
         XCTAssertNil(legacyModel.peerDisplayName)
+        XCTAssertEqual(namedModel.state, .paired)
+        XCTAssertEqual(legacyModel.state, .paired)
+        XCTAssertEqual(namedModel.status, "Paired. Send recordings when your Mac is nearby.")
+        XCTAssertEqual(legacyModel.status, namedModel.status)
     }
 
     func testLocalDisplayNamePersistsAndIsForwardedToPairing() async throws {
@@ -264,6 +268,7 @@ final class ScarecrowiOSTests: XCTestCase {
         private(set) var url: URL
         private let writesAudio: Bool
         private(set) var stopCount = 0
+        private var closeOutcome = ScarecrowSpeechCloseOutcome.unavailable
 
         init(url: URL, writesAudio: Bool = true) {
             self.url = url
@@ -278,9 +283,23 @@ final class ScarecrowiOSTests: XCTestCase {
             guard isRecording else { return }
             isRecording = false
             stopCount += 1
-            if writesAudio {
-                try? Data([82, 73, 70, 70, 1, 2, 3, 4]).write(to: url, options: .atomic)
+            guard writesAudio else {
+                closeOutcome = .init(microphone: .stopped, audio: .zeroSamples,
+                    speech: .incomplete(reason: "Synthetic recorder produced no audio."))
+                return
             }
+            do {
+                try Data([82, 73, 70, 70, 1, 2, 3, 4]).write(to: url, options: .atomic)
+                closeOutcome = .complete
+            } catch {
+                closeOutcome = .init(microphone: .stopped, audio: .failed(reason: error.localizedDescription),
+                    speech: .incomplete(reason: "Synthetic audio write failed."))
+            }
+        }
+
+        func close() async -> ScarecrowSpeechCloseOutcome {
+            stop()
+            return closeOutcome
         }
     }
 
@@ -288,6 +307,7 @@ final class ScarecrowiOSTests: XCTestCase {
         private(set) var isRecording = false
         private let url: URL
         private(set) var stopCount = 0
+        private var closeOutcome = ScarecrowSpeechCloseOutcome.unavailable
         private(set) var isPaused = false
         var onTranscripts: (@Sendable ([ScarecrowSpeechTranscript]) -> Void)?
         var onPeak: (@Sendable (Double) -> Void)?
@@ -302,7 +322,18 @@ final class ScarecrowiOSTests: XCTestCase {
             guard isRecording else { return }
             isRecording = false
             stopCount += 1
-            try? Data([82, 73, 70, 70, 1, 2, 3, 4]).write(to: url, options: .atomic)
+            do {
+                try Data([82, 73, 70, 70, 1, 2, 3, 4]).write(to: url, options: .atomic)
+                closeOutcome = .complete
+            } catch {
+                closeOutcome = .init(microphone: .stopped, audio: .failed(reason: error.localizedDescription),
+                    speech: .incomplete(reason: "Synthetic audio write failed."))
+            }
+        }
+
+        func close() async -> ScarecrowSpeechCloseOutcome {
+            stop()
+            return closeOutcome
         }
 
         func pause() { isPaused = true }
@@ -665,6 +696,41 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: captureURL.appendingPathExtension("incomplete").path))
     }
 
+    func testLaunchRecoveryRejectsEmptyCaptureAndRetainsEvidence() async throws {
+        let directory = try makeRecoveryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessionID = UUID().uuidString.lowercased()
+        let captureURL = directory.appendingPathComponent("scarecrow-\(sessionID).wav")
+        let marker = captureURL.appendingPathExtension("incomplete")
+        try Data(repeating: 0, count: 44).write(to: captureURL, options: .atomic)
+        try Data("capture in progress\n".utf8).write(to: marker, options: .atomic)
+        let uploader = RecordingLibraryUploader(
+            libraryDirectory: directory.appendingPathComponent("RecordingLibrary", isDirectory: true))
+        let model = ScarecrowiOSViewModel(
+            account: Account(.available), microphone: Microphone(.authorized),
+            recorderFactory: RecorderFactory(), uploader: uploader, fileDirectory: directory)
+
+        await model.refreshPreflight()
+        model.discoverIncompleteCaptureAtLaunch()
+        await model.recoverIncompleteCapture(.finalize)
+
+        let records = try await uploader.recordingLibraryRecords()
+        XCTAssertEqual(records, [])
+        XCTAssertEqual(model.incompleteCaptureForRecovery, captureURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertFalse(model.isReadyToRecord)
+        XCTAssertTrue(model.errorMessage?.contains("no audio") == true)
+        XCTAssertTrue(model.errorMessage?.contains("Resume") == true)
+        XCTAssertTrue(model.errorMessage?.contains("Discard") == true)
+        XCTAssertEqual(try Data(contentsOf: captureURL), Data(repeating: 0, count: 44))
+
+        await model.recoverIncompleteCapture(.discard)
+        XCTAssertTrue(model.isReadyToRecord)
+        XCTAssertNil(model.incompleteCaptureForRecovery)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: captureURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
     func testLaunchRecoveryDiscardDoesNotEnrollCaptureInRecordingLibrary() async throws {
         let directory = try makeRecoveryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -737,7 +803,11 @@ final class ScarecrowiOSTests: XCTestCase {
 
     private func makeIncompleteCapture(in directory: URL, sessionID: String) throws -> URL {
         let captureURL = directory.appendingPathComponent("scarecrow-\(sessionID).wav")
-        try Data(repeating: 0, count: 44).write(to: captureURL, options: .atomic)
+        // The success fixture includes two synthetic Int16 PCM samples after
+        // the unfinished header; a header alone is not recoverable audio.
+        var bytes = Data(repeating: 0, count: 44)
+        bytes.append(contentsOf: [1, 0, 255, 255])
+        try bytes.write(to: captureURL, options: .atomic)
         try Data("capture in progress\n".utf8).write(
             to: captureURL.appendingPathExtension("incomplete"),
             options: .atomic)
@@ -817,18 +887,18 @@ final class ScarecrowiOSTests: XCTestCase {
         XCTAssertTrue(uploader.calls.isEmpty)
     }
 
-    func testUnavailableAccountSkipsCloudPreparationAndRecordingRefresh() async {
+    func testUnavailableAccountRestoresLocalPreparationAndRecordings() async {
         let uploader = Uploader(.succeed)
         let (model, _, directory) = makeModel(accountState: .unavailable, uploader: uploader)
         defer { try? FileManager.default.removeItem(at: directory) }
 
         await model.refreshPreflight()
 
-        XCTAssertEqual(uploader.prepareCount, 0)
-        XCTAssertEqual(uploader.recordingPackagesCount, 0)
+        XCTAssertEqual(uploader.prepareCount, 1)
+        XCTAssertEqual(uploader.recordingPackagesCount, 1)
     }
 
-    func testRetryUploadRequiresAnAvailableAccountForDelivery() async {
+    func testRetryUploadUsesNearbyDeliveryWithoutAnAvailableAccount() async {
         let account = Account(.available)
         let uploader = Uploader(.failOnce)
         let factory = RecorderFactory()
@@ -852,12 +922,11 @@ final class ScarecrowiOSTests: XCTestCase {
         account.state = .unavailable
         await model.refreshPreflight()
         await model.retryUpload()
+        await waitForDeliveryToFinish(on: model)
 
-        XCTAssertEqual(uploader.calls.count, 1)
-        XCTAssertEqual(
-            model.deliveryState,
-            .failure(sessionID: "stable-session", message: "Sign in to iCloud before retrying this upload."))
-        XCTAssertTrue(model.canRetry)
+        XCTAssertEqual(uploader.calls.count, 2)
+        XCTAssertEqual(model.deliveryState, .success(sessionID: "stable-session"))
+        XCTAssertFalse(model.canRetry)
     }
 
     func testDeniedMicrophoneBlocksRecording() async {

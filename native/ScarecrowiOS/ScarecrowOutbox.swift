@@ -32,30 +32,6 @@ public enum ScarecrowOutboxError: Error, Equatable, LocalizedError, Sendable {
     }
 }
 
-private final class ScarecrowProgressTracker: @unchecked Sendable {
-    private let lock = NSLock()
-    private var highestFraction = 0.0
-    private var acceptsDirectProgress = true
-
-    func observeAndForwardIfActive(
-        _ progress: ScarecrowProgress,
-        onProgress: (@Sendable (ScarecrowProgress) -> Void)?
-    ) {
-        lock.withLock {
-            guard acceptsDirectProgress else { return }
-            highestFraction = max(highestFraction, progress.fraction)
-            onProgress?(progress)
-        }
-    }
-
-    func beginFallback() -> Double {
-        lock.withLock {
-            acceptsDirectProgress = false
-            return highestFraction
-        }
-    }
-}
-
 public protocol ScarecrowConnectivityProviding: Sendable {
     var isConnected: Bool { get }
     func addObserver(_ observer: @Sendable @escaping (Bool) -> Void) -> AnyCancellable
@@ -164,6 +140,7 @@ public actor ScarecrowOutbox {
     private let zoneID: CKRecordZone.ID
     private let nearbySender: (any ScarecrowNearbySending)?
     private let recordingLibrary: ScarecrowRecordingLibrary?
+    public let deliveryPolicy: ScarecrowDeliveryPolicy
     public let autoPublish: Bool
 
     private var records: [String: ScarecrowOutboxRecord] = [:]
@@ -190,6 +167,7 @@ public actor ScarecrowOutbox {
         nearbySender: (any ScarecrowNearbySending)? = nil,
         recordingLibrary: ScarecrowRecordingLibrary? = nil,
         zoneID: CKRecordZone.ID = ScarecrowZoneConfig.defaultZoneID,
+        deliveryPolicy: ScarecrowDeliveryPolicy = .nearbyOnly,
         autoPublish: Bool = true
     ) {
         self.outboxDirectory = outboxDirectory
@@ -200,6 +178,7 @@ public actor ScarecrowOutbox {
         self.nearbySender = nearbySender
         self.recordingLibrary = recordingLibrary
         self.zoneID = zoneID
+        self.deliveryPolicy = deliveryPolicy
         self.autoPublish = autoPublish
         self.uploader = ScarecrowSessionUploader(database: transport)
     }
@@ -355,12 +334,31 @@ public actor ScarecrowOutbox {
         return record
     }
 
+    /// Reconstruction shares the delivery lease so two retries cannot replace
+    /// immutable staging while another attempt is reading it.
+    public func restoreLibraryPackageIfMissing(sessionID: String) async throws {
+        try acquireDeliveryLease(sessionID)
+        defer { releaseDeliveryLease(sessionID) }
+        guard records[sessionID] == nil else { return }
+        guard let recordingLibrary,
+              let record = await recordingLibrary.record(for: sessionID) else {
+            throw ScarecrowOutboxError.packageNotFound(sessionID)
+        }
+        let audioURL = try await recordingLibrary.validatedAssetURL(for: sessionID)
+        _ = try await recordingLibrary.validatedEventSidecarURL(for: sessionID)
+        _ = try await journalPackage(sessionID: sessionID,
+            createdAt: record.createdAt, audioSourceURL: audioURL)
+    }
+
     // MARK: - Publishing
 
     public func publish(
         sessionID: String,
         onProgress: (@Sendable (ScarecrowProgress) -> Void)? = nil
     ) async throws -> ScarecrowUploadResult {
+        if deliveryPolicy == .nearbyOnly {
+            return try await deliver(sessionID: sessionID, onProgress: onProgress)
+        }
         try acquireDeliveryLease(sessionID)
         defer { releaseDeliveryLease(sessionID) }
         if let record = records[sessionID],
@@ -390,6 +388,7 @@ public actor ScarecrowOutbox {
             throw ScarecrowNearbyError.terminalContentInvalid(
                 record.lastError ?? "Package content was rejected by the paired Mac")
         }
+        if record.state == .acknowledged { return uploadResult(for: record) }
         let packageDirectory = try packageDirectory(for: sessionID)
         do {
             try verifyStagedPackage(record, in: packageDirectory)
@@ -428,6 +427,13 @@ public actor ScarecrowOutbox {
                     activeSessionID: sessionID)
                 throw error
             } catch {
+                if deliveryPolicy == .nearbyOnly {
+                    markPackageFailed(sessionID: sessionID, error: error)
+                    try? await recordingLibrary?.updateTransfer(sessionID: sessionID,
+                        state: .needsRetry, error: error.localizedDescription)
+                    updateStatus(state: .error, message: "Mac unavailable. Retry when nearby.", activeSessionID: sessionID)
+                    throw error
+                }
                 let directFloor = directProgress.beginFallback()
                 onProgress?(.init(
                     phase: .validating,
@@ -457,6 +463,9 @@ public actor ScarecrowOutbox {
                 for: record)
             return uploadResult(for: record)
         }
+        guard deliveryPolicy.allowsCloud else {
+            throw ScarecrowOutboxError.storage("Pair a nearby Mac before sending")
+        }
         return try await publishCloudKit(sessionID: sessionID, onProgress: onProgress)
     }
 
@@ -483,6 +492,9 @@ public actor ScarecrowOutbox {
         sessionID: String,
         onProgress: (@Sendable (ScarecrowProgress) -> Void)?
     ) async throws -> ScarecrowUploadResult {
+        guard deliveryPolicy.allowsCloud else {
+            throw ScarecrowOutboxError.storage("Cloud delivery is disabled")
+        }
         guard let record = records[sessionID] else {
             throw ScarecrowOutboxError.packageNotFound(sessionID)
         }
@@ -616,7 +628,8 @@ public actor ScarecrowOutbox {
         }
 
         let pending = records.values.filter {
-            ($0.state == .queued || $0.state == .failed) &&
+            ($0.state == .queued || $0.state == .failed ||
+                (deliveryPolicy == .nearbyOnly && $0.state == .published)) &&
                 !$0.isMarkedIncomplete &&
                 $0.failureDisposition != .contentInvalid
         }.sorted { $0.createdAt < $1.createdAt }
@@ -690,7 +703,7 @@ public actor ScarecrowOutbox {
     }
 
     public func fetchAndProcessZoneReceipts() async throws -> [String] {
-        guard connectivity.isConnected else { return [] }
+        guard deliveryPolicy.allowsCloud, connectivity.isConnected else { return [] }
         updateStatus(state: .syncingReceipts, message: "Syncing receipts from CloudKit")
 
         var currentToken = try await cursorStore.loadToken(for: zoneID)
@@ -776,7 +789,8 @@ public actor ScarecrowOutbox {
 
     public func pendingPackages() -> [ScarecrowOutboxRecord] {
         records.values.filter {
-            ($0.state == .queued || $0.state == .failed) &&
+            ($0.state == .queued || $0.state == .failed ||
+                (deliveryPolicy == .nearbyOnly && $0.state == .published)) &&
                 !$0.isMarkedIncomplete &&
                 $0.failureDisposition != .contentInvalid
         }.sorted { $0.createdAt < $1.createdAt }
@@ -993,7 +1007,8 @@ public actor ScarecrowOutbox {
         activeSessionID: String? = nil
     ) {
         let pending = records.values.filter {
-            ($0.state == .queued || $0.state == .failed) &&
+            ($0.state == .queued || $0.state == .failed ||
+                (deliveryPolicy == .nearbyOnly && $0.state == .published)) &&
                 !$0.isMarkedIncomplete &&
                 $0.failureDisposition != .contentInvalid
         }.count

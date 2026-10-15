@@ -1,0 +1,43 @@
+{
+  "description": "Fictional tiny PCM identity fixture; event clock deliberately spans beyond eight PCM samples. No recorded speech.",
+  "directory": "session_fixture_paper_crane",
+  "audio_base64": "UklGRjQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YRAAAAAAAAoA9v8UAOz/CgD2/wAA",
+  "events_jsonl": "{\"id\":\"start\",\"kind\":\"lifecycle\",\"lifecycle_event\":\"recording_started\",\"timestamp\":\"2026-01-02T03:04:05Z\"}\n{\"id\":\"speech-1\",\"kind\":\"transcript_segment\",\"metadata\":{\"capture_offset_ms\":\"1200\",\"commit_sequence\":\"1\",\"range_end_ms\":\"2750\",\"range_start_ms\":\"1250\"},\"text\":\"Café 雪\",\"timestamp\":\"2026-01-02T03:04:05Z\"}\n{\"id\":\"note-1\",\"kind\":\"note\",\"metadata\":{\"annotation_source_id\":\"crane-note\",\"capture_offset_ms\":\"2900\"},\"text\":\"Bring the paper crane 🐦\",\"timestamp\":\"2026-01-02T03:04:05Z\"}\n{\"id\":\"speech-2\",\"kind\":\"transcript_segment\",\"metadata\":{\"capture_offset_ms\":\"2900\",\"commit_sequence\":\"2\",\"range_end_ms\":\"3500\",\"range_start_ms\":\"3000\"},\"text\":\"Au revoir.\",\"timestamp\":\"2026-01-02T03:04:05Z\"}\n{\"id\":\"future\",\"kind\":\"future_confetti\",\"text\":\"ignored by projections\",\"timestamp\":\"2026-01-02T03:04:05Z\"}\n{\"id\":\"stop\",\"kind\":\"lifecycle\",\"lifecycle_event\":\"recording_stopped\",\"timestamp\":\"2026-01-02T03:04:05Z\"}\n",
+  "manifest_json": "{\"channel_count\":1,\"chunk_bytes\":60,\"chunk_record_name\":\"chunk-fictional-paper-crane-f6c769ae1e1cf39e-0\",\"chunk_sha256\":\"5ba70758a2a0047c78c114a04418628a27290ed0991b63022bc4dacedb56d720\",\"created_at\":\"2026-01-02T03:04:05Z\",\"events_bytes\":915,\"events_record_name\":\"events-fictional-paper-crane-f6c769ae1e1cf39e\",\"events_sha256\":\"89d082a2538661bd428774fbafa6365390b115f75c165494305daae45779dc47\",\"pcm_encoding\":\"wav-lpcm-16000-mono-int16-le\",\"sample_rate\":16000,\"session_id\":\"fictional-paper-crane\",\"v\":2}",
+  "receipt_json": "{\"audio_byte_count\":60,\"audio_sha256\":\"5ba70758a2a0047c78c114a04418628a27290ed0991b63022bc4dacedb56d720\",\"event_counts\":{\"context\":0,\"lifecycle\":2,\"note\":1,\"speaker_hint\":0,\"task\":0,\"transcript_segment\":2},\"events_byte_count\":915,\"events_sha256\":\"89d082a2538661bd428774fbafa6365390b115f75c165494305daae45779dc47\",\"imported_at\":\"2026-01-02T03:04:05Z\",\"manifest_digest\":\"f6c769ae1e1cf39eebe4f7bf86e4728323997b5db30fdee198aebc808ea239c8\",\"session_id\":\"fictional-paper-crane\",\"status\":\"imported\",\"v\":1}",
+  "manifest_digest": "f6c769ae1e1cf39eebe4f7bf86e4728323997b5db30fdee198aebc808ea239c8",
+  "receipt_digest": "68ddd027177e46c84e0fe90326a7e11a5470c8adf0cc01da19e3b1277dac33d2",
+  "transcript_jsonl": "{\"schema_version\":1,\"session_dir\":\"session_fixture_paper_crane\",\"timestamp\":\"2026-01-02T03:04:05Z\",\"type\":\"session_start\"}\n{\"elapsed\":1,\"source\":\"mic\",\"text\":\"Café 雪\",\"timestamp\":\"2026-01-02T03:04:05Z\",\"type\":\"transcript\"}\n{\"annotation_id\":\"crane-note\",\"elapsed\":2,\"tag\":\"NOTE\",\"text\":\"Bring the paper crane 🐦\",\"timestamp\":\"2026-01-02T03:04:05Z\",\"type\":\"note\"}\n{\"elapsed\":3,\"source\":\"mic\",\"text\":\"Au revoir.\",\"timestamp\":\"2026-01-02T03:04:05Z\",\"type\":\"transcript\"}\n{\"timestamp\":\"2026-01-02T03:04:05Z\",\"type\":\"session_end\"}\n{\"elapsed\":3,\"timestamp\":\"1970-01-01T00:00:00Z\",\"type\":\"session_metrics\",\"word_count\":4}\n",
+  "expected": {
+    "known_event_count": 5,
+    "event_counts": {
+      "transcript_segment": 2,
+      "note": 1,
+      "context": 0,
+      "task": 0,
+      "speaker_hint": 0,
+      "lifecycle": 2
+    },
+    "texts": [
+      "Café 雪",
+      "Bring the paper crane 🐦",
+      "Au revoir."
+    ],
+    "elapsed": [
+      1,
+      2,
+      3
+    ],
+    "revision": 0,
+    "edited_revision": 1,
+    "edited_text": "Café 雪, corrected."
+  },
+  "legacy": {
+    "manifest_json": "{\"channel_count\":1,\"chunk_bytes\":60,\"chunk_record_name\":\"chunk-fictional-paper-crane-1f00c73828864927-0\",\"chunk_sha256\":\"5ba70758a2a0047c78c114a04418628a27290ed0991b63022bc4dacedb56d720\",\"created_at\":\"2026-01-02T03:04:05Z\",\"pcm_encoding\":\"wav-lpcm-16000-mono-int16-le\",\"sample_rate\":16000,\"session_id\":\"fictional-paper-crane\",\"v\":1}",
+    "manifest_digest": "1f00c73828864927a3374875ae7606b69f71190d101dd6918e36c8a8c450e700",
+    "receipt_json": "{\"audio_byte_count\":60,\"audio_sha256\":\"5ba70758a2a0047c78c114a04418628a27290ed0991b63022bc4dacedb56d720\",\"event_counts\":{\"context\":0,\"lifecycle\":0,\"note\":0,\"speaker_hint\":0,\"task\":0,\"transcript_segment\":0},\"imported_at\":\"2026-01-02T03:04:05Z\",\"manifest_digest\":\"1f00c73828864927a3374875ae7606b69f71190d101dd6918e36c8a8c450e700\",\"session_id\":\"fictional-paper-crane\",\"status\":\"imported\",\"v\":1}",
+    "events_jsonl": "",
+    "transcript_jsonl": "{\"elapsed\":0,\"timestamp\":\"1970-01-01T00:00:00Z\",\"type\":\"session_metrics\",\"word_count\":0}\n",
+    "event_jsonl": "{\"elapsed\":4,\"text\":\"Legacy café\",\"type\":\"transcript\"}\n"
+  }
+}

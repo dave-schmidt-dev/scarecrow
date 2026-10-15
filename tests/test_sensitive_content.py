@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -101,6 +102,54 @@ def test_manifest_rejects_private_origin_markers(tmp_path: Path) -> None:
         gate._load_manifest(manifest_path.read_bytes())
 
 
+def test_structured_fixture_requires_exact_registered_synthetic_bytes() -> None:
+    path = "tests/fixtures/example/session_contract.json"
+    content = b'{"transcript": "Fictional paper crane"}'
+    manifest = gate._load_manifest(json.dumps(_manifest(path, content)).encode())
+    assert gate._check_blob(path, content, manifest) is None
+    assert gate._check_blob(path, content + b" ", manifest)
+    assert gate._check_blob(path, content, {})
+    assert gate._check_blob("tests/fixtures/other_session.json", content, manifest)
+    manifest[path]["kind"] = "recorded"
+    assert gate._check_blob(path, content, manifest)
+
+
+@pytest.mark.parametrize("content", [b"not JSON", b'"scalar"', b"null", b"1"])
+def test_registered_structured_fixture_requires_object_or_array(content: bytes) -> None:
+    path = "tests/fixtures/session_contract.json"
+    manifest = gate._load_manifest(json.dumps(_manifest(path, content)).encode())
+    assert gate._check_blob(path, content, manifest)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["exports/session.json", "tests/fixtures/session.jsonl", "tests/session.json"],
+)
+def test_manifest_does_not_authorize_other_text_exports(path: str) -> None:
+    with pytest.raises(gate.GateError, match="unsupported fixture path"):
+        gate._load_manifest(json.dumps(_manifest(path, b"{}")).encode())
+
+
+@pytest.mark.parametrize("origin", [".logs/capture", "personal recording"])
+def test_structured_fixture_private_origin_is_denied(origin: str) -> None:
+    path = "tests/fixtures/session_contract.json"
+    document = _manifest(path, b"{}")
+    document["files"][path]["source"] = origin
+    with pytest.raises(gate.GateError, match="private origin marker"):
+        gate._load_manifest(json.dumps(document).encode())
+
+
+def test_approved_saved_recording_fixture_has_exact_synthetic_provenance() -> None:
+    path = "tests/fixtures/ios_mac_saved_recording.json"
+    content = (Path(__file__).resolve().parents[1] / path).read_bytes()
+    manifest = gate._load_manifest()
+    assert manifest[path]["source"] == (
+        "hand_authored_fictional_events_and_deterministic_pcm"
+    )
+    assert gate._check_blob(path, content, manifest) is None
+    assert gate._check_blob(path, content + b"\n", manifest)
+
+
 def _git(root: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
 
@@ -114,6 +163,67 @@ def _init_repo(root: Path, manifest: dict) -> None:
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     _git(root, "add", ".")
     _git(root, "commit", "-qm", "base")
+
+
+def test_staged_structured_fixture_uses_staged_manifest_and_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = "tests/fixtures/session_contract.json"
+    content = b'{"transcript": "Fictional paper crane"}'
+    manifest = _manifest(path, content)
+    base_manifest = {**manifest, "files": {}}
+    _init_repo(tmp_path, base_manifest)
+    fixture = tmp_path / path
+    fixture.parent.mkdir(parents=True)
+    fixture.write_bytes(content)
+    manifest_path = tmp_path / gate.PROVENANCE_PATH
+    manifest_path.write_text(json.dumps(manifest))
+    _git(tmp_path, "add", path, gate.PROVENANCE_PATH)
+    # Run the actual CLI with its repository-root discovery, not a mocked main.
+    script = tmp_path / "scripts/check_sensitive_content.py"
+    script.write_bytes(Path(gate.__file__).read_bytes())
+
+    def cli() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(script), "--staged-only"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    monkeypatch.setattr(gate, "REPO_ROOT", tmp_path)
+    assert gate.scan_staged() == []
+    assert cli().returncode == 0
+    fixture.write_bytes(content + b" ")
+    assert gate.scan_staged() == []
+    _git(tmp_path, "add", path)
+    assert any("hash does not match" in failure for failure in gate.scan_staged())
+    assert cli().returncode == 1
+    manifest["files"][path]["source"] = "personal recording"
+    manifest_path.write_text(json.dumps(manifest))
+    _git(tmp_path, "add", gate.PROVENANCE_PATH)
+    with pytest.raises(gate.GateError, match="private origin marker"):
+        gate.scan_staged()
+    rejected = cli()
+    assert rejected.returncode == 1
+    assert "private origin marker" in rejected.stderr
+
+
+@pytest.mark.parametrize("invalid", ["private_origin", "unknown_field", "bad_digest"])
+def test_provenance_metadata_blob_always_receives_strict_validation(
+    invalid: str,
+) -> None:
+    path = "tests/fixtures/session_contract.json"
+    document = _manifest(path, b"{}")
+    if invalid == "private_origin":
+        document["files"][path]["source"] = "personal recording"
+    elif invalid == "unknown_field":
+        document["unvalidated_metadata"] = {"transcript": "not allowed"}
+    else:
+        document["files"][path]["sha256"] = "invalid"
+    with pytest.raises(gate.GateError):
+        gate._check_blob(gate.PROVENANCE_PATH, json.dumps(document).encode(), {})
 
 
 def test_staged_scan_checks_staged_blob_bytes(

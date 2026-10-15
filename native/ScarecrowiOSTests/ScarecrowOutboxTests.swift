@@ -10,6 +10,8 @@ final class ScarecrowOutboxTests: XCTestCase {
     final class MockOutboxCloudTransport: ScarecrowCloudTransport, @unchecked Sendable {
         var records: [CKRecord.ID: CKRecord] = [:]
         var saved: [CKRecord] = []
+        var fetchCount = 0
+        var cloudCallCount = 0
         var createdZones: Set<CKRecordZone.ID> = []
         var changePages: [ScarecrowZoneChangesResult] = []
         var changePagePointer = 0
@@ -23,11 +25,13 @@ final class ScarecrowOutboxTests: XCTestCase {
         }
 
         func createCustomZoneIfNeeded(zoneID: CKRecordZone.ID) async throws {
+            cloudCallCount += 1
             if let customError { throw customError }
             createdZones.insert(zoneID)
         }
 
         func save(_ record: CKRecord) async throws -> CKRecord {
+            cloudCallCount += 1
             if let customError { throw customError }
             saved.append(record)
             records[record.recordID] = record
@@ -35,6 +39,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         }
 
         func save(records: [CKRecord], recordIDsToDelete: [CKRecord.ID]) async throws -> [CKRecord] {
+            cloudCallCount += 1
             if let customError { throw customError }
             for rec in records {
                 saved.append(rec)
@@ -47,6 +52,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         }
 
         func record(for recordID: CKRecord.ID) async throws -> CKRecord {
+            cloudCallCount += 1
             if let customError { throw customError }
             guard let record = records[recordID] else {
                 throw ScarecrowCloudError.recordNotFound(recordID.recordName)
@@ -58,6 +64,8 @@ final class ScarecrowOutboxTests: XCTestCase {
             zoneID: CKRecordZone.ID,
             since token: ScarecrowServerChangeToken?
         ) async throws -> ScarecrowZoneChangesResult {
+            fetchCount += 1
+            cloudCallCount += 1
             if let customError { throw customError }
             if shouldExpireTokenOnce && token != nil {
                 shouldExpireTokenOnce = false
@@ -305,6 +313,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             transport: transport,
             connectivity: connectivity,
             recordingLibrary: library,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false
         )
         try await outbox.start()
@@ -370,6 +379,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             outboxDirectory: outboxDirectory,
             transport: MockOutboxCloudTransport(),
             recordingLibrary: library,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await first.start()
         let journaled = try await first.journalPackage(
@@ -386,6 +396,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let relaunched = ScarecrowOutbox(
             outboxDirectory: outboxDirectory,
             transport: cloud,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await relaunched.start()
         let restoredPackage = await relaunched.package(for: sessionID)
@@ -426,6 +437,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             outboxDirectory: root.appendingPathComponent("outbox", isDirectory: true),
             transport: MockOutboxCloudTransport(),
             recordingLibrary: library,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await outbox.start()
 
@@ -452,6 +464,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             transport: MockOutboxCloudTransport(),
             nearbySender: MockNearbySender(),
             recordingLibrary: library,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await outbox.start()
         let sessionID = "00000000-0000-4000-8000-000000000099"
@@ -483,6 +496,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             outboxDirectory: root.appendingPathComponent("outbox"),
             transport: cloud,
             nearbySender: nearby,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await outbox.start()
         _ = try await outbox.journalPackage(
@@ -508,6 +522,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             outboxDirectory: root.appendingPathComponent("outbox"),
             transport: cloud,
             nearbySender: nearby,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await outbox.start()
         let sessionID = "00000000-0000-4000-8000-0000000000e1"
@@ -542,6 +557,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             outboxDirectory: outboxDirectory,
             transport: cloud,
             nearbySender: MockNearbySender(),
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await outbox.start()
         let sessionID = "00000000-0000-4000-8000-000000000013"
@@ -578,6 +594,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let relaunched = ScarecrowOutbox(
             outboxDirectory: outboxDirectory,
             transport: MockOutboxCloudTransport(),
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await relaunched.start()
         XCTAssertFalse(relaunched.hasRetainedBytes(for: sessionID))
@@ -600,6 +617,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             outboxDirectory: outboxDirectory,
             transport: MockOutboxCloudTransport(),
             connectivity: offline,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await first.start()
         let sessionID = "00000000-0000-4000-8000-000000000014"
@@ -615,6 +633,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             outboxDirectory: outboxDirectory,
             transport: cloud,
             connectivity: ScarecrowSimpleConnectivityProvider(isConnected: true),
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await relaunched.start()
         let persisted = await relaunched.package(for: sessionID)
@@ -634,6 +653,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let outbox = ScarecrowOutbox(
             outboxDirectory: root.appendingPathComponent("outbox"),
             transport: MockOutboxCloudTransport(),
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await outbox.start()
 
@@ -665,6 +685,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let outbox = ScarecrowOutbox(
             outboxDirectory: outboxDirectory,
             transport: MockOutboxCloudTransport(),
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         do {
             try await outbox.start()
@@ -683,6 +704,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             outboxDirectory: root.appendingPathComponent("outbox"),
             transport: cloud,
             nearbySender: nearby,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await outbox.start()
         _ = try await outbox.journalPackage(
@@ -744,6 +766,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             outboxDirectory: root.appendingPathComponent("outbox"),
             transport: cloud,
             nearbySender: nearby,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await outbox.start()
         let firstID = "00000000-0000-4000-8000-0000000000d1"
@@ -773,6 +796,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             outboxDirectory: root.appendingPathComponent("outbox"),
             transport: MockOutboxCloudTransport(),
             nearbySender: nearby,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await outbox.start()
         let sessionID = "00000000-0000-4000-8000-0000000000d3"
@@ -809,6 +833,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             outboxDirectory: root.appendingPathComponent("outbox"),
             transport: cloud,
             nearbySender: nearby,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await outbox.start()
         let sessionID = "00000000-0000-4000-8000-00000000000c"
@@ -837,6 +862,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let seed = ScarecrowOutbox(
             outboxDirectory: outboxDir,
             transport: MockOutboxCloudTransport(),
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await seed.start()
         for sessionID in sessionIDs {
@@ -857,6 +883,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             transport: transport,
             connectivity: connectivity,
             nearbySender: nearby,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false
         )
         try await outbox.start()
@@ -910,6 +937,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let first = ScarecrowOutbox(
             outboxDirectory: outboxDirectory,
             transport: transport,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await first.start()
         let firstCatalog = await first.allPackages()
@@ -921,6 +949,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let relaunched = ScarecrowOutbox(
             outboxDirectory: outboxDirectory,
             transport: transport,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await relaunched.start()
         let relaunchedCatalog = await relaunched.allPackages()
@@ -974,6 +1003,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             outboxDirectory: outboxDir,
             transport: transport,
             connectivity: connectivity,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: true
         )
         try await outbox.start()
@@ -1028,6 +1058,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let outbox = ScarecrowOutbox(
             outboxDirectory: outboxDir,
             transport: transport,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false
         )
         try await outbox.start()
@@ -1095,6 +1126,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let relaunched = ScarecrowOutbox(
             outboxDirectory: outboxDir,
             transport: transport,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await relaunched.start()
         let catalog = await relaunched.allPackages()
@@ -1116,6 +1148,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let outbox = ScarecrowOutbox(
             outboxDirectory: outboxDir,
             transport: transport,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false
         )
         try await outbox.start()
@@ -1152,6 +1185,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let outbox = ScarecrowOutbox(
             outboxDirectory: outboxDir,
             transport: transport,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false
         )
         try await outbox.start()
@@ -1192,6 +1226,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let outbox = ScarecrowOutbox(
             outboxDirectory: outboxDir,
             transport: transport,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false
         )
         try await outbox.start()
@@ -1241,6 +1276,7 @@ final class ScarecrowOutboxTests: XCTestCase {
         let outbox = ScarecrowOutbox(
             outboxDirectory: outboxDir,
             transport: transport,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false
         )
         try await outbox.start()
@@ -1296,6 +1332,7 @@ final class ScarecrowOutboxTests: XCTestCase {
             outboxDirectory: rootDir.appendingPathComponent("outbox", isDirectory: true),
             transport: transport,
             cursorStore: cursorStore,
+            deliveryPolicy: .legacyCloudFallback,
             autoPublish: false)
         try await outbox.start()
         _ = try await outbox.journalPackage(

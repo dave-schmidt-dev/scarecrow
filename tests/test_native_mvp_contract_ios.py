@@ -226,15 +226,18 @@ def test_ios_outbox_fences_retained_direct_progress_and_counts_attempts_safely()
 ):
     """The direct-to-CloudKit hand-off must reject stale direct callbacks."""
     outbox = IOS_OUTBOX.read_text()
+    delivery = (
+        ROOT / "native" / "ScarecrowiOS" / "ScarecrowNearbyDelivery.swift"
+    ).read_text()
     tests = (
         ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowOutboxTests.swift"
     ).read_text()
 
-    assert "private var acceptsDirectProgress = true" in outbox
-    assert "func observeAndForwardIfActive(" in outbox
-    assert "func beginFallback() -> Double" in outbox
-    assert "guard acceptsDirectProgress else { return }" in outbox
-    assert "acceptsDirectProgress = false" in outbox
+    assert "private var acceptsDirectProgress = true" in delivery
+    assert "func observeAndForwardIfActive(" in delivery
+    assert "func beginFallback() -> Double" in delivery
+    assert "guard acceptsDirectProgress else { return }" in delivery
+    assert "acceptsDirectProgress = false" in delivery
     assert "directProgress.observeAndForwardIfActive(" in outbox
     assert "let directFloor = directProgress.beginFallback()" in outbox
 

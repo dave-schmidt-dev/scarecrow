@@ -249,6 +249,7 @@ TEST_FILES=(
   tests/test_hooks_headless_contract.py
   tests/test_native_import.py
   tests/test_recording_document.py
+  tests/test_ios_mac_saved_recording.py
   tests/test_recording_voice_assignments.py
   tests/test_live_speaker_publication.py
   tests/test_speaker_assignment_consumers.py

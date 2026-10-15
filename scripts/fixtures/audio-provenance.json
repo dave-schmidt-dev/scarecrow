@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "status": "synthetic_only",
-  "purpose": "Hermetic audio-loader and VAD-plumbing fixtures; not production efficacy evidence.",
+  "purpose": "Hermetic synthetic media and structured contract fixtures; not production efficacy evidence.",
   "files": {
     "scripts/fixtures/aec-corpus/synthetic-silence-steady.wav": {
       "kind": "synthetic",
@@ -67,6 +67,14 @@
       "generator": "scripts/fixtures/aec-corpus-enrichment/generate_clips.py",
       "transform": "gain x0.10",
       "sha256": "5b3d7df08fcd56bf572b0bd9ff895b93b5dd624dbf0006a6d1baf7c935db74f6"
+    },
+    "tests/fixtures/ios_mac_saved_recording.json": {
+      "kind": "synthetic",
+      "label": "FICTIONAL_SAVED_RECORDING_CONTRACT",
+      "source": "hand_authored_fictional_events_and_deterministic_pcm",
+      "generator": "Hand-authored JSON and Python standard-library wave/struct serialization of eight fixed integer samples.",
+      "description": "Eight fictional PCM samples and invented paper-crane events, canonical manifests, projections and receipts; no captured audio or personal content.",
+      "sha256": "713d2f6ccf2f0ee811c8d98bc4a61b25aff3e49c9ce47a1d08cb3c0a1226684a"
     }
   }
 }
