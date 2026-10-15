@@ -87,6 +87,17 @@ _STARTUP_STAGES = frozenset(
     }
 )
 _STARTUP_ERROR_KINDS = frozenset({"exception", "returned_none", "timeout"})
+_POSTSTART_STAGES = frozenset(
+    {
+        "initial_identity",
+        "policy_apply",
+        "synthetic_relaunch",
+        "observe",
+        "identity_readback",
+        "measure",
+        "tone_check",
+    }
+)
 
 
 def qualify(backend, *, candidate, progress, live=False):
@@ -111,23 +122,41 @@ def qualify(backend, *, candidate, progress, live=False):
     }
     identity = None
     starting = True
+    stage, error_kind = "initial_identity", "exception"
+
+    def advance(value):
+        nonlocal stage
+        stage = value
+        progress(f"SC_QUALIFIER_STAGE {value}")
+
     try:
         backend.start()
         starting = False
+        advance("initial_identity")
         identity = backend.identity()
         if len(identity) != 3 or not all(identity):
             raise ValueError("owned tap identity unavailable")
         for mode in ("all", "include", "exclude", "relaunch"):
             progress(f"Measuring generated tones: {mode}")
+            advance("policy_apply")
             if mode == "relaunch":
                 backend.apply("include")
+                advance("synthetic_relaunch")
                 backend.restart_selected()
             else:
                 backend.apply(mode)
+            advance("observe")
             block, rate, dropped = backend.observe()
-            if dropped or backend.identity() != identity:
-                raise ValueError("drop/glitch or tap identity changed")
+            if dropped:
+                error_kind = "capture_drop"
+                raise ValueError("drop/glitch")
+            advance("identity_readback")
+            if backend.identity() != identity:
+                error_kind = "identity_changed"
+                raise ValueError("tap identity changed")
+            advance("measure")
             tones, contamination = measure(block, rate)
+            advance("tone_check")
             present = [value > 0.015 for value in tones]
             absent = [value < 0.002 for value in tones]
             expected = {
@@ -144,6 +173,7 @@ def qualify(backend, *, candidate, progress, live=False):
                 "contamination_absent": contamination < 0.005,
             }
             if not expected or contamination >= 0.005:
+                error_kind = "tone_mismatch" if not expected else "contamination"
                 raise ValueError("ignored setter, permission failure or contamination")
         result["synthetic_verified"] = True
         result["qualified"] = live and type(backend) is HostToneProbe
@@ -171,6 +201,11 @@ def qualify(backend, *, candidate, progress, live=False):
                 result["startup_failure"]["matched_owned_tone_count"] = (
                     count if type(count) is int and 0 <= count <= 2 else None
                 )
+        else:
+            result["qualification_failure"] = {
+                "stage": stage if stage in _POSTSTART_STAGES else "unknown",
+                "error_kind": error_kind,
+            }
     finally:
         try:
             clean = backend.close()

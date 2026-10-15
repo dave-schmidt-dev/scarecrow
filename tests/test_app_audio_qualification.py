@@ -520,3 +520,44 @@ def test_live_dispatch_reserves_single_receipt_and_cleans_exact_scratch(
     assert code == 1 and len(seen) == 1 and not seen[0].exists()
     assert not json.loads(output.read_text())["qualified"]
     assert not list(scratch.iterdir())
+
+
+@pytest.mark.parametrize(
+    "stage",
+    ["initial_identity", "policy_apply", "observe", "identity_readback", "measure"],
+)
+def test_poststart_exception_is_bounded_and_cleanup_preserved(monkeypatch, stage):
+    probe = FakeProbe()
+    calls = 0
+
+    def fail(*args):
+        raise RuntimeError("private exception /private/path process-id=123")
+
+    def identity():
+        nonlocal calls
+        calls += 1
+        if stage == "initial_identity" or calls == 2:
+            fail()
+        return (31, "uuid", 71)
+
+    if stage in {"initial_identity", "identity_readback"}:
+        probe.identity = identity
+    elif stage == "policy_apply":
+        probe.apply = fail
+    elif stage == "observe":
+        probe.observe = fail
+    else:
+        monkeypatch.setattr(module, "measure", fail)
+    progress = []
+    result = module.qualify(
+        probe, candidate="a" * 40, progress=progress.append, live=True
+    )
+    assert result["qualification_failure"] == {
+        "stage": stage,
+        "error_kind": "exception",
+    }
+    assert "startup_failure" not in result and result["checks"] == {}
+    assert not result["qualified"] and not result["synthetic_verified"]
+    assert result["state"] == "unavailable" and probe.closed
+    assert progress[-1] == f"SC_QUALIFIER_STAGE {stage}"
+    assert "private" not in json.dumps(result) + str(progress)

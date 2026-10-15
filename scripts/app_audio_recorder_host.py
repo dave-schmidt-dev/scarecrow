@@ -21,6 +21,18 @@ from pathlib import Path
 
 BUNDLE_ID = "com.zerodelta.scarecrow.qualifier.recorder"
 MAX_REPLY = 131072
+_STAGE_MARKERS = frozenset(
+    f"SC_QUALIFIER_STAGE {stage}".encode("ascii")
+    for stage in (
+        "initial_identity",
+        "policy_apply",
+        "synthetic_relaunch",
+        "observe",
+        "identity_readback",
+        "measure",
+        "tone_check",
+    )
+)
 HOST_SOURCE = r"""#import <Foundation/Foundation.h>
 #include <Python.h>
 #include <unistd.h>
@@ -115,7 +127,7 @@ def stop_owned(process):
 
 
 def run_owned(command, *, timeout, progress, env=None):
-    """Bound child IO/time and retain cleanup ownership through cancellation."""
+    """Bound child IO/time; relay only fixed stages, never raw child stderr."""
     progress("Starting bounded recorder-host operation")
     process = subprocess.Popen(
         command,
@@ -125,6 +137,7 @@ def run_owned(command, *, timeout, progress, env=None):
         env=env,
     )
     buffers = {"out": bytearray(), "err": bytearray()}
+    pending_stderr = bytearray()
     started = last_progress = time.monotonic()
     try:
         with selectors.DefaultSelector() as selector:
@@ -139,6 +152,13 @@ def run_owned(command, *, timeout, progress, env=None):
                         buffers[key.data].extend(chunk)
                         if sum(map(len, buffers.values())) > MAX_REPLY:
                             raise HostUnavailableError("output_limit")
+                        if key.data == "err":
+                            pending_stderr.extend(chunk)
+                            while b"\n" in pending_stderr:
+                                line, _, remainder = pending_stderr.partition(b"\n")
+                                pending_stderr[:] = remainder
+                                if bytes(line) in _STAGE_MARKERS:
+                                    progress(line.decode("ascii"))
                 now = time.monotonic()
                 if now - started >= timeout:
                     raise HostUnavailableError("timeout")

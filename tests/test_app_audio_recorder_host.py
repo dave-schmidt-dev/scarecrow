@@ -257,3 +257,54 @@ def test_runtime_paths_rejects_unmatched_existing_venv_config(
         )
     with pytest.raises(host.HostUnavailableError, match="runtime_unavailable"):
         host.runtime_paths()
+
+
+def test_stage_progress_relays_only_exact_fixed_markers(monkeypatch):
+    def pipe(payload):
+        reader, writer = os.pipe()
+        os.write(writer, payload)
+        os.close(writer)
+        return os.fdopen(reader, "rb")
+
+    reply = b'{"state":"unavailable","qualified":false}'
+    process = SimpleNamespace(
+        stdout=pipe(reply),
+        stderr=pipe(
+            b"private exception /private/path\nSC_QUALIFIER_STAGE observe\n"
+            b"SC_QUALIFIER_STAGE arbitrary-private\n"
+            b"SC_QUALIFIER_STAGE measure extra\nSC_QUALIFIER_STAGE measure\n"
+        ),
+        poll=lambda: 0,
+        wait=lambda timeout: 0,
+    )
+    monkeypatch.setattr(host.subprocess, "Popen", lambda *a, **kw: process)
+    progress = []
+    assert host.run_owned(["injected"], timeout=5, progress=progress.append) == reply
+    assert progress == [
+        "Starting bounded recorder-host operation",
+        "SC_QUALIFIER_STAGE observe",
+        "SC_QUALIFIER_STAGE measure",
+    ]
+    assert process.stdout.closed and process.stderr.closed
+
+
+def test_poststart_failure_propagates_from_embedded_child(tmp_path, monkeypatch):
+    monkeypatch.setattr(host, "build_host", lambda *a, **kw: tmp_path / "native")
+    monkeypatch.setattr(host, "runtime_paths", lambda: (tmp_path,) * 4)
+    result = {
+        "candidate_id": "a" * 40,
+        "state": "unavailable",
+        "qualified": False,
+        "synthetic_verified": False,
+        "checks": {},
+        "qualification_failure": {"stage": "policy_apply", "error_kind": "exception"},
+    }
+    actual = host.run_embedded(
+        tmp_path,
+        tmp_path,
+        lambda _: None,
+        mode="qualify",
+        candidate="a" * 40,
+        runner=lambda *a, **kw: json.dumps(result).encode(),
+    )
+    assert actual == result and not actual["qualified"]
