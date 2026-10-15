@@ -83,3 +83,23 @@ def _stable_device_topology():
     """
     with patch("scarecrow._coreaudio.list_device_ids", return_value=[0, 1, 2, 3]):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _isolated_capture_preferences(tmp_path, monkeypatch):
+    """Keep implicit capture stores off owner state; explicit paths stay intact."""
+    from functools import wraps
+
+    from scarecrow.capture_preferences import CapturePreferencesStore
+
+    original = CapturePreferencesStore.__init__
+
+    @wraps(original)
+    def isolated_init(store, path=None, *, self_bundle_ids=()):
+        original(
+            store,
+            tmp_path / "capture-preferences.json" if path is None else path,
+            self_bundle_ids=self_bundle_ids,
+        )
+
+    monkeypatch.setattr(CapturePreferencesStore, "__init__", isolated_init)

@@ -14,6 +14,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Documented raw-archive asset/source-map requirements for Batch B, failed-filter fencing, verified restoration to All, and the separate filtered-reference AEC and acoustic limitations.
 
 ### Fixed
+- Input switching retains the current capture factory, including recovery after a failed segment reopen; archive clock binding remains attached to the replacement.
 - iPhone capture retains durable pending saves and surfaces incomplete/retry state; nearby-only delivery recovers missing outbox entries and lost receipts without changing source bytes. Legacy CloudKit fallback now requires explicit policy.
 - Mac Recordings repairs only verified completed-import markers with protected ownership before refresh, so finished phone imports can open without another phone replay. Original source assets stay immutable while document corrections use revision/source anchors.
 - Archived edits retain one durable intent through autosave, reload, capacity refusal and retry; late replies cannot clear newer typing or another recording. Undo and explicit history acknowledgement remain separate from cancelling unsent text.

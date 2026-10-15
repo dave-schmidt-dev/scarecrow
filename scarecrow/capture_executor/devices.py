@@ -348,7 +348,7 @@ class DeviceControlMixin:
             old_aec.stop()
 
         def clocked_recorder_factory(**kwargs):
-            recorder = self._recorder_factory(**kwargs)
+            recorder = self._factories.recorder_factory(**kwargs)
             self._bind_mic_clock(recorder, session, cfg, segment=next_segment)
             return recorder
 
@@ -359,12 +359,13 @@ class DeviceControlMixin:
                 # A failed segment reopen leaves no raw archive recorder to hand
                 # to the normal switch worker. Constructing the replacement here
                 # keeps DEVICE_SWITCH as the recovery path for that live session.
-                new_recorder = clocked_recorder_factory(
+                new_recorder = self._recorder_factory(
                     output_path=session.audio_path_for_segment(next_segment),
                     sample_rate=cfg.RECORDING_SAMPLE_RATE,
                     device=device_id,
                     cfg=cfg,
                 )
+                self._bind_mic_clock(new_recorder, session, cfg, segment=next_segment)
             else:
                 result = self._factories.input_switcher(
                     new_mic_path=session.audio_path_for_segment(next_segment),

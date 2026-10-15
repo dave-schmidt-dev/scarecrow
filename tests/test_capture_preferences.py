@@ -449,3 +449,15 @@ def test_inventory_non_running_bundle_activity_is_never_invented():
     ]
     inventory.refresh()
     assert inventory.snapshot()["apps"][0]["output_active"] is False
+
+
+def test_implicit_store_is_private_but_persists_within_one_test(tmp_path):
+    from scarecrow.capture_preferences import CapturePreferencesStore
+
+    first = CapturePreferencesStore()
+    assert first.path == tmp_path / "capture-preferences.json"
+    assert first.snapshot().routing_mode == "all"
+    first.update({"routing_mode": "include"}, expected_revision=0)
+    assert CapturePreferencesStore().snapshot().routing_mode == "include"
+    explicit = CapturePreferencesStore(tmp_path / "explicit.json")
+    assert explicit.path != first.path and explicit.snapshot().routing_mode == "all"
