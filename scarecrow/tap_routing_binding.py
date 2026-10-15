@@ -22,8 +22,8 @@ def native_macos_version() -> tuple[int, int, int] | None:
     try:
         from Foundation import NSProcessInfo
 
-        version = NSProcessInfo.processInfo().operatingSystemVersion()
-        values = (version.majorVersion, version.minorVersion, version.patchVersion)
+        major, minor, patch = NSProcessInfo.processInfo().operatingSystemVersion()
+        values = (major, minor, patch)
         if any(type(value) is not int or value < 0 for value in values):
             return None
         return values

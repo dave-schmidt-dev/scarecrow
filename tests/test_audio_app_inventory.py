@@ -209,7 +209,10 @@ def test_unsupported_identity_is_diagnostic_without_disabling_valid_apps(identit
     assert row["reason"] == "unsupported audio process bundle identity"
 
 
-@pytest.mark.parametrize("version,expected", [((26, 0, 1), True), ((15, 7, 0), False)])
+@pytest.mark.parametrize(
+    "version,expected",
+    [((27, 0, 1), True), ((26, 0, 1), True), ((15, 7, 0), False)],
+)
 def test_native_os_version_is_lazy_and_uses_process_info_not_compatibility(
     monkeypatch, version, expected
 ):
@@ -221,13 +224,7 @@ def test_native_os_version_is_lazy_and_uses_process_info_not_compatibility(
 
     def process_info():
         calls.append(True)
-        return SimpleNamespace(
-            operatingSystemVersion=lambda: SimpleNamespace(
-                majorVersion=version[0],
-                minorVersion=version[1],
-                patchVersion=version[2],
-            )
-        )
+        return SimpleNamespace(operatingSystemVersion=lambda: version)
 
     monkeypatch.setitem(
         sys.modules,
@@ -295,3 +292,36 @@ def test_workspace_callback_suppresses_benign_refresh_request_failure():
     callbacks[0](None)
     close()
     callbacks[1](None)
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        (26, 0),
+        (26, 0, 1, 2),
+        (True, 0, 1),
+        (26, -1, 0),
+        (26, 0.0, 1),
+        ("26", 0, 1),
+        None,
+    ],
+)
+def test_native_os_version_rejects_invalid_tuple_components_and_arity(
+    monkeypatch, version
+):
+    import sys
+
+    from scarecrow.tap_routing_binding import native_macos_version
+
+    monkeypatch.setitem(
+        sys.modules,
+        "Foundation",
+        SimpleNamespace(
+            NSProcessInfo=SimpleNamespace(
+                processInfo=lambda: SimpleNamespace(
+                    operatingSystemVersion=lambda: version
+                )
+            )
+        ),
+    )
+    assert native_macos_version() is None
