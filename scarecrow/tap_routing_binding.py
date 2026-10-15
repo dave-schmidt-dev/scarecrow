@@ -62,6 +62,35 @@ class ExistingTapBinding:
         return cls(tap_id, tap_uuid, aggregate_id, handle)
 
 
+_DESCRIPTION_FIELDS = (
+    ("name", "setName_"),
+    ("UUID", "setUUID_"),
+    ("processes", "setProcesses_"),
+    ("bundleIDs", "setBundleIDs_"),
+    ("isMono", "setMono_"),
+    ("isExclusive", "setExclusive_"),
+    ("isMixdown", "setMixdown_"),
+    ("isPrivate", "setPrivate_"),
+    ("isProcessRestoreEnabled", "setProcessRestoreEnabled_"),
+    ("isMuted", "setMuteBehavior_"),
+    ("deviceUID", "setDeviceUID_"),
+    ("stream", "setStream_"),
+)
+
+
+def clone_tap_description(description):
+    """Create an owned description with all twelve SDK fields, without NSCopying."""
+    clone = type(description).alloc().initStereoGlobalTapButExcludeProcesses_([])
+    if clone is None or clone is description:
+        raise RoutingBindingUnavailableError("description clone aliases original")
+    for getter, setter in _DESCRIPTION_FIELDS:
+        value = getattr(description, getter)()
+        if getter in ("processes", "bundleIDs"):
+            value = list(value)
+        getattr(clone, setter)(value)
+    return clone
+
+
 class LazyCoreAudioTapAPI:
     """Property-only bridge; callers must explicitly enter a qualified host seam.
 
@@ -78,7 +107,7 @@ class LazyCoreAudioTapAPI:
         pointer = _coreaudio.get_tap_description_pointer(tap_id)
         try:
             # The HAL getter owns +1; the copied proxy survives its release.
-            return objc.objc_object(c_void_p=pointer).copy()
+            return clone_tap_description(objc.objc_object(c_void_p=pointer))
         finally:
             _coreaudio.cfrelease(pointer)
 
@@ -167,9 +196,8 @@ def _declared_native_api(api) -> bool:
 class CATapRoutingBinding:
     """Copy/edit/read back CATapDescription through injected property functions.
 
-    The description's UUID, private/mixdown/channel/device/stream properties
-    and unknown fields are preserved by its own copy operation. Only the four
-    routing properties are changed. This adapter is not a runtime capability.
+    An explicit owned clone preserves all twelve SDK fields before routing edits.
+    No NSCopying support is assumed. This adapter is not a runtime capability.
     """
 
     def __init__(self, api=None, *, fixture_only: bool = False) -> None:
@@ -197,6 +225,7 @@ class CATapRoutingBinding:
     def _preserved_fields(description):
         try:
             return (
+                description.name(),
                 description.isPrivate(),
                 description.isMono(),
                 description.isMixdown(),
@@ -300,7 +329,7 @@ class CATapRoutingBinding:
         if fields["tap_uuid"] != binding.tap_uuid:
             raise RoutingBindingUnavailableError("existing tap UUID mismatch")
         try:
-            changed = original.copy()
+            changed = clone_tap_description(original)
             if changed is original:
                 raise ValueError("description copy aliases original")
             if production:

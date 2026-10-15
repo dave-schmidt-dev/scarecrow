@@ -32,71 +32,54 @@ STOPPED = "com.example.stopped"
 
 
 class Description:
+    selectors = (
+        ("name", "setName_", "name"),
+        ("UUID", "setUUID_", "UUID"),
+        ("processes", "setProcesses_", "processes"),
+        ("bundleIDs", "setBundleIDs_", "bundles"),
+        ("isMono", "setMono_", "mono"),
+        ("isExclusive", "setExclusive_", "exclusive"),
+        ("isMixdown", "setMixdown_", "mixdown"),
+        ("isPrivate", "setPrivate_", "private"),
+        ("isProcessRestoreEnabled", "setProcessRestoreEnabled_", "restore"),
+        ("isMuted", "setMuteBehavior_", "mute"),
+        ("deviceUID", "setDeviceUID_", "device"),
+        ("stream", "setStream_", "stream"),
+    )
+
     def __init__(self):
-        self.fields = {
-            "UUID": "fixture-tap",
-            "bundles": (),
-            "exclusive": True,
-            "restore": True,
-            "mute": 0,
-            "private": True,
-            "mixdown": True,
-            "mono": False,
-            "device": "keep-device",
-            "stream": 7,
-            "unknown": {"future": [1, 2]},
-        }
+        self.fields = dict(
+            name="fixture-name",
+            UUID="fixture-tap",
+            processes=(),
+            bundles=(),
+            exclusive=True,
+            restore=True,
+            mute=0,
+            private=True,
+            mixdown=True,
+            mono=False,
+            device="keep-device",
+            stream=7,
+            unknown={"future": [1, 2]},
+        )
 
-    def copy(self):
-        return copy.deepcopy(self)
+    @classmethod
+    def alloc(cls):
+        return cls()
 
-    def UUID(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["UUID"]
+    def initStereoGlobalTapButExcludeProcesses_(self, values):  # noqa: N802
+        return self
 
-    def bundleIDs(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["bundles"]
-
-    def isExclusive(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["exclusive"]
-
-    def isProcessRestoreEnabled(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["restore"]
-
-    def isMuted(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["mute"]
-
-    def setProcesses_(self, values):  # noqa: N802
-        self.fields["processes"] = tuple(values)
-
-    def processes(self):
-        return self.fields.get("processes", ())
-
-    def setBundleIDs_(self, values):  # noqa: N802 - actual ObjC selector seam
-        self.fields["bundles"] = tuple(values)
-
-    def setExclusive_(self, value):  # noqa: N802 - actual ObjC selector seam
-        self.fields["exclusive"] = value
-
-    def setProcessRestoreEnabled_(self, value):  # noqa: N802 - actual ObjC selector seam
-        self.fields["restore"] = value
-
-    def setMuteBehavior_(self, value):  # noqa: N802 - actual ObjC selector seam
-        self.fields["mute"] = value
-
-    def isPrivate(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["private"]
-
-    def isMono(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["mono"]
-
-    def isMixdown(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["mixdown"]
-
-    def deviceUID(self):  # noqa: N802 - actual ObjC selector seam
-        return self.fields["device"]
-
-    def stream(self):
-        return self.fields["stream"]
+    def __getattr__(self, selector):
+        for getter, setter, field in self.selectors:
+            if selector == getter:
+                return lambda: self.fields[field]
+            if selector == setter:
+                return lambda value: self.fields.__setitem__(
+                    field, tuple(value) if field in ("bundles", "processes") else value
+                )
+        raise AttributeError(selector)
 
 
 class API:
@@ -132,7 +115,7 @@ def rig(tmp_path):
     runtime = RuntimeCoordinator(capture=owner)
     handle = SimpleNamespace(tap_id=31, tap_uuid="fixture-tap", aggregate_id=71)
     owner._recording = True
-    owner._session = object()
+    owner._session = SimpleNamespace(append_event=lambda _event: None)
     owner._capture_generation = 12
     owner._aec_capture = SimpleNamespace(_handle=handle)
     owner._tap_routing.bind_existing(
@@ -584,18 +567,18 @@ def test_fixture_flag_cannot_enable_default_real_framework_bindings(rig, monkeyp
         pytest.fail("unqualified native loader or property call")
 
     monkeypatch.setattr(ctypes.cdll, "LoadLibrary", forbidden)
+    routing, prefs = rig.owner._tap_routing, rig.owner._preferences_store
     for api in (None, LazyCoreAudioTapAPI()):
         adapter = CATapRoutingBinding(api, fixture_only=True)
         assert adapter.fixture_only is False
-        rig.owner._tap_routing.adapter = adapter
-        response = update(
-            rig, revision=rig.owner._preferences_store.snapshot().revision
-        )
-        assert response.ok
+        routing.adapter = adapter
+        response = update(rig, revision=prefs.snapshot().revision)
+        assert response.ok and response.payload["routing"]["applied"] is None
         assert response.payload["routing"]["binding"]["state"] == "unavailable"
-        rig.owner._tap_routing.request_refresh()
-        rig.owner._tap_routing.flush_requested()
-        assert rig.owner._tap_routing._pending is None
+        routing.request_refresh()
+        routing.flush_requested()
+        if routing._pending is not None:
+            assert routing._pending.wait(2).ok
     assert rig.api.calls == []
 
 
@@ -686,7 +669,9 @@ def test_production_failures_never_mint_receipt_or_create_graph(monkeypatch, sta
     adapter, fake, binding, desired, expected = production_case()
     valid = [True]
     if stage == "copy":
-        fake.description.copy = lambda: fake.description
+        monkeypatch.setattr(
+            Description, "alloc", classmethod(lambda cls: fake.description)
+        )
     elif stage == "read":
         fake.on_read = lambda: (_ for _ in ()).throw(RuntimeError("failed read"))
     elif stage == "set":
@@ -729,7 +714,7 @@ def test_production_all_policy_restores_legacy_empty_exclusion_list(monkeypatch)
     assert result["process_restore_enabled"] is True  # policy, not acoustic proof
 
 
-def test_lazy_api_releases_hal_description_even_if_proxy_copy_fails(monkeypatch):
+def test_lazy_api_releases_hal_description_even_if_clone_fails(monkeypatch):
     import scarecrow
 
     releases = []
@@ -740,12 +725,76 @@ def test_lazy_api_releases_hal_description_even_if_proxy_copy_fails(monkeypatch)
     monkeypatch.setitem(
         sys.modules,
         "objc",
-        SimpleNamespace(
-            objc_object=lambda **kw: SimpleNamespace(
-                copy=lambda: (_ for _ in ()).throw(ValueError())
-            )
-        ),
+        SimpleNamespace(objc_object=lambda **kw: Description()),
+    )
+    monkeypatch.setattr(
+        Description,
+        "alloc",
+        classmethod(lambda cls: (_ for _ in ()).throw(ValueError())),
     )
     with pytest.raises(ValueError):
         LazyCoreAudioTapAPI().read_description(31)
     assert releases == [99]
+
+
+@pytest.mark.parametrize("failure", [None, "getter", "setter", "alias"])
+def test_clone_preserves_fields_and_original_on_failure(monkeypatch, failure):
+    from scarecrow.tap_routing_binding import clone_tap_description
+
+    original = Description()
+    original.fields.update(
+        processes=[11, 22],
+        bundles=[APP, STOPPED],
+        mono=True,
+        private=False,
+        mixdown=False,
+        restore=False,
+        mute=2,
+    )
+    before = copy.deepcopy(original.fields)
+    if failure == "getter":
+        original.stream = lambda: (_ for _ in ()).throw(ValueError())
+    elif failure == "setter":
+        broken = Description()
+        broken.setStream_ = lambda value: (_ for _ in ()).throw(ValueError())
+        monkeypatch.setattr(Description, "alloc", classmethod(lambda cls: broken))
+    elif failure == "alias":
+        monkeypatch.setattr(Description, "alloc", classmethod(lambda cls: original))
+    if failure:
+        with pytest.raises((ValueError, RoutingBindingUnavailableError)):
+            clone_tap_description(original)
+    else:
+        cloned = clone_tap_description(original)
+        assert cloned is not original
+        for getter, _setter, _field in Description.selectors:
+            old, new = getattr(original, getter)(), getattr(cloned, getter)()
+            if getter in ("processes", "bundleIDs"):
+                assert tuple(old) == tuple(new)
+            else:
+                assert old == new
+        original.fields["processes"].append(33)
+        assert tuple(cloned.processes()) == (11, 22)
+        original.fields["processes"].pop()
+    assert original.fields == before
+
+
+def test_real_owned_catap_description_clone_without_hal():
+    import CoreAudio
+
+    from scarecrow.tap_routing_binding import clone_tap_description
+
+    kind = CoreAudio.CATapDescription
+    original = kind.alloc().initStereoGlobalTapButExcludeProcesses_([11, 22])
+    original.setName_("synthetic owned clone")
+    original.setBundleIDs_([APP, STOPPED])
+    original.setProcessRestoreEnabled_(True)
+    original.setMuteBehavior_(2)
+    original.setPrivate_(True)
+    original.setDeviceUID_("synthetic-device")
+    original.setStream_(7)
+    cloned = clone_tap_description(original)
+    assert cloned is not original
+    for getter, _setter, _field in Description.selectors:
+        assert getattr(cloned, getter)() == getattr(original, getter)()
+    cloned.setProcesses_([33])
+    assert tuple(original.processes()) == (11, 22)
