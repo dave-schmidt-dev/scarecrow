@@ -18,13 +18,11 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from scarecrow.live_speaker_detection import LiveSpeakerDetector
 from scarecrow.live_speaker_labels import append_op
 from scarecrow.live_summary import (
-    PASS_A_SYSTEM,
-    PASS_A_SYSTEM_UNATTRIBUTED,
-    PASS_B_SYSTEM,
     REFRESH_INTERVAL_SECONDS,
     SUSPEND_ABANDON_SECONDS,
     WORD_TRIGGER,
@@ -34,232 +32,32 @@ from scarecrow.live_summary import (
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.runtime_protocol import CommandName, EventName, RuntimeCommand
 from scarecrow.transcriber import Transcriber
-
-RATE = 16000
-
-
-def tone(seconds: float, amp: float = 0.3) -> np.ndarray:
-    t = np.arange(int(seconds * RATE)) / RATE
-    return (amp * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
-
-
-def words(count: int) -> str:
-    return " ".join(f"w{i}" for i in range(count))
-
-
-def sections(overview: str) -> dict[str, object]:
-    return {
-        "overview": overview,
-        "key_points": [],
-        "decisions": [],
-        "action_items": [],
-        "open_questions": [],
-    }
-
-
-def batch(overview_add: str) -> dict[str, object]:
-    """An append-contract pass A answer carrying only an overview sentence."""
-    return {
-        "overview_add": overview_add,
-        "key_points": [],
-        "decisions": [],
-        "action_items": [],
-        "open_questions": [],
-    }
-
-
-def transcript_event(text: str, source: str = "mic") -> dict[str, object]:
-    return {
-        "type": "transcript",
-        "text": text,
-        "source": source,
-        "elapsed": 0.0,
-        "timestamp": "2026-10-09T00:00:00",
-    }
-
-
-def note_event(
-    text: str, annotation_id: str = "ann1", tag: str = "TASK"
-) -> dict[str, object]:
-    return {
-        "type": "note",
-        "tag": tag,
-        "text": text,
-        "annotation_id": annotation_id,
-        "source": "native",
-        "timestamp": "2026-10-09T00:00:00",
-    }
-
-
-def delete_event(annotation_id: str = "ann1") -> dict[str, object]:
-    return {
-        "type": "annotation_delete",
-        "annotation_id": annotation_id,
-        "operation_id": f"op-{annotation_id}",
-        "text": "",
-        "source": "native",
-        "timestamp": "2026-10-09T00:00:01",
-    }
-
-
-def make_session(tmp_path: Path) -> Path:
-    directory = tmp_path / "session"
-    directory.mkdir()
-    (directory / "transcript.jsonl").touch()
-    return directory
-
-
-def append_event(directory: Path, event: dict[str, object]) -> None:
-    with open(directory / "transcript.jsonl", "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(event, ensure_ascii=False) + "\n")
-
-
-def wait_for(predicate, timeout: float = 6.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        assert time.monotonic() < deadline, "timed out"
-        time.sleep(0.005)
-
-
-class Signals:
-    """Recording signal_fn: never touches a real process."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[int, int]] = []
-        self._lock = threading.Lock()
-
-    def __call__(self, pid: int, sig: int) -> None:
-        with self._lock:
-            self.calls.append((pid, sig))
-
-    def count(self, call: tuple[int, int]) -> int:
-        with self._lock:
-            return self.calls.count(call)
-
-
-class FakeChild:
-    """Scripted generation child; records prompts and peak concurrency."""
-
-    def __init__(self, responses=None, gate: threading.Event | None = None) -> None:
-        self.pid = 43210
-        self.responses = list(responses or [])
-        self.gate = gate
-        self.prompts: list[tuple[str, str]] = []
-        self.closed = False
-        self.active = 0
-        self.max_active = 0
-        self._lock = threading.Lock()
-
-    def generate(
-        self, system_prompt: str, user_content: str, *, timeout: float | None = None
-    ) -> str:
-        with self._lock:
-            self.active += 1
-            self.max_active = max(self.max_active, self.active)
-        try:
-            self.prompts.append((system_prompt, user_content))
-            if self.gate is not None:
-                assert self.gate.wait(5), "generation gate never released"
-            if self.closed:
-                raise EOFError("child killed")
-            response = (
-                self.responses.pop(0)
-                if self.responses
-                else json.dumps(batch("running"))
-            )
-            if isinstance(response, BaseException):
-                raise response
-            return response
-        finally:
-            with self._lock:
-                self.active -= 1
-
-    def close(self) -> None:
-        self.closed = True
-        if self.gate is not None:
-            self.gate.set()
-
-
-class FakeDetector:
-    def __init__(self) -> None:
-        self.is_busy = False
-
-    def busy(self) -> bool:
-        return self.is_busy
-
-
-class FakeTranscriber:
-    def __init__(self) -> None:
-        self.pending = 0
-
-    def pending_batches(self) -> int:
-        return self.pending
-
-
-class GatedEmbedder:
-    """Embedding backend that blocks until the test releases it."""
-
-    def __init__(self, gate: threading.Event) -> None:
-        self.gate = gate
-
-    def embed(self, pcm, sample_rate):
-        assert self.gate.wait(5), "embedding gate never released"
-        return np.ones(256)
-
-    def close(self) -> None:
-        pass
-
-
-def scheduler_for(
-    child: FakeChild,
-    signals: Signals | None = None,
-    detector=None,
-    transcriber=None,
-    **kwargs,
-) -> tuple[LiveSummaryScheduler, Signals]:
-    signals = signals or Signals()
-    kwargs.setdefault("poll_interval", 0.01)
-    kwargs.setdefault("refresh_interval", 5.0)
-    scheduler = LiveSummaryScheduler(
-        gguf_path=Path("model.gguf"),
-        detector=detector if detector is not None else FakeDetector(),
-        transcriber=transcriber if transcriber is not None else FakeTranscriber(),
-        spawn_fn=lambda _path: child,
-        signal_fn=signals,
-        **kwargs,
-    )
-    return scheduler, signals
-
-
-def start(scheduler: LiveSummaryScheduler, directory: Path, events: list):
-    def content_event(payload):
-        # Existing content assertions ignore transition-only activity snapshots.
-        if payload["revision"] > (events[-1]["revision"] if events else 0):
-            events.append(payload)
-
-    scheduler.begin(directory, content_event)
-
-
-def sidecar(directory: Path) -> dict:
-    return json.loads((directory / "live_summary.json").read_text(encoding="utf-8"))
-
-
-def pass_a_prompts(child: FakeChild) -> list[str]:
-    return [
-        text
-        for system, text in child.prompts
-        if system in (PASS_A_SYSTEM, PASS_A_SYSTEM_UNATTRIBUTED)
-    ]
-
-
-def rewrite_prompts(child: FakeChild) -> list[str]:
-    return [
-        text for system, text in child.prompts if "Return the full JSON summary" in text
-    ]
-
-
-def pass_b_prompts(child: FakeChild) -> list[str]:
-    return [text for system, text in child.prompts if system == PASS_B_SYSTEM]
+from tests._live_summary_scheduler_rig import (
+    RATE,
+    FakeChild,
+    FakeDetector,
+    FakeTranscriber,
+    GatedEmbedder,
+    Signals,
+    append_event,
+    batch,
+    delete_event,
+    make_session,
+    manual_scheduler,
+    note_event,
+    paired_policy_receipt,
+    pass_a_prompts,
+    pass_b_prompts,
+    rewrite_prompts,
+    scheduler_for,
+    sections,
+    sidecar,
+    start,
+    tone,
+    transcript_event,
+    wait_for,
+    words,
+)
 
 
 def parse_sections_contract() -> None:
@@ -777,3 +575,171 @@ def test_end_kills_child_and_never_writes_summary_md(tmp_path: Path) -> None:
     published = len(events)
     scheduler.end()
     assert len(events) == published
+
+
+@pytest.mark.parametrize("busy_source", ["stt", "detector"])
+def test_scheduling_seam_keeps_pending_work_singleflight_and_stop_fence(
+    tmp_path, monkeypatch, busy_source
+):
+    rig = manual_scheduler(tmp_path, monkeypatch)
+    scheduler = rig.scheduler
+    append_event(rig.directory, transcript_event(words(100)))
+    append_event(rig.directory, note_event("first task"))
+    scheduler._read_transcript()
+    if busy_source == "stt":
+        rig.transcriber.pending = 1
+    else:
+        rig.detector.is_busy = True
+    scheduler._maybe_start_refresh()
+    assert not rig.workers and scheduler._annotation_dirty
+    assert len(scheduler._pending_lines) == 1
+    rig.transcriber.pending, rig.detector.is_busy = 0, False
+    scheduler._maybe_start_refresh()
+    assert len(rig.workers) == 1 and scheduler._in_flight
+    append_event(rig.directory, transcript_event(words(100)))
+    append_event(rig.directory, note_event("second task", "ann2"))
+    scheduler._read_transcript()
+    pending = list(scheduler._pending_lines)
+    notes = list(scheduler._annotation_events)
+    scheduler._maybe_start_refresh()
+    assert len(rig.workers) == 1
+    scheduler.end()
+    rig.workers[0].run()  # late worker from the stopped generation
+    assert scheduler._pending_lines == pending and scheduler._annotation_events == notes
+    assert scheduler.revision == 0 and not rig.child.prompts
+    assert not (rig.directory / "live_summary.json").exists()
+
+
+def test_scheduling_seam_suspension_resume_and_expiry_preserve_content(
+    tmp_path, monkeypatch
+):
+    rig = manual_scheduler(tmp_path, monkeypatch)
+    scheduler = rig.scheduler
+    append_event(rig.directory, transcript_event(words(100)))
+    append_event(rig.directory, note_event("pending task"))
+    scheduler._read_transcript()
+    pending, notes = list(scheduler._pending_lines), list(scheduler._annotation_events)
+    scheduler._child, scheduler._in_flight = rig.child, True
+    generation = scheduler._generation
+    rig.transcriber.pending = 1
+    scheduler._poll_admission()
+    assert (
+        scheduler._child_stopped
+        and rig.signals.count((rig.child.pid, signal.SIGSTOP)) == 1
+    )
+    rig.clock.advance(10)
+    rig.transcriber.pending = 0
+    scheduler._poll_admission()
+    assert not scheduler._child_stopped and scheduler._suspended_total == 10
+    rig.transcriber.pending = 1
+    scheduler._poll_admission()
+    rig.clock.advance(SUSPEND_ABANDON_SECONDS + 1)
+    scheduler._poll_admission()
+    assert scheduler.abandoned == 1 and rig.child.closed
+    scheduler._execute_refresh(generation)
+    assert scheduler._pending_lines == pending and scheduler._annotation_events == notes
+    assert (
+        scheduler.revision == 0 and not (rig.directory / "live_summary.json").exists()
+    )
+    scheduler.end()
+
+
+@pytest.mark.parametrize("damage", ["missing", "unfinished", "identity", "unavailable"])
+def test_policy_selection_requires_finished_measured_baseline(damage):
+    from benchmarks.gpu_efficiency import select_schedule_policy
+
+    baseline = paired_policy_receipt(100)
+    if damage == "missing":
+        baseline = None
+    elif damage == "unfinished":
+        baseline["trials"][0]["execution_status"] = "INCOMPLETE"
+    elif damage == "identity":
+        baseline["trials"][0].pop("runtime_identity_hash")
+    else:
+        baseline["trials"][0]["device_samples"] = []
+    candidate = {
+        "policy": dict(duty_factor=3, refresh_interval_seconds=30, word_trigger=75),
+        "receipt": paired_policy_receipt(),
+    }
+    result = select_schedule_policy(baseline, [candidate])
+    assert result["selected_policy"] == "BASELINE" and not result["applied"]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "work",
+        "coverage",
+        "model",
+        "config",
+        "loss",
+        "stt",
+        "age",
+        "unavailable",
+        "unfinished",
+        "one_pair",
+        "five_percent",
+        "runtime",
+        "multiple_settings",
+        "unknown_policy",
+    ],
+)
+def test_policy_selection_rejects_incomparable_or_no_gain_receipts(damage):
+    from benchmarks.gpu_efficiency import select_schedule_policy
+
+    receipt = paired_policy_receipt()
+    policy = dict(duty_factor=3, refresh_interval_seconds=30, word_trigger=75)
+    trial = receipt["trials"][1]
+    field = {
+        "work": "completed_work",
+        "coverage": "summary_coverage_hash",
+        "model": "model_hash",
+        "config": "config_hash",
+    }.get(damage)
+    if field:
+        trial[field] = 9 if damage == "work" else "f" * 64
+    elif damage == "loss":
+        trial["lost_work"] = 1
+    elif damage in {"stt", "age"}:
+        trial[
+            "stt_lag_p95_seconds" if damage == "stt" else "summary_age_p95_seconds"
+        ] *= 1.051
+    elif damage == "unavailable":
+        trial["device_samples"] = []
+    elif damage == "unfinished":
+        trial["execution_status"] = "INCOMPLETE"
+    elif damage in {"one_pair", "five_percent"}:
+        for sample in trial["device_samples"]:
+            sample["power_mw"] = 100 if damage == "one_pair" else 95
+    elif damage == "runtime":
+        trial["runtime_identity_hash"] = "f" * 64
+    elif damage == "multiple_settings":
+        policy["word_trigger"] = 100
+    else:
+        policy["model"] = "rejected"
+    result = select_schedule_policy(
+        paired_policy_receipt(100), [{"policy": policy, "receipt": receipt}]
+    )
+    assert result["selected_policy"] == "BASELINE" and not result["applied"]
+
+
+@pytest.mark.parametrize(
+    "reverse,tie", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_policy_selection_is_lowest_cost_deterministic_and_never_applies(reverse, tie):
+    from benchmarks.gpu_efficiency import select_schedule_policy
+    from scarecrow.live_summary import DUTY_FACTOR
+
+    baseline = paired_policy_receipt(100)
+    duty = dict(duty_factor=3, refresh_interval_seconds=30, word_trigger=75)
+    cadence = dict(duty_factor=2, refresh_interval_seconds=45, word_trigger=75)
+    candidates = [
+        {"policy": duty, "receipt": paired_policy_receipt(80 if tie else 85)},
+        {"policy": cadence, "receipt": paired_policy_receipt(80)},
+    ]
+    if reverse:
+        candidates.reverse()
+    result = select_schedule_policy(baseline, candidates)
+    assert result["selected_policy"] == "CANDIDATE" and result["policy"] == cadence
+    assert result["eligible_candidate_count"] == 2 and not result["applied"]
+    assert (DUTY_FACTOR, REFRESH_INTERVAL_SECONDS, WORD_TRIGGER) == (2.0, 30.0, 75)

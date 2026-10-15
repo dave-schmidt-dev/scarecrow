@@ -26,6 +26,31 @@ from benchmarks._pipeline_qualification.runtime_adapter import (
     FakeExecutor,
     local_preflight,
 )
+from tests._gpu_cadence_cases import (
+    test_gpu_cli_accepts_bounded_finished_content_free_receipt,
+    test_gpu_dry_run_no_inference_network_device_or_recording,
+    test_gpu_equal_work_alternating_pairs_and_systemwide_units,
+    test_gpu_no_gain_or_unavailable_retains_defaults,
+    test_gpu_parser_fake_plist_process_scope_and_content_allowlist,
+    test_gpu_receipt_schema_scope_and_pair_count_fail_closed,
+    test_gpu_rejects_drift_partial_work_and_unwarmed_runs,
+    test_replay_publication_receipts,
+    test_retained_replay_missing_or_drifting_boundaries_fail_closed,
+    test_retained_replay_observes_same_pid_warmup_and_pre_teardown_resources,
+)
+
+__all__ = [
+    "test_gpu_cli_accepts_bounded_finished_content_free_receipt",
+    "test_gpu_dry_run_no_inference_network_device_or_recording",
+    "test_gpu_equal_work_alternating_pairs_and_systemwide_units",
+    "test_gpu_no_gain_or_unavailable_retains_defaults",
+    "test_gpu_parser_fake_plist_process_scope_and_content_allowlist",
+    "test_gpu_receipt_schema_scope_and_pair_count_fail_closed",
+    "test_gpu_rejects_drift_partial_work_and_unwarmed_runs",
+    "test_replay_publication_receipts",
+    "test_retained_replay_missing_or_drifting_boundaries_fail_closed",
+    "test_retained_replay_observes_same_pid_warmup_and_pre_teardown_resources",
+]
 
 ROOT = Path(__file__).resolve().parents[1]
 

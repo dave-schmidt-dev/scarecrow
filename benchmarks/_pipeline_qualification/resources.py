@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import signal
+import threading
 import time
 from collections.abc import Callable
+from itertools import pairwise
 
 from .manifest import number, require
 
@@ -22,10 +25,12 @@ class ResourceSampler:
         interval_seconds: float = 1.0,
         rss_probe: Callable[[int], int | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        cpu_probe: Callable[[int], float | None] | None = None,
     ) -> None:
         require(number(interval_seconds) and interval_seconds > 0, "resource interval")
         self.interval = interval_seconds
         self.probe = rss_probe or self._rss
+        self.cpu_probe = cpu_probe or self._cpu
         self.clock = clock
         self.last: float | None = None
         self.observations: list[dict] = []
@@ -38,6 +43,18 @@ class ResourceSampler:
             return None
         try:
             return psutil.Process(pid).memory_info().rss
+        except (psutil.Error, OSError):
+            return None
+
+    @staticmethod
+    def _cpu(pid: int) -> float | None:
+        try:
+            import psutil
+        except ImportError:
+            return None
+        try:
+            times = psutil.Process(pid).cpu_times()
+            return times.user + times.system
         except (psutil.Error, OSError):
             return None
 
@@ -69,8 +86,12 @@ class ResourceSampler:
     def _process(self, pid: int) -> dict:
         value = self.probe(pid)
         require(value is None or (type(value) is int and value >= 0), "RSS bytes")
+        cpu = self.cpu_probe(pid)
+        require(cpu is None or (number(cpu) and cpu >= 0), "CPU seconds")
         return {
             "pid": pid,
+            "scope": "owned_pid",
+            "cpu": {"value": cpu, "unit": "seconds", "available": cpu is not None},
             "rss": {"value": value, "unit": "bytes", "available": value is not None},
             "device_memory": {
                 "value": None,
@@ -84,4 +105,426 @@ class ResourceSampler:
                 "available": False,
                 "reason": "no supported device counter/runtime receipt",
             },
+        }
+
+
+def parse_device_plist(payload: bytes, elapsed_seconds: float) -> dict:
+    """Parse one supplied powermetrics plist; never collect or infer PID GPU cost.
+
+    Apple's GPU power field is mW; active residency is percent. Missing counters
+    remain None. Callers supply post-warmup elapsed time, not wall-clock time.
+    """
+    import plistlib
+
+    require(len(payload) <= 1024 * 1024, "device plist byte limit")
+    require(number(elapsed_seconds) and elapsed_seconds >= 0, "device elapsed")
+    data = plistlib.loads(payload)
+    gpu = data.get("gpu", {})
+    require(isinstance(gpu, dict), "GPU plist fields")
+    power, occupancy = gpu.get("gpu_power"), gpu.get("gpu_active_residency")
+    for value in (power, occupancy):
+        require(value is None or (number(value) and value >= 0), "device counter")
+    require(occupancy is None or occupancy <= 100, "residency percent")
+    return {
+        "elapsed_seconds": elapsed_seconds,
+        "scope": "system_wide_device",
+        "power_mw": power,
+        "occupancy_percent": occupancy,
+    }
+
+
+def device_cost(samples: list[dict], metric: str, duration: float, work: int) -> dict:
+    """Integrate full post-warmup device coverage; unavailable never becomes zero."""
+    from benchmarks.live_summary_cadence import pct
+
+    require(isinstance(samples, list) and len(samples) <= 10000, "device samples")
+    require(
+        metric in {"energy_joules_per_work", "occupancy_percent_seconds_per_work"},
+        "metric",
+    )
+    field = "power_mw" if metric == "energy_joules_per_work" else "occupancy_percent"
+    previous = -1
+    for row in samples:
+        require(
+            isinstance(row, dict)
+            and set(row)
+            == {"elapsed_seconds", "scope", "power_mw", "occupancy_percent"},
+            "device fields",
+        )
+        require(row["scope"] == "system_wide_device", "device scope")
+        elapsed = row["elapsed_seconds"]
+        require(number(elapsed) and previous < elapsed <= duration, "device interval")
+        previous = elapsed
+        for key in ("power_mw", "occupancy_percent"):
+            value = row[key]
+            require(
+                value is None or (number(value) and value >= 0), "unavailable counter"
+            )
+        require(
+            row["occupancy_percent"] is None or row["occupancy_percent"] <= 100,
+            "occupancy",
+        )
+    values = [row[field] for row in samples]
+    available = (
+        len(samples) >= 2
+        and samples[0]["elapsed_seconds"] == 0
+        and samples[-1]["elapsed_seconds"] == duration
+        and all(v is not None for v in values)
+    )
+    integral = None
+    if available:
+        integral = sum(
+            (a[field] + b[field]) / 2 * (b["elapsed_seconds"] - a["elapsed_seconds"])
+            for a, b in pairwise(samples)
+        )
+        integral /= work * (1000 if field == "power_mw" else 1)
+    return {
+        "value": integral,
+        "unit": metric,
+        "available": available,
+        "scope": "system_wide_device",
+        "median": pct(values, 50) if available else None,
+        "p95": pct(values, 95) if available else None,
+        "sample_unit": "mW" if field == "power_mw" else "percent",
+        "reason": None
+        if available
+        else "missing post-warmup device coverage/permission",
+    }
+
+
+def _bench_child_main(conn, gguf_path: str) -> None:  # pragma: no cover - spawn
+    """Copy of the production child that streams and calibrates (see module doc)."""
+    from scarecrow import live_summary_child as lsc
+
+    os.nice(19)
+    import warnings
+
+    warnings.filterwarnings("ignore")
+    try:
+        from llama_cpp import Llama
+
+        model = Llama(
+            model_path=gguf_path, n_ctx=lsc.CHILD_CONTEXT, n_gpu_layers=-1,
+            n_threads=lsc.CHILD_THREADS, n_batch=lsc.CHILD_BATCH,
+            n_ubatch=lsc.CHILD_UBATCH, flash_attn=True, verbose=False,
+        )  # fmt: skip
+        tokens = model.tokenize(b"calibration text for a meeting " * 40)[:64]
+        ubatch, step = [], []
+        for _ in range(3):  # min of 3 discards runs that were SIGSTOPped
+            model.reset()
+            started = time.perf_counter()
+            model.eval(tokens)
+            ubatch.append(time.perf_counter() - started)
+            started = time.perf_counter()
+            model.eval(tokens[:1])
+            step.append(time.perf_counter() - started)
+        model.reset()
+    except Exception as exc:
+        conn.send(("error", f"{type(exc).__name__}: {exc}"))
+        return
+    conn.send(("ready", min(ubatch) * 1000, min(step) * 1000))
+    while True:
+        try:
+            message = conn.recv()
+        except (EOFError, OSError):
+            return
+        if not message or message[0] != "generate":
+            return
+        try:
+            stream = model.create_chat_completion(
+                messages=[
+                    {"role": "system", "content": message[1]},
+                    {"role": "user", "content": message[2]},
+                ],
+                max_tokens=lsc.CHILD_MAX_TOKENS, temperature=0.0, stream=True,
+            )  # fmt: skip
+            parts, first = [], True
+            for chunk in stream:
+                if first:
+                    conn.send(("phase", "generate"))
+                    first = False
+                parts.append(chunk["choices"][0]["delta"].get("content") or "")
+            conn.send(("ok", "".join(parts)))
+        except Exception as exc:
+            conn.send(("error", f"{type(exc).__name__}: {exc}"))
+
+
+class Tracker:
+    """Logical child phase (idle/load/prompt/generate) plus calibration."""
+
+    def __init__(self) -> None:
+        self.name, self.ubatch_ms, self.step_ms = "idle", 0.0, 0.0
+
+    def drain_ms(self, phase: str) -> float:
+        return {"prompt": self.ubatch_ms, "generate": self.step_ms}.get(phase, 0.0)
+
+
+def create_bench_child(gguf_path, tracker):
+    """Create the existing measured child lazily; import creates no runtime."""
+    from scarecrow import live_summary_child as lsc
+
+    class RetainedBenchChild(lsc.SpawnedChild):
+        """``SpawnedChild`` that tracks phases and consumes the ready message."""
+
+        def __init__(self, gguf_path, tracker: Tracker) -> None:
+            super().__init__(gguf_path, target=_bench_child_main)
+            self._tracker = tracker
+            tracker.name = "load"
+            self.ready_at = None
+
+        def wait_ready(self, *, timeout=60.0, clock=time.monotonic):
+            if self.ready_at is None:
+                if not self._conn.poll(timeout):
+                    raise TimeoutError("GGUF readiness unavailable")
+                message = self._conn.recv()
+                require(message[0] == "ready" and len(message) == 3, "GGUF readiness")
+                self._tracker.ubatch_ms, self._tracker.step_ms = message[1:]
+                self._tracker.name = "idle"
+                self.ready_at = clock()
+                self._ready = True
+            return self.ready_at
+
+        def alive(self):
+            return self._proc.is_alive() and self._proc.exitcode is None
+
+        def generate_request(self, request, *, timeout, active_clock=time.monotonic):
+            return self.generate(request.system, request.prompt, timeout=timeout)
+
+        def generate(self, system_prompt, user_content, *, timeout):
+            self.wait_ready(timeout=timeout)
+            deadline = time.monotonic() + timeout
+            self._conn.send(("generate", system_prompt, user_content))
+            tracker = self._tracker
+            tracker.name = "prompt"
+            while True:
+                if not self._conn.poll(max(0.0, deadline - time.monotonic())):
+                    raise TimeoutError("live summary child did not answer in time")
+                message = self._conn.recv()
+                if message[0] == "ready":
+                    tracker.ubatch_ms, tracker.step_ms = message[1], message[2]
+                    tracker.name = "prompt"  # the pending request starts now
+                elif message[0] == "phase":
+                    tracker.name = message[1]
+                elif message[0] == "ok":
+                    tracker.name = "idle"
+                    return str(message[1])
+                else:
+                    tracker.name = "idle"
+                    raise RuntimeError(f"bench child failed: {message[1]}")
+
+        def close(self) -> None:
+            self._tracker.name = "idle"
+            super().close()
+
+    return RetainedBenchChild(gguf_path, tracker)
+
+
+def make_signal_fn(tracker: Tracker, to_t: list, quiet: list):
+    """os.kill wrapper timing SIGSTOP -> process state 'stopped'."""
+    import psutil
+
+    def watch(pid: int, sent: float, phase: str) -> None:
+        deadline = sent + 2.0
+        while time.perf_counter() < deadline:
+            try:
+                if psutil.Process(pid).status() == psutil.STATUS_STOPPED:
+                    ms = (time.perf_counter() - sent) * 1000
+                    to_t.append(ms)
+                    quiet.append(ms + tracker.drain_ms(phase))
+                    return
+            except psutil.Error:
+                return  # child gone (abandoned/killed): not a sample
+            time.sleep(0.0002)
+
+    def send(pid: int, sig: int) -> None:
+        sent, phase = time.perf_counter(), tracker.name
+        os.kill(pid, sig)
+        if sig == signal.SIGSTOP:
+            threading.Thread(target=watch, args=(pid, sent, phase), daemon=True).start()
+
+    return send
+
+
+class MeasurementWindow:
+    """Observed runtime/PID/device boundaries; no collector or identity inference.
+
+    Identity callbacks must use supported passive metadata. The current speech
+    broker status lacks model/backend/worker identity; absent metadata therefore
+    stays unavailable. Supplying configured model names is not runtime evidence.
+    Device callbacks return actual sample timestamps on this monotonic clock.
+    """
+
+    IDENTITY_FIELDS = frozenset(
+        {
+            "model_hash",
+            "config_hash",
+            "stt_model_hash",
+            "stt_backend_hash",
+            "stt_worker_identity",
+        }
+    )
+
+    def __init__(
+        self,
+        *,
+        model_path,
+        expected_identity,
+        identity_probe,
+        device_probe,
+        sampler=None,
+        clock=time.monotonic,
+        sleep=time.sleep,
+        on_boundary=None,
+        warmup_seconds=30.0,
+    ):
+        require(
+            isinstance(expected_identity, dict)
+            and set(expected_identity) == self.IDENTITY_FIELDS,
+            "runtime identity fields",
+        )
+        require(
+            all(
+                isinstance(v, str)
+                and len(v) == 64
+                and all(c in "0123456789abcdef" for c in v)
+                for v in expected_identity.values()
+            ),
+            "runtime identity hashes",
+        )
+        require(
+            number(warmup_seconds) and 30 <= warmup_seconds <= 300, "warmup seconds"
+        )
+        from pathlib import Path
+
+        self.model_path = Path(model_path).resolve()
+        self.expected = dict(expected_identity)
+        self.identity_probe, self.device_probe = identity_probe, device_probe
+        self.clock, self.sleep = clock, sleep
+        self.sampler = sampler or ResourceSampler(clock=clock)
+        self.on_boundary = on_boundary or (lambda _event, _data: None)
+        self.warmup_seconds = warmup_seconds
+        self.ready_at = self.t0 = self.tf = None
+        self.child = self.pid = None
+        self.samples = []
+        self.failures = []
+
+    def preflight(self):
+        """Require identity evidence before constructing any inference runtime."""
+        require(
+            self.identity_probe() == self.expected, "runtime identity unavailable/drift"
+        )
+
+    def ready(self, child):
+        self.child, self.pid = child, child.pid
+        self.preflight()
+        require(child.alive(), "owned child not alive at readiness")
+        self.ready_at = self.clock()
+        self.on_boundary(
+            "ready", {"monotonic_seconds": self.ready_at, "owned_pid": self.pid}
+        )
+
+    def _observe(self):
+        require(
+            self.child is not None
+            and self.child.pid == self.pid
+            and self.child.alive(),
+            "owned PID unavailable/drift",
+        )
+        self.preflight()
+        before = self.clock()
+        row = self.device_probe()
+        after = self.clock()
+        require(
+            isinstance(row, dict)
+            and set(row)
+            == {"monotonic_seconds", "scope", "power_mw", "occupancy_percent"},
+            "device sample unavailable",
+        )
+        require(
+            number(row["monotonic_seconds"])
+            and before <= row["monotonic_seconds"] <= after,
+            "unobserved device timestamp",
+        )
+        require(row["scope"] == "system_wide_device", "device scope")
+        for field in ("power_mw", "occupancy_percent"):
+            value = row[field]
+            require(value is None or (number(value) and value >= 0), "device value")
+        require(
+            row["occupancy_percent"] is None or row["occupancy_percent"] <= 100,
+            "device occupancy",
+        )
+        require(
+            row["power_mw"] is not None or row["occupancy_percent"] is not None,
+            "device counters unavailable",
+        )
+        require(
+            not self.samples
+            or row["monotonic_seconds"] > self.samples[-1]["monotonic_seconds"],
+            "device timestamp drift",
+        )
+        self.sampler.sample((self.pid,), force=True)
+        self.samples.append(dict(row))
+        return row["monotonic_seconds"]
+
+    def begin(self):
+        require(
+            self.ready_at is not None
+            and self.clock() - self.ready_at >= self.warmup_seconds,
+            "actual warmup incomplete",
+        )
+        self.sampler.observations.clear()
+        self.t0 = self._observe()
+        self.on_boundary("t0", {"monotonic_seconds": self.t0, "owned_pid": self.pid})
+
+    def poll(self):
+        """Observe intermediate counters without synthesizing interval endpoints."""
+        if self.t0 is not None and self.clock() > self.samples[-1]["monotonic_seconds"]:
+            self._observe()
+
+    def finish(self):
+        """Capture tf and owned resources before caller teardown; missing fails closed."""
+        require(self.t0 is not None, "missing t0")
+        self.tf = self._observe()
+        require(self.tf > self.t0, "empty measurement interval")
+        self.on_boundary("tf", {"monotonic_seconds": self.tf, "owned_pid": self.pid})
+        first, last = self.sampler.observations[0], self.sampler.observations[-1]
+        processes = []
+        for start, end in zip(
+            [first["parent"], *first["owned_children"]],
+            [last["parent"], *last["owned_children"]],
+            strict=True,
+        ):
+            require(start["pid"] == end["pid"], "process identity drift")
+            a, b = start["cpu"]["value"], end["cpu"]["value"]
+            require(a is None or b is None or b >= a, "CPU counter reset")
+            processes.append(
+                {
+                    "pid": end["pid"],
+                    "scope": "owned_pid",
+                    "rss_bytes": end["rss"]["value"],
+                    "cpu_seconds": b - a if a is not None and b is not None else None,
+                }
+            )
+        rows = [
+            {
+                "elapsed_seconds": row["monotonic_seconds"] - self.t0,
+                **{k: v for k, v in row.items() if k != "monotonic_seconds"},
+            }
+            for row in self.samples
+        ]
+        return {
+            "measurement_status": "COMPLETE",
+            "runtime_identity": self.expected,
+            "ready_monotonic_seconds": self.ready_at,
+            "t0_monotonic_seconds": self.t0,
+            "tf_monotonic_seconds": self.tf,
+            "owned_child_pid": self.pid,
+            "warmup_seconds": self.t0 - self.ready_at,
+            "duration_seconds": self.tf - self.t0,
+            "device_samples": rows,
+            "owned_processes": processes,
+            "process_sample_monotonic_seconds": [
+                first["monotonic_seconds"],
+                last["monotonic_seconds"],
+            ],
         }
