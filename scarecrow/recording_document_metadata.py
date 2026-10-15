@@ -123,9 +123,17 @@ def validate_projection_metadata(key: str, correction: object) -> None:
                     )
                 )
                 or type(decision.get("remember")) is not bool
-                or decision.get("provenance") != "human"
+                or decision.get("provenance") not in {"human", "live_detect"}
             ):
                 raise DocumentCorruptError("invalid human voice decision")
+            if decision.get("provenance") == "live_detect" and (
+                decision.get("remember") is not False
+                or decision.get("library_person_id") is not None
+                or decision.get("action") != "publish_live_speakers"
+            ):
+                raise DocumentCorruptError(
+                    "automatic voice is not verified human identity"
+                )
             if bucket == "assignments" and identity != scope_key(
                 decision["run_id"],
                 decision["segment_id"],

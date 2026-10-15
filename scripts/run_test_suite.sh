@@ -252,6 +252,8 @@ TEST_FILES=(
   tests/test_native_import.py
   tests/test_recording_document.py
   tests/test_recording_voice_assignments.py
+  tests/test_recording_voice_deltas.py
+  tests/test_recording_effective_snapshot.py
   tests/test_live_speaker_publication.py
   tests/test_speaker_assignment_consumers.py
   tests/test_legacy_speaker_membership.py
@@ -446,6 +448,8 @@ TEST_FILES=(
   tests/test_summary_pipeline_consumers.py
   tests/test_summary_projection.py
   tests/test_native_summary_versions.py
+  tests/test_archive_component_jobs.py
+  tests/test_archive_model_cancellation.py
   tests/test_summary_templates.py
   tests/test_summary_context_plan.py
   tests/test_summary_live_draft.py

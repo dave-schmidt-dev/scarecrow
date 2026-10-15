@@ -272,12 +272,13 @@ def test_missing_journal_has_no_excluded_lines(tmp_path):
     assert journal_excluded_ids(tmp_path) == frozenset()
 
 
-def test_roster_names_override_diarization_names_without_auto_flag(tmp_path):
+def test_roster_names_override_diarization_with_automatic_provenance(tmp_path):
     store, _, job = _seed(tmp_path, ROSTER_OPS)
     lines = {e["text"]: e for e in _events(_admit(store, job)) if "speaker" in e}
     assert lines[_TEXTS[2]]["speaker"] == "B"  # diarization said Diarized Dana
     assert lines[_TEXTS[0]]["speaker"] == "A"
-    assert not any("speaker_auto" in e for e in lines.values())
+    assert all(e.get("speaker_auto") is True for e in lines.values())
+    assert all(e.get("_human_voice_override") is False for e in lines.values())
 
 
 def test_human_voice_override_still_wins_over_the_roster(tmp_path):

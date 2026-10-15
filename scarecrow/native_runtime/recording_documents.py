@@ -167,6 +167,7 @@ class RecordingDocumentsMixin:
                         "target_revision": int,
                         "expected_source_sha256": str,
                         "edits": list,
+                        "human_draft": dict,
                         "participant_metadata": dict,
                         "participant_metadata_context": bool,
                         "acknowledge_nonundoable": bool,
@@ -250,6 +251,11 @@ class RecordingDocumentsMixin:
                 cursor = int(payload.get("cursor", 0))
                 byte_budget = int(payload.get("byte_budget", DEFAULT_PAGE_BYTES))
                 doc = self.document_store.load_document(session_id)
+                from scarecrow.recording_effective_snapshot import overlay_document
+
+                doc, human_draft = overlay_document(
+                    doc, self.document_store.validate_address(session_id)
+                )
                 if cursor == 0:
                     self.live_publisher.resync_for_read(session_id)
                 if cursor > 0 and (
@@ -269,6 +275,10 @@ class RecordingDocumentsMixin:
                         else str(self.state)
                     ),
                 )
+                if human_draft is not None:
+                    response_payload["human_draft"] = {
+                        k: v for k, v in human_draft.items() if k != "payload"
+                    }
                 if payload.get("participant_metadata_context") is True:
                     if (
                         payload.get("expected_revision") != doc.revision
@@ -323,6 +333,56 @@ class RecordingDocumentsMixin:
                 expected_hash = payload.get("expected_source_sha256")
                 exp_rev_int = int(expected_rev) if expected_rev is not None else None
                 exp_hash_str = str(expected_hash) if expected_hash is not None else None
+                if "human_draft" in payload:
+                    draft = dict(payload["human_draft"])
+                    operation = draft.pop("operation", None)
+                    if edits or "participant_metadata" in payload:
+                        raise DocumentValidationError(
+                            "human draft is a separate transaction"
+                        )
+                    if operation == "save":
+                        validate_fields(
+                            draft,
+                            {
+                                "kind": str,
+                                "payload": dict,
+                                "intent_id": str,
+                                "draft_sequence": int,
+                                "expected_input_digest": str,
+                            },
+                        )
+                        result = self.document_store.save_human_draft(
+                            session_id,
+                            **draft,
+                            expected_revision=exp_rev_int,
+                            expected_source_sha256=exp_hash_str,
+                        )
+                    elif operation in {"seal", "cancel"}:
+                        validate_fields(
+                            draft, {"intent_id": str, "draft_sequence": int}
+                        )
+                        result = self.document_store.finish_human_draft(
+                            session_id,
+                            **draft,
+                            cancel=operation == "cancel",
+                            expected_revision=exp_rev_int,
+                            expected_source_sha256=exp_hash_str,
+                            acknowledge_nonundoable=payload.get(
+                                "acknowledge_nonundoable", False
+                            ),
+                        )
+                    else:
+                        raise DocumentValidationError("invalid human draft operation")
+                    if len(json.dumps(result).encode()) > DEFAULT_PAGE_BYTES:
+                        # Persistence is proven even if text cannot fit the frame.
+                        result = {k: v for k, v in result.items() if k != "payload"}
+                    return RuntimeResponse(
+                        command.request_id,
+                        True,
+                        self.state,
+                        payload=result,
+                        command=name.value,
+                    )
                 if "participant_metadata" in payload:
                     if edits:
                         raise DocumentValidationError(

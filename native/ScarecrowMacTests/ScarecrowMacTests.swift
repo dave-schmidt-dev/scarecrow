@@ -2886,8 +2886,8 @@ final class ScarecrowMacTests: XCTestCase {
     }
 
     func testShareExporterSanitizesCopyAndRejectsOutsideOrGuardedAssets() throws {
-        let root = try temporaryDirectory(for: self)
-        let exports = try temporaryDirectory(for: self)
+        let root = try temporaryDirectory(for: self).resolvingSymlinksInPath()
+        let exports = try temporaryDirectory(for: self).resolvingSymlinksInPath()
         defer {
             try? FileManager.default.removeItem(at: root)
             try? FileManager.default.removeItem(at: exports)
@@ -2895,8 +2895,14 @@ final class ScarecrowMacTests: XCTestCase {
         let session = root.appendingPathComponent("2026-08-29_11-30-00", isDirectory: true)
         try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
         let audio = session.appendingPathComponent("audio.wav")
-        let bytes = Data([9, 8, 7, 6])
+        // Closed, valid mono PCM WAV: four synthetic samples, no owner audio.
+        let bytes = Data([
+            82, 73, 70, 70, 44, 0, 0, 0, 87, 65, 86, 69,
+            102, 109, 116, 32, 16, 0, 0, 0, 1, 0, 1, 0,
+            128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0,
+            100, 97, 116, 97, 8, 0, 0, 0, 9, 8, 7, 6, 5, 4, 3, 2])
         try bytes.write(to: audio)
+        try Data().write(to: session.appendingPathComponent("transcript.jsonl"))
         let row = ScarecrowMacRecordingRow(
             id: "2026-08-29_11-30-00",
             canonicalDirectoryName: "2026-08-29_11-30-00",

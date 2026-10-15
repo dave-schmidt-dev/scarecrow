@@ -45,6 +45,7 @@ from scarecrow.runtime_protocol import (
     _request_id,
 )
 
+from .archive_component_jobs import ARCHIVE_JOB_COMMANDS, ArchiveComponentJobsMixin
 from .archive_operations import dispatch_archive_operation, is_read_only_snapshot
 from .capture_controls import RuntimeCaptureControlsMixin
 from .command_router import CommandRouterMixin
@@ -66,6 +67,7 @@ from .voices import RuntimeVoicesMixin
 
 
 class RuntimeCoordinator(
+    ArchiveComponentJobsMixin,
     SummaryVersionsMixin,
     RuntimeVoicesMixin,
     RuntimeVoiceInferenceMixin,
@@ -141,6 +143,7 @@ class RuntimeCoordinator(
             component_project_root,
             component_state_root,
         )
+        self._init_archive_jobs()
         bind_runtime = getattr(self.capture, "bind_runtime", None)
         if callable(bind_runtime):
             bind_runtime(self)
@@ -307,6 +310,8 @@ class RuntimeCoordinator(
                 bind(_token)
             try:
                 try:
+                    if parsed.name.value in {"start", "recover"}:
+                        self.drain_archive_jobs_for_start()
                     payload = self._dispatch_validated(parsed)
                     return RuntimeResponse(
                         parsed.request_id,
@@ -342,6 +347,9 @@ class RuntimeCoordinator(
                         command=parsed.name.value,
                     )
             finally:
+                if parsed.name.value in {"start", "recover"}:
+                    with self._archive_jobs_lock:
+                        self._archive_start_pending = False
                 if callable(release):
                     release(_token.operation_id)
 
@@ -393,6 +401,8 @@ class RuntimeCoordinator(
         )
 
     def shutdown(self) -> None:
+        if self._archive_jobs or self._archive_model_child is not None:
+            self.drain_archive_jobs_for_start()
         self.shutdown_voice_clips()
         self.shutdown_voice_inference()
         self.shutdown_components()
@@ -434,6 +444,11 @@ class RuntimeCoordinator(
         self._closed.set()
         if active_operation is None:
             self.lifecycle.close()
+
+    def dispatch_archive_command(self, command):
+        if command.name.value in ARCHIVE_JOB_COMMANDS:
+            return self.dispatch_archive_job(command)
+        return super().dispatch_archive_command(command)
 
     def wait_closed(self, timeout: float | None = None) -> bool:
         return self._closed.wait(timeout)

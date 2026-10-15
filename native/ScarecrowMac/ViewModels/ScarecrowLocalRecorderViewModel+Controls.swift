@@ -161,6 +161,7 @@ extension ScarecrowLocalRecorderViewModel {
             if let meetingType {
                 recordingMeetingType = meetingType
             }
+            status = "Preparing recording resources…"
             command(
                 "start",
                 payload: startCommandPayload,

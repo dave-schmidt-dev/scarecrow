@@ -402,6 +402,19 @@ def run_native_pipeline(
     def summarize():
         from scarecrow.session import PHASE_SUMMARIZE
 
+        current_doc = document_store.load_document(session_dir.name)
+        from scarecrow.recording_human_drafts import read_draft
+
+        draft = read_draft(session_dir)
+        selected = current_doc.summary_selection.get("version_id")
+        if (draft and draft["state"] in {"saved", "sealing"}) or (
+            selected
+            and read_summary_version(session_dir, selected).manifest.get("origin")
+            == "human"
+        ):
+            raise NativePipelineIncompleteError(
+                "owner edits require explicit guarded rebase"
+            )
         session.stamp_active_phase(PHASE_SUMMARIZE)
         outcome = generate_summary_version(
             document_store,

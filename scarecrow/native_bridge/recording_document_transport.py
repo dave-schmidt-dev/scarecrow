@@ -38,6 +38,7 @@ def request_feature_error(frame, selected, epoch, runtime):
         return None  # The runtime owns malformed command validation.
     is_feature = (
         "participant_metadata" in payload
+        or "human_draft" in payload
         or payload.get("op") == "participant_metadata"
         or payload.get("participant_metadata_context") is True
     )

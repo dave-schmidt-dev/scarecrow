@@ -269,3 +269,75 @@ def test_malformed_and_oversize_summary_payloads_return_bounded_codes(tmp_path):
                 assert len(response.error or "") < 200
     finally:
         runtime.shutdown()
+
+
+def test_archive_wire_durable_draft_restart_read_seal_and_retry(tmp_path):
+    from tests.test_recording_effective_snapshot import seed
+
+    store, _ = seed(tmp_path)
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    doc = store.load_document("recording")
+    snapshot = store.snapshot_for_job("recording", 0)
+    base = {
+        "session_id": "recording",
+        "expected_revision": 0,
+        "expected_source_sha256": doc.source_sha256,
+    }
+    try:
+        response = runtime.dispatch(
+            RuntimeCommand(
+                CommandName.RECORDING_EDIT,
+                "save-draft",
+                payload={
+                    **base,
+                    "human_draft": {
+                        "operation": "save",
+                        "kind": "transcript",
+                        "payload": {
+                            "edits": [
+                                {
+                                    "entry_id": "line_0",
+                                    "expected_digest": doc.entries[0].source_digest,
+                                    "text": "durable human words",
+                                }
+                            ]
+                        },
+                        "intent_id": "human-1-wire",
+                        "draft_sequence": 1,
+                        "expected_input_digest": snapshot.input_digest,
+                    },
+                },
+            )
+        )
+        assert response.ok, response
+        assert response.payload["state"] == "saved"
+        reading = runtime.dispatch(
+            RuntimeCommand(
+                CommandName.RECORDING_READ,
+                "read-draft",
+                payload={"session_id": "recording"},
+            )
+        )
+        assert (
+            reading.ok
+            and reading.payload["entries"][0]["text"] == "durable human words"
+        )
+        assert reading.payload["human_draft"]["intent_id"] == "human-1-wire"
+        payload = {
+            **base,
+            "human_draft": {
+                "operation": "seal",
+                "intent_id": "human-1-wire",
+                "draft_sequence": 1,
+            },
+        }
+        sealed = runtime.dispatch(
+            RuntimeCommand(CommandName.RECORDING_EDIT, "seal-draft", payload=payload)
+        )
+        assert sealed.ok and sealed.payload["revision"] == 1
+        retried = runtime.dispatch(
+            RuntimeCommand(CommandName.RECORDING_EDIT, "retry-draft", payload=payload)
+        )
+        assert retried.ok and retried.payload == sealed.payload
+    finally:
+        runtime.shutdown()

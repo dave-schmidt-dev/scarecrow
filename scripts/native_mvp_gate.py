@@ -226,15 +226,15 @@ def run_tests(
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="scarecrow-native-xcresult-") as output:
         command = [
-            *("xcodebuild", "test"),
-            *("-project", str(PROJECT)),
-            *("-scheme", scheme),
-            *("-destination", destination),
-            *("-configuration", "Debug", "-parallel-testing-enabled", "NO"),
-            *("-derivedDataPath", derived_data),
-            *("-resultBundlePath", str(Path(output) / "result.xcresult")),
-            *("CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO"),
-        ]
+            "xcodebuild", "test",
+            "-project", str(PROJECT),
+            "-scheme", scheme,
+            "-destination", destination,
+            "-configuration", "Debug", "-parallel-testing-enabled", "NO",
+            "-derivedDataPath", derived_data,
+            "-resultBundlePath", str(Path(output) / "result.xcresult"),
+            "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
+        ]  # fmt: skip
         if scheme in {"ScarecrowMacTests", "ScarecrowSharedTests", "ScarecrowiOSTests"}:
             command.append(f"CONFIGURATION_BUILD_DIR={Path(output) / 'Debug'}")
         if scheme == "ScarecrowMacTests":
@@ -692,12 +692,9 @@ def _exec_under_ui_lock(mode: str, only_testing: list[str] | None = None) -> Non
     ).expanduser()
     if not lock.is_file() or not os.access(lock, os.X_OK):
         raise SystemExit(f"native gate preflight: UI-test lock unavailable: {lock}")
-    command = [
-        str(lock),
-        *("--label", "Scarecrow exclusive native gate"),
-        "--",
-        *(sys.executable, str(Path(__file__).resolve()), mode, "--inside-ui-lock"),
-    ]
+    command = [str(lock), "--label", "Scarecrow exclusive native gate", "--",
+               sys.executable, str(Path(__file__).resolve()),
+               mode, "--inside-ui-lock"]  # fmt: skip
     for selector in only_testing or ():
         command.extend(("--only-testing", selector))
     progress("waiting for the exclusive Apple native gate lock")
@@ -723,7 +720,10 @@ def main() -> int:
             "--inside-ui-lock is only valid for serialized native gate modes"
         )
     if args.mode in LOCKED_MODES and not args.inside_ui_lock:
-        _exec_under_ui_lock(args.mode, args.only_testing)
+        if args.only_testing:
+            _exec_under_ui_lock(args.mode, args.only_testing)
+        else:
+            _exec_under_ui_lock(args.mode)
     _install_signal_handlers()
     xcode_timeout = positive_timeout(
         "SCARECROW_NATIVE_XCODE_TIMEOUT_SECONDS", DEFAULT_XCODE_TIMEOUT_SECONDS
@@ -755,15 +755,13 @@ def main() -> int:
     Path(derived_data).mkdir(parents=True, exist_ok=True)
     # xcodebuild requires -scheme when -derivedDataPath is used with -list.
     # Scope the reusable cache to this checkout; keep result bundles transient.
-    run(
-        [
-            *("xcodebuild", "-list"),
-            *("-project", str(PROJECT)),
-            *("-scheme", "ScarecrowSharedTests"),
-            *("-derivedDataPath", derived_data),
-        ],
-        timeout=xcode_timeout,
-    )
+    command = [
+        "xcodebuild", "-list",
+        "-project", str(PROJECT),
+        "-scheme", "ScarecrowSharedTests",
+        "-derivedDataPath", derived_data,
+    ]  # fmt: skip
+    run(command, timeout=xcode_timeout)
     if args.mode in {"shared", "all"}:
         run_tests(
             "ScarecrowSharedTests",

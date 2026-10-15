@@ -88,6 +88,10 @@ class CommandName(StrEnum):
     RECORDING_SUMMARY_ADMIT = "recording_summary_admit"
     RECORDING_SUMMARY_LIST = "recording_summary_list"
     RECORDING_SUMMARY_READ = "recording_summary_read"
+    ARCHIVE_JOB_ADMIT = "archive_job_admit"
+    ARCHIVE_JOB_START = "archive_job_start"
+    ARCHIVE_JOB_STATUS = "archive_job_status"
+    ARCHIVE_JOB_CANCEL = "archive_job_cancel"
     VOICE_CLIP_OPEN = "voice_clip_open"
     VOICE_CLIP_PAGE = "voice_clip_page"
     VOICE_CLIP_CANCEL = "voice_clip_cancel"
@@ -122,6 +126,10 @@ VOICE_INFERENCE_COMMANDS = frozenset(
 
 ARCHIVE_COMMANDS = frozenset(
     {
+        CommandName.ARCHIVE_JOB_ADMIT,
+        CommandName.ARCHIVE_JOB_START,
+        CommandName.ARCHIVE_JOB_STATUS,
+        CommandName.ARCHIVE_JOB_CANCEL,
         CommandName.RECORDING_DOCUMENT,
         CommandName.RECORDING_READ,
         CommandName.RECORDING_EDIT,

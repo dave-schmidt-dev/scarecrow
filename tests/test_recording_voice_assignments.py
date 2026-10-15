@@ -257,7 +257,7 @@ def test_roster_child_pick_is_not_published_as_parent_override(tmp_path):
 
     doc_after = store.load_document("recording")
     assert receipt is not None
-    assert doc_after.entry_voice_overrides == {}
+    assert parent not in doc_after.entry_voice_overrides
     assert all("~" not in entry.entry_id for entry in doc_after.entries)
     retained_parent = next(
         entry for entry in doc_after.entries if entry.entry_id == parent
@@ -330,3 +330,69 @@ def test_roster_publication_keeps_placeholder_out_of_final_names(tmp_path):
     )
     assert placeholder_entry.entry_id not in published.entry_voice_overrides
     assert transcript_path.read_bytes() == transcript_before
+
+
+def test_live_detect_is_not_human_and_loses_to_human_cluster_across_consumers(tmp_path):
+    from scarecrow.diarizer.labels import label_events
+    from scarecrow.live_speaker_labels import append_ops
+    from scarecrow.recording_document_projection import (
+        project_events,
+        project_recording_document,
+    )
+    from scarecrow.recording_voice_assignments import (
+        corrected_origins,
+        publish_live_speakers,
+    )
+    from scarecrow.summarizer.generation import summary_events
+
+    store, session, events = seed(tmp_path)
+    append_ops(
+        session,
+        [
+            {
+                "op": "detect",
+                "entry_id": "line_0",
+                "speaker_id": "ls:1",
+                "name": "Automatic Name",
+                "confidence": 0.9,
+            }
+        ],
+    )
+    publish_live_speakers(store, "recording", session_dir=session)
+    projected = project_recording_document(store.load_document("recording"))
+    assert projected["entry_voice_overrides"]["line_0"]["provenance"] == "live_detect"
+    assert not corrected_origins(projected)
+    raw = (session / "transcript.jsonl").read_bytes()
+    for consumer in (
+        project_events(events, projected),
+        label_events(events, session, 1, 0),
+        summary_events(raw, projected, session),
+    ):
+        assert consumer[0]["speaker"] == "Automatic Name"
+        assert consumer[0]["_human_voice_override"] is False
+        assert consumer[0]["speaker_auto"] is True
+    assign(store, mutation_id="human-cluster", name="Explicit Human")
+    projected = project_recording_document(store.load_document("recording"))
+    for consumer in (
+        project_events(events, projected),
+        label_events(events, session, 1, 0),
+        summary_events(raw, projected, session),
+    ):
+        assert consumer[0]["speaker"] == "Explicit Human"
+        assert consumer[0]["_human_voice_override"] is True
+        assert not consumer[0].get("speaker_auto")
+    # Re-publishing a newer automatic journal must not replace human authority.
+    append_ops(
+        session,
+        [
+            {
+                "op": "detect",
+                "entry_id": "line_0",
+                "speaker_id": "ls:2",
+                "name": "New Guess",
+                "confidence": 0.9,
+            }
+        ],
+    )
+    publish_live_speakers(store, "recording", session_dir=session)
+    assert store.load_document("recording").entries[0].speaker == "Explicit Human"

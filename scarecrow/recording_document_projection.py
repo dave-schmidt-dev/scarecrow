@@ -84,7 +84,14 @@ def project_recording_document(doc: RecordingDocument) -> dict:
         if decision and entry.membership_proven:
             value["speaker"] = decision["name"]
         explicit = doc.entry_voice_overrides.get(entry.entry_id)
-        if explicit:
+        if explicit and (
+            explicit.get("provenance") == "human"
+            or not (
+                decision
+                and decision.get("provenance") == "human"
+                and entry.membership_proven
+            )
+        ):
             value["speaker"] = explicit["name"]
         fields.append(value)
     transcript = [
@@ -251,7 +258,19 @@ def project_events(events: list[dict], projection: dict) -> list[dict]:
             output["_human_voice_override"] = (
                 decision.get("provenance") == "human"
                 and value.get("membership_proven") is True
-            ) or value["entry_id"] in projection.get("entry_voice_overrides", {})
+            ) or projection.get("entry_voice_overrides", {}).get(
+                value["entry_id"], {}
+            ).get("provenance") == "human"
+            if not output["_human_voice_override"] and (
+                projection.get("entry_voice_overrides", {})
+                .get(value["entry_id"], {})
+                .get("provenance")
+                == "live_detect"
+                or decision.get("provenance") == "live_detect"
+            ):
+                output["speaker_auto"] = True
+            else:
+                output.pop("speaker_auto", None)
         output["_recording_projection_digest"] = projection["projection_digest"]
         result.append(output)
     for value in projection["entries"]:

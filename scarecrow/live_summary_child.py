@@ -13,6 +13,7 @@ import json
 import logging
 import multiprocessing
 import os
+import threading
 import time
 import warnings
 from pathlib import Path
@@ -162,11 +163,13 @@ def _child_main(conn, gguf_path: str) -> None:  # pragma: no cover - spawn child
 class SpawnedChild:
     """Parent-side handle to the low-priority GGUF generation child."""
 
-    def __init__(self, gguf_path: Path | str) -> None:
+    def __init__(self, gguf_path: Path | str, *, target=None, target_args=()) -> None:
         ctx = multiprocessing.get_context("spawn")
         self._conn, child_conn = ctx.Pipe()
         self._proc = ctx.Process(
-            target=_child_main, args=(child_conn, str(gguf_path)), daemon=True
+            target=target or _child_main,
+            args=(child_conn, str(gguf_path), *target_args),
+            daemon=True,
         )
         self._proc.start()
         child_conn.close()
@@ -174,6 +177,7 @@ class SpawnedChild:
         self._ready = False
         self.on_ready = None
         self.last_completion_metadata = {}
+        self._reap_lock = threading.Lock()
 
     def generate(self, system_prompt: str, user_content: str, *, timeout: float) -> str:
         """Request one completion; raise on child error or timeout."""
@@ -236,3 +240,24 @@ class SpawnedChild:
                 self._proc.kill()
             self._proc.join(2.0)
             self._conn.close()
+
+    def terminate_and_reap(self, timeout: float = 5.0) -> bool:
+        """Prove child exit within one budget, including a SIGKILL fallback."""
+        deadline = time.monotonic() + max(0.0, min(timeout, 5.0))
+        if not self._reap_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            return False
+        try:
+            if self._proc.is_alive():
+                self._proc.terminate()
+            self._proc.join(min(0.2, max(0.0, deadline - time.monotonic())))
+            if self._proc.is_alive():
+                self._proc.kill()
+            self._proc.join(max(0.0, deadline - time.monotonic()))
+            reaped = not self._proc.is_alive() and self._proc.exitcode is not None
+            if reaped:
+                self._conn.close()
+            return reaped
+        except (OSError, ValueError):
+            return False
+        finally:
+            self._reap_lock.release()

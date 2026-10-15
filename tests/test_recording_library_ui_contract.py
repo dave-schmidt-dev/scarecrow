@@ -20,14 +20,45 @@ def test_library_composes_archive_client_without_capture_subscription_mutation()
 
 def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     model = (MAC / "ViewModels/ScarecrowRecordingDetailViewModel.swift").read_text()
+    editing = (
+        MAC / "ViewModels/ScarecrowRecordingDetailViewModel+Editing.swift"
+    ).read_text()
     view = (MAC / "Views/ScarecrowRecordingDetailView.swift").read_text()
-    assert "await detail.save()" in view
-    assert "await detail.undo()" in view
-    assert "detail.cancel()" in view
+    inline = (MAC / "Views/ScarecrowRecordingInlineEditor.swift").read_text()
+    client = (MAC / "Services/ScarecrowRecordingDocumentClient.swift").read_text()
+
+    assert "ScarecrowRecordingInlineEditor(detail: detail" in view
+    assert 'kind: "summary"' in view
+    assert 'kind: "tasks"' in view
+    assert 'kind: "transcript"' in view
+    assert ".onTapGesture { detail.beginInline(" in inline
+    assert "detail.setInlineText" in inline
+    assert "Task.sleep(for: .milliseconds(450))" in editing
+    assert "await self.flushInline()" in editing
+    assert "await detail.flushInline(seal: true)" in inline
+    assert ".onExitCommand { detail.escapeInline() }" in inline
+    assert "!draft.hasSent && draft.pending == nil && !draft.inFlight" in editing
+    assert "await detail.undo()" in inline
     assert "detail.exportText(to: url)" in view
-    assert "loaded.receipts.contains" in model
-    assert "generation == token" in model
+
+    assert '"human_draft": draft' in client
+    assert '"expected_revision": expectedRevision' in client
+    assert '"expected_source_sha256": expectedSourceSHA256' in client
+    assert "descriptor.payloadDigest ==" in editing
+    assert "descriptor.requestDigest ==" in editing
+    assert "loaded.receipts.contains" in editing
+    assert "receipt.requestDigest == digest" in editing
+    assert "selection == generation" in editing
+    assert "current.pending?.nonce == request.nonce" in editing
     assert "draft.mutationID == nil" in model
+    assert "draft.intentID" in editing
+    assert '"acknowledge_nonundoable": acknowledge' in editing
+    assert "guard !acknowledge || draft.explanation != nil" in editing
+    assert "detail.retryInline(acknowledge: true)" in inline
+    assert "detail.retryInline()" in inline
+    assert "detail.cancelInlineTransaction()" in inline
+    assert 'Button("Save changes")' not in view + inline
+
     assert "ScarecrowSummaryMarkdownView(markdown: summary)" in view
     assert "Notes & Tasks" in view
     assert "Original-source snapshot" in view

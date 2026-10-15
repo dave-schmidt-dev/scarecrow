@@ -230,4 +230,5 @@ def test_roster_placeholders_use_automatic_overlay_rule(tmp_path):
     }
     assert lines["d0"]["speaker"] == "Speaker 1" and lines["d0"]["speaker_auto"] is True
     assert lines["d1"]["speaker"] == "Diarized" and "speaker_auto" not in lines["d1"]
-    assert lines["d2"]["speaker"] == "Avery" and "speaker_auto" not in lines["d2"]
+    assert lines["d2"]["speaker"] == "Avery" and lines["d2"]["speaker_auto"] is True
+    assert lines["d2"]["_human_voice_override"] is False

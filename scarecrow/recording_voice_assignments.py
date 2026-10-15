@@ -252,10 +252,6 @@ def corrected_origins(projection: dict) -> list[dict]:
     ]
 
 
-# Keeps a later human voice edit's before/after delta well under MAX_HISTORY_BYTES.
-LIVE_PUBLICATION_MAX_ENTRIES = 1000
-
-
 class LiveJournalView(NamedTuple):
     """Names, removed lines and attendees folded from a live speaker journal."""
 
@@ -334,9 +330,8 @@ def _human_names(names: dict[str, tuple[str, bool]]) -> tuple[dict, int]:
 def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:
     """Split :func:`live_entry_names` into human names and a detect-only count.
 
-    The voice metadata validator accepts only human provenance, so the
-    publication path writes ``{entry_id: name}`` for human speakers and merely
-    counts the library-detected ones.
+    This compatibility view reports human decisions and the separate count of
+    automatic names; publication retains both with their actual provenance.
     """
     return _human_names(live_entry_names(ops, entries))
 
@@ -345,10 +340,9 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
     """Publish the live journal into the recording document in one mutation.
 
     Runs only after the ``.active`` marker is released; a read-only or
-    conflicted document is refused without raising. Human names become guarded
-    entry voice overrides and existing human overrides are never replaced. In
-    open-set mode library-detected names are classified but not written because
-    the voice metadata validator accepts only human provenance. With a roster
+    conflicted document is refused without raising. Human and detected names
+    retain separate provenance; automatic names never replace human entry or
+    cluster decisions. With a roster
     the automatic member names are written as their own record, and lines the
     owner removed become document deletions (see ``recording_live_publication``),
     so no consumer needs the journal. Returns the receipt, or None when nothing
@@ -386,9 +380,7 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
             return None
         transcript = [e for e in doc.entries if e.entry_type == "transcript"]
         view = live_journal_view(ops, transcript)
-        names, detect_only = _human_names(view.names)
-        if detect_only and not view.attendees:
-            log.info("live speaker publication deferred %d detected names", detect_only)
+        names = view.names
         corrections = state_at(
             doc.history_checkpoint, doc.base_revision, doc.history, doc.revision
         )
@@ -398,10 +390,24 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
         entries = dict(value["entries"])
         by_id = {e.entry_id: e for e in transcript}
         added = 0
-        for entry_id, name in names.items():
+        for entry_id, (name, automatic_name) in names.items():
             if entries.get(entry_id, {}).get("provenance") == "human":
                 continue
             entry = by_id[entry_id]
+            cluster = value["assignments"].get(
+                scope_key(
+                    entry.run_id,
+                    entry.segment_id,
+                    entry.source,
+                    entry.cluster_label or "",
+                ),
+                {},
+            )
+            if automatic_name and cluster.get("provenance") == "human":
+                continue
+            # Unbound roster placeholders remain unresolved, as before.
+            if automatic_name and view.attendees and name not in view.attendees:
+                continue
             entries[entry_id] = {
                 "recording_id": recording_id,
                 "source_sha256": doc.source_sha256,
@@ -411,22 +417,12 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
                 "remember": False,
                 "confirm_whole_entry": True,
                 "name": name,
-                "provenance": "human",
+                "provenance": "live_detect" if automatic_name else "human",
                 "entry_id": entry_id,
                 "source": entry.source,
                 "action": LIVE_PUBLICATION_ACTION,
             }
             added += 1
-        if added and len(entries) > LIVE_PUBLICATION_MAX_ENTRIES:
-            # Each voice edit stores the whole entries map before and after, so a
-            # larger map would block every later human voice edit on this recording.
-            log.warning(
-                "live speaker publication skipped for %s: %d entry overrides exceed %d",
-                recording_id,
-                len(entries),
-                LIVE_PUBLICATION_MAX_ENTRIES,
-            )
-            added = 0
         removed = hide_removed_lines(corrections, transcript, view.excluded)
         automatic = {
             entry_id: name

@@ -41,6 +41,8 @@ MAC_NEARBY_RECEIVER = ROOT / "native" / "ScarecrowMac" / "ScarecrowNearbyReceive
 def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
     app = mac_source()
     exporter = MAC_SHARE_EXPORTER.read_text()
+    archive_path = MAC_SHARE_EXPORTER.parent / "Services"
+    archive = (archive_path / "ScarecrowRecordingArchiveOperations.swift").read_text()
 
     assert "public struct ScarecrowMacRecordingMetadataStore" in app
     assert 'sidecarName = ".recording-library-metadata.json"' in app
@@ -55,12 +57,45 @@ def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
     assert ".contextMenu {" in app
     for action in ('Button("Rename"', 'Button("Edit Details"', 'Button("Share Audio"'):
         assert action in app
-    recording_actions = app[app.index("var recordingsScreen") : app.index("func share")]
+    recording_start = app.index("var recordingsScreen")
+    recording_end = app.index("private var deviceAndTransferCard", recording_start)
+    recording_actions = app[recording_start:recording_end]
     assert 'Button("Retry' not in recording_actions
     assert 'Button("Send to iPhone' not in app
+    # Typed admission keeps every segment inside its validated library/session.
+    assert "ScarecrowRecordingArchiveOperations.AudioRead(" in exporter
+    assert (
+        "root: recordingsDirectory, session: session, inventory: inventory" in exporter
+    )
+    assert "segment.url.deletingLastPathComponent().standardizedFileURL" in archive
+    assert "== self.session" in archive
+    assert "self.session.deletingLastPathComponent() == self.root" in archive
+    assert "ScarecrowMacRecordingAudioInventory.directory(self.root)" in archive
+    assert "ScarecrowMacRecordingAudioInventory.directory(self.session)" in archive
+    assert "try admission.validateInventory()" in exporter
+    assert "try Identity(path: root).sameObject(as: rootIdentity)" in archive
+    assert "try Identity(path: session).sameObject(as: sessionIdentity)" in archive
+    # No-follow opens and descriptor/path equality protect bounded source reads.
     assert "resolvingSymlinksInPath" in exporter
-    assert "source.path.hasPrefix(rootPrefix)" in exporter
-    assert "Data(contentsOf: source" in exporter
+    assert "open(segment.url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)" in exporter
+    assert "fstat(descriptor, &value) == 0" in archive
+    assert "(value.st_mode & S_IFMT) == S_IFREG" in archive
+    assert "identity == admission.segmentIdentities[segment.url]" in exporter
+    assert "Identity(path: segment.url)" in exporter
+    assert "input.read(upToCount: 1024 * 1024)" in exporter
+    assert "count == segment.byteCount" in exporter
+    # Sharing copies all ordered segments into a newly owned, exclusive directory.
+    assert "row.enabledActions.contains(.shareAudio)" in exporter
+    assert "row.processingState == .complete" in exporter
+    assert (
+        r"channel.segments.map(\.number) == Array(1...channel.segments.count)"
+        in exporter
+    )
+    assert "for segment in channel.segments" in exporter
+    assert "mkdir(owned.path, S_IRWXU) == 0" in exporter
+    assert "O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW" in exporter
+    assert "current.sameObject(as: ownedIdentity)" in exporter
+    assert "urls.append(target)" in exporter
 
 
 def test_mac_library_location_picker_and_reconfiguration_contract() -> None:

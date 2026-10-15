@@ -94,7 +94,7 @@ struct ScarecrowRecordingDetailView: View {
                             .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                     }
                     if let summary = document.summaryText, !summary.isEmpty {
-                        ScarecrowSummaryMarkdownView(markdown: summary)
+                        ScarecrowRecordingInlineEditor(detail: detail, kind: "summary", text: summary)
                     } else { Text("No summary is available. The transcript remains available.") }
                     summaryVersionsBrowser
                 } else {
@@ -135,19 +135,7 @@ struct ScarecrowRecordingDetailView: View {
                     ScarecrowSummaryMarkdownView(markdown: summary)
                 } else { Text("No summary is available.").scarecrowFont(.caption) }
             }
-            if let explanation = detail.nonundoableExplanation {
-                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                    Text(explanation).fixedSize(horizontal: false, vertical: true)
-                    Button("Save without undo history") { Task { await detail.acknowledgeNonundoableSave() } }
-                    Button("Keep draft without saving") { detail.cancelNonundoableSave() }
-                }
-                .accessibilityIdentifier("scarecrow.recording.history.nonundoable")
-            } else if detail.draft.mutationID != nil {
-                HStack(spacing: ScarecrowDesign.Spacing.s) {
-                    Button("Retry save") { Task { await detail.retrySave() } }.disabled(!detail.canRetrySave)
-                    Button("Discard draft") { detail.discardDraft(); editing = false }.disabled(detail.isSaving || detail.isLoading)
-                }.buttonStyle(ScarecrowMacActionButtonStyle())
-            }
+            ScarecrowRecordingInlineStatus(detail: detail)
             if detail.hasDraft && (!editing || !detail.canEdit) {
                 DisclosureGroup("Retained draft") {
                     ForEach(detail.draft.texts.keys.sorted(), id: \.self) { key in
@@ -374,11 +362,7 @@ struct ScarecrowRecordingDetailView: View {
                                 .foregroundStyle(Self.sourceColor(entry.source))
                             if entry.isModified { Text("Corrected").scarecrowFont(.caption) }
                         }
-                        if editing && detail.canEdit {
-                            TextEditor(text: Binding(get: { detail.draft.texts[entry.id] ?? entry.text },
-                                set: { detail.setText($0, entry: entry) }))
-                                .frame(minHeight: 72).accessibilityLabel("Edit transcript wording")
-                        } else { Text(entry.text).frame(maxWidth: .infinity, alignment: .leading) }
+                        ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: entry.text, entry: entry)
                         if let shadowSuggestions {
                             ScarecrowShadowSuggestionList(suggestions: shadowSuggestions(entry.id))
                         }
@@ -390,39 +374,22 @@ struct ScarecrowRecordingDetailView: View {
                 ForEach(detail.notes) { note in
                     HStack(alignment: .top) {
                         Text(detail.document?.correctionStateAvailable == false ? "Annotation" : note.tag == "TASK" ? "Task" : "Note").scarecrowFont(.caption.monospaced()).foregroundStyle(Color.scarecrowAccent)
-                        if editing && detail.canEdit {
-                            TextEditor(text: Binding(get: { detail.draft.texts[note.id] ?? note.text },
-                                set: { detail.setText($0, entry: note) })).frame(minHeight: 60)
-                                .accessibilityLabel("Edit archived note wording")
-                        } else { Text(note.text) }
+                        ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: note.text, entry: note)
                     }
                 }
-                if editing && detail.canEdit {
-                    HStack(spacing: ScarecrowDesign.Spacing.s) {
-                        ForEach(["NOTE", "TASK"], id: \.self) { option in
-                            Button(option == "TASK" ? "Task" : "Note") { detail.setTag(option) }
-                                .buttonStyle(ScarecrowMacActionButtonStyle(
-                                    emphasis: detail.draft.tag == option ? .prominent : .standard))
-                                .accessibilityAddTraits(detail.draft.tag == option ? [.isSelected] : [])
-                                .accessibilityIdentifier("scarecrow.recording.annotation.\(option.lowercased())")
-                        }
-                    }
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Annotation type")
-                    TextEditor(text: Binding(get: { detail.draft.note }, set: { detail.setNote($0) }))
-                        .frame(minHeight: 60).accessibilityLabel("Add an archived note or task")
+                if let pending = detail.inlineDraft?.entry, pending.entryType == "note",
+                   !detail.notes.contains(where: { $0.id == pending.id }) {
+                    ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: "", entry: pending)
                 }
-            }
-            if editing || detail.hasDraft {
                 HStack {
-                    Button("Save changes") { Task { await detail.save(); if !detail.hasDraft { editing = false } } }
-                        .disabled(!detail.canEdit || !detail.hasDraft)
-                    Button("Cancel") { detail.cancel(); editing = false }
-                        .disabled(detail.isSaving || detail.draft.mutationID != nil)
-                }.buttonStyle(ScarecrowMacActionButtonStyle())
-            } else {
-                Button("Edit wording & notes") { editing = true }.disabled(!detail.canEdit)
-                    .buttonStyle(ScarecrowMacActionButtonStyle())
+                    Button("Add note", systemImage: "plus") { detail.beginInlineNote() }
+                    Menu("Annotation type") {
+                        Button("Add note") { detail.beginInlineNote() }
+                        Button("Add archived task") { detail.beginInlineNote(tag: "TASK") }
+                    }.labelsHidden()
+                }.buttonStyle(ScarecrowMacActionButtonStyle()).disabled(!detail.canEdit)
+                ScarecrowRecordingInlineEditor(detail: detail, kind: "tasks",
+                    text: ScarecrowRecordingDetailViewModel.taskLines(detail.document?.summaryText ?? "").joined(separator: "\n"))
             }
             Text("Legacy HTML, PDF and reports remain original-source snapshots. Selected summary freshness follows its verified input digest.")
                 .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)

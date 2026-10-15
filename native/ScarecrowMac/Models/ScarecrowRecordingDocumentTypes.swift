@@ -261,6 +261,7 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
     public let documentVersion: Int
     public let participantMetadata: ScarecrowParticipantMetadataEnvelope?
     public let featureMetadataData: Data
+    public let humanDraft: ScarecrowRecordingHumanDraft?
 
     public var correctionStateAvailable: Bool {
         !(conflictReason ?? "").hasPrefix("correction-state-unavailable:")
@@ -293,7 +294,8 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
         projectionDigest: String? = nil, mappingDigest: String? = nil, inputDigest: String? = nil,
         selectedSummaryVersionID: String? = nil, selectedSummaryInputDigest: String? = nil,
         selectedSummaryStale: Bool = false,
-        documentVersion: Int = 2, participantMetadata: ScarecrowParticipantMetadataEnvelope? = nil, featureMetadataData: Data = Data()
+        documentVersion: Int = 2, participantMetadata: ScarecrowParticipantMetadataEnvelope? = nil, featureMetadataData: Data = Data(),
+        humanDraft: ScarecrowRecordingHumanDraft? = nil
     ) {
         self.sessionID = sessionID
         self.sourceSHA256 = sourceSHA256
@@ -318,9 +320,12 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
         self.documentVersion = documentVersion
         self.participantMetadata = participantMetadata
         self.featureMetadataData = featureMetadataData
+        self.humanDraft = humanDraft
     }
 
     public static func fromPayload(_ payload: [String: Any]) -> ScarecrowRecordingDocument? {
+        let humanDraft = (payload["human_draft"] as? [String: Any]).flatMap(ScarecrowRecordingHumanDraft.decode)
+        if payload["human_draft"] != nil && humanDraft == nil { return nil }
         guard let sessionID = payload["session_id"] as? String, !sessionID.isEmpty,
               let sourceSHA256 = payload["source_sha256"] as? String, !sourceSHA256.isEmpty,
               let revision = recordingWireInteger(payload["revision"]), revision >= 0,
@@ -426,9 +431,54 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
             selectedSummaryInputDigest: unknownHistory ? nil : payload["selected_summary_input_digest"] as? String,
             selectedSummaryStale: recordingWireBoolean(payload["selected_summary_stale"]) ?? false,
             documentVersion: featureVersion, participantMetadata: unknownHistory ? nil : participantMetadata,
-            featureMetadataData: unknownHistory ? Data() : featureData
+            featureMetadataData: unknownHistory ? Data() : featureData,
+            humanDraft: unknownHistory ? nil : humanDraft
         )
     }
+}
+
+/// Payload-free durable transaction identity; effective text is supplied by document pages.
+public struct ScarecrowRecordingHumanDraft: Equatable, Sendable {
+    public let intentID: String
+    public let sequence: Int
+    public let kind: String
+    public let state: String
+    public let bindingData: Data
+    public let bindingDigest: String
+    public let payloadDigest: String
+    public let requestDigest: String
+    public let targetEntryIDs: [String]
+    public let capacityExplanation: String?
+    public var binding: [String: Any] {
+        (try? JSONSerialization.jsonObject(with: bindingData)) as? [String: Any] ?? [:]
+    }
+    public static func decode(_ raw: [String: Any]) -> Self? {
+        guard recordingWireInteger(raw["version"]) == 1,
+              let sequence = recordingWireInteger(raw["draft_sequence"]), sequence > 0,
+              let intent = raw["intent_id"] as? String, intent.hasPrefix("human-"),
+              let kind = raw["kind"] as? String, ["transcript", "summary", "tasks"].contains(kind),
+              let state = raw["state"] as? String, ["saved", "sealing", "committed", "cancelled"].contains(state),
+              let binding = raw["binding"] as? [String: Any], binding["intent_id"] as? String == intent,
+              binding["kind"] as? String == kind,
+              let bindingDigest = raw["binding_digest"] as? String,
+              let payloadDigest = raw["payload_digest"] as? String,
+              let requestDigest = raw["request_digest"] as? String,
+              let targets = raw["target_entry_ids"] as? [String], targets.count <= 256,
+              targets.allSatisfy({ !$0.isEmpty }), Set(targets).count == targets.count,
+              [bindingDigest, payloadDigest, requestDigest].allSatisfy({ $0.count == 64 && $0.allSatisfy { "0123456789abcdef".contains($0) } }),
+              (try? ScarecrowRecordingIntent.digest(binding)) == bindingDigest,
+              let data = try? JSONSerialization.data(withJSONObject: binding, options: [.sortedKeys]) else { return nil }
+        if let value = raw["capacity_explanation"], !(value is String) { return nil }
+        return .init(intentID: intent, sequence: sequence, kind: kind, state: state,
+                     bindingData: data, bindingDigest: bindingDigest, payloadDigest: payloadDigest, requestDigest: requestDigest,
+                     targetEntryIDs: targets, capacityExplanation: raw["capacity_explanation"] as? String)
+    }
+}
+
+public enum ScarecrowHumanDraftOperation: String { case save, seal, cancel }
+public enum ScarecrowHumanDraftResult {
+    case draft(ScarecrowRecordingHumanDraft)
+    case receipt(ScarecrowRecordingMutationReceipt)
 }
 
 public struct ScarecrowRecordingEntryEdit: Equatable, Sendable {

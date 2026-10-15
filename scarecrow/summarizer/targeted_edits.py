@@ -181,6 +181,8 @@ def publish_human_revision(
     pdf_adapter=None,
     parent_identity=None,
     admitted_input_digest=None,
+    preserve_action_items=True,
+    publication_guard=None,
 ):
     """Publish a truthful human child with no model ownership or calls."""
     from .footer import _split_summary_footer
@@ -198,7 +200,7 @@ def publish_human_revision(
     body, footer = _split_summary_footer(parent_text)
     hidden = ""
     marker = "\n## Action Items\n"
-    if marker in body:
+    if preserve_action_items and marker in body:
         hidden = marker + body.split(marker, 1)[1]
     replacement = edited_body.strip()
     if not replacement:
@@ -214,6 +216,7 @@ def publish_human_revision(
         select=select,
         html_renderer=html_renderer,
         pdf_adapter=pdf_adapter,
+        publication_guard=publication_guard,
     )
 
 
@@ -231,6 +234,7 @@ def publish_nonmodel_revision(
     source_provenance=None,
     html_renderer=None,
     pdf_adapter=None,
+    publication_guard=None,
 ):
     """Journal human/export identity, publish exclusively, then guard selection."""
     safe_id(admission_id)
@@ -294,20 +298,32 @@ def publish_nonmodel_revision(
         )
     if journal.path.exists() and journal.read():
         return GenerationOutcome(None, "unknown", "incomplete_admission")
-    journal.append(
-        {"kind": "admitted", "binding_digest": binding, "admission": value},
-        require_empty=True,
-    )
+    admitted_record = {
+        "kind": "admitted",
+        "binding_digest": binding,
+        "admission": value,
+    }
+    revision_record = {
+        "kind": origin + "_revision",
+        "summary_digest": value["summary_digest"],
+        "parent": parent,
+    }
+
+    def admit_before_publication(candidate):
+        # Durable human drafts may reject capacity before any admission or
+        # immutable child exists, allowing continued typing with the same intent.
+        publication_guard(candidate)
+        journal.append(admitted_record, require_empty=True)
+        journal.append(revision_record)
+
     version = None
     try:
-        journal.append(
-            {
-                "kind": origin + "_revision",
-                "summary_digest": value["summary_digest"],
-                "parent": parent,
-            }
-        )
-        records = journal.read()
+        if publication_guard is None:
+            journal.append(admitted_record, require_empty=True)
+            journal.append(revision_record)
+            records = journal.read()
+        else:
+            records = [admitted_record, revision_record]
         version = publish_admitted_summary(
             session,
             value,
@@ -318,6 +334,9 @@ def publish_nonmodel_revision(
             else digest(canonical([])),
             html_renderer=html_renderer,
             pdf_adapter=pdf_adapter,
+            publication_guard=admit_before_publication
+            if publication_guard is not None
+            else None,
         )
         journal.append(
             {
@@ -327,6 +346,12 @@ def publish_nonmodel_revision(
             }
         )
     except Exception as exc:
+        from scarecrow.recording_document import DocumentCapacityError
+
+        if isinstance(exc, DocumentCapacityError) and (
+            not journal.path.exists() or not journal.read()
+        ):
+            raise
         journal.append(
             {
                 "kind": "failed",

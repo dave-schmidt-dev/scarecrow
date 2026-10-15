@@ -264,3 +264,22 @@ def test_legacy_search_filters_only_known_incompatible_versions_without_loading(
     )
     assert response["payload"]["results"] == hits[:2]
     assert response["payload"]["incomplete"] is True
+
+
+def test_human_draft_requires_schema3_current_epoch_before_dispatch():
+    calls = []
+    runtime = SimpleNamespace(
+        document_store=SimpleNamespace(
+            load_document=lambda address: calls.append(address)
+        )
+    )
+    frame = {
+        "command": "recording_edit",
+        "recording_document_epoch": "current",
+        "payload": {"session_id": "synthetic", "human_draft": {"operation": "save"}},
+    }
+    for selected in (1, 2):
+        assert request_feature_error(frame, selected, "current", runtime)
+    assert request_feature_error(frame, 3, "old-epoch", runtime)
+    assert request_feature_error(frame, 3, "current", runtime) is None
+    assert calls == []
