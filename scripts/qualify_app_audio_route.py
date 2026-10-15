@@ -464,13 +464,16 @@ def main(argv=None, *, backend_factory=None, out=None, err=None):
                 prefix="app-audio-", dir=args.scratch_root
             ) as scratch,
         ):
-            factory = backend_factory or HostToneProbe
-            result = qualify(
-                factory(args, Path(scratch), progress),
-                candidate=args.candidate,
-                progress=progress,
-                live=backend_factory is None,
-            )
+            if backend_factory is None:
+                from app_audio_recorder_host import run_bundle_qualifier
+
+                result = run_bundle_qualifier(args, ROOT, Path(scratch), progress)
+            else:
+                result = qualify(
+                    backend_factory(args, Path(scratch), progress),
+                    candidate=args.candidate,
+                    progress=progress,
+                )
             json.dump(result, target, sort_keys=True)
             target.write("\n")
             target.flush()

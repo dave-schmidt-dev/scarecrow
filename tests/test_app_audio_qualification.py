@@ -476,3 +476,47 @@ def test_owned_identity_exception_does_not_emit_timeout_diagnostics():
         "error_kind": "exception",
     }
     assert probe.closed and not result["qualified"]
+
+
+def test_live_dispatch_reserves_single_receipt_and_cleans_exact_scratch(
+    tmp_path, monkeypatch
+):
+    import sys
+    from types import SimpleNamespace
+
+    output, scratch = tmp_path / "result.json", tmp_path / "scratch"
+    scratch.mkdir()
+    seen = []
+
+    def dispatched(args, root, owned, progress):
+        assert output.exists() and output.read_text() == ""
+        seen.append(owned)
+        return {
+            "candidate_id": args.candidate,
+            "qualified": False,
+            "synthetic_verified": False,
+            "state": "unavailable",
+            "checks": {},
+        }
+
+    monkeypatch.setitem(
+        sys.modules,
+        "app_audio_recorder_host",
+        SimpleNamespace(run_bundle_qualifier=dispatched),
+    )
+    code = module.main(
+        [
+            "--candidate",
+            "a" * 40,
+            "--owner-attended",
+            "--output",
+            str(output),
+            "--scratch-root",
+            str(scratch),
+        ],
+        out=io.StringIO(),
+        err=io.StringIO(),
+    )
+    assert code == 1 and len(seen) == 1 and not seen[0].exists()
+    assert not json.loads(output.read_text())["qualified"]
+    assert not list(scratch.iterdir())

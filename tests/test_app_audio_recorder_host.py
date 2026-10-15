@@ -1,0 +1,259 @@
+"""One real import-only native-host smoke; other child boundaries are injected."""
+
+import importlib.util
+import io
+import json
+import os
+import signal
+import subprocess
+import tarfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "app_audio_recorder_host", ROOT / "scripts/app_audio_recorder_host.py"
+)
+host = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(host)
+
+
+def test_actual_compiled_host_has_same_process_bundle_and_cp312_imports_only(tmp_path):
+    """No HAL APIs, streams, taps, playback or qualifier entry are invoked."""
+    source = tmp_path / "source"
+    source.mkdir()
+    archive = tmp_path / "candidate.tar"
+    subprocess.run(
+        [
+            "/usr/bin/git",
+            "-C",
+            str(ROOT),
+            "archive",
+            "--format=tar",
+            "--output",
+            str(archive),
+            "da7cce135dca400302fd651dba8279d25f013bb0",
+        ],
+        check=True,
+        timeout=30,
+    )
+    with tarfile.open(archive) as stream:
+        stream.extractall(source, filter="data")
+    # Test only the allowed new host code against an otherwise exact accepted
+    # snapshot. Dirty C3 working-copy source is never an import path.
+    (source / "scripts/app_audio_recorder_host.py").write_bytes(
+        (ROOT / "scripts/app_audio_recorder_host.py").read_bytes()
+    )
+    scratch = tmp_path / "host"
+    scratch.mkdir()
+    progress = []
+    result = host.run_embedded(
+        source, scratch, progress.append, mode="smoke", candidate="a" * 40
+    )
+    assert result["kind"] == "embedded-import-smoke"
+    assert result["native_pid"] == result["python_pid"] != os.getpid()
+    assert result["native_bundle"] == result["python_bundle"] == host.BUNDLE_ID
+    assert result["abi"] == [3, 12] and result["isolated"] == 1
+    assert result["site_import"] is False and result["candidate_source"] is True
+    assert set(result["modules"]) == {"numpy", "objc", "sounddevice", "CoreAudio"}
+    assert result["qualified"] is False and progress
+    info = __import__("plistlib").loads(
+        (scratch / "Recorder.app/Contents/Info.plist").read_bytes()
+    )
+    assert info["LSBackgroundOnly"] is True
+    assert (
+        info["NSMicrophoneUsageDescription"] and info["NSAudioCaptureUsageDescription"]
+    )
+
+
+@pytest.mark.parametrize("failure", ["timeout", "cancel", "output"])
+def test_owned_child_cleanup_on_timeout_cancellation_or_output_limit(
+    monkeypatch, failure
+):
+    class FakeProcess:
+        pid = 424242
+        returncode = None
+
+        def __init__(self):
+            self.stdout, writer = os.pipe()
+            os.write(writer, b"x" * (32 if failure == "output" else 0))
+            os.close(writer)
+            self.stdout = os.fdopen(self.stdout, "rb")
+            reader, writer = os.pipe()
+            os.close(writer)
+            self.stderr = os.fdopen(reader, "rb")
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout):
+            self.returncode = 0
+            return 0
+
+    process, signals = FakeProcess(), []
+    monkeypatch.setattr(host.subprocess, "Popen", lambda *a, **kw: process)
+    monkeypatch.setattr(host.os, "killpg", lambda pid, sig: signals.append((pid, sig)))
+    values = iter((0, 2))
+
+    def clock():
+        if (
+            failure == "cancel"
+            and process.stdout.closed is False
+            and values.__length_hint__() == 1
+        ):
+            raise KeyboardInterrupt
+        return next(values)
+
+    monkeypatch.setattr(host.time, "monotonic", clock)
+    if failure == "output":
+        monkeypatch.setattr(host, "MAX_REPLY", 8)
+    with pytest.raises(
+        KeyboardInterrupt if failure == "cancel" else host.HostUnavailableError
+    ):
+        host.run_owned(["injected"], timeout=1, progress=lambda _: None)
+    assert signals == [(process.pid, signal.SIGINT)]
+    assert process.stdout.closed and process.stderr.closed
+
+
+def test_graceful_cleanup_escalates_only_owned_child_group(monkeypatch):
+    signals, waits = [], []
+
+    def wait(timeout):
+        waits.append(timeout)
+        if len(waits) == 1:
+            raise subprocess.TimeoutExpired("injected", timeout)
+
+    process = SimpleNamespace(pid=424242, poll=lambda: None, wait=wait)
+    monkeypatch.setattr(host.os, "killpg", lambda pid, sig: signals.append((pid, sig)))
+    host.stop_owned(process)
+    assert signals == [(424242, signal.SIGINT), (424242, signal.SIGKILL)]
+    assert waits == [5, 5]
+
+
+def test_scratch_collision_preserves_existing_contents(tmp_path, monkeypatch):
+    directory = tmp_path / "Recorder.app/Contents/MacOS"
+    directory.mkdir(parents=True)
+    marker = directory / "keep"
+    marker.write_text("keep")
+    monkeypatch.setattr(host, "runtime_paths", lambda: (tmp_path,) * 4)
+    with pytest.raises(host.HostUnavailableError, match="scratch_collision"):
+        host.build_host(
+            tmp_path, lambda _: None, runner=lambda *a, **kw: pytest.fail("compile")
+        )
+    assert marker.read_text() == "keep"
+
+
+def test_archive_root_preserved_and_checkout_snapshots_requested_commit(tmp_path):
+    root, scratch = tmp_path / "archive", tmp_path / "scratch"
+    root.mkdir()
+    scratch.mkdir()
+    for name in (
+        "scripts/app_audio_recorder_host.py",
+        "scripts/qualify_app_audio_route.py",
+        "scarecrow/__init__.py",
+    ):
+        path = root / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("")
+    assert (
+        host.candidate_source(
+            root,
+            "a" * 40,
+            scratch,
+            lambda _: None,
+            runner=lambda *a, **kw: pytest.fail("archive has no git"),
+        )
+        == root
+    )
+    (root / ".git").write_text("gitdir: injected")
+    calls = []
+
+    def runner(command, **kwargs):
+        calls.append(command)
+        with tarfile.open(scratch / "candidate.tar", "w") as stream:
+            for name in (
+                "scripts/app_audio_recorder_host.py",
+                "scripts/qualify_app_audio_route.py",
+                "scarecrow/__init__.py",
+            ):
+                data = b""
+                item = tarfile.TarInfo(name)
+                item.size = len(data)
+                stream.addfile(item, io.BytesIO(data))
+
+    selected = host.candidate_source(
+        root, "a" * 40, scratch, lambda _: None, runner=runner
+    )
+    assert selected == scratch / "candidate" and calls[0][-1] == "a" * 40
+
+
+def test_host_failure_returns_bounded_unavailable_and_no_promotion(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        host,
+        "candidate_source",
+        lambda *a: (_ for _ in ()).throw(host.HostUnavailableError("private text")),
+    )
+    result = host.run_bundle_qualifier(
+        SimpleNamespace(candidate="a" * 40), tmp_path, tmp_path, lambda _: None
+    )
+    assert result["host_failure"] == "host_unavailable"
+    assert result["qualified"] is False and result["synthetic_verified"] is False
+    assert result["checks"] == {} and "private text" not in json.dumps(result)
+
+
+def test_runtime_paths_outer_isolated_no_site_uses_existing_venv(tmp_path):
+    script = """import importlib.util, json, pathlib, sys
+spec = importlib.util.spec_from_file_location('host', sys.argv[1])
+host = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host)
+site = host.runtime_paths()[-1]
+print(json.dumps({'prefix': sys.prefix, 'base': sys.base_prefix, 'site': str(site),
+                  'numpy_cp312': any('Tag: cp312-cp312-' in wheel.read_text()
+                                for wheel in site.glob('numpy-*.dist-info/WHEEL'))}))
+"""
+    completed = subprocess.run(
+        [
+            str(ROOT / ".venv/bin/python"),
+            "-I",
+            "-S",
+            "-c",
+            script,
+            str(ROOT / "scripts/app_audio_recorder_host.py"),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        timeout=15,
+    )
+    result = json.loads(completed.stdout)
+    assert result["prefix"] == result["base"]  # Causal CPython3.12 no-site condition.
+    assert Path(result["site"]) == ROOT / ".venv/lib/python3.12/site-packages"
+    assert result["numpy_cp312"] is True
+
+
+@pytest.mark.parametrize(
+    "problem", ["missing", "wrong_home", "wrong_abi", "wrong_implementation"]
+)
+def test_runtime_paths_rejects_unmatched_existing_venv_config(
+    tmp_path, monkeypatch, problem
+):
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    monkeypatch.setattr(host.sys, "executable", str(venv / "bin/python"))
+    if problem != "missing":
+        home = (
+            tmp_path if problem == "wrong_home" else Path(host.sys.base_prefix) / "bin"
+        )
+        version = "3.13.0" if problem == "wrong_abi" else "3.12.13"
+        implementation = "PyPy" if problem == "wrong_implementation" else "CPython"
+        (venv / "pyvenv.cfg").write_text(
+            f"home = {home}\nversion_info = {version}\n"
+            f"implementation = {implementation}\n"
+        )
+    with pytest.raises(host.HostUnavailableError, match="runtime_unavailable"):
+        host.runtime_paths()

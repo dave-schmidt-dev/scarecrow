@@ -374,6 +374,7 @@ TEST_FILES=(
   tests/test_tap_routing_owner.py
   tests/test_audio_app_inventory.py
   tests/test_app_audio_qualification.py
+  tests/test_app_audio_recorder_host.py
   tests/test_routing_activation.py
   tests/test_inv9_single_tap.py
   tests/test_audio_util.py
