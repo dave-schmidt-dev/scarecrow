@@ -31,6 +31,22 @@ def native_macos_version() -> tuple[int, int, int] | None:
         return None
 
 
+READBACK_MISMATCH_LABELS = frozenset(
+    {
+        "bundle_order",
+        "bundle_membership",
+        "bundle_multiplicity",
+        "uuid",
+        "exclusive",
+        "restore",
+        "mute",
+        "preserved",
+        "type",
+        "unknown",
+    }
+)
+
+
 class RoutingBindingUnavailableError(RuntimeError):
     """Required existing-tap property or complete process evidence is missing."""
 
@@ -237,6 +253,53 @@ class CATapRoutingBinding:
                 "tap topology properties unavailable"
             ) from exc
 
+    def _readback_mismatches(self, actual, expected, readback, preserved):
+        """Describe an already rejected readback without exposing any values.
+
+        Metadata is best effort: malformed fields cannot replace the original
+        binding failure. This function never decides whether policy is accepted.
+        """
+        from collections import Counter
+
+        labels = []
+        try:
+            if actual["tap_uuid"] != expected["tap_uuid"]:
+                labels.append("uuid")
+            if actual["bundle_ids"] != expected["bundle_ids"]:
+                bundles, wanted = actual["bundle_ids"], expected["bundle_ids"]
+                if max(len(bundles), len(wanted)) > MAX_APP_OBSERVATIONS:
+                    labels.append("unknown")
+                elif any(not isinstance(x, str) for x in (*bundles, *wanted)):
+                    labels.extend(("type", "unknown"))
+                else:
+                    counts, wanted_counts = Counter(bundles), Counter(wanted)
+                    if counts == wanted_counts:
+                        labels.append("bundle_order")
+                    else:
+                        if counts.keys() != wanted_counts.keys():
+                            labels.append("bundle_membership")
+                        if counts.keys() == wanted_counts.keys() or any(
+                            counts[key] != wanted_counts[key]
+                            for key in counts.keys() & wanted_counts.keys()
+                        ):
+                            labels.append("bundle_multiplicity")
+            for field, kind in (("exclusive", bool), ("restore", bool), ("mute", int)):
+                wrong_type = type(actual[field]) is not kind
+                if actual[field] != expected[field] or wrong_type:
+                    labels.append(field)
+                if wrong_type:
+                    labels.append("type")
+            kept = self._preserved_fields(readback)
+            if kept != preserved:
+                labels.append("preserved")
+            if any(
+                type(a) is not type(b) for a, b in zip(kept, preserved, strict=True)
+            ):
+                labels.append("type")
+        except Exception:
+            labels.append("unknown")
+        return tuple(dict.fromkeys(labels or ("unknown",)))
+
     def verify(self, binding, desired, current):
         """Exercise property application only in an explicitly injected fixture."""
         if not self.fixture_only:
@@ -371,9 +434,13 @@ class CATapRoutingBinding:
             or actual["restore"] is not True
             or type(actual["mute"]) is not int
         ):
-            raise RoutingBindingUnavailableError(
+            error = RoutingBindingUnavailableError(
                 "existing tap description readback mismatch"
             )
+            error.readback_mismatches = self._readback_mismatches(
+                actual, expected, readback, preserved
+            )
+            raise error
         if (
             production
             and not desired.bundle_ids

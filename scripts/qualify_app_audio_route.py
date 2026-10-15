@@ -119,6 +119,21 @@ _POSTSTART_STAGES = frozenset(
 )
 
 
+def _readback_labels(value):
+    """Project only finite property labels, never exception or native values."""
+    from scarecrow.tap_routing_binding import READBACK_MISMATCH_LABELS
+
+    if type(value) not in (tuple, list) or not 0 < len(value) <= len(
+        READBACK_MISMATCH_LABELS
+    ):
+        return ["unknown"]
+    if any(
+        type(item) is not str or item not in READBACK_MISMATCH_LABELS for item in value
+    ):
+        return ["unknown"]
+    return list(dict.fromkeys(value))
+
+
 def qualify(backend, *, candidate, progress, live=False):
     """Exercise same identities throughout; fakes cannot issue live qualification."""
     from scarecrow.tap_routing_binding import native_macos_version
@@ -232,6 +247,12 @@ def qualify(backend, *, candidate, progress, live=False):
                 "stage": stage if stage in _POSTSTART_STAGES else "unknown",
                 "error_kind": error_kind,
             }
+            if stage == "policy_apply" and error_kind == "readback":
+                metadata = getattr(backend, "policy_readback_mismatches", None)
+                if metadata is not None:
+                    result["qualification_failure"]["readback_mismatches"] = (
+                        _readback_labels(metadata)
+                    )
     finally:
         try:
             clean = backend.close()
@@ -416,6 +437,7 @@ class HostToneProbe:
 
     def apply(self, mode):
         self.policy_error_kind = "unknown"
+        self.policy_readback_mismatches = None
         from scarecrow.routing_activation import BindingReceipt
         from scarecrow.tap_routing_binding import RoutingBindingUnavailableError
 
@@ -455,6 +477,10 @@ class HostToneProbe:
                 self.policy_error_kind = _POLICY_ERROR_REASONS.get(
                     exc.args[0], "unknown"
                 )
+            if self.policy_error_kind == "readback":
+                metadata = getattr(exc, "readback_mismatches", None)
+                if metadata is not None:
+                    self.policy_readback_mismatches = _readback_labels(metadata)
             raise
 
     def restart_selected(self):
