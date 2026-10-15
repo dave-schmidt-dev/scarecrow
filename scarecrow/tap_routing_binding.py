@@ -8,6 +8,7 @@ activation additionally requires producer evidence and the owner-held host gate.
 from __future__ import annotations
 
 import ctypes
+from collections import Counter
 from dataclasses import dataclass
 
 from scarecrow.audio_app_inventory import (
@@ -33,7 +34,6 @@ def native_macos_version() -> tuple[int, int, int] | None:
 
 READBACK_MISMATCH_LABELS = frozenset(
     {
-        "bundle_order",
         "bundle_membership",
         "bundle_multiplicity",
         "uuid",
@@ -253,36 +253,80 @@ class CATapRoutingBinding:
                 "tap topology properties unavailable"
             ) from exc
 
+    @staticmethod
+    def _bundle_counts(values):
+        """Count exact validated identities without coercing or losing repeats."""
+        if not isinstance(values, (tuple, list)) or len(values) > MAX_APP_OBSERVATIONS:
+            return None
+        if any(
+            not isinstance(value, str)
+            or not value
+            or len(value) > 255
+            or value.strip() != value
+            or any(char.isspace() or ord(char) < 32 for char in value)
+            for value in values
+        ):
+            return None
+        return Counter(values)
+
+    @classmethod
+    def _policy_fields_match(cls, actual, expected):
+        """Compare bundle criteria as a multiset; all other policy fields stay exact.
+
+        CATapDescription bundleIDs names inclusion/exclusion criteria, not an
+        ordered route. Observed order is retained separately in binding output.
+        """
+        try:
+            keys = {"tap_uuid", "bundle_ids", "exclusive", "restore", "mute"}
+            if type(actual) is not dict or type(expected) is not dict:
+                return False
+            if actual.keys() != keys or expected.keys() != keys:
+                return False
+            bundles, wanted = (
+                cls._bundle_counts(actual["bundle_ids"]),
+                cls._bundle_counts(expected["bundle_ids"]),
+            )
+            return (
+                bundles is not None
+                and wanted is not None
+                and bundles == wanted
+                and isinstance(actual["tap_uuid"], str)
+                and isinstance(expected["tap_uuid"], str)
+                and actual["tap_uuid"] == expected["tap_uuid"]
+                and type(actual["exclusive"]) is bool
+                and type(expected["exclusive"]) is bool
+                and actual["exclusive"] == expected["exclusive"]
+                and actual["restore"] is True
+                and expected["restore"] is True
+                and type(actual["mute"]) is int
+                and type(expected["mute"]) is int
+                and actual["mute"] == expected["mute"]
+            )
+        except Exception:
+            return False
+
     def _readback_mismatches(self, actual, expected, readback, preserved):
         """Describe an already rejected readback without exposing any values.
 
         Metadata is best effort: malformed fields cannot replace the original
         binding failure. This function never decides whether policy is accepted.
         """
-        from collections import Counter
-
         labels = []
         try:
             if actual["tap_uuid"] != expected["tap_uuid"]:
                 labels.append("uuid")
-            if actual["bundle_ids"] != expected["bundle_ids"]:
-                bundles, wanted = actual["bundle_ids"], expected["bundle_ids"]
-                if max(len(bundles), len(wanted)) > MAX_APP_OBSERVATIONS:
-                    labels.append("unknown")
-                elif any(not isinstance(x, str) for x in (*bundles, *wanted)):
-                    labels.extend(("type", "unknown"))
-                else:
-                    counts, wanted_counts = Counter(bundles), Counter(wanted)
-                    if counts == wanted_counts:
-                        labels.append("bundle_order")
-                    else:
-                        if counts.keys() != wanted_counts.keys():
-                            labels.append("bundle_membership")
-                        if counts.keys() == wanted_counts.keys() or any(
-                            counts[key] != wanted_counts[key]
-                            for key in counts.keys() & wanted_counts.keys()
-                        ):
-                            labels.append("bundle_multiplicity")
+            counts = self._bundle_counts(actual["bundle_ids"])
+            wanted_counts = self._bundle_counts(expected["bundle_ids"])
+            if counts is None or wanted_counts is None:
+                labels.extend(("type", "unknown"))
+            elif counts != wanted_counts:
+                if counts.keys() != wanted_counts.keys():
+                    labels.append("bundle_membership")
+                if counts.keys() == wanted_counts.keys() or any(
+                    counts[key] != wanted_counts[key]
+                    for key in counts.keys() & wanted_counts.keys()
+                ):
+                    labels.append("bundle_multiplicity")
             for field, kind in (("exclusive", bool), ("restore", bool), ("mute", int)):
                 wrong_type = type(actual[field]) is not kind
                 if actual[field] != expected[field] or wrong_type:
@@ -414,7 +458,7 @@ class CATapRoutingBinding:
         }
         if (
             not current()
-            or self._read_fields(changed) != expected
+            or not self._policy_fields_match(self._read_fields(changed), expected)
             or self._preserved_fields(changed) != preserved
         ):
             raise RoutingBindingUnavailableError(
@@ -428,7 +472,7 @@ class CATapRoutingBinding:
         if not current():
             raise RoutingBindingUnavailableError("stale before publication")
         if (
-            actual != expected
+            not self._policy_fields_match(actual, expected)
             or self._preserved_fields(readback) != preserved
             or type(actual["exclusive"]) is not bool
             or actual["restore"] is not True
@@ -452,12 +496,12 @@ class CATapRoutingBinding:
             "state": "verified",
             "evidence_kind": "injected-hal-fixture",
             "tap_id": binding.tap_id,
-            "tap_uuid": binding.tap_uuid,
+            "tap_uuid": actual["tap_uuid"],
             "aggregate_id": binding.aggregate_id,
-            "bundle_ids": list(desired.bundle_ids),
-            "exclusive": desired.exclusive,
-            "process_restore_enabled": True,
-            "mute_behavior": 0,
+            "bundle_ids": list(actual["bundle_ids"]),
+            "exclusive": actual["exclusive"],
+            "process_restore_enabled": actual["restore"],
+            "mute_behavior": actual["mute"],
         }
 
 

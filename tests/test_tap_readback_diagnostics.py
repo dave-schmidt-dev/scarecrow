@@ -4,9 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from scarecrow.tap_routing_binding import RoutingBindingUnavailableError
+from scarecrow.tap_routing_binding import (
+    MAX_APP_OBSERVATIONS,
+    CATapRoutingBinding,
+    RoutingBindingUnavailableError,
+)
 from tests.test_app_audio_qualification import FakeProbe, module
-from tests.test_tap_routing_owner import APP, STOPPED, production_case
+from tests.test_tap_routing_owner import APP, STOPPED, Description, production_case
 
 
 @pytest.fixture(autouse=True)
@@ -65,7 +69,7 @@ def qualify_rejected(error):
 @pytest.mark.parametrize(
     "field,value,labels",
     [
-        ("bundles", (STOPPED, APP), ["bundle_order"]),
+        ("bundles", (APP, STOPPED, "private-extra"), ["bundle_membership"]),
         ("bundles", (APP, "private-bundle"), ["bundle_membership"]),
         ("bundles", (APP, STOPPED, STOPPED), ["bundle_multiplicity"]),
         ("bundles", (APP, APP), ["bundle_membership", "bundle_multiplicity"]),
@@ -108,7 +112,7 @@ def test_real_readback_failure_labels_and_qualifier_envelope(field, value, label
     ],
 )
 def test_malformed_exception_metadata_is_unknown_and_preserves_original_error(metadata):
-    error = rejected("bundles", (STOPPED, APP))
+    error = rejected("bundles", (APP, "private-bundle"))
     error.readback_mismatches = metadata
     failure = qualify_rejected(error)
     if metadata is None:
@@ -122,16 +126,16 @@ def test_malformed_diagnostic_getter_cannot_replace_original_readback_failure():
     desired.bundle_ids = (APP, STOPPED)
 
     def changed():
-        api.description.fields["bundles"] = (STOPPED, APP)
+        api.description.fields["bundles"] = (APP,)
         api.description.name = lambda: (_ for _ in ()).throw(ValueError("private"))
 
     api.on_set = changed
     with pytest.raises(RoutingBindingUnavailableError) as caught:
         adapter.verify_production(binding, desired, lambda: True, expected=expected)
     assert caught.value.args == ("existing tap description readback mismatch",)
-    assert caught.value.readback_mismatches == ("bundle_order", "unknown")
+    assert caught.value.readback_mismatches == ("bundle_membership", "unknown")
     assert qualify_rejected(caught.value)["readback_mismatches"] == [
-        "bundle_order",
+        "bundle_membership",
         "unknown",
     ]
 
@@ -176,3 +180,123 @@ def test_nonpolicy_stage_never_emits_even_valid_stale_metadata(stage):
         "error_kind": "exception",
     }
     assert probe.closed and not result["qualified"] and not result["synthetic_verified"]
+
+
+@pytest.mark.parametrize("exclusive", [False, True], ids=["include", "exclude"])
+@pytest.mark.parametrize("reordered_prepared", [False, True])
+def test_reordered_bundle_criteria_keep_same_graph_and_actual_readback(
+    monkeypatch, exclusive, reordered_prepared
+):
+    adapter, api, binding, desired, expected = production_case()
+    desired.bundle_ids, desired.exclusive = (APP, STOPPED), exclusive
+    if reordered_prepared:
+        original_selector = Description.__getattr__
+
+        def selector(description, name):
+            original = original_selector(description, name)
+            if name == "setBundleIDs_":
+                return lambda values: original(tuple(reversed(values)))
+            return original
+
+        monkeypatch.setattr(Description, "__getattr__", selector)
+    api.on_set = lambda: api.description.fields.__setitem__("bundles", (STOPPED, APP))
+    result = adapter.verify_production(
+        binding, desired, lambda: True, expected=expected
+    )
+    assert api.calls == [
+        ("read", binding.tap_id),
+        ("set", binding.tap_id),
+        ("read", binding.tap_id),
+    ]
+    assert (result["tap_id"], result["tap_uuid"], result["aggregate_id"]) == (
+        binding.tap_id,
+        binding.tap_uuid,
+        binding.aggregate_id,
+    )
+    assert result["bundle_ids"] == list(api.description.bundleIDs()) == [STOPPED, APP]
+    assert result["bundle_ids"] != list(desired.bundle_ids)
+    assert (
+        result["exclusive"] is exclusive and result["process_restore_enabled"] is True
+    )
+    assert result["mute_behavior"] == 0 and result["state"] == "verified"
+    assert (
+        result["receipt"] is None
+        and result["evidence_kind"] == "synthetic-catap-readback"
+    )
+    assert "bundle_order" not in module._readback_labels(["bundle_order"])
+
+
+class NonStringBundle:
+    def __str__(self):
+        pytest.fail("bundle values must never be coerced to strings")
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        (1,),
+        (True,),
+        (APP.encode(),),
+        (NonStringBundle(),),
+        ("",),
+        (" leading",),
+        ("embedded space",),
+        ("control\x00",),
+        ("x" * 256,),
+        (APP,) * (MAX_APP_OBSERVATIONS + 1),
+    ],
+)
+@pytest.mark.parametrize("stage", ["prepared", "readback"])
+def test_invalid_bundle_values_reject_before_receipt_without_string_coercion(
+    values, stage
+):
+    adapter, api, binding, desired, expected = production_case()
+    if stage == "prepared":
+        desired.bundle_ids = values
+    else:
+        api.on_set = lambda: api.description.fields.__setitem__("bundles", values)
+    with pytest.raises(RoutingBindingUnavailableError) as caught:
+        adapter.verify_production(binding, desired, lambda: True, expected=expected)
+    if stage == "prepared":
+        assert caught.value.args == ("stale or invalid prepared description",)
+        assert api.calls == [("read", binding.tap_id)]
+    else:
+        assert caught.value.args == ("existing tap description readback mismatch",)
+        assert caught.value.readback_mismatches == ("type", "unknown")
+        assert qualify_rejected(caught.value)["readback_mismatches"] == [
+            "type",
+            "unknown",
+        ]
+
+
+@pytest.mark.parametrize(
+    "key", ["tap_uuid", "bundle_ids", "exclusive", "restore", "mute"]
+)
+@pytest.mark.parametrize("bad_side", ["actual", "expected"])
+def test_policy_comparator_rejects_missing_or_extra_key_shape(key, bad_side):
+    expected = dict(
+        tap_uuid="fixture", bundle_ids=(APP,), exclusive=False, restore=True, mute=0
+    )
+    actual = dict(expected)
+    malformed = actual if bad_side == "actual" else expected
+    malformed.pop(key)
+    assert not CATapRoutingBinding._policy_fields_match(actual, expected)
+    malformed[key] = "unused"
+    malformed["private-extra-key"] = None
+    assert not CATapRoutingBinding._policy_fields_match(actual, expected)
+
+
+def test_multiset_comparison_preserves_requested_duplicate_counts():
+    expected = dict(
+        tap_uuid="fixture",
+        bundle_ids=(APP, APP, STOPPED),
+        exclusive=True,
+        restore=True,
+        mute=0,
+    )
+    actual = {**expected, "bundle_ids": (STOPPED, APP, APP)}
+    assert CATapRoutingBinding._policy_fields_match(actual, expected)
+    for wrong in ((APP, STOPPED), (APP, APP, APP, STOPPED)):
+        assert not CATapRoutingBinding._policy_fields_match(
+            {**actual, "bundle_ids": wrong}, expected
+        )
