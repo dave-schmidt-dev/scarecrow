@@ -280,6 +280,12 @@ def test_host_cleanup_attempts_every_resource_after_stop_restore_or_child_failur
         ("output_start", "own_output", "exception"),
         ("identity_exception", "owned_identity", "exception"),
         ("identity_timeout", "owned_identity", "timeout"),
+        ("identity_own_missing", "owned_identity", "timeout"),
+        ("identity_tones_missing", "owned_identity", "timeout"),
+        ("identity_both_missing", "owned_identity", "timeout"),
+        ("identity_unknown", "owned_identity", "timeout"),
+        ("identity_bundle_missing", "owned_identity", "timeout"),
+        ("identity_one_tone_missing", "owned_identity", "timeout"),
     ],
 )
 def test_host_startup_boundaries_emit_only_fixed_envelope_and_cleanup(
@@ -348,9 +354,39 @@ def test_host_startup_boundaries_emit_only_fixed_envelope_and_cleanup(
     monkeypatch.setattr(
         "scarecrow.tap_routing_binding.CATapRoutingBinding", lambda api: object()
     )
+    observations = []
+    expected_identity = {
+        "identity_timeout": (False, False, 0),
+        "identity_own_missing": (False, False, 2),
+        "identity_tones_missing": (True, True, 0),
+        "identity_both_missing": (False, False, 0),
+        "identity_unknown": (None, None, None),
+        "identity_bundle_missing": (True, False, 2),
+        "identity_one_tone_missing": (True, True, 1),
+    }
+
+    def identity_rows():
+        observations.append(True)
+        if boundary == "identity_exception":
+            fail()
+        if boundary not in expected_identity or len(observations) == 1:
+            return []
+        row_present, bundle_present, tones = expected_identity[boundary]
+        rows = [SimpleNamespace(pid=-1, bundle_id="PRIVATE-unrelated")]
+        if row_present:
+            rows.append(
+                SimpleNamespace(
+                    pid=module.os.getpid(),
+                    bundle_id="PRIVATE-owned" if bundle_present else None,
+                )
+            )
+        rows.extend(
+            SimpleNamespace(pid=-2, bundle_id=app[2]) for app in probe.apps[:tones]
+        )
+        return rows
+
     monkeypatch.setattr(
-        "scarecrow.tap_routing_binding.strict_process_observations",
-        lambda: fail() if boundary == "identity_exception" else [],
+        "scarecrow.tap_routing_binding.strict_process_observations", identity_rows
     )
     monkeypatch.setattr(module.subprocess, "run", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -362,14 +398,26 @@ def test_host_startup_boundaries_emit_only_fixed_envelope_and_cleanup(
             wait=lambda **kw: 0,
         ),
     )
-    clock = iter((0, 0, 11))
+    clock = iter((0, 11) if boundary == "identity_unknown" else (0, 0, 0, 11))
     monkeypatch.setattr(module.time, "monotonic", lambda: next(clock))
     monkeypatch.setattr(module.time, "sleep", lambda _: None)
     probe = module.HostToneProbe(
         SimpleNamespace(mic_uid="synthetic"), tmp_path, lambda _: None
     )
     result = module.qualify(probe, candidate="a" * 40, progress=lambda _: None)
-    assert result["startup_failure"] == {"startup_stage": stage, "error_kind": kind}
+    expected = {"startup_stage": stage, "error_kind": kind}
+    if kind == "timeout":
+        row, bundle, tones = expected_identity[boundary]
+        expected.update(
+            owned_row_present=row,
+            owned_bundle_present=bundle,
+            matched_owned_tone_count=tones,
+        )
+        assert len(observations) == (0 if boundary == "identity_unknown" else 2)
+    assert result["startup_failure"] == expected
+    assert "PRIVATE-owned" not in json.dumps(result)
+    assert "PRIVATE-unrelated" not in json.dumps(result)
+    assert all(app[2] not in json.dumps(result) for app in probe.apps)
     assert result["state"] == "unavailable"
     assert result["qualified"] is False and result["synthetic_verified"] is False
     assert private not in json.dumps(result)
@@ -386,6 +434,45 @@ def test_startup_failure_envelope_rejects_unlisted_backend_diagnostics():
     result = module.qualify(probe, candidate="a" * 40, progress=lambda _: None)
     assert result["startup_failure"] == {
         "startup_stage": "unknown",
+        "error_kind": "exception",
+    }
+    assert probe.closed and not result["qualified"]
+
+
+@pytest.mark.parametrize(
+    "row,bundle,count",
+    [("yes", 1, True), ([], {}, -1), (True, False, 3), (False, None, 1)],
+)
+def test_owned_identity_timeout_diagnostics_are_bounded_and_never_promote(
+    row, bundle, count
+):
+    probe = FakeProbe()
+    probe.startup_stage, probe.startup_error_kind = "owned_identity", "timeout"
+    probe.owned_row_present, probe.owned_bundle_present = row, bundle
+    probe.matched_owned_tone_count = count
+    probe.start = lambda: (_ for _ in ()).throw(RuntimeError("private"))
+    result = module.qualify(probe, candidate="a" * 40, progress=lambda _: None)
+    assert result["startup_failure"] == {
+        "startup_stage": "owned_identity",
+        "error_kind": "timeout",
+        "owned_row_present": row if type(row) is bool else None,
+        "owned_bundle_present": bundle if type(bundle) is bool else None,
+        "matched_owned_tone_count": count
+        if type(count) is int and 0 <= count <= 2
+        else None,
+    }
+    assert probe.closed and not result["qualified"] and not result["synthetic_verified"]
+
+
+def test_owned_identity_exception_does_not_emit_timeout_diagnostics():
+    probe = FakeProbe()
+    probe.startup_stage, probe.startup_error_kind = "owned_identity", "exception"
+    probe.owned_row_present = probe.owned_bundle_present = True
+    probe.matched_owned_tone_count = 2
+    probe.start = lambda: (_ for _ in ()).throw(RuntimeError("private"))
+    result = module.qualify(probe, candidate="a" * 40, progress=lambda _: None)
+    assert result["startup_failure"] == {
+        "startup_stage": "owned_identity",
         "error_kind": "exception",
     }
     assert probe.closed and not result["qualified"]

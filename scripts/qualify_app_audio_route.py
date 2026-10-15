@@ -161,6 +161,16 @@ def qualify(backend, *, candidate, progress, live=False):
                 if isinstance(kind, str) and kind in _STARTUP_ERROR_KINDS
                 else "exception",
             }
+            if stage == "owned_identity" and kind == "timeout":
+                for name in ("owned_row_present", "owned_bundle_present"):
+                    value = getattr(backend, name, None)
+                    result["startup_failure"][name] = (
+                        value if type(value) is bool else None
+                    )
+                count = getattr(backend, "matched_owned_tone_count", None)
+                result["startup_failure"]["matched_owned_tone_count"] = (
+                    count if type(count) is int and 0 <= count <= 2 else None
+                )
     finally:
         try:
             clean = backend.close()
@@ -194,6 +204,9 @@ class HostToneProbe:
         self.self_stream = None
         self.startup_stage = "dependencies"
         self.startup_error_kind = "exception"
+        self.owned_row_present = None
+        self.owned_bundle_present = None
+        self.matched_owned_tone_count = None
 
     def start(self):
         import numpy as np
@@ -292,11 +305,15 @@ class HostToneProbe:
         while time.monotonic() < deadline:
             rows = strict_process_observations()
             observed = {row.bundle_id for row in rows}
+            own_pid = os.getpid()
             own = {
-                row.bundle_id
-                for row in rows
-                if row.pid == os.getpid() and row.bundle_id
+                row.bundle_id for row in rows if row.pid == own_pid and row.bundle_id
             }
+            # Bounded diagnostics from this same observation; no extra query and
+            # no raw identity survives in the failure envelope.
+            self.owned_row_present = any(row.pid == own_pid for row in rows)
+            self.owned_bundle_present = bool(own)
+            self.matched_owned_tone_count = len(required & observed)
             if required <= observed and len(own) == 1:
                 self.own_ids = own
                 return
