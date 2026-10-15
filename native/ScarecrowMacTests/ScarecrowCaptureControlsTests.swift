@@ -636,6 +636,33 @@ final class ScarecrowCaptureControlsTests: XCTestCase {
         XCTAssertNil(model.captureNotice)
     }
 
+    func testRoutingDetailsAreTypedAndNegotiatedOnlyWhenAdvertised() async throws {
+        for value in ["0", "2", "true", "1.0"] {
+            XCTAssertThrowsError(try ScarecrowCaptureWire.snapshotPayload(["routing_details_version": value]))
+            XCTAssertThrowsError(try ScarecrowCaptureWire.updatePayload(["expected_revision": "0", "changes": "{\"mic_gain\":\"high\"}", "routing_details_version": value]))
+        }
+        let encoded = try ScarecrowBridgeFrameParser.command("capture_snapshot", payload: ["routing_details_version": "1"], requestID: "typed")
+        XCTAssertEqual(ScarecrowCaptureWire.integer(try dictionary(encoded)["payload"].flatMap { ($0 as? [String: Any])?["routing_details_version"] }), 1)
+        let update = try ScarecrowCaptureWire.updatePayload(["expected_revision": "0", "changes": "{\"mic_gain\":\"high\"}", "routing_details_version": "1"])
+        XCTAssertEqual(ScarecrowCaptureWire.integer(update["routing_details_version"]), 1)
+        XCTAssertThrowsError(try ScarecrowCaptureWire.snapshotPayload(["extra": "1"]))
+        let bridge = CaptureFakeBridge(); let model = CaptureFakeBridge.model(bridge)
+        try await bridge.hydrate(model)
+        XCTAssertNil(bridge.calls[0].payload["routing_details_version"])
+        model.capabilities.insert("capture_routing_details_v1")
+        model.requestCaptureSnapshot(); await bridge.dispatched(1)
+        XCTAssertEqual(bridge.calls[1].payload["routing_details_version"], "1")
+        bridge.reply(try CaptureFakeBridge.snapshot(), command: "capture_snapshot")
+        bridge.finish(1); await model.automaticMetadataRefreshTask?.value
+        model.selectRoutingMode(.all); await bridge.dispatched(2)
+        XCTAssertEqual(bridge.calls[2].payload["routing_details_version"], "1")
+        XCTAssertEqual(model.captureRoutingLabel, "Updating app selection…")
+        XCTAssertTrue(bridge.calls[2].payload["changes"]?.contains("all") == true)
+        bridge.reply(try CaptureFakeBridge.snapshot(revision: 1), command: "capture_preferences_update")
+        bridge.finish(2); await model.automaticMetadataRefreshTask?.value
+        XCTAssertNil(model.captureSnapshot?.routing?.applied)
+    }
+
     private func fixtures() throws -> [String: Any] {
         try dictionary(Data(Self.synthetic21_1.utf8))
     }

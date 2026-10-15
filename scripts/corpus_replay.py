@@ -451,6 +451,7 @@ class CorpusReplaySysCapture(SystemAudioCapture):
         """
         # Deliberately NOT calling SystemAudioCapture.__init__ — see the
         # class docstring's import-safety / no-hardware rationale.
+        self._clock = None  # Corpus audio has no production archive acknowledgement.
         self._sample_rate = sample_rate
         self._stt_sample_rate = sample_rate
         self._transcription_buffer = ChunkBuffer(

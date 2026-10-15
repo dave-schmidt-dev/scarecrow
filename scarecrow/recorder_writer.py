@@ -74,7 +74,7 @@ class RecorderWriterMixin:
                     log.exception("Failed to close/sync sound file")
                 self._sound_file = None
             complete = closed_ok and not (
-                self._writer_crashed or self._disk_write_failed
+                self._writer_crashed or self._write_extent_failed
             )
             if self._archive_registry is not None and not complete:
                 try:
@@ -125,7 +125,7 @@ class RecorderWriterMixin:
                 self._write_count += 1
                 self._last_write_at = time.monotonic()
         if error is not None or (self._clock is not None and not ok):
-            self._disk_write_failed = True
+            self._write_extent_failed = self._disk_write_failed = True
             self._last_warning = "Audio file write failed or extent unmeasured"
         if error is not None and not _is_soundfile_write_error(error):
             raise error

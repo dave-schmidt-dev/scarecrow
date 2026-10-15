@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -260,6 +261,7 @@ class ArchiveRegistry:
         self.session, self.recording_id = session, recording_id
         self.assets = {}
         self._retryable_preopen = set()
+        self._failed_context_assets = set()
 
     def _publish(self):
         atomic_json(
@@ -350,12 +352,78 @@ class ArchiveRegistry:
             )
             self._publish()
 
+    def append_context(self, previous, context, frames, *, current):
+        """Append a same-resource epoch at the writer's measured drained cursor.
+
+        The caller is the serialized writer after prior acknowledgements. This
+        changes no schema or asset identity; failed publication permanently
+        prevents this asset from being declared complete by a later Stop.
+        """
+        with self.session._mutation_lock:
+            integer(frames, "written_frames")
+            stem = canonical_asset_id(context.audio_asset_id)
+            asset = self.assets.get(stem)
+            if (
+                not callable(current)
+                or current() is not True
+                or asset is None
+                or asset["terminal_status"] != "writing"
+                or stem in self._failed_context_assets
+                or previous.wire_identity() not in asset["contexts"]
+                or previous.recording_id != self.recording_id
+                or frames < asset["written_frames"]
+                or any(
+                    getattr(context, key) != getattr(previous, key)
+                    for key in (
+                        "recording_id",
+                        "capture_generation",
+                        "source",
+                        "segment_id",
+                        "audio_asset_id",
+                        "sample_rate",
+                        "channel_layout",
+                        "resource_incarnation",
+                        "config_digest",
+                    )
+                )
+                or any(
+                    wire["clock_epoch_id"] == context.clock_epoch_id
+                    for wire in asset["contexts"]
+                )
+                or context.wire_identity() in asset["contexts"]
+                or sum(len(a["contexts"]) for a in self.assets.values()) >= MAX_CONTEXTS
+            ):
+                raise ArchiveSpanError("same-asset epoch admission unavailable")
+            asset["contexts"].append(context.wire_identity())
+            asset["written_frames"] = frames
+            try:
+                self._publish()
+                if current() is not True:
+                    raise ArchiveSpanError("same-asset epoch admission became stale")
+            except Exception:
+                self._failed_context_assets.add(stem)
+                asset.update(
+                    terminal_status="incomplete", unknown_reason="epoch commit failed"
+                )
+                # Best effort preserves an explicit failure after a stale late
+                # publication; a failed retry cannot authorize any subsequent PCM.
+                with contextlib.suppress(Exception):
+                    self._publish()
+                raise
+
+    def context_commit_failed(self, context):
+        """Whether an attempted epoch publication made this asset uncertain."""
+        with self.session._mutation_lock:
+            return context.audio_asset_id in self._failed_context_assets
+
     def terminal(self, context, frames, complete):
         with self.session._mutation_lock:
             integer(frames, "written_frames")
             asset = self.assets[context.audio_asset_id]
             if context.wire_identity() not in asset["contexts"]:
                 raise ArchiveSpanError("unknown terminal context")
+            if context.audio_asset_id in self._failed_context_assets:
+                raise OSError("prior epoch commit failed")
             asset.update(
                 written_frames=frames,
                 terminal_status="complete" if complete else "incomplete",

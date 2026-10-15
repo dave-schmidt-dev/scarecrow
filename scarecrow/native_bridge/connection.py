@@ -114,6 +114,7 @@ class ConnectionMixin:
                     "decisions",
                     "audio_controls",
                     "capture_snapshot",
+                    "capture_routing_details_v1",
                     "capture_preferences",
                     "capture_preferences_update",
                     "capture_inventory",

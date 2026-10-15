@@ -41,6 +41,59 @@ extension ScarecrowMacRootFlowUITests {
                                     file: file, line: line)
     }
 
+    func testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn() throws {
+        try launch(scenario: "capture-follow")
+        pressApp("scarecrow.audio.entry")
+        pressApp("scarecrow.audio.refresh")
+        let only = appElement("scarecrow.audio.routing.include")
+        waitFor(only, exists: true)
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: only)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed)
+        revealRoutingControl(only, downward: true)
+        only.click()
+        let music = appElement("scarecrow.audio.app.test.synthetic.music")
+        waitFor(music, exists: true)
+        revealRoutingControl(music, downward: true)
+        music.click()
+        waitForAudit {
+            let route = $0["capture_routing"] as? [String: Any]
+            return route?["included"] as? [String] == ["test.synthetic.music"] && route?["state"] as? String == "pending"
+        }
+        let pending = appElement(label: "Updating app selection…")
+        waitFor(pending, exists: true)
+        revealRoutingControl(pending, downward: true)
+        for (operation, state, label) in [("routing-active", "active", "App selection active"),
+                                           ("routing-failed", "failed", "App selection failed; system audio unavailable")] {
+            let request = try writeFixtureControl(scenario: "capture-follow", operation: operation)
+            waitForAudit {
+                let route = $0["capture_routing"] as? [String: Any]
+                return route?["control_request_id"] as? String == request && route?["state"] as? String == state
+                    && route?["qualified"] as? Bool == false && route?["live_audio"] as? Bool == false
+            }
+            pressApp("scarecrow.audio.refresh")
+            let status = appElement(label: label)
+            waitFor(status, exists: true)
+            revealRoutingControl(status, downward: true)
+        }
+        let all = appElement("scarecrow.audio.routing.all")
+        revealRoutingControl(all, downward: false)
+        all.click()
+        waitForAudit {
+            let route = $0["capture_routing"] as? [String: Any]
+            return route?["mode"] as? String == "all" && route?["state"] as? String == "active"
+                && route?["included"] as? [String] == ["test.synthetic.music"]
+        }
+        try writeReceipt(completed: true)
+    }
+
+    private func revealRoutingControl(_ item: XCUIElement, downward: Bool) {
+        let scroll = appElement("scarecrow.audio.scroll")
+        for _ in 0..<8 where !item.isHittable {
+            scroll.scroll(byDeltaX: 0, deltaY: downward ? -120 : 120)
+        }
+        XCTAssertTrue(item.isHittable, "Routing control or status must be visible")
+    }
+
     func testRootCaptureFollowAndParticipants() throws {
         try launch(scenario: "capture-follow")
         let ownedWindow = ownedFixtureWindow()

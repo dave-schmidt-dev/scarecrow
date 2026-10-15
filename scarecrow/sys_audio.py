@@ -341,6 +341,38 @@ class SystemAudioCapture(
         """Current buffer duration in seconds."""
         return self._transcription_buffer.buffer_seconds
 
+    def _write_item(self, item):
+        """Complete staged STT only after this item's measured writer receipt."""
+        staged = item[4] if len(item) > 4 else None
+        try:
+            envelope = super()._write_item(item)
+        except BaseException:
+            if staged is not None and self._routing_boundary is not None:
+                self._routing_boundary.fail_intake("routing writer failed")
+            raise
+        if staged is None:
+            if len(item) >= 4 and item[2] is not None and item[3] is not None:
+                ack = envelope
+                if ack is not None and item[3].clock.ledger.minted(ack):
+                    with self._lock:
+                        item[2]["start_sample"] = ack.archive_sample_start
+            return
+        raw, epoch, accepted_at = staged
+        boundary, ticket = self._routing_boundary, item[3]
+        if boundary is None:
+            return
+        if time.monotonic() - accepted_at > 2.0:
+            boundary.fail_intake("routing staged write expired")
+            return
+        from scarecrow.source_span_buffer import SourceSpan
+
+        boundary.release_written(
+            ticket,
+            envelope,
+            epoch,
+            lambda ack: self._ingest_tail(raw, SourceSpan((ack,))),
+        )
+
     def bind_source_clock(self, context, registry=None):
         """Bind owner-held raw archive identity before admitting PCM."""
         from scarecrow.source_clock_feed import PassiveSourceClock
@@ -375,34 +407,11 @@ class SystemAudioCapture(
         """Queue proven-count archive-only silence; never enter STT or meters."""
         from dataclasses import asdict
 
-        event = {"type": "routing_placeholder", **asdict(span), "state": "queued"}
         if span.sample_rate != self._sample_rate or not 0 < span.sample_count <= 262144:
             return False
-        with self._lock:
-            if not self._recording or len(self._placeholder_events) >= 600:
-                return False
-            self._placeholder_events.append(event)
-            ticket = (
-                self._clock.prepare(span.sample_count, audible=False)
-                if self._clock
-                else None
-            )
-            try:
-                self._write_queue.put_nowait(
-                    (
-                        "routing_placeholder",
-                        np.zeros(span.sample_count, dtype=np.int16),
-                        event,
-                        ticket,
-                    )
-                )
-            except queue.Full:
-                if ticket:
-                    ticket.clock.discard(ticket)
-                event["state"] = "queue_failed"
-                self._frames_dropped += 1
-                return False
-        return True
+        return self._queue_routing_placeholder(
+            span.sample_count, {"type": "routing_placeholder", **asdict(span)}
+        )
 
     @property
     def capture_progress(self) -> dict[str, int | float | bool]:

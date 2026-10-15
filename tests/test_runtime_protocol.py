@@ -159,3 +159,47 @@ def test_recording_live_event_wire_shape() -> None:
     )
     assert event.to_message()["event"] == "recording_live"
     assert event.to_message()["payload"]["seq"] == 1
+
+
+def test_optional_capture_wire_projection_is_pure_and_keeps_legacy_unapplied():
+    import pytest
+
+    from scarecrow.runtime_protocol import (
+        capture_control_projection,
+        capture_control_request,
+    )
+
+    name = CommandName.CAPTURE_SNAPSHOT
+    for invalid in (True, "1", 0, 2, None):
+        with pytest.raises(ValueError):
+            capture_control_request(name, {"routing_details_version": invalid})
+    with pytest.raises(ValueError, match="unexpected"):
+        capture_control_request(name, {"unrecognized": True})
+    assert capture_control_request(name, {}) == (
+        "capture_controls_snapshot",
+        (),
+        {},
+        None,
+    )
+    assert capture_control_request(name, {"routing_details_version": 1}) == (
+        "capture_controls_snapshot",
+        (),
+        {"routing_details_version": 1},
+        1,
+    )
+    routing = {
+        "desired": "include",
+        "applied": "include",
+        "state": "active",
+        "binding": {"state": "verified"},
+        "timing": {"availability": "available"},
+    }
+    source = {"routing": routing, "routing_details_version": 1}
+    legacy = capture_control_projection(name, source, None)
+    assert "routing_details_version" not in legacy
+    assert legacy["routing"]["applied"] is None
+    assert legacy["routing"]["state"] == "unsupported"
+    assert "binding" not in legacy["routing"]
+    assert legacy["routing"]["timing"] == {"availability": "unavailable"}
+    assert capture_control_projection(name, source, 1) == source
+    assert source["routing"] is routing and routing["applied"] == "include"

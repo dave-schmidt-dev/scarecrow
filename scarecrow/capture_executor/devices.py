@@ -348,7 +348,7 @@ class DeviceControlMixin:
             old_aec.stop()
 
         def clocked_recorder_factory(**kwargs):
-            recorder = self._recorder_factory(**kwargs)
+            recorder = self._factories.recorder_factory(**kwargs)
             self._bind_mic_clock(recorder, session, cfg, segment=next_segment)
             return recorder
 

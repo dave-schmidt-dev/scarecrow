@@ -13,6 +13,8 @@ from scarecrow.runtime_protocol import (
     RuntimeErrorCode,
     RuntimeResponse,
     _request_id,
+    capture_control_projection,
+    capture_control_request,
 )
 
 from .primitives import _attempted_command
@@ -23,22 +25,18 @@ class RuntimeCaptureControlsMixin:
 
     def _dispatch_capture_controls(self, command: RuntimeCommand) -> dict[str, object]:
         name, payload = command.name, command.payload
-        if name is CommandName.CAPTURE_SNAPSHOT:
-            result = self._call_capture_with("capture_controls_snapshot")
-        elif name is CommandName.CAPTURE_PREFERENCES:
-            result = self._call_capture_with("capture_preferences")
-        elif name is CommandName.CAPTURE_INVENTORY:
+        try:
+            action, args, options, detailed = capture_control_request(name, payload)
+        except ValueError as exc:
+            raise RuntimeCommandError(
+                RuntimeErrorCode.INVALID_COMMAND, str(exc)
+            ) from exc
+        result = self._call_capture_with(action, *args, **options)
+        if name is CommandName.CAPTURE_PREFERENCES_UPDATE and detailed == 1:
             result = self._call_capture_with(
-                "capture_inventory", payload.get("expected_revision")
+                "capture_controls_snapshot", routing_details_version=1
             )
-        else:
-            changes = payload.get("changes")
-            if not isinstance(changes, Mapping):
-                raise ValueError("changes must be an object")
-            result = self._call_capture_with(
-                "update_capture_preferences", changes, payload.get("expected_revision")
-            )
-        return dict(result)
+        return capture_control_projection(name, result, detailed)
 
     def _call_capture(
         self, action: str, payload: Mapping[str, object] | None = None

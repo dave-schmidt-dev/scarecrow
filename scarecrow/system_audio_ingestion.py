@@ -82,46 +82,120 @@ class SystemAudioIngestionMixin:
             self._lock.release()
 
     def _ingest_int16(self, raw: np.ndarray) -> None:
-        """Queue mono PCM16 frames and update the transcription buffer."""
-        archive_data = raw
-
-        # Public admission stays counted until this accepted handoff and its
-        # tail finish. Stop cannot signal the writer until that count is zero.
-        with self._lock:
-            paused = self._paused
-            now = time.monotonic()
-            with self._progress_lock:
-                if self._ingest_count == 0:
-                    self._first_ingest_at = now
-                self._last_ingest_at = now
-                self._ingest_count += 1
-            if paused:
-                archive_data = np.zeros_like(archive_data)
-            # raw holds pre-gain audio and is written to disk so replaying the
-            # archive produces the same signal levels as the live session.
-            clock = self._clock
-            ticket = clock.prepare(len(raw), audible=not paused) if clock else None
-            queued = True
-            try:
-                item = ("silence" if paused else "audio", archive_data)
-                self._write_queue.put_nowait((*item, None, ticket) if ticket else item)
-            except queue.Full:
-                queued = False
-                self._frames_dropped += 1
-            span = (
-                ticket.span
-                if ticket and queued
-                else (clock.discard(ticket) if ticket else None)
+        """Reserve, stage and queue without capture-to-boundary lock nesting."""
+        boundary = self._routing_boundary
+        epoch = boundary.staging_epoch if boundary is not None else None
+        ticket = None
+        try:
+            with self._lock:
+                paused = self._paused
+                now = time.monotonic()
+                with self._progress_lock:
+                    if self._ingest_count == 0:
+                        self._first_ingest_at = now
+                    self._last_ingest_at = now
+                    self._ingest_count += 1
+                clock = self._clock
+                ticket = clock.prepare(len(raw), audible=not paused) if clock else None
+            staged = epoch is not None and not paused
+            if staged and (ticket is None or not boundary.stage_ticket(ticket, epoch)):
+                raise RuntimeError("routing chunk staging unavailable")
+            item = (
+                "silence" if paused else "audio",
+                np.zeros_like(raw) if paused else raw,
             )
-
-        if not paused:
+            if staged:
+                item = (*item, None, ticket, (raw.copy(), epoch, now))
+            elif ticket:
+                item = (*item, None, ticket)
+            with self._lock:
+                self._write_queue.put_nowait(item)
+            span = ticket.span if ticket else None
+        except Exception as exc:
+            with self._lock:
+                self._frames_dropped += 1
+            span = None
+            if ticket is not None:
+                try:
+                    span = ticket.clock.discard(ticket)
+                except Exception:
+                    self._disk_write_failed = True
+            if boundary is not None:
+                boundary.fail_intake("routing reservation or queue handoff failed")
+                return
+            if not isinstance(exc, queue.Full):
+                raise
+            staged = False
+        if not paused and not staged:
             self._ingest_tail(raw, span) if span is not None else self._ingest_tail(raw)
+
+    def ingest_fenced_frames(self, count, epoch) -> bool:
+        """Keep paired archive time without allowing reservation errors to escape."""
+        if self._clock is None or not 0 < count <= 262144:
+            return False
+        return self._queue_routing_placeholder(
+            count,
+            {"type": "routing_placeholder", "policy_epoch": epoch},
+            require_clock=True,
+        )
+
+    def _queue_routing_placeholder(self, count, event, *, require_clock=False):
+        ticket = None
+        try:
+            with self._lock:
+                if (
+                    not self._recording
+                    or self._source_closing
+                    or self._disk_write_failed
+                    or len(self._placeholder_events) >= 600
+                ):
+                    raise RuntimeError("routing placeholder unavailable")
+                ticket = (
+                    self._clock.prepare(count, audible=False) if self._clock else None
+                )
+                if require_clock:
+                    if ticket is None:
+                        raise RuntimeError("routing placeholder clock unavailable")
+                    ctx = ticket.reservation.context
+                    event.update(
+                        source_id=ctx.resource_incarnation,
+                        segment=int(ctx.segment_id),
+                        start_sample=None,
+                        sample_count=count,
+                        sample_rate=ctx.sample_rate,
+                        capture_generation=ctx.capture_generation,
+                        routing_revision=ctx.routing_revision,
+                        reservation_id=ticket.reservation.receipt_id,
+                        clock_epoch_id=ctx.clock_epoch_id,
+                    )
+                event["state"] = "queued"
+                self._placeholder_events.append(event)
+                self._write_queue.put_nowait(
+                    ("routing_placeholder", np.zeros(count, np.int16), event, ticket)
+                )
+            return True
+        except Exception:
+            with self._lock:
+                event["state"] = "queue_failed"
+                self._frames_dropped += 1
+            if ticket is not None:
+                try:
+                    ticket.clock.discard(ticket)
+                except Exception:
+                    self._disk_write_failed = True
+            boundary = self._routing_boundary
+            if boundary is not None:
+                boundary.fail_intake(
+                    "routing placeholder reservation or handoff failed"
+                )
+            return False
 
     def _ingest_tail(self, raw: np.ndarray, span=None) -> None:
         """Meter + transcription-buffer work that follows the writer hand-off.
 
-        Runs outside the handoff lock while public source admission remains
-        counted. None of this work may reach the writer.
+        Legacy ingestion remains counted through this tail. Staged tails run
+        inside the writer acknowledgement lifetime, after queue admission ends.
+        This work never queues another archive write.
         """
         # Apply gain to a separate copy used only for the transcription
         # buffer and peak meter.

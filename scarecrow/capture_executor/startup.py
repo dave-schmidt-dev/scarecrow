@@ -76,6 +76,13 @@ class StartupMixin:
                     )
                     self._far_sink_holder.target = self._sys_capture.ingest_frames
                 self._aec_capture = self._make_aec(handle)
+                # Binding the aggregate revokes any prior intake. Re-prove only
+                # the explicit legacy fixture after that identity transition.
+                boundary = self._system_boundary
+                if boundary is not None and boundary.provenance is not None:
+                    proof = boundary.fresh_proof()
+                    if proof is not None:
+                        boundary.resume(proof)
                 transferred = self._aec_capture is not None
                 if transferred:
                     self._mic_tap_handle = None

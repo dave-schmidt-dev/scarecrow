@@ -14,6 +14,26 @@ extension ScarecrowLocalRecorderViewModel {
     public var supportsCapturePreferences: Bool {
         connectionState == .connected && capabilities.isSuperset(of: ["capture_snapshot", "capture_preferences_update"])
     }
+    public var supportsRoutingDetails: Bool { capabilities.contains("capture_routing_details_v1") }
+    private var routingDetailsPayload: [String: String] {
+        supportsRoutingDetails ? ["routing_details_version": "1"] : [:]
+    }
+    public var captureRoutingLabel: String {
+        if captureRefreshRequired { return "App audio status unknown; refresh required" }
+        if queuedCaptureEdit?.routingMode != nil || queuedCaptureEdit?.includeBundleIDs != nil
+            || queuedCaptureEdit?.excludeBundleIDs != nil { return "Updating app selection…" }
+        if captureRequest?.command == "capture_preferences_update",
+           captureIntent.routingMode != nil || captureIntent.includeBundleIDs != nil || captureIntent.excludeBundleIDs != nil {
+            return "Updating app selection…"
+        }
+        guard captureSnapshot != nil else { return "App audio status unknown; refresh required" }
+        switch captureSnapshot?.routing?.state {
+        case "active": return "App selection active"
+        case "pending": return "Updating app selection…"
+        case "failed": return "App selection failed; system audio unavailable"
+        default: return captureSnapshot?.preferences?.routingMode == .all ? "System audio includes all apps." : "Selection saved; app filtering unavailable"
+        }
+    }
     public var canEditCapturePreferences: Bool {
         supportsCapturePreferences && captureSnapshot?.preferences?.schemaVersion == 1
             && captureSnapshot?.preferences?.revision != nil
@@ -32,7 +52,7 @@ extension ScarecrowLocalRecorderViewModel {
     }
     public var captureApps: [ScarecrowCaptureApp] {
         var apps = captureSnapshot?.selectionApps ?? []
-        var seen = Set(apps.map(\.bundleID))
+        var seen = Set(apps.compactMap(\.bundleID))
         let remembered = selectedCaptureApps(mode: .include) + selectedCaptureApps(mode: .exclude)
         for id in remembered where seen.insert(id).inserted {
             apps.append(.init(bundleID: id, pids: nil, running: false, outputActive: nil, selectable: nil))
@@ -54,7 +74,7 @@ extension ScarecrowLocalRecorderViewModel {
             return "App inventory \(inventory.availability ?? "unknown"): \(inventory.error ?? "freshness unknown")"
         }
         if (inventory.apps ?? []).contains(where: { $0.isSelectable && $0.outputActive == true }) {
-            return "App inventory available; runtime filtering unsupported"
+            return "Apps playing audio"
         }
         if (inventory.apps ?? []).contains(where: { $0.isSelectable && $0.outputActive == nil }) {
             return "Output eligibility unknown"
@@ -70,16 +90,16 @@ extension ScarecrowLocalRecorderViewModel {
             : captureIntent.excludeBundleIDs ?? captureSnapshot?.preferences?.excludeBundleIDs ?? []
     }
     public func selectRoutingMode(_ mode: ScarecrowCaptureRoutingMode) {
-        guard mode != .all else { return }
         editCapturePreferences(.init(routingMode: mode))
     }
     public func selectCaptureApp(_ app: ScarecrowCaptureApp, selected: Bool) {
         let mode = desiredRoutingMode == .all ? ScarecrowCaptureRoutingMode.exclude : desiredRoutingMode
         let old = selectedCaptureApps(mode: mode)
         // Remembered missing rows can be removed, but cannot manufacture eligibility.
-        guard app.isSelectable || (!selected && old.contains(app.bundleID)),
-              app.bundleID != "com.zerodelta.scarecrow.mac" else { return }
-        let ids = selected ? Array(Set(old + [app.bundleID])).sorted() : old.filter { $0 != app.bundleID }
+        guard let id = app.bundleID,
+              (app.isSelectable && isAppInventoryAvailable) || (!selected && old.contains(id) && app.running == false),
+              id != "com.zerodelta.scarecrow.mac" else { return }
+        let ids = selected ? Array(Set(old + [id])).sorted() : old.filter { $0 != id }
         editCapturePreferences(mode == .include ? .init(includeBundleIDs: ids) : .init(excludeBundleIDs: ids))
     }
 
@@ -133,14 +153,14 @@ extension ScarecrowLocalRecorderViewModel {
         if pendingCaptureRead {
             pendingCaptureRead = false
             command = "capture_snapshot"
-            payload = [:]
+            payload = routingDetailsPayload
             revision = nil
         } else if let edit = queuedCaptureEdit, canEditCapturePreferences, !captureRefreshRequired,
                   let current = captureSnapshot?.preferences?.revision,
                   let encoded = try? edit.payload(expectedRevision: current) {
             queuedCaptureEdit = nil
             command = "capture_preferences_update"
-            payload = encoded
+            payload = encoded.merging(routingDetailsPayload) { _, value in value }
             revision = current
         } else {
             return false

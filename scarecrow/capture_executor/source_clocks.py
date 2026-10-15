@@ -55,36 +55,44 @@ def bind_source_factories(owner, session):
         ("_recorder_factory", "mic"),
         ("_sys_capture_factory", "sys"),
     ):
-        original_name = "_archive_original" + attribute
-        original = getattr(owner, original_name, None)
-        if original is None:
-            original = getattr(owner, attribute)
-            setattr(owner, original_name, original)
+        original = getattr(owner, attribute)
+        own_wrapper = getattr(original, "_scarecrow_clock_factory", None)
+        if isinstance(own_wrapper, tuple) and own_wrapper[0] is original:
+            original = own_wrapper[1]
 
         def make_factory(original_factory, source_name):
             from functools import wraps
 
             @wraps(original_factory)
             def factory(*args, **kwargs):
+                current_session = owner.session
+                if (
+                    current_session is None
+                    and owner.live_turn_sink.live_recording_id
+                    == session.session_dir.name
+                ):
+                    current_session = session
                 path = Path(
                     kwargs["output_path"] if "output_path" in kwargs else args[0]
                 )
                 match = ASSET_RE.fullmatch(path.stem)
                 if (
                     match is None
-                    or path.parent.resolve() != session.session_dir.resolve()
+                    or current_session is None
+                    or path.parent.resolve() != current_session.session_dir.resolve()
                 ):
                     raise ValueError("archive replacement address mismatch")
                 resource = original_factory(*args, **kwargs)
                 bind_source_clock(
                     owner,
                     resource,
-                    session,
+                    current_session,
                     source_name,
                     segment=int(match.group(2) or "1"),
                 )
                 return resource
 
+            factory._scarecrow_clock_factory = (factory, original_factory)
             return factory
 
         setattr(owner, attribute, make_factory(original, source))

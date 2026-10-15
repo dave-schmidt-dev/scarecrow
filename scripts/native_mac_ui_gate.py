@@ -35,6 +35,7 @@ CASES = (
     "testRootHelpFocusRecovery",
     "testRootLegacyRecoverySuccess",
     "testRootCaptureFollowAndParticipants",
+    "testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn",
 )
 RUNNER_BUNDLE_ID = "com.zerodelta.scarecrow.mac.project-root-ui-tests.xctrunner"
 
@@ -355,7 +356,7 @@ def unregistered_on_exit(staging: Path, progress: Callable):
 def run_mac_ui_tests(
     root: Path, *, run: Callable, progress: Callable, xcode_timeout: float
 ) -> None:
-    """Build then run three real UI journeys under the caller's canonical UI lock."""
+    """Run registered UI journeys under the caller's canonical UI lock."""
     cache = root / ".build/native-ui-derived-data"
     run_id = str(uuid.uuid4()).upper()
     retired_run_ids = parse_retired_run_ids(

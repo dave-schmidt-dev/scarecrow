@@ -16,6 +16,8 @@ from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.native_runtime.primitives import NullCaptureOwner
 from scarecrow.runtime_protocol import RuntimeState
 from tests._native_runtime_support import command
+from tests.test_routing_activation import production_owner as production_owner
+from tests.test_system_routing_boundary import staged_capture as staged_capture
 
 
 def test_snapshots_are_lazy_for_headless_null_and_adapter(tmp_path):
@@ -495,3 +497,301 @@ def test_start_callbacks_obey_retained_mutes_and_saved_gains(
             assert snapshot["gain"][source]["state"] == "applied"
     finally:
         runtime.shutdown()
+
+
+def test_direct_preference_edit_queues_owner_work_without_synchronous_reconcile(
+    tmp_path,
+    monkeypatch,
+):
+    owner = HeadlessCaptureExecutor(
+        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json")
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    calls = []
+    monkeypatch.setattr(
+        owner._tap_routing, "reconcile", lambda *args: calls.append(args)
+    )
+    try:
+        result = owner.update_capture_preferences({"routing_mode": "include"}, 0)
+        assert result["preferences"]["routing_mode"] == "include"
+        assert not calls
+        assert owner._system_boundary is None
+        assert owner._system_capture_mode == "legacy_unqualified"
+        assert owner._tap_routing._requested == 1
+        assert result["routing"]["applied"] is None
+    finally:
+        runtime.shutdown()
+
+
+def test_owner_worker_publishes_only_fully_bound_lazy_boundary(tmp_path, monkeypatch):
+    owner = HeadlessCaptureExecutor(
+        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json")
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    caller, installed = threading.get_ident(), []
+    original = owner._tap_routing._install_boundary
+
+    def observed(preferences):
+        installed.append(threading.get_ident())
+        original(preferences)
+
+    monkeypatch.setattr(owner._tap_routing, "_install_boundary", observed)
+    try:
+        owner.update_capture_preferences({"routing_mode": "include"}, 0)
+        assert owner._system_boundary is None
+        response = runtime.dispatch(
+            command(
+                "capture_preferences_update",
+                changes={"exclude_bundle_ids": ["com.example.other"]},
+                expected_revision=1,
+            )
+        )
+        assert response.ok and installed and installed[0] != caller
+        assert owner._system_boundary is not None
+        assert owner._system_capture_mode == "strict"
+        owner._system_boundary.known = True
+        response = runtime.dispatch(
+            command(
+                "capture_preferences_update",
+                changes={"mic_gain": "high"},
+                expected_revision=2,
+            )
+        )
+        assert response.ok and not owner._system_boundary.reference_ready
+    finally:
+        runtime.shutdown()
+
+
+def test_stage_registration_never_holds_capture_lock_and_stop_is_bounded(
+    staged_capture, monkeypatch
+):
+    import time
+
+    capture, boundary, _current, _receipts, _completed, _acknowledged = staged_capture
+    assert boundary.admit_intake(capture._clock, current=lambda: True)
+    stage = boundary.stage_ticket
+    unlocked = []
+
+    def checked(ticket, epoch):
+        acquired = capture._lock.acquire(blocking=False)
+        unlocked.append(acquired)
+        if acquired:
+            capture._lock.release()
+        return stage(ticket, epoch)
+
+    monkeypatch.setattr(boundary, "stage_ticket", checked)
+    capture.ingest_frames(np.full(160, 0.25, np.float32))
+    capture.stop(deadline=time.monotonic() + 1)
+    assert unlocked == [True] and capture.is_durably_closed
+
+
+def test_synthetic_include_recovery_then_verified_all_restore_with_closed_host_gate(
+    production_owner,
+    staged_capture,
+    monkeypatch,
+):
+    """Controlled policy admits software integration, never native CATap evidence."""
+    from dataclasses import replace
+
+    from scarecrow.routing_activation import binding_reason
+    from scarecrow.system_routing_boundary import attach_boundary
+
+    rig = production_owner
+    capture, boundary, _current, _receipts, _completed, _acknowledged = staged_capture
+    owner, routing = rig.owner, rig.owner._tap_routing
+    owner._system_boundary, owner._sys_capture = boundary, capture
+    owner._qualified_app_audio_route = "same-tap"
+    cfg = SimpleNamespace(ROUTING_HOST_GATE_OPEN=True)
+    monkeypatch.setattr(owner, "_default_cfg", lambda: cfg)
+    native_policy = binding_reason
+    controlled = {}
+    verify = routing.adapter.verify_production
+
+    def synthetic_verify(*args, expected, **kwargs):
+        result = verify(*args, expected=expected, **kwargs)
+        assert result["receipt"] is None  # Real policy did not mint native evidence.
+        receipt = replace(expected, evidence_kind="explicit-synthetic-restore-test")
+        assert native_policy(receipt, expected) is not None
+        controlled[id(receipt)] = (receipt, expected)
+        return {**result, "receipt": receipt}
+
+    monkeypatch.setattr(routing.adapter, "verify_production", synthetic_verify)
+    monkeypatch.setattr(
+        "scarecrow.routing_activation.binding_reason",
+        lambda receipt, expected: (
+            None
+            if controlled.get(id(receipt)) == (receipt, expected)
+            else "synthetic mismatch"
+        ),
+    )
+    attach_boundary(owner)
+    result = rig.runtime.dispatch(
+        command(
+            "capture_preferences_update",
+            changes={
+                "routing_mode": "include",
+                "include_bundle_ids": ["com.example.app"],
+            },
+            expected_revision=0,
+        )
+    )
+    assert result.ok and boundary.reference_ready and routing._filter_attempted
+    completed = threading.Event()
+    tail = capture._ingest_tail
+
+    def observed(*args):
+        tail(*args)
+        completed.set()
+
+    monkeypatch.setattr(capture, "_ingest_tail", observed)
+    capture.ingest_frames(np.full(160, 0.25, np.float32))
+    assert completed.wait(1)
+    assert routing.activation(capture.source_clock_ack)["applied"] is True
+    detailed = owner.capture_controls_snapshot(routing_details_version=1)
+    assert (
+        detailed["routing"]["applied"] is None
+    )  # Synthetic receipt stays unqualified.
+    assert detailed["routing"]["receipt"] is None
+    owner._capture_generation = 2
+    assert routing.activation(capture.source_clock_ack)["applied"] is None
+    owner._capture_generation = 1
+    assert routing.activation(capture.source_clock_ack)["applied"] is True
+    boundary.fail_intake("synthetic transient failure")
+    assert boundary.take_recovery_request() and not boundary.take_recovery_request()
+    routing.request_refresh(recovery=True)
+    routing.flush_requested()
+    assert routing._pending.wait(2).ok and boundary.reference_ready
+    cfg.ROUTING_HOST_GATE_OPEN = False
+    result = rig.runtime.dispatch(
+        command(
+            "capture_preferences_update",
+            changes={"routing_mode": "all"},
+            expected_revision=1,
+        )
+    )
+    assert result.ok and boundary.reference_ready
+    assert routing._baseline_restored and not routing._filter_attempted
+    assert routing._binding_receipt.evidence_kind == "explicit-synthetic-restore-test"
+    assert capture._clock_context.routing_revision == "2"
+    completed.clear()
+    capture.ingest_frames(np.full(160, 0.5, np.float32))
+    assert completed.wait(1) and capture.source_clock_ack.archive_sample_start == 160
+    # Closed filter gate never becomes a claimed applied filter, even on restore.
+    assert routing.activation(capture.source_clock_ack)["applied"] is None
+    effects = (len(rig.api.calls), len(rig.observations))
+    snapshot = owner._preferences_store.snapshot()
+    assert routing.reconcile(None, snapshot)["state"] == "verified"
+    assert effects == (len(rig.api.calls), len(rig.observations))
+    assert boundary.reference_ready
+
+
+@pytest.mark.parametrize("version", [None, 1, True, "1", 0, 2, 1.0])
+def test_routing_details_negotiation_retains_legacy_and_never_promotes_intent(
+    tmp_path, version
+):
+    owner = HeadlessCaptureExecutor(
+        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json")
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    option = {} if version is None else {"routing_details_version": version}
+    try:
+        response = runtime.dispatch(command("capture_snapshot", **option))
+        valid = version is None or (type(version) is int and version == 1)
+        assert response.ok is valid
+        if not valid:
+            assert response.error_code.value == "invalid_command"
+            return
+        assert ("routing_details_version" in response.payload) is (version == 1)
+        assert response.payload["routing"]["applied"] is None
+        updated = runtime.dispatch(
+            command(
+                "capture_preferences_update",
+                changes={"routing_mode": "include"},
+                expected_revision=0,
+                **option,
+            )
+        )
+        assert updated.ok and updated.payload["routing"]["state"] == "unsupported"
+        assert updated.payload["routing"]["applied"] is None
+        legacy = runtime.dispatch(command("capture_snapshot"))
+        assert (
+            "receipt" not in legacy.payload["routing"]
+            and "binding" not in legacy.payload["routing"]
+        )
+        assert legacy.payload["gain"] == updated.payload["gain"]
+    finally:
+        runtime.shutdown()
+
+
+def test_capture_payload_version_validation_precedes_owner_effects(tmp_path):
+    owner = HeadlessCaptureExecutor(
+        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json")
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    try:
+        for extra in (
+            {"routing_details_version": False},
+            {"routing_details_version": 1, "extra": 1},
+        ):
+            result = runtime.dispatch(
+                command(
+                    "capture_preferences_update",
+                    changes={"routing_mode": "include"},
+                    expected_revision=0,
+                    **extra,
+                )
+            )
+            assert not result.ok and owner.capture_preferences()["revision"] == 0
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("done,state", [(False, "pending"), (True, "failed")])
+def test_routing_details_completed_handle_does_not_stay_pending(
+    tmp_path, monkeypatch, done, state
+):
+    store = CapturePreferencesStore(tmp_path / "prefs.json")
+    store.update({"routing_mode": "include"}, 0)
+    owner = HeadlessCaptureExecutor(preferences_store=store)
+    monkeypatch.setattr(
+        owner, "_default_cfg", lambda: SimpleNamespace(ROUTING_HOST_GATE_OPEN=True)
+    )
+    owner._tap_routing._pending = SimpleNamespace(done=done)
+    try:
+        routing = owner.capture_controls_snapshot(routing_details_version=1)["routing"]
+        assert routing["state"] == state
+        assert routing["applied"] is None and routing["receipt"] is None
+        assert owner.capture_controls_snapshot()["routing"]["state"] == "unsupported"
+    finally:
+        owner.close_capture_controls()
+
+
+def test_busy_boundary_observers_defer_without_losing_recovery_or_events():
+    from scarecrow.system_routing_boundary import SystemRoutingBoundary
+
+    events = []
+    boundary = SystemRoutingBoundary(publish=events.append)
+    boundary.known = boundary._recovery_pending = True
+    boundary._event("synthetic")
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        with boundary._lock:
+            entered.set()
+            release.wait(2)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert entered.wait(1)
+        assert not boundary.reference_ready
+        assert not boundary.take_recovery_request()
+        boundary.flush_events()
+        assert not events and boundary._recovery_pending and boundary._events
+    finally:
+        release.set()
+        thread.join(1)
+    assert not thread.is_alive() and boundary.reference_ready
+    assert boundary.take_recovery_request() and not boundary.take_recovery_request()
+    boundary.flush_events()
+    assert [event["type"] for event in events] == ["synthetic"]

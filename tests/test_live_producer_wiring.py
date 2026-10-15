@@ -630,3 +630,153 @@ def test_ancillary_archive_failure_preserves_publication_observer_detector(
     assert session.drain_archive_spans(time.monotonic() + 2) is False
     assert (session.session_dir / MARKER_NAME).exists()
     session.finalize()
+
+
+def test_routing_epoch_switch_uses_same_asset_measured_writer_cursor(tmp_path):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    import soundfile as sf
+
+    from scarecrow.session.archive_spans import ArchiveRegistry, load_archive_spans
+    from scarecrow.source_sample_clock import ClockContext
+    from scarecrow.sys_audio import SystemAudioCapture
+    from scarecrow.system_routing_boundary import SystemRoutingBoundary
+
+    session = SimpleNamespace(session_dir=tmp_path, _mutation_lock=threading.RLock())
+    registry = ArchiveRegistry(session, "recording")
+    context = ClockContext(
+        "recording",
+        1,
+        "sys",
+        "1",
+        "audio_sys",
+        "epoch-1",
+        RATE,
+        ("ch0",),
+        "0" * 64,
+        "0",
+        None,
+        "resource-1",
+    )
+    capture = SystemAudioCapture(tmp_path / "audio_sys.wav", sample_rate=RATE)
+    capture.bind_source_clock(context, registry)
+    boundary = SystemRoutingBoundary()
+    boundary.bind(capture, generation=1, segment=1)
+    capture.start()
+    try:
+        # Fenced input retains exact paired archive length with no raw leakage.
+        capture.ingest_frames(np.full(173, 0.9, np.float32))
+        assert capture.drain_buffer() is None
+        cursor = capture.routing_writer_barrier(
+            current=lambda: True, deadline=time.monotonic() + 2
+        )
+        assert cursor == 173
+        next_context = replace(context, clock_epoch_id="epoch-2", routing_revision="1")
+        cursor = capture.routing_writer_barrier(
+            current=lambda: True, deadline=time.monotonic() + 2, context=next_context
+        )
+        assert cursor == 173 and capture._clock_context is next_context
+        boundary.revision = 1
+        completed = threading.Event()
+        receipts = []
+
+        def acked(envelope):
+            receipts.append(envelope)
+            completed.set()
+
+        assert boundary.admit_intake(
+            capture._clock, current=lambda: True, acknowledged=acked
+        )
+        capture.ingest_frames(np.full(160, 0.25, np.float32))
+        assert completed.wait(1)
+        assert receipts[0].archive_sample_start == 173
+        assert receipts[0].context == next_context
+        assert capture.drain_buffer_with_spans().span_map.spans == (receipts[0],)
+        boundary.quiesce("same asset policy edit")
+        last_context = replace(
+            next_context, clock_epoch_id="epoch-3", routing_revision="2"
+        )
+        assert (
+            capture.routing_writer_barrier(
+                current=lambda: True,
+                deadline=time.monotonic() + 2,
+                context=last_context,
+            )
+            == 333
+        )
+        capture.ingest_frames(np.full(11, 0.9, np.float32))
+    finally:
+        capture.stop()
+    reloaded = load_archive_spans(tmp_path, "recording")
+    assert len(reloaded["assets"]) == 1
+    asset = reloaded["assets"][0]
+    assert asset["written_frames"] == 344
+    assert asset["contexts"] == [
+        c.wire_identity() for c in (context, next_context, last_context)
+    ]
+    samples, _ = sf.read(capture._output_path, dtype="int16")
+    assert not np.any(samples[:173]) and np.all(samples[173:333] == 8192)
+    assert not np.any(samples[333:])
+    from scarecrow.session.archive_spans import validate_archive_interval
+
+    assert validate_archive_interval(tmp_path, reloaded, receipts[0])[1:] == (173, 333)
+
+
+@pytest.mark.parametrize("failure", ["stale", "publication"])
+def test_routing_epoch_failure_retains_old_clock_and_cannot_promote_complete(
+    tmp_path,
+    monkeypatch,
+    failure,
+):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from scarecrow.session.archive_spans import ArchiveRegistry, ArchiveSpanError
+    from scarecrow.source_sample_clock import ClockContext
+    from scarecrow.sys_audio import SystemAudioCapture
+    from scarecrow.system_audio_terminal import SystemAudioTerminalError
+    from scarecrow.system_routing_boundary import SystemRoutingBoundary
+
+    session = SimpleNamespace(session_dir=tmp_path, _mutation_lock=threading.RLock())
+    registry = ArchiveRegistry(session, "recording")
+    context = ClockContext(
+        "recording",
+        1,
+        "sys",
+        "1",
+        "audio_sys",
+        "epoch-1",
+        RATE,
+        ("ch0",),
+        "0" * 64,
+        "0",
+        None,
+        "resource-1",
+    )
+    capture = SystemAudioCapture(tmp_path / "audio_sys.wav", sample_rate=RATE)
+    capture.bind_source_clock(context, registry)
+    boundary = SystemRoutingBoundary()
+    boundary.bind(capture, generation=1, segment=1)
+    capture.start()
+    if failure == "publication":
+        monkeypatch.setattr(
+            registry, "_publish", lambda: (_ for _ in ()).throw(OSError("disk"))
+        )
+    with pytest.raises((RuntimeError, OSError, ArchiveSpanError)):
+        capture.routing_writer_barrier(
+            current=lambda: failure != "stale",
+            deadline=time.monotonic() + 2,
+            context=replace(context, clock_epoch_id="epoch-2", routing_revision="1"),
+        )
+    assert capture._clock_context is context and not boundary.reference_ready
+    assert capture.drain_buffer() is None
+    if failure == "publication":
+        with pytest.raises(SystemAudioTerminalError):
+            capture.stop()
+        assert not capture.is_durably_closed
+        assert registry.assets["audio_sys"]["terminal_status"] == "incomplete"
+    else:
+        capture.stop()

@@ -49,9 +49,7 @@ struct ScarecrowCaptureAudioPopover: View {
                     Divider()
                     channel("System audio", source: "sys")
                     Divider()
-                    notice("System audio includes all apps.",
-                           id: "scarecrow.capture.app-filtering-unavailable", font: .callout,
-                           textColor: NSColor(Color.scarecrowTextSecondary))
+                    appRouting
                     if model.microphonePermissionState != .allowed {
                         notice(model.microphonePermissionState.detail,
                                id: "scarecrow.audio.permission", font: .callout,
@@ -119,6 +117,45 @@ struct ScarecrowCaptureAudioPopover: View {
             if let gainStatus {
                 Text(gainStatus).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
                     .accessibilityIdentifier("scarecrow.audio.\(source).gain.status")
+            }
+        }
+    }
+
+    private var appRouting: some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+            if model.supportsRoutingDetails {
+                HStack(spacing: ScarecrowDesign.Spacing.xs) {
+                    ForEach([ScarecrowCaptureRoutingMode.all, .include, .exclude], id: \.rawValue) { mode in
+                        action(mode == .all ? "All" : mode == .include ? "Only selected" : "Except selected",
+                               id: "routing.\(mode.rawValue)", selected: model.desiredRoutingMode == mode,
+                               enabled: model.canEditCapturePreferences) { model.selectRoutingMode(mode) }
+                    }
+                }
+                .accessibilityIdentifier("scarecrow.audio.routing.mode")
+                if model.desiredRoutingMode != .all {
+                    Text(model.captureInventoryLabel).foregroundStyle(Color.scarecrowTextSecondary)
+                    ForEach(model.captureApps) { app in
+                        let selected = app.bundleID.map {
+                            model.selectedCaptureApps(mode: model.desiredRoutingMode).contains($0)
+                        } ?? false
+                        Toggle(isOn: Binding(get: { selected }, set: { model.selectCaptureApp(app, selected: $0) })) {
+                            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                                Text(app.bundleID ?? "Unattributed audio").textSelection(.enabled)
+                                Text(app.running == false ? "Not running" : app.outputActive == true ? "Playing audio"
+                                     : app.outputActive == false ? "Not playing audio" : "Audio activity unknown")
+                                    .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                            }
+                        }
+                        .disabled(!model.canEditCapturePreferences || !((selected && app.running == false) || (app.isSelectable && model.isAppInventoryAvailable)))
+                        .accessibilityIdentifier("scarecrow.audio.app.\(app.id)")
+                    }
+                }
+            }
+            notice(model.captureRoutingLabel, id: "scarecrow.audio.routing.status", font: .callout,
+                   textColor: NSColor(Color.scarecrowTextSecondary))
+            if model.desiredRoutingMode != .all {
+                Text("Filters direct system audio. Other playback may still reach the microphone.")
+                    .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
             }
         }
     }

@@ -346,6 +346,9 @@ class HeadlessCaptureExecutor(
             and bool(getattr(aec, "is_alive", False))
             and bool(getattr(aec, "has_received_callback", False))
         )
+        boundary = self._system_boundary
+        if boundary is not None and not boundary.reference_ready:
+            ready = False
         kind = "aec" if ready else "raw"
         if kind == "aec" and self._stt_source_kind == "raw":
             self._pending_raw_flush = True
@@ -362,6 +365,10 @@ class HeadlessCaptureExecutor(
             or not aec.is_alive
             or not aec.has_received_callback
             or raw is None
+            or (
+                self._system_boundary is not None
+                and not self._system_boundary.reference_ready
+            )
         ):
             return
         if self._pending_raw_flush:

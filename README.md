@@ -648,9 +648,9 @@ segments stay visible with no signal, and the top two segments are the clip
 zone, so clipping is a fixed position rather than a color change. The spoken
 labels survive on the meters' accessibility elements.
 
-#### Current Mac candidate
+#### Accepted Mac baseline and guarded app-audio preparation
 
-The current source candidate passed the registered Python suite (340/340 files),
+The earlier Mac baseline passed the registered Python suite (340/340 files),
 Ruff, formatting (635 files), canonical Vulture and the diff check. The full
 native Mac suite passed 799 tests with 2 existing skips and 0 failures. Three
 root XCUITest journeys passed with 0 failures; the focused visible
@@ -662,8 +662,10 @@ speaker accuracy remain separate open qualifications.
 
 Capture Audio uses one microphone selector; the selected microphone and source
 mute/gain controls use gold selection styling, with concise pending, unknown, or
-failure notices. App-routing selectors are omitted while app filtering and source
-timing are unsupported. A saved Mic-people preference can bias microphone speaker
+failure notices. App controls appear only when the peer advertises
+`capture_routing_details_v1`; requests then include the optional integer
+`routing_details_version=1`. Older peers retain gain, mute and device controls,
+and receive the legacy unsupported routing projection. A saved Mic-people preference can bias microphone speaker
 labels only for high-profile ties within 1e-6; it does not force an input device or
 add names to Participants. Invalid saved names are filtered when preferences are
 read or saved. Without a matching profile, speakers remain anonymous.
@@ -671,6 +673,51 @@ A manually chosen mic participant list, an unscoped list, or an explicit empty l
 overrides the mic preference for that recording. A system-only list leaves the mic
 preference independent; open-set Mic detections retain their identity in the
 speaker journal while the System side remains rostered.
+
+**App-audio routing remains guarded source preparation.** The macOS 26+ path
+uses exact bundle identities and one existing mic-clocked tap/aggregate. Older
+systems do not substitute PIDs for bundle routing. The picker retains missing
+selections, unknown activity and unavailable rows; saved intent, pending edits
+and runtime-applied selection remain distinct. Applied publication requires
+current owner/readback, matching preference/inventory/capture revisions, an
+admitted writer epoch and its actual archive-write acknowledgement. Synthetic
+fixtures and decoded values cannot activate production routing.
+
+`ROUTING_HOST_GATE_OPEN` remains false. Fresh **All** capture retains the existing
+unfiltered/AEC path without requiring app inventory or filter qualification. A
+failed include/exclude operation fences system delivery instead of silently
+switching to All. Returning from an attempted filter to All requires admitted
+same-tap restoration/readback; failed restoration retains that fence. This is the
+rollback path, not permission to flip the global gate. Filtering changes the AEC
+reference: unselected/own playback can receive less echo cancellation, and direct
+system filtering does not prevent acoustic microphone pickup. Existing raw-mic
+fallback retains its own source provenance when the selected reference is not
+ready; it is not proof of full-playback AEC.
+
+Batch B's raw-archive input uses `archive_spans.json` and the durable
+`archive_turn_spans.jsonl` turn/source-digest journal. Canonical stems remain
+`audio`, `audio_segN`, `audio_sys` and `audio_sys_segN`. Half-open offsets address
+actual writer-acknowledged archived frames in their recorded rate/layout and
+clock context, never elapsed-time estimates or cleaned-AEC coordinates. Policy
+changes start a fresh context in the same system asset without sys-only segment
+rotation. A partial archive acknowledgement may retain usable frame positions
+without wall time; missing positions remain unknown. Stale contexts, write/close
+failures and incomplete assets remain unavailable; placeholders do not invent
+usable audio. B must resolve the registry and exact source map before extraction;
+legacy assets without producer metadata remain unknown. Conversion cannot turn
+an unverified derivative into the canonical raw asset or clear failure markers.
+
+The C4 preparation receipt under `.logs/imp-c/C4-1-preparation-receipt.json`
+records affected Python checks and 31 targeted headless Swift methods, including
+focused repairs; these are synthetic/source checks. C4 adds no registered test
+files; the runner retains 345 unique entries. The planned integrated registration
+delta, full Python/Mac headless gates and A/B/E source-overlap reconciliation are
+root closeout requirements, not results inferred from those focused checks.
+C2.3's attended include/exclude, self playback, helper/conferencing identities,
+relaunch, same-tap and acoustic checks remain pending, as do C3/C4 acceptance,
+full integrated qualification, merge/shipment, installation and owner acceptance.
+No live filtering, permission or hardware result follows from the synthetic UI
+journey or readback/restoration configuration alone.
 
 Choose a summary focus of **General**, **Class** or **Work** for a recording;
 Settings can save a default for future recordings. While idle, the Context control

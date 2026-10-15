@@ -135,8 +135,9 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
                 let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
                 host.cacheDisplay(in: host.bounds, to: bitmap)
                 let displayed = displayedAudioText(in: host)
-                XCTAssertTrue(displayed.contains("System audio includes all apps."),
-                              "Mounted Audio AX strings: \(displayed)")
+                let expectedRouting = mode == "unavailable" ? "App audio status unknown; refresh required"
+                    : mode == "all" ? "System audio includes all apps." : "Selection saved; app filtering unavailable"
+                XCTAssertTrue(displayed.contains(expectedRouting), "Mounted Audio AX strings: \(displayed)")
                 XCTAssertFalse(displayed.contains("Active mic:"), "The picker already names its selection")
                 XCTAssertFalse(displayed.contains("Saved preference:"))
                 XCTAssertFalse(displayed.contains("runtime filtering unsupported"))
@@ -185,7 +186,7 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
                 XCTAssertLessThanOrEqual(rect.maxX, CGFloat(width) + 1, button.title)
             }
             let allApps = try XCTUnwrap(descendants(host).compactMap { $0 as? NSTextField }
-                .first { $0.accessibilityIdentifier() == "scarecrow.capture.app-filtering-unavailable" })
+                .first { $0.accessibilityIdentifier() == "scarecrow.audio.routing.status" })
             XCTAssertEqual(allApps.stringValue, "System audio includes all apps.")
             XCTAssertLessThanOrEqual(host.convert(allApps.bounds, from: allApps).maxX, CGFloat(width) + 1)
             try retainCapturePNG(host, model: model, width: width, scenario: "audio-all-apps")
