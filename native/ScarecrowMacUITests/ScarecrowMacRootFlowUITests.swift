@@ -210,6 +210,7 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         try JSONSerialization.data(withJSONObject: ownership).write(to: try XCTUnwrap(receiptFile), options: .atomic)
         print("SCARECROW_XCUI_FIXTURE_OBSERVED", nonce, pid, url.path)
         attach("bootstrap")
+        application.activate()
         for id in ["scarecrow.nav.capture", "scarecrow.nav.recordings", "scarecrow.nav.settings"] {
             require(element(id), id)
         }
@@ -247,8 +248,22 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
             NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", value, value)).firstMatch
     }
     func require(_ item: XCUIElement, _ name: String) {
-        XCTAssertTrue(item.waitForExistence(timeout: 5), "Missing actual control: \(name)")
-        XCTAssertTrue(item.isHittable, "Unreachable actual control: \(name)")
+        let exists = item.waitForExistence(timeout: 5)
+        if exists {
+            let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: item)
+            _ = XCTWaiter.wait(for: [ready], timeout: 5)
+        }
+        let hittable = item.isHittable
+        if !exists || !hittable {
+            attachOwnedWindowText("control-failure")
+        }
+        XCTAssertTrue(exists, "Missing actual control: \(name)")
+        XCTAssertTrue(hittable, "Unreachable actual control: \(name)")
+    }
+    func attachOwnedWindowText(_ name: String) {
+        let tree = XCTAttachment(string: ownedDebugDescription(of: window))
+        tree.name = "\(name).\(nonce).owned-window.elements"
+        tree.lifetime = .keepAlways; add(tree)
     }
     private func ownedDebugDescription(of element: XCUIElement) -> String {
         let description = element.debugDescription

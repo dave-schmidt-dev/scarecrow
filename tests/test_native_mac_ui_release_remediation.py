@@ -138,3 +138,69 @@ def test_release_regression_is_registered_once():
     assert files.split().count("tests/test_native_mac_ui_release_remediation.py") == 1
     for path in ["native_mac_ui_gate.py", "native_mac_ui_evidence.py"]:
         ast.parse((ROOT / "scripts" / path).read_text())
+
+
+def test_audio_container_ids_do_not_overwrite_action_ids():
+    source = (
+        ROOT / "native/ScarecrowMac/Views/ScarecrowMacContentView+AudioControls.swift"
+    ).read_text()
+    assert '.accessibilityIdentifier("scarecrow.audio.popover")' not in source
+    assert '.accessibilityIdentifier("scarecrow.audio.routing.mode")' not in source
+    assert '.accessibilityIdentifier("scarecrow.audio.scroll")' in source
+    assert 'identifier: "scarecrow.audio.\\(id)"' in source
+    assert 'action("", id: "refresh"' in source
+    assert 'action("", id: "dismiss"' in source
+    assert 'id: "routing.\\(mode.rawValue)"' in source
+
+
+def test_owned_navigation_waits_for_hittability_and_retains_failure_text():
+    source = (
+        ROOT / "native/ScarecrowMacUITests/ScarecrowMacRootFlowUITests.swift"
+    ).read_text()
+    bootstrap = source.split('attach("bootstrap")', 1)[1]
+    assert bootstrap.index("application.activate()") < bootstrap.index("for id in")
+    require = source.split("func require(_ item:", 1)[1].split(
+        "func attachOwnedWindowText", 1
+    )[0]
+    assert "item.waitForExistence(timeout: 5)" in require
+    assert 'NSPredicate(format: "hittable == true")' in require
+    assert "XCTWaiter.wait(for: [ready], timeout: 5)" in require
+    assert "let hittable = item.isHittable" in require
+    assert "XCTAssertTrue(exists," in require
+    assert "XCTAssertTrue(hittable," in require
+    assert require.index('attachOwnedWindowText("control-failure")') < require.index(
+        "XCTAssertTrue(exists,"
+    )
+    attachment = source.split("func attachOwnedWindowText", 1)[1].split(
+        "private func ownedDebugDescription", 1
+    )[0]
+    assert "XCTAttachment(string: ownedDebugDescription(of: window))" in attachment
+    assert "\\(nonce).owned-window.elements" in attachment
+    assert "screenshot" not in attachment.lower()
+    assert "appMenuItem" not in attachment
+
+
+def test_manual_review_reveals_owned_catalog_without_changing_assertions():
+    source = (
+        ROOT / "native/ScarecrowMacUITests/ScarecrowMacVisibleJourneys.swift"
+    ).read_text()
+    review = source.split('pressApp("scarecrow.recovery.review-recordings")', 1)[1]
+    review = review.split('attach("recovery.success.manual-review-remains")', 1)[0]
+    assert (
+        'appElement("scarecrow.recordings.row.\\(manualReviewSession).open")' in review
+    )
+    assert "ownedFixtureWindow().scrollViews.containing(" in review
+    assert 'identifier: "scarecrow.recordings.catalog"' in review
+    assert "for _ in 0..<8 where !manualRow.exists" in review
+    assert "catalog.scroll(byDeltaX: 0, deltaY: 120)" in review
+    assert "waitFor(manualRow, exists: true)" in review
+    assert review.index("catalog.scroll(") < review.index("waitFor(manualRow")
+    assert "filter =" not in review
+    wait = source.split("private func waitFor(_ item:", 1)[1]
+    assert "let result = XCTWaiter.wait(for: [expectation], timeout: 10)" in wait
+    assert (
+        'if result != .completed { attachOwnedWindowText("existence-timeout") }' in wait
+    )
+    assert wait.index("attachOwnedWindowText") < wait.index(
+        "XCTAssertEqual(result, .completed"
+    )

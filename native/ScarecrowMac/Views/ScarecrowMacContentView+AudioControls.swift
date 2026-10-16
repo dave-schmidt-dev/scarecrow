@@ -68,7 +68,6 @@ struct ScarecrowCaptureAudioPopover: View {
         .foregroundStyle(Color.scarecrowTextPrimary)
         .background(Color.scarecrowSurface)
         .preferredColorScheme(.dark)
-        .accessibilityIdentifier("scarecrow.audio.popover")
         .onExitCommand { model.showsAudioControls = false }
     }
 
@@ -131,7 +130,6 @@ struct ScarecrowCaptureAudioPopover: View {
                                enabled: model.canEditCapturePreferences) { model.selectRoutingMode(mode) }
                     }
                 }
-                .accessibilityIdentifier("scarecrow.audio.routing.mode")
                 if model.desiredRoutingMode != .all {
                     Text(model.captureInventoryLabel).foregroundStyle(Color.scarecrowTextSecondary)
                     ForEach(model.captureApps) { app in

@@ -219,6 +219,12 @@ extension ScarecrowMacRootFlowUITests {
                exists: true)
         pressApp("scarecrow.recovery.review-recordings")
         let manualRow = appElement("scarecrow.recordings.row.\(manualReviewSession).open")
+        let catalog = ownedFixtureWindow().scrollViews.containing(
+            .any, identifier: "scarecrow.recordings.catalog").firstMatch
+        require(catalog, "Owned recordings catalog")
+        for _ in 0..<8 where !manualRow.exists {
+            catalog.scroll(byDeltaX: 0, deltaY: 120)
+        }
         waitFor(manualRow, exists: true)
         attach("recovery.success.manual-review-remains")
         let beforeCleanup = try audit()
@@ -373,7 +379,9 @@ extension ScarecrowMacRootFlowUITests {
                          file: StaticString = #filePath, line: UInt = #line) {
         let expectation = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "exists == %@", NSNumber(value: exists)), object: item)
-        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 10), .completed,
+        let result = XCTWaiter.wait(for: [expectation], timeout: 10)
+        if result != .completed { attachOwnedWindowText("existence-timeout") }
+        XCTAssertEqual(result, .completed,
                        "Expected UI element existence=\(exists): \(item)", file: file, line: line)
     }
 
