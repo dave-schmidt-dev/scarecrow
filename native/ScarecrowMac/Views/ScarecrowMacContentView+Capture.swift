@@ -217,6 +217,8 @@ extension ScarecrowMacContentView {
                     .scarecrowFont(.callout)
                     .foregroundStyle(Color.scarecrowTextPrimary)
                 Button("Review recordings") {
+                    recordings.cancelOpenRequest()
+                    recordings.selectRecording(nil)
                     recordings.filter = .recovery
                     selection = .recordings
                 }

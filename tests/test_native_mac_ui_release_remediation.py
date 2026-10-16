@@ -204,3 +204,19 @@ def test_manual_review_reveals_owned_catalog_without_changing_assertions():
     assert wait.index("attachOwnedWindowText") < wait.index(
         "XCTAssertEqual(result, .completed"
     )
+
+
+def test_recovery_review_clears_pending_open_and_detail_before_navigation():
+    source = (
+        ROOT / "native/ScarecrowMac/Views/ScarecrowMacContentView+Capture.swift"
+    ).read_text()
+    action = source.split('Button("Review recordings") {', 1)[1].split("}", 1)[0]
+    statements = [line.strip() for line in action.splitlines() if line.strip()]
+    assert statements == [
+        "recordings.cancelOpenRequest()",
+        "recordings.selectRecording(nil)",
+        "recordings.filter = .recovery",
+        "selection = .recordings",
+    ]
+    assert source.count("recordings.cancelOpenRequest()") == 1
+    assert source.count("recordings.selectRecording(nil)") == 1
