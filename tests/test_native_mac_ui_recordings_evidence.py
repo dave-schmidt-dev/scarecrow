@@ -611,7 +611,7 @@ def test_swift_runner_retirement_removes_only_owned_empty_roots(tmp_path):
     )[0]
     retirement_helpers = source.split("    static func parseRetiredRunIDs(", 1)[
         1
-    ].split("    static func recordInventory(", 1)[0]
+    ].split("    static func libraryUIFiles(", 1)[0]
     tail = source.split("    private static func require(", 1)[1]
     program = tmp_path / "retire.swift"
     program.write_text(
