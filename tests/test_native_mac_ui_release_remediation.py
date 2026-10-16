@@ -220,3 +220,70 @@ def test_recovery_review_clears_pending_open_and_detail_before_navigation():
     ]
     assert source.count("recordings.cancelOpenRequest()") == 1
     assert source.count("recordings.selectRecording(nil)") == 1
+
+
+def test_follow_action_resets_observer_before_state_and_scroll():
+    source = (
+        ROOT / "native/ScarecrowMac/Views/ScarecrowMacContentView+Transcript.swift"
+    ).read_text()
+    action = source.split("Button {", 1)[1].split("} label:", 1)[0]
+    expected = [
+        'ScarecrowScrollFollowObserver.scrollProgrammatically(paneID: "transcript") {',
+        "model.jumpToLatestTranscript()",
+        'proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)',
+        "}",
+    ]
+    assert [line.strip() for line in action.splitlines() if line.strip()] == expected
+    assert "private func scrollTranscriptToLatest" in source
+    assert ".onChange(of: model.isFollowingTranscript)" in source
+
+
+@pytest.mark.parametrize(
+    "guard",
+    [
+        'scenario == "recovery-success" && Set(present) == Set(names)',
+        "recordBytes(files[0], maximum: 64 * 1024)",
+        "recordBytes(files[1], maximum: 0).isEmpty",
+        "CFGetTypeID(number) != CFBooleanGetTypeID()",
+        "requiredKeys.isSubset(of: Set(body.keys))",
+        "Set(body.keys).isSubset(of: "
+        'requiredKeys.union(["selection", "libraryAnchor"]))',
+        "lstat(root.path, &info) == 0",
+        'body["libraryIdentity"] as? String == identity',
+        'body["query"] as? String == ""',
+        'addresses.contains(body[key] as? String ?? "")',
+        "Set(anchors.keys).isSubset(of: addresses)",
+        "Set(tabs.keys).isSubset(of: addresses)",
+        "$0.utf8.count <= 256",
+        '["Transcript", "Summary"].contains($0)',
+    ],
+)
+def test_library_ui_negative_guards_are_present_before_inventory_and_cleanup(guard):
+    """CPU source guards, not execution of the Swift validator."""
+    source = (ROOT / "native/ScarecrowMacUITests/RootFixtureEvidence.swift").read_text()
+    validator = source.split("static func libraryUIFiles(", 1)[1].split(
+        "static func recordInventory", 1
+    )[0]
+    assert guard in validator
+    assert ".recording-library-ui-state.json" in validator
+    assert ".recording-library-ui-state.lock" in validator
+    assert '"2026-10-08_12-00-03", "2026-10-08_12-00-05"' in validator
+    inventory = source.split("static func recordInventory", 1)[1].split(
+        "static func validateRouting", 1
+    )[0]
+    assert inventory.index(
+        "try libraryUIFiles(root: root, scenario: scenario)"
+    ) < inventory.index("for child in children")
+    assert '"Foreign recordings child"' in inventory
+    assert '"Foreign recording leaf"' in inventory
+    cleanup = source.split("static func removeRecords", 1)[1]
+    assert cleanup.index("try validatedRecords") < cleanup.index("try fm.removeItem")
+    assert (
+        "for file in try libraryUIFiles(root: root, scenario: scenarios[method])"
+        in cleanup
+    )
+    regular = source.split("static func recordBytes", 1)[1].split(
+        "static func parseRetiredRunIDs", 1
+    )[0]
+    assert "values.isRegular == true" in regular or "v.isRegularFile == true" in regular
+    assert "v.isSymbolicLink != true" in regular

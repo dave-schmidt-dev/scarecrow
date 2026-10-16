@@ -122,7 +122,10 @@ extension ScarecrowMacContentView {
                                 || !model.savedAnnotations.isEmpty
                             if !model.isFollowingTranscript && hasContent {
                                 Button {
-                                    model.jumpToLatestTranscript()
+                                    ScarecrowScrollFollowObserver.scrollProgrammatically(paneID: "transcript") {
+                                        model.jumpToLatestTranscript()
+                                        proxy.scrollTo("scarecrow.mac.liveTranscript.bottom", anchor: .bottom)
+                                    }
                                 } label: {
                                     HStack(spacing: ScarecrowDesign.Spacing.xs) {
                                         Image(systemName: "arrow.down")

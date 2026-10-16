@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import CryptoKit
 import XCTest
 import Darwin
@@ -237,6 +238,39 @@ enum RootFixtureEvidence {
         }
         return retired
     }
+    static func libraryUIFiles(root: URL, scenario: String?) throws -> [URL] {
+        let names = [".recording-library-ui-state.json", ".recording-library-ui-state.lock"]
+        let present = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { names.contains($0) }
+        guard !present.isEmpty else { return [] }
+        try require(scenario == "recovery-success" && Set(present) == Set(names), "Foreign library UI files")
+        let files = names.map { root.appendingPathComponent($0) }
+        let bytes = try recordBytes(files[0], maximum: 64 * 1024)
+        try require(try recordBytes(files[1], maximum: 0).isEmpty, "Nonempty library UI lock")
+        let body = try required(try JSONSerialization.jsonObject(with: bytes) as? [String: Any], "Invalid library UI state")
+        let requiredKeys: Set<String> = ["version", "libraryIdentity", "revision", "query", "filter", "detailAnchors", "detailTabs"]
+        try require(requiredKeys.isSubset(of: Set(body.keys)) && Set(body.keys).isSubset(of: requiredKeys.union(["selection", "libraryAnchor"])), "Foreign library UI schema")
+        func integer(_ value: Any?) -> Int64? {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  ["s", "i", "l", "q"].contains(String(cString: number.objCType)) else { return nil }
+            return number.int64Value
+        }
+        var info = stat()
+        try require(lstat(root.path, &info) == 0, "Missing library root identity")
+        let identity = SHA256.hash(data: Data("\(root.path)|\(info.st_dev)|\(info.st_ino)".utf8)).map { String(format: "%02x", $0) }.joined()
+        let addresses: Set<String> = ["2026-10-08_12-00-03", "2026-10-08_12-00-05"]
+        try require(integer(body["version"]) == 1 && (integer(body["revision"]) ?? -1) >= 0 &&
+                    body["libraryIdentity"] as? String == identity && body["query"] as? String == "" &&
+                    ["All", "Active", "Processing", "Ready", "Interrupted", "Needs recovery"].contains(body["filter"] as? String ?? ""), "Foreign library UI identity or values")
+        for key in ["selection", "libraryAnchor"] where body[key] != nil {
+            try require(addresses.contains(body[key] as? String ?? ""), "Foreign library UI address")
+        }
+        let anchors = try required(body["detailAnchors"] as? [String: String], "Invalid detail anchors")
+        let tabs = try required(body["detailTabs"] as? [String: String], "Invalid detail tabs")
+        try require(anchors.count <= 2 && tabs.count <= 2 && Set(anchors.keys).isSubset(of: addresses) &&
+                    Set(tabs.keys).isSubset(of: addresses) && anchors.values.allSatisfy { !$0.isEmpty && $0.utf8.count <= 256 && !$0.contains("\0") } &&
+                    tabs.values.allSatisfy { ["Transcript", "Summary"].contains($0) }, "Foreign library UI details")
+        return files
+    }
     static func recordInventory(directory: URL, method: String) throws -> [[String: Any]] {
         try recordDirectory(directory)
         let fm = FileManager.default, root = directory.appendingPathComponent("recordings")
@@ -247,6 +281,7 @@ enum RootFixtureEvidence {
         }
         try recordDirectory(root)
         let scenario = scenarios[method], session = sessions[scenario ?? ""]
+        let sidecars = try libraryUIFiles(root: root, scenario: scenario)
         let children = try fm.contentsOfDirectory(atPath: root.path).map { root.appendingPathComponent($0) }
         var entries: [[String: Any]] = [], seen = Set<String>(), manualPartial = false
         var metadataSidecar = false
@@ -256,6 +291,7 @@ enum RootFixtureEvidence {
                 "sha256": SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()])
         }
         for child in children {
+            if sidecars.contains(child) { continue }
             if child.lastPathComponent == ".recording-library-metadata.json" && scenario == "metadata-retry" {
                 metadataSidecar = true
                 try retain(child, relative: "recordings/.recording-library-metadata.json")
@@ -327,6 +363,7 @@ enum RootFixtureEvidence {
         if scenarios[method] == "metadata-retry" {
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         }
+        for file in try libraryUIFiles(root: root, scenario: scenarios[method]) { try fm.removeItem(at: file) }
         for record in records { try fm.removeItem(at: directory.appendingPathComponent(record["path"] as! String)) }
         var folders = sessions[scenarios[method] ?? ""].map { [$0] } ?? []
         if scenarios[method] == "recovery-success" { folders.append("2026-10-08_12-00-05") }
