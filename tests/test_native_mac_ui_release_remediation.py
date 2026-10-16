@@ -274,12 +274,12 @@ def test_library_ui_negative_guards_are_present_before_inventory_and_cleanup(gua
     assert inventory.index(
         "try libraryUIFiles(root: root, scenario: scenario)"
     ) < inventory.index("for child in children")
-    assert '"Foreign recordings child"' in inventory
+    assert '"Foreign recordings child sha256=' in inventory
     assert '"Foreign recording leaf"' in inventory
     cleanup = source.split("static func removeRecords", 1)[1]
     assert cleanup.index("try validatedRecords") < cleanup.index("try fm.removeItem")
     assert (
-        "for file in try libraryUIFiles(root: root, scenario: scenarios[method])"
+        "let sidecars = try libraryUIFiles(root: root, scenario: scenarios[method])"
         in cleanup
     )
     regular = source.split("static func recordBytes", 1)[1].split(
@@ -287,3 +287,34 @@ def test_library_ui_negative_guards_are_present_before_inventory_and_cleanup(gua
     )[0]
     assert "values.isRegular == true" in regular or "v.isRegularFile == true" in regular
     assert "v.isSymbolicLink != true" in regular
+
+
+def test_archive_locks_are_exact_empty_owned_state_with_hashed_rejection():
+    """CPU source contract; root executes the native validator and UI cleanup."""
+    source = (ROOT / "native/ScarecrowMacUITests/RootFixtureEvidence.swift").read_text()
+    locks = source.split("static func archiveLockState(", 1)[1].split(
+        "static func recordInventory", 1
+    )[0]
+    assert 'scenario == "recovery-success"' in locks
+    assert 'root.appendingPathComponent(".trash-intents", isDirectory: true)' in locks
+    assert "try recordDirectory(directory)" in locks
+    assert 'let addresses = ["2026-10-08_12-00-03", "2026-10-08_12-00-05"]' in locks
+    assert "SHA256.hash(data: Data(address.utf8))" in locks
+    assert 'joined() + ".lock"' in locks
+    assert '} + ["transaction.lock"])' in locks
+    assert "names.count <= 3 && Set(names).isSubset(of: allowed)" in locks
+    assert "recordBytes(file, maximum: 0).isEmpty" in locks
+    inventory = source.split("static func recordInventory", 1)[1].split(
+        "static func validateRouting", 1
+    )[0]
+    assert inventory.index(
+        "try archiveLockState(root: root, scenario: scenario)"
+    ) < inventory.index("for child in children")
+    assert "child.path == archive.directory.path" in inventory
+    assert "SHA256.hash(data: Data(child.lastPathComponent.utf8))" in inventory
+    assert '"Foreign recordings child sha256=\\(nameDigest)"' in inventory
+    assert '"Foreign recordings child \\(child' not in inventory
+    cleanup = source.split("static func removeRecords", 1)[1]
+    assert cleanup.index("try archiveLockState") < cleanup.index("try fm.removeItem")
+    assert "for file in archive.files { try fm.removeItem(at: file) }" in cleanup
+    assert "try fm.removeItem(at: archive.directory)" in cleanup

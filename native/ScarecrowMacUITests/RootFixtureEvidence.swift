@@ -271,6 +271,22 @@ enum RootFixtureEvidence {
                     tabs.values.allSatisfy { ["Transcript", "Summary"].contains($0) }, "Foreign library UI details")
         return files
     }
+    static func archiveLockState(root: URL, scenario: String?) throws -> (directory: URL, files: [URL])? {
+        let fm = FileManager.default
+        guard try fm.contentsOfDirectory(atPath: root.path).contains(".trash-intents") else { return nil }
+        try require(scenario == "recovery-success", "Foreign archive lock directory")
+        let directory = root.appendingPathComponent(".trash-intents", isDirectory: true)
+        try recordDirectory(directory)
+        let addresses = ["2026-10-08_12-00-03", "2026-10-08_12-00-05"]
+        let allowed = Set(addresses.map { address in
+            SHA256.hash(data: Data(address.utf8)).map { String(format: "%02x", $0) }.joined() + ".lock"
+        } + ["transaction.lock"])
+        let names = try fm.contentsOfDirectory(atPath: directory.path)
+        try require(names.count <= 3 && Set(names).isSubset(of: allowed), "Foreign archive lock child")
+        let files = names.map { directory.appendingPathComponent($0) }
+        for file in files { try require(try recordBytes(file, maximum: 0).isEmpty, "Nonempty archive lock") }
+        return (directory, files)
+    }
     static func recordInventory(directory: URL, method: String) throws -> [[String: Any]] {
         try recordDirectory(directory)
         let fm = FileManager.default, root = directory.appendingPathComponent("recordings")
@@ -282,6 +298,7 @@ enum RootFixtureEvidence {
         try recordDirectory(root)
         let scenario = scenarios[method], session = sessions[scenario ?? ""]
         let sidecars = try libraryUIFiles(root: root, scenario: scenario)
+        let archive = try archiveLockState(root: root, scenario: scenario)
         let children = try fm.contentsOfDirectory(atPath: root.path).map { root.appendingPathComponent($0) }
         var entries: [[String: Any]] = [], seen = Set<String>(), manualPartial = false
         var metadataSidecar = false
@@ -291,13 +308,15 @@ enum RootFixtureEvidence {
                 "sha256": SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()])
         }
         for child in children {
-            if sidecars.contains(child) { continue }
+            if sidecars.contains(where: { $0.path == child.path }) { continue }
+            if let archive, child.path == archive.directory.path { continue }
             if child.lastPathComponent == ".recording-library-metadata.json" && scenario == "metadata-retry" {
                 metadataSidecar = true
                 try retain(child, relative: "recordings/.recording-library-metadata.json")
             } else {
                 let manual = scenario == "recovery-success" && child.lastPathComponent == "2026-10-08_12-00-05"
-                try require(child.lastPathComponent == session || manual, "Foreign recordings child")
+                let nameDigest = SHA256.hash(data: Data(child.lastPathComponent.utf8)).map { String(format: "%02x", $0) }.joined()
+                try require(child.lastPathComponent == session || manual, "Foreign recordings child sha256=\(nameDigest)")
                 try recordDirectory(child)
                 let leaves = try fm.contentsOfDirectory(atPath: child.path).map { child.appendingPathComponent($0) }
                 let allowed = manual ? Set([".active", "audio.wav.partial"]) :
@@ -363,7 +382,13 @@ enum RootFixtureEvidence {
         if scenarios[method] == "metadata-retry" {
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         }
-        for file in try libraryUIFiles(root: root, scenario: scenarios[method]) { try fm.removeItem(at: file) }
+        let sidecars = try libraryUIFiles(root: root, scenario: scenarios[method])
+        let archive = try archiveLockState(root: root, scenario: scenarios[method])
+        for file in sidecars { try fm.removeItem(at: file) }
+        if let archive {
+            for file in archive.files { try fm.removeItem(at: file) }
+            try fm.removeItem(at: archive.directory)
+        }
         for record in records { try fm.removeItem(at: directory.appendingPathComponent(record["path"] as! String)) }
         var folders = sessions[scenarios[method] ?? ""].map { [$0] } ?? []
         if scenarios[method] == "recovery-success" { folders.append("2026-10-08_12-00-05") }
