@@ -61,3 +61,49 @@ before this stream can qualify a resource window. Historical asset verification,
 shared-service activation, privilege, renewed quiet admission and actual paired
 trials retain their separate gates. No collector, inference, status connection,
 model change or hardware qualification is performed by these helpers or tests.
+
+## Owned triggered collector and conservative bounds
+
+The optional `gpu_monitor.sh --triggered --period 0.25 --count 7200` mode is
+source preparation for an explicitly owner-launched privileged collection. It
+never invokes sudo or connects to a service. It owns one powermetrics child,
+using documented `-i 0 -a 0`, NUL plist output and sequential SIGINFO requests.
+No collector was launched to validate this change.
+
+Local `powermetrics(1)` documents disabled periodic sampling and an immediate
+sample on SIGINFO. The primary [Apple vs. Oranges study, section 3.3](https://arxiv.org/html/2502.05317v2#S3.SS3)
+empirically reports CPU/GPU delta energy between successive requests on older
+macOS versions. This is a supported causal design basis, not a vendor guarantee
+or current-host qualification. During later admitted use, each actual interval
+must be consistent with its adjacent measured brackets; unexpected frames,
+missing deltas, sequence gaps, queued output and inconsistent durations refuse.
+
+The supervisor records monotonic time immediately before sending each signal
+and after receiving its complete frame, rounding numeric bounds outward. The
+sample endpoint is somewhere within that interval; frame receipt is never
+substituted for the endpoint. Requests are serialized after each full response;
+periodic output, initial-usage output and power averages are disabled. The first
+sample initializes the sequence and its energy is discarded. Each later record
+contains adjacent endpoint brackets, actual delta duration, system-wide energy,
+occupancy, stream identity, sequence and producer-frame digest. Only that owned
+child is signalled or terminated, and progress goes to stderr.
+
+Schema `owned_siginfo_delta_bounds_v1` carries these records through the existing
+measurement entrypoint; `trigger_schema()` supplies its exact source contract.
+The workload's real monotonic start and completion are recorded separately.
+A sample wholly proven inside that workload contributes to the lower cost bound.
+Every positive-energy sample that could overlap it contributes its whole energy
+to the upper bound. No proportional allocation of a boundary sample is assumed.
+Adjacent records must describe one continuous sequence that encloses the entire
+workload. Brackets wider than one second or cost uncertainty above ten percent
+of the upper cost are refused. Broad bounds cannot produce an accepted gain.
+
+Every repeated pair now requires candidate **upper** cost to be strictly below
+95% of baseline **lower** cost, with the existing complete-work, coverage,
+identity, loss and latency/freshness guards. At least three alternating pairs
+remain mandatory. A point cost is never emitted for bounded observations;
+missing counters and real zeros retain their distinct meanings. Existing direct
+schema behavior remains available. The old whole-second captured stream has no
+trigger brackets and remains unqualified. Current-host ordering and source
+acceptance, actual workload completion, owner availability and GPU admission
+remain separate future checks. No optimization or default changed.

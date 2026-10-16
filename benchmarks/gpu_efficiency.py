@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import uuid
+from fractions import Fraction
 from pathlib import Path
 from statistics import median
 from types import SimpleNamespace
@@ -92,7 +93,12 @@ def validate_trial(trial: dict) -> None:
     )
     require(
         trial.get("device_timestamp_semantics", "instantaneous")
-        in {"instantaneous", "interval_end_average", "interval_start_average"},
+        in {
+            "instantaneous",
+            "interval_end_average",
+            "interval_start_average",
+            "triggered_interval_bounds",
+        },
         "device timestamp semantics",
     )
     if "runtime_identity_hash" in trial:
@@ -195,10 +201,15 @@ def compare(receipt: dict) -> dict:
         b, c = (i, i + 1) if trials[i]["role"] == "baseline" else (i + 1, i)
         base, candidate = trials[b], trials[c]
         passed.append(
-            costs[b]["value"] is not None
-            and costs[c]["value"] is not None
-            and costs[b]["value"] > 0
-            and costs[c]["value"] < costs[b]["value"] * 0.95
+            costs[b].get("lower_bound", costs[b]["value"]) is not None
+            and costs[c].get("upper_bound", costs[c]["value"]) is not None
+            and costs[b].get("lower_bound", costs[b]["value"]) > 0
+            and costs[c].get("upper_bound", costs[c]["value"])
+            < (
+                Fraction(costs[b]["lower_bound"]) * 95 / 100
+                if "lower_bound" in costs[b]
+                else costs[b]["value"] * 0.95
+            )
             and candidate["lost_work"] == base["lost_work"]
             and all(
                 candidate[k] <= base[k] * 1.05
@@ -254,7 +265,9 @@ def select_schedule_policy(
         )
         require(
             all(
-                c["available"] and c["value"] is not None and c["value"] > 0
+                c["available"]
+                and c.get("lower_bound", c["value"]) is not None
+                and c.get("lower_bound", c["value"]) > 0
                 for c in baseline["costs"]
             ),
             "unavailable baseline cost",
@@ -295,7 +308,7 @@ def select_schedule_policy(
             result = compare(receipt)
             require(result["decision"] == "candidate", "no qualified repeated gain")
             costs = [
-                cost["value"]
+                cost.get("upper_bound", cost["value"])
                 for cost, trial in zip(result["costs"], receipt["trials"], strict=True)
                 if trial["role"] == "candidate"
             ]

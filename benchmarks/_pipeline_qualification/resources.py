@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import signal
 import threading
@@ -149,6 +150,10 @@ def device_cost(
         metric in {"energy_joules_per_work", "occupancy_percent_seconds_per_work"},
         "metric",
     )
+    if semantics == "triggered_interval_bounds":
+        from .device_probe import bounded_device_cost
+
+        return bounded_device_cost(samples, metric, duration, work)
     field = "power_mw" if metric == "energy_joules_per_work" else "occupancy_percent"
     previous = -1
     for row in samples:
@@ -472,6 +477,23 @@ class MeasurementWindow:
             "ready", {"monotonic_seconds": self.ready_at, "owned_pid": self.pid}
         )
 
+    def _observe_bounded(self, *, boundary=None):
+        require(
+            self.child is not None
+            and self.child.pid == self.pid
+            and self.child.alive(),
+            "owned PID unavailable/drift",
+        )
+        self.preflight()
+        rows = (
+            self.device_probe.drain()
+            if boundary is None
+            else self.device_probe.boundary(after=boundary)
+        )
+        require(len(self.samples) + len(rows) <= 10000, "device sample limit")
+        self.samples.extend(rows)
+        self.sampler.sample((self.pid,), force=True)
+
     def _observe(self, *, poll=False):
         require(
             self.child is not None
@@ -533,18 +555,32 @@ class MeasurementWindow:
             "actual warmup incomplete",
         )
         self.sampler.observations.clear()
-        self.t0 = self._observe()
+        if getattr(self.device_probe, "bounded_intervals", False):
+            self.t0 = self.clock()
+            self._observe_bounded(boundary=self.t0)
+        else:
+            self.t0 = self._observe()
         self.on_boundary("t0", {"monotonic_seconds": self.t0, "owned_pid": self.pid})
 
     def poll(self):
         """Observe intermediate counters without synthesizing interval endpoints."""
+        if self.t0 is not None and getattr(
+            self.device_probe, "bounded_intervals", False
+        ):
+            self._observe_bounded()
+            return
         if self.t0 is not None and self.clock() > self.samples[-1]["monotonic_seconds"]:
             self._observe(poll=True)
 
     def finish(self):
         """Capture tf and owned resources before caller teardown; missing fails closed."""
         require(self.t0 is not None, "missing t0")
-        self.tf = self._observe()
+        bounded = getattr(self.device_probe, "bounded_intervals", False)
+        if bounded:
+            self.tf = self.clock()
+            self._observe_bounded(boundary=self.tf)
+        else:
+            self.tf = self._observe()
         require(self.tf > self.t0, "empty measurement interval")
         self.on_boundary("tf", {"monotonic_seconds": self.tf, "owned_pid": self.pid})
         first, last = self.sampler.observations[0], self.sampler.observations[-1]
@@ -566,10 +602,28 @@ class MeasurementWindow:
                 }
             )
         rows = [
-            {
-                "elapsed_seconds": row["monotonic_seconds"] - self.t0,
-                **{k: v for k, v in row.items() if k != "monotonic_seconds"},
-            }
+            (
+                {
+                    **row,
+                    **{
+                        k: math.nextafter(
+                            row[k] - self.t0,
+                            -math.inf if k.endswith("lower") else math.inf,
+                        )
+                        for k in (
+                            "start_lower",
+                            "start_upper",
+                            "end_lower",
+                            "end_upper",
+                        )
+                    },
+                }
+                if bounded
+                else {
+                    "elapsed_seconds": row["monotonic_seconds"] - self.t0,
+                    **{k: v for k, v in row.items() if k != "monotonic_seconds"},
+                }
+            )
             for row in self.samples
         ]
         return {

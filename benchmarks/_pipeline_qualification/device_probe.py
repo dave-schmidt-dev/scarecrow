@@ -136,6 +136,11 @@ def observed_interval_contiguity(samples: list[dict]) -> dict:
 class NulPlistDeviceProbe:
     """Bounded ordered producer samples; regular drain never waits for new data."""
 
+    def __new__(cls, read_chunk, *, schema, **kwargs):
+        if isinstance(schema, dict) and schema.get("profile") == TRIGGER_PROFILE:
+            return TriggeredDeviceProbe(read_chunk, schema=schema, **kwargs)
+        return super().__new__(cls)
+
     def __init__(
         self,
         read_chunk,
@@ -320,3 +325,361 @@ class NulPlistDeviceProbe:
 
     def __call__(self):
         return self.boundary()[0]
+
+
+TRIGGER_PROFILE = "owned_siginfo_delta_bounds_v1"
+
+
+def trigger_schema():
+    """Describe causal bounds; actual host ordering is checked on each record."""
+    return {
+        "schema_version": 3,
+        "profile": TRIGGER_PROFILE,
+        "verification": "documented_trigger_runtime_checks",
+        "timestamp_semantics": "triggered_interval_bounds",
+        "unit_sources": dict(UNIT_SOURCES),
+        "energy_unit": "mJ",
+        "elapsed_unit": "ns",
+        "occupancy_unit": "idle_ratio",
+    }
+
+
+def validate_trigger_record(row, previous=None, *, relative=False):
+    """Validate sequence, causal brackets and delta duration without point times."""
+    require(
+        isinstance(row, dict)
+        and set(row)
+        == {
+            "stream_id",
+            "sequence",
+            "start_lower",
+            "start_upper",
+            "end_lower",
+            "end_upper",
+            "interval_seconds",
+            "interval_energy_joules",
+            "occupancy_percent",
+            "scope",
+            "frame_sha256",
+        },
+        "trigger record fields",
+    )
+    require(
+        isinstance(row["stream_id"], str)
+        and len(row["stream_id"]) == 32
+        and all(c in "0123456789abcdef" for c in row["stream_id"]),
+        "owned stream identity",
+    )
+    require(type(row["sequence"]) is int and row["sequence"] >= 1, "trigger sequence")
+    require(
+        isinstance(row["frame_sha256"], str)
+        and len(row["frame_sha256"]) == 64
+        and all(c in "0123456789abcdef" for c in row["frame_sha256"]),
+        "trigger frame receipt",
+    )
+    for key in (
+        "start_lower",
+        "start_upper",
+        "end_lower",
+        "end_upper",
+        "interval_seconds",
+        "interval_energy_joules",
+    ):
+        require(
+            number(row[key])
+            and (
+                row[key] >= 0
+                or (
+                    relative
+                    and key in {"start_lower", "start_upper", "end_lower", "end_upper"}
+                )
+            ),
+            "finite trigger bounds/counters",
+        )
+    a, b, c, d = (
+        row[k] for k in ("start_lower", "start_upper", "end_lower", "end_upper")
+    )
+    require(
+        a <= b < c <= d and b - a <= 1 and d - c <= 1, "trigger ordering/uncertainty"
+    )
+    require(
+        row["interval_seconds"] > 0 and c - b <= row["interval_seconds"] <= d - a,
+        "delta elapsed outside trigger bounds",
+    )
+    require(row["scope"] == "system_wide_device", "trigger scope")
+    require(
+        row["occupancy_percent"] is None
+        or (number(row["occupancy_percent"]) and 0 <= row["occupancy_percent"] <= 100),
+        "trigger occupancy",
+    )
+    if previous is not None:
+        require(
+            row["stream_id"] == previous["stream_id"]
+            and row["sequence"] == previous["sequence"] + 1
+            and (a, b) == (previous["end_lower"], previous["end_upper"]),
+            "trigger gap/reset/reorder",
+        )
+
+
+def bounded_device_cost(samples, metric, duration, work):
+    """Bound whole-workload cost with contained versus possibly overlapping deltas.
+
+    No uniform power within a boundary interval is assumed. Its entire positive
+    energy contributes to the upper bound, and none to the lower bound.
+    """
+    require(
+        metric in {"energy_joules_per_work", "occupancy_percent_seconds_per_work"},
+        "metric",
+    )
+    require(
+        number(duration) and duration > 0 and type(work) is int and work > 0,
+        "bounded work/duration",
+    )
+    require(
+        isinstance(samples, list) and 2 <= len(samples) <= 10000,
+        "bounded sample coverage",
+    )
+    lower = upper = 0.0
+    previous = None
+    for row in samples:
+        validate_trigger_record(row, previous, relative=True)
+        previous = row
+        cost = row["interval_energy_joules"]
+        if metric == "occupancy_percent_seconds_per_work":
+            require(
+                row["occupancy_percent"] is not None, "bounded occupancy unavailable"
+            )
+            cost = row["occupancy_percent"] * row["interval_seconds"]
+        require(number(cost), "finite bounded cost")
+        if row["start_lower"] >= 0 and row["end_upper"] <= duration:
+            lower = max(
+                0.0,
+                math.nextafter(
+                    lower + max(0.0, math.nextafter(cost, -math.inf)), -math.inf
+                ),
+            )
+        if row["end_upper"] > 0 and row["start_lower"] < duration:
+            upper = (
+                math.nextafter(upper + math.nextafter(cost, math.inf), math.inf)
+                if cost
+                else upper
+            )
+    require(
+        samples[0]["start_upper"] <= 0 and samples[-1]["end_lower"] >= duration,
+        "incomplete bounded workload coverage",
+    )
+    require(number(lower) and number(upper), "finite cost bounds")
+    require(
+        upper == 0 or upper - lower <= upper * 0.1,
+        "excessive whole-workload cost uncertainty",
+    )
+    return {
+        "value": None,
+        "lower_bound": max(0.0, math.nextafter(lower / work, -math.inf)),
+        "upper_bound": math.nextafter(upper / work, math.inf) if upper else 0.0,
+        "available": True,
+        "unit": metric,
+        "scope": "system_wide_device",
+        "reason": "conservative whole-interval bounds; no point estimate",
+    }
+
+
+class TriggeredDeviceProbe:
+    """Read owned-supervisor envelopes; never signal or launch any process here."""
+
+    bounded_intervals = True
+
+    def __init__(
+        self,
+        read_chunk,
+        *,
+        schema,
+        clock=time.monotonic,
+        sleep=time.sleep,
+        progress=None,
+        timeout=5.0,
+        **_unused,
+    ):
+        require(schema == trigger_schema(), "trigger schema drift")
+        require(number(timeout) and 0 < timeout <= 30, "trigger read timeout")
+        self.read_chunk, self.schema, self.clock, self.sleep = (
+            read_chunk,
+            dict(schema),
+            clock,
+            sleep,
+        )
+        self.progress, self.timeout = progress or (lambda: None), timeout
+        self.buffer, self.previous, self.calibrations = b"", None, []
+
+    def drain(self, *, after=None):
+        """Retain every consecutive interval, including possible boundary overlap."""
+        import json
+
+        rows = []
+        for _ in range(16):
+            chunk = self.read_chunk()
+            require(isinstance(chunk, bytes), "trigger stream bytes")
+            self.buffer += chunk
+            require(len(self.buffer) <= 1024 * 1024, "trigger buffer bound")
+            while b"\0" in self.buffer:
+                frame, self.buffer = self.buffer.split(b"\0", 1)
+                require(len(frame) <= 8192, "trigger envelope bound")
+                row = json.loads(frame)
+                validate_trigger_record(row, self.previous)
+                require(
+                    row["end_upper"] <= math.nextafter(self.clock(), math.inf),
+                    "future trigger bracket",
+                )
+                self.previous = row
+                rows.append(row)
+                require(len(rows) <= 10000, "trigger drain bound")
+            if not chunk:
+                break
+        return rows
+
+    def boundary(self, *, after):
+        """Wait until a whole later endpoint bracket proves workload coverage."""
+        deadline, rows = self.clock() + self.timeout, []
+        while self.clock() < deadline:
+            rows.extend(self.drain())
+            require(len(rows) <= 10000, "trigger boundary bound")
+            if rows and rows[-1]["end_lower"] >= after:
+                return rows
+            self.progress()
+            self.sleep(0.01)
+        require(False, "trigger boundary timeout")
+
+
+def collect_triggered(
+    *, period=0.25, count=1000
+):  # pragma: no cover - owner-only host action
+    """Own one future privileged child and serialize requests into bounded records.
+
+    The documented trigger is causal, not synchronous. Signal-send and complete
+    frame receipt remain endpoint bounds. Only this explicit CLI launches it.
+    """
+    import json
+    import os
+    import signal
+    import subprocess
+    import sys
+    import uuid
+
+    require(
+        os.geteuid() == 0
+        and os.environ.get("SCARECROW_GPU_COLLECTION_AUTHORIZED") == "1",
+        "owner-arranged privileged collection required",
+    )
+    require(
+        number(period)
+        and 0.1 <= period <= 2
+        and type(count) is int
+        and 2 <= count <= 10000,
+        "bounded trigger period/count",
+    )
+    print(
+        "Starting owned GPU collector; periodic sampling disabled",
+        file=sys.stderr,
+        flush=True,
+    )
+    child = subprocess.Popen(
+        [
+            "/usr/bin/powermetrics",
+            "-i",
+            "0",
+            "-a",
+            "0",
+            "-s",
+            "gpu_power",
+            "-f",
+            "plist",
+            "-b",
+            "0",
+        ],
+        stdout=subprocess.PIPE,
+    )
+    stream_id, previous, previous_row = uuid.uuid4().hex, None, None
+    try:
+        os.set_blocking(child.stdout.fileno(), False)
+        time.sleep(2)  # initialization is discarded; never admitted as workload
+        for sequence in range(count + 1):
+            require(child.poll() is None, "owned collector exited")
+            require(
+                not child.stdout.read(1048577), "queued/unsolicited collector frame"
+            )
+            before = math.nextafter(time.monotonic(), -math.inf)
+            child.send_signal(signal.SIGINFO)
+            data, deadline = b"", before + 5
+            while b"\0" not in data and time.monotonic() < deadline:
+                chunk = child.stdout.read(65536)
+                if chunk:
+                    data += chunk
+                else:
+                    require(child.poll() is None, "owned collector died during request")
+                    time.sleep(0.001)
+                require(len(data) <= 1048576, "owned collector frame bound")
+            after = math.nextafter(time.monotonic(), math.inf)
+            require(
+                data.endswith(b"\0") and data.count(b"\0") == 1,
+                "missing/extra/partial trigger frame",
+            )
+            require(
+                not child.stdout.read(1048577), "unsolicited trailing collector frame"
+            )
+            sample = parse_observed_device_frame(data[:-1])
+            require(
+                sample["interval_energy_joules"] is not None,
+                "trigger energy unavailable",
+            )
+            if previous is not None:
+                row = {
+                    "stream_id": stream_id,
+                    "sequence": sequence,
+                    "start_lower": previous[0],
+                    "start_upper": previous[1],
+                    "end_lower": before,
+                    "end_upper": after,
+                    "interval_seconds": sample["interval_seconds"],
+                    "interval_energy_joules": sample["interval_energy_joules"],
+                    "occupancy_percent": sample["occupancy_percent"],
+                    "scope": "system_wide_device",
+                    "frame_sha256": hashlib.sha256(data[:-1]).hexdigest(),
+                }
+                validate_trigger_record(row, previous_row)
+                previous_row = row
+                sys.stdout.write(json.dumps(row) + "\0")
+                sys.stdout.flush()
+            previous = (before, after)
+            print(
+                f"GPU trigger {sequence}/{count}; bracket {after - before:.6f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(period)
+    finally:
+        active_failure = sys.exc_info()[0] is not None
+        try:
+            if child.poll() is None:
+                child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            print("Owned GPU collector cleanup failed", file=sys.stderr, flush=True)
+            if not active_failure:
+                raise
+        finally:
+            child.stdout.close()
+
+
+if __name__ == "__main__":  # pragma: no cover - explicit owner CLI
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--triggered", action="store_true", required=True)
+    parser.add_argument("--period", type=float, default=0.25)
+    parser.add_argument("--count", type=int, default=1000)
+    options = parser.parse_args()
+    collect_triggered(period=options.period, count=options.count)

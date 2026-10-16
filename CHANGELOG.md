@@ -9,6 +9,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Mac 0.6.0 prepares the combined Recordings, guarded app-audio and phone-save reliability release. GPU scheduling defaults remain unchanged; actual GPU and owner/device qualification are reported separately.
 
 ### Added
+- GPU qualification tooling supports an owner-controlled triggered collector with conservative timing and energy bounds; unsupported measurements still refuse and scheduling defaults remain unchanged.
 - Guarded macOS 26 app-audio source preparation: exact app selections, retained missing choices, explicit All return, and runtime-derived pending/active/failure presentation. Older peers retain existing device, gain and mute controls; live filtering and owner qualification remain pending.
 - Optional versioned routing details bind applied presentation to current same-tap readback and writer-acknowledged source timing. Synthetic fixtures cannot enable production routing; the global host gate remains closed.
 - Documented raw-archive asset/source-map requirements for Batch B, failed-filter fencing, verified restoration to All, and the separate filtered-reference AEC and acoustic limitations.

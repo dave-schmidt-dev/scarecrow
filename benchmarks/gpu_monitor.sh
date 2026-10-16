@@ -6,6 +6,12 @@ if [[ ${SCARECROW_GPU_COLLECTION_AUTHORIZED:-0} != 1 ]]; then
   echo 'Device metrics unavailable: Task 5.2 owner authorization required.' >&2
   exit 2
 fi
+if [[ ${1:-} == --triggered ]]; then
+  shift
+  PROJECT_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+  cd "$PROJECT_ROOT"
+  exec "$PROJECT_ROOT/.venv/bin/python" -m benchmarks._pipeline_qualification.device_probe --triggered "$@"
+fi
 INTERVAL=${1:-2000}
 SAMPLES=${2:-30}
 if [[ ! $INTERVAL =~ ^[0-9]+$ || ! $SAMPLES =~ ^[0-9]+$ ]] ||
