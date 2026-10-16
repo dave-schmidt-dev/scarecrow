@@ -461,6 +461,9 @@ def measure(args):
         )
     ]
     source_paths.append(Path(__file__).parent / "_pipeline_qualification/resources.py")
+    source_paths.append(
+        Path(__file__).parent / "_pipeline_qualification/device_probe.py"
+    )
 
     def source_hashes():
         hashes = {}

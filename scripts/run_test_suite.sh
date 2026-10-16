@@ -158,6 +158,7 @@ TEST_FILES=(
   tests/test_pipeline_qualification_metrics.py
   tests/test_pipeline_qualification_identity_echo.py
   tests/test_pipeline_qualification_replay.py
+  tests/test_gpu_observed_schema.py
   tests/test_pipeline_qualification_overlap.py
   tests/test_pipeline_qualification_wire_smoke.py
   tests/test_pipeline_qualification_schedule.py
