@@ -1,0 +1,140 @@
+"""CPU-only release regressions; no Swift compiler, app, or native gate launch."""
+
+import ast
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("entry", ["native_mac_ui_gate", "native_mac_ui_evidence"])
+@pytest.mark.parametrize("mode", ["standalone", "package"])
+def test_evidence_imports_stay_in_checkout_with_foreign_package(tmp_path, entry, mode):
+    foreign = tmp_path / "foreign"
+    (foreign / "scripts").mkdir(parents=True)
+    code = r"""
+import importlib.util, json, pathlib, runpy, sys, types
+root, foreign, entry, mode = sys.argv[1:]
+root, foreign = pathlib.Path(root), pathlib.Path(foreign)
+sys.path[:0] = [str(foreign), str(root / "scripts")]
+package = types.ModuleType("scripts")
+package.__path__ = [str(foreign / "scripts")]
+sys.modules["scripts"] = package
+for name in ["launchservices", "native_mac_ui_evidence",
+             "native_mac_ui_records_evidence"]:
+    for prefix in ["", "scripts."]:
+        module = types.ModuleType(prefix + name)
+        module.__file__ = str(foreign / "scripts" / (name + ".py"))
+        sys.modules[prefix + name] = module
+        if prefix: setattr(package, name, module)
+path = root / "scripts" / (entry + ".py")
+if mode == "standalone":
+    namespace = runpy.run_path(str(path))
+else:
+    spec = importlib.util.spec_from_file_location("scripts." + entry, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    namespace = vars(module)
+evidence = (namespace["evidence"] if entry.endswith("gate")
+            else types.SimpleNamespace(**namespace))
+paths = {"evidence": evidence.__file__,
+         "validator": evidence.validate_records_audit.__code__.co_filename}
+if entry.endswith("gate"):
+    paths["launchservices"] = namespace["launchservices"].__file__
+route = dict(synthetic_only=True, qualified=False, live_audio=False, revision=0,
+             mode="all", included=[], excluded=[], state="unsupported",
+             control_request_id=None, commands=[])
+validator = evidence.validate_records_audit.__globals__["_validate_routing"]
+validator(route, "testRootCaptureFollowAndParticipants")
+for change in [{"live_audio": True}, {"qualified": True}, {"extra": False}]:
+    try: validator(dict(route, **change), "testRootCaptureFollowAndParticipants")
+    except ValueError: pass
+    else: raise AssertionError("Foreign or promoted routing proof accepted")
+try:
+    evidence.validate_records_audit({"private_foreign_field": True},
+                                    "testRootHelpFocusRecovery")
+except ValueError as error: assert str(error) == "Foreign audit payload field"
+else: raise AssertionError("Foreign audit schema accepted")
+print(json.dumps(paths))
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", code, str(ROOT), str(foreign), entry, mode],
+        cwd=foreign,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    paths = json.loads(result.stdout)
+    assert (
+        Path(paths["evidence"]).resolve() == ROOT / "scripts/native_mac_ui_evidence.py"
+    )
+    assert (
+        Path(paths["validator"]).resolve()
+        == ROOT / "scripts/native_mac_ui_records_evidence.py"
+    )
+    if entry.endswith("gate"):
+        assert (
+            Path(paths["launchservices"]).resolve()
+            == ROOT / "scripts/launchservices.py"
+        )
+
+
+def test_fixture_trash_status_is_finite_empty_read_with_bound_reply():
+    """Pin the native dispatch contract; execution belongs to root's native gate."""
+    source = (
+        ROOT / "native/ScarecrowMacUIFixture/ScarecrowRecoveryEditorFixture.swift"
+    ).read_text()
+    method = source.split("func sendDocumentCommand(", 1)[1].split(
+        "func subscribeComponentConnectionStates", 1
+    )[0]
+    branch = method.split('if name == "recording_trash_status" {', 1)[1].split(
+        "if name == ScarecrowVoiceWire.referenceCommand", 1
+    )[0]
+    compact = re.sub(r"\s+", " ", branch)
+    assert (
+        "guard payload.isEmpty, "
+        "UUID(uuidString: requestID)?.uuidString == requestID else {" in compact
+    )
+    assert 'fatalError("Forbidden synthetic trash status request shape")' in compact
+    assert (
+        'return .init(requestID: requestID, command: name, ok: true, state: "idle",'
+        in compact
+    )
+    assert 'payload: ["schema": 1, "intents": [[String: Any]]()])' in compact
+    assert method.index('if name == "recording_trash_status"') < method.index(
+        'if name == "recording_document"'
+    )
+    assert 'fatalError("Forbidden document command in fixture: \\(name)")' in method
+    assert "recording_trash_prepare" not in method
+    assert "recording_trash_commit" not in method
+
+
+def test_audio_entry_has_one_identifier_and_actual_journey_assertion():
+    views = ROOT / "native/ScarecrowMac/Views"
+    layout = (views / "ScarecrowMacContentView+Layout.swift").read_text()
+    strip = layout.split("var audioControlStrip: some View {", 1)[1].split("}", 1)[0]
+    assert strip.strip() == "audioControlsEntry"
+    entry = (views / "ScarecrowMacContentView+AudioControls.swift").read_text()
+    assert '.accessibilityIdentifier("scarecrow.audio.entry")' in entry
+    journey = (
+        ROOT / "native/ScarecrowMacUITests/ScarecrowMacVisibleJourneys.swift"
+    ).read_text()
+    routing = journey.split(
+        "func testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn()", 1
+    )[1].split("func testRootCaptureFollowAndParticipants()", 1)[0]
+    assert 'pressApp("scarecrow.audio.entry")' in routing
+
+
+def test_release_regression_is_registered_once():
+    runner = (ROOT / "scripts/run_test_suite.sh").read_text()
+    files = runner.split("TEST_FILES=(", 1)[1].split(")", 1)[0]
+    assert files.split().count("tests/test_native_mac_ui_release_remediation.py") == 1
+    for path in ["native_mac_ui_gate.py", "native_mac_ui_evidence.py"]:
+        ast.parse((ROOT / "scripts" / path).read_text())

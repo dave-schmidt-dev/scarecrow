@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import importlib.util
 import json
 import os
 import plistlib
@@ -19,14 +20,19 @@ from pathlib import Path
 from xml.etree import ElementTree
 from xml.parsers.expat import ExpatError
 
-try:
-    from scripts import launchservices
-    from scripts import native_mac_ui_evidence as evidence
-except ModuleNotFoundError as error:
-    if error.name != "scripts":
-        raise
-    import launchservices
-    import native_mac_ui_evidence as evidence
+
+def _load_sibling(name):
+    """Bind gate helpers to this checkout, independent of editable packages."""
+    spec = importlib.util.spec_from_file_location(
+        f"{__name__}_{name}", Path(__file__).with_name(f"{name}.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+launchservices = _load_sibling("launchservices")
+evidence = _load_sibling("native_mac_ui_evidence")
 
 
 SCHEME = "ScarecrowMacUITests"
