@@ -290,6 +290,13 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
 
     func sendDocumentCommand(name: String, payload: [String: Any], requestID: String) async throws
         -> ScarecrowRecordingDocumentResponse {
+        if name == "recording_trash_status" {
+            guard payload.isEmpty, UUID(uuidString: requestID)?.uuidString == requestID else {
+                fatalError("Forbidden synthetic trash status request shape")
+            }
+            return .init(requestID: requestID, command: name, ok: true, state: "idle",
+                payload: ["schema": 1, "intents": [[String: Any]]()])
+        }
         if name == ScarecrowVoiceWire.referenceCommand, scenario == .voicesRetry {
             return try voiceResponse(payload: payload, requestID: requestID)
         }

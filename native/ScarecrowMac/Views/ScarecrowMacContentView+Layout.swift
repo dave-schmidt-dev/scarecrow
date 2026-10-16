@@ -275,7 +275,6 @@ extension ScarecrowMacContentView {
 
     var audioControlStrip: some View {
         audioControlsEntry
-            .accessibilityIdentifier("scarecrow.audio-controls")
     }
 
     /// Leading clearance for the standard close/minimize/zoom buttons. The shell

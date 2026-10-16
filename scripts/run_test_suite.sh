@@ -177,6 +177,7 @@ TEST_FILES=(
   tests/test_build_install_mac_app.py
   tests/test_native_mvp_contract_cloudkit_gate.py
   tests/test_native_mac_ui_recordings_evidence.py
+  tests/test_native_mac_ui_release_remediation.py
   tests/test_ui_gate_launchservices.py
   tests/test_native_defaults_guard.py
   tests/test_native_mvp_gate_cache.py

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -11,46 +12,19 @@ import struct
 import subprocess
 from pathlib import Path
 
-try:
-    from scripts.native_mac_ui_records_evidence import (
-        RECORD_LIMITS as RECORD_LIMITS,
-    )
-    from scripts.native_mac_ui_records_evidence import (
-        SCENARIOS as SCENARIOS,
-    )
-    from scripts.native_mac_ui_records_evidence import (
-        SESSIONS as SESSIONS,
-    )
-    from scripts.native_mac_ui_records_evidence import (
-        _canonical_uuid as _canonical_uuid,
-    )
-    from scripts.native_mac_ui_records_evidence import (
-        _digest as _digest,
-    )
-    from scripts.native_mac_ui_records_evidence import (
-        validate_records_audit as validate_records_audit,
-    )
-except ModuleNotFoundError as error:
-    if error.name != "scripts":
-        raise
-    from native_mac_ui_records_evidence import (
-        RECORD_LIMITS as RECORD_LIMITS,
-    )
-    from native_mac_ui_records_evidence import (
-        SCENARIOS as SCENARIOS,
-    )
-    from native_mac_ui_records_evidence import (
-        SESSIONS as SESSIONS,
-    )
-    from native_mac_ui_records_evidence import (
-        _canonical_uuid as _canonical_uuid,
-    )
-    from native_mac_ui_records_evidence import (
-        _digest as _digest,
-    )
-    from native_mac_ui_records_evidence import (
-        validate_records_audit as validate_records_audit,
-    )
+# A standalone gate may coexist with a foreign editable ``scripts`` package.
+# Load the validator beside this file instead of resolving that package name.
+_records_spec = importlib.util.spec_from_file_location(
+    f"{__name__}_records", Path(__file__).with_name("native_mac_ui_records_evidence.py")
+)
+_records = importlib.util.module_from_spec(_records_spec)
+_records_spec.loader.exec_module(_records)
+RECORD_LIMITS = _records.RECORD_LIMITS
+SCENARIOS = _records.SCENARIOS
+SESSIONS = _records.SESSIONS
+_canonical_uuid = _records._canonical_uuid
+_digest = _records._digest
+validate_records_audit = _records.validate_records_audit
 
 
 def _bounded_file(directory: Path, name: str, maximum: int) -> bytes:
