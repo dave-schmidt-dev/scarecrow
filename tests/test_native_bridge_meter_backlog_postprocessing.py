@@ -274,8 +274,9 @@ def test_reconnect_replays_one_unresolved_request_without_buffer_duplicate(
         path.unlink(missing_ok=True)
 
 
+@pytest.mark.parametrize("answer_before_waiter_return", [False, True])
 def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, answer_before_waiter_return
 ) -> None:
     from types import SimpleNamespace
 
@@ -363,6 +364,27 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
     )
     path = Path("/tmp") / f"scarecrow-relaunch-{time.time_ns()}.sock"
     server = NativeBridgeServer(path, idle_timeout=2.0)
+    waiter_captured, answered = threading.Event(), threading.Event()
+    if answer_before_waiter_return:
+        adapter = server.runtime.decision_adapter
+        original_handoff, original_resolve = (
+            adapter.request_with_waiter,
+            adapter.resolve,
+        )
+
+        def handoff(request):
+            captured = original_handoff(request)
+            waiter_captured.set()
+            assert answered.wait(2.0)
+            return captured
+
+        def resolve(result):
+            ack = original_resolve(result)
+            answered.set()
+            return ack
+
+        monkeypatch.setattr(adapter, "request_with_waiter", handoff)
+        monkeypatch.setattr(adapter, "resolve", resolve)
     assert server.runtime.state.value == "idle"
     assert server.runtime.capture.session is None
     assert pipeline_sessions == []
@@ -412,6 +434,8 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
             client, lambda frame: frame.get("event") == "decision_request"
         )
         assert request["payload"]["request_id"] == "task-review"
+        if answer_before_waiter_return:
+            assert waiter_captured.wait(1.0)
         client.sendall(
             encode_frame(
                 {

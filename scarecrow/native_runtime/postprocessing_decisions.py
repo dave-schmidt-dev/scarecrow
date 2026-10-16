@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
+from concurrent.futures import CancelledError
+from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 
 from scarecrow.capture_executor import (
@@ -174,11 +176,14 @@ class PostprocessingDecisionsMixin:
         prepare = getattr(self.capture, "prepare_decision", None)
         if callable(prepare):
             prepare(request)
-        already_pending = bool(
-            isinstance(self.decision_adapter, QueueDecisionAdapter)
-            and self.decision_adapter.has_request(request.request_id)
-        )
-        immediate = self.decision_adapter.request(request)
+        waiter = None
+        created = True
+        if isinstance(self.decision_adapter, QueueDecisionAdapter):
+            immediate, waiter, created = self.decision_adapter.request_with_waiter(
+                request
+            )
+        else:
+            immediate = self.decision_adapter.request(request)
         if immediate is not None:
             self._emit(
                 EventName.DECISION_RESULT,
@@ -188,7 +193,7 @@ class PostprocessingDecisionsMixin:
                 accepted=immediate.accepted,
             )
             return immediate
-        if not already_pending:
+        if created:
             self._emit(EventName.DECISION_REQUEST, **request.to_payload())
         wait = (
             min(MAX_DECISION_WAIT_SECONDS, max(0.0, timeout))
@@ -202,9 +207,12 @@ class PostprocessingDecisionsMixin:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                result = self.decision_adapter.wait(
-                    request.request_id, min(5.0, remaining)
-                )
+                if waiter is None:
+                    break
+                try:
+                    result = waiter.result(timeout=min(5.0, remaining))
+                except (CancelledError, FutureTimeout, RuntimeError):
+                    result = None
                 if result is None and remaining > 5.0:
                     self.emit_status(
                         "Waiting for native decision",

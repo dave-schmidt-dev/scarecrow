@@ -69,6 +69,10 @@ class QueueDecisionAdapter(DecisionAdapter):
             future: Future[DecisionResult] = Future()
             self._futures[request.request_id] = future
             self._pending.append(request)
+        return self._notify_request(request)
+
+    def _notify_request(self, request: DecisionRequest) -> DecisionResult | None:
+        """Invoke presentation callbacks without holding adapter state locks."""
         if self._on_request is not None:
             try:
                 immediate = self._on_request(request)
@@ -83,6 +87,36 @@ class QueueDecisionAdapter(DecisionAdapter):
                 self.resolve(result)
                 return result
         return None
+
+    def _prepare_waiter_locked(
+        self, request: DecisionRequest
+    ) -> tuple[DecisionResult | None, Future[DecisionResult] | None, bool]:
+        future = self._futures.get(request.request_id)
+        if future is not None:
+            expected = next(
+                (r for r in self._pending if r.request_id == request.request_id), None
+            )
+            if expected is not None and expected.kind is not request.kind:
+                raise ValueError("pending decision kind mismatch")
+            return None, future, False
+        future = Future()
+        self._futures[request.request_id] = future
+        self._pending.append(request)
+        return None, future, True
+
+    def request_with_waiter(
+        self, request: DecisionRequest
+    ) -> tuple[DecisionResult | None, Future[DecisionResult] | None, bool]:
+        """Atomically capture the exact waiter before any request notification.
+
+        Resolution may retire the registry entry while the caller retains this
+        handle. The legacy wait-by-ID behavior intentionally remains unchanged.
+        """
+        with self._lock:
+            immediate, future, created = self._prepare_waiter_locked(request)
+        if immediate is None and created:
+            immediate = self._notify_request(request)
+        return immediate, future, created
 
     def pending(self) -> list[DecisionRequest]:
         with self._lock:
@@ -202,6 +236,13 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
             future.cancel()
 
     def request(self, request: DecisionRequest) -> DecisionResult | None:
+        return self.request_with_waiter(request)[0]
+
+    def _prepare_waiter_locked(
+        self, request: DecisionRequest
+    ) -> tuple[DecisionResult | None, Future[DecisionResult] | None, bool]:
+        # Serialize receipt inspection and registration with resolve/bind_session.
+        # Only internal journal I/O runs here; callbacks run after lock release.
         journal = self._journal_dir
         if journal is not None:
             resolved = journal / "resolved" / f"{request.request_id}.json"
@@ -211,26 +252,28 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
                     if DecisionKind(str(data["kind"])) is not request.kind:
                         raise ValueError("resolved decision kind mismatch")
                     if bool(data.get("accepted", True)):
-                        return DecisionResult(
-                            request.request_id,
-                            request.kind,
-                            data.get("value"),
-                            accepted=True,
-                            note=(
-                                data.get("note")
+                        return (
+                            DecisionResult(
+                                request.request_id,
+                                request.kind,
+                                data.get("value"),
+                                accepted=True,
+                                note=data.get("note")
                                 if isinstance(data.get("note"), str)
-                                else None
+                                else None,
                             ),
+                            None,
+                            False,
                         )
                 except (OSError, ValueError, KeyError, json.JSONDecodeError):
                     log.exception("malformed durable decision result: %s", resolved)
-                    return None
-            if self.has_request(request.request_id):
-                return None
+                    return None, None, False
+            if request.request_id in self._futures:
+                return super()._prepare_waiter_locked(request)
             self._atomic_write(
                 journal / f"{request.request_id}.json", request.to_payload()
             )
-        return super().request(request)
+        return super()._prepare_waiter_locked(request)
 
     def _forget_withdrawn(self) -> None:
         """Drop pending requests whose journal file was withdrawn (lock held).
