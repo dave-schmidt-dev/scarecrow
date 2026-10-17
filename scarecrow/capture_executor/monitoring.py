@@ -50,6 +50,9 @@ class MonitoringMixin:
         """Rearm checks and restart their grace after a capture boundary."""
         selected = set(sources or ("mic", "sys", "aec"))
         self._clear_liveness_alerts(*selected)
+        if "sys" in selected:
+            self._cached_prefs_key = None
+            self._cached_prefs = None
         # The owner keeps its own rearm stamp rather than trusting a resource
         # to rebase its published start: pause, mute and rebuild are owner
         # events, and a resource that survives one may keep an older clock.
@@ -59,7 +62,12 @@ class MonitoringMixin:
             self._liveness_rearm[source] = now
 
     def _liveness_event(
-        self, key: str, message: str | None, *, error: bool = False
+        self,
+        key: str,
+        message: str | None,
+        *,
+        error: bool = False,
+        warning: bool | None = None,
     ) -> None:
         """Emit an incident once, then rearm it after observed recovery."""
         if message is None:
@@ -68,7 +76,55 @@ class MonitoringMixin:
         if key in self._liveness_alerts:
             return
         self._liveness_alerts.add(key)
-        self._runtime_status(message, warning=not error, error=error)
+        is_warning = (not error) if warning is None else warning
+        self._runtime_status(message, warning=is_warning, error=error)
+
+    def _is_empty_include(self) -> bool:
+        """Check if saved validated intent is an intentional empty Include."""
+        store = getattr(self, "_preferences_store", None)
+        if store is None:
+            return False
+        path = getattr(store, "path", None)
+        cache_key = None
+        if isinstance(path, Path):
+            try:
+                st = path.stat()
+                cache_key = (
+                    st.st_dev,
+                    st.st_ino,
+                    st.st_mtime_ns,
+                    st.st_ctime_ns,
+                    st.st_size,
+                )
+            except FileNotFoundError:
+                cache_key = "not_found"
+            except OSError:
+                cache_key = None
+        if (
+            cache_key is not None
+            and getattr(self, "_cached_prefs_key", None) == cache_key
+        ):
+            prefs = getattr(self, "_cached_prefs", None)
+        else:
+            try:
+                prefs = store.snapshot()
+            except Exception:
+                prefs = None
+                if "sys:preferences" not in self._liveness_alerts:
+                    self._liveness_alerts.add("sys:preferences")
+                    log.warning(
+                        "Capture preferences unavailable for system audio status"
+                    )
+            else:
+                self._liveness_alerts.discard("sys:preferences")
+            if cache_key is not None:
+                self._cached_prefs_key = cache_key
+                self._cached_prefs = prefs
+        return (
+            prefs is not None
+            and getattr(prefs, "routing_mode", None) == "include"
+            and not getattr(prefs, "include_bundle_ids", None)
+        )
 
     def _progress_health(
         self,
@@ -188,13 +244,22 @@ class MonitoringMixin:
             muted=sys_muted,
             policy_suppressed=policy_suppressed,
         )
-        self._liveness_event(
-            "sys:policy",
-            "System audio unavailable: app selection is not verified"
-            if policy_suppressed
+        sys_active = (
+            policy_suppressed
             and system is not None
             and not sys_muted
             and "sys:writer" not in self._liveness_alerts
+        )
+        empty_include = sys_active and self._is_empty_include()
+        self._liveness_event(
+            "sys:policy:empty",
+            "System audio off: no apps selected" if empty_include else None,
+            warning=False,
+        )
+        self._liveness_event(
+            "sys:policy",
+            "System audio unavailable: app selection is not verified"
+            if sys_active and not empty_include
             else None,
         )
 

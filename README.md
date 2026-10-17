@@ -682,12 +682,17 @@ and actual paired GPU trials remain unqualified. Root B/C/E integration is being
 prepared in isolation. Earlier Capture UI receipts do not qualify installation,
 owner UX, GPU cost, C live routing or real speaker accuracy. See [Batch B acceptance](docs/batch-b-owner-acceptance.md).
 
-Capture Audio uses one microphone selector; the selected microphone and source
-mute/gain controls use gold selection styling, with concise pending, unknown, or
-failure notices. App controls appear only when the peer advertises
-`capture_routing_details_v1`; requests then include the optional integer
-`routing_details_version=1`. Older peers retain gain, mute and device controls,
-and receive the legacy unsupported routing projection. A saved Mic-people preference can bias microphone speaker
+Capture Audio is available before recording and uses one microphone selector;
+the selected microphone and source mute/gain controls use gold selection styling.
+Start waits for acknowledged app preferences; pending or unknown choices remain
+visible rather than being discarded by a new recording. An empty **Only selected**
+list deliberately excludes system audio and is presented as microphone-only.
+App choices require the peer's `capture_snapshot` and
+`capture_preferences_update` capabilities. Optional `capture_routing_details_v1`
+adds the integer `routing_details_version=1` request for verified applied details;
+it does not gate choosing saved intent. Older peers retain gain, mute and device
+controls and receive the legacy unsupported routing projection.
+A saved Mic-people preference can bias microphone speaker
 labels only for high-profile ties within 1e-6; it does not force an input device or
 add names to Participants. Invalid saved names are filtered when preferences are
 read or saved. Without a matching profile, speakers remain anonymous.

@@ -48,8 +48,27 @@ extension ScarecrowLocalRecorderViewModel {
             && captureSnapshot?.preferences?.revision != nil
     }
     public var canSelectCaptureRoutingMode: Bool {
-        supportsCapturePreferences && (captureSnapshot == nil
+        !isStarting && supportsCapturePreferences && (captureSnapshot == nil
             || captureSnapshot?.preferences?.schemaVersion == 1)
+    }
+    public var captureRoutingStartNotice: String? {
+        guard supportsCapturePreferences else { return nil }
+        if captureRefreshRequired || !canEditCapturePreferences {
+            return "App selection unknown; refresh audio state before recording."
+        }
+        if captureIntent.routingMode != nil || captureIntent.includeBundleIDs != nil
+            || captureIntent.excludeBundleIDs != nil {
+            return "Updating app selection before recording…"
+        }
+        return nil
+    }
+    public var captureRoutingScopeNotice: String? {
+        guard supportsCapturePreferences else { return nil }
+        if let notice = captureRoutingStartNotice { return notice }
+        if desiredRoutingMode == .include, selectedCaptureApps(mode: .include).isEmpty {
+            return "System audio off: no apps selected"
+        }
+        return desiredRoutingMode == .all ? "System audio selection: All apps" : captureRoutingLabel
     }
     public var canSendMute: Bool {
         connectionState == .connected && (capabilities.contains("mute") || capabilities.contains("audio_controls"))
@@ -116,6 +135,7 @@ extension ScarecrowLocalRecorderViewModel {
         }
     }
     public func selectCaptureApp(_ app: ScarecrowCaptureApp, selected: Bool) {
+        guard !isStarting else { return }
         let mode = desiredRoutingMode == .all ? ScarecrowCaptureRoutingMode.exclude : desiredRoutingMode
         let old = selectedCaptureApps(mode: mode)
         // Remembered missing rows can be removed, but cannot manufacture eligibility.

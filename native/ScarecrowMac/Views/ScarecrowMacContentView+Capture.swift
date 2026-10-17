@@ -236,9 +236,19 @@ extension ScarecrowMacContentView {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 captureControlRow
 
-                if model.canStop && model.runtimeState != .processing {
+                if model.canStop || (model.connectionState == .connected
+                    && [.idle, .stopped, .discarded].contains(model.runtimeState)
+                    && (model.supportsCapturePreferences || model.canSendMute || model.canSendLegacyGain)) {
                     audioControlStrip
                         .frame(maxWidth: .infinity, alignment: .center)
+                }
+                if [.idle, .stopped, .discarded].contains(model.runtimeState),
+                   let notice = model.captureRoutingScopeNotice {
+                    Text(notice)
+                        .scarecrowFont(.caption)
+                        .foregroundStyle(model.captureRoutingStartNotice == nil
+                            ? Color.scarecrowTextSecondary : Color.scarecrowWarning)
+                        .accessibilityIdentifier("scarecrow.capture.routing-readiness")
                 }
 
                 if let notice = model.legacyRecoveryNotice {

@@ -29,6 +29,7 @@ extension ScarecrowLocalRecorderViewModel {
         !isRequestingMicrophonePermission
             && !isCheckingLegacyRecording
             && !isStarting
+            && captureRoutingStartNotice == nil
             && connectionState == .connected
             && [.idle, .stopped, .discarded].contains(runtimeState)
     }

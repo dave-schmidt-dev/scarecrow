@@ -78,7 +78,16 @@ def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
         primary_row,
     )
     assert len(rail_groups) == primary_row.count("recordingRail")
-    assert "if model.canStop && model.runtimeState != .processing" in capture
+    audio_gate = capture[
+        capture.index("if model.canStop ||") : capture.index("audioControlStrip")
+    ]
+    assert "model.connectionState == .connected" in audio_gate
+    # The inactive-state whitelist keeps processing excluded from pre-Start Audio.
+    assert "[.idle, .stopped, .discarded].contains(model.runtimeState)" in audio_gate
+    assert (
+        "model.supportsCapturePreferences || model.canSendMute || "
+        "model.canSendLegacyGain" in audio_gate
+    )
     assert capture.count("audioControlStrip") == 1
     assert (
         ".safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: 0) }"
