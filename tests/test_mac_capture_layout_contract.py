@@ -655,7 +655,8 @@ def test_native_audio_popover_uses_one_entry_and_authoritative_owner() -> None:
     assert "activeInputLabel" not in audio
     assert "model.selectRoutingMode" in audio
     assert "model.selectCaptureApp" in audio
-    assert "model.supportsRoutingDetails" in audio
+    assert "model.supportsCapturePreferences" in audio
+    assert "model.canSelectCaptureRoutingMode" in audio
     assert "scarecrow.audio.app." in audio
     assert "Desired " not in audio and "Applied: " not in audio
     assert "if model.microphonePermissionState != .allowed" in audio

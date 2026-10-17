@@ -139,9 +139,29 @@ class TeardownMixin:
         source = self._aec_capture
         try:
             if isinstance(source, EchoCancelledCapture):
-                outcome = source.stop(deadline=deadline)
-                if not outcome.ok:
-                    raise AECTerminalError(outcome)
+                budget_expired_at_entry = time.monotonic() >= deadline
+                try:
+                    outcome = source.stop(deadline=deadline)
+                    if not outcome.ok:
+                        raise AECTerminalError(outcome)
+                except AECTerminalError as error:
+                    outcome = error.outcome
+                    log.error(
+                        "AEC terminal evidence budget_expired_at_entry=%s "
+                        "callbacks_terminated=%s opens_terminated=%s "
+                        "dsp_terminated=%s corpus_terminated=%s stream_closed=%s "
+                        "aggregate_released=%s deadline_exceeded=%s error_count=%d",
+                        budget_expired_at_entry,
+                        bool(outcome.callbacks_terminated),
+                        bool(outcome.opens_terminated),
+                        bool(outcome.dsp_terminated),
+                        bool(outcome.corpus_terminated),
+                        bool(outcome.stream_closed),
+                        bool(outcome.aggregate_released),
+                        bool(outcome.deadline_exceeded),
+                        len(outcome.errors),
+                    )
+                    raise
             elif source is not None:
                 # Explicit legacy injected-source seam; never retry TypeError.
                 source.stop()

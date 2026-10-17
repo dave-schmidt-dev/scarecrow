@@ -134,7 +134,11 @@ class AecRecoveryMixin:
             if outcome.decision is AECRecoveryDecision.TIER2_REPLACE:
                 return self._aec_tier2_replace(token=token)
             return False
-        self._assert_hardware_open_admitted(token, resource=aec)
+        # This in-place source remains in the owner's graph throughout reopen.
+        # A superseding Stop either closes it or retains its failed close proof;
+        # the late recovery must reject stale admission without quarantining a
+        # second reference after Stop has already proved and retired the source.
+        self._assert_hardware_open_admitted(token)
         self._aec_policy.note_tier1_restarted()
         with self._lock:
             # The reopened stream is entitled to its own cold-start allowance;

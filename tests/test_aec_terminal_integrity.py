@@ -511,3 +511,76 @@ def test_persistent_dsp_errors_are_bounded_and_preserve_failed_terminal_proof(
         finish_retained_workers(cap)
         worker.join(timeout=1.0)
         assert not worker.is_alive()
+
+
+@pytest.mark.parametrize(
+    "expired,deadline_flag,callbacks,closed,errors",
+    [
+        (False, True, False, False, ()),
+        (True, False, True, False, ()),
+        (False, True, True, True, ()),
+        (False, False, True, False, ("private source detail",)),
+    ],
+)
+def test_owner_aec_failure_logs_only_typed_evidence_and_preserves_error(
+    monkeypatch, caplog, expired, deadline_flag, callbacks, closed, errors
+):
+    from types import SimpleNamespace
+
+    from scarecrow.aec_capture.components import AECTerminalOutcome
+    from scarecrow.capture_executor import teardown
+
+    outcome = AECTerminalOutcome(
+        callbacks_terminated=callbacks,
+        opens_terminated=True,
+        dsp_terminated=True,
+        corpus_terminated=True,
+        stream_closed=closed,
+        aggregate_released=closed,
+        deadline_exceeded=deadline_flag,
+        errors=errors,
+    )
+    failure = AECTerminalError(outcome)
+    cause = RuntimeError("private chained detail")
+    source = object.__new__(EchoCancelledCapture)
+    retained, calls = [], []
+    deadline = 99.0 if expired else 101.0
+
+    def stop(*, deadline):
+        calls.append(deadline)
+        raise failure from cause
+
+    source.stop = stop
+    owner = SimpleNamespace(
+        _aec_capture=source,
+        _sys_capture=object(),
+        _audio_recorder=object(),
+        _far_sink_holder=object(),
+        _retain_terminal_failure=lambda error, **options: retained.append(
+            (error, options)
+        ),
+    )
+    resources = vars(owner).copy()
+    monkeypatch.setattr(teardown, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    with caplog.at_level("ERROR"), pytest.raises(AECTerminalError) as caught:
+        teardown.TeardownMixin._teardown_sources(owner, deadline=deadline)
+    assert caught.value is failure and caught.value.__cause__ is cause
+    assert retained == [(failure, {"close_raw": True})]
+    assert calls == [deadline] and vars(owner) == resources
+    records = [r for r in caplog.records if r.msg.startswith("AEC terminal evidence")]
+    assert len(records) == 1
+    assert records[0].args == (
+        expired,
+        callbacks,
+        True,
+        True,
+        True,
+        closed,
+        closed,
+        deadline_flag,
+        len(errors),
+    )
+    assert all(type(value) in (bool, int) for value in records[0].args)
+    assert records[0].exc_info is None
+    assert "private" not in records[0].getMessage()
+    assert failure.outcome is outcome

@@ -19,7 +19,16 @@ extension ScarecrowLocalRecorderViewModel {
         supportsRoutingDetails ? ["routing_details_version": "1"] : [:]
     }
     public var captureRoutingLabel: String {
-        if captureRefreshRequired { return "App audio status unknown; refresh required" }
+        if captureSnapshot != nil, captureSnapshot?.preferences?.schemaVersion != 1 {
+            return "App routing preferences unavailable on this recorder"
+        }
+        if captureRefreshRequired {
+            if captureIntent.routingMode != nil || captureIntent.includeBundleIDs != nil
+                || captureIntent.excludeBundleIDs != nil {
+                return "Selection pending; app audio status unknown; refresh required"
+            }
+            return "App audio status unknown; refresh required"
+        }
         if queuedCaptureEdit?.routingMode != nil || queuedCaptureEdit?.includeBundleIDs != nil
             || queuedCaptureEdit?.excludeBundleIDs != nil { return "Updating app selection…" }
         if captureRequest?.command == "capture_preferences_update",
@@ -37,6 +46,10 @@ extension ScarecrowLocalRecorderViewModel {
     public var canEditCapturePreferences: Bool {
         supportsCapturePreferences && captureSnapshot?.preferences?.schemaVersion == 1
             && captureSnapshot?.preferences?.revision != nil
+    }
+    public var canSelectCaptureRoutingMode: Bool {
+        supportsCapturePreferences && (captureSnapshot == nil
+            || captureSnapshot?.preferences?.schemaVersion == 1)
     }
     public var canSendMute: Bool {
         connectionState == .connected && (capabilities.contains("mute") || capabilities.contains("audio_controls"))
@@ -90,7 +103,17 @@ extension ScarecrowLocalRecorderViewModel {
             : captureIntent.excludeBundleIDs ?? captureSnapshot?.preferences?.excludeBundleIDs ?? []
     }
     public func selectRoutingMode(_ mode: ScarecrowCaptureRoutingMode) {
-        editCapturePreferences(.init(routingMode: mode))
+        guard canSelectCaptureRoutingMode else { return }
+        let edit = ScarecrowCapturePreferenceEdit(routingMode: mode)
+        if canEditCapturePreferences, !captureRefreshRequired {
+            editCapturePreferences(edit)
+        } else {
+            // Keep only the user's routing choice while readback is unknown.
+            // The ordered owner gates this draft on a fresh revision before CAS.
+            captureIntent = merge(captureIntent, edit)
+            queuedCaptureEdit = merge(queuedCaptureEdit ?? .init(), edit)
+            requestCaptureSnapshot()
+        }
     }
     public func selectCaptureApp(_ app: ScarecrowCaptureApp, selected: Bool) {
         let mode = desiredRoutingMode == .all ? ScarecrowCaptureRoutingMode.exclude : desiredRoutingMode

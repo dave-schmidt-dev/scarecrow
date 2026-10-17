@@ -6,18 +6,27 @@ construction fallback.
 
 from __future__ import annotations
 
+import threading
+import time
 from unittest.mock import patch
 
 import pytest
 
 from scarecrow.aec_capture.components import AECTerminalError
 from scarecrow.audio_tap import MicTapHandle
+from scarecrow.capture_lifecycle import OperationKind
 from tests._app_aec_routing_support import (
     _native_aec_handoff_failure,
     _native_aec_observation,
     _native_aec_open_failures,
 )
-from tests.native_pipeline_harness import native_pipeline
+from tests.native_pipeline_harness import (
+    SyntheticInputStream,
+    _bounded_wait,
+    inject_mic_burst,
+    inject_sys_burst,
+    native_pipeline,
+)
 
 
 def _preset_handle():
@@ -50,6 +59,147 @@ async def test_cleanup_clear_recorder_stops_and_clears_aec() -> None:
         assert aec._terminal_outcome.ok and system.terminal_outcome.ok
         assert raw.is_durably_closed
         assert owner._aec_capture is owner._audio_recorder is owner._sys_capture is None
+
+
+async def test_native_aec_dsp_drains_before_owner_stop() -> None:
+    """Exercise native CPU DSP with synthetic devices, PCM and transcription."""
+    from livekit import rtc
+
+    from scarecrow.native_runtime import CommandName, RuntimeCommand
+
+    native_apm = rtc.AudioProcessingModule
+    async with native_pipeline(sys_audio=True, with_runtime=True, start=False) as owner:
+        with patch.object(rtc, "AudioProcessingModule", native_apm):
+            response = owner._runtime.dispatch(
+                RuntimeCommand(
+                    CommandName.START,
+                    "native-dsp-start",
+                    {
+                        "recordings_dir": str(owner._cfg.DEFAULT_RECORDINGS_DIR),
+                        "name": "synthetic-native-dsp",
+                    },
+                )
+            )
+        assert response.ok, response.error
+        aec, raw, system = owner._aec_capture, owner._audio_recorder, owner._sys_capture
+        assert isinstance(aec._apm, native_apm)
+        inject_mic_burst(owner, amplitude=3000)
+        inject_sys_burst(owner, amplitude=6000)
+        assert aec.has_received_callback and aec._processing_thread.is_alive()
+        stream = aec._stream
+        response = owner._runtime.dispatch(
+            RuntimeCommand(CommandName.STOP, "native-dsp-stop", {})
+        )
+        assert response.ok, response.error
+        assert aec._terminal_outcome.ok and system.terminal_outcome.ok
+        assert stream.closed and stream.stop_count == stream.close_count == 1
+        assert raw.is_durably_closed
+        assert owner._aec_capture is owner._audio_recorder is owner._sys_capture is None
+
+
+@pytest.mark.parametrize(
+    "overlap,close_fails", [(False, False), (True, False), (True, True)]
+)
+async def test_stop_retires_aec_after_prompt_recovery_reopen(
+    overlap: bool, close_fails: bool
+) -> None:
+    """Late recovery preserves Stop's closure proof, including failed closure."""
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        aec = _native_aec_observation(owner)
+        system, raw, batch = owner._sys_capture, owner._audio_recorder, owner._batch
+        runtime = owner._runtime
+        entered, release = threading.Event(), threading.Event()
+        checking, finish_check = threading.Event(), threading.Event()
+        original_start = SyntheticInputStream.start
+        original_check = owner._assert_hardware_open_admitted
+
+        def gated_start(stream):
+            entered.set()
+            assert release.wait(2), "test did not release synthetic stream start"
+            original_start(stream)
+            if close_fails:
+                close = stream.close
+
+                def fail_close():
+                    close()
+                    raise OSError("synthetic concurrent close failure")
+
+                stream.close = fail_close
+
+        def gated_check(token=None, *, resource=None):
+            if entered.is_set() and token is not None and overlap:
+                checking.set()
+                assert finish_check.wait(2), "test did not release recovery check"
+            return original_check(token, resource=resource)
+
+        recovery = stop = None
+        with (
+            patch.object(SyntheticInputStream, "start", gated_start),
+            patch.object(owner, "_assert_hardware_open_admitted", gated_check),
+        ):
+            try:
+                recovery = runtime.dispatch_capture_operation(
+                    OperationKind.AEC_REPLACEMENT,
+                    lambda _token: owner.recover_aec_if_dead(),
+                    operation_id=f"prompt-reopen-{overlap}",
+                )
+                assert entered.wait(1)
+                if not overlap:
+                    release.set()
+                    assert recovery.wait(2).ok
+                stop = runtime.dispatch_operation(
+                    {"command": "stop", "request_id": f"stop-reopen-{overlap}"}
+                )
+                if overlap:
+                    _bounded_wait(lambda: aec._terminal_requested, "Stop source fence")
+                    release.set()
+                    assert checking.wait(1)
+                outcome = stop.wait(2)
+                assert time.monotonic() < stop.token.deadline
+                assert outcome.ok is not close_fails, outcome
+                assert aec._terminal_outcome.ok is not close_fails
+                if not close_fails:
+                    assert aec._stream is aec._handle is None
+            finally:
+                release.set()
+                finish_check.set()
+                if recovery is not None:
+                    _bounded_wait(
+                        lambda: (
+                            owner.operation_token(recovery.token.operation_id) is None
+                        ),
+                        "recovery continuation exit",
+                    )
+                if stop is not None:
+                    stop.wait(2)
+        if close_fails:
+            try:
+                assert owner._aec_capture is aec and aec._handle is not None
+                assert any(
+                    item.resource is aec
+                    for item in owner._resource_graph.quarantined().values()
+                )
+                error = owner._terminal_error
+                with pytest.raises(AECTerminalError) as replay:
+                    owner.stop()
+                assert replay.value is error
+                assert aec._stream.stop_count == aec._stream.close_count == 1
+                assert owner.session.active_marker_path.exists()
+            finally:
+                system.stop()
+                raw.stop()
+                batch.shutdown(grace_seconds=2)
+        else:
+            assert (
+                owner._aec_capture
+                is owner._audio_recorder
+                is owner._sys_capture
+                is None
+            )
+            assert not any(
+                item.resource is aec
+                for item in owner._resource_graph.quarantined().values()
+            )
 
 
 async def test_cleanup_clear_recorder_tolerates_missing_aec() -> None:

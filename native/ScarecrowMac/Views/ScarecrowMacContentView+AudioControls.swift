@@ -122,13 +122,21 @@ struct ScarecrowCaptureAudioPopover: View {
 
     private var appRouting: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            if model.supportsRoutingDetails {
+            if model.supportsCapturePreferences {
                 HStack(spacing: ScarecrowDesign.Spacing.xs) {
                     ForEach([ScarecrowCaptureRoutingMode.all, .include, .exclude], id: \.rawValue) { mode in
                         action(mode == .all ? "All" : mode == .include ? "Only selected" : "Except selected",
                                id: "routing.\(mode.rawValue)", selected: model.desiredRoutingMode == mode,
-                               enabled: model.canEditCapturePreferences) { model.selectRoutingMode(mode) }
+                               enabled: model.canSelectCaptureRoutingMode) { model.selectRoutingMode(mode) }
+                            // SwiftUI's environment must also disable the hosted AppKit button.
+                            .disabled(!model.canSelectCaptureRoutingMode)
                     }
+                }
+                if model.canSelectCaptureRoutingMode, model.desiredRoutingMode == .include,
+                   model.selectedCaptureApps(mode: .include).isEmpty {
+                    notice("Choose apps or select All to include system audio.",
+                           id: "scarecrow.audio.routing.empty", font: .caption,
+                           textColor: NSColor(Color.scarecrowTextSecondary))
                 }
                 if model.desiredRoutingMode != .all {
                     Text(model.captureInventoryLabel).foregroundStyle(Color.scarecrowTextSecondary)

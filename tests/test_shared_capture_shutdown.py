@@ -245,3 +245,40 @@ def test_normal_stop_releases_only_acknowledged_current_staged_tail(
         assert drain is not None and len(drain.audio) == 160
         assert drain.span_map.spans == (capture.source_clock_ack,)
     assert not boundary.take_recovery_request()
+
+
+def test_cached_aec_failure_logs_once_without_retry_or_resource_retirement(caplog):
+    import time
+
+    from scarecrow.aec_capture import EchoCancelledCapture
+    from scarecrow.aec_capture.components import AECTerminalError, AECTerminalOutcome
+    from scarecrow.capture_executor.teardown import TeardownMixin
+
+    failure = AECTerminalError(AECTerminalOutcome(False, False, False))
+    source = object.__new__(EchoCancelledCapture)
+    calls = []
+
+    def source_stop(*, deadline):
+        calls.append(deadline)
+        raise failure
+
+    source.stop = source_stop
+    owner = CaptureExecutor(
+        start=lambda _payload: None,
+        pause=lambda: None,
+        resume=lambda: None,
+        stop=lambda: TeardownMixin._teardown_sources(
+            owner, deadline=time.monotonic() + 1
+        ),
+    )
+    owner._aec_capture = source
+    owner._retain_terminal_failure = lambda *args, **kwargs: None
+    with caplog.at_level("ERROR"):
+        for _ in range(2):
+            with pytest.raises(AECTerminalError) as caught:
+                owner.stop()
+            assert caught.value is failure
+    assert len(calls) == 1 and owner._aec_capture is source
+    records = [r for r in caplog.records if r.msg.startswith("AEC terminal evidence")]
+    assert len(records) == 1 and records[0].args[-2:] == (False, 0)
+    assert owner._terminal_error is failure
