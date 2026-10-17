@@ -188,6 +188,7 @@ async def native_pipeline(
     start=True,
     raw_only=False,
     aggregate_uid_prefix="synthetic-aggregate-",
+    preferences_store=None,
 ):
     """Start/stop real native resources and remove all synthetic session bytes."""
     streams = []
@@ -304,6 +305,7 @@ async def native_pipeline(
                 sys_audio=sys_audio,
                 mic_muted=mic_muted,
                 mic_tap_handle=preset_handle,
+                preferences_store=preferences_store,
                 **factory_options,
             )
             primary_error = None
