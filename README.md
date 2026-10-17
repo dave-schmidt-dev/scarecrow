@@ -687,6 +687,9 @@ the selected microphone and source mute/gain controls use gold selection styling
 Start waits for acknowledged app preferences; pending or unknown choices remain
 visible rather than being discarded by a new recording. An empty **Only selected**
 list deliberately excludes system audio and is presented as microphone-only.
+Connection shows audio settings loading while the ordered metadata reader works.
+Its first busy or timed-out read gets one bounded retry; invalid or stale replies
+cannot enable Start, and persistent failure remains visible.
 App choices require the peer's `capture_snapshot` and
 `capture_preferences_update` capabilities. Optional `capture_routing_details_v1`
 adds the integer `routing_details_version=1` request for verified applied details;

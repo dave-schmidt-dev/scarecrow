@@ -57,6 +57,31 @@ final class ScarecrowCaptureRoutingReadinessPresentationTests: XCTestCase {
         XCTAssertFalse(mounted.model.canStart)
     }
 
+    func testColdReadLoadingThenKnownOrTerminalUnknownIsVisibleWithoutFalseReady() async throws {
+        ScarecrowHostingAccessibility.enable(for: self)
+        let mounted = try mount()
+        mounted.model.captureSnapshot = try snapshot(mode: "all")
+        mounted.model.captureRefreshRequired = false
+        mounted.model.isLoadingCapturePreferences = true
+        XCTAssertTrue(mounted.model.canEditCapturePreferences)
+        await ScarecrowHostingAccessibility.drain(mounted.host)
+        let loading = ScarecrowHostingAccessibility.text(in: mounted.host)
+        XCTAssertTrue(loading.contains("Checking app selection before recording…"))
+        XCTAssertFalse(loading.contains("READY"))
+        XCTAssertFalse(mounted.model.canStart)
+        try attachRender(mounted.host, name: "capture-cold-routing-loading.png")
+        mounted.model.isLoadingCapturePreferences = false
+        await ScarecrowHostingAccessibility.drain(mounted.host)
+        XCTAssertTrue(mounted.model.canStart)
+        XCTAssertFalse(ScarecrowHostingAccessibility.text(in: mounted.host).contains("Checking app selection"))
+        mounted.model.captureSnapshot = nil
+        mounted.model.captureRefreshRequired = true
+        await ScarecrowHostingAccessibility.drain(mounted.host)
+        XCTAssertFalse(mounted.model.canStart)
+        XCTAssertTrue(ScarecrowHostingAccessibility.text(in: mounted.host).contains("App selection unknown"))
+        XCTAssertFalse(mounted.model.isLoadingCapturePreferences)
+    }
+
     func testSavedNonemptyFilterUnavailabilityIsVisibleBeforeStart() async throws {
         ScarecrowHostingAccessibility.enable(for: self)
         let mounted = try mount()

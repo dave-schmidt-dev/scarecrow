@@ -174,6 +174,8 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public internal(set) var pendingMicMute: Bool?
     @Published public internal(set) var pendingSystemMute: Bool?
     @Published public internal(set) var captureNotice: String?
+    @Published public internal(set) var isLoadingCapturePreferences = false
+    var captureBootstrap: CaptureBootstrap?
     var captureEpoch = 0
     var audioIntentRevision = 0
     var audioIntentTokens: [String: Int] = [:]

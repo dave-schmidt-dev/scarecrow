@@ -1,4 +1,5 @@
 import Foundation
+import ScarecrowShared
 
 extension ScarecrowLocalRecorderViewModel {
     struct CaptureRequest {
@@ -10,6 +11,13 @@ extension ScarecrowLocalRecorderViewModel {
         var responseID: String?
         var ambiguous = false
     }
+    struct CaptureBootstrap {
+        let epoch: Int
+        let deadline: ContinuousClock.Instant
+        var attempts = 1
+        var retryAvailable = true
+        var retryQueued = false
+    }
 
     public var supportsCapturePreferences: Bool {
         connectionState == .connected && capabilities.isSuperset(of: ["capture_snapshot", "capture_preferences_update"])
@@ -19,6 +27,7 @@ extension ScarecrowLocalRecorderViewModel {
         supportsRoutingDetails ? ["routing_details_version": "1"] : [:]
     }
     public var captureRoutingLabel: String {
+        if isLoadingCapturePreferences { return "Checking app audio selection…" }
         if captureSnapshot != nil, captureSnapshot?.preferences?.schemaVersion != 1 {
             return "App routing preferences unavailable on this recorder"
         }
@@ -53,6 +62,7 @@ extension ScarecrowLocalRecorderViewModel {
     }
     public var captureRoutingStartNotice: String? {
         guard supportsCapturePreferences else { return nil }
+        if isLoadingCapturePreferences { return "Checking app selection before recording…" }
         if captureRefreshRequired || !canEditCapturePreferences {
             return "App selection unknown; refresh audio state before recording."
         }
@@ -148,6 +158,8 @@ extension ScarecrowLocalRecorderViewModel {
 
     func resetCaptureControls() {
         captureEpoch += 1
+        captureBootstrap = nil
+        isLoadingCapturePreferences = false
         audioIntentTokens.removeAll()
         captureRequest = nil
         pendingCaptureRead = false
@@ -195,6 +207,7 @@ extension ScarecrowLocalRecorderViewModel {
         let revision: Int?
         if pendingCaptureRead {
             pendingCaptureRead = false
+            guard prepareCaptureBootstrapRead() else { return false }
             command = "capture_snapshot"
             payload = routingDetailsPayload
             revision = nil
@@ -209,6 +222,8 @@ extension ScarecrowLocalRecorderViewModel {
             return false
         }
         let epoch = captureEpoch
+        let coldRead = command == "capture_snapshot" && captureSnapshot?.preferences == nil
+        var readFailure: ScarecrowBridgeClientError?
         captureRequest = .init(epoch: epoch, command: command, revision: revision)
         automaticMetadataCommandInFlight = true
         defer { automaticMetadataCommandInFlight = false }
@@ -224,12 +239,77 @@ extension ScarecrowLocalRecorderViewModel {
             }
         } catch {
             guard epoch == captureEpoch else { return true }
+            readFailure = error as? ScarecrowBridgeClientError
             captureRefreshRequired = true
             captureNotice = "Audio request failed; applied state requires fresh readback"
             if command != "capture_snapshot" { pendingCaptureRead = true }
         }
         if epoch == captureEpoch { captureRequest = nil }
+        // Backoff owns no bridge command. The existing metadata task remains
+        // its sole scheduler, and its next loop rechecks the Start lease.
+        automaticMetadataCommandInFlight = false
+        if coldRead, epoch == captureEpoch {
+            if let readFailure, readFailure.isRecorderBusy || readFailure.isRecorderTimeout {
+                await recoverColdCaptureRead(readFailure, epoch: epoch)
+            } else {
+                finishCaptureBootstrap(reason: captureRefreshRequired ? "unverified" : "readback")
+            }
+        }
         return true
+    }
+
+    private func prepareCaptureBootstrapRead() -> Bool {
+        if captureBootstrap?.retryQueued == true {
+            guard !Task.isCancelled, connectionState == .connected, !startLifecycleLeaseActive,
+                  captureBootstrap?.epoch == captureEpoch,
+                  let deadline = captureBootstrap?.deadline, ContinuousClock.now < deadline else {
+                finishCaptureBootstrap(reason: "deadline_or_cancelled")
+                return false
+            }
+            captureBootstrap?.retryQueued = false
+            captureBootstrap?.attempts += 1
+        } else if captureBootstrap == nil, captureSnapshot?.preferences == nil {
+            captureBootstrap = .init(epoch: captureEpoch, deadline: ContinuousClock.now.advanced(by: .seconds(8)))
+        }
+        if captureSnapshot?.preferences == nil { isLoadingCapturePreferences = true }
+        return true
+    }
+
+    private func recoverColdCaptureRead(_ error: ScarecrowBridgeClientError, epoch: Int) async {
+        guard captureBootstrap?.epoch == epoch, captureBootstrap?.attempts == 1,
+              captureBootstrap?.retryAvailable == true, captureSnapshot?.preferences == nil else {
+            finishCaptureBootstrap(reason: "exhausted")
+            return
+        }
+        captureBootstrap?.retryAvailable = false
+        guard let deadline = captureBootstrap?.deadline, ContinuousClock.now < deadline else {
+            finishCaptureBootstrap(reason: "deadline")
+            return
+        }
+        let reason = error.isRecorderBusy ? "busy" : "timeout"
+        ScarecrowLog.shared.info(ScarecrowLogCategory.bridge, "capture_bootstrap phase=backoff attempt=1 reason=\(reason)")
+        do { try await Task.sleep(for: min(.seconds(2), ContinuousClock.now.duration(to: deadline))) }
+        catch {
+            if epoch == captureEpoch { finishCaptureBootstrap(reason: "cancelled") }
+            return
+        }
+        guard epoch == captureEpoch else { return }
+        guard !Task.isCancelled, connectionState == .connected, !startLifecycleLeaseActive,
+              let deadline = captureBootstrap?.deadline, ContinuousClock.now < deadline else {
+            finishCaptureBootstrap(reason: "invalidated_or_deadline")
+            return
+        }
+        captureBootstrap?.retryQueued = true
+        pendingCaptureRead = true
+        ScarecrowLog.shared.info(ScarecrowLogCategory.bridge, "capture_bootstrap phase=queued attempt=2 reason=\(reason)")
+    }
+
+    private func finishCaptureBootstrap(reason: String) {
+        captureBootstrap?.retryAvailable = false
+        captureBootstrap?.retryQueued = false
+        isLoadingCapturePreferences = false
+        let attempt = captureBootstrap?.attempts ?? 0
+        ScarecrowLog.shared.info(ScarecrowLogCategory.bridge, "capture_bootstrap phase=terminal attempt=\(attempt) reason=\(reason)")
     }
 
     /// Capture replies must never enter generic runtime/input projection, even if rejected.
@@ -294,6 +374,8 @@ extension ScarecrowLocalRecorderViewModel {
         // A new generation abandons all queued intent from the preceding capture.
         if let old = captureGenerationFloor, let new = snapshot.captureGeneration, new > old {
             captureEpoch += 1
+            captureBootstrap = nil
+            isLoadingCapturePreferences = false
             audioIntentTokens.removeAll()
             pendingInputID = nil
             pendingMicMute = nil
