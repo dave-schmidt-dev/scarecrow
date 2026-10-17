@@ -6,6 +6,7 @@ writer acknowledgements; no clock positions are inferred in callbacks.
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -15,6 +16,8 @@ from dataclasses import asdict, dataclass
 from scarecrow.routing_activation import WriterAcknowledgedIntakeMixin
 from scarecrow.sys_audio import SystemAudioCapture
 from scarecrow.system_audio_terminal import SystemAudioTerminalError
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -64,9 +67,13 @@ class SystemRoutingBoundary(WriterAcknowledgedIntakeMixin):
     means unavailable. This interface supplies evidence, never a new clock.
     """
 
-    def __init__(self, *, provenance=None, publish=None):
+    def __init__(self, *, provenance=None, publish=None, baseline_restorable=False):
         self.provenance = provenance
         self.publish = publish or (lambda event: None)
+        # True only for a fence installed solely because desired routing was
+        # include/exclude; explicit strict opt-in and injected provenance
+        # keep the fence for the whole resource lifetime.
+        self.baseline_restorable = bool(baseline_restorable)
         self._lock = threading.RLock()
         self.processing_lock = threading.RLock()
         self.epoch = 0
@@ -385,6 +392,8 @@ def attach_boundary(owner):
     from functools import wraps
 
     original = owner._tap_routing.reconcile
+    if getattr(original, "_system_boundary_wrapped", False):
+        return
 
     @wraps(original)
     def reconcile(token, preferences):
@@ -404,7 +413,31 @@ def attach_boundary(owner):
             is getattr(boundary.capture, "source_clock_ledger", None)
         ):
             return dict(routing._diagnostic)
-        boundary.quiesce("policy_transition")
+        session = getattr(owner, "_session", None)
+        capture_generation = getattr(owner, "_capture_generation", None)
+        restore_candidate = (
+            preferences.routing_mode == "all"
+            and getattr(boundary, "baseline_restorable", False)
+            and routing._binding_receipt is None
+            and routing._expected_binding is None
+            and routing._clock_ledger is None
+            and not routing._filter_attempted
+            and not routing._baseline_restored
+        )
+        if restore_candidate:
+            from scarecrow.capture_executor.routing_restore import _current_operation
+
+            if not _current_operation(owner, token):
+                reason = "All restore requires a current control update"
+                log.warning("All system-audio restoration refused: %s", reason)
+                return {
+                    "state": "unavailable",
+                    "evidence_kind": "unqualified",
+                    "error": reason,
+                }
+            boundary.quiesce("policy_transition", deadline=token.deadline)
+        else:
+            boundary.quiesce("policy_transition")
         try:
             capture = boundary.capture
             barrier = getattr(capture, "routing_writer_barrier", None)
@@ -426,6 +459,35 @@ def attach_boundary(owner):
                 drain(owner._stt_source(), owner._sys_capture, owner.elapsed)
             boundary.revision = preferences.revision
             result = original(token, preferences)
+            if restore_candidate and result.get("state") == "unavailable":
+                from scarecrow.capture_executor.routing_restore import (
+                    baseline_restore_reason,
+                    restore_ordinary_baseline,
+                )
+
+                restored = restore_ordinary_baseline(
+                    owner,
+                    boundary,
+                    routing,
+                    preferences,
+                    token=token,
+                    session=session,
+                    capture_generation=capture_generation,
+                )
+                if not restored:
+                    reason = (
+                        baseline_restore_reason(
+                            owner,
+                            boundary,
+                            routing,
+                            preferences,
+                            session=session,
+                            capture_generation=capture_generation,
+                        )
+                        or "owner admission or lock deadline unavailable"
+                    )
+                    log.warning("All system-audio restoration refused: %s", reason)
+                    result = {**result, "error": reason}
             if (
                 result.get("state") == "verified"
                 and not owner._tap_routing.admit_boundary(token, preferences)
@@ -436,11 +498,15 @@ def attach_boundary(owner):
                 if proof is not None:
                     boundary.resume(proof)
         except Exception:
-            boundary.quiesce("policy transition failed")
+            # A restore candidate was already quiesced under this deadline.
+            # Do not start a second unbounded wait while retaining its failure.
+            if not restore_candidate:
+                boundary.quiesce("policy transition failed")
             raise
         boundary.flush_events()
         return result
 
+    reconcile._system_boundary_wrapped = True
     owner._tap_routing.reconcile = reconcile
 
 
@@ -451,7 +517,8 @@ def install_boundary(owner, preferences):
     boundary = SystemRoutingBoundary(
         publish=lambda event: (
             owner._session.append_event(event) if owner._session is not None else None
-        )
+        ),
+        baseline_restorable=True,
     )
     capture = getattr(owner, "_sys_capture", None)
     if capture is not None:

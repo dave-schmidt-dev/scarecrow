@@ -125,6 +125,10 @@ class CaptureControlsMixin:
                     if self._session is not None
                     else None
                 ),
+                # Explicit strict opt-in and injected provenance retain their
+                # fence; only desired nonAll intent may be restored by All.
+                baseline_restorable=not strict_system_routing
+                and system_provenance is None,
             )
             attach_boundary(self)
 

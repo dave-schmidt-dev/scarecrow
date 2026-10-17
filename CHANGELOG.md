@@ -15,6 +15,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Documented raw-archive asset/source-map requirements for Batch B, failed-filter fencing, verified restoration to All, and the separate filtered-reference AEC and acoustic limitations.
 
 ### Fixed
+- Returning to All after an unverified app selection restores ordinary system-audio capture without claiming verified filtering. Stale operations and failed writers keep their fences, and unavailable app selection is reported separately from a hardware no-frame failure.
 - Audio keeps All, Only selected and Except selected available with supported preferences, retains a pending choice until fresh readback, and explains an empty Only selected list without widening it to All.
 - A late echo-cancellation recovery no longer leaves a closed recorder marked unresolved after Stop. Genuine cleanup failures still retain the recording and their original failure.
 - Recorder shutdown failures log the cleanup result and remaining-budget status without exposing recording content; failure ownership and recovery behavior remain unchanged.

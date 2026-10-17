@@ -71,7 +71,12 @@ class MonitoringMixin:
         self._runtime_status(message, warning=not error, error=error)
 
     def _progress_health(
-        self, source: str, resource: object | None, *, muted: bool
+        self,
+        source: str,
+        resource: object | None,
+        *,
+        muted: bool,
+        policy_suppressed: bool = False,
     ) -> bool | None:
         """Check public frame and archive progress without inspecting internals."""
         if resource is None or muted:
@@ -96,16 +101,20 @@ class MonitoringMixin:
         first_frame = float(snapshot.get("first_frame_at", 0.0) or 0.0)
 
         frame_problem: str | None = None
-        if frame_count == 0 and now - started >= self._WARMUP_SECONDS:
-            frame_problem = (
-                f"Capture failure: {source} delivered no frames within "
-                f"{self._WARMUP_SECONDS:.0f}s"
-            )
-        elif frame_count and now - last_frame >= self._CAPTURE_STALE_SECONDS:
-            frame_problem = (
-                f"Capture failure: {source} frames stalled for "
-                f"{self._CAPTURE_STALE_SECONDS:.0f}s"
-            )
+        # A strict policy fence intentionally replaces far PCM with truthful
+        # archive silence; that cannot diagnose missing hardware callbacks.
+        # Keep policy unavailability visible and never suppress disk failures.
+        if not policy_suppressed:
+            if frame_count == 0 and now - started >= self._WARMUP_SECONDS:
+                frame_problem = (
+                    f"Capture failure: {source} delivered no frames within "
+                    f"{self._WARMUP_SECONDS:.0f}s"
+                )
+            elif frame_count and now - last_frame >= self._CAPTURE_STALE_SECONDS:
+                frame_problem = (
+                    f"Capture failure: {source} frames stalled for "
+                    f"{self._CAPTURE_STALE_SECONDS:.0f}s"
+                )
         self._liveness_event(f"{source}:frames", frame_problem, error=True)
 
         writer_problem: str | None = None
@@ -167,7 +176,27 @@ class MonitoringMixin:
                 mic._last_warning = None
         raw_healthy = self._progress_health("mic", mic, muted=mic_muted)
         self._raw_mic_healthy = raw_healthy
-        self._progress_health("sys", system, muted=sys_muted)
+        policy_suppressed = (
+            boundary is not None
+            and getattr(boundary, "baseline_restorable", False)
+            and getattr(self, "_system_capture_mode", None) == "strict"
+            and not boundary.reference_ready
+        )
+        self._progress_health(
+            "sys",
+            system,
+            muted=sys_muted,
+            policy_suppressed=policy_suppressed,
+        )
+        self._liveness_event(
+            "sys:policy",
+            "System audio unavailable: app selection is not verified"
+            if policy_suppressed
+            and system is not None
+            and not sys_muted
+            and "sys:writer" not in self._liveness_alerts
+            else None,
+        )
 
         if aec is None or mic_muted or raw_healthy is not True:
             self._liveness_event("aec:frames", None)
