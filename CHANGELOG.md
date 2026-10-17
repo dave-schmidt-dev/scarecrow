@@ -15,7 +15,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Documented raw-archive asset/source-map requirements for Batch B, failed-filter fencing, verified restoration to All, and the separate filtered-reference AEC and acoustic limitations.
 
 ### Fixed
-- Capture loads saved audio settings during connection and retries one transient busy or timed-out read within a bounded startup window. Start remains disabled until fresh settings arrive, and a persistent failure stays visible.
+- Capture loads saved audio settings during connection and retries one transient busy or timed-out read within a bounded startup window. Start remains disabled until fresh settings arrive, and a persistent failure stays visible with an immediately saved local diagnostic.
 - Capture exposes Audio before recording and waits for an acknowledged app selection before Start. Pending or unavailable selection is shown before capture, and a deliberately empty Only selected list is distinguished from a capture failure.
 - Returning to All after an unverified app selection restores ordinary system-audio capture without claiming verified filtering. Stale operations and failed writers keep their fences, and unavailable app selection is reported separately from a hardware no-frame failure.
 - Audio keeps All, Only selected and Except selected available with supported preferences, retains a pending choice until fresh readback, and explains an empty Only selected list without widening it to All.

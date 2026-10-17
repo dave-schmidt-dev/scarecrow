@@ -37,11 +37,13 @@ class Capture(NullCaptureOwner):
 
 
 class Child:
-    def __init__(self, output="Synthetic report", hold=None):
+    def __init__(self, output="Synthetic report", hold=None, cleanup_hold=None):
         self.output = output
         self.hold = hold
+        self.cleanup_hold = cleanup_hold
         self.closed = False
         self.entered = threading.Event()
+        self.cleanup_entered = threading.Event()
 
     def generate(self, *args, **kwargs):
         self.entered.set()
@@ -53,6 +55,9 @@ class Child:
 
     def terminate_and_reap(self, timeout):
         self.closed = True
+        self.cleanup_entered.set()
+        if self.cleanup_hold:
+            self.cleanup_hold.wait(timeout)
         if self.hold:
             self.hold.set()
         return True
@@ -107,6 +112,7 @@ def test_passive_admission_same_owner_and_durable_replay(tmp_path):
         result = finished(runtime)
         assert result["state"] == "completed"
         assert len(allocations) == 1
+        assert capture.drain_archive_model_job(time.monotonic() + 3)
         assert capture._pipeline_thread is None
         assert not (session / ".active").exists()
         assert (session / "summary.md").read_bytes() == old
@@ -118,6 +124,30 @@ def test_passive_admission_same_owner_and_durable_replay(tmp_path):
         runtime.start_archive_job("fixture")
         assert len(allocations) == 1
     finally:
+        runtime.shutdown()
+
+
+def test_archive_worker_drain_quiescence_with_held_cleanup(tmp_path):
+    runtime, capture, session = fixture(tmp_path)
+    cleanup_release = threading.Event()
+    child = Child(cleanup_hold=cleanup_release)
+    runtime._archive_model_child_factory = lambda *a: child
+    try:
+        assert admit(runtime, session)["state"] == "admitted"
+        assert runtime.start_archive_job("fixture")["state"] == "running"
+        result = finished(runtime)
+        assert result["state"] == "completed"
+        assert child.cleanup_entered.wait(2)
+        assert capture._pipeline_thread is not None
+        assert capture._pipeline_thread.is_alive()
+        assert not capture.drain_archive_model_job(time.monotonic() + 0.05)
+        assert capture._pipeline_thread is not None
+        assert capture._pipeline_thread.is_alive()
+        cleanup_release.set()
+        assert capture.drain_archive_model_job(time.monotonic() + 3)
+        assert capture._pipeline_thread is None
+    finally:
+        cleanup_release.set()
         runtime.shutdown()
 
 

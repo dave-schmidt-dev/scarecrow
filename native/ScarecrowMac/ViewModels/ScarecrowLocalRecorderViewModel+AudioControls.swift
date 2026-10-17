@@ -309,7 +309,12 @@ extension ScarecrowLocalRecorderViewModel {
         captureBootstrap?.retryQueued = false
         isLoadingCapturePreferences = false
         let attempt = captureBootstrap?.attempts ?? 0
-        ScarecrowLog.shared.info(ScarecrowLogCategory.bridge, "capture_bootstrap phase=terminal attempt=\(attempt) reason=\(reason)")
+        let message = "capture_bootstrap phase=terminal attempt=\(attempt) reason=\(reason)"
+        if reason == "readback" {
+            ScarecrowLog.shared.info(ScarecrowLogCategory.bridge, message)
+        } else {
+            ScarecrowLog.shared.warning(ScarecrowLogCategory.bridge, message)
+        }
     }
 
     /// Capture replies must never enter generic runtime/input projection, even if rejected.

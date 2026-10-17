@@ -1,4 +1,5 @@
 import Foundation
+import ScarecrowShared
 import XCTest
 @testable import ScarecrowMac
 
@@ -133,6 +134,26 @@ final class ScarecrowCaptureColdStartRoutingTests: XCTestCase {
             XCTAssertEqual(fixture.snapshotDeadlines[0], fixture.snapshotDeadlines[1])
             XCTAssertFalse(fixture.transport.commands.contains { ["start", "capture_preferences_update"].contains($0["command"] as? String ?? "") })
         }
+    }
+
+    func testColdTerminalFailureReachesDiskBeforeExplicitFlush() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let sink = try ScarecrowFileLogSink(directory: directory)
+        ScarecrowLog.shared.replaceSinks([sink])
+        defer {
+            ScarecrowLog.shared.replaceSinks([])
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let fixture = Fixture(reply: .busyAlways)
+        defer { fixture.cleanup() }
+        try await fixture.connectAndSettle()
+        XCTAssertEqual(fixture.snapshotRequests.count, 2)
+        XCTAssertFalse(fixture.model.canStart)
+        // Read while the sink is alive, without flushing buffered INFO records.
+        let contents = try String(contentsOf: sink.fileURL, encoding: .utf8)
+        XCTAssertTrue(contents.contains("capture_bootstrap phase=terminal attempt=2 reason=exhausted"))
+        XCTAssertFalse(contents.contains("operation is active"))
+        XCTAssertFalse(contents.contains("synthetic-cold"))
     }
 
     func testColdRecoveryIsLoadingAndOwnsNoCommandDuringBackoff() async throws {
