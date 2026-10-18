@@ -67,6 +67,19 @@ def test_an_older_publication_never_overwrites_a_newer_one(tmp_path) -> None:
     assert [part["revision"] for part in emitted if "revision" in part] == [2]
 
 
+def test_a_publication_built_before_end_is_never_written(tmp_path) -> None:
+    scheduler = _scheduler()
+    emitted: list[dict] = []
+    scheduler._session_dir = tmp_path
+    scheduler._emit_callback = emitted.append
+    with scheduler._lock:
+        job = scheduler._publish_locked(sections("Late"), None, "ok")
+    scheduler.end()
+    scheduler._write_publication(job)
+    assert not (tmp_path / "live_summary.json").exists()
+    assert all(part.get("activity_only") for part in emitted)
+
+
 def test_stale_poll_thread_exits_once_the_next_session_begins(tmp_path) -> None:
     scheduler = _scheduler(poll_interval=0.01)
     for step in ("_poll_speaker_ops", "_poll_effective_document", "_poll_admission"):

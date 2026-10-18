@@ -171,6 +171,7 @@ class LiveSummaryScheduler(
         self._included_entries = set()
         self._unavailable_kinds: set[str] = set()  # kinds the child rejected
         self._stop_event = threading.Event()
+        self._written_publication = None  # (session_dir, revision) on disk
         self._status = STATUS_OK
         self._last_refresh = self._next_allowed = self._suspended_total = 0.0
         self._overlays = {}

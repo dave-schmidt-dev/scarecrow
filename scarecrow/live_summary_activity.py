@@ -223,15 +223,16 @@ class LiveSummaryActivityMixin:
             "summary_gaps": document["summary_gaps"],
             "annotation_status": document["annotation_status"],
         }
-        generation = getattr(self, "_generation", 0)
-        return generation, session_dir, document, payload, self._emit_callback
+        return session_dir, document, payload, self._emit_callback
 
     def _write_publication(self, job) -> None:
         """Write and emit one built publication, outside ``self._lock``.
 
         Writers are serialized and in revision order: a publication built
         before a newer one that already landed is dropped, never written over
-        it.
+        it. One built before ``end()`` and not yet written is dropped too, so
+        nothing lands in or is emitted for an ended session. Never takes
+        ``self._lock`` (callers may hold it; the order is lock, then I/O).
         """
         if job is None:
             return
@@ -243,12 +244,14 @@ class LiveSummaryActivityMixin:
             self._write_publication_serialized(job)
 
     def _write_publication_serialized(self, job) -> None:
-        generation, session_dir, document, payload, emit = job
-        written = (generation, document["revision"])
-        last = getattr(self, "_written_publication", None)
-        if last is not None and last[0] == generation and written <= last:
+        session_dir, document, payload, emit = job
+        if getattr(self, "_session_dir", session_dir) != session_dir:
             return
-        self._written_publication = written
+        revision = document["revision"]
+        last = getattr(self, "_written_publication", None)
+        if last is not None and last[0] == session_dir and revision <= last[1]:
+            return
+        self._written_publication = (session_dir, revision)
         try:
             _write_sidecars(session_dir, document)
         except Exception:
@@ -260,8 +263,7 @@ class LiveSummaryActivityMixin:
             try:
                 parts = snapshot_parts(payload)
             except SummaryTransportCapacityError:
-                with self._lock:
-                    self._warnings.add("summary_transport_unavailable")
+                self._warnings.add("summary_transport_unavailable")
                 log.warning("Live summary transport capacity exceeded")
                 parts = [capacity_error_payload(payload)]
             for part in parts:
