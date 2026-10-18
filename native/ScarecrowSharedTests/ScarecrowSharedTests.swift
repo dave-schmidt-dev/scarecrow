@@ -712,6 +712,17 @@ final class ScarecrowSharedTests: XCTestCase {
         ])
     }
 
+    func testLegacyElapsedOverflowIsRejectedNotTrapped() throws {
+        let row = #"{"type":"transcript","text":"hi","elapsed":\#(Int.max)}"#
+        XCTAssertThrowsError(try ScarecrowEventsAsset.decodeCanonicalJSONL(Data(row.utf8))) { error in
+            XCTAssertEqual(error as? ScarecrowEventDecodingError, .invalidMetadata("elapsed"))
+        }
+        let valid = #"{"type":"transcript","text":"hi","elapsed":3}"#
+        let asset = try ScarecrowEventsAsset.decodeCanonicalJSONL(Data(valid.utf8))
+        XCTAssertEqual(
+            asset.events.first?.metadata?[ScarecrowEventMetadataKey.captureOffsetMilliseconds], "3000")
+    }
+
     func testLegacyProjectionKeepsCanonicalIdentitySeparate() throws {
         let started = Date(timeIntervalSince1970: 1_000)
         let asset = ScarecrowEventsAsset(events: [

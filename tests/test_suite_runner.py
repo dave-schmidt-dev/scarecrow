@@ -431,10 +431,15 @@ def _publication_fixture(tmp_path: Path) -> tuple[Path, Path]:
         '#!/usr/bin/env bash\necho "native:${@: -1}" >>"$CALL_LOG"\n'
         '[[ "${FAIL_MODE:-}" != "${@: -1}" ]]\n'
     )
+    (root / "ui-lock").write_text(
+        '#!/usr/bin/env bash\necho lock >>"$CALL_LOG"\n'
+        '[[ "$3" == -- ]] && shift 3\nexec "$@"\n'
+    )
     for path in (
         root / "scripts/check_sensitive_content_pre_push.sh",
         root / "scripts/run_test_suite.sh",
         root / ".venv/bin/python",
+        root / "ui-lock",
     ):
         path.chmod(0o755)
     subprocess.run(["git", "init", "-q", str(root)], check=True)
@@ -473,7 +478,12 @@ def _run_publication_fixture(
         cwd=root,
         input=refs,
         text=True,
-        env={**os.environ, "CALL_LOG": str(log), **extra_env},
+        env={
+            **os.environ,
+            "CALL_LOG": str(log),
+            "APPLE_UI_TEST_LOCK": str(root / "ui-lock"),
+            **extra_env,
+        },
         capture_output=True,
         check=False,
     )
@@ -488,8 +498,9 @@ def test_publication_hook_replays_refs_and_selects_mac_only(tmp_path: Path) -> N
     assert (Path(str(log) + ".stdin")).read_text() == refs
     assert log.read_text().splitlines() == [
         "sensitive",
-        "native:cleanup",
         "python",
+        "lock",
+        "native:cleanup",
         "native:mac",
     ]
 
@@ -506,8 +517,9 @@ def test_publication_hook_first_push_propagates_injected_swift_gate_failure(
     assert result.returncode != 0
     assert log.read_text().splitlines() == [
         "sensitive",
-        "native:cleanup",
         "python",
+        "lock",
+        "native:cleanup",
         "native:shared",
         "native:ios",
     ]
@@ -550,8 +562,9 @@ def test_publication_hook_path_map(
     assert result.returncode == 0, result.stderr
     assert log.read_text().splitlines() == [
         "sensitive",
-        "native:cleanup",
         "python",
+        "lock",
+        "native:cleanup",
         *native_calls,
     ]
 
@@ -571,8 +584,9 @@ def test_publication_hook_selects_deleted_paths_and_rejects_partial_refs(
     assert result.returncode == 0, result.stderr
     assert log.read_text().splitlines() == [
         "sensitive",
-        "native:cleanup",
         "python",
+        "lock",
+        "native:cleanup",
         "native:mac",
     ]
 
@@ -601,8 +615,9 @@ def test_publication_hook_uses_complete_pre_commit_ref_fallback(
     assert Path(str(log) + ".stdin").read_bytes() == b""
     assert log.read_text().splitlines() == [
         "sensitive",
-        "native:cleanup",
         "python",
+        "lock",
+        "native:cleanup",
         "native:ios",
     ]
 
@@ -619,8 +634,9 @@ def test_publication_hook_branch_deletion_skips_native_build_lanes(
     assert result.returncode == 0, result.stderr
     assert log.read_text().splitlines() == [
         "sensitive",
-        "native:cleanup",
         "python",
+        "lock",
+        "native:cleanup",
     ]
 
 

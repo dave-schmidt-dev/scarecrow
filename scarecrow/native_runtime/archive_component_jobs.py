@@ -18,6 +18,7 @@ from scarecrow.summarizer.backends import GenerationSettings, SummaryJob
 from scarecrow.summarizer.requests import canonical, digest, safe_id
 from scarecrow.summarizer.versions import _read_regular, _write_exclusive
 
+from . import archive_requests as requests
 from .recording_autoname import archive_source_guard, title_admission
 from .report_jobs import REPORT_COMMANDS
 from .summary_admission import atomic_json
@@ -89,7 +90,7 @@ class ArchiveComponentJobsMixin:
         template,
         user_initiated=False,
         timeout=120.0,
-        context_size=16384,
+        context_size=None,
         expected_source_sha256=None,
         expected_projection_digest=None,
         _permit,
@@ -105,7 +106,10 @@ class ArchiveComponentJobsMixin:
             raise ValueError("archive_system_capacity")
         if type(timeout) not in (int, float) or not 0 < timeout <= 300:
             raise ValueError("archive_timeout_bounds")
-        if type(context_size) is not int or not 2048 <= context_size <= 131072:
+        if context_size is not None and (
+            type(context_size) is not int
+            or not 2048 <= context_size <= requests.MAX_ARCHIVE_CONTEXT
+        ):
             raise ValueError("archive_context_bounds")
         if len(canonical(template)) > 65536:
             raise ValueError("archive_template_capacity")
@@ -120,16 +124,6 @@ class ArchiveComponentJobsMixin:
             raise ValueError("archive_input_capacity")
         self._register_archive_source(recording_id, value)
         job = self._archive_job_binding()
-        if context_size <= job.generation.output_budget + 512:
-            raise ValueError("archive_context_capacity")
-        if (
-            len(snapshot.canonical_json)
-            + len(system.encode())
-            + len(canonical(template))
-            > (context_size - job.generation.output_budget - 512)
-            * job.generation.chars_per_token
-        ):
-            raise ValueError("archive_context_capacity")
         frozen = {
             "version": 1,
             "recording_id": recording_id,
@@ -141,7 +135,6 @@ class ArchiveComponentJobsMixin:
             "template": template,
             "component_template": self.component_template_snapshot(),
             "timeout": timeout,
-            "context_size": context_size,
             "user_initiated": user_initiated,
             "archive_permit": {
                 "identity": _permit.identity,
@@ -149,6 +142,12 @@ class ArchiveComponentJobsMixin:
                 "generation": _permit.generation,
             },
         }
+        # Gate on the prompt actually built; a caller value only lowers the ceiling.
+        frozen["context_size"] = requests.context_size(
+            *requests.model_request(frozen),
+            job.generation,
+            context_size or requests.MAX_ARCHIVE_CONTEXT,
+        )
         raw = canonical(frozen)
         directory = self._archive_directory(recording_id, intent_id)
         with self._archive_jobs_lock:
@@ -327,22 +326,21 @@ class ArchiveComponentJobsMixin:
                 self._archive_model_child = child
                 job["child"] = child
             self.emit_status("Generating archived " + frozen["kind"])
-            from .recording_autoname import archive_public_request
-
-            if (
-                frozen["kind"] == "report"
-                and frozen["template"].get("report_contract") == 1
-            ):
-                from scarecrow.report_templates.jobs import model_request
-
-                system, prompt = model_request(frozen)
+            system, prompt = requests.model_request(frozen)
+            schema = requests.response_schema(frozen)
+            if schema is None:
+                text = child.generate(system, prompt, timeout=frozen["timeout"])
             else:
-                system, prompt = archive_public_request(frozen)
-            text = child.generate(
-                system,
-                prompt,
-                timeout=frozen["timeout"],
-            )
+                # Contracted output is raw JSON under a grammar, never Markdown.
+                text = child.generate_request(
+                    requests.ArchiveRequest(
+                        system,
+                        prompt,
+                        schema,
+                        frozen["job"]["generation"]["output_budget"],
+                    ),
+                    timeout=frozen["timeout"],
+                )
             if (
                 not isinstance(text, str)
                 or not text.strip()
@@ -357,12 +355,13 @@ class ArchiveComponentJobsMixin:
                 self._publish_archive_result(frozen, job["raw"], text)
                 job.update(state="completed", error=None)
         except Exception as exc:
+            code = requests.record_failure(
+                exc, "archive_job_rejected", "run", frozen["kind"], intent_id
+            )
             with self._archive_jobs_lock:
                 job.update(
                     state="cancelled" if job["cancel"].is_set() else "failed",
-                    error="archive_timeout"
-                    if isinstance(exc, TimeoutError)
-                    else "archive_job_rejected",
+                    error=code,
                 )
         finally:
             reaped = (

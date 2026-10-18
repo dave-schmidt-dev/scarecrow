@@ -349,6 +349,36 @@ def test_revision_scan_uses_manifest_ref_for_non_head_tip(
     assert failures == []
 
 
+def test_revision_scan_accepts_fixture_regenerated_later_in_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = "tests/fixtures/bridge/frame.json"
+    old, new = b'{"ok": true}', b'{"ok": true, "extra": false}'
+    fixture = tmp_path / path
+    _init_repo(tmp_path, {**_manifest(path, old), "files": {}})
+    fixture.parent.mkdir(parents=True)
+    fixture.write_bytes(old)
+    (tmp_path / gate.PROVENANCE_PATH).write_text(json.dumps(_manifest(path, old)))
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "add fixture")
+    fixture.write_bytes(new)
+    (tmp_path / gate.PROVENANCE_PATH).write_text(json.dumps(_manifest(path, new)))
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "regenerate fixture")
+    monkeypatch.setattr(gate, "REPO_ROOT", tmp_path)
+    assert gate.scan_revision_range("HEAD") == []
+    # A commit whose bytes match neither its own manifest nor the tip still fails.
+    fixture.write_bytes(b'{"ok": "drifted"}')
+    _git(tmp_path, "add", path)
+    _git(tmp_path, "commit", "-qm", "drift without manifest")
+    (tmp_path / gate.PROVENANCE_PATH).write_text(json.dumps(_manifest(path, new)))
+    fixture.write_bytes(new)
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "restore")
+    failures = gate.scan_revision_range("HEAD")
+    assert any("hash does not match" in failure for failure in failures)
+
+
 def _run_hook(
     root: Path, stdin: str, env: dict[str, str]
 ) -> subprocess.CompletedProcess[str]:

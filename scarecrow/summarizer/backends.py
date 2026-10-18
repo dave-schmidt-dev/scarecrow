@@ -329,6 +329,33 @@ class _GgufBackend:
             self._gguf_path, system_prompt, user_content, self._ctx_size, **kwargs
         )
 
+    def complete_json(
+        self, system_prompt: str, user_content: str, schema: dict, max_tokens: int
+    ) -> str:
+        """Return raw grammar-constrained JSON; Markdown cleanup would erase it."""
+        generation = self._generation or GenerationSettings(
+            config.SUMMARIZER_OUTPUT_BUDGET
+        )
+        response = journaled_completion(
+            self._llm,
+            asset_path=self._gguf_path,
+            ctx_size=self._ctx_size,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            response_format={"type": "json_object", "schema": schema},
+            max_tokens=min(max_tokens, generation.output_budget),
+            temperature=generation.temperature,
+            repeat_penalty=generation.repeat_penalty,
+            top_k=generation.top_k,
+            top_p=generation.top_p,
+        )
+        choice = response["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise ValueError("archive_output_truncated")
+        return choice["message"]["content"]
+
     def close(self) -> None:
         if self._llm is not None:
             del self._llm

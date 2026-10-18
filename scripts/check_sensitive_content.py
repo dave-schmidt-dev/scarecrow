@@ -193,6 +193,15 @@ def _read_blob(path: str) -> bytes:
     ).stdout
 
 
+def _cat_blob(object_id: str) -> bytes:
+    return subprocess.run(
+        ["git", "cat-file", "blob", object_id],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=True,
+    ).stdout
+
+
 def _load_manifest(blob: bytes | None = None) -> dict[str, dict[str, Any]]:
     try:
         raw = (
@@ -332,14 +341,21 @@ def scan_revision_range(revision_range: str, manifest_ref: str = "HEAD") -> list
     deduplicates identical blobs and reports only one path, which can hide an
     unapproved path when the same bytes also exist at an approved path.  Tree
     walking also retains files that were added and deleted during the push.
+
+    Each commit's blobs may match either that commit's own provenance
+    manifest or the ``manifest_ref`` manifest.  A fixture regenerated later in
+    history was registered with its then-current bytes, so it should not fail
+    against the tip's newer hash.  Every manifest blob still passes strict
+    validation, so an older manifest grants nothing a tip manifest could not.
     """
     try:
         manifest_blob = _read_blob(f"{manifest_ref}:{PROVENANCE_PATH}")
     except subprocess.CalledProcessError as exc:
         raise GateError(f"{PROVENANCE_PATH} is missing from {manifest_ref}") from exc
     manifest = _load_manifest(manifest_blob)
+    manifests: dict[str, dict[str, dict[str, Any]]] = {}
     failures = []
-    seen_entries: set[tuple[str, str]] = set()
+    seen_entries: set[tuple[str, str, str]] = set()
     seen_failures: set[str] = set()
     for commit in _git("rev-list", revision_range).splitlines():
         tree = subprocess.run(
@@ -351,6 +367,7 @@ def scan_revision_range(revision_range: str, manifest_ref: str = "HEAD") -> list
         if tree.returncode:
             detail = tree.stderr.decode("utf-8", "replace").strip()
             raise GateError(detail or f"cannot read tree for commit {commit}")
+        blobs: list[tuple[str, str]] = []
         for record in tree.stdout.split(b"\0"):
             if not record:
                 continue
@@ -360,19 +377,24 @@ def scan_revision_range(revision_range: str, manifest_ref: str = "HEAD") -> list
             fields = metadata.split()
             if len(fields) != 3 or fields[1] != b"blob":
                 continue
-            object_id = fields[2].decode("ascii")
-            path = raw_path.decode("utf-8", "surrogateescape")
-            entry_key = (object_id, path)
+            blobs.append(
+                (fields[2].decode("ascii"), raw_path.decode("utf-8", "surrogateescape"))
+            )
+        own_manifest_id = next(
+            (object_id for object_id, path in blobs if path == PROVENANCE_PATH), ""
+        )
+        if own_manifest_id and own_manifest_id not in manifests:
+            manifests[own_manifest_id] = _load_manifest(_cat_blob(own_manifest_id))
+        own_manifest = manifests.get(own_manifest_id)
+        for object_id, path in blobs:
+            entry_key = (object_id, path, own_manifest_id)
             if entry_key in seen_entries:
                 continue
             seen_entries.add(entry_key)
-            content = subprocess.run(
-                ["git", "cat-file", "blob", object_id],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                check=True,
-            ).stdout
+            content = _cat_blob(object_id)
             failure = _check_blob(path, content, manifest)
+            if failure and own_manifest is not None:
+                failure = failure and _check_blob(path, content, own_manifest)
             if failure and failure not in seen_failures:
                 seen_failures.add(failure)
                 failures.append(failure)

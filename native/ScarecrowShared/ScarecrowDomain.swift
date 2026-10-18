@@ -467,7 +467,12 @@ public struct ScarecrowEventsAsset: Codable, Equatable, Sendable {
             metadata[ScarecrowEventMetadataKey.legacySource] = source
         }
         if let elapsed = object["elapsed"] as? Int {
-            metadata[ScarecrowEventMetadataKey.captureOffsetMilliseconds] = String(elapsed * 1_000)
+            // Peer-supplied: a trapping multiply would let one row crash the app.
+            let (milliseconds, overflow) = elapsed.multipliedReportingOverflow(by: 1_000)
+            guard !overflow else {
+                throw ScarecrowEventDecodingError.invalidMetadata("elapsed")
+            }
+            metadata[ScarecrowEventMetadataKey.captureOffsetMilliseconds] = String(milliseconds)
         }
         return .init(
             id: object["id"] as? String ?? "legacy-\(lineIndex + 1)",

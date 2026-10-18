@@ -221,7 +221,7 @@ final class ScarecrowVisibilityTests: XCTestCase {
         await model.loadTemplates()
         XCTAssertTrue(model.templates.isEmpty)
         XCTAssertEqual(model.primaryActionTitle, "Retry")
-        XCTAssertTrue(model.canRunPrimaryAction, "Retry must stay pressable when templates failed to load")
+        XCTAssertTrue(model.canGenerate, "Retry must stay pressable when templates failed to load")
 
         await model.loadTemplates()
         XCTAssertEqual(attempts, 2)
