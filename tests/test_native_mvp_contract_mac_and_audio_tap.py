@@ -134,7 +134,10 @@ def test_mac_library_location_picker_and_reconfiguration_contract() -> None:
     assert "await model.reconfigure(recordingsDirectory: directory)" in app
     assert "func reconfigure(recordingsDirectory: URL) async" in bridge
     assert "return try dependencies.launch(" in bridge
-    assert 'Array(bridgeCommand.dropFirst()) + ["--socket", socketPath],' in bridge
+    assert (
+        'Array(bridgeCommand.dropFirst()) + ["--socket", socketPath, '
+        '"--owner-token-stdin"],'
+    ) in bridge
     assert "bridgeEnvironment)" in bridge
     assert "SCARECROW_DEFAULT_RECORDINGS_DIR" in bridge
 

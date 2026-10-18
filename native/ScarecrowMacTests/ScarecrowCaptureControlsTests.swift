@@ -451,7 +451,7 @@ final class ScarecrowCaptureControlsTests: XCTestCase {
         let child = CaptureOriginChild()
         let dependencies = ScarecrowBridgeLifecycleDependencies(
             isExecutable: { _ in true }, endpointExists: { _ in true },
-            launch: { _, _, _ in child }, connect: { _ in transport },
+            launch: { _, _, _, _ in child }, connect: { _ in transport },
             sleep: { _ in await Task.yield() })
         let client = ScarecrowBridgeClient(
             socketPath: "/synthetic-unused.sock", bridgeCommand: ["synthetic"],
@@ -556,7 +556,7 @@ final class ScarecrowCaptureControlsTests: XCTestCase {
         let child = CaptureOriginChild()
         let dependencies = ScarecrowBridgeLifecycleDependencies(
             isExecutable: { _ in true }, endpointExists: { _ in true },
-            launch: { _, _, _ in child }, connect: { _ in transport }, sleep: { _ in await Task.yield() })
+            launch: { _, _, _, _ in child }, connect: { _ in transport }, sleep: { _ in await Task.yield() })
         let client = ScarecrowBridgeClient(socketPath: "/synthetic-unused.sock", bridgeCommand: ["synthetic"],
             environment: [:], maximumRestarts: 0, heartbeatInterval: 3600, responseTimeout: 0.5,
             ownerToken: "synthetic", dependencies: dependencies)

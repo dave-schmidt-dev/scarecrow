@@ -15,11 +15,11 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Documented raw-archive asset/source-map requirements for Batch B, failed-filter fencing, verified restoration to All, and the separate filtered-reference AEC and acoustic limitations.
 
 ### Fixed
-- The local bridge no longer puts its ownership token on the recorder worker's command line, where other processes running as this user could read it. The token now passes through the environment, which macOS does not show to other unprivileged processes, and the bridge removes it from its own environment once read.
+- Other processes running as this user can no longer read the local bridge's ownership token. It used to sit in the recorder worker's command line, and the macOS process table shows a process's command line and initial environment to any process running as the same user. The Mac app now writes the token to the recorder's stdin pipe, and the supervisor forwards it to each worker the same way.
 - Both ends of the local bridge now check who is on the other end of the socket. The recorder accepts only this user's Mac app process. The Mac app sends its hello, which carries the token, only to a listener run by this user that descends from the recorder it launched.
 - A deeply nested JSON frame no longer crashes the recorder worker. Frames nested more than 64 levels are refused with a protocol error, and the worker keeps serving.
 - The Mac app now caps each incoming bridge frame at the recorder's 256 KiB limit and drops the connection on overflow instead of buffering without bound.
-- The recorder refuses to serve if its socket cannot be made owner-only (0600), or if a socket directory this user owns cannot be made 0700.
+- The recorder serves only from a private socket directory: a real directory, not a symlink, that this user owns and that ends up 0700. It checks that directory through an open handle rather than by path, confirms the bound socket really is its own socket inside that directory, and refuses to serve unless the socket is 0600.
 - A phone event with an out-of-range legacy `elapsed` value no longer crashes the Mac app; the import is rejected instead.
 - The pre-push sensitive-content gate no longer rejects new-branch pushes when a golden fixture was regenerated later in history. Each commit's fixtures may match that commit's own provenance manifest or the tip's; drifted bytes still fail.
 - pyannote no longer reports usage off the machine. The bridge had posted file durations and speaker counts to otel.pyannote.ai every minute; pyannote, OpenTelemetry and Hugging Face Hub telemetry are now forced off at startup. Diarization also loads a cached model without contacting huggingface.co and downloads only on first run.

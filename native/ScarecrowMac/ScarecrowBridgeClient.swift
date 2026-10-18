@@ -34,7 +34,10 @@ public extension ScarecrowBridgeTransport {
 public struct ScarecrowBridgeLifecycleDependencies {
     public var isExecutable: (String) -> Bool
     public var endpointExists: (String) -> Bool
-    public var launch: (String, [String], [String: String]) throws -> any ScarecrowBridgeOwnedChild
+    /// Launches executable, arguments and environment, writing the final
+    /// `Data` to the child's stdin: the one secret channel other same-user
+    /// processes cannot read, unlike argv and the initial environment.
+    public var launch: (String, [String], [String: String], Data) throws -> any ScarecrowBridgeOwnedChild
     public var connect: (String) -> (any ScarecrowBridgeTransport)?
     public var sleep: (TimeInterval) async -> Void
     public var now: () -> Date
@@ -43,7 +46,7 @@ public struct ScarecrowBridgeLifecycleDependencies {
     public init(
         isExecutable: @escaping (String) -> Bool,
         endpointExists: @escaping (String) -> Bool,
-        launch: @escaping (String, [String], [String: String]) throws -> any ScarecrowBridgeOwnedChild,
+        launch: @escaping (String, [String], [String: String], Data) throws -> any ScarecrowBridgeOwnedChild,
         connect: @escaping (String) -> (any ScarecrowBridgeTransport)?,
         sleep: @escaping (TimeInterval) async -> Void,
         now: @escaping () -> Date = Date.init,
@@ -62,8 +65,9 @@ public struct ScarecrowBridgeLifecycleDependencies {
         .init(
             isExecutable: FileManager.default.isExecutableFile(atPath:),
             endpointExists: FileManager.default.fileExists(atPath:),
-            launch: { executable, arguments, environment in
+            launch: { executable, arguments, environment, input in
                 let process = Process()
+                let stdin = Pipe()
                 let stdout = Pipe()
                 let stderr = Pipe()
                 let diagnostics = ScarecrowBridgeStartupDiagnostics(
@@ -72,16 +76,18 @@ public struct ScarecrowBridgeLifecycleDependencies {
                 process.executableURL = URL(fileURLWithPath: executable)
                 process.arguments = arguments
                 process.environment = environment
-                process.standardInput = FileHandle.nullDevice
+                process.standardInput = stdin
                 process.standardOutput = stdout
                 process.standardError = stderr
                 process.terminationHandler = { _ in diagnostics.finish() }
                 do {
                     try process.run()
+                    ScarecrowBridgeLaunchInput.deliver(input, to: stdin.fileHandleForWriting)
                     diagnostics.start()
                     return ScarecrowBridgeProcess(process, diagnostics: diagnostics)
                 } catch {
                     diagnostics.close()
+                    try? stdin.fileHandleForWriting.close()
                     throw error
                 }
             },
@@ -446,11 +452,11 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         do {
             return try dependencies.launch(
                 executable,
-                Array(bridgeCommand.dropFirst()) + ["--socket", socketPath],
+                Array(bridgeCommand.dropFirst()) + ["--socket", socketPath, "--owner-token-stdin"],
                 bridgeEnvironment.merging([
-                    "SCARECROW_BRIDGE_OWNER_TOKEN": ownerToken,
                     "SCARECROW_BRIDGE_OWNER_PID": String(getpid()),
-                ]) { _, latest in latest })
+                ]) { _, latest in latest },
+                Data((ownerToken + "\n").utf8))
         } catch {
             throw lifecycle(.childLaunch, .childLaunchFailed, startedAt: startedAt)
         }

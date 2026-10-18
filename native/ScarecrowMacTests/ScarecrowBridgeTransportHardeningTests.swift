@@ -27,6 +27,16 @@ final class ScarecrowBridgeTransportHardeningTests: XCTestCase {
         XCTAssertThrowsError(try frames.nextFrame())
     }
 
+    func testReadCapacityKeepsBufferWithinTheLimit() throws {
+        var frames = ScarecrowBridgeFrameAccumulator()
+        XCTAssertEqual(frames.readCapacity, Self.limit)
+        frames.append(Data(repeating: 0x61, count: Self.limit - 10))
+        XCTAssertEqual(frames.readCapacity, 10)
+        frames.append(Data(repeating: 0x61, count: frames.readCapacity))
+        XCTAssertEqual(frames.readCapacity, 0)
+        XCTAssertThrowsError(try frames.nextFrame())
+    }
+
     func testAccumulatorRejectsTerminatedFrameOverTheLimit() {
         var frames = ScarecrowBridgeFrameAccumulator()
         frames.append(Data(repeating: 0x61, count: Self.limit) + Data([0x0A]))
@@ -51,6 +61,45 @@ final class ScarecrowBridgeTransportHardeningTests: XCTestCase {
         }
         await writer.value
         XCTAssertThrowsError(try transport.write(Data("{}\n".utf8)), "the connection is closed after overflow")
+    }
+
+    // MARK: D2: the token travels only on the child's stdin
+
+    func testLaunchPassesTokenOnStdinNotArgvOrEnvironment() async {
+        var launched: (arguments: [String], environment: [String: String], input: Data)?
+        let launchedOnce = expectation(description: "bridge launched")
+        let client = ScarecrowBridgeClient(
+            socketPath: "/synthetic-unused.sock", bridgeCommand: ["synthetic"],
+            environment: [:],
+            maximumRestarts: 0, socketConnectTimeout: 0.05, ownerToken: PeerTransport.token,
+            dependencies: .init(
+                isExecutable: { _ in true }, endpointExists: { _ in false },
+                launch: { _, arguments, environment, input in
+                    launched = (arguments, environment, input)
+                    launchedOnce.fulfill()
+                    return PeerChild()
+                },
+                connect: { _ in nil }, sleep: { _ in await Task.yield() }))
+        await client.connect()
+        await fulfillment(of: [launchedOnce], timeout: 5)
+        client.disconnect()
+        let token = PeerTransport.token
+        XCTAssertEqual(launched?.input, Data((token + "\n").utf8))
+        XCTAssertEqual(launched?.arguments.contains("--owner-token-stdin"), true)
+        XCTAssertFalse(launched?.arguments.contains { $0.contains(token) } ?? true)
+        XCTAssertFalse(launched?.environment.values.contains { $0.contains(token) } ?? true)
+    }
+
+    func testLaunchInputIsWrittenAndClosed() throws {
+        let pipe = Pipe()
+        ScarecrowBridgeLaunchInput.deliver(Data("owner\n".utf8), to: pipe.fileHandleForWriting)
+        XCTAssertEqual(try pipe.fileHandleForReading.readToEnd(), Data("owner\n".utf8))
+    }
+
+    func testLaunchInputToExitedChildDoesNotRaiseSIGPIPE() throws {
+        let pipe = Pipe()
+        try pipe.fileHandleForReading.close()
+        ScarecrowBridgeLaunchInput.deliver(Data("owner\n".utf8), to: pipe.fileHandleForWriting)
     }
 
     // MARK: D2: the server is authenticated before the token is sent
@@ -120,7 +169,7 @@ final class ScarecrowBridgeTransportHardeningTests: XCTestCase {
             socketConnectTimeout: 0.2, ownerToken: PeerTransport.token,
             dependencies: .init(
                 isExecutable: { _ in true }, endpointExists: { _ in true },
-                launch: { _, _, _ in child }, connect: { _ in connect() },
+                launch: { _, _, _, _ in child }, connect: { _ in connect() },
                 sleep: { _ in await Task.yield() },
                 parentProcess: { parents[$0] }))
     }

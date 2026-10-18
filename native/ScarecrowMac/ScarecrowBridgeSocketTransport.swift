@@ -20,6 +20,10 @@ struct ScarecrowBridgeFrameAccumulator {
 
     private var buffer = Data()
 
+    /// Bytes that may be read before the pending frame would exceed the limit.
+    /// Reads are capped here so the buffer itself never grows past it.
+    var readCapacity: Int { max(0, Self.maximumFrameBytes - buffer.count) }
+
     mutating func append(_ bytes: some Sequence<UInt8>) { buffer.append(contentsOf: bytes) }
 
     /// Returns the next complete frame, nil when one is still arriving, or
@@ -159,7 +163,7 @@ final class ScarecrowBridgeSocketTransport: ScarecrowBridgeTransport {
                     lock.unlock()
                     throw ScarecrowBridgeClientError.invalidFrame
                 }
-                var bytes = [UInt8](repeating: 0, count: 4_096)
+                var bytes = [UInt8](repeating: 0, count: min(4_096, frames.readCapacity))
                 let count = Darwin.read(readDescriptor, &bytes, bytes.count)
                 if count > 0 { frames.append(bytes.prefix(count)) }
                 lock.unlock()
@@ -262,4 +266,24 @@ final class ScarecrowBridgeSocketTransport: ScarecrowBridgeTransport {
     }
 
     func close() { state.close() }
+}
+
+/// Hands the launched bridge its one-line ownership token over its stdin pipe.
+enum ScarecrowBridgeLaunchInput {
+    /// Writes `input` and closes the pipe. A child that already exited cannot
+    /// raise SIGPIPE in the app; its exit is reported by the lifecycle instead.
+    static func deliver(_ input: Data, to handle: FileHandle) {
+        let descriptor = handle.fileDescriptor
+        _ = fcntl(descriptor, F_SETNOSIGPIPE, 1)
+        input.withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                let count = Darwin.write(descriptor, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+                if count < 0, errno == EINTR { continue }
+                guard count > 0 else { return }
+                offset += count
+            }
+        }
+        try? handle.close()
+    }
 }
