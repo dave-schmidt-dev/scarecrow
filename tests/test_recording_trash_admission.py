@@ -419,57 +419,18 @@ def test_held_verification_does_not_block_unrelated_admission(tmp_path, monkeypa
         assert pending.result(timeout=2)["state"] == "moving"
 
 
-def test_phone_tombstone_retains_exact_receipt_and_validates_incoming_bytes(tmp_path):
-    from dataclasses import replace
+def test_phone_tombstone_retains_exact_receipt_through_ledger(tmp_path):
+    from tests.test_trash_tombstones import phone_recording
 
-    from scarecrow.native_import import (
-        NativeImportError,
-        NativeImportStore,
-        TerminalDisposition,
-    )
-    from scarecrow.native_import.models import ImportResult
-    from tests.test_native_import import _package
-
-    root = tmp_path / "recordings"
-    imports = NativeImportStore(root)
-    package = _package(tmp_path)
-    imported = imports.import_package(package)
-    directory = imported.session_dir
-    assert directory is not None
-    original = (directory / "phone_import.json").read_bytes()
-    imports.archive(directory)
+    root, address, _package, original = phone_recording(tmp_path)
     store = RecordingDocumentStore(root)
     ledger = RootTrashLedger(root, store=store)
-    record = prepare(ledger, directory)
-    retained = ledger.read(directory.name)["phone_receipt"]
+    record = prepare(ledger, root / address)
+    retained = ledger.read(address)["phone_receipt"]
     assert retained["receipt_sha256"] == hashlib.sha256(original).hexdigest()
-    duplicate = imports.import_package(package)
-    assert duplicate.disposition is TerminalDisposition.DUPLICATE
-    assert duplicate.session_dir is None and duplicate.receipt_data == original
-    assert (
-        ImportResult(TerminalDisposition.DUPLICATE, None, "legacy").receipt_data is None
-    )
     with pytest.raises(DocumentReadOnlyError):
-        store.load_document(directory.name)
-    package.audio_path.write_bytes(b"different incoming bytes")
-    with pytest.raises(NativeImportError):
-        imports.import_package(replace(package, audio_sha256=package.audio_sha256))
-    assert ledger.read(directory.name)["state"] == record["state"]
-
-
-def test_simultaneous_imports_register_distinct_root_leases(tmp_path):
-    from dataclasses import replace
-
-    from scarecrow.native_import import NativeImportStore, TerminalDisposition
-    from tests.test_native_import import _package
-
-    imports = NativeImportStore(tmp_path / "recordings")
-    first = _package(tmp_path, session_id="trash-concurrent-1")
-    second = _package(tmp_path, session_id="trash-concurrent-2")
-    second = replace(second, created_at=second.created_at.replace(second=4))
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        rows = list(pool.map(imports.import_package, [first, second]))
-    assert all(row.disposition is TerminalDisposition.IMPORTED for row in rows)
+        store.load_document(address)
+    assert ledger.read(address)["state"] == record["state"]
 
 
 def test_transferable_permit_concurrent_release_closes_once(tmp_path, monkeypatch):

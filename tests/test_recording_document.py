@@ -124,10 +124,7 @@ def test_source_bytes_and_artifacts_remain_immutable(tmp_path: Path) -> None:
     assert receipt.revision == 1
 
     # Verify sidecar exists
-    has_sidecar = (session_dir / "recording_document.json").exists() or (
-        session_dir / "corrections.json"
-    ).exists()
-    assert has_sidecar
+    assert (session_dir / "recording_document.json").exists()
 
     # Apply an undo
     undo_receipt = _undo_current(

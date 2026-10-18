@@ -583,7 +583,7 @@ class RecordingFence:
     def finish_release(self, record, outcome, directory):
         """Journal verified terminal proof before retiring the movement token."""
         if "phone_receipt" in record:
-            from scarecrow.native_import.markers import restore_trash_tombstone
+            from scarecrow.trash_tombstones import restore_trash_tombstone
 
             restore_trash_tombstone(
                 self.root,
@@ -643,7 +643,7 @@ class RecordingFence:
                 raise DocumentConflictError("interrupted admission token changed")
         record["source_digest"] = digest
         if (directory / "phone_import.json").exists():
-            from scarecrow.native_import.markers import prepare_trash_tombstone
+            from scarecrow.trash_tombstones import prepare_trash_tombstone
 
             record["phone_receipt"] = prepare_trash_tombstone(
                 self.root, record["address"], record["intent_id"], digest

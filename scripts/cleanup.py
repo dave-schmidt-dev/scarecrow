@@ -47,7 +47,7 @@ def archived_task_protection(session_dir: Path) -> str | None:
 
     corrections: dict = {}
     has_sidecar_evidence = False
-    for filename in ("recording_document.json", "corrections.json"):
+    for filename in ("recording_document.json",):
         path = session_dir / filename
         if not path.exists() and not path.is_symlink():
             continue

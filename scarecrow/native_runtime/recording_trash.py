@@ -129,7 +129,7 @@ class RootTrashLedger(RecordingFence):
                 if (directory / "phone_import.json").exists() or (
                     directory / "iphone_events.jsonl"
                 ).exists():
-                    from scarecrow.native_import.markers import (
+                    from scarecrow.trash_tombstones import (
                         prepare_trash_tombstone,
                     )
 

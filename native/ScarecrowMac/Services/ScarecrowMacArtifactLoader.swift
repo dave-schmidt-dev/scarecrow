@@ -49,11 +49,10 @@ public struct ScarecrowMacArtifactLoader: Sendable {
         let lease = try ScarecrowRecordingArchiveOperations.beginRead(root: resolvedRoot, recordingID: session.lastPathComponent)
         defer { lease.close() }
         if artifact.kind == .transcript {
-            for name in ["recording_document.json", "corrections.json"] {
-                var info = stat()
-                if lstat(session.appendingPathComponent(name).path, &info) == 0 {
-                    throw ScarecrowMacArtifactLoadError.unreadable
-                }
+            var info = stat()
+            let sidecarURL = session.appendingPathComponent("recording_document.json")
+            if lstat(sidecarURL.path, &info) == 0 {
+                throw ScarecrowMacArtifactLoadError.unreadable
             }
         }
         let values: URLResourceValues

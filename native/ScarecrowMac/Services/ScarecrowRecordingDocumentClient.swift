@@ -423,9 +423,8 @@ public final class ScarecrowRecordingDocumentClient {
         }
 
         // Offline peer with existing sidecar must reject fallback rather than disguising lost edits
-        let sidecarURL1 = sessionDir.appendingPathComponent("recording_document.json")
-        let sidecarURL2 = sessionDir.appendingPathComponent("corrections.json")
-        if pathExists(sidecarURL1) || pathExists(sidecarURL2) || pathExists(sessionDir.appendingPathComponent(".discarded")) {
+        let sidecarURL = sessionDir.appendingPathComponent("recording_document.json")
+        if pathExists(sidecarURL) || pathExists(sessionDir.appendingPathComponent(".discarded")) {
             throw ScarecrowBridgeClientError.unavailable("Cannot fall back to raw legacy transcript: session has existing corrections sidecar")
         }
 

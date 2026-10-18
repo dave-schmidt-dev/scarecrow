@@ -268,8 +268,6 @@ class RecordingDocumentStore(RecordingMutationsMixin):
                 conflict_reason = f"unverified imported recording: {exc}"
 
         sidecar_path = session_dir / RECORDING_DOCUMENT_FILENAME
-        if (session_dir / "corrections.json").exists() and not sidecar_path.exists():
-            raise DocumentReadOnlyError("legacy correction sidecar requires migration")
         revision = 0
         history: list[HistoryEntry] = []
         receipts: list[MutationReceipt] = []

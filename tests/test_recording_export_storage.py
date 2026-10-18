@@ -224,36 +224,6 @@ def test_runtime_command_returns_only_verified_receipt(tmp_path):
         runtime.shutdown()
 
 
-def test_exports_survive_real_rename_and_phone_import_replay_discovery(tmp_path):
-    from scarecrow.native_import import NativeImportStore, TerminalDisposition
-    from scarecrow.session.rename_handoff import AddressBook
-    from tests.test_native_import import _package
-
-    local = tmp_path / "local"
-    local.mkdir()
-    store, session = seed(local)
-    receipt = export(store)
-    content = (session / receipt["relative_path"]).read_bytes()
-    book = AddressBook(local, store_lock=store.session_lock)
-    book.register("recording", "recording")
-    moved = book.handoff(
-        "recording", "renamed", session_lock=store.session_lock("recording")
-    )
-    assert moved.status == "renamed"
-    assert (local / "renamed" / receipt["relative_path"]).read_bytes() == content
-    assert store.load_document("renamed").session_id == "renamed"
-    imports = NativeImportStore(tmp_path / "imports")
-    package = _package(tmp_path)
-    imported = imports.import_package(package)
-    assert imported.disposition is TerminalDisposition.IMPORTED
-    derived = imported.session_dir / "exports" / receipt["export_id"]
-    derived.mkdir(parents=True)
-    (derived / "recording.txt").write_bytes(content)
-    replay = imports.import_package(package)
-    assert replay.disposition is TerminalDisposition.DUPLICATE
-    assert (derived / "recording.txt").read_bytes() == content
-
-
 def test_production_discard_moves_whole_derived_directory(tmp_path):
     import threading
 
