@@ -8,140 +8,39 @@ Supports two backends:
 
 from __future__ import annotations
 
-import contextlib  # noqa: F401
-import fnmatch  # noqa: F401
-import hashlib  # noqa: F401
-import json  # noqa: F401
-import logging  # noqa: F401
-import os  # noqa: F401
-import re  # noqa: F401
-import shutil  # noqa: F401
-import sys  # noqa: F401
 import time
 from collections.abc import Callable
 from pathlib import Path
 
-from scarecrow import config  # noqa: F401
 from scarecrow.annotations import project_annotations
-from scarecrow.summarizer.backends import (
-    _REASONING_ONLY_PLACEHOLDER as _REASONING_ONLY_PLACEHOLDER,
+from scarecrow.summarizer.backends import _strip_reasoning
+from scarecrow.summarizer.events import (
+    _compute_ctx_size,
+    _estimate_tokens,
+    _extract_participants,
 )
-from scarecrow.summarizer.backends import _generate as _generate
-from scarecrow.summarizer.backends import _GgufBackend as _GgufBackend
-from scarecrow.summarizer.backends import _load_model as _load_model
-from scarecrow.summarizer.backends import _MlxBackend as _MlxBackend
-from scarecrow.summarizer.backends import _redacted_digest as _redacted_digest
-from scarecrow.summarizer.backends import _strip_reasoning as _strip_reasoning
-from scarecrow.summarizer.events import _IGNORED_EVENT_TYPES as _IGNORED_EVENT_TYPES
-from scarecrow.summarizer.events import _compute_ctx_size as _compute_ctx_size
-from scarecrow.summarizer.events import _estimate_tokens as _estimate_tokens
-from scarecrow.summarizer.events import _extract_participants as _extract_participants
-from scarecrow.summarizer.footer import _FOOTER_STATS_RE as _FOOTER_STATS_RE
-from scarecrow.summarizer.footer import FOOTER_MARKER as FOOTER_MARKER
-from scarecrow.summarizer.footer import _parse_footer_stats as _parse_footer_stats
-from scarecrow.summarizer.footer import _split_summary_footer as _split_summary_footer
-from scarecrow.summarizer.footer import log as log
-from scarecrow.summarizer.gguf_discovery import _MODEL_PATTERNS as _MODEL_PATTERNS
-from scarecrow.summarizer.gguf_discovery import _discover_gguf as _discover_gguf
-from scarecrow.summarizer.gguf_discovery import (
-    _model_name_from_gguf as _model_name_from_gguf,
-)
-from scarecrow.summarizer.gguf_discovery import (
-    _pick_gguf_candidate as _pick_gguf_candidate,
-)
-from scarecrow.summarizer.gguf_discovery import (
-    _resolve_configured_gguf as _resolve_configured_gguf,
-)
-from scarecrow.summarizer.gguf_discovery import (
-    _resolve_standard_gguf as _resolve_standard_gguf,
-)
+from scarecrow.summarizer.footer import FOOTER_MARKER, log
 from scarecrow.summarizer.prompts import (
-    _PERMANENT_CONTEXT_FILENAME as _PERMANENT_CONTEXT_FILENAME,
+    _SYNTHESIS_PROMPT,
+    _build_prompt,
+    _fmt_duration,
+    _permanent_context_block,
+    _validated_task_guidance,
 )
-from scarecrow.summarizer.prompts import _SYNTHESIS_PROMPT as _SYNTHESIS_PROMPT
-from scarecrow.summarizer.prompts import (
-    _SYSTEM_PROMPT_TEMPLATE as _SYSTEM_PROMPT_TEMPLATE,
-)
-from scarecrow.summarizer.prompts import _build_prompt as _build_prompt
-from scarecrow.summarizer.prompts import _fmt_duration as _fmt_duration
-from scarecrow.summarizer.prompts import (
-    _load_permanent_context as _load_permanent_context,
-)
-from scarecrow.summarizer.prompts import (
-    _permanent_context_block as _permanent_context_block,
-)
-from scarecrow.summarizer.prompts import (
-    _permanent_context_path as _permanent_context_path,
-)
-from scarecrow.summarizer.prompts import _scale_prompt as _scale_prompt
-from scarecrow.summarizer.prompts import (
-    _strip_speaker_prefixes as _strip_speaker_prefixes,
-)
-from scarecrow.summarizer.prompts import _targeted_edit_prompt as _targeted_edit_prompt
-from scarecrow.summarizer.prompts import (
-    _validated_task_guidance as _validated_task_guidance,
-)
-from scarecrow.task_review import load_task_review  # noqa: F401
 
-from . import postprocess
-from .pipeline import _apply_speaker_labels as _apply_speaker_labels
-from .pipeline import _read_events as _read_events
-from .pipeline import _write_error_summary as _write_error_summary
-from .pipeline import export_directory as export_directory
-from .pipeline import validate_legacy_output as validate_legacy_output
-from .postprocess import _generate_pdf as _generate_pdf
-from .postprocess import _render_html_report as _render_html_report
-from .postprocess import _sync_to_obsidian as _sync_to_obsidian
+from . import postprocess as postprocess
+from .pipeline import (
+    _apply_speaker_labels,
+    _read_events,
+    _write_error_summary,
+    validate_legacy_output,
+)
 from .postprocess import render_html_and_pdf_from_disk as render_html_and_pdf_from_disk
-from .segments import _extract_segment_events as _extract_segment_events
-from .segments import _summarize_events as _summarize_events
-from .targeted_edits import apply_targeted_edits as apply_targeted_edits
+from .segments import _extract_segment_events, _summarize_events
 
 __all__ = [
-    "FOOTER_MARKER",
-    "_FOOTER_STATS_RE",
-    "_IGNORED_EVENT_TYPES",
-    "_MODEL_PATTERNS",
-    "_PERMANENT_CONTEXT_FILENAME",
-    "_REASONING_ONLY_PLACEHOLDER",
-    "_SYNTHESIS_PROMPT",
-    "_SYSTEM_PROMPT_TEMPLATE",
-    "_GgufBackend",
-    "_MlxBackend",
-    "_apply_speaker_labels",
-    "_build_prompt",
-    "_compute_ctx_size",
     "_create_backend",
-    "_discover_gguf",
-    "_estimate_tokens",
-    "_extract_participants",
-    "_extract_segment_events",
-    "_fmt_duration",
-    "_generate",
-    "_generate_pdf",
-    "_load_model",
-    "_load_permanent_context",
-    "_model_name_from_gguf",
-    "_parse_footer_stats",
-    "_permanent_context_block",
-    "_permanent_context_path",
-    "_pick_gguf_candidate",
-    "_read_events",
-    "_redacted_digest",
-    "_render_html_report",
-    "_resolve_configured_gguf",
-    "_resolve_standard_gguf",
-    "_scale_prompt",
-    "_split_summary_footer",
-    "_strip_reasoning",
-    "_strip_speaker_prefixes",
-    "_summarize_events",
-    "_sync_to_obsidian",
-    "_targeted_edit_prompt",
-    "_validated_task_guidance",
-    "_write_error_summary",
-    "apply_targeted_edits",
-    "log",
+    "postprocess",
     "render_html_and_pdf_from_disk",
     "summarize_session",
     "summarize_session_segments",

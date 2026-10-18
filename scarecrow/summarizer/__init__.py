@@ -8,129 +8,105 @@ Supports two backends:
 
 from __future__ import annotations
 
-import contextlib  # noqa: F401
-import fnmatch  # noqa: F401
-import hashlib  # noqa: F401
-import json  # noqa: F401
-import logging  # noqa: F401
-import os  # noqa: F401
-import re  # noqa: F401
-import shutil  # noqa: F401
-import sys  # noqa: F401
 from collections.abc import Callable
 from pathlib import Path
 
-from scarecrow import config  # noqa: F401
-from scarecrow.task_review import load_task_review  # noqa: F401
-
-from .backends import _REASONING_ONLY_PLACEHOLDER as _REASONING_ONLY_PLACEHOLDER
-from .backends import _create_backend as _create_backend
-from .backends import _generate as _generate
-from .backends import _GgufBackend as _GgufBackend
-from .backends import _load_model as _load_model
-from .backends import _MlxBackend as _MlxBackend
-from .backends import _redacted_digest as _redacted_digest
-from .backends import _strip_reasoning as _strip_reasoning
-from .backends import _write_error_summary as _write_error_summary
-from .events import _IGNORED_EVENT_TYPES as _IGNORED_EVENT_TYPES
-from .events import _apply_speaker_labels as _apply_speaker_labels
-from .events import _compute_ctx_size as _compute_ctx_size
-from .events import _estimate_tokens as _estimate_tokens
-from .events import _extract_participants as _extract_participants
-from .events import _read_events as _read_events
-from .footer import _FOOTER_STATS_RE as _FOOTER_STATS_RE
-from .footer import FOOTER_MARKER as FOOTER_MARKER
-from .footer import _parse_footer_stats as _parse_footer_stats
-from .footer import _split_summary_footer as _split_summary_footer
-from .footer import log as log
-from .generation import GenerationAdmission as GenerationAdmission
-from .generation import GenerationOutcome as GenerationOutcome
-from .generation import admit_generation as admit_generation
-from .generation import generate_summary_version as generate_summary_version
-from .generation import publish_human_revision as publish_human_revision
-from .generation import reexport_summary_version as reexport_summary_version
-from .gguf_discovery import _MODEL_PATTERNS as _MODEL_PATTERNS
-from .gguf_discovery import _discover_gguf as _discover_gguf
-from .gguf_discovery import _model_name_from_gguf as _model_name_from_gguf
-from .gguf_discovery import _pick_gguf_candidate as _pick_gguf_candidate
-from .gguf_discovery import _resolve_configured_gguf as _resolve_configured_gguf
-from .gguf_discovery import _resolve_standard_gguf as _resolve_standard_gguf
-from .postprocess import _generate_pdf as _generate_pdf
-from .postprocess import _render_html_report as _render_html_report
-from .postprocess import _sync_to_obsidian as _sync_to_obsidian
-from .prompts import _PERMANENT_CONTEXT_FILENAME as _PERMANENT_CONTEXT_FILENAME
-from .prompts import _SYNTHESIS_PROMPT as _SYNTHESIS_PROMPT
-from .prompts import _SYSTEM_PROMPT_TEMPLATE as _SYSTEM_PROMPT_TEMPLATE
-from .prompts import _build_prompt as _build_prompt
-from .prompts import _fmt_duration as _fmt_duration
-from .prompts import _load_permanent_context as _load_permanent_context
-from .prompts import _permanent_context_block as _permanent_context_block
-from .prompts import _permanent_context_path as _permanent_context_path
-from .prompts import _scale_prompt as _scale_prompt
-from .prompts import _strip_speaker_prefixes as _strip_speaker_prefixes
-from .prompts import _targeted_edit_prompt as _targeted_edit_prompt
-from .prompts import _validated_task_guidance as _validated_task_guidance
-from .segments import _extract_segment_events as _extract_segment_events
-from .segments import _summarize_events as _summarize_events
-from .targeted_edits import admit_targeted_edit as admit_targeted_edit
+from .backends import (
+    _create_backend as _create_backend,
+)
+from .backends import (
+    _generate as _generate,
+)
+from .backends import (
+    _GgufBackend as _GgufBackend,
+)
+from .backends import (
+    _MlxBackend as _MlxBackend,
+)
+from .backends import (
+    _strip_reasoning as _strip_reasoning,
+)
+from .backends import (
+    _write_error_summary as _write_error_summary,
+)
+from .events import (
+    _compute_ctx_size as _compute_ctx_size,
+)
+from .events import (
+    _estimate_tokens as _estimate_tokens,
+)
+from .footer import (
+    FOOTER_MARKER as FOOTER_MARKER,
+)
+from .footer import (
+    _parse_footer_stats as _parse_footer_stats,
+)
+from .footer import (
+    _split_summary_footer as _split_summary_footer,
+)
+from .footer import (
+    log as log,
+)
+from .generation import GenerationAdmission, generate_summary_version
+from .gguf_discovery import (
+    _MODEL_PATTERNS as _MODEL_PATTERNS,
+)
+from .gguf_discovery import (
+    _discover_gguf as _discover_gguf,
+)
+from .gguf_discovery import (
+    _model_name_from_gguf as _model_name_from_gguf,
+)
+from .gguf_discovery import (
+    _resolve_configured_gguf as _resolve_configured_gguf,
+)
+from .prompts import (
+    _build_prompt as _build_prompt,
+)
+from .prompts import (
+    _fmt_duration as _fmt_duration,
+)
+from .prompts import (
+    _load_permanent_context as _load_permanent_context,
+)
+from .prompts import (
+    _permanent_context_block as _permanent_context_block,
+)
+from .prompts import (
+    _permanent_context_path as _permanent_context_path,
+)
+from .segments import (
+    _extract_segment_events as _extract_segment_events,
+)
+from .segments import (
+    _summarize_events as _summarize_events,
+)
 from .targeted_edits import apply_targeted_edits as apply_targeted_edits
-from .versions import list_summary_versions as list_summary_versions
-from .versions import read_summary_version as read_summary_version
 
 __all__ = [
     "FOOTER_MARKER",
-    "_FOOTER_STATS_RE",
-    "_IGNORED_EVENT_TYPES",
     "_MODEL_PATTERNS",
-    "_PERMANENT_CONTEXT_FILENAME",
-    "_REASONING_ONLY_PLACEHOLDER",
-    "_SYNTHESIS_PROMPT",
-    "_SYSTEM_PROMPT_TEMPLATE",
-    "GenerationAdmission",
-    "GenerationOutcome",
     "_GgufBackend",
     "_MlxBackend",
-    "_apply_speaker_labels",
     "_build_prompt",
     "_compute_ctx_size",
     "_create_backend",
     "_discover_gguf",
     "_estimate_tokens",
-    "_extract_participants",
     "_extract_segment_events",
     "_fmt_duration",
     "_generate",
-    "_generate_pdf",
-    "_load_model",
     "_load_permanent_context",
     "_model_name_from_gguf",
     "_parse_footer_stats",
     "_permanent_context_block",
     "_permanent_context_path",
-    "_pick_gguf_candidate",
-    "_read_events",
-    "_redacted_digest",
-    "_render_html_report",
     "_resolve_configured_gguf",
-    "_resolve_standard_gguf",
-    "_scale_prompt",
     "_split_summary_footer",
     "_strip_reasoning",
-    "_strip_speaker_prefixes",
     "_summarize_events",
-    "_sync_to_obsidian",
-    "_targeted_edit_prompt",
-    "_validated_task_guidance",
     "_write_error_summary",
-    "admit_generation",
-    "admit_targeted_edit",
     "apply_targeted_edits",
-    "generate_summary_version",
-    "list_summary_versions",
-    "log",
-    "publish_human_revision",
-    "read_summary_version",
-    "reexport_summary_version",
     "render_html_and_pdf_from_disk",
     "summarize_session",
     "summarize_session_segments",
