@@ -65,9 +65,17 @@ class _ShutdownMixin:
         fn = functools.partial(self._bindings.transcriber.transcribe_batch, **kwargs)
         with self._jobs.lock:
             self._jobs._guard_mutation()
-            future = executor.submit(fn, audio, elapsed)
+            future = executor.submit(self._run_final_tail, fn, source, audio, elapsed)
             self._jobs.track(future, source, elapsed, spans)
         return future, source, elapsed, spans
+
+    def _run_final_tail(self, fn, source: str, audio, elapsed: int):
+        """Worker entry for a tail job: locate any loss it reports (R8)."""
+        self._result_token.window = (source, elapsed)
+        try:
+            return fn(audio, elapsed)
+        finally:
+            self._result_token.window = None
 
     def _emit_final_turn(self, turn, *, include_ui, strict=False):
         """Persist text once before publishing its matching frozen span map."""

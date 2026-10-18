@@ -69,6 +69,25 @@ def test_coordinator_locates_refused_and_worker_reported_drops() -> None:
     assert core._loss.timeout_drops == 2
 
 
+def test_a_failed_final_tail_locates_its_loss() -> None:
+    from tests.test_batching import FakeRecorder
+
+    core = _core()
+
+    class _Transcriber:
+        def transcribe_batch(self, audio, elapsed, *, source="mic", **_kwargs):
+            core._record_loss("failed_drops", len(audio))  # reported, then fails
+            raise RuntimeError("daemon lost the tail")
+
+    core._bindings.transcriber = _Transcriber()
+    core._flush_final(FakeRecorder(drain_buffer_result=np.zeros(RATE)), None)
+    core._shutdown(wait=True)
+    intervals, _ = core._snapshot().dropped
+    assert [(i["source"], i["bucket"], i["duration_s"]) for i in intervals] == [
+        ("mic", "failed_drops", 1.0)
+    ]
+
+
 class _Owner(TeardownMixin):
     def __init__(self) -> None:
         self.statuses: list[tuple[str, bool]] = []
