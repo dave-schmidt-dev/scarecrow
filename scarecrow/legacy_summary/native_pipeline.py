@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import os
 import time
 from collections.abc import Callable
@@ -21,11 +20,9 @@ from scarecrow.pipeline import (
     PostSessionResult,
     run_post_session_pipeline,
 )
-from scarecrow.processing_steps import warn_progress
+from scarecrow.processing_steps import DIARIZE_FAILED, warn_failure
 
 from .pipeline import _read_events, compress_legacy_audio, contained_parent
-
-log = logging.getLogger(__name__)
 
 
 def run_native_post_session_pipeline(
@@ -168,14 +165,12 @@ def run_native_post_session_pipeline(
                         f"protected as {protected.name}"
                     )
 
-    diarize_failed = False
+    diarize_failures: list[str] = []
 
     def diarize() -> tuple[bool, list[dict], float]:
-        nonlocal diarize_failed
         from scarecrow.diarizer import diarize_session
         from scarecrow.session import PHASE_DIARIZE
 
-        diarize_failed = False
         session.stamp_active_phase(PHASE_DIARIZE)
         started = time.monotonic()
         events: list[dict] = []
@@ -193,12 +188,8 @@ def run_native_post_session_pipeline(
                 return ran, events, time.monotonic() - started
         except Exception as exc:
             # Not checkpointed: a resumed or reprocessed run retries it.
-            diarize_failed = True
-            log.exception("Diarization failed; summarizing without speaker labels")
-            warn_progress(
-                progress_callback,
-                f"Diarization failed; continuing without speaker labels: {exc}",
-            )
+            diarize_failures.append("diarize")
+            warn_failure(progress_callback, f"{DIARIZE_FAILED}: {exc}")
         return False, events, time.monotonic() - started
 
     def speaker_review(events: list[dict]) -> None:
@@ -302,7 +293,7 @@ def run_native_post_session_pipeline(
         result = diarize()
         check_processing_control()
         cached_events = result[1]
-        if not diarize_failed:
+        if not diarize_failures:
             mark_completed("diarize")
         return result
 

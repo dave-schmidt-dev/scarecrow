@@ -387,11 +387,22 @@ def warn_progress(progress: Callable[..., object], message: str) -> None:
         progress(message)
 
 
+DIARIZE_FAILED = "Diarization failed; continuing without speaker labels"
+
+
+def warn_failure(progress: Callable[..., object], message: str) -> None:
+    """Log the exception being handled, then report ``message`` as a warning."""
+    log.exception(message)
+    warn_progress(progress, message)
+
+
 __all__ = [
+    "DIARIZE_FAILED",
     "HEARTBEAT_THREAD_NAME",
     "NOT_NEEDED",
     "STOP_REQUESTED",
     "SUMMARY_SKIPPED",
     "ProcessingSteps",
+    "warn_failure",
     "warn_progress",
 ]
