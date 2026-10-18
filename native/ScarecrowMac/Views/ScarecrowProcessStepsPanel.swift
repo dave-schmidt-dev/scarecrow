@@ -30,6 +30,14 @@ struct ScarecrowProcessStepsOverlay: View {
         return model.processingSteps.contains { $0.state == .failed }
     }
 
+    /// The runtime leaves Processing only on success, so a failed run is over
+    /// once its recording is marked failed and every step has ended.
+    private var runEnded: Bool {
+        guard model.runtimeState == .processing else { return true }
+        return model.failedRecordingAddress != nil
+            && !model.processingSteps.contains { [.pending, .running, .waiting].contains($0.state) }
+    }
+
     var body: some View {
         if isVisible {
             GeometryReader { geometry in
@@ -37,9 +45,9 @@ struct ScarecrowProcessStepsOverlay: View {
                     steps: model.processingSteps,
                     progress: progress,
                     reduceMotion: reduceMotion,
-                    showsCloseButton: model.runtimeState != .processing,
+                    showsCloseButton: runEnded,
                     onClose: { isHidden = true },
-                    onOpenRecording: model.runtimeState == .processing ? nil : onOpenRecording)
+                    onOpenRecording: runEnded ? onOpenRecording : nil)
                     .frame(width: ScarecrowProcessStepsPanel.resolvedWidth(
                         regionWidth: geometry.size.width))
                     .padding(ScarecrowDesign.Spacing.m)

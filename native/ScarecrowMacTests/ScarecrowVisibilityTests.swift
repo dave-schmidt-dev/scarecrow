@@ -208,27 +208,73 @@ final class ScarecrowVisibilityTests: XCTestCase {
 
     // MARK: - Report retry
 
-    func testReportRetryReloadsTemplatesAfterAFailedLoad() async throws {
+    func testReportRetrySurvivesEditingGoalAndCadenceAfterAFailedLoad() async throws {
         var attempts = 0
         let model = ScarecrowRecordingReportViewModel(root: FileManager.default.temporaryDirectory) { name, _, id in
             XCTAssertEqual(name, "recording_report_templates")
             attempts += 1
             if attempts == 1 { throw ScarecrowBridgeClientError.invalidFrame }
-            return .init(requestID: id, command: name, ok: true, state: "stopped", payload: [
-                "schema_version": 1, "templates": [["id": "meeting-report", "label": "Meeting report"]],
-            ])
+            return .init(requestID: id, command: name, ok: true, state: "stopped", payload: Self.templatePayload)
         }
         await model.loadTemplates()
-        XCTAssertTrue(model.templates.isEmpty)
+        model.goal = "Agree the launch date"
+        model.cadence = "Weekly"
+        XCTAssertNotNil(model.errorMessage, "Edits must not hide why templates are missing")
         XCTAssertEqual(model.primaryActionTitle, "Retry")
-        XCTAssertTrue(model.canGenerate, "Retry must stay pressable when templates failed to load")
+        XCTAssertTrue(model.canGenerate, "Retry must stay pressable after edits")
 
-        await model.loadTemplates()
+        let (row, document) = Self.reportFixture()
+        await model.primaryAction(row: row, document: document)
         XCTAssertEqual(attempts, 2)
         XCTAssertEqual(model.templates.map(\.id), ["meeting-report"])
         XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.templateLoadFailed)
         XCTAssertEqual(model.primaryActionTitle, "Generate Report")
     }
+
+    func testOverlappingTemplateReloadsShareOneRequest() async throws {
+        var attempts = 0
+        var release: CheckedContinuation<Void, Never>?
+        let model = ScarecrowRecordingReportViewModel(root: FileManager.default.temporaryDirectory) { name, _, id in
+            attempts += 1
+            if attempts == 1 {
+                await withCheckedContinuation { release = $0 }
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
+            return .init(requestID: id, command: name, ok: true, state: "stopped", payload: Self.templatePayload)
+        }
+        let first = Task { await model.loadTemplates() }
+        while release == nil { await Task.yield() }
+        XCTAssertTrue(model.isLoadingTemplates)
+        XCTAssertFalse(model.canGenerate, "Retry waits for the load in flight")
+        let second = Task { await model.loadTemplates() }
+        await Task.yield()
+        release?.resume()
+        await first.value; await second.value
+        XCTAssertEqual(attempts, 1, "An overlapping Retry joins the load in flight")
+        XCTAssertTrue(model.templateLoadFailed)
+
+        await model.loadTemplates()
+        XCTAssertEqual(attempts, 2)
+        XCTAssertNil(model.errorMessage, "The later success is never overwritten by the earlier failure")
+        XCTAssertFalse(model.isLoadingTemplates)
+    }
+
+    /// A row and document only; a template reload never reads them.
+    private static func reportFixture() -> (ScarecrowMacRecordingRow, ScarecrowRecordingDocument) {
+        let root = FileManager.default.temporaryDirectory
+        let row = ScarecrowMacRecordingRow(id: "session", canonicalDirectoryName: "session", recordedAt: Date(),
+            source: .local, byteCount: nil, location: .mac, transferBadge: nil, enabledActions: [],
+            audioURL: root.appendingPathComponent("session/audio.wav"))
+        let document = ScarecrowRecordingDocument(sessionID: "session", sourceSHA256: String(repeating: "a", count: 64),
+            revision: 2, entries: [], projectionDigest: String(repeating: "b", count: 64),
+            inputDigest: String(repeating: "c", count: 64))
+        return (row, document)
+    }
+
+    private static let templatePayload: [String: Any] = [
+        "schema_version": 1, "templates": [["id": "meeting-report", "label": "Meeting report"]],
+    ]
 
     // MARK: - Help menu
 
@@ -282,7 +328,33 @@ final class ScarecrowVisibilityTests: XCTestCase {
 
         let eager = try ScarecrowFileLogSink(directory: directory, name: "eager.log", flushLevel: .info)
         eager.write(record)
-        XCTAssertTrue(try String(contentsOf: eager.fileURL, encoding: .utf8).contains("lifecycle line"))
+        let deadline = Date().addingTimeInterval(2)
+        var eagerText = ""
+        repeat {
+            eagerText = (try? String(contentsOf: eager.fileURL, encoding: .utf8)) ?? ""
+        } while !eagerText.contains("lifecycle line") && Date() < deadline
+        XCTAssertTrue(eagerText.contains("lifecycle line"), "INFO is written without waiting for a flush")
+    }
+
+    /// Eager INFO writes land on a background queue; across rotations none is
+    /// lost or reordered, and `flush()` returns only once they are all on disk.
+    func testEagerInfoKeepsEveryLineInOrderAcrossRotations() throws {
+        let directory = try temporaryDirectory(for: self)
+        let sink = try ScarecrowFileLogSink(
+            directory: directory, maximumBytes: 4 << 10, retainedFiles: 8, flushLevel: .info)
+        for index in 0..<200 {
+            sink.write(.init(timestamp: Date(), level: .info, category: "ui",
+                             message: "line \(index) \(String(repeating: "x", count: 40))"))
+        }
+        sink.flush()
+        let text = try sink.rotatedURLs.reversed()
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+            .map { try String(contentsOf: $0, encoding: .utf8) }.joined()
+        let numbers = text.split(separator: "\n").compactMap { line in
+            line.split(separator: " ").drop { $0 != "line" }.dropFirst().first.flatMap { Int($0) }
+        }
+        XCTAssertEqual(numbers, Array(0..<200))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sink.fileURL.appendingPathExtension("1").path))
     }
 
     // MARK: - Fixtures

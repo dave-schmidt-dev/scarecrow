@@ -134,7 +134,7 @@ extension ScarecrowMacContentView {
                 .foregroundStyle(Color.scarecrowError)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                Text(model.errorMessage ?? ScarecrowLocalRecorderViewModel.microphoneDeniedCopy)
+                Text(ScarecrowLocalRecorderViewModel.microphoneDeniedCopy)
                     .scarecrowFont(.callout)
                     .foregroundStyle(Color.scarecrowTextPrimary)
                     .fixedSize(horizontal: false, vertical: true)

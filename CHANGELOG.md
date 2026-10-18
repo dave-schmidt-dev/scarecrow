@@ -6,7 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Changed
-- Bridge logs use the Mac app's line format (UTC ISO-8601 milliseconds, level, process tag) and record bridge and runtime INFO. Repeated "Slow …" warnings are limited to one per minute per message with a suppressed count. The Mac app flushes INFO immediately and on quit.
+- Bridge logs use the Mac app's line format (UTC ISO-8601 milliseconds, level, process tag) and record bridge and runtime INFO. Outside debug, repeated "Slow …" warnings are limited to one per minute per message and marked `[sampled suppressed=N]`; debug logs keep every line. The Mac app writes INFO at once on a background queue and flushes on quit.
 - Mac 0.6.0 prepares the combined Recordings, guarded app-audio and phone-save reliability release. GPU scheduling defaults remain unchanged; actual GPU and owner/device qualification are reported separately.
 
 ### Added

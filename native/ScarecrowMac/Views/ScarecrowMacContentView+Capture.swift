@@ -253,11 +253,13 @@ extension ScarecrowMacContentView {
                 } else if model.showsConnectionProgress || model.isRequestingMicrophonePermission
                             || model.isStarting {
                     recorderConnectionStatus
-                } else if model.showsMicrophoneDeniedNotice {
-                    microphoneDeniedBanner
-                } else if let error = model.errorMessage,
-                          error != model.legacyRecoveryNotice?.message {
-                    recorderActionError(error)
+                } else {
+                    if model.showsMicrophoneDeniedNotice { microphoneDeniedBanner }
+                    // The banner carries the mic copy; any other error keeps its own capsule.
+                    if let error = model.errorMessage, error != model.legacyRecoveryNotice?.message,
+                       !(model.showsMicrophoneDeniedNotice && error == ScarecrowLocalRecorderViewModel.microphoneDeniedCopy) {
+                        recorderActionError(error)
+                    }
                 }
                 if let notice = model.annotationNotice {
                     annotationStatusNotice(notice, isError: model.annotationNoticeIsError)

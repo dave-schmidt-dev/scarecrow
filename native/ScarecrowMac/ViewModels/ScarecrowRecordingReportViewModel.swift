@@ -19,6 +19,8 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
     @Published var cadence = "" { didSet { if oldValue != cadence { navigationChanged() } } }
     @Published private(set) var isPending = false
     @Published private(set) var isLoadingTemplates = false
+    /// No template list arrived; tracked apart from `errorMessage`, which edits clear.
+    @Published private(set) var templateLoadFailed = false
     @Published private(set) var status = "Choose a template, then generate a report."
     @Published private(set) var errorMessage: String?
     @Published private(set) var artifact: ScarecrowRecordingReportArtifact?
@@ -26,6 +28,7 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
     private let send: Send
     private let readArtifact: ReadArtifact
     private var task: Task<Void, Never>?
+    private var templateTask: Task<Void, Never>?
     private var copyTask: Task<Void, Error>?
     private var copyID: UUID?
     private var cancellationTask: Task<Void, Never>?
@@ -82,22 +85,29 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
     /// The sheet's main button: a failed template list is reloaded first,
     /// since no report can be generated without one.
     var primaryActionTitle: String {
-        if errorMessage != nil { return "Retry" }
+        if errorMessage != nil || templateLoadFailed { return "Retry" }
         return artifact == nil ? "Generate Report" : "Regenerate"
     }
 
-    var canGenerate: Bool { !isPending && !isLoadingTemplates && (!templates.isEmpty || errorMessage != nil) }
+    var canGenerate: Bool { !isPending && !isLoadingTemplates && (!templates.isEmpty || templateLoadFailed) }
 
     /// Reload templates when they never arrived; otherwise generate or retry the report.
     func primaryAction(row: ScarecrowMacRecordingRow, document: ScarecrowRecordingDocument) async {
         if templates.isEmpty { await loadTemplates() } else { generate(row: row, document: document) }
     }
 
+    /// Overlapping callers share one in-flight load, so a stale failure can never
+    /// land after a newer success.
     func loadTemplates() async {
-        guard !isLoadingTemplates else { return }
-        isLoadingTemplates = true
-        defer { isLoadingTemplates = false }
-        if templates.isEmpty { errorMessage = nil }
+        if let templateTask { return await templateTask.value }
+        let load = Task { await fetchTemplates() }
+        templateTask = load; isLoadingTemplates = true
+        await load.value
+        templateTask = nil; isLoadingTemplates = false
+    }
+
+    private func fetchTemplates() async {
+        if templateLoadFailed { errorMessage = nil }
         do {
             let raw = try await request("recording_report_templates", [:])
             guard recordingWireInteger(raw["schema_version"]) == 1,
@@ -111,8 +121,8 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
                       !label.isEmpty, label.utf8.count <= 80 else { throw ScarecrowBridgeClientError.invalidFrame }
                 return .init(id: id, label: label)
             }
-            templates = values; errorMessage = nil
-        } catch { errorMessage = error.localizedDescription }
+            templates = values; templateLoadFailed = false; errorMessage = nil
+        } catch { templateLoadFailed = templates.isEmpty; errorMessage = error.localizedDescription }
     }
 
     func generate(row: ScarecrowMacRecordingRow, document: ScarecrowRecordingDocument) {
@@ -202,7 +212,11 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
         }
     }
 
-    func navigationChanged() { cancel(); intentID = nil; intentDigest = nil; intentCompleted = false; selection = nil; artifact = nil; errorMessage = nil }
+    /// Keeps a template-load error: it still explains the Retry button.
+    func navigationChanged() {
+        cancel(); intentID = nil; intentDigest = nil; intentCompleted = false; selection = nil; artifact = nil
+        if !templateLoadFailed { errorMessage = nil }
+    }
 
     /// The owner-selected destination is used exactly; nil means cancelled Save.
     func saveCopy(to destination: URL?, expected: ScarecrowRecordingReportArtifact? = nil) async {

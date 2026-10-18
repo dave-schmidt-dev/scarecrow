@@ -33,6 +33,26 @@ final class ScarecrowVisibilityMountedTests: XCTestCase {
         XCTAssertTrue(ScarecrowHostingAccessibility.text(in: mounted.host).contains("Microphone access is off."))
     }
 
+    func testALaterErrorKeepsItsOwnCapsuleBesideTheMicrophoneBanner() async throws {
+        ScarecrowHostingAccessibility.enable(for: self)
+        let mounted = try mount()
+        mounted.model.microphonePermissionState = .denied
+        mounted.model.errorMessage = ScarecrowLocalRecorderViewModel.microphoneDeniedCopy
+        mounted.model.showsMicrophoneDeniedNotice = true
+        await ScarecrowHostingAccessibility.drain(mounted.host)
+        XCTAssertNil(element("scarecrow.recorder.action-error", in: mounted.host))
+
+        let unrelated = "Recording folder is not writable."
+        mounted.model.errorMessage = unrelated
+        await ScarecrowHostingAccessibility.drain(mounted.host)
+        let text = ScarecrowHostingAccessibility.text(in: mounted.host)
+        XCTAssertNotNil(element("scarecrow.microphone-denied", in: mounted.host))
+        XCTAssertTrue(text.contains(ScarecrowLocalRecorderViewModel.microphoneDeniedCopy),
+                      "The banner keeps the microphone copy")
+        XCTAssertNotNil(element("scarecrow.recorder.action-error", in: mounted.host),
+                        "An unrelated error shows on its own, not under the microphone fix")
+    }
+
     func testDisconnectedCaptionOffersRetryAndDegradedLeavesItToTheRecoveryBanner() async throws {
         ScarecrowHostingAccessibility.enable(for: self)
         let mounted = try mount()

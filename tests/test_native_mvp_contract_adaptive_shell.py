@@ -185,7 +185,12 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert capture_screen.count("recorderRecovery") == 1
     assert "model.showsConnectionProgress" in capture_screen
     assert "recorderConnectionStatus" in capture_screen
-    assert "else if let error = model.errorMessage" in capture_screen
+    # The mic banner and an unrelated error render side by side, never merged.
+    assert (
+        "if model.showsMicrophoneDeniedNotice { microphoneDeniedBanner }"
+        in capture_screen
+    )
+    assert "if let error = model.errorMessage" in capture_screen
     assert "recorderActionError(error)" in capture_screen
     assert 'accessibilityIdentifier("scarecrow.recorder.action-error")' in content_view
     assert "model.annotationNotice" in capture_screen
