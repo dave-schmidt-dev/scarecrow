@@ -93,6 +93,12 @@ gate_test: tests/test_hooks_headless_contract.py
 threshold: 3
 rationale: A screen-seizing run takes over the owner's display and input, so wiring it (or a receipt check that forces one) into every commit or push makes routine work unusable on the owner's machine. Headless unit, model, contract, and render tests carry day-to-day and phase confidence. The small milestone suite (`native_mvp_gate.py mac-ui`: launch, quit, one or two end-to-end journeys) is reachable only through its explicit mode, never through `all` or a hook. Added 2026-10-09 (owner policy change of 2026-10-04).
 
+### INV-13 — No usage telemetry leaves the machine: third-party telemetry (pyannote metrics, OpenTelemetry, Hugging Face Hub) is forced off before any model library is imported, and a cached model loads with no network request.
+area: ["scarecrow/__init__.py", "scarecrow/diarizer/diar_pipeline.py"]
+gate_test: tests/test_third_party_telemetry.py::test_pyannote_exporter_never_exports
+threshold: 1
+rationale: Scarecrow is a local-only recorder. pyannote 4 builds an OTLP exporter to otel.pyannote.ai at import and posted file durations and speaker counts every minute while the bridge ran. `scarecrow/__init__.py` forces `PYANNOTE_METRICS_ENABLED=false`, `OTEL_SDK_DISABLED=true` and `HF_HUB_DISABLE_TELEMETRY=1`, because every entry point, including inference children with allowlisted environments, imports the package first; an inherited opt-in does not win. Diarization loads from the Hub cache with offline mode on and reaches huggingface.co only on a cache miss (first run). `huggingface_hub` reads `HF_HUB_OFFLINE` once at import, so the load flips `huggingface_hub.constants.HF_HUB_OFFLINE`, not the environment variable. Cache-first regressions: `tests/test_diarizer_load_pipeline.py::TestCacheFirstLoad`. Added 2026-10-18 (PYANNOTE-TELEMETRY).
+
 ### Component observation interface (provisional Task 11.2)
 
 The coordinator uses the injected Task 11.1 ReadinessService and original four-role

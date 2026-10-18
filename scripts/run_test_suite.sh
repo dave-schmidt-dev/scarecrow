@@ -307,6 +307,7 @@ TEST_FILES=(
   tests/test_marker_liveness.py
   tests/test_setup.py
   tests/test_startup_imports_and_env.py
+  tests/test_third_party_telemetry.py
   tests/test_tui_retirement.py
   tests/test_startup_main_wiring.py
   tests/test_startup_transcriber_review.py

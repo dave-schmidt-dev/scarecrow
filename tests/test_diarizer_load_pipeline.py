@@ -141,3 +141,113 @@ class TestLoadPipeline:
         assert not any(r.levelno > logging.DEBUG for r in caplog.records), (
             "Device probe must never log above debug"
         )
+
+
+# ---------------------------------------------------------------------------
+# _load_pipeline — cache-first Hub access (PYANNOTE-TELEMETRY)
+# ---------------------------------------------------------------------------
+
+
+class _RecordingPipelineCls:
+    """Fake ``Pipeline`` class recording Hub offline mode at each load."""
+
+    def __init__(self, outcomes: list[object]) -> None:
+        self._outcomes = list(outcomes)
+        self.offline_during_calls: list[bool] = []
+
+    def from_pretrained(self, model_id, token=None):
+        from huggingface_hub import constants
+
+        self.offline_during_calls.append(constants.is_offline_mode())
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+def _patch_recording_cls(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[object]
+) -> _RecordingPipelineCls:
+    fake_cls = _RecordingPipelineCls(outcomes)
+    monkeypatch.setitem(
+        sys.modules, "pyannote.audio", types.SimpleNamespace(Pipeline=fake_cls)
+    )
+    return fake_cls
+
+
+@pytest.fixture
+def hub_online(monkeypatch: pytest.MonkeyPatch):
+    """Start each test with Hub offline mode off, as in the bridge worker."""
+    from huggingface_hub import constants
+
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", False)
+    return constants
+
+
+class TestCacheFirstLoad:
+    """A cached model loads offline; only a cache miss reaches the network."""
+
+    def test_cached_model_loads_offline_only(
+        self, monkeypatch: pytest.MonkeyPatch, hub_online
+    ) -> None:
+        fake_pipeline = _FakePipelineForLoad()
+        fake_cls = _patch_recording_cls(monkeypatch, [fake_pipeline])
+
+        pipeline, _ = scarecrow.diarizer._load_pipeline("model-id", "cpu")
+
+        assert pipeline is fake_pipeline
+        assert fake_cls.offline_during_calls == [True]
+        assert hub_online.HF_HUB_OFFLINE is False
+
+    def test_cache_miss_downloads_online(
+        self, monkeypatch: pytest.MonkeyPatch, hub_online
+    ) -> None:
+        from huggingface_hub.errors import LocalEntryNotFoundError
+
+        fake_pipeline = _FakePipelineForLoad()
+        fake_cls = _patch_recording_cls(
+            monkeypatch, [LocalEntryNotFoundError("not cached"), fake_pipeline]
+        )
+
+        pipeline, _ = scarecrow.diarizer._load_pipeline("model-id", "cpu")
+
+        assert pipeline is fake_pipeline
+        assert fake_cls.offline_during_calls == [True, False]
+        assert hub_online.HF_HUB_OFFLINE is False
+
+    def test_offline_none_result_retries_online(
+        self, monkeypatch: pytest.MonkeyPatch, hub_online
+    ) -> None:
+        fake_pipeline = _FakePipelineForLoad()
+        fake_cls = _patch_recording_cls(monkeypatch, [None, fake_pipeline])
+
+        pipeline, _ = scarecrow.diarizer._load_pipeline("model-id", "cpu")
+
+        assert pipeline is fake_pipeline
+        assert fake_cls.offline_during_calls == [True, False]
+
+    def test_non_cache_error_propagates_without_network(
+        self, monkeypatch: pytest.MonkeyPatch, hub_online
+    ) -> None:
+        fake_cls = _patch_recording_cls(monkeypatch, [RuntimeError("corrupt")])
+
+        with pytest.raises(RuntimeError, match="corrupt"):
+            scarecrow.diarizer._load_pipeline("model-id", "cpu")
+
+        assert fake_cls.offline_during_calls == [True]
+        assert hub_online.HF_HUB_OFFLINE is False
+
+    def test_offline_process_stays_offline_after_download(
+        self, monkeypatch: pytest.MonkeyPatch, hub_online
+    ) -> None:
+        """A process started offline returns to offline after a first-run load."""
+        from huggingface_hub.errors import LocalEntryNotFoundError
+
+        monkeypatch.setattr(hub_online, "HF_HUB_OFFLINE", True)
+        _patch_recording_cls(
+            monkeypatch, [LocalEntryNotFoundError("miss"), _FakePipelineForLoad()]
+        )
+
+        scarecrow.diarizer._load_pipeline("model-id", "cpu")
+
+        assert hub_online.HF_HUB_OFFLINE is True

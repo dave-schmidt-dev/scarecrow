@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from pathlib import Path
 
@@ -84,6 +85,46 @@ def _probe_embedder_device(pipeline: object) -> None:
         log.debug("Device probe failed (non-fatal): %s", exc)
 
 
+@contextlib.contextmanager
+def _hub_offline(offline: bool):
+    """Set Hugging Face Hub offline mode for the duration of the block.
+
+    ``huggingface_hub`` reads ``HF_HUB_OFFLINE`` once, at import, into
+    ``constants.HF_HUB_OFFLINE``; changing the environment variable afterwards
+    has no effect. The constant is what ``is_offline_mode()`` consults, so it
+    is flipped (and restored) directly.
+    """
+    from huggingface_hub import constants
+
+    previous = constants.HF_HUB_OFFLINE
+    constants.HF_HUB_OFFLINE = offline
+    try:
+        yield
+    finally:
+        constants.HF_HUB_OFFLINE = previous
+
+
+def _from_pretrained_cache_first(pipeline_cls, model_id: str, token: str | None):
+    """Load from the local Hub cache; reach the network only on a cache miss.
+
+    A cached model loads with no request to huggingface.co. The first run
+    (nothing cached) falls through to a normal online load, which downloads
+    the model and surfaces gated-repo or token errors as before.
+    """
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    try:
+        with _hub_offline(True):
+            pipeline = pipeline_cls.from_pretrained(model_id, token=token)
+        if pipeline is not None:
+            return pipeline
+    except LocalEntryNotFoundError:
+        pass
+    log.info("Diarization model %s not cached; downloading", model_id)
+    with _hub_offline(False):
+        return pipeline_cls.from_pretrained(model_id, token=token)
+
+
 def _load_pipeline(model_id: str, device: str):
     """Load pyannote diarization pipeline. Returns (pipeline, device_used)."""
     import os
@@ -91,14 +132,9 @@ def _load_pipeline(model_id: str, device: str):
     import torch
     from pyannote.audio import Pipeline
 
-    # Allow HF Hub network access for model download
-    old_offline = os.environ.pop("HF_HUB_OFFLINE", None)
-    try:
-        hf_token = os.environ.get("HF_TOKEN")
-        pipeline = Pipeline.from_pretrained(model_id, token=hf_token)
-    finally:
-        if old_offline is not None:
-            os.environ["HF_HUB_OFFLINE"] = old_offline
+    pipeline = _from_pretrained_cache_first(
+        Pipeline, model_id, os.environ.get("HF_TOKEN")
+    )
 
     if device == "mps":
         try:
