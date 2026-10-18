@@ -313,7 +313,7 @@ extension ScarecrowMacContentView {
                         .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
                         .accessibilityIdentifier("scarecrow.settings.microphonePermission-allow")
                 } else if model.microphonePermissionState == .denied {
-                    Button("Open System Settings") { openSystemSettings() }
+                    Button("Open Microphone Settings") { ScarecrowMacSystemSettings.openMicrophonePrivacy() }
                         .buttonStyle(ScarecrowMacActionButtonStyle())
                         .accessibilityIdentifier("scarecrow.settings.microphonePermission-settings")
                 }

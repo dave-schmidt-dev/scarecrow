@@ -8,8 +8,11 @@ import SwiftUI
 import ScarecrowShared
 
 extension ScarecrowLocalRecorderViewModel {
-    private static let connectionDegradedCopy =
-        "Recorder isn’t available. Select Retry to reconnect."
+    /// The degraded card's copy: the failure in one plain sentence when the
+    /// diagnostic names a known kind, never the diagnostic itself.
+    var connectionDegradedCopy: String {
+        "\(degradedFailureKind?.plainSentence ?? "Recorder isn’t available.") Select Retry to reconnect."
+    }
 
     func submitAnnotation(_ kind: ScarecrowMacAnnotationCategory) {
         let draft: String
@@ -310,6 +313,11 @@ extension ScarecrowLocalRecorderViewModel {
             requestedAutomaticAnnotationEpoch = nil
             requestedAutomaticInputEpoch = nil
         }
+        if case .degraded(let reason) = connection {
+            degradedFailureKind = ScarecrowBridgeDiagnostic.failureKind(inPresentation: reason)
+        } else {
+            degradedFailureKind = nil
+        }
         switch connection {
         case .disconnected:
             if recorderSessionInterrupted {
@@ -344,7 +352,7 @@ extension ScarecrowLocalRecorderViewModel {
             isRetrying = false
             errorMessage = recorderSessionInterrupted
                 ? "Recorder session interrupted — recover it from Recordings."
-                : Self.connectionDegradedCopy
+                : connectionDegradedCopy
             ScarecrowLog.shared.warning(ScarecrowLogCategory.bridge, reason)
         }
     }
@@ -423,6 +431,7 @@ extension ScarecrowLocalRecorderViewModel {
             // A review draft kept after a failed run belongs to that recording only.
             reviewDraft = nil
             finishedRecordingAddress = nil
+            failedRecordingAddress = nil
             reviewTimedOut = false
             reviewTimedOutSummary = nil
             sessionStart = Date()
@@ -448,7 +457,7 @@ extension ScarecrowLocalRecorderViewModel {
             // is independent state and remains visible until the bridge
             // reports recovery.
             if case .degraded = connectionState {
-                errorMessage = Self.connectionDegradedCopy
+                errorMessage = connectionDegradedCopy
                 return
             }
             errorMessage = nil

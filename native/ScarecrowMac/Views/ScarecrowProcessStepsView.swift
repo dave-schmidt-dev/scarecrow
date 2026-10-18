@@ -61,6 +61,7 @@ struct ScarecrowProcessStepRow: View {
                     .foregroundStyle(step.state == .failed ? Color.scarecrowError : Color.scarecrowTextSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, Self.indicatorSize + ScarecrowDesign.Spacing.s)
+                    .help(Self.errorClass(for: step) ?? "")
             }
         }
         .accessibilityElement(children: .ignore)
@@ -132,13 +133,12 @@ struct ScarecrowProcessStepRow: View {
             : String(format: "%d:%02d", minutes, rest)
     }
 
-    /// A failure names the exception class only: the row already names the step.
+    /// A failure reads in plain words; the exception class stays in the
+    /// tooltip and the spoken label for a support question.
     static func note(for step: ScarecrowProcessingStep) -> String? {
         switch step.state {
         case .failed:
-            guard let error = step.error, !error.isEmpty else { return "Failed" }
-            let suffix = " during \(step.step.rawValue)"
-            return "Failed: " + (error.hasSuffix(suffix) ? String(error.dropLast(suffix.count)) : error)
+            return "This step didn’t finish"
         case .waiting:
             return "Waiting for your decision"
         default:
@@ -159,8 +159,17 @@ struct ScarecrowProcessStepRow: View {
         }
         var parts = ["\(step.step.title), step \(step.index) of \(step.total), \(state)"]
         if isActive(step.state) || step.elapsed > 0 { parts.append(elapsedLabel(step.elapsed)) }
-        if let note = note(for: step), step.state != .failed || note != "Failed" { parts.append(note) }
+        if let note = note(for: step) { parts.append(note) }
+        if let error = errorClass(for: step) { parts.append(error) }
         return parts.joined(separator: ", ")
+    }
+
+    /// The failed step's exception class, without the step name the row
+    /// already shows, or nil when the step has no error.
+    static func errorClass(for step: ScarecrowProcessingStep) -> String? {
+        guard step.state == .failed, let error = step.error, !error.isEmpty else { return nil }
+        let suffix = " during \(step.step.rawValue)"
+        return error.hasSuffix(suffix) ? String(error.dropLast(suffix.count)) : error
     }
 }
 

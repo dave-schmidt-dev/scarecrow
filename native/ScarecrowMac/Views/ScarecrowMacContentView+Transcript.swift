@@ -236,7 +236,7 @@ extension ScarecrowMacContentView {
                 Text("No transcript yet")
                     .scarecrowFont(ScarecrowFont.section)
                     .foregroundStyle(Color.scarecrowTextSecondary)
-                Text("Press Start to capture this Mac.")
+                Text(model.startHint)
                     .scarecrowFont(ScarecrowFont.caption)
                     .foregroundStyle(Color.scarecrowTextMuted)
             }
@@ -244,7 +244,7 @@ extension ScarecrowMacContentView {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.vertical, ScarecrowDesign.Spacing.xxl)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("No transcript yet. Press Start to capture this Mac.")
+        .accessibilityLabel("No transcript yet. \(model.startHint)")
         .accessibilityIdentifier("scarecrow.mac.liveTranscript.emptyState")
     }
 

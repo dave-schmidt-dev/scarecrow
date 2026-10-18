@@ -54,10 +54,10 @@ from pathlib import Path
 from scarecrow.live_speaker_changes import active_ops, canonicalizer
 from scarecrow.live_speaker_labels import read_ops
 from scarecrow.live_speaker_split import split_parent, sub_entry_ids
+from scarecrow.log_format import parse_line, split_sampled
 
 STALL_WINDOW = timedelta(seconds=2)
 SECOND = timedelta(seconds=1)
-LOG_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) \S+ [A-Z]+ (.*)$")
 FIELD = re.compile(r"(\w+)=(\S+)")
 SLOW_CAPTURE = "Slow capture buffering before STT submit:"
 SLOW_STT = "Slow STT inference"
@@ -246,10 +246,11 @@ def read_log_lines(paths: Sequence[Path]) -> list[tuple[datetime, str]]:
     for path in paths:
         with open(path, encoding="utf-8", errors="replace") as handle:
             for line in handle:
-                match = LOG_LINE.match(line.rstrip("\n"))
-                if match is not None:
-                    stamp = datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S,%f")
-                    records.append((stamp, match[2]))
+                parsed = parse_line(line)
+                if parsed is not None:
+                    # Session stamps are local wall time; compare like with like.
+                    stamp = parsed.stamp.astimezone().replace(tzinfo=None)
+                    records.append((stamp, parsed.message))
     records.sort(key=lambda record: record[0])
     return records
 
@@ -276,6 +277,7 @@ def log_counts(records, session: Session) -> dict:
     high = session.end + SECOND if session.end else datetime.max
     teardown_high = high + TEARDOWN_GRACE if session.end else high
     slow, stt, drops = [], [], []
+    sampled = suppressed = 0
     gates: Counter[str] = Counter()
     lost = dict.fromkeys(DETECT_LOST_KEYS, 0)
     lost_lines = 0
@@ -288,6 +290,10 @@ def log_counts(records, session: Session) -> dict:
             for key, value in DETECT_LOST.findall(message):
                 lost[key] += int(value)
         elif message.startswith(SLOW_CAPTURE):
+            message, held = split_sampled(message)
+            if held is not None:
+                sampled += 1
+                suppressed += held
             slow.append((stamp, dict(FIELD.findall(message))))
         elif message.startswith(SLOW_STT):
             stt.append(stamp)
@@ -307,6 +313,7 @@ def log_counts(records, session: Session) -> dict:
     near = [(_near(stamp, stt), _near(stamp, drops)) for stamp, _ in slow]
     return {
         "slow_capture": len(slow),
+        "slow_capture_sampling": {"sampled_lines": sampled, "suppressed": suppressed},
         "slow_capture_by_source": dict(
             sorted(Counter(f.get("source", "unknown") for _, f in slow).items())
         ),
@@ -367,6 +374,15 @@ def render(counts: dict) -> str:
         f"slow_capture_warnings: total={counts['slow_capture']} "
         + _pairs(counts["slow_capture_by_source"]),
     ]
+    sampling = counts["slow_capture_sampling"]
+    if sampling["sampled_lines"]:
+        # A non-debug log keeps one Slow line per minute: timings cover only those.
+        lines.append(
+            "slow_capture_sampled: "
+            + _pairs(sampling)
+            + " (counts and timings cover logged lines only;"
+            " a debug log keeps every line)"
+        )
     for name, (n, median, peak) in counts["slow_capture_timings"].items():
         lines.append(f"slow_capture_{name}: n={n} median={median:.3f} max={peak:.3f}")
     lines += [

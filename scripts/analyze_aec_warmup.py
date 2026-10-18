@@ -73,27 +73,30 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from scarecrow.log_format import parse_stamp
+
 DEFAULT_LOG_GLOB = str(
     Path(__file__).resolve().parent.parent / ".logs" / "scarecrow.log*"
 )
 LEGACY_LOG_GLOB = str(Path.home() / ".cache" / "scarecrow" / "debug.log*")
 
 _START_RE = re.compile(
-    r"^(?P<stamp>\S+ \S+) .*watchdog tag=aec event=start "
+    r"^(?P<stamp>\d{4}-\d{2}-\d{2}[ T]\S+) .*watchdog tag=aec event=start "
     r"reason=(?P<reason>\S+) t=(?P<t>[\d.]+)"
 )
 #: ``from=None`` is the first-observation edge added 2026-08-14; ``from=False``
 #: is a genuine revival. Both are "this instance is now proven alive". A
 #: ``from=True to=False`` line is a DEATH and must never match here.
 _ALIVE_RE = re.compile(
-    r"^(?P<stamp>\S+ \S+) .*watchdog tag=aec event=alive_flip "
+    r"^(?P<stamp>\d{4}-\d{2}-\d{2}[ T]\S+) .*watchdog tag=aec event=alive_flip "
     r"from=(?P<from>False|None) to=True t=(?P<t>[\d.]+)"
 )
 #: Fallback anchor for logs written before the emitter fix. Speech-independent
 #: (see module docstring). No monotonic ``t=``, so it is paired on the log's own
 #: wall-clock stamp, which carries millisecond precision.
 _STT_AEC_RE = re.compile(
-    r"^(?P<stamp>\S+ \S+) .*STT mic source -> aec \(aec: alive=True callback=True"
+    r"^(?P<stamp>\d{4}-\d{2}-\d{2}[ T]\S+) "
+    r".*STT mic source -> aec \(aec: alive=True callback=True"
 )
 
 #: Shared aec_recovery.WARMUP_GRACE at the time of writing. Only used to
@@ -117,11 +120,8 @@ class Warmup:
 
 
 def _parse_stamp(raw: str) -> datetime | None:
-    """Parse a logging asctime (``2026-08-14 16:51:53,899``)."""
-    try:
-        return datetime.strptime(raw, "%Y-%m-%d %H:%M:%S,%f")
-    except ValueError:
-        return None
+    """Parse a legacy asctime (``2026-08-14 16:51:53,899``) or a current UTC stamp."""
+    return parse_stamp(raw)
 
 
 def parse_log(path: Path) -> list[Warmup]:

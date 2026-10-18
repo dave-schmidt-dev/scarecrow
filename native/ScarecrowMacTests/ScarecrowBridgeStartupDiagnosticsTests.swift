@@ -160,13 +160,17 @@ final class ScarecrowBridgeStartupDiagnosticsTests: XCTestCase {
         bridge.emitConnection(.degraded(diagnostic))
 
         XCTAssertEqual(model.status, "Recorder unavailable")
-        XCTAssertEqual(model.errorMessage, "Recorder isn’t available. Select Retry to reconnect.")
+        // The known kind becomes one plain sentence; the raw diagnostic never shows.
+        XCTAssertEqual(model.errorMessage, "The recorder took too long to start. Select Retry to reconnect.")
+        XCTAssertEqual(model.degradedFailureKind, .socketReadinessTimeout)
         XCTAssertFalse(model.errorMessage?.contains(diagnostic) ?? true)
+        XCTAssertFalse(model.errorMessage?.contains("/private") ?? true)
 
         model.retryConnection()
         bridge.emitConnection(.connecting)
         XCTAssertEqual(model.status, "Starting local recorder…")
         XCTAssertNil(model.errorMessage)
+        XCTAssertNil(model.degradedFailureKind)
         XCTAssertEqual(bridge.disconnectCount, 1)
     }
 

@@ -210,6 +210,35 @@ final class ScarecrowProcessStepsPanelTests: XCTestCase {
         XCTAssertNotNil(nextRun, "The next run shows the panel again")
     }
 
+    /// The runtime stays Processing after a failed run, so Open in Recordings
+    /// keys off the failed finish, not the state.
+    func testAFailedRunStillProcessingOffersOpenInRecordings() async throws {
+        enableAccessibility()
+        let mounted = try mount()
+        mounted.model.runtimeState = .processing
+        mounted.model.processingSteps = [
+            Self.step(.admission, .done, elapsed: 0.4),
+            Self.step(.generate, .failed, elapsed: 12.0, error: "RuntimeError during generate"),
+        ]
+        await drain(mounted.host)
+        let panel = await element(["scarecrow.processing.panel"], in: mounted.host)
+        XCTAssertNotNil(panel)
+        let early = await element(["scarecrow.processing.open-recording"], in: mounted.host, timeout: 0.5)
+        XCTAssertNil(early, "No action before the run reports its finish")
+
+        let frame = try JSONSerialization.data(withJSONObject: [
+            "type": "event", "event": "pipeline_finished", "state": "processing",
+            "payload": ["success": false, "discarded": false, "recording_address": "2026-10-18_meeting"],
+        ])
+        mounted.model.apply(event: try XCTUnwrap(ScarecrowBridgeFrameParser.parse(frame)))
+        await drain(mounted.host)
+        XCTAssertEqual(mounted.model.runtimeState, .processing)
+        let open = await element(["scarecrow.processing.open-recording"], in: mounted.host)
+        XCTAssertNotNil(open, "A failed finish offers Open in Recordings while still Processing")
+        let close = await element(["scarecrow.processing.panel.close"], in: mounted.host)
+        XCTAssertNotNil(close)
+    }
+
     // MARK: Harness
 
     private static func step(

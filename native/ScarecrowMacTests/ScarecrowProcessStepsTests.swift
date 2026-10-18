@@ -173,7 +173,7 @@ final class ScarecrowProcessStepsTests: XCTestCase {
 
         let labels = await stepLabels(host, expecting: 7)
         XCTAssertEqual(labels["scarecrow.processing.step.diarize"],
-                       "Find speakers, step 3 of 7, failed, 12 s, Failed: RuntimeError")
+                       "Find speakers, step 3 of 7, failed, 12 s, This step didn’t finish, RuntimeError")
         XCTAssertEqual(labels["scarecrow.processing.step.publish"], "Save recording, step 7 of 7, skipped, Stop requested")
         XCTAssertEqual(labels.keys.filter { $0.hasPrefix("scarecrow.processing.step.") }.count, 7)
         // The error line is drawn in the error colour, wider than the row's symbol.

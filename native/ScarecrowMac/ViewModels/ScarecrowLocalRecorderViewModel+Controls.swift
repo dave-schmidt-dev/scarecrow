@@ -25,14 +25,6 @@ extension ScarecrowLocalRecorderViewModel {
         stagedMeetingType = nil
     }
 
-    public var canStart: Bool {
-        !isRequestingMicrophonePermission
-            && !isCheckingLegacyRecording
-            && !isStarting
-            && captureRoutingStartNotice == nil
-            && connectionState == .connected
-            && [.idle, .stopped, .discarded].contains(runtimeState)
-    }
     public var canPause: Bool { runtimeState == .recording && !isPausing }
     public var canResume: Bool { runtimeState == .paused }
     public var canStop: Bool { runtimeState == .recording || runtimeState == .paused }
@@ -79,6 +71,11 @@ extension ScarecrowLocalRecorderViewModel {
 
     public func refreshMicrophonePermission() {
         microphonePermissionState = microphonePermission.recordingPermission
+        // Access granted in System Settings retires the banner and the error it explained.
+        if microphonePermissionState == .allowed {
+            showsMicrophoneDeniedNotice = false
+            if errorMessage == Self.microphoneDeniedCopy { errorMessage = nil }
+        }
     }
 
     public func requestMicrophonePermission() {
@@ -110,6 +107,7 @@ extension ScarecrowLocalRecorderViewModel {
     ) {
         isRequestingMicrophonePermission = true
         errorMessage = nil
+        showsMicrophoneDeniedNotice = false
         status = "Requesting microphone access…"
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -117,11 +115,12 @@ extension ScarecrowLocalRecorderViewModel {
             guard !Task.isCancelled else { return }
             isRequestingMicrophonePermission = false
             refreshMicrophonePermission()
+            showsMicrophoneDeniedNotice = !granted
             guard granted else {
                 isStarting = false
                 finishStartLifecycleLease()
                 status = "Microphone access required"
-                errorMessage = "Microphone access is required to record. Allow Scarecrow in System Settings, then try again."
+                errorMessage = Self.microphoneDeniedCopy
                 return
             }
             status = "Microphone access allowed"

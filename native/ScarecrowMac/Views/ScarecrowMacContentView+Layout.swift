@@ -27,9 +27,7 @@ extension ScarecrowMacContentView {
     }
 
     func openSystemSettings() {
-        guard let settingsURL = NSWorkspace.shared.urlForApplication(
-            withBundleIdentifier: "com.apple.systempreferences") else { return }
-        NSWorkspace.shared.open(settingsURL)
+        ScarecrowMacSystemSettings.openSettingsApp()
     }
 
     func settingsCardTitle(_ card: ScarecrowDesign.SettingsCard) -> some View {
@@ -103,7 +101,7 @@ extension ScarecrowMacContentView {
     var recorderConnectionStatus: some View {
         HStack(spacing: ScarecrowDesign.Spacing.s) {
             ProgressView().controlSize(.small)
-            Text(model.status)
+            Text(recorderProgressLine)
                 .scarecrowFont(.caption)
                 .foregroundStyle(Color.scarecrowTextSecondary)
         }

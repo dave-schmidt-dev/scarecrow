@@ -331,6 +331,8 @@ extension ScarecrowLocalRecorderViewModel {
             let address = event.recordingAddress?.trimmingCharacters(in: .whitespacesAndNewlines)
             finishedRecordingAddress = event.success == true && event.discarded != true
                 && address?.isEmpty == false ? address : nil
+            failedRecordingAddress = event.success != true && event.discarded != true
+                && address?.isEmpty == false ? address : nil
             pipelineFinishedRevision += 1
             retireProcessingControlRequest()
             if event.success == true {
