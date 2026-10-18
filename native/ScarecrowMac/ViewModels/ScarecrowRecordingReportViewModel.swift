@@ -49,8 +49,40 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
         let id = UUID().uuidString
         let reply = try await send(name, payload, id)
         guard reply.requestID == id, reply.command == name else { throw ScarecrowBridgeClientError.invalidFrame }
-        guard reply.ok else { throw ScarecrowBridgeClientError.commandFailed(reply.error ?? "Report request failed", code: reply.errorCode) }
+        guard reply.ok else { throw ScarecrowBridgeClientError.commandFailed(Self.failureMessage(reply.error), code: reply.errorCode) }
         return reply.payloadDictionary
+    }
+
+    /// Plain text for the bounded reason codes the runtime reports; raw codes are never shown.
+    static func failureMessage(_ code: String?) -> String {
+        switch code {
+        case "archive_context_capacity", "archive_context_overflow", "archive_input_capacity":
+            return "This recording is too long for a local report."
+        case "archive_timeout":
+            return "The local model took too long. Retry the same request."
+        case "archive_output_invalid_json", "archive_output_truncated", "archive_output_capacity",
+             "invalid_report_model_schema", "report_claim_capacity", "report_output_capacity":
+            return "The local model's reply could not be used. Retry to generate it again."
+        case "archive_model_load_failed", "archive_model_failed", "archive_model_changed",
+             "qualified_existing_local_owner_required":
+            return "The local summary model is unavailable. Check Models, then retry."
+        case "archive_resident_release_unproven", "archive_resource_busy", "archive_service_closed",
+             "archive_intent_capacity", "report_service_closed":
+            return "Recording resources are busy. Retry after processing finishes."
+        case "archive_source_changed", "archive_requested_source_changed", "archive_source_unavailable",
+             "archive_publication_guard", "archive_template_changed", "archive_permit_changed",
+             "archive_address_changed", "archive_address_fenced", "report_source_changed":
+            return "The recording changed while the report was prepared. Retry to use the current version."
+        default:
+            return "Report could not be generated. Retry when recording resources are available."
+        }
+    }
+
+    var canGenerate: Bool { !isPending && (!templates.isEmpty || errorMessage != nil) }
+
+    /// Reload templates when they never arrived; otherwise generate or retry the report.
+    func primaryAction(row: ScarecrowMacRecordingRow, document: ScarecrowRecordingDocument) async {
+        if templates.isEmpty { await loadTemplates() } else { generate(row: row, document: document) }
     }
 
     func loadTemplates() async {
@@ -67,7 +99,7 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
                       !label.isEmpty, label.utf8.count <= 80 else { throw ScarecrowBridgeClientError.invalidFrame }
                 return .init(id: id, label: label)
             }
-            templates = values
+            templates = values; errorMessage = nil
         } catch { errorMessage = error.localizedDescription }
     }
 
@@ -117,8 +149,9 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
                         case "deferred": status = "Recording has priority. Retry after processing finishes."; return
                         case "cancelled": intentID = nil; status = "Report cancelled."; return
                         case "failed":
-                            if let code = reply["error"] as? String, code != "archive_timeout" { intentID = nil }
-                            throw ScarecrowBridgeClientError.commandFailed("Report could not be generated. Retry when recording resources are available.")
+                            let code = reply["error"] as? String
+                            if let code, code != "archive_timeout" { intentID = nil }
+                            throw ScarecrowBridgeClientError.commandFailed(Self.failureMessage(code), code: code)
                         case "admitted", "running": status = "Generating report…"
                         default: throw ScarecrowBridgeClientError.invalidFrame
                         }

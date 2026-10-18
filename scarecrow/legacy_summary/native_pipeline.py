@@ -20,6 +20,7 @@ from scarecrow.pipeline import (
     PostSessionResult,
     run_post_session_pipeline,
 )
+from scarecrow.processing_steps import DIARIZE_FAILED, warn_failure
 
 from .pipeline import _read_events, compress_legacy_audio, contained_parent
 
@@ -164,6 +165,8 @@ def run_native_post_session_pipeline(
                         f"protected as {protected.name}"
                     )
 
+    diarize_failures: list[str] = []
+
     def diarize() -> tuple[bool, list[dict], float]:
         from scarecrow.diarizer import diarize_session
         from scarecrow.session import PHASE_DIARIZE
@@ -181,12 +184,13 @@ def run_native_post_session_pipeline(
                     events,
                     sys_audio_enabled=sys_audio_enabled,
                     progress_callback=progress_callback,
+                    strict=True,  # a failure must not checkpoint as done
                 )
                 return ran, events, time.monotonic() - started
         except Exception as exc:
-            progress_callback(
-                f"Diarization failed; continuing without speaker labels: {exc}"
-            )
+            # Not checkpointed: a resumed or reprocessed run retries it.
+            diarize_failures.append("diarize")
+            warn_failure(progress_callback, f"{DIARIZE_FAILED}: {exc}")
         return False, events, time.monotonic() - started
 
     def speaker_review(events: list[dict]) -> None:
@@ -290,7 +294,8 @@ def run_native_post_session_pipeline(
         result = diarize()
         check_processing_control()
         cached_events = result[1]
-        mark_completed("diarize")
+        if not diarize_failures:
+            mark_completed("diarize")
         return result
 
     def resumable_speaker_review(events: list[dict]) -> None:

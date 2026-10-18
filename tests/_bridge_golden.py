@@ -41,7 +41,7 @@ from scarecrow.native_bridge import NativeBridgeServer, encode_frame
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.native_runtime.primitives import NullCaptureOwner
 from scarecrow.runtime_protocol import RuntimeState
-from tests._native_bridge_support import recv_frame, recv_until
+from tests._native_bridge_support import bridge_socket_path, recv_frame, recv_until
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_DIR = ROOT / "tests" / "fixtures" / "bridge"
@@ -217,7 +217,7 @@ def golden_connection(
     """
     root.mkdir(parents=True, exist_ok=True)
     runtime, session = _runtime(scenario, root)
-    path = Path("/tmp") / f"scarecrow-golden-{os.getpid()}-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-golden-{os.getpid()}-{time.time_ns()}.sock")
     server = NativeBridgeServer(
         path, runtime=runtime, handshake_timeout=2.0, idle_timeout=10.0
     )

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
+import dataclasses
 import time
 import uuid
-from collections.abc import Mapping
 from pathlib import Path
 
 from scarecrow.annotations import active_annotations, project_annotations
@@ -188,13 +187,23 @@ class StatusMixin:
             }
             batch = self._batch
         telemetry["elapsed"] = self.elapsed
-        ledger = getattr(batch, "loss", None)
-        as_dict = getattr(ledger, "as_dict", None)
-        if callable(as_dict):
-            with contextlib.suppress(Exception):
-                counters = as_dict()
-                if isinstance(counters, Mapping):
-                    telemetry.update(counters)
+        if batch is None:
+            return telemetry
+        try:
+            # The snapshot walks live futures owned by the batch worker; a
+            # failure here costs only the loss keys, never the whole status.
+            loss = batch.snapshot.loss
+            counters = (
+                dataclasses.asdict(loss) if dataclasses.is_dataclass(loss) else {}
+            )
+        except Exception:
+            log.debug("batch loss ledger unavailable", exc_info=True)
+            return telemetry
+        telemetry.update(
+            (key, value)
+            for key, value in counters.items()
+            if isinstance(value, int | float) and not isinstance(value, bool)
+        )
         return telemetry
 
     def annotation_snapshot(self) -> object:

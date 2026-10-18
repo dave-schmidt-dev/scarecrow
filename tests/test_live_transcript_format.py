@@ -507,7 +507,7 @@ def test_initial_format_callback_failure_does_not_prevent_summary_start(
         gguf_path="synthetic.gguf",
         format_emit=lambda _: (_ for _ in ()).throw(RuntimeError("synthetic callback")),
     )
-    scheduler._run = called.set
+    scheduler._run = lambda _stop=None: called.set()
     scheduler.begin(tmp_path)
     try:
         assert called.wait(2)

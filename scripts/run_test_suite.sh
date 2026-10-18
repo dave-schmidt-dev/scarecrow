@@ -166,6 +166,7 @@ TEST_FILES=(
   tests/test_speaker_library_legacy_writer.py
   tests/test_speaker_identity_migration.py
   tests/test_capture_controls.py
+  tests/test_capture_poll_resilience.py
   tests/test_capture_routing_availability.py
   tests/test_capture_all_baseline_restore.py
   tests/test_capture_test_readiness.py
@@ -253,6 +254,7 @@ TEST_FILES=(
   tests/test_native_bridge_meter_backlog_postprocessing.py
   tests/test_native_bridge_processing_backlog.py
   tests/test_native_bridge_relaunch_handshake.py
+  tests/test_native_bridge_transport_guards.py
   tests/test_native_bridge_hygiene_and_logging.py
   tests/test_native_bridge_live_speaker_op.py
   tests/test_mac_tui_parity_contract.py
@@ -326,6 +328,7 @@ TEST_FILES=(
   tests/test_followup_time.py
   tests/test_entity_reconcile.py
   tests/test_processing_steps.py
+  tests/test_diarization_failure_retry.py
   tests/test_sys_audio.py
   tests/test_system_audio_terminal_integrity.py
   tests/test_system_routing_boundary.py
@@ -343,6 +346,7 @@ TEST_FILES=(
   tests/test_batch_policy.py
   tests/test_batch_jobs.py
   tests/test_batch_terminal_integrity.py
+  tests/test_stt_gap_sidecar.py
   tests/test_devices.py
   tests/test_capture.py
   tests/test_audio_plane.py
@@ -474,6 +478,7 @@ TEST_FILES=(
   tests/test_native_summary_versions.py
   tests/test_archive_component_jobs.py
   tests/test_archive_model_cancellation.py
+  tests/test_archive_job_path.py
   tests/test_summary_templates.py
   tests/test_summary_context_plan.py
   tests/test_summary_live_draft.py
@@ -494,6 +499,7 @@ TEST_FILES=(
   tests/test_live_speaker_roster_placeholders.py
   tests/test_live_speaker_split.py
   tests/test_live_speaker_detection.py
+  tests/test_live_speaker_resilience.py
   tests/test_live_speaker_changes.py
   tests/test_live_speaker_provisional.py
   tests/test_live_speaker_authority.py
@@ -501,6 +507,7 @@ TEST_FILES=(
   tests/test_live_summary.py
   tests/test_live_summary_append.py
   tests/test_live_summary_activity.py
+  tests/test_live_summary_stop_lock.py
   tests/test_live_summary_child.py
   tests/test_live_summary_grammar.py
   tests/test_host_tested_versions.py

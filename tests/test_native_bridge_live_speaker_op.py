@@ -27,7 +27,7 @@ from scarecrow.native_bridge import (
 )
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.runtime_protocol import RuntimeState
-from tests._native_bridge_support import recv_frame, recv_until
+from tests._native_bridge_support import bridge_socket_path, recv_frame, recv_until
 
 
 class _LiveCapture:
@@ -91,7 +91,7 @@ def test_label_frame_over_bridge_appends_journal_op_and_replies(tmp_path: Path) 
     )
     runtime._state = RuntimeState.RECORDING
     # AF_UNIX paths are length-limited; pytest's tmp_path is too long on macOS.
-    path = Path("/tmp") / f"scarecrow-test-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-test-{time.time_ns()}.sock")
     server = NativeBridgeServer(
         path, runtime=runtime, handshake_timeout=1.0, idle_timeout=2.0
     )
@@ -158,7 +158,7 @@ def _bridge_client(tmp_path: Path):
         capture=_LiveCapture(str(session_dir)), recordings_root=tmp_path
     )
     runtime._state = RuntimeState.RECORDING
-    path = Path("/tmp") / f"scarecrow-test-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-test-{time.time_ns()}.sock")
     server = NativeBridgeServer(
         path, runtime=runtime, handshake_timeout=1.0, idle_timeout=2.0
     )

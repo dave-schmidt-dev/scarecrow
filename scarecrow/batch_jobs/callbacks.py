@@ -55,8 +55,22 @@ class _CallbacksMixin:
         return self._window_policy.swap(source, elapsed)
 
     def _record_loss(self, bucket: str, samples: int = 0) -> None:
-        """Record daemon-reported loss without exposing the mutable ledger."""
-        self._loss.record(bucket, samples, sample_rate=self._sample_rate())
+        """Record daemon-reported loss without exposing the mutable ledger.
+
+        On the batch worker the job's window locates the loss on the session
+        clock; from any other thread only the count is kept.
+        """
+        rate = self._sample_rate()
+        self._loss.record(bucket, samples, sample_rate=rate)
+        window = getattr(self._result_token, "window", None)
+        if window is not None:
+            self._dropped.record(window[0], window[1], samples, rate, bucket)
+
+    def _record_drop(self, bucket: str, source: str, audio, elapsed) -> None:
+        """Count a window the coordinator refused and remember where it was."""
+        rate = self._sample_rate()
+        self._loss.record(bucket, len(audio), sample_rate=rate)
+        self._dropped.record(source, elapsed, len(audio), rate, bucket)
 
     def _on_result(self, text: str, elapsed: int, *, source: str = "mic") -> None:
         """Dispatch a source-tagged transcriber callback."""

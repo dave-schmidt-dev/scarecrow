@@ -13,6 +13,8 @@ from scarecrow.report_templates.schema import load_templates
 from scarecrow.runtime_protocol import RuntimeErrorCode, RuntimeResponse
 from scarecrow.summarizer.requests import safe_id
 
+from .archive_requests import record_failure
+
 REPORT_COMMANDS = frozenset(
     {
         "recording_report_templates",
@@ -202,6 +204,6 @@ def dispatch_report_command(runtime, command):
             False,
             runtime.state,
             error_code=code,
-            error="report_request_rejected",
+            error=record_failure(exc, "report_request_rejected", "command", "report"),
             command=command.name.value,
         )

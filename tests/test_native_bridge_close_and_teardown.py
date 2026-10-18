@@ -250,9 +250,10 @@ def test_start_does_not_publish_socket_after_concurrent_close(
     release_bind = threading.Event()
     original_chmod = native_bridge_module.os.chmod
 
-    def pause_after_bind(path, mode) -> None:
-        original_chmod(path, mode)
-        if Path(path) == short_socket_path:
+    def pause_after_bind(path, mode, **kwargs) -> None:
+        original_chmod(path, mode, **kwargs)
+        # The bound socket is chmodded by name relative to its directory fd.
+        if Path(path).name == short_socket_path.name:
             bound.set()
             assert release_bind.wait(1.0)
 

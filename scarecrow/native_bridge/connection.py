@@ -28,6 +28,7 @@ from .recording_document_transport import (
     negotiate_document_version,
     request_feature_error,
 )
+from .transport_guards import peer_rejection, require_bounded_depth
 from .writer import _SocketWriter
 
 _UNBOUND_WRITER = object()
@@ -66,6 +67,8 @@ class ConnectionMixin:
                     log.exception("bridge accept failed")
                     continue
                 if conn is None:
+                    continue
+                if not self._admit_peer(conn):
                     continue
                 with self._client_lock:
                     if self._connection is not None:
@@ -192,13 +195,32 @@ class ConnectionMixin:
             with contextlib.suppress(OSError):
                 conn.close()
 
+    def _admit_peer(self, conn: socket.socket) -> bool:
+        """Close a peer that is not this user or, when named, the owning app."""
+        try:
+            reason = peer_rejection(
+                self._peer_credentials(conn), expected_pid=self.peer_pid
+            )
+        except OSError:
+            reason = "peer_credentials_unavailable"
+        if reason is None:
+            return True
+        log.warning("bridge rejected connection reason=%s", reason)
+        with contextlib.suppress(OSError):
+            conn.close()
+        return False
+
     def _read(self, reader) -> dict[str, object] | None:
         line = reader.readline(self.max_frame_bytes + 1)
         if not line:
             return None
         if not line.endswith(b"\n"):
             raise BridgeProtocolError("unterminated frame")
-        return decode_frame(line, max_bytes=self.max_frame_bytes)
+        require_bounded_depth(line)
+        try:
+            return decode_frame(line, max_bytes=self.max_frame_bytes)
+        except RecursionError as exc:
+            raise BridgeProtocolError("frame nesting is too deep") from exc
 
     def _handle_frame(
         self, frame: Mapping[str, object], *, voice_clip_owner=None

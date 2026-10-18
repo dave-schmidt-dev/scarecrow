@@ -22,7 +22,12 @@ from scarecrow.native_bridge import (
 from scarecrow.native_runtime import (
     RuntimeCoordinator,
 )
-from tests._native_bridge_support import _BridgeCapture, recv_frame, recv_until
+from tests._native_bridge_support import (
+    _BridgeCapture,
+    bridge_socket_path,
+    recv_frame,
+    recv_until,
+)
 
 
 def test_framing_is_versioned_and_bounded() -> None:
@@ -36,7 +41,7 @@ def test_framing_is_versioned_and_bounded() -> None:
 
 
 def test_socket_bridge_handles_lifecycle_meters_transcripts_and_decision() -> None:
-    path = Path("/tmp") / f"scarecrow-test-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-test-{time.time_ns()}.sock")
     server = NativeBridgeServer(
         path,
         runtime=RuntimeCoordinator(capture=_BridgeCapture()),
@@ -124,7 +129,7 @@ def test_same_session_stop_replay_preserves_each_wire_request_id() -> None:
             self.stop_calls += 1
             return "closed"
 
-    path = Path("/tmp") / f"scarecrow-stop-replay-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-stop-replay-{time.time_ns()}.sock")
     capture = CountingStopCapture()
     server = NativeBridgeServer(
         path,
@@ -200,7 +205,7 @@ def test_socket_bridge_returns_busy_for_back_to_back_lifecycle_commands() -> Non
             self.release.wait(1.0)
             return "test-session"
 
-    path = Path("/tmp") / f"scarecrow-busy-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-busy-{time.time_ns()}.sock")
     capture = BlockingCapture()
     server = NativeBridgeServer(
         path,

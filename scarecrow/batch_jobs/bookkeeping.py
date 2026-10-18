@@ -66,6 +66,7 @@ class _BookkeepingMixin:
             low_floor_pending_count=len(self._low_floor_pending_audio),
             low_floor_pending_elapsed=self._low_floor_pending_elapsed,
             loss=loss_snapshot,
+            dropped=self._dropped.snapshot(),
         )
 
     def _pending(self) -> list[Future[str | None]]:

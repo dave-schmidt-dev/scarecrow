@@ -718,8 +718,9 @@ def test_publication_and_normal_mac_modes_exclude_root_ui_journeys(
     assert 'if args.mode == "mac-ui":' in source
     assert 'if args.mode in {"mac-ui", "mac", "all"}:' not in source
     publication = (ROOT / "scripts/run_native_publication_gate.sh").read_text()
-    assert '"$ROOT/scripts/native_mvp_gate.py" mac' in publication
-    assert '"$ROOT/scripts/native_mvp_gate.py" mac-ui' not in publication
+    assert "lanes+=(mac)" in publication
+    assert '--inside-ui-lock "$lane"' in publication
+    assert "mac-ui" not in publication
 
 
 def test_mac_ui_does_not_require_enabled_developer_mode(tmp_path, monkeypatch) -> None:

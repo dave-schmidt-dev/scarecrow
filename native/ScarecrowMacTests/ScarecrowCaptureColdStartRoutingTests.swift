@@ -279,7 +279,7 @@ final class ScarecrowCaptureColdStartRoutingTests: XCTestCase {
             let injectedChild = child
             let dependencies = ScarecrowBridgeLifecycleDependencies(
                 isExecutable: { _ in true }, endpointExists: { _ in true },
-                launch: { _, _, _ in injectedChild }, connect: { _ in injectedTransport },
+                launch: { _, _, _, _ in injectedChild }, connect: { _ in injectedTransport },
                 sleep: { _ in await Task.yield() })
             client = ScarecrowBridgeClient(socketPath: "/synthetic-cold-unused.sock", bridgeCommand: ["synthetic"],
                 environment: [:], maximumRestarts: 0, heartbeatInterval: 3600, responseTimeout: responseTimeout,

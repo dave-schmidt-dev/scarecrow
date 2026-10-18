@@ -2,11 +2,33 @@
 
 from __future__ import annotations
 
+import atexit
+import functools
+import shutil
 import socket
+import tempfile
+from pathlib import Path
 
 from scarecrow.native_bridge import (
     decode_frame,
 )
+
+
+@functools.cache
+def _private_socket_dir() -> Path:
+    """One private directory per test process, short enough for AF_UNIX paths.
+
+    The bridge refuses a socket directory it does not own, so tests cannot
+    bind directly in the shared ``/tmp``.
+    """
+    directory = Path(tempfile.mkdtemp(prefix="scb-", dir="/tmp"))
+    atexit.register(shutil.rmtree, directory, ignore_errors=True)
+    return directory
+
+
+def bridge_socket_path(name: str) -> Path:
+    """Return a socket path inside this process's private test directory."""
+    return _private_socket_dir() / name
 
 
 class _BridgeCapture:

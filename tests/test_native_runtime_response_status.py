@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 
 from scarecrow.native_runtime import (
     EventName,
@@ -12,12 +13,48 @@ from scarecrow.native_runtime import (
 )
 from tests._native_runtime_support import (
     FakeCapture,
+    _batch_snapshot,
     _HeadlessBatch,
     _HeadlessResource,
     _HeadlessSession,
     _HeadlessTranscriber,
     command,
 )
+
+
+class _LossyBatch(_HeadlessBatch):
+    """A batch whose real ``BatchSnapshot`` carries a nonzero loss ledger."""
+
+    @property
+    def snapshot(self):
+        snapshot = _batch_snapshot()
+        return replace(
+            snapshot,
+            loss=replace(snapshot.loss, timeout_drops=2, dropped_audio_seconds=3.5),
+        )
+
+
+class _LedgerlessBatch(_HeadlessBatch):
+    """A batch that keeps no loss ledger at all."""
+
+    @property
+    def snapshot(self):
+        raise AttributeError("no snapshot")
+
+
+def _telemetry_with(tmp_path, batch) -> dict:
+    tmp_path.mkdir()
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: _HeadlessSession(tmp_path),
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: batch,
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    assert runtime.dispatch(command("start", surface="native")).ok
+    return runtime.dispatch(command("status")).payload["telemetry"]
 
 
 def test_response_names_the_command_it_answers() -> None:
@@ -112,26 +149,21 @@ def test_state_events_carry_a_canonical_session_start_wall_clock(tmp_path) -> No
 def test_status_reports_real_capture_telemetry_or_omits_it(tmp_path) -> None:
     """Status carries measured buffer/processing counters, never invented ones.
 
-    A capture owner that cannot measure them omits the key entirely, which is
-    what lets a client say "unavailable" instead of rendering a zero it has no
-    reason to believe.
+    The batch's real loss ledger (``snapshot.loss``) reaches status; an owner
+    whose batch keeps no ledger omits the keys entirely, which is what lets a
+    client say "unavailable" instead of rendering a zero it has no reason to
+    believe.
     """
-    session = _HeadlessSession(tmp_path)
-    owner = ScarecrowHeadlessCaptureOwner(
-        transcriber=_HeadlessTranscriber(),
-        session_factory=lambda **_kwargs: session,
-        recorder_factory=lambda **_kwargs: _HeadlessResource(),
-        aec_factory=lambda **_kwargs: _HeadlessResource(),
-        batch_factory=lambda **_kwargs: _HeadlessBatch(),
-        sys_audio=False,
-    )
-    runtime = RuntimeCoordinator(capture=owner)
-    assert runtime.dispatch(command("start", surface="native")).ok
-
-    telemetry = runtime.dispatch(command("status")).payload["telemetry"]
+    telemetry = _telemetry_with(tmp_path / "lossy", _LossyBatch())
     assert telemetry["segment"] == 1
     assert telemetry["elapsed"] >= 0
-    # The fake batch keeps no ledger, so no loss counters are claimed.
+    assert telemetry["timeout_drops"] == 2
+    assert telemetry["dropped_audio_seconds"] == 3.5
+    assert telemetry["busy_skips"] == 0
+
+    # A batch without a ledger claims no loss counters, but keeps the rest.
+    telemetry = _telemetry_with(tmp_path / "ledgerless", _LedgerlessBatch())
+    assert telemetry["segment"] == 1
     assert "dropped_audio_seconds" not in telemetry
 
     # An owner with no telemetry at all reports none, rather than zeroes.

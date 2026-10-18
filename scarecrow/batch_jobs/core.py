@@ -23,6 +23,7 @@ from scarecrow.batch_policy import (
 
 from .bookkeeping import _BookkeepingMixin
 from .callbacks import _CallbacksMixin
+from .dropped_intervals import DroppedIntervalLog
 from .models import (
     BatchCoordinatorBindings,
     BatchLossLedger,
@@ -102,6 +103,7 @@ class _BatchCoordinatorCore(
         self._generation_value: int = 0
         self._result_token = threading.local()
         self._loss = BatchLossLedger()
+        self._dropped = DroppedIntervalLog()
         self._breaker_policy = BatchCircuitBreakerPolicy(
             cooldown_start=self._BREAKER_COOLDOWN_START,
             cooldown_max=self._BREAKER_COOLDOWN_MAX,
@@ -260,9 +262,7 @@ class _BatchCoordinatorCore(
         if transcriber.consecutive_failures >= self._MAX_CONSECUTIVE_FAILURES:
             admitted = self._admit_breaker_probe()
             if not admitted:
-                self._loss.record(
-                    "breaker_skips", len(audio), sample_rate=self._sample_rate()
-                )
+                self._record_drop("breaker_skips", source, audio, elapsed)
                 return False
             is_probe = True
 
@@ -276,9 +276,7 @@ class _BatchCoordinatorCore(
         if not isinstance(until, int | float) or isinstance(until, bool):
             until = 0.0
         if until and self._monotonic() < until:
-            self._loss.record(
-                "unavailable_drops", len(audio), sample_rate=self._sample_rate()
-            )
+            self._record_drop("unavailable_drops", source, audio, elapsed)
             return False
 
         # Per-source busy check — mic and sys can run concurrently. Pause
@@ -293,9 +291,7 @@ class _BatchCoordinatorCore(
                 source,
             )
             # Was log-only: a dropped batch with no counter and no surface.
-            self._loss.record(
-                "inflight_skips", len(audio), sample_rate=self._sample_rate()
-            )
+            self._record_drop("inflight_skips", source, audio, elapsed)
             if self._bindings.on_busy is not None:
                 self._bindings.on_busy(source)
             return False
@@ -411,6 +407,7 @@ class _BatchCoordinatorCore(
         self._result_token.spans = spans
         self._result_token.job_token = job_token
         self._result_token.pcm = detection_pcm(audio, self._sample_rate())
+        self._result_token.window = (source, elapsed)
         try:
             queue_wait = max(0.0, self._monotonic() - queued_at)
             if queue_wait >= _SLOW_STT_QUEUE:
@@ -427,6 +424,7 @@ class _BatchCoordinatorCore(
             self._result_token.spans = None
             self._result_token.job_token = None
             self._result_token.pcm = None
+            self._result_token.window = None
             if is_probe:
                 self._settle_breaker_probe()
 

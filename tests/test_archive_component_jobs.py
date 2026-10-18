@@ -44,6 +44,11 @@ class Child:
         self.closed = False
         self.entered = threading.Event()
         self.cleanup_entered = threading.Event()
+        self.requests = []
+
+    def generate_request(self, request, **kwargs):
+        self.requests.append(request)
+        return self.generate(request.system, request.prompt, **kwargs)
 
     def generate(self, *args, **kwargs):
         self.entered.set()

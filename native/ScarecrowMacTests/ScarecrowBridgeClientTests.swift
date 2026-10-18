@@ -1045,7 +1045,7 @@ final class BridgeLifecycleRig {
             dependencies: .init(
                 isExecutable: { _ in self.executable },
                 endpointExists: { _ in self.endpointExists || delayedBindReady() },
-                launch: { _, _, _ in
+                launch: { _, _, _, _ in
                     self.launchCount += 1
                     let child = self.children[self.nextChild]
                     self.nextChild += 1
