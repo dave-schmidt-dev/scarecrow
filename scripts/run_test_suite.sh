@@ -383,6 +383,7 @@ TEST_FILES=(
   tests/test_diarizer_channel_cleanup.py
   tests/test_diarizer_embeddings.py
   tests/test_diarizer_load_pipeline.py
+  tests/test_diarizer_waveform_input.py
   tests/test_speaker_bootstrap_rename_failure.py
   tests/test_replay_test_segment.py
   tests/test_report.py

@@ -30,6 +30,22 @@ def _prepare_mono_audio(audio_path: Path, tmp_dir: Path) -> Path:
     return tmp_path
 
 
+def _load_waveform(audio_path: Path) -> dict:
+    """Decode audio into pyannote's in-memory ``{"waveform", "sample_rate"}`` form.
+
+    pyannote 4 decodes file paths with torchcodec, which loads only against a
+    matching system FFmpeg; a Homebrew FFmpeg upgrade made every path-based
+    call fail with ``NameError: AudioDecoder``. A preloaded waveform skips
+    torchcodec entirely, so diarization input depends only on soundfile.
+    """
+    import soundfile as sf
+    import torch
+
+    data, sample_rate = sf.read(str(audio_path), dtype="float32", always_2d=True)
+    waveform = torch.from_numpy(np.ascontiguousarray(data.T))
+    return {"waveform": waveform, "sample_rate": int(sample_rate)}
+
+
 def _probe_embedder_device(pipeline: object) -> None:
     """Log the diarization embedder's actual compute device (diagnostic only).
 
@@ -119,7 +135,7 @@ def _run_diarization(
     if num_speakers is not None:
         kwargs["num_speakers"] = num_speakers
 
-    output = pipeline(str(audio_path), **kwargs)
+    output = pipeline(_load_waveform(audio_path), **kwargs)
 
     # pyannote 4.x: DiarizeOutput has speaker_diarization + speaker_embeddings
     annotation = getattr(output, "speaker_diarization", output)
