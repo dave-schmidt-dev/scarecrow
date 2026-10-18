@@ -23,7 +23,7 @@ from scarecrow.native_runtime import (
     RuntimeState,
 )
 from scarecrow.session import Session
-from tests._native_bridge_support import recv_frame, recv_until
+from tests._native_bridge_support import bridge_socket_path, recv_frame, recv_until
 
 
 @pytest.mark.parametrize("stale_session", [False, True])
@@ -54,7 +54,7 @@ def test_protected_recovery_without_new_session_keeps_bridge_available(
         # runtime reaches STOPPED. A failed recovery must not mistake it for
         # the explicitly selected session.
         runtime._state = RuntimeState.STOPPED
-    path = Path("/tmp") / f"scarecrow-protected-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-protected-{time.time_ns()}.sock")
     server = NativeBridgeServer(path, runtime=runtime, idle_timeout=2.0)
     prior_state = runtime.state.value
     prior_session = capture.session
@@ -190,7 +190,7 @@ def test_production_bridge_decision_only_relaunch_stays_protected_and_warns(
     }
     monkeypatch.setattr(config_module.config, "DEFAULT_RECORDINGS_DIR", recordings)
 
-    path = Path("/tmp") / f"scarecrow-decision-only-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-decision-only-{time.time_ns()}.sock")
     server = NativeBridgeServer(path, idle_timeout=2.0)
     pipeline_calls = []
 
@@ -318,7 +318,7 @@ def test_production_bridge_decision_only_relaunch_stays_protected_and_warns(
 
 
 def test_heartbeat_keeps_an_idle_connection_alive_without_weakening_timeout() -> None:
-    path = Path("/tmp") / f"scarecrow-test-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-test-{time.time_ns()}.sock")
     server = NativeBridgeServer(path, handshake_timeout=1.0, idle_timeout=0.15)
     server.start()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -366,7 +366,7 @@ def test_heartbeat_keeps_an_idle_connection_alive_without_weakening_timeout() ->
 
 
 def test_bridge_rejects_incompatible_hello() -> None:
-    path = Path("/tmp") / f"scarecrow-test-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-test-{time.time_ns()}.sock")
     server = NativeBridgeServer(path, handshake_timeout=1.0)
     server.start()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -391,7 +391,7 @@ def test_bridge_rejects_incompatible_hello() -> None:
 
 
 def test_bridge_rejects_stale_owner_token_before_acknowledgement() -> None:
-    path = Path("/tmp") / f"scarecrow-owner-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-owner-{time.time_ns()}.sock")
     server = NativeBridgeServer(path, owner_token="current-owner")
     server.start()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -419,7 +419,7 @@ def test_bridge_rejects_stale_owner_token_before_acknowledgement() -> None:
 
 
 def test_bridge_reaps_when_its_owner_process_is_gone() -> None:
-    path = Path("/tmp") / f"scarecrow-owner-reap-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-owner-reap-{time.time_ns()}.sock")
     server = NativeBridgeServer(
         path,
         owner_pids=[4242],

@@ -318,7 +318,6 @@ def test_client_reconnect_triggers_live_resync():
     import socket
     import threading
     import time
-    from pathlib import Path
 
     from scarecrow.native_bridge import (
         BRIDGE_PROTOCOL,
@@ -326,9 +325,9 @@ def test_client_reconnect_triggers_live_resync():
         NativeBridgeServer,
         encode_frame,
     )
-    from tests._native_bridge_support import recv_frame, recv_until
+    from tests._native_bridge_support import bridge_socket_path, recv_frame, recv_until
 
-    path = Path("/tmp") / f"scarecrow-live-resync-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-live-resync-{time.time_ns()}.sock")
     server = NativeBridgeServer(path, handshake_timeout=1.0, idle_timeout=2.0)
     server.runtime.live_publisher.attach(LiveRecording("r1"), "addr1")
     server.start()

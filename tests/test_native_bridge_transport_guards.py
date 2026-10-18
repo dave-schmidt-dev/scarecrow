@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
+import io
 import os
 import shutil
 import socket
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -69,47 +72,82 @@ def _handshake(path: Path, **hello: object) -> dict:
         client.close()
 
 
+def _instrument(server: NativeBridgeServer) -> list[str]:
+    """Record every entry into connection service and frame reading."""
+    entered: list[str] = []
+    serve, read = server.serve_connection, server._read
+
+    def serving(conn):
+        entered.append("serve_connection")
+        return serve(conn)
+
+    def reading(reader):
+        entered.append("read")
+        return read(reader)
+
+    server.serve_connection = serving
+    server._read = reading
+    return entered
+
+
 def _stop(server: NativeBridgeServer, thread: threading.Thread) -> None:
     server.close()
     thread.join(timeout=2.0)
 
 
-# D2: the ownership token never reaches argv.
+# D2: the ownership token travels only through an inherited stdin pipe.
 
 
-def test_worker_command_has_no_owner_token_flag() -> None:
-    command = supervisor._worker_command(Path("/tmp/x.sock"), owner_pids=[42])
-    assert "--owner-token" not in command
+def _procargs(pid: int) -> bytes:
+    """Return a process's argv and initial environment as same-user tools see them."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(256 * 1024)
+    buffer = ctypes.create_string_buffer(size.value)
+    assert libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) == 0
+    return buffer.raw[: size.value]
+
+
+def _stdin(monkeypatch, payload: bytes) -> None:
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(payload)))
+
+
+def _quiet_startup(monkeypatch) -> None:
+    monkeypatch.setattr(supervisor, "_configure_bridge_logging", lambda **_: None)
+    monkeypatch.setattr(supervisor, "_emit_startup_phase", lambda _phase: None)
+
+
+def test_worker_command_names_stdin_channel_not_token() -> None:
+    command = supervisor._worker_command(
+        Path("/tmp/x.sock"), owner_pids=[42], owner_token_stdin=True
+    )
+    assert "--owner-token-stdin" in command
     assert all(_TOKEN not in part for part in command)
 
 
-def test_supervisor_moves_token_from_its_environment_into_worker_env(
-    monkeypatch,
-) -> None:
+def test_supervisor_forwards_stdin_token_to_worker_stdin_only(monkeypatch) -> None:
     captured: dict[str, object] = {}
 
     class RecordingSupervisor:
-        def __init__(self, command, *, max_restarts, env) -> None:
-            captured["command"] = command
-            captured["env"] = env
+        def __init__(self, command, *, max_restarts, env, stdin_payload) -> None:
+            captured.update(command=command, env=env, stdin_payload=stdin_payload)
 
         def run(self) -> int:
             return 0
 
-    monkeypatch.setenv("SCARECROW_BRIDGE_OWNER_TOKEN", _TOKEN)
+    _stdin(monkeypatch, f"{_TOKEN}\n".encode())
+    _quiet_startup(monkeypatch)
     monkeypatch.setattr(supervisor, "BridgeSupervisor", RecordingSupervisor)
-    monkeypatch.setattr(supervisor, "_configure_bridge_logging", lambda **_: None)
-    monkeypatch.setattr(supervisor, "_emit_startup_phase", lambda _phase: None)
 
-    assert supervisor.main(["--socket", "/tmp/x.sock"]) == 0
+    assert supervisor.main(["--socket", "/tmp/x.sock", "--owner-token-stdin"]) == 0
 
+    assert captured["stdin_payload"] == f"{_TOKEN}\n".encode()
+    assert "--owner-token-stdin" in captured["command"]
     assert all(_TOKEN not in part for part in captured["command"])
-    assert captured["env"]["SCARECROW_BRIDGE_OWNER_TOKEN"] == _TOKEN
-    # Popped, so nothing else this process spawns inherits it.
-    assert "SCARECROW_BRIDGE_OWNER_TOKEN" not in os.environ
+    assert all(_TOKEN not in value for value in captured["env"].values())
 
 
-def test_worker_pops_token_and_binds_server_to_app_pid(monkeypatch) -> None:
+def test_worker_reads_stdin_token_and_binds_server_to_app_pid(monkeypatch) -> None:
     captured: dict[str, object] = {}
 
     class RecordingServer:
@@ -122,18 +160,58 @@ def test_worker_pops_token_and_binds_server_to_app_pid(monkeypatch) -> None:
         def close(self) -> None:
             return None
 
-    monkeypatch.setenv("SCARECROW_BRIDGE_OWNER_TOKEN", _TOKEN)
+    _stdin(monkeypatch, f"{_TOKEN}\n".encode())
+    _quiet_startup(monkeypatch)
     monkeypatch.setenv("SCARECROW_BRIDGE_OWNER_PID", "4242")
     monkeypatch.setattr(supervisor, "NativeBridgeServer", RecordingServer)
     monkeypatch.setattr(supervisor, "_restrict_recording_permissions", lambda _p: None)
-    monkeypatch.setattr(supervisor, "_configure_bridge_logging", lambda **_: None)
-    monkeypatch.setattr(supervisor, "_emit_startup_phase", lambda _phase: None)
 
-    assert supervisor.main(["--worker", "--socket", "/tmp/x.sock"]) == 0
+    argv = ["--worker", "--socket", "/tmp/x.sock", "--owner-token-stdin"]
+    assert supervisor.main(argv) == 0
 
     assert captured["owner_token"] == _TOKEN
     assert captured["peer_pid"] == 4242
-    assert "SCARECROW_BRIDGE_OWNER_TOKEN" not in os.environ
+
+
+@pytest.mark.parametrize("payload", [b"", b"\n", b"x" * 2048])
+def test_missing_or_oversized_stdin_token_fails_closed(monkeypatch, payload) -> None:
+    _stdin(monkeypatch, payload)
+    _quiet_startup(monkeypatch)
+    monkeypatch.setattr(
+        supervisor,
+        "BridgeSupervisor",
+        lambda *a, **k: pytest.fail("must not launch a worker without a token"),
+    )
+    assert supervisor.main(["--socket", "/tmp/x.sock", "--owner-token-stdin"]) == 78
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS")
+def test_real_worker_receives_token_without_exposing_it(short_dir: Path) -> None:
+    received = short_dir / "received"
+    script = (
+        "import sys, time, pathlib\n"
+        f"pathlib.Path({str(received)!r}).write_bytes(sys.stdin.buffer.readline())\n"
+        "time.sleep(30)\n"
+    )
+    bridge = supervisor.BridgeSupervisor(
+        [sys.executable, "-c", script],
+        max_restarts=0,
+        env={"PATH": os.environ.get("PATH", "")},
+        stdin_payload=f"{_TOKEN}\n".encode(),
+    )
+    thread = threading.Thread(target=bridge.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not received.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert received.read_bytes() == f"{_TOKEN}\n".encode()
+        exposed = _procargs(bridge.process.pid)
+        assert sys.executable.encode() in exposed
+        assert _TOKEN.encode() not in exposed
+    finally:
+        bridge.stop()
+        thread.join(timeout=5)
 
 
 # D2: peer credentials are checked before any frame is read or sent.
@@ -186,6 +264,7 @@ def test_server_closes_rejected_peer_without_reading_or_replying(
         peer_pid=os.getpid(),
         peer_credentials=credentials,
     )
+    entered = _instrument(server)
     thread = _serve(server)
     try:
         client = _connect(path)
@@ -196,6 +275,8 @@ def test_server_closes_rejected_peer_without_reading_or_replying(
         finally:
             client.close()
         assert thread.is_alive()
+        # Admission happens at accept, before any frame is read.
+        assert entered == []
     finally:
         _stop(server, thread)
 
@@ -205,9 +286,11 @@ def test_server_accepts_owning_process_peer(short_dir: Path) -> None:
     server = NativeBridgeServer(
         path, runtime=_runtime(), owner_token=_TOKEN, peer_pid=os.getpid()
     )
+    entered = _instrument(server)
     thread = _serve(server)
     try:
         assert _handshake(path, owner_token=_TOKEN)["type"] == "hello_ack"
+        assert entered[:2] == ["serve_connection", "read"]
     finally:
         _stop(server, thread)
 
@@ -218,6 +301,7 @@ def test_unreadable_peer_credentials_fail_closed(short_dir: Path) -> None:
 
     path = short_dir / "b.sock"
     server = NativeBridgeServer(path, runtime=_runtime(), peer_credentials=unreadable)
+    entered = _instrument(server)
     thread = _serve(server)
     try:
         client = _connect(path)
@@ -226,6 +310,7 @@ def test_unreadable_peer_credentials_fail_closed(short_dir: Path) -> None:
             assert client.recv(4096) == b""
         finally:
             client.close()
+        assert entered == []
     finally:
         _stop(server, thread)
 
@@ -301,8 +386,6 @@ def test_socket_directory_and_socket_are_owner_only(short_dir: Path) -> None:
 def test_socket_that_cannot_be_restricted_fails_closed(
     short_dir: Path, monkeypatch
 ) -> None:
-    from scarecrow.native_bridge import server as server_module
-
     real_chmod = os.chmod
 
     def chmod(target, mode, **kwargs):
@@ -310,7 +393,7 @@ def test_socket_that_cannot_be_restricted_fails_closed(
             return None
         return real_chmod(target, mode, **kwargs)
 
-    monkeypatch.setattr(server_module.os, "chmod", chmod)
+    monkeypatch.setattr(transport_guards.os, "chmod", chmod)
     path = short_dir / "b.sock"
     previous = os.umask(0o022)
     try:
@@ -321,3 +404,55 @@ def test_socket_that_cannot_be_restricted_fails_closed(
         server.close()
     finally:
         os.umask(previous)
+
+
+def test_directory_this_user_does_not_own_is_refused() -> None:
+    # /tmp is a symlink on macOS; its target is the root-owned shared dir.
+    path = Path("/tmp").resolve() / f"scg-shared-{os.getpid()}.sock"
+    server = NativeBridgeServer(path, runtime=_runtime())
+    try:
+        with pytest.raises(PermissionError, match="not owned"):
+            server.start()
+        assert not path.exists()
+    finally:
+        server.close()
+
+
+def test_symlinked_socket_directory_is_refused(short_dir: Path) -> None:
+    real = short_dir / "real"
+    real.mkdir(mode=0o700)
+    link = short_dir / "link"
+    link.symlink_to(real)
+    server = NativeBridgeServer(link / "b.sock", runtime=_runtime())
+    try:
+        with pytest.raises(PermissionError, match="not a real dir"):
+            server.start()
+        assert list(real.iterdir()) == []
+    finally:
+        server.close()
+
+
+def test_bound_socket_check_detects_swapped_directory(short_dir: Path) -> None:
+    directory = short_dir / "rt"
+    directory.mkdir(mode=0o700)
+    dir_fd = transport_guards.open_private_directory(directory)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        directory.rename(short_dir / "moved")
+        directory.mkdir(mode=0o700)
+        listener.bind(str(directory / "b.sock"))
+        with pytest.raises(PermissionError, match="changed during bind"):
+            transport_guards.secure_bound_socket(dir_fd, directory, "b.sock")
+    finally:
+        listener.close()
+        os.close(dir_fd)
+
+
+def test_bound_socket_check_rejects_non_socket_entry(short_dir: Path) -> None:
+    dir_fd = transport_guards.open_private_directory(short_dir)
+    try:
+        (short_dir / "b.sock").write_text("not a socket")
+        with pytest.raises(PermissionError, match="not this user's socket"):
+            transport_guards.secure_bound_socket(dir_fd, short_dir, "b.sock")
+    finally:
+        os.close(dir_fd)

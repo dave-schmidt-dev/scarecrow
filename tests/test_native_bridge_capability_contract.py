@@ -30,7 +30,12 @@ from scarecrow.runtime_protocol import (
     RuntimeCommand,
     capture_control_request,
 )
-from tests._native_bridge_support import _BridgeCapture, recv_frame, recv_until
+from tests._native_bridge_support import (
+    _BridgeCapture,
+    bridge_socket_path,
+    recv_frame,
+    recv_until,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SWIFT_SOURCES = ROOT / "native" / "ScarecrowMac"
@@ -58,7 +63,7 @@ def swift_capability_gates() -> list[set[str]]:
 
 
 def advertised_capabilities() -> set[str]:
-    path = Path("/tmp") / f"scarecrow-test-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-test-{time.time_ns()}.sock")
     server = NativeBridgeServer(
         path,
         runtime=RuntimeCoordinator(capture=_BridgeCapture()),
@@ -397,7 +402,7 @@ class _SnapshotCapture(_BridgeCapture):
 
 
 def test_real_bridge_accepts_swift_capture_frames_end_to_end():
-    path = Path("/tmp") / f"scarecrow-test-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-test-{time.time_ns()}.sock")
     server = NativeBridgeServer(
         path,
         runtime=RuntimeCoordinator(capture=_SnapshotCapture()),

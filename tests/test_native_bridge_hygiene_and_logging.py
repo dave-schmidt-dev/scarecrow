@@ -20,7 +20,12 @@ from scarecrow.native_runtime import (
     RuntimeCoordinator,
     ScarecrowHeadlessCaptureOwner,
 )
-from tests._native_bridge_support import _BridgeCapture, recv_frame, recv_until
+from tests._native_bridge_support import (
+    _BridgeCapture,
+    bridge_socket_path,
+    recv_frame,
+    recv_until,
+)
 from tests.python_source import module_text
 
 
@@ -36,7 +41,9 @@ def test_bridge_source_has_no_terminal_or_editor_access() -> None:
     assert "readline" not in imported
     assert "prompt_toolkit" not in imported
     assert "input(" not in source
-    assert "sys.stdin" not in source
+    # The one permitted stdin read is the ownership token's private pipe.
+    assert source.count("sys.stdin") == 1
+    assert "_read_owner_token(sys.stdin.buffer)" in source
 
 
 def test_production_bridge_constructs_switch_capable_capture_owner(tmp_path) -> None:
@@ -51,7 +58,7 @@ def test_production_bridge_constructs_switch_capable_capture_owner(tmp_path) -> 
 
 def test_idle_bridge_accepts_a_new_synthetic_capture(tmp_path) -> None:
     runtime = RuntimeCoordinator(capture=_BridgeCapture())
-    path = Path("/tmp") / f"scarecrow-idle-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-idle-{time.time_ns()}.sock")
     server = NativeBridgeServer(path, runtime=runtime)
     server.start()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -107,7 +114,7 @@ def test_response_frames_name_the_command_over_the_socket() -> None:
     know what kind of answer it is looking at, including when the answer is
     an error and carries no payload to infer it from.
     """
-    path = Path("/tmp") / f"scarecrow-test-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-test-{time.time_ns()}.sock")
     server = NativeBridgeServer(path, handshake_timeout=1.0)
     server.start()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
