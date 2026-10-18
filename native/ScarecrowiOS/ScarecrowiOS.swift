@@ -939,7 +939,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
 
     public func retryUpload() async {
         if case let .failure(sessionID?, _) = deliveryState,
-           let pendingUpload = pendingUploads[sessionID] {
+           let pendingUpload = cachedRetry(for: sessionID) {
             enqueueDelivery(pendingUpload)
             return
         }
@@ -956,7 +956,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
 
     /// Retries a specific failed catalog row after a relaunch.
     public func retryUpload(sessionID: String) async {
-        if let pendingUpload = pendingUploads[sessionID] {
+        if let pendingUpload = cachedRetry(for: sessionID) {
             enqueueDelivery(pendingUpload)
             return
         }
@@ -969,6 +969,19 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             return
         }
         await retryPersistedUpload(sessionID: sessionID)
+    }
+
+    /// The in-memory retry for a capture, unless its row has since been
+    /// delivered or rejected. A stale entry is dropped so the caller falls
+    /// back to the row's own eligibility.
+    private func cachedRetry(for sessionID: String) -> PendingUpload? {
+        guard let pending = pendingUploads[sessionID] else { return nil }
+        if let row = recordings.first(where: { $0.sessionID == sessionID }),
+           !row.enabledActions.contains(.retryToMac), !row.enabledActions.contains(.sendToMac) {
+            pendingUploads[sessionID] = nil
+            return nil
+        }
+        return pending
     }
 
     static let notRetryableMessage =
@@ -1015,9 +1028,11 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                     try await uploader.retryPersistedUpload(sessionID: sessionID, onProgress: { _ in })
                 }
                 await refreshRecordings()
+                reconcileDrainedDelivery(sessionID: sessionID, error: nil)
             } catch {
                 lastFailure = (sessionID, error)
                 await refreshRecordings()
+                reconcileDrainedDelivery(sessionID: sessionID, error: error)
                 if ScarecrowPendingDelivery.stopsDrain(after: error) { break }
             }
         }
@@ -1026,6 +1041,21 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 "Upload failed: \(lastFailure.error.localizedDescription)",
                 sessionID: lastFailure.sessionID,
                 retry: Self.isRetryable(lastFailure.error))
+        }
+    }
+
+    /// A drained row that was delivered or rejected must not keep an older
+    /// failure card's Try again, or a cached retry, pointing at it.
+    private func reconcileDrainedDelivery(sessionID: String, error: Error?) {
+        if let error, Self.isRetryable(error) { return }
+        pendingUploads[sessionID] = nil
+        guard case .failure(let failedSessionID?, _) = deliveryState, failedSessionID == sessionID else { return }
+        if error == nil {
+            errorMessage = nil
+            canRetry = false
+            deliveryState = .success(sessionID: sessionID)
+        } else {
+            showDeliveryFailure(Self.notRetryableMessage, sessionID: sessionID, retry: false)
         }
     }
 

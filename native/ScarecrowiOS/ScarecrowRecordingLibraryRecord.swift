@@ -1,5 +1,14 @@
 import Foundation
 
+/// Why a row is quarantined. Rows written before reasons were persisted
+/// decode as nil.
+public enum ScarecrowRecordingQuarantineReason: String, Codable, Equatable, Sendable {
+    /// The paired Mac durably rejected the package content.
+    case macRejected = "mac-rejected"
+    /// Local asset or sidecar metadata conflicts with the library row.
+    case metadataConflict = "metadata-conflict"
+}
+
 /// Immutable recording identity and asset facts plus user-editable metadata.
 ///
 /// The library owns its audio copy. Outbox staging may be removed after an
@@ -24,6 +33,7 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
     public var lastTransferError: String?
     public var isIncomplete: Bool
     public var isQuarantined: Bool
+    public var quarantineReason: ScarecrowRecordingQuarantineReason?
     /// A transient filesystem condition, distinct from a permanent content or
     /// metadata conflict in `isQuarantined`.
     public var isEventSidecarUnavailable: Bool
@@ -46,6 +56,7 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         lastTransferError: String? = nil,
         isIncomplete: Bool = false,
         isQuarantined: Bool = false,
+        quarantineReason: ScarecrowRecordingQuarantineReason? = nil,
         isEventSidecarUnavailable: Bool = false,
         updatedAt: Date = Date()
     ) {
@@ -66,6 +77,7 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         self.lastTransferError = lastTransferError
         self.isIncomplete = isIncomplete
         self.isQuarantined = isQuarantined
+        self.quarantineReason = quarantineReason
         self.isEventSidecarUnavailable = isEventSidecarUnavailable
         self.updatedAt = updatedAt
     }
@@ -74,7 +86,7 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         case id, sessionID, createdAt, audioFileName, audioByteCount, audioSHA256
         case eventsFileName, eventsByteCount, eventsSHA256
         case displayTitle, details, hasVerifiedIPhoneAsset, hasVerifiedMacAsset
-        case transferState, lastTransferError, isIncomplete, isQuarantined
+        case transferState, lastTransferError, isIncomplete, isQuarantined, quarantineReason
         case isEventSidecarUnavailable, updatedAt
     }
 
@@ -97,7 +109,14 @@ public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable,
         lastTransferError = try container.decodeIfPresent(String.self, forKey: .lastTransferError)
         isIncomplete = try container.decode(Bool.self, forKey: .isIncomplete)
         isQuarantined = try container.decode(Bool.self, forKey: .isQuarantined)
+        quarantineReason = try container.decodeIfPresent(
+            ScarecrowRecordingQuarantineReason.self, forKey: .quarantineReason)
         isEventSidecarUnavailable = try container.decodeIfPresent(Bool.self, forKey: .isEventSidecarUnavailable) ?? false
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+    }
+
+    mutating func quarantine(_ reason: ScarecrowRecordingQuarantineReason) {
+        isQuarantined = true
+        quarantineReason = reason
     }
 }

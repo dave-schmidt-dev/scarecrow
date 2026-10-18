@@ -438,6 +438,44 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
         XCTAssertTrue(migratedRecord?.isQuarantined ?? false)
     }
 
+    func testMigrationConflictStaysQuarantinedDespiteEarlierPhoneSideFault() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.wav")
+        let audioBytes = try audio(at: source)
+        let sessionID = "00000000-0000-4000-8000-000000000113"
+        let libraryDirectory = root.appendingPathComponent("library")
+        let initial = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
+        try await initial.start()
+        _ = try await initial.commitLocalRecording(sessionID: sessionID, createdAt: .init(), audioSourceURL: source, eventsAsset: events("library"))
+        try await initial.updateTransfer(
+            sessionID: sessionID, state: .needsRetry, error: ScarecrowNearbyError.integrityMismatch.localizedDescription)
+
+        let outbox = root.appendingPathComponent("outbox")
+        let package = outbox.appendingPathComponent(sessionID, isDirectory: true)
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        let conflicting = try events("outbox conflict").canonicalJSONLData()
+        try conflicting.write(to: package.appendingPathComponent("iphone_events.jsonl"), options: .atomic)
+        let outboxRecord = ScarecrowOutboxRecord(
+            sessionID: sessionID, createdAt: .init(), audioByteCount: Int64(audioBytes.count), audioSHA256: digest(audioBytes),
+            eventsFileName: "iphone_events.jsonl", eventsByteCount: Int64(conflicting.count), eventsSHA256: digest(conflicting), state: .queued)
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([outboxRecord]).write(to: outbox.appendingPathComponent("outbox_journal.json"), options: .atomic)
+
+        let migrated = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory, migratingOutboxDirectory: outbox)
+        try await migrated.start()
+        let migratedRecord = await migrated.record(for: sessionID)
+        XCTAssertEqual(migratedRecord?.isQuarantined, true, "a sidecar conflict outranks an earlier phone-side fault")
+        XCTAssertEqual(migratedRecord?.quarantineReason, .metadataConflict)
+
+        try FileManager.default.removeItem(at: outbox)
+        let relaunched = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
+        try await relaunched.start()
+        let relaunchedRecord = await relaunched.record(for: sessionID)
+        XCTAssertEqual(relaunchedRecord?.isQuarantined, true, "the persisted reason keeps the quarantine")
+        XCTAssertFalse(ScarecrowRecordingResolver.resolve(try XCTUnwrap(relaunchedRecord)).enabledActions.contains(.retryToMac))
+    }
+
     func testAudioOnlyRowsRemainReadableAndPermanentQuarantineIsIndependent() async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

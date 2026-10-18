@@ -91,4 +91,22 @@ final class ScarecrowNearbyStatusTests: XCTestCase {
             XCTAssertFalse(event.statusText.isEmpty)
         }
     }
+
+    func testUndecodableVerifiedEventsAreATerminalContentErrorAndHealthyEventsPass() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nearby-events-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let poisoned = directory.appendingPathComponent("poisoned.jsonl")
+        try Data(#"{"type":"transcript","text":"hi","elapsed":\#(Int.max)}"#.utf8).write(to: poisoned)
+        let healthy = directory.appendingPathComponent("healthy.jsonl")
+        try Data(#"{"type":"transcript","text":"hi","elapsed":3}"#.utf8).write(to: healthy)
+
+        let error = try ScarecrowNearbyReceiverRuntime.eventsContentError(at: poisoned)
+        XCTAssertEqual(error as? ScarecrowEventDecodingError, .invalidMetadata("elapsed"))
+        XCTAssertNil(try ScarecrowNearbyReceiverRuntime.eventsContentError(at: healthy))
+        XCTAssertThrowsError(
+            try ScarecrowNearbyReceiverRuntime.eventsContentError(at: directory.appendingPathComponent("missing.jsonl")),
+            "a read failure is not a content verdict")
+    }
 }

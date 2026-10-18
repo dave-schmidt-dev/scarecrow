@@ -130,8 +130,8 @@ public actor ScarecrowRecordingLibrary {
     public func start() throws {
         try FileManager.default.createDirectory(at: assetsDirectory, withIntermediateDirectories: true)
         try loadJournal()
-        if let outboxDirectory { try migrateOutboxJournal(at: outboxDirectory) }
         releaseLegacyPhoneSideQuarantines()
+        if let outboxDirectory { try migrateOutboxJournal(at: outboxDirectory) }
         try verifyPersistedAssets()
         try saveJournal()
     }
@@ -260,7 +260,7 @@ public actor ScarecrowRecordingLibrary {
         }
         record.transferState = .needsRetry
         record.lastTransferError = error
-        record.isQuarantined = true
+        record.quarantine(.macRejected)
         record.updatedAt = Date()
         records[sessionID] = record
         try saveJournal()
@@ -295,7 +295,7 @@ public actor ScarecrowRecordingLibrary {
         }
         guard record.audioFileName == "audio.wav" else {
             record.hasVerifiedIPhoneAsset = false
-            record.isQuarantined = true
+            record.quarantine(.metadataConflict)
             records[sessionID] = record
             try saveJournal()
             throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
@@ -328,7 +328,7 @@ public actor ScarecrowRecordingLibrary {
         }
         guard record.hasExpectedEventSidecar else { return nil }
         guard record.hasValidEventSidecarMetadata else {
-            record.isQuarantined = true
+            record.quarantine(.metadataConflict)
             record.isEventSidecarUnavailable = false
             records[sessionID] = record
             try saveJournal()
@@ -378,11 +378,12 @@ public actor ScarecrowRecordingLibrary {
     /// Earlier builds quarantined a row when a phone-side integrity or receipt
     /// check failed, although the Mac never rejected it. Those rows are
     /// recognizable only by the persisted error text, which comes from the same
-    /// error descriptions. Asset and sidecar checks still run after this.
+    /// error descriptions, and they carry no persisted reason. This runs before
+    /// migration and asset checks, so a conflict those find still quarantines.
     private func releaseLegacyPhoneSideQuarantines() {
         let integrity = ScarecrowNearbyError.integrityMismatch.localizedDescription
         let receipt = ScarecrowNearbyError.receiptInvalid("").localizedDescription
-        for (sessionID, record) in records where record.isQuarantined &&
+        for (sessionID, record) in records where record.isQuarantined && record.quarantineReason == nil &&
             !record.hasVerifiedMacAsset && record.transferState == .needsRetry {
             guard let error = record.lastTransferError,
                   error == integrity || error.hasPrefix(receipt) else { continue }
@@ -423,7 +424,8 @@ public actor ScarecrowRecordingLibrary {
                     transferState: Self.transferState(for: source),
                     lastTransferError: source.lastError,
                     isIncomplete: source.isMarkedIncomplete,
-                    isQuarantined: true)
+                    isQuarantined: true,
+                    quarantineReason: .metadataConflict)
                 continue
             }
             let sourceURL = directory.appendingPathComponent(source.sessionID, isDirectory: true)
@@ -466,7 +468,7 @@ public actor ScarecrowRecordingLibrary {
         for (sessionID, var record) in records {
             guard record.audioFileName == "audio.wav" else {
                 record.hasVerifiedIPhoneAsset = false
-                record.isQuarantined = true
+                record.quarantine(.metadataConflict)
                 records[sessionID] = record
                 continue
             }
@@ -482,7 +484,7 @@ public actor ScarecrowRecordingLibrary {
                     record.isEventSidecarUnavailable = !Self.matchesExpectedEventSidecar(
                         dataAt: eventSidecarURL(for: sessionID), record: record)
                 } else {
-                    record.isQuarantined = true
+                    record.quarantine(.metadataConflict)
                     record.isEventSidecarUnavailable = false
                 }
             } else {
@@ -560,7 +562,7 @@ public actor ScarecrowRecordingLibrary {
             guard existing.eventsByteCount == expectedCount,
                   existing.eventsSHA256 == expectedDigest else {
                 var quarantined = existing
-                quarantined.isQuarantined = true
+                quarantined.quarantine(.metadataConflict)
                 quarantined.isEventSidecarUnavailable = false
                 quarantined.updatedAt = Date()
                 records[source.sessionID] = quarantined

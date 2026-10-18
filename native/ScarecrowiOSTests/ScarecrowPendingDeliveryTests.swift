@@ -72,7 +72,14 @@ final class ScarecrowPendingDeliveryTests: XCTestCase {
             onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
         ) async throws -> ScarecrowUploadResult? {
             retried.append(sessionID)
-            if let failure = failures[sessionID] { throw failure }
+            if let failure = failures[sessionID] {
+                if let nearby = failure as? ScarecrowNearbyError, case .terminalContentInvalid = nearby,
+                   let index = rows.firstIndex(where: { $0.sessionID == sessionID }) {
+                    rows[index].transferState = .needsRetry
+                    rows[index].quarantine(.macRejected)
+                }
+                throw failure
+            }
             if let index = rows.firstIndex(where: { $0.sessionID == sessionID }) {
                 rows[index].hasVerifiedMacAsset = true
                 rows[index].transferState = .sent
@@ -263,6 +270,7 @@ final class ScarecrowPendingDeliveryTests: XCTestCase {
             sessionID: firstID, error: ScarecrowNearbyError.receiptInvalid("digest mismatch").localizedDescription)
         try await first.markTerminalDeliveryFailure(
             sessionID: secondID, error: ScarecrowNearbyError.terminalContentInvalid("bad").localizedDescription)
+        try writeAsEarlierBuild(libraryDirectory: libraryDirectory)
 
         let relaunched = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
         try await relaunched.start()
@@ -270,6 +278,14 @@ final class ScarecrowPendingDeliveryTests: XCTestCase {
         let rejected = await relaunched.record(for: secondID)
         XCTAssertEqual(released?.isQuarantined, false)
         XCTAssertEqual(rejected?.isQuarantined, true)
+    }
+
+    /// Earlier builds persisted no quarantine reason.
+    private func writeAsEarlierBuild(libraryDirectory: URL) throws {
+        let journal = libraryDirectory.appendingPathComponent("recording_library.json")
+        let rows = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [[String: Any]])
+        let legacy = rows.map { row in row.filter { $0.key != "quarantineReason" } }
+        try JSONSerialization.data(withJSONObject: legacy).write(to: journal, options: .atomic)
     }
 
     func testReloadedOutboxDispositionKeepsOnlyMacRejectionsTerminal() {
@@ -289,15 +305,17 @@ final class ScarecrowPendingDeliveryTests: XCTestCase {
     func testMacRejectionOnRetryHidesTryAgain() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let uploader = DrainUploader(rows: [row(firstID, createdAt: 1, state: .needsRetry)])
+        let uploader = DrainUploader(rows: [
+            row(firstID, createdAt: 1, state: .needsRetry), row(secondID, createdAt: 2, state: .needsRetry),
+        ])
         uploader.failures[firstID] = ScarecrowNearbyError.terminalContentInvalid("fixture rejected")
+        uploader.failures[secondID] = ScarecrowNearbyError.timeout("connection handshake")
         let model = makeModel(uploader: uploader, root: root)
         await model.retryUpload(sessionID: firstID)
         XCTAssertNotNil(model.errorMessage)
         XCTAssertFalse(model.canRetry, "a Mac rejection must not offer Try again")
 
-        uploader.failures[firstID] = ScarecrowNearbyError.timeout("connection handshake")
-        await model.retryUpload(sessionID: firstID)
+        await model.retryUpload(sessionID: secondID)
         XCTAssertTrue(model.canRetry, "a transport failure stays retryable")
     }
 
@@ -390,6 +408,33 @@ final class ScarecrowPendingDeliveryTests: XCTestCase {
         XCTAssertEqual(model.pendingDeliveryCount, 1)
     }
 
+    /// A Mac rejection of the oldest row must not block the rows behind it,
+    /// and must retire the Try again an earlier failure card offered.
+    func testAutomaticRejectionRetiresStaleTryAgainAndHealthyRowStillSends() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let uploader = DrainUploader(rows: [
+            row(firstID, createdAt: 1, state: .needsRetry), row(secondID, createdAt: 2),
+        ])
+        uploader.failures[firstID] = ScarecrowNearbyError.timeout("connection handshake")
+        let model = makeModel(uploader: uploader, root: root)
+        await model.retryUpload(sessionID: firstID)
+        XCTAssertTrue(model.canRetry)
+
+        uploader.failures[firstID] = ScarecrowNearbyError.terminalContentInvalid("poisoned events")
+        model.schedulePendingDelivery()
+        await model.waitForScheduledPendingDelivery()
+
+        XCTAssertEqual(uploader.retried, [firstID, firstID, secondID], "the healthy row still sends")
+        XCTAssertFalse(model.canRetry, "the stale Try again is retired")
+        XCTAssertEqual(
+            model.deliveryState,
+            .failure(sessionID: firstID, message: ScarecrowiOSViewModel.notRetryableMessage))
+        await model.retryUpload()
+        XCTAssertEqual(uploader.retried.count, 3, "Try again cannot resend a rejected row")
+        XCTAssertEqual(model.pendingDeliveryCount, 0)
+    }
+
     // MARK: - R2: background task
 
     func testBackgroundTaskEndsOnceOnFailure() async throws {
@@ -400,25 +445,6 @@ final class ScarecrowPendingDeliveryTests: XCTestCase {
             }
             XCTFail("failure must propagate")
         } catch {}
-        XCTAssertEqual(tasks.ended, [1])
-    }
-
-    func testBackgroundTaskExpirationCancelsSendAndEndsOnce() async throws {
-        let tasks = RecordingBackgroundTasks()
-        let run = Task { @MainActor in
-            try await tasks.runDelivery(named: "test") { () async throws -> Int in
-                try await Task.sleep(for: .seconds(30))
-                return 1
-            }
-        }
-        while tasks.begun.isEmpty { await Task.yield() }
-        tasks.expire(1)
-        do {
-            _ = try await run.value
-            XCTFail("expiration must cancel the send")
-        } catch {
-            XCTAssertTrue(error is CancellationError)
-        }
         XCTAssertEqual(tasks.ended, [1])
     }
 

@@ -19,6 +19,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - A failed integrity or receipt check on the iPhone no longer locks a recording out of delivery. Only a rejection from the Mac is final; Retry rebuilds the staged copy from the library, and recordings locked this way by earlier builds become sendable again.
 - Recordings the Mac rejects show "Can't send" and keep Share Audio, Rename and Edit Details. Retry and Try again appear only when a retry can work, and a retry that cannot run now says why.
 - The Mac no longer blocks folder changes after rejecting a phone recording. Transfer state follows typed receiver events instead of status text, and transfer failures are logged with their error.
+- A recording whose events the Mac cannot decode is now rejected as final instead of dropping the connection. The iPhone used to treat that as the Mac being unreachable and kept retrying the oldest row, which blocked every later recording.
+- A Mac rejection reached during automatic delivery now retires an older failure card's Try again, so it can no longer resend that recording.
+- When iOS ends a send's background time, the send stops right away instead of holding its delivery slot until the network timeout.
+- A recording quarantined for conflicting event metadata stays quarantined across relaunches, even when an earlier phone-side delivery fault was recorded on it.
 - iPhone copy no longer mentions iCloud: the microphone permission, the "Waiting for Mac" delivery status and the Device and Transfer card describe nearby-only delivery.
 - On-demand reports and automatic titles are no longer refused for realistic recordings. The capacity check measured the whole recording snapshot (about 1 MB) against a 47 KB allowance, so every realistic recording was refused; it now measures the prompt actually sent and sizes the model context from it, up to 131,072 tokens. The 1 MiB input limit is unchanged.
 - Report and title generation now asks the local model for raw JSON under a grammar. Previously the Markdown cleanup emptied JSON that lacked a `## ` heading and then forced a `## Summary` prefix, so report and title output could never parse.

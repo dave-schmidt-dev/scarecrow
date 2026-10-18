@@ -303,7 +303,8 @@ public final class ScarecrowBonjourTransferDiscovery: ScarecrowNearbyEndpointDis
         onStatus: @Sendable @escaping (String) -> Void
     ) async throws -> NWEndpoint {
         onStatus("Looking for the paired Mac on the local network")
-        return try await withCheckedThrowingContinuation { continuation in
+        return try await ScarecrowNearbyCancellation.run { cancellation in
+            try await withCheckedThrowingContinuation { continuation in
                     let browser = NWBrowser(
                         for: .bonjour(type: ScarecrowNearbyConstants.transferServiceType, domain: nil),
                         using: ScarecrowNearbyParameters.transfer())
@@ -323,6 +324,18 @@ public final class ScarecrowBonjourTransferDiscovery: ScarecrowNearbyEndpointDis
                         if shouldResume {
                             browser.cancel()
                             continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("discovery timed out"))
+                        }
+                    }
+                    cancellation.onCancel {
+                        let shouldResume = state.lock.withLock {
+                            guard !state.finished else { return false }
+                            state.finished = true
+                            return true
+                        }
+                        if shouldResume {
+                            deadline.cancel()
+                            browser.cancel()
+                            continuation.resume(throwing: CancellationError())
                         }
                     }
                     browser.stateUpdateHandler = { browserState in
@@ -354,6 +367,7 @@ public final class ScarecrowBonjourTransferDiscovery: ScarecrowNearbyEndpointDis
                     }
                     browser.start(queue: queue)
                     queue.asyncAfter(deadline: .now() + max(1, timeout), execute: deadline)
+            }
         }
     }
 }
@@ -388,6 +402,19 @@ public final class ScarecrowNearbySender: ScarecrowNearbySending, @unchecked Sen
         packageDirectory: URL,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowNearbyReceiptEnvelope {
+        try await ScarecrowNearbyCancellation.run { cancellation in
+            try await attempt(
+                record: record, packageDirectory: packageDirectory,
+                cancellation: cancellation, onProgress: onProgress)
+        }
+    }
+
+    private func attempt(
+        record: ScarecrowOutboxRecord,
+        packageDirectory: URL,
+        cancellation: ScarecrowNearbyCancellation,
+        onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+    ) async throws -> ScarecrowNearbyReceiptEnvelope {
         let attemptStartedAt = DispatchTime.now().uptimeNanoseconds
         let endpoint = try await discovery.discoverTransferEndpoint(timeout: discoveryTimeout) { message in
             onProgress(.init(phase: .validating, message: message, fraction: 0.05))
@@ -400,6 +427,10 @@ public final class ScarecrowNearbySender: ScarecrowNearbySending, @unchecked Sen
             server: false)
         let connection = NWConnection(to: endpoint, using: parameters)
         defer { connection.cancel() }
+        // Cancelling the connection fails every pending ready, send and
+        // receive wait, which releases the delivery lease promptly.
+        cancellation.onCancel { connection.cancel() }
+        try Task.checkCancellation()
         do {
             try await ready(connection, expiresAt: expiresAt)
         } catch {
