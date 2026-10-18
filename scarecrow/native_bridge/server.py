@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import socket
+import stat
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -31,7 +32,23 @@ from .framing import (
     default_socket_path,
 )
 from .logging_setup import _emit_startup_phase, log
+from .transport_guards import read_peer_credentials
 from .writer import _SocketWriter
+
+
+def _restrict_owned_directory(directory: Path) -> None:
+    """Make a directory this user owns 0700, failing closed if it stays open.
+
+    A shared parent the user does not own (``/tmp`` in tests) is left alone;
+    the 0600 socket mode and peer-credential check still protect it.
+    """
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        log.warning("could not restrict bridge directory permissions")
+    info = os.stat(directory)
+    if info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) != 0o700:
+        raise PermissionError("bridge socket directory is not owner-only")
 
 
 class NativeBridgeServer(ConnectionMixin):
@@ -53,6 +70,10 @@ class NativeBridgeServer(ConnectionMixin):
         owner_token: str | None = None,
         owner_pids: Sequence[int] = (),
         process_is_alive: Callable[[int], bool] = _process_is_alive,
+        peer_pid: int | None = None,
+        peer_credentials: Callable[
+            [socket.socket], tuple[int, int]
+        ] = read_peer_credentials,
     ) -> None:
         self.socket_path = (
             Path(socket_path) if socket_path is not None else default_socket_path()
@@ -64,6 +85,9 @@ class NativeBridgeServer(ConnectionMixin):
         self.owner_token = owner_token
         self.owner_pids = tuple(pid for pid in owner_pids if pid > 1)
         self._process_is_alive = process_is_alive
+        # Accepted peers must be this user and, when set, this exact process.
+        self.peer_pid = peer_pid if peer_pid is not None and peer_pid > 1 else None
+        self._peer_credentials = peer_credentials
         self._runtime_factory = runtime_factory
         # Transport and shutdown state exist before any runtime is built: a
         # runtime factory can emit events into _on_runtime_event.
@@ -130,16 +154,15 @@ class NativeBridgeServer(ConnectionMixin):
             if self._server is not None:
                 return
             self.socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            try:
-                os.chmod(self.socket_path.parent, 0o700)
-            except OSError:
-                log.warning("could not restrict bridge directory permissions")
+            _restrict_owned_directory(self.socket_path.parent)
             self.socket_path.unlink(missing_ok=True)
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 _emit_startup_phase("worker_socket_bind")
                 server.bind(str(self.socket_path))
                 os.chmod(self.socket_path, 0o600)
+                if stat.S_IMODE(os.lstat(self.socket_path).st_mode) != 0o600:
+                    raise PermissionError("bridge socket is not owner-only")
                 server.listen(1)
                 server.settimeout(0.5)
                 if self._stop.is_set():

@@ -181,11 +181,23 @@ class BridgeSupervisor:
         return 0
 
 
+# The launching app hands its ownership token over in the environment, which
+# macOS does not expose to other unprivileged processes the way it does argv.
+_OWNER_TOKEN_ENV = "SCARECROW_BRIDGE_OWNER_TOKEN"
+
+
+def _take_owner_token() -> str | None:
+    """Remove the ownership token from this process's environment and return it.
+
+    Popping it keeps capture and model subprocesses from inheriting it.
+    """
+    return os.environ.pop(_OWNER_TOKEN_ENV, None) or None
+
+
 def _worker_command(
     socket_path: Path,
     *,
     owner_pids: Sequence[int] = (),
-    owner_token: str | None = None,
     debug: bool = False,
 ) -> list[str]:
     command = [
@@ -198,8 +210,6 @@ def _worker_command(
     ]
     for pid in owner_pids:
         command.extend(("--owner-pid", str(pid)))
-    if owner_token:
-        command.extend(("--owner-token", owner_token))
     if debug:
         command.append("--debug")
     return command
@@ -211,19 +221,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--worker", action="store_true")
     parser.add_argument("--max-restarts", type=int, default=DEFAULT_RESTART_LIMIT)
     parser.add_argument("--owner-pid", action="append", type=int, default=[])
-    parser.add_argument(
-        "--owner-token", default=os.environ.get("SCARECROW_BRIDGE_OWNER_TOKEN")
-    )
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args(argv)
+    owner_token = _take_owner_token()
     debug = _debug_requested(args.debug)
     _emit_startup_phase("bridge_log_configuring")
     _configure_bridge_logging(worker=args.worker, debug=debug)
     socket_path = args.socket or default_socket_path()
     owner_pids = list(args.owner_pid)
-    if not owner_pids:
-        with contextlib.suppress(ValueError):
-            owner_pids.append(int(os.environ.get("SCARECROW_BRIDGE_OWNER_PID", "")))
+    app_pid: int | None = None
+    with contextlib.suppress(ValueError):
+        app_pid = int(os.environ.get("SCARECROW_BRIDGE_OWNER_PID", ""))
+    if not owner_pids and app_pid is not None:
+        owner_pids.append(app_pid)
     if args.worker:
         from scarecrow.config import config
 
@@ -232,8 +242,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _emit_startup_phase("worker_runtime_recovery")
         server = NativeBridgeServer(
             socket_path,
-            owner_token=args.owner_token,
+            owner_token=owner_token,
             owner_pids=owner_pids,
+            peer_pid=app_pid,
         )
         with _termination_signals() as cleaning_up:
             try:
@@ -248,7 +259,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         _worker_command(
             socket_path,
             owner_pids=[*owner_pids, os.getpid()],
-            owner_token=args.owner_token,
             debug=debug,
         ),
         max_restarts=args.max_restarts,
@@ -256,6 +266,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             **os.environ,
             "SCARECROW_BRIDGE_SOCKET": str(socket_path),
             "PYTHONUNBUFFERED": "1",
+            **({_OWNER_TOKEN_ENV: owner_token} if owner_token else {}),
         },
     )
     with _termination_signals() as cleaning_up:
