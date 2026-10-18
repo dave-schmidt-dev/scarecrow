@@ -36,6 +36,11 @@ from scarecrow.live_speaker_changes import (
     select_speech_window,
     unit,
 )
+from scarecrow.live_speaker_embedder import (
+    MAX_EMBED_FAILURES,
+    EmbedderSlot,
+    EmbedderUnavailableError,
+)
 from scarecrow.live_speaker_embedder import ProcessEmbedder as ProcessEmbedder
 from scarecrow.live_speaker_embedder import _child_main as _child_main
 from scarecrow.live_speaker_labels import append_op, journal_transaction, read_ops
@@ -115,6 +120,7 @@ class _Session:
     library: object | None = None
     library_loaded: bool = False
     failed: bool = False
+    embed_failures: int = 0  # turns skipped after an error, see MAX_EMBED_FAILURES
     roster: RosterState | None = None  # closed-set classifier state
     job_ids: list[str] = field(default_factory=list)  # in-flight job's line ids
     covered: set[str] = field(default_factory=set)  # those with a detect op
@@ -147,7 +153,7 @@ class LiveSpeakerDetector:
         queue_size: int = QUEUE_SIZE,
         stop_timeout: float = 2.0,
     ) -> None:
-        self._embedder_factory, self._library_loader = embedder_factory, library_loader
+        self._library_loader = library_loader
         self._cluster_threshold = cluster_threshold
         self._change_threshold = change_threshold
         self._split_enabled = split_enabled
@@ -156,7 +162,7 @@ class LiveSpeakerDetector:
         self._lock = threading.Lock()
         self._session: _Session | None = None
         self._thread: threading.Thread | None = None
-        self._embedder = None
+        self._embedder = EmbedderSlot(embedder_factory)
         self._in_flight = 0
         self.dropped = 0
         self.embeddings = 0
@@ -180,8 +186,8 @@ class LiveSpeakerDetector:
         """Stop the worker and child within ``stop_timeout``; never raise."""
         try:
             with self._lock:
-                state, thread, embedder = self._session, self._thread, self._embedder
-                self._session = self._thread = self._embedder = None
+                state, thread = self._session, self._thread
+                self._session = self._thread = None
             if state is not None:
                 with contextlib.suppress(queue.Empty):
                     while True:
@@ -190,8 +196,7 @@ class LiveSpeakerDetector:
                 state.jobs.put_nowait(None)
             if thread is not None:
                 thread.join(self._stop_timeout / 2)
-            if embedder is not None:
-                embedder.close()
+            self._embedder.drop()
             if thread is not None and thread.is_alive():
                 thread.join(self._stop_timeout / 2)
             if state is not None and self.dropped:
@@ -260,9 +265,8 @@ class LiveSpeakerDetector:
             try:
                 self._process(state, job)
             except Exception as exc:
-                if self._current(state):
-                    self._fail(state, exc)
-                return
+                if self._current(state) and not self._skip_failed_turn(state, exc):
+                    return
             finally:
                 with self._lock:
                     self._in_flight -= 1
@@ -280,30 +284,36 @@ class LiveSpeakerDetector:
             state.lost["invalidated"] += 1
             state.lost["lost_segments"] += len(missing)
 
+    def _skip_failed_turn(self, state: _Session, exc: BaseException) -> bool:
+        """Skip one failed turn; False once the session's budget is spent.
+
+        A dead embedding child is dropped so the next turn respawns it; any
+        other error keeps the child. Either way only this turn loses its label.
+        """
+        state.embed_failures += 1
+        if state.embed_failures >= MAX_EMBED_FAILURES:
+            self._fail(state, exc)
+            return False
+        log.warning(
+            "Live speaker turn skipped (%d/%d failures): %s",
+            state.embed_failures,
+            MAX_EMBED_FAILURES,
+            exc,
+        )
+        if isinstance(exc, EmbedderUnavailableError):
+            self._embedder.drop()
+        return True
+
     def _fail(self, state: _Session, exc: BaseException) -> None:
         with self._lock:
             state.failed = True
-            embedder, self._embedder = self._embedder, None
         log.warning("Live speaker detection stopped for this session: %s", exc)
-        if embedder is not None:
-            embedder.close()
+        self._embedder.drop()
         if self._on_notice is not None:
             try:
                 self._on_notice(NOTICE)
             except Exception:
                 log.debug("Live speaker notice failed", exc_info=True)
-
-    def _get_embedder(self, state: _Session):
-        with self._lock:
-            if self._embedder is not None:
-                return self._embedder
-        embedder = self._embedder_factory()
-        with self._lock:
-            if self._session is state and self._embedder is None:
-                self._embedder = embedder
-                return embedder
-        embedder.close()  # the session ended while the child was starting
-        return None
 
     def _process(self, state: _Session, job: tuple) -> None:
         entry_id, source, pcm, rate, words = job
@@ -311,7 +321,7 @@ class LiveSpeakerDetector:
         window = select_speech_window(audio, rate)
         if rate != SAMPLE_RATE or window is None:
             return
-        embedder = self._get_embedder(state)
+        embedder = self._embedder.get(lambda: self._current(state))
         if embedder is None:
             return
         duration = len(audio) / rate
@@ -773,26 +783,3 @@ class LiveSpeakerDetector:
             else ()
         )
         return select_high_library_name(matches, preferences)
-
-
-def detector_for_runtime(runtime, cfg) -> LiveSpeakerDetector | None:
-    """Build the runtime's detector, or ``None`` (nothing loaded) when disabled.
-
-    Snapshots go through ``handle_live_speaker_op``; notices go straight to
-    ``emit_status`` so no warning line reaches ``transcript.jsonl``.
-    """
-    if not getattr(cfg, "LIVE_SPEAKER_DETECTION", False):
-        return None
-
-    def snapshot() -> None:
-        handler = getattr(runtime, "handle_live_speaker_op", None)
-        if callable(handler):
-            handler({"op": "snapshot"})
-
-    return LiveSpeakerDetector(
-        cluster_threshold=float(cfg.LIVE_SPEAKER_CLUSTER_THRESHOLD),
-        change_threshold=float(cfg.LIVE_SPEAKER_CHANGE_THRESHOLD),
-        split_enabled=bool(cfg.LIVE_SPLIT_ENABLED),
-        on_snapshot=snapshot,
-        on_notice=lambda message: runtime.emit_status(message, warning=True),
-    )

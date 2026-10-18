@@ -1,17 +1,32 @@
 """Speaker embedding model served from a dedicated spawn child.
 
 Live speaker detection embeds turn windows through :class:`ProcessEmbedder`,
-whose child process loads the model from the local cache only.
+whose child process loads the model from the local cache only, and holds it in
+an :class:`EmbedderSlot` that respawns a dead child within a failure budget.
 """
 
 from __future__ import annotations
 
 import contextlib
 import multiprocessing
+import threading
+from collections.abc import Callable
 
 import numpy as np
 
 from scarecrow.speaker_library.primitives import EMBEDDING_MODEL_ID
+
+# Failed turns a session tolerates before live speaker detection stops for it.
+MAX_EMBED_FAILURES = 3
+
+
+class EmbedderUnavailableError(RuntimeError):
+    """The embedding child timed out or its pipe broke; it must be replaced.
+
+    After a timeout the child may still answer the abandoned request, so the
+    next reply on the pipe would belong to the wrong turn. The embedder stops
+    the child instead of ever reading from that pipe again.
+    """
 
 
 def _child_main(conn, model_id: str) -> None:  # pragma: no cover - spawn child
@@ -67,20 +82,36 @@ class ProcessEmbedder:
         self._timeouts = (load_timeout, job_timeout)
         self.job_timeout = job_timeout
         self._ready = False
+        self._dead = False
+
+    def _unavailable(self, exc: BaseException) -> EmbedderUnavailableError:
+        self._dead = True
+        self.close()
+        return EmbedderUnavailableError(f"speaker embedding child unavailable: {exc}")
 
     def _receive(self, timeout: float):
-        if not self._conn.poll(timeout):
-            raise TimeoutError("speaker embedding child did not answer in time")
-        message = self._conn.recv()
+        try:
+            if not self._conn.poll(timeout):
+                raise TimeoutError("speaker embedding child did not answer in time")
+            message = self._conn.recv()
+        except (TimeoutError, EOFError, OSError) as exc:
+            raise self._unavailable(exc) from exc
         if message[0] == "error":
             raise RuntimeError(f"speaker embedding child failed: {message[1]}")
         return message
 
     def embed(self, pcm: np.ndarray, sample_rate: int) -> np.ndarray:
+        if self._dead:
+            raise EmbedderUnavailableError("speaker embedding child was stopped")
         if not self._ready:
             self._receive(self._timeouts[0])
             self._ready = True
-        self._conn.send(("embed", np.ascontiguousarray(pcm, np.float32), sample_rate))
+        try:
+            self._conn.send(
+                ("embed", np.ascontiguousarray(pcm, np.float32), sample_rate)
+            )
+        except (OSError, ValueError) as exc:
+            raise self._unavailable(exc) from exc
         return np.asarray(self._receive(self._timeouts[1])[1], dtype=np.float64)
 
     def close(self, timeout: float = 2.0) -> None:
@@ -96,3 +127,43 @@ class ProcessEmbedder:
                     self._proc.join(timeout / 3)
         with contextlib.suppress(Exception):
             self._conn.close()
+
+
+class EmbedderSlot:
+    """The detector's lazily built embedder; dropped to be respawned on demand.
+
+    ``factory`` blocks while a child loads the model, so it runs outside the
+    slot lock. ``live`` says whether the asking session is still current; an
+    embedder built for a session that ended meanwhile is closed, never kept.
+    Lock order is slot, then the caller's lock inside ``live``.
+    """
+
+    def __init__(self, factory: Callable[[], object]) -> None:
+        self._factory = factory
+        self._lock = threading.Lock()
+        self._embedder = None
+
+    @property
+    def current(self):
+        with self._lock:
+            return self._embedder
+
+    def get(self, live: Callable[[], bool]):
+        """Return the live session's embedder, building one if needed."""
+        embedder = self.current
+        if embedder is not None:
+            return embedder if live() else None
+        embedder = self._factory()
+        with self._lock:
+            if self._embedder is None and live():
+                self._embedder = embedder
+                return embedder
+        embedder.close()
+        return None
+
+    def drop(self) -> None:
+        """Close the current embedder, if any; the next :meth:`get` respawns."""
+        with self._lock:
+            embedder, self._embedder = self._embedder, None
+        if embedder is not None:
+            embedder.close()

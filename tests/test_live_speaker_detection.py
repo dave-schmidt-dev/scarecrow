@@ -27,10 +27,10 @@ from scarecrow.live_speaker_detection import (
     NOTICE,
     LiveSpeakerDetector,
     ProcessEmbedder,
-    detector_for_runtime,
     select_speech_window,
 )
 from scarecrow.live_speaker_labels import append_op, fold, read_ops
+from scarecrow.live_speaker_runtime import detector_for_runtime
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.recording_document_io import load_source_entries
 from scarecrow.session import Session
@@ -417,7 +417,7 @@ def test_state_resets_between_sessions(tmp_path):
 def test_flag_off_builds_nothing():
     assert detector_for_runtime(object(), Config(LIVE_SPEAKER_DETECTION=False)) is None
     det = detector_for_runtime(object(), Config())
-    assert isinstance(det, LiveSpeakerDetector) and det._embedder is None
+    assert isinstance(det, LiveSpeakerDetector) and det._embedder.current is None
 
 
 def test_split_line_yields_split_and_two_sub_detects(tmp_path):

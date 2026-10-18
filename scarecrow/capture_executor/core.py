@@ -241,7 +241,7 @@ class HeadlessCaptureExecutor(
         publisher = getattr(runtime, "live_publisher", None)
         if publisher is not None:
             from scarecrow.batch_jobs.live_sink import LiveSessionBinder
-            from scarecrow.live_speaker_detection import detector_for_runtime as det
+            from scarecrow.live_speaker_runtime import detector_for_runtime as det
             from scarecrow.live_summary import LiveSummaryScheduler
 
             cfg = self._default_cfg()
