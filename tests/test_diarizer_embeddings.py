@@ -19,7 +19,15 @@ from scarecrow.diarizer import (
     _diarization_path,
     _embeddings_path,
     _run_diarization,
+    diar_pipeline,
 )
+
+
+@pytest.fixture(autouse=True)
+def _skip_audio_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These fakes ignore pipeline input, so the audio stubs are never decoded."""
+    monkeypatch.setattr(diar_pipeline, "_load_waveform", lambda path: {"path": path})
+
 
 # ---------------------------------------------------------------------------
 # Embeddings sidecar — fake pipeline helpers

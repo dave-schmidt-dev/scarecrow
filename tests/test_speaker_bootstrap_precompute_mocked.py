@@ -25,6 +25,15 @@ from tests._speaker_bootstrap_support import (
     _write_transcript,
 )
 
+
+@pytest.fixture(autouse=True)
+def _skip_audio_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These fakes ignore pipeline input, so the audio stubs are never decoded."""
+    from scarecrow.diarizer import diar_pipeline
+
+    monkeypatch.setattr(diar_pipeline, "_load_waveform", lambda path: {"path": path})
+
+
 # ---------------------------------------------------------------------------
 # Fake pipeline helpers (copied from test_diarizer.py pattern)
 # ---------------------------------------------------------------------------
