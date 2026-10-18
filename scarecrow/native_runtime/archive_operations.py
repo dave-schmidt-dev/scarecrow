@@ -26,6 +26,7 @@ from scarecrow.recording_document import (
 from scarecrow.runtime_protocol import CommandName, RuntimeErrorCode, RuntimeResponse
 
 from .archive_component_jobs import ARCHIVE_JOB_COMMANDS
+from .archive_requests import failure_code, log_failure
 from .primitives import log
 from .report_jobs import REPORT_COMMANDS, dispatch_report_command
 
@@ -424,13 +425,15 @@ class ArchiveOperationsMixin:
                 payload=result,
                 command=command.name.value,
             )
-        except (ValueError, TypeError, KeyError, OSError):
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            reason = failure_code(exc, "archive_job_rejected")
+            log_failure("command", command.name.value, "-", reason, exc)
             return RuntimeResponse(
                 command.request_id,
                 False,
                 self.state,
                 error_code=RuntimeErrorCode.INVALID_COMMAND,
-                error="archive_job_rejected",
+                error=reason,
                 command=command.name.value,
             )
 

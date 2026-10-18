@@ -474,6 +474,7 @@ TEST_FILES=(
   tests/test_native_summary_versions.py
   tests/test_archive_component_jobs.py
   tests/test_archive_model_cancellation.py
+  tests/test_archive_job_path.py
   tests/test_summary_templates.py
   tests/test_summary_context_plan.py
   tests/test_summary_live_draft.py
