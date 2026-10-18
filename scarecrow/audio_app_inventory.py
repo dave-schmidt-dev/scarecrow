@@ -206,6 +206,11 @@ class AudioAppInventory:
                     self._error = "app inventory unsubscribe unavailable"
 
     @property
+    def has_provider(self) -> bool:
+        """Whether any process observation source was injected at all."""
+        return self._provider is not None
+
+    @property
     def self_bundle_ids(self) -> frozenset[str]:
         with self._lock:
             return self._self_ids

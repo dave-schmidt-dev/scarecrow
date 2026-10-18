@@ -31,6 +31,7 @@ class CaptureExecutor:
     capture_inventory = CaptureControlsMixin.capture_inventory
     update_capture_preferences = CaptureControlsMixin.update_capture_preferences
     capture_controls_snapshot = CaptureControlsMixin.capture_controls_snapshot
+    app_routing_available = CaptureControlsMixin.app_routing_available
     close_capture_controls = CaptureControlsMixin.close_capture_controls
 
     def __init__(

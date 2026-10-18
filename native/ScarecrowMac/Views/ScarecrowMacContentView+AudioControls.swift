@@ -122,9 +122,14 @@ struct ScarecrowCaptureAudioPopover: View {
 
     private var appRouting: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            if model.supportsCapturePreferences {
+            if model.supportsCapturePreferences, model.needsCaptureRoutingReset {
+                // Only/Except cannot filter here; a saved filter only turns system audio off.
+                action("Use all apps", id: "routing.reset-all", symbolName: "speaker.wave.2",
+                       enabled: model.canSelectCaptureRoutingMode) { model.selectRoutingMode(.all) }
+                    .disabled(!model.canSelectCaptureRoutingMode)
+            } else if model.supportsCapturePreferences, model.offeredCaptureRoutingModes.count > 1 {
                 HStack(spacing: ScarecrowDesign.Spacing.xs) {
-                    ForEach([ScarecrowCaptureRoutingMode.all, .include, .exclude], id: \.rawValue) { mode in
+                    ForEach(model.offeredCaptureRoutingModes, id: \.rawValue) { mode in
                         action(mode == .all ? "All" : mode == .include ? "Only selected" : "Except selected",
                                id: "routing.\(mode.rawValue)", selected: model.desiredRoutingMode == mode,
                                enabled: model.canSelectCaptureRoutingMode) { model.selectRoutingMode(mode) }
@@ -159,7 +164,7 @@ struct ScarecrowCaptureAudioPopover: View {
             }
             notice(model.captureRoutingLabel, id: "scarecrow.audio.routing.status", font: .callout,
                    textColor: NSColor(Color.scarecrowTextSecondary))
-            if model.desiredRoutingMode != .all {
+            if model.desiredRoutingMode != .all, !model.isAppRoutingUnavailable {
                 Text("Filters direct system audio. Other playback may still reach the microphone.")
                     .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
             }

@@ -54,6 +54,18 @@ class CaptureControlsMixin:
             if message is not None:
                 runtime.emit_status(message, warning=True)
 
+    def app_routing_available(self) -> bool:
+        """Whether Only/Except selections can ever filter system audio here.
+
+        False when the host gate is closed or no app inventory provider exists.
+        A saved include/exclude then only fences system audio off, so clients
+        offer All alone. Persisted intent is reported, never rewritten.
+        """
+        gate = False
+        with suppress(AttributeError, RuntimeError):
+            gate = self._default_cfg().ROUTING_HOST_GATE_OPEN is True
+        return gate and self._app_inventory.has_provider
+
     def capture_preferences(self) -> dict[str, object]:
         """Return persisted intent, surfacing corrupt/read-denied stores."""
         self._preferences_store.self_bundle_ids |= self._app_inventory.self_bundle_ids
@@ -324,6 +336,7 @@ class CaptureControlsMixin:
                 }
             result = {
                 "preferences": desired,
+                "app_routing_available": self.app_routing_available(),
                 "inventory": self.capture_inventory(),
                 "recording": bool(getattr(self, "_recording", False)),
                 "paused": bool(getattr(self, "_paused", False)),

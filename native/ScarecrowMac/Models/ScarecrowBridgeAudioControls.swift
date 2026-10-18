@@ -168,10 +168,13 @@ public struct ScarecrowCaptureSnapshot: Codable, Equatable, Sendable {
     public let mute: ScarecrowCaptureChannels<ScarecrowCaptureMuteStatus>?
     public let gain: ScarecrowCaptureChannels<ScarecrowCaptureGainStatus>?
     public let routing: ScarecrowCaptureRouting?
+    /// False when Only/Except can never filter on this recorder; nil from older recorders.
+    public let appRoutingAvailable: Bool?
 
     enum CodingKeys: String, CodingKey {
         case preferences, inventory, recording, paused, mute, gain, routing
         case routingDetailsVersion = "routing_details_version"
+        case appRoutingAvailable = "app_routing_available"
         case captureGeneration = "capture_generation"
         case activeDeviceID = "active_device_id"
     }

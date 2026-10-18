@@ -1,0 +1,140 @@
+"""ROUTING-DEAD-END: the owner reports whether Only/Except can ever filter."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from scarecrow.audio_app_inventory import AppObservation, AudioAppInventory
+from scarecrow.capture_executor import HeadlessCaptureExecutor
+from scarecrow.capture_preferences import CapturePreferencesStore
+from scarecrow.config import Config
+from scarecrow.native_runtime import RuntimeCoordinator
+from scarecrow.native_runtime.primitives import NullCaptureOwner
+from tests._native_runtime_support import command
+
+# The owner's saved state on 2026-10-17: Only selected with no apps, rev 2.
+SAVED_EMPTY_INCLUDE = {
+    "schema_version": 1,
+    "revision": 2,
+    "routing_mode": "include",
+    "include_bundle_ids": [],
+    "exclude_bundle_ids": [],
+    "mic_gain": "normal",
+    "sys_gain": "normal",
+}
+
+
+def _saved_store(tmp_path):
+    path = tmp_path / "capture-preferences.json"
+    path.write_text(json.dumps(SAVED_EMPTY_INCLUDE))
+    return CapturePreferencesStore(path)
+
+
+def _owner(store, *, gate=False, provider=None):
+    cfg = Config()
+    cfg.ROUTING_HOST_GATE_OPEN = gate
+    inventory = AudioAppInventory(provider) if provider is not None else None
+    return HeadlessCaptureExecutor(
+        cfg=cfg, preferences_store=store, app_inventory=inventory
+    )
+
+
+def _provider():
+    return [AppObservation("com.example.app", 111)]
+
+
+def test_production_defaults_report_app_routing_unavailable(tmp_path):
+    owner = HeadlessCaptureExecutor(
+        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json")
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+    try:
+        for option in ({}, {"routing_details_version": 1}):
+            response = runtime.dispatch(command("capture_snapshot", **option))
+            assert response.ok
+            assert response.payload["app_routing_available"] is False
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("gate", "provider", "expected"),
+    [
+        (False, None, False),
+        (True, None, False),
+        (False, _provider, False),
+        (True, _provider, True),
+    ],
+)
+def test_availability_needs_open_gate_and_inventory_provider(
+    tmp_path, gate, provider, expected
+):
+    owner = _owner(
+        CapturePreferencesStore(tmp_path / "prefs.json"), gate=gate, provider=provider
+    )
+    assert owner.app_routing_available() is expected
+    assert owner.capture_controls_snapshot()["app_routing_available"] is expected
+
+
+def test_owner_without_config_reports_unavailable(tmp_path):
+    owner = NullCaptureOwner(
+        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json"),
+        app_inventory=AudioAppInventory(_provider),
+    )
+    assert owner.capture_controls_snapshot()["app_routing_available"] is False
+
+
+def test_saved_empty_include_is_reported_without_rewriting_preferences(tmp_path):
+    store = _saved_store(tmp_path)
+    before = store.path.read_bytes()
+    owner = _owner(store)
+    runtime = RuntimeCoordinator(capture=owner)
+    try:
+        for option in ({}, {"routing_details_version": 1}):
+            response = runtime.dispatch(command("capture_snapshot", **option))
+            assert response.ok
+            assert response.payload["app_routing_available"] is False
+            assert response.payload["preferences"]["routing_mode"] == "include"
+            assert response.payload["preferences"]["revision"] == 2
+            assert response.payload["routing"]["state"] == "unsupported"
+    finally:
+        runtime.shutdown()
+    assert store.path.read_bytes() == before
+
+
+def test_saved_include_fences_system_audio_until_explicit_all(tmp_path):
+    store = _saved_store(tmp_path)
+    assert _owner(store)._system_capture_mode == "strict"
+    owner = _owner(store)
+    runtime = RuntimeCoordinator(capture=owner)
+    try:
+        reset = runtime.dispatch(
+            command(
+                "capture_preferences_update",
+                changes={"routing_mode": "all"},
+                expected_revision=2,
+            )
+        )
+        assert reset.ok
+        assert reset.payload["preferences"]["routing_mode"] == "all"
+        assert reset.payload["app_routing_available"] is False
+    finally:
+        runtime.shutdown()
+    saved = json.loads(store.path.read_text())
+    assert saved["routing_mode"] == "all" and saved["revision"] == 3
+    # The next capture owner admits ordinary system audio again.
+    assert _owner(store)._system_capture_mode == "legacy_unqualified"
+
+
+def test_snapshot_does_not_query_provider_for_availability(tmp_path):
+    def forbidden():
+        pytest.fail("availability must not observe processes")
+
+    cfg = SimpleNamespace(ROUTING_HOST_GATE_OPEN=True)
+    owner = _owner(CapturePreferencesStore(tmp_path / "prefs.json"))
+    owner._app_inventory = AudioAppInventory(forbidden)
+    owner._cfg = cfg
+    assert owner.app_routing_available() is True

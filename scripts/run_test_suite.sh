@@ -166,6 +166,7 @@ TEST_FILES=(
   tests/test_speaker_library_legacy_writer.py
   tests/test_speaker_identity_migration.py
   tests/test_capture_controls.py
+  tests/test_capture_routing_availability.py
   tests/test_capture_all_baseline_restore.py
   tests/test_capture_test_readiness.py
   tests/test_capture_routing_liveness.py

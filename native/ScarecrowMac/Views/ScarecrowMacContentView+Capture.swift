@@ -244,11 +244,20 @@ extension ScarecrowMacContentView {
                 }
                 if [.idle, .stopped, .discarded].contains(model.runtimeState),
                    let notice = model.captureRoutingScopeNotice {
-                    Text(notice)
-                        .scarecrowFont(.caption)
-                        .foregroundStyle(model.captureRoutingStartNotice == nil
-                            ? Color.scarecrowTextSecondary : Color.scarecrowWarning)
-                        .accessibilityIdentifier("scarecrow.capture.routing-readiness")
+                    HStack(spacing: ScarecrowDesign.Spacing.s) {
+                        Text(notice)
+                            .scarecrowFont(.caption)
+                            .foregroundStyle(model.captureRoutingStartNotice == nil
+                                ? Color.scarecrowTextSecondary : Color.scarecrowWarning)
+                            .accessibilityIdentifier("scarecrow.capture.routing-readiness")
+                        if model.needsCaptureRoutingReset {
+                            // One explicit click restores system audio; nothing rewrites it unasked.
+                            Button("Use all apps") { model.selectRoutingMode(.all) }
+                                .buttonStyle(ScarecrowMacActionButtonStyle())
+                                .disabled(!model.canSelectCaptureRoutingMode)
+                                .accessibilityIdentifier("scarecrow.capture.routing.reset-all")
+                        }
+                    }
                 }
 
                 if let notice = model.legacyRecoveryNotice {
