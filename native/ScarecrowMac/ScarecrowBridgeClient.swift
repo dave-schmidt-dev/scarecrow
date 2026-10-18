@@ -6,8 +6,14 @@ import ScarecrowShared
 public protocol ScarecrowBridgeOwnedChild: AnyObject {
     var isRunning: Bool { get }
     var exitStatus: Int32? { get }
+    /// The launched process, whose descendant must own the bridge socket.
+    var processIdentifier: pid_t? { get }
     func terminate()
     func forceKill()
+}
+
+public extension ScarecrowBridgeOwnedChild {
+    var processIdentifier: pid_t? { nil }
 }
 
 @MainActor
@@ -16,6 +22,12 @@ public protocol ScarecrowBridgeTransport: AnyObject {
     /// Returns nil only when the finite read deadline expires.
     func readFrame(timeout: TimeInterval) async throws -> Data?
     func close()
+    /// Kernel-reported pid of the listening process, when the transport knows it.
+    var peerProcessIdentifier: pid_t? { get }
+}
+
+public extension ScarecrowBridgeTransport {
+    var peerProcessIdentifier: pid_t? { nil }
 }
 
 @MainActor
@@ -26,6 +38,7 @@ public struct ScarecrowBridgeLifecycleDependencies {
     public var connect: (String) -> (any ScarecrowBridgeTransport)?
     public var sleep: (TimeInterval) async -> Void
     public var now: () -> Date
+    public var parentProcess: (pid_t) -> pid_t?
 
     public init(
         isExecutable: @escaping (String) -> Bool,
@@ -33,7 +46,8 @@ public struct ScarecrowBridgeLifecycleDependencies {
         launch: @escaping (String, [String], [String: String]) throws -> any ScarecrowBridgeOwnedChild,
         connect: @escaping (String) -> (any ScarecrowBridgeTransport)?,
         sleep: @escaping (TimeInterval) async -> Void,
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        parentProcess: @escaping (pid_t) -> pid_t? = ScarecrowBridgePeer.parentProcess(of:)
     ) {
         self.isExecutable = isExecutable
         self.endpointExists = endpointExists
@@ -41,6 +55,7 @@ public struct ScarecrowBridgeLifecycleDependencies {
         self.connect = connect
         self.sleep = sleep
         self.now = now
+        self.parentProcess = parentProcess
     }
 
     fileprivate static var live: Self {
@@ -75,18 +90,6 @@ public struct ScarecrowBridgeLifecycleDependencies {
     }
 }
 
-enum ScarecrowBridgeSocketAddress {
-    static let pathCapacity = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
-    static let headerLength = MemoryLayout<UInt8>.size + MemoryLayout<sa_family_t>.size
-
-    static func length(pathByteCount: Int) -> socklen_t? {
-        guard pathByteCount > 0, pathByteCount <= pathCapacity else { return nil }
-        let length = headerLength + pathByteCount
-        guard length <= MemoryLayout<sockaddr_un>.size, length <= Int(UInt8.max) else { return nil }
-        return socklen_t(length)
-    }
-}
-
 @MainActor
 private final class ScarecrowBridgeProcess: ScarecrowBridgeOwnedChild {
     private let process: Process
@@ -98,164 +101,9 @@ private final class ScarecrowBridgeProcess: ScarecrowBridgeOwnedChild {
     }
     var isRunning: Bool { process.isRunning }
     var exitStatus: Int32? { process.isRunning ? nil : process.terminationStatus }
+    var processIdentifier: pid_t? { process.processIdentifier }
     func terminate() { if process.isRunning { process.terminate() } }
     func forceKill() { if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) } }
-}
-
-@MainActor
-private final class ScarecrowBridgeSocketTransport: ScarecrowBridgeTransport {
-    private final class State: @unchecked Sendable {
-        private let lock = NSLock()
-        private var descriptor: Int32
-        private var buffer = Data()
-        private var activeReads = 0
-        private var closing = false
-
-        init(descriptor: Int32) { self.descriptor = descriptor }
-
-        func write(_ data: Data) throws {
-            lock.lock()
-            defer { lock.unlock() }
-            guard descriptor >= 0, !closing else { throw ScarecrowBridgeClientError.invalidFrame }
-            try data.withUnsafeBytes { bytes in
-                var offset = 0
-                while offset < bytes.count {
-                    let count = Darwin.write(descriptor, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
-                    guard count > 0 else { throw ScarecrowBridgeClientError.invalidFrame }
-                    offset += count
-                }
-            }
-        }
-
-        func readFrame(timeout: TimeInterval) throws -> Data? {
-            lock.lock()
-            guard descriptor >= 0, !closing else {
-                lock.unlock()
-                throw ScarecrowBridgeClientError.invalidFrame
-            }
-            let readDescriptor = descriptor
-            activeReads += 1
-            lock.unlock()
-            defer { finishRead() }
-
-            let deadline = Date().addingTimeInterval(max(0.01, timeout))
-            while Date() < deadline {
-                lock.lock()
-                if let newline = buffer.firstIndex(of: 0x0A) {
-                    let frame = Data(buffer[..<newline])
-                    buffer.removeSubrange(...newline)
-                    lock.unlock()
-                    return frame
-                }
-                let unavailable = closing || descriptor != readDescriptor
-                lock.unlock()
-                if unavailable { throw ScarecrowBridgeClientError.invalidFrame }
-
-                var descriptorPoll = pollfd(fd: readDescriptor, events: Int16(POLLIN), revents: 0)
-                let remaining = max(1, min(50, Int32(deadline.timeIntervalSinceNow * 1_000)))
-                let result = Darwin.poll(&descriptorPoll, 1, remaining)
-                if result < 0 {
-                    if errno == EINTR { continue }
-                    throw ScarecrowBridgeClientError.invalidFrame
-                }
-                if result == 0 { continue }
-
-                lock.lock()
-                guard !closing, descriptor == readDescriptor else {
-                    lock.unlock()
-                    throw ScarecrowBridgeClientError.invalidFrame
-                }
-                var bytes = [UInt8](repeating: 0, count: 4_096)
-                let count = Darwin.read(readDescriptor, &bytes, bytes.count)
-                if count > 0 { buffer.append(contentsOf: bytes.prefix(count)) }
-                lock.unlock()
-                guard count > 0 else { throw ScarecrowBridgeClientError.invalidFrame }
-            }
-            return nil
-        }
-
-        func close() {
-            lock.lock()
-            guard descriptor >= 0, !closing else { lock.unlock(); return }
-            closing = true
-            _ = Darwin.shutdown(descriptor, SHUT_RDWR)
-            if activeReads == 0 {
-                Darwin.close(descriptor)
-                descriptor = -1
-                buffer.removeAll()
-            }
-            lock.unlock()
-        }
-
-        private func finishRead() {
-            lock.lock()
-            activeReads -= 1
-            if closing, activeReads == 0, descriptor >= 0 {
-                Darwin.close(descriptor)
-                descriptor = -1
-                buffer.removeAll()
-            }
-            lock.unlock()
-        }
-
-        deinit { close() }
-    }
-
-    private let state: State
-
-    private init(descriptor: Int32) { state = State(descriptor: descriptor) }
-
-    static func connect(path: String) -> (any ScarecrowBridgeTransport)? {
-        let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard descriptor >= 0 else { return nil }
-        var noSignal = Int32(1)
-        guard setsockopt(
-            descriptor,
-            SOL_SOCKET,
-            SO_NOSIGPIPE,
-            &noSignal,
-            socklen_t(MemoryLayout<Int32>.size)) == 0 else {
-            Darwin.close(descriptor)
-            return nil
-        }
-        var address = sockaddr_un()
-        let bytes = Array(path.utf8CString)
-        guard let length = ScarecrowBridgeSocketAddress.length(pathByteCount: bytes.count) else {
-            Darwin.close(descriptor)
-            return nil
-        }
-        address.sun_len = UInt8(length)
-        address.sun_family = sa_family_t(AF_UNIX)
-        let pathCapacity = MemoryLayout.size(ofValue: address.sun_path)
-        path.withCString { source in
-            withUnsafeMutablePointer(to: &address.sun_path.0) { destination in
-                _ = strlcpy(destination, source, pathCapacity)
-            }
-        }
-        let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(descriptor, $0, length)
-            }
-        }
-        guard result == 0 else {
-            Darwin.close(descriptor)
-            return nil
-        }
-        return ScarecrowBridgeSocketTransport(descriptor: descriptor)
-    }
-
-    func write(_ data: Data) throws {
-        try state.write(data)
-    }
-
-    func readFrame(timeout: TimeInterval) async throws -> Data? {
-        let state = state
-        return try await Task.detached(priority: .userInitiated) {
-            try state.readFrame(timeout: timeout)
-        }.value
-    }
-
-    func close() { state.close() }
 }
 
 @MainActor
@@ -621,6 +469,13 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
             }
             observedEndpoint = observedEndpoint || dependencies.endpointExists(socketPath)
             if let transport = dependencies.connect(socketPath) {
+                guard ownsPeer(transport, child: child) else {
+                    // Another process holds the endpoint: never hand it the token.
+                    observedStaleEndpoint = true
+                    transport.close()
+                    await dependencies.sleep(min(0.05, socketConnectTimeout))
+                    continue
+                }
                 do {
                     try transport.write(ScarecrowBridgeFrameParser.hello(ownerToken: ownerToken))
                     let acknowledgement: Data?
@@ -662,6 +517,12 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
             ? .staleEndpoint
             : (observedEndpoint ? .socketRefused : .socketReadinessTimeout)
         throw lifecycle(.socketReadiness, kind, child: child, startedAt: startedAt)
+    }
+
+    private func ownsPeer(_ transport: any ScarecrowBridgeTransport, child: any ScarecrowBridgeOwnedChild) -> Bool {
+        guard let childPID = child.processIdentifier else { return true }
+        guard let peerPID = transport.peerProcessIdentifier else { return false }
+        return ScarecrowBridgePeer.descends(peerPID, from: childPID, parentOf: dependencies.parentProcess)
     }
 
     private func monitorConnection(
