@@ -29,6 +29,7 @@ from scarecrow.live_summary_child import SpawnedChild
 from scarecrow.live_summary_lifecycle import (
     LiveSummaryLifecycleMixin,
 )
+from scarecrow.live_summary_publication import DRAIN_TIMEOUT_SECONDS, emit_bounded
 from scarecrow.live_summary_requests import LiveSummaryRequestMixin
 from scarecrow.live_summary_roster import ATTRIBUTION_MAY_LAG, LiveSummaryRosterMixin
 from scarecrow.live_summary_scheduling import LiveSummarySchedulingMixin
@@ -144,9 +145,7 @@ class LiveSummaryScheduler(
         self._poll_interval = float(poll_interval)
         self._suspend_limit = float(suspend_limit)
         self._child_timeout = float(child_timeout)
-        self._lock = threading.RLock()
-        # Serializes sidecar writes and emits, which run outside ``_lock``.
-        self._publish_io_lock = threading.Lock()
+        self._init_publication()  # self._lock, the outbox and its drain lock
         self._reset_state()
 
     def _reset_state(self) -> None:
@@ -172,6 +171,7 @@ class LiveSummaryScheduler(
         self._unavailable_kinds: set[str] = set()  # kinds the child rejected
         self._stop_event = threading.Event()
         self._written_publication = None  # (session_dir, revision) on disk
+        self._publication_token = object()  # end() revokes it
         self._status = STATUS_OK
         self._last_refresh = self._next_allowed = self._suspended_total = 0.0
         self._overlays = {}
@@ -244,9 +244,13 @@ class LiveSummaryScheduler(
         Never writes ``summary.md`` or summary versions, and never raises.
         """
         try:
+            # First: nothing queued or in flight lands or emits after end().
+            deadline = time.monotonic() + DRAIN_TIMEOUT_SECONDS
+            self._revoke_publications(deadline)
             self._stop_event.set()
             with self._lock:
                 self._set_activity(None)
+                emit, cleared = self._emit_callback, self.activity_snapshot()
                 self._generation += 1
                 self._session_epoch += 1
                 self._job_id += 1
@@ -260,6 +264,8 @@ class LiveSummaryScheduler(
                 self._in_flight = False
                 self._abandoned_current = False
                 self._abandoned_generation = 0
+            if emit is not None and cleared is not None:
+                emit_bounded(emit, cleared, deadline)  # the cleared activity
             if child is not None:
                 with contextlib.suppress(Exception):
                     self._signal_fn(child.pid, signal.SIGKILL)  # works while stopped
@@ -268,10 +274,6 @@ class LiveSummaryScheduler(
             for handle in (thread, worker):
                 if handle is not None and handle is not threading.current_thread():
                     handle.join(2.0)
-            # Let an in-flight sidecar write land before Stop renames the dir.
-            io_lock = getattr(self, "_publish_io_lock", None)
-            if io_lock is not None and io_lock.acquire(timeout=2.0):
-                io_lock.release()
         except Exception:
             log.warning("Live summary teardown failed", exc_info=True)
 
@@ -363,11 +365,16 @@ class LiveSummaryScheduler(
         except OSError:
             signature = None
         with self._lock:
+            if self._session_dir is not session_dir:
+                return
             if signature == self._speaker_signature:
                 return
             self._speaker_signature = signature
         ops, _ = read_ops(session_dir)
         with self._lock:
+            # A slow read must not land in the next session's speaker state.
+            if self._session_dir is not session_dir:
+                return
             new_ops, self._seen_ops = ops[self._seen_ops :], len(ops)
             self._note_roster_history(new_ops, ops)  # against the journal still held
             self._speaker_ops = ops
@@ -534,8 +541,7 @@ class LiveSummaryScheduler(
             stored = self._stored_state
             from scarecrow.live_summary_annotations import compose
 
-            job = self._publish_locked(compose(stored, self._overlays), stored, status)
-        self._write_publication(job)
+            self._publish_locked(compose(stored, self._overlays), stored, status)
 
     def _fold(self, ops, entries) -> LiveSpeakerState:
         try:

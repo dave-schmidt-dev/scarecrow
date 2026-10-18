@@ -2,30 +2,24 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import math
-import os
-import tempfile
 import time
 from collections.abc import Mapping
 
 from scarecrow.live_summary_child import completion_metadata
-from scarecrow.live_summary_requests import SEED_FILENAME, bounded_seed
-from scarecrow.live_summary_sections import _substitute_names
-from scarecrow.live_summary_transport import (
-    SummaryTransportCapacityError,
-    capacity_error_payload,
-    snapshot_parts,
+from scarecrow.live_summary_publication import (
+    SIDECAR_SCHEMA,
+    LiveSummaryPublicationMixin,
 )
+from scarecrow.live_summary_requests import bounded_seed
+from scarecrow.live_summary_sections import _substitute_names
 
 log = logging.getLogger(__name__)
-SIDECAR_SCHEMA = 2
-SIDECAR_FILENAME = "live_summary.json"
 
 
-class LiveSummaryActivityMixin:
+class LiveSummaryActivityMixin(LiveSummaryPublicationMixin):
     """Serialize activity beside content without changing its revision or recency."""
 
     def _prepare_inference(self, child, generation: int) -> None:
@@ -122,6 +116,7 @@ class LiveSummaryActivityMixin:
             self._publish_locked(
                 self._display_source, self._stored_state, self._status, content=False
             )
+        self._drain_publications()  # a rig's plain lock does not drain itself
 
     def activity_snapshot(self, session_id=None):
         """Return bounded current status, never content, for matching reconnects."""
@@ -159,26 +154,27 @@ class LiveSummaryActivityMixin:
         status: str,
     ) -> None:
         with self._lock:
-            job = self._publish_locked(sections, stored, status)
-        self._write_publication(job)
+            self._publish_locked(sections, stored, status)
+        self._drain_publications()  # a rig's plain lock does not drain itself
 
-    def _publish_locked(self, sections, stored, status, *, content=True):
-        """Advance the revision and build its publication under ``self._lock``.
+    def _publish_locked(self, sections, stored, status, *, content=True) -> None:
+        """Advance the revision and queue its publication under ``self._lock``.
 
-        Returns the job for :meth:`_write_publication`, which the caller runs
-        after releasing the lock: the fsyncs and the emit must not hold the
-        lock that ``end()`` (and so Stop) needs.
+        The write (fsync) and the emit run once the outermost hold of the
+        lock is released (see ``live_summary_publication``).
         """
         session_dir = self._session_dir
         if session_dir is None:
-            return None
+            return
         if not content:
             if self._emit_callback is not None:
-                try:
-                    self._emit_callback(self.activity_snapshot())
-                except Exception:
-                    log.warning("Live summary activity emit failed", exc_info=True)
-            return None
+                self._queue_publication(
+                    "activity",
+                    session_dir,
+                    self.activity_snapshot(),
+                    self._emit_callback,
+                )
+            return
         names, canonical = self._name_index()
         display = _substitute_names(
             sections, names, canonical, include_attribution=True
@@ -223,90 +219,6 @@ class LiveSummaryActivityMixin:
             "summary_gaps": document["summary_gaps"],
             "annotation_status": document["annotation_status"],
         }
-        return session_dir, document, payload, self._emit_callback
-
-    def _write_publication(self, job) -> None:
-        """Write and emit one built publication, outside ``self._lock``.
-
-        Writers are serialized and in revision order: a publication built
-        before a newer one that already landed is dropped, never written over
-        it. One built before ``end()`` and not yet written is dropped too, so
-        nothing lands in or is emitted for an ended session. Never takes
-        ``self._lock`` (callers may hold it; the order is lock, then I/O).
-        """
-        if job is None:
-            return
-        io_lock = getattr(self, "_publish_io_lock", None)
-        if io_lock is None:  # a rig that skipped __init__
-            self._write_publication_serialized(job)
-            return
-        with io_lock:
-            self._write_publication_serialized(job)
-
-    def _write_publication_serialized(self, job) -> None:
-        session_dir, document, payload, emit = job
-        if getattr(self, "_session_dir", session_dir) != session_dir:
-            return
-        revision = document["revision"]
-        last = getattr(self, "_written_publication", None)
-        if last is not None and last[0] == session_dir and revision <= last[1]:
-            return
-        self._written_publication = (session_dir, revision)
-        try:
-            _write_sidecars(session_dir, document)
-        except Exception:
-            log.warning("Live summary sidecar write failed", exc_info=True)
-            return
-        if emit is None:
-            return
-        try:
-            try:
-                parts = snapshot_parts(payload)
-            except SummaryTransportCapacityError:
-                self._warnings.add("summary_transport_unavailable")
-                log.warning("Live summary transport capacity exceeded")
-                parts = [capacity_error_payload(payload)]
-            for part in parts:
-                emit(part)
-        except Exception:
-            log.warning("Live summary emit failed", exc_info=True)
-
-
-def _write_sidecars(session_dir, document) -> None:
-    """Atomically replace the sidecar, then its bounded seed hint."""
-    fd, temporary = tempfile.mkstemp(
-        dir=session_dir, prefix=".live_summary-", suffix=".tmp"
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(document, handle, ensure_ascii=False, separators=(",", ":"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, session_dir / SIDECAR_FILENAME)
-        # The full history may exceed the draft reader's legacy byte cap.
-        # This independent bounded hint never replaces that history.
-        seed_fd, seed_temp = tempfile.mkstemp(
-            dir=session_dir, prefix=".live_seed-", suffix=".tmp"
+        self._queue_publication(
+            "content", session_dir, (document, payload), self._emit_callback
         )
-        try:
-            with os.fdopen(seed_fd, "w", encoding="utf-8") as handle:
-                json.dump(
-                    {
-                        "schema": SIDECAR_SCHEMA,
-                        "revision": document["revision"],
-                        "sections": document["seed_sections"],
-                    },
-                    handle,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(seed_temp, session_dir / SEED_FILENAME)
-        finally:
-            with contextlib.suppress(OSError):
-                os.unlink(seed_temp)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(temporary)
-        raise

@@ -703,7 +703,6 @@ class LiveSummaryAnnotationMixin:
                 )
             )
             self._annotated = compose(self._stored_state, self._overlays)
-            job = self._publish_locked(
+            self._publish_locked(
                 self._annotated, self._stored_state, self._composed_status()
             )
-        self._write_publication(job)
