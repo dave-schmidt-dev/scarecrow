@@ -210,4 +210,61 @@ final class ScarecrowRecordingReportTests: XCTestCase {
         XCTAssertNotEqual(intents[0], intents[1])
         XCTAssertNotNil(model.artifact)
     }
+
+    func testFailedStatusShowsPlainReasonInsteadOfCode() async throws {
+        let f = try fixture()
+        let model = ScarecrowRecordingReportViewModel(root: f.root) { name, payload, id in
+            var status = f.status(intent: payload["intent_id"] as! String, state: "failed")
+            status["error"] = "archive_context_capacity"
+            return .init(requestID: id, command: name, ok: true, state: "stopped", payload: status)
+        }
+        model.generate(row: f.row, document: f.document); try await settle(model)
+        XCTAssertEqual(model.errorMessage, "This recording is too long for a local report.")
+        XCTAssertEqual(model.status, "Report not generated.")
+    }
+
+    func testRejectedSubmissionMapsBoundedReasonToPlainText() async throws {
+        let f = try fixture()
+        let model = ScarecrowRecordingReportViewModel(root: f.root) { name, _, id in
+            .init(requestID: id, command: name, ok: false, state: "stopped",
+                  errorCode: "invalid_command", error: "archive_output_invalid_json")
+        }
+        model.generate(row: f.row, document: f.document); try await settle(model)
+        XCTAssertEqual(model.errorMessage, "The local model's reply could not be used. Retry to generate it again.")
+    }
+
+    func testFailureMessagesNeverExposeRawCodes() {
+        let codes = ["archive_context_capacity", "archive_context_overflow", "archive_timeout",
+                     "archive_output_invalid_json", "archive_output_truncated", "archive_model_load_failed",
+                     "archive_resource_busy", "report_source_changed", "archive_job_rejected",
+                     "report_request_rejected", "something_new", nil]
+        for code in codes {
+            let message = ScarecrowRecordingReportViewModel.failureMessage(code)
+            XCTAssertFalse(message.contains("_"), "\(code ?? "nil") -> \(message)")
+            XCTAssertTrue(message.hasSuffix("."))
+        }
+        XCTAssertEqual(ScarecrowRecordingReportViewModel.failureMessage("archive_model_load_failed"),
+                       "The local summary model is unavailable. Check Models, then retry.")
+    }
+
+    func testRetryReloadsTemplatesAfterTemplateLoadFailure() async throws {
+        let f = try fixture()
+        var calls: [String] = []
+        let model = ScarecrowRecordingReportViewModel(root: f.root) { name, _, id in
+            calls.append(name)
+            guard calls.count > 1 else {
+                return .init(requestID: id, command: name, ok: false, state: "stopped", error: "report_service_closed")
+            }
+            return .init(requestID: id, command: name, ok: true, state: "stopped",
+                         payload: ["schema_version": 1, "templates": [["id": "meeting-report", "label": "Meeting Report"]]])
+        }
+        await model.loadTemplates()
+        XCTAssertTrue(model.templates.isEmpty)
+        XCTAssertEqual(model.errorMessage, "Recording resources are busy. Retry after processing finishes.")
+        XCTAssertTrue(model.canGenerate, "Retry must stay clickable after a template-load failure")
+        await model.primaryAction(row: f.row, document: f.document)
+        XCTAssertEqual(calls, ["recording_report_templates", "recording_report_templates"])
+        XCTAssertEqual(model.templates.map(\.id), ["meeting-report"])
+        XCTAssertNil(model.errorMessage)
+    }
 }
