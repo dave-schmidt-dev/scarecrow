@@ -227,6 +227,29 @@ final class ScarecrowCaptureColdStartRoutingTests: XCTestCase {
         XCTAssertFalse(fixture.transport.commands.contains { $0["command"] as? String == "start" })
     }
 
+    /// Verbatim reply from a real idle Python bridge worker (2026-10-17) to the
+    /// app's own capture_snapshot frame. Synthetic fixtures above never covered
+    /// what the production owner actually emits (extra diagnostics, unavailable
+    /// inventory, unsupported routing); this one must stay startable.
+    static let realIdleBridgeReply = #"{"command":"capture_snapshot","ok":true,"payload":{"active_device_id":null,"capture_generation":0,"gain":{"mic":{"applied":1.0,"desired":1.0,"error":null,"state":"applied"},"sys":{"applied":1.0,"desired":1.0,"error":null,"state":"applied"}},"inventory":{"apps":[],"availability":"unavailable","diagnostics":[],"error":"app inventory provider unavailable","generation":0,"identity_matching":"exact_bundle_id; shared helpers are separate identities","revision":0},"mute":{"mic":{"applied":false,"desired":false,"error":null,"state":"pending"},"sys":{"applied":false,"desired":false,"error":null,"state":"pending"}},"paused":false,"preferences":{"exclude_bundle_ids":[],"include_bundle_ids":[],"mic_gain":"normal","revision":2,"routing_mode":"include","schema_version":1,"sys_gain":"normal"},"recording":false,"routing":{"applied":null,"binding":{"state":"unavailable"},"desired":{"exclude_bundle_ids":[],"include_bundle_ids":[],"routing_mode":"include"},"error":"routing capability receipts unavailable","receipt":null,"state":"unsupported","timing":{"availability":"unavailable","unknown_reason":"source clock receipts unavailable"}},"routing_details_version":1},"protocol":"scarecrow.native.bridge","request_id":"r1","state":"idle","type":"response","version":1}"#
+
+    func testRealIdleBridgeReplyParsesAndUnblocksStart() async throws {
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(Self.realIdleBridgeReply.utf8)))
+        let snapshot = try XCTUnwrap(event.captureSnapshot, "Production idle reply must pass ScarecrowCaptureWire.validate")
+        XCTAssertEqual(event.success, true)
+        XCTAssertEqual(snapshot.preferences?.schemaVersion, 1)
+        XCTAssertEqual(snapshot.preferences?.revision, 2)
+        XCTAssertEqual(snapshot.routing?.state, "unsupported")
+        let fixture = Fixture(reply: .valid, mode: "include", detailed: true)
+        defer { fixture.cleanup() }
+        try await fixture.connectAndSettle()
+        XCTAssertTrue(fixture.model.supportsCapturePreferences)
+        fixture.model.captureSnapshot = snapshot
+        XCTAssertTrue(fixture.model.canEditCapturePreferences)
+        XCTAssertNil(fixture.model.captureRoutingStartNotice)
+        XCTAssertTrue(fixture.model.canStart)
+    }
+
     private enum ReplyMode { case valid, inline, held, heldOnce, busyOnce, busyAlways, permanentFailure, malformed, missingPreferences, revisionless }
 
     @MainActor

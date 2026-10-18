@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from scarecrow.live_speaker_labels import validate_op
 from scarecrow.native_bridge import (
     BRIDGE_PROTOCOL,
     BRIDGE_VERSION,
@@ -24,7 +25,12 @@ from scarecrow.native_bridge.recording_document_transport import (
     request_feature_error,
 )
 from scarecrow.native_runtime import RuntimeCoordinator
-from tests._native_bridge_support import _BridgeCapture, recv_frame
+from scarecrow.runtime_protocol import (
+    CommandName,
+    RuntimeCommand,
+    capture_control_request,
+)
+from tests._native_bridge_support import _BridgeCapture, recv_frame, recv_until
 
 ROOT = Path(__file__).resolve().parents[1]
 SWIFT_SOURCES = ROOT / "native" / "ScarecrowMac"
@@ -283,3 +289,160 @@ def test_human_draft_requires_schema3_current_epoch_before_dispatch():
     assert request_feature_error(frame, 3, "old-epoch", runtime)
     assert request_feature_error(frame, 3, "current", runtime) is None
     assert calls == []
+
+
+# The exact envelope ScarecrowBridgeFrameParser.command sends: ``protocol`` is
+# top-level transport metadata on every command (BUG: it leaked into strict
+# capture payloads, so every real capture_snapshot was refused and Start
+# stayed disabled with "App selection unknown").
+SWIFT_CAPTURE_FRAMES = {
+    "capture_snapshot": {"routing_details_version": 1},
+    "capture_preferences_update": {
+        "expected_revision": 2,
+        "changes": {"routing_mode": "all"},
+        "routing_details_version": 1,
+    },
+}
+
+
+def _swift_frame(command: str, payload: dict, request_id: str = "swift-1") -> dict:
+    return {
+        "protocol": BRIDGE_PROTOCOL,
+        "version": BRIDGE_VERSION,
+        "type": "command",
+        "command": command,
+        "request_id": request_id,
+        "payload": payload,
+    }
+
+
+@pytest.mark.parametrize("command", sorted(SWIFT_CAPTURE_FRAMES))
+def test_swift_capture_envelope_passes_strict_validation(command):
+    parsed = RuntimeCommand.from_message(
+        _swift_frame(command, SWIFT_CAPTURE_FRAMES[command])
+    )
+    assert "protocol" not in parsed.payload
+    capture_control_request(parsed.name, parsed.payload)
+
+
+@pytest.mark.parametrize("name", list(CommandName))
+def test_envelope_protocol_never_enters_any_payload(name):
+    frame = _swift_frame(name.value, {})
+    # documentCommand adds the negotiated epoch to recording_* commands.
+    frame["recording_document_epoch"] = "epoch-1"
+    try:
+        parsed = RuntimeCommand.from_message(frame)
+    except ValueError:
+        return  # Commands requiring a payload reject {} independently.
+    assert "protocol" not in parsed.payload
+    assert "recording_document_epoch" not in parsed.payload
+
+
+def test_swift_participant_metadata_op_passes_strict_op_validation():
+    # BUG: the epoch leaked into live_speaker_op payloads, so saving live
+    # participant metadata failed "unexpected field for op".
+    metadata = {
+        "version": 1,
+        "note_sha256": "0" * 64,
+        "roster_revision": "rev-1",
+        "participants": [],
+    }
+    op = {
+        "op": "participant_metadata",
+        "op_id": "op-1",
+        "ts": 1.0,
+        "metadata": metadata,
+    }
+    frame = _swift_frame("live_speaker_op", dict(op))
+    frame["recording_document_epoch"] = "epoch-1"
+    parsed = RuntimeCommand.from_message(frame)
+    assert parsed.payload == op
+    validate_op(parsed.payload)
+
+
+class _SnapshotCapture(_BridgeCapture):
+    """Minimal capture-controls owner shaped like the production snapshot."""
+
+    revision = 2
+
+    def capture_controls_snapshot(self, *, routing_details_version=None):
+        snapshot: dict[str, object] = {
+            "preferences": {
+                "schema_version": 1,
+                "revision": self.revision,
+                "routing_mode": "all",
+                "include_bundle_ids": [],
+                "exclude_bundle_ids": [],
+                "mic_gain": "normal",
+                "sys_gain": "normal",
+            },
+            "recording": False,
+            "paused": False,
+            "capture_generation": 0,
+        }
+        if routing_details_version == 1:
+            snapshot["routing_details_version"] = 1
+            snapshot["routing"] = {
+                "state": "unsupported",
+                "applied": None,
+                "receipt": None,
+                "timing": {"availability": "unavailable"},
+            }
+        return snapshot
+
+    def update_capture_preferences(self, changes, expected_revision):
+        assert expected_revision == self.revision and changes
+        self.revision += 1
+        return self.capture_controls_snapshot()
+
+
+def test_real_bridge_accepts_swift_capture_frames_end_to_end():
+    path = Path("/tmp") / f"scarecrow-test-{time.time_ns()}.sock"
+    server = NativeBridgeServer(
+        path,
+        runtime=RuntimeCoordinator(capture=_SnapshotCapture()),
+        handshake_timeout=1.0,
+        idle_timeout=5.0,
+    )
+    server.start()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(5.0)
+    client.connect(str(path))
+    try:
+        client.sendall(
+            encode_frame(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "versions": [BRIDGE_VERSION],
+                    "type": "hello",
+                }
+            )
+        )
+        assert recv_frame(client)["type"] == "hello_ack"
+        expected_revision = {"capture_snapshot": 2, "capture_preferences_update": 3}
+        for command in ("capture_snapshot", "capture_preferences_update"):
+            request_id = f"swift-{command}"
+            client.sendall(
+                encode_frame(
+                    _swift_frame(command, SWIFT_CAPTURE_FRAMES[command], request_id)
+                )
+            )
+            reply = recv_until(
+                client,
+                lambda f, rid=request_id: (
+                    f.get("type") == "response" and f.get("request_id") == rid
+                ),
+            )
+            assert reply["ok"] is True, reply
+            assert (
+                reply["payload"]["preferences"]["revision"]
+                == expected_revision[command]
+            )
+            assert reply["payload"]["routing_details_version"] == 1
+    finally:
+        client.close()
+        server.close()
+        thread.join(timeout=1.0)
+        path.unlink(missing_ok=True)

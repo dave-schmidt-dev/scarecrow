@@ -398,17 +398,13 @@ class RuntimeCommand:
             raise ValueError("command payload must be an object")
         payload = dict(raw_payload)
         for key, value in message.items():
-            # A bridge envelope is transport metadata, not a probe argument.
-            # live_speaker_op/live_summary_snapshot validate their payload
-            # field-by-field, so the Mac document envelope's ``protocol`` key
-            # must not leak in.
-            if key == "protocol" and (
-                name in _STRICT_COMMANDS
-                or name
-                in {CommandName.LIVE_SPEAKER_OP, CommandName.LIVE_SUMMARY_SNAPSHOT}
-            ):
-                continue
+            # The bridge envelope is transport metadata, never a command
+            # argument: the Mac client sends ``protocol`` on every command and
+            # ``recording_document_epoch`` (fenced by the bridge) on document
+            # commands, and strict payload validators reject unknown keys.
             if key not in {
+                "protocol",
+                "recording_document_epoch",
                 "version",
                 "protocol_version",
                 "command",
