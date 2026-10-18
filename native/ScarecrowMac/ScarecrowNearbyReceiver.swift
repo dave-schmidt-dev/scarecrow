@@ -81,6 +81,21 @@ enum ScarecrowNearbyReceiverRuntime {
         }
     }
 
+    /// Hash-verified event bytes that fail canonical decoding fail the same
+    /// way on every attempt, so the receiver must answer with a terminal
+    /// rejection; a dropped connection reads as transport failure and the
+    /// phone would retry the row forever. Returns the decode error, or nil
+    /// when the events decode. A read failure still throws.
+    static func eventsContentError(at url: URL) throws -> (any Error)? {
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        do {
+            _ = try ScarecrowEventsAsset.decodeCanonicalJSONL(data)
+            return nil
+        } catch {
+            return error
+        }
+    }
+
     static func receiptSendTimeout(
         deadline: inout ScarecrowNearbyTransferDeadline,
         now: Date = Date()
@@ -300,10 +315,7 @@ public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
 }
 
 public final class ScarecrowNearbyReceiver: @unchecked Sendable {
-    static let transferFailureStatus =
-        "Nearby transfer failed. The recording is still on your iPhone. Retry Nearby from your iPhone."
-
-    public typealias Status = @Sendable (String) -> Void
+    public typealias Status = @Sendable (ScarecrowNearbyReceiverEvent) -> Void
     public typealias Committed = @Sendable () -> Void
 
     private let pair: ScarecrowNearbyPairRecord
@@ -344,7 +356,7 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
             guard let self else { return }
             guard let token = try? self.connectionLimiter.acquire() else {
                 connection.cancel()
-                self.onStatus("Direct transfer receiver is busy")
+                self.onStatus(.receiverBusy)
                 return
             }
             self.lock.withLock { self.activeConnections[token] = connection }
@@ -352,8 +364,11 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
         }
         listener.stateUpdateHandler = { [weak self] state in
             switch state {
-            case .ready: self?.onStatus("Ready for direct transfers from the paired iPhone")
-            case .failed: self?.onStatus("Direct transfer listener stopped")
+            case .ready: self?.onStatus(.listenerReady)
+            case .failed(let error):
+                ScarecrowLog.shared.error(
+                    ScarecrowLogCategory.outbox, "nearby transfer listener failed: \(error.localizedDescription)")
+                self?.onStatus(.listenerStopped)
             default: break
             }
         }
@@ -369,7 +384,7 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
             return Array(activeConnections.values)
         }
         connections.forEach { $0.cancel() }
-        onStatus("Direct transfers paused")
+        onStatus(.listenerPaused)
     }
 
     private func handle(_ connection: NWConnection, token: UUID) async {
@@ -388,7 +403,7 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
             diagnosticStage = .authenticatedHello
             try ScarecrowNearbyTLSProfile.validate(
                 metadata: connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata)
-            onStatus("Verifying paired iPhone")
+            onStatus(.verifying)
             let helloFrame = try await receiveFrame(
                 on: connection,
                 timeout: deadline.remaining(handshake: true),
@@ -471,7 +486,7 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
                     expectedBytes: bytes,
                     expectedDigest: header.eventsSHA256!)
             }
-            onStatus("Receiving direct recording")
+            onStatus(.receiving)
             var sequence = 2
             var receivingAudio = false
             while true {
@@ -501,27 +516,33 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
                     try end.validate(against: header, nextSequence: sequence)
                     try audio.finalize()
                     try events?.finalize()
+                    if events != nil,
+                       let contentError = try ScarecrowNearbyReceiverRuntime.eventsContentError(at: eventsURL) {
+                        let reason = "The received events failed canonical validation"
+                        try await rejectContent(
+                            sessionID: header.sessionID, reason: reason, detail: String(describing: contentError),
+                            sequence: sequence, on: connection, deadline: &deadline)
+                        try? FileManager.default.removeItem(at: stage)
+                        transferStage = nil
+                        onStatus(.rejected(reason: reason))
+                        return
+                    }
                     let committed = try await committer.commitStaged(
                         .init(
                             document: made.document,
                             manifestDigest: made.manifestDigest,
                             audioURL: audioURL,
                             eventsURL: events == nil ? nil : eventsURL),
-                        onProgress: { [onStatus] progress in onStatus(progress.message) })
+                        onProgress: { [onStatus] progress in onStatus(.committing(progress.message)) })
                     guard committed.disposition != .quarantined,
                           let receipt = committed.receipt else {
-                        let failure = ScarecrowNearbyFailureEnvelope(
-                            sessionID: header.sessionID,
-                            disposition: .contentInvalid,
-                            message: "The received package failed canonical validation")
-                        try await sendFrame(
-                            .init(kind: .error, sequence: sequence, payload: try encode(failure)),
-                            on: connection,
-                            timeout: ScarecrowNearbyReceiverRuntime.receiptSendTimeout(deadline: &deadline),
-                            timeoutPhase: "terminal failure send")
+                        let reason = "The received package failed canonical validation"
+                        try await rejectContent(
+                            sessionID: header.sessionID, reason: reason, detail: nil,
+                            sequence: sequence, on: connection, deadline: &deadline)
                         try? FileManager.default.removeItem(at: stage)
                         transferStage = nil
-                        onStatus("Direct recording rejected; source bytes retained on iPhone")
+                        onStatus(.rejected(reason: reason))
                         return
                     }
                     let receiptData = try receipt.canonicalData()
@@ -537,7 +558,7 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
                     log(.durableReceipt, since: attemptStartedAt)
                     try? FileManager.default.removeItem(at: stage)
                     transferStage = nil
-                    onStatus("Direct recording committed")
+                    onStatus(.committed)
                     onCommitted()
                     return
                 default:
@@ -547,8 +568,31 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
         } catch {
             if let transferStage { try? FileManager.default.removeItem(at: transferStage) }
             log(.failed(diagnosticStage), since: attemptStartedAt)
-            onStatus(Self.transferFailureStatus)
+            ScarecrowLog.shared.error(
+                ScarecrowLogCategory.outbox,
+                "nearby transfer failed boundary=\(diagnosticStage.rawValue) error=\(error.localizedDescription)")
+            onStatus(.failed(error: error.localizedDescription))
         }
+    }
+
+    /// Sends the terminal content rejection the phone treats as final.
+    private func rejectContent(
+        sessionID: String,
+        reason: String,
+        detail: String?,
+        sequence: Int,
+        on connection: NWConnection,
+        deadline: inout ScarecrowNearbyTransferDeadline
+    ) async throws {
+        ScarecrowLog.shared.warning(
+            ScarecrowLogCategory.outbox,
+            "nearby transfer rejected session=\(sessionID) reason=\(reason)" + (detail.map { " error=\($0)" } ?? ""))
+        let failure = ScarecrowNearbyFailureEnvelope(sessionID: sessionID, disposition: .contentInvalid, message: reason)
+        try await sendFrame(
+            .init(kind: .error, sequence: sequence, payload: try encode(failure)),
+            on: connection,
+            timeout: ScarecrowNearbyReceiverRuntime.receiptSendTimeout(deadline: &deadline),
+            timeoutPhase: "terminal failure send")
     }
 
     private func log(_ event: ScarecrowNearbyReceiverRuntime.DiagnosticEvent, since startedAt: UInt64) {

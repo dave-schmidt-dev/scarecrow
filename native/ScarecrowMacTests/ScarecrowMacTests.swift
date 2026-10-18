@@ -2849,11 +2849,11 @@ final class ScarecrowMacTests: XCTestCase {
         nearby.reconfigure(recordingsDirectory: selected)
         XCTAssertEqual(nearby.recordingsDirectory.path, "/tmp/new-library")
 
-        nearby.receiveReceiverStatus("Receiving direct recording")
+        nearby.receive(.receiving)
         XCTAssertTrue(nearby.isTransferActive)
         XCTAssertFalse(nearby.reconfigure(recordingsDirectory: first))
         XCTAssertEqual(nearby.recordingsDirectory.path, "/tmp/new-library")
-        nearby.receiveReceiverStatus("Direct recording committed")
+        nearby.receive(.committed)
         XCTAssertFalse(nearby.isTransferActive)
         XCTAssertTrue(nearby.reconfigure(recordingsDirectory: first))
         XCTAssertEqual(nearby.recordingsDirectory.path, "/tmp/recordings")

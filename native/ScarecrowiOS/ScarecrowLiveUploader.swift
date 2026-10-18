@@ -5,6 +5,8 @@ import ScarecrowShared
 @MainActor
 public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUploadProviding {
     public var canReleaseCaptureStaging: Bool { true }
+    public var canAttemptAutomaticDelivery: Bool { hasPairedMac() }
+    private let hasPairedMac: @Sendable () -> Bool
     private let outbox: ScarecrowOutbox?
     private let recordingLibrary: ScarecrowRecordingLibrary
     private let startRecordingLibrary: @Sendable () async throws -> Void
@@ -38,6 +40,7 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         self.outbox = outbox
         startRecordingLibrary = { try await recordingLibrary.start() }
         startOutbox = { try await outbox.start() }
+        hasPairedMac = { (try? keychain.selectedPair()) != nil }
     }
 
     @_spi(Testing) public init(
@@ -49,13 +52,19 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         self.outbox = nil
         self.startRecordingLibrary = startRecordingLibrary
         self.startOutbox = startOutbox
+        self.hasPairedMac = { false }
     }
 
-    @_spi(Testing) public init(recordingLibrary: ScarecrowRecordingLibrary, outbox: ScarecrowOutbox) {
+    @_spi(Testing) public init(
+        recordingLibrary: ScarecrowRecordingLibrary,
+        outbox: ScarecrowOutbox,
+        hasPairedMac: @escaping @Sendable () -> Bool = { true }
+    ) {
         self.recordingLibrary = recordingLibrary
         self.outbox = outbox
         self.startRecordingLibrary = { try await recordingLibrary.start() }
         self.startOutbox = { try await outbox.start() }
+        self.hasPairedMac = hasPairedMac
     }
 
     public func prepare() async throws {
@@ -166,6 +175,11 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         try await recordingLibrary.validatedAssetURL(for: sessionID)
     }
 
+    public func shareableRecordingAssetURL(sessionID: String) async throws -> URL {
+        try await prepareRecordingLibrary()
+        return try await recordingLibrary.shareableAssetURL(for: sessionID)
+    }
+
     public func retryPersistedUpload(
         sessionID: String,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
@@ -181,7 +195,7 @@ public final class LiveScarecrowiOSUploader: @unchecked Sendable, ScarecrowiOSUp
         _ = try await recordingLibrary.validatedAssetURL(for: sessionID)
         _ = try await recordingLibrary.validatedEventSidecarURL(for: sessionID)
         let outbox = try deliveryOutbox()
-        try await outbox.restoreLibraryPackageIfMissing(sessionID: sessionID)
+        try await outbox.restoreLibraryPackageIfNeeded(sessionID: sessionID)
     }
 
     private func prepareRecordingLibrary() async throws {

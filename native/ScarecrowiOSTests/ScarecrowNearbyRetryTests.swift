@@ -254,7 +254,7 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
             XCTAssertEqual(error as? ScarecrowOutboxError, .duplicatePublication(sessionID))
         }
         do {
-            try await outbox.restoreLibraryPackageIfMissing(sessionID: sessionID)
+            try await outbox.restoreLibraryPackageIfNeeded(sessionID: sessionID)
             XCTFail("reconstruction must share the lease")
         } catch {
             XCTAssertEqual(error as? ScarecrowOutboxError, .duplicatePublication(sessionID))

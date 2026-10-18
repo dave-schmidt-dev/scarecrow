@@ -20,12 +20,17 @@ IOS_CAPTURE_ACTION_POLICY = (
 IOS_RECORDING_LIBRARY = (
     ROOT / "native" / "ScarecrowiOS" / "ScarecrowRecordingLibrary.swift"
 )
+IOS_RECORDING_LIBRARY_RECORD = (
+    ROOT / "native" / "ScarecrowiOS" / "ScarecrowRecordingLibraryRecord.swift"
+)
 IOS_SHARE_EXPORTER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowShareExporter.swift"
 IOS_OUTBOX = ROOT / "native" / "ScarecrowiOS" / "ScarecrowOutbox.swift"
 
 
 def test_ios_recording_library_is_durable_and_independent_from_staging() -> None:
-    library = IOS_RECORDING_LIBRARY.read_text()
+    library = (
+        IOS_RECORDING_LIBRARY.read_text() + IOS_RECORDING_LIBRARY_RECORD.read_text()
+    )
     outbox = IOS_OUTBOX.read_text()
     app = IOS_APP.read_text()
     exporter = IOS_SHARE_EXPORTER.read_text()

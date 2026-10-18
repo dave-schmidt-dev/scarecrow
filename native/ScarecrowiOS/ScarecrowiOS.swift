@@ -190,224 +190,6 @@ public protocol ScarecrowiOSAudioRecorderProviding {
     func makeRecorder(at url: URL) throws -> any ScarecrowiOSAudioRecording
 }
 
-@MainActor
-public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
-    var canReleaseCaptureStaging: Bool { get }
-    @MainActor
-    func prepare() async throws
-
-    @MainActor
-    func upload(
-        sessionID: String,
-        createdAt: Date,
-        audioURL: URL,
-        manifestURL: URL,
-        byteCount: Int64,
-        audioSHA256: String,
-        onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
-    ) async throws -> ScarecrowUploadResult
-
-    @MainActor
-    func recordingPackages() async throws -> [ScarecrowOutboxRecord]
-
-    @MainActor
-    func recordingLibraryRecords() async throws -> [ScarecrowRecordingLibraryRecord]?
-
-    @MainActor
-    func commitRecordingToLibrary(
-        sessionID: String,
-        createdAt: Date,
-        audioURL: URL,
-        displayTitle: String?,
-        details: String?
-    ) async throws
-
-    @MainActor
-    func commitRecordingToLibrary(
-        sessionID: String,
-        createdAt: Date,
-        audioURL: URL,
-        displayTitle: String?,
-        details: String?,
-        isIncomplete: Bool
-    ) async throws
-
-    @MainActor
-    func commitRecordingToLibrary(
-        sessionID: String,
-        createdAt: Date,
-        audioURL: URL,
-        displayTitle: String?,
-        details: String?,
-        isIncomplete: Bool,
-        eventsAsset: ScarecrowEventsAsset?
-    ) async throws
-
-    @MainActor
-    func renameRecording(sessionID: String, title: String?) async throws
-
-    @MainActor
-    func editRecordingDetails(sessionID: String, details: String?) async throws
-
-    @MainActor
-    func recordingAssetURL(sessionID: String) async throws -> URL
-
-    @MainActor
-    func retryPersistedUpload(
-        sessionID: String,
-        onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
-    ) async throws -> ScarecrowUploadResult?
-}
-
-public extension ScarecrowiOSUploadProviding {
-    var canReleaseCaptureStaging: Bool { false }
-    @MainActor
-    func prepare() async throws {}
-
-    @MainActor
-    func recordingPackages() async throws -> [ScarecrowOutboxRecord] { [] }
-
-    @MainActor
-    func recordingLibraryRecords() async throws -> [ScarecrowRecordingLibraryRecord]? { nil }
-
-    @MainActor
-    func commitRecordingToLibrary(
-        sessionID: String,
-        createdAt: Date,
-        audioURL: URL,
-        displayTitle: String?,
-        details: String?
-    ) async throws {}
-
-    @MainActor
-    func commitRecordingToLibrary(
-        sessionID: String,
-        createdAt: Date,
-        audioURL: URL,
-        displayTitle: String?,
-        details: String?,
-        isIncomplete: Bool
-    ) async throws {
-        try await commitRecordingToLibrary(
-            sessionID: sessionID,
-            createdAt: createdAt,
-            audioURL: audioURL,
-            displayTitle: displayTitle,
-            details: details)
-    }
-
-    @MainActor
-    func commitRecordingToLibrary(
-        sessionID: String,
-        createdAt: Date,
-        audioURL: URL,
-        displayTitle: String?,
-        details: String?,
-        isIncomplete: Bool,
-        eventsAsset: ScarecrowEventsAsset?
-    ) async throws {
-        try await commitRecordingToLibrary(
-            sessionID: sessionID,
-            createdAt: createdAt,
-            audioURL: audioURL,
-            displayTitle: displayTitle,
-            details: details,
-            isIncomplete: isIncomplete)
-    }
-
-    @MainActor
-    func renameRecording(sessionID: String, title: String?) async throws {}
-
-    @MainActor
-    func editRecordingDetails(sessionID: String, details: String?) async throws {}
-
-    @MainActor
-    func recordingAssetURL(sessionID: String) async throws -> URL {
-        throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
-    }
-
-    @MainActor
-    func retryPersistedUpload(
-        sessionID: String,
-        onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
-    ) async throws -> ScarecrowUploadResult? { nil }
-}
-
-public enum ScarecrowRecordingCatalogState: Equatable, Sendable {
-    case loading
-    case available
-    case unavailable(String)
-}
-
-public struct ScarecrowRecordingCatalogItem: Equatable, Identifiable, Sendable {
-    public let id: String
-    public let sessionID: String
-    public let createdAt: Date
-    public let audioByteCount: Int64
-    public let state: ScarecrowOutboxPackageState
-    public let lastError: String?
-    public let displayTitle: String?
-    public let details: String?
-    public let location: ScarecrowRecordingLocation
-    public let transferBadge: ScarecrowRecordingTransferBadge
-    public let enabledActions: Set<ScarecrowRecordingAction>
-
-    public init(record: ScarecrowOutboxRecord) {
-        id = record.id
-        sessionID = record.sessionID
-        createdAt = record.createdAt
-        audioByteCount = record.audioByteCount
-        state = record.state
-        lastError = record.lastError
-        displayTitle = nil
-        details = nil
-        location = record.state == .acknowledged ? .mac : .iPhone
-        transferBadge = switch record.state {
-        case .queued, .staging: .readyToSend
-        case .publishing: .sending
-        case .published: .waitingForMac
-        case .acknowledged: .onMac
-        case .failed: .needsRetry
-        }
-        enabledActions = record.isMarkedIncomplete ? [] : (
-            record.state == .failed && record.failureDisposition != .contentInvalid
-                ? [.rename, .editDetails, .shareAudio, .retryToMac]
-                : [.rename, .editDetails, .shareAudio])
-    }
-
-    public init(record: ScarecrowRecordingLibraryRecord) {
-        let resolved = ScarecrowRecordingResolver.resolve(record)
-        id = record.id
-        sessionID = record.sessionID
-        createdAt = record.createdAt
-        audioByteCount = record.audioByteCount
-        state = switch record.transferState {
-        case .waiting: .queued
-        case .sending: .publishing
-        case .awaitingReceipt: .published
-        case .sent: record.hasVerifiedMacAsset ? .acknowledged : .published
-        case .needsRetry: .failed
-        }
-        lastError = record.lastTransferError
-        displayTitle = record.displayTitle
-        details = record.details
-        location = resolved.location
-        transferBadge = resolved.transferBadge
-        enabledActions = resolved.enabledActions
-    }
-
-    public var deliveryStatus: String {
-        switch state {
-        case .queued: return "Waiting to send"
-        case .staging: return "Preparing"
-        case .publishing: return "Sending"
-        case .published: return "Sent via iCloud"
-        case .acknowledged: return "Delivered to Mac"
-        case .failed: return "Needs retry"
-        }
-    }
-}
-
 public enum ScarecrowAudioMeter {
     /// Maps a linear PCM peak into a display level using a -60 dB noise floor.
     public static func displayLevel(forLinearPeak peak: Double) -> Double {
@@ -523,6 +305,8 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     /// A capture discovered during app initialization. It remains pending until
     /// the person using the app chooses how to recover it.
     @Published public private(set) var incompleteCaptureForRecovery: URL?
+    /// True while a sequential drain of pending recordings is running.
+    @Published public private(set) var isDeliveringPending = false
     @Published public var annotationNotes: String = ""
     @Published public var annotationContext: String = ""
     @Published public var annotationTasks: String = ""
@@ -533,6 +317,8 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     private let microphone: any ScarecrowiOSMicrophoneProviding
     private let recorderFactory: any ScarecrowiOSAudioRecorderProviding
     private let uploader: any ScarecrowiOSUploadProviding
+    private let backgroundTasks: any ScarecrowBackgroundTasking
+    private var pendingDeliveryTask: Task<Void, Never>?
     private let fileDirectory: URL
     private let sessionIDProvider: () -> String
     private let dateProvider: () -> Date
@@ -596,6 +382,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         microphone: any ScarecrowiOSMicrophoneProviding,
         recorderFactory: any ScarecrowiOSAudioRecorderProviding,
         uploader: any ScarecrowiOSUploadProviding,
+        backgroundTasks: (any ScarecrowBackgroundTasking)? = nil,
         fileDirectory: URL = ScarecrowiOSViewModel.activeCaptureDirectory,
         sessionIDProvider: @escaping () -> String = { UUID().uuidString.lowercased() },
         dateProvider: @escaping () -> Date = Date.init,
@@ -610,6 +397,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         self.microphone = microphone
         self.recorderFactory = recorderFactory
         self.uploader = uploader
+        self.backgroundTasks = backgroundTasks ?? ScarecrowNoBackgroundTasks()
         self.fileDirectory = fileDirectory
         self.sessionIDProvider = sessionIDProvider
         self.dateProvider = dateProvider
@@ -639,6 +427,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 retry: true)
             return
         }
+        schedulePendingDelivery()
         if captureState == .failure(message: errorMessage ?? "") {
             captureState = .idle
         }
@@ -1150,7 +939,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
 
     public func retryUpload() async {
         if case let .failure(sessionID?, _) = deliveryState,
-           let pendingUpload = pendingUploads[sessionID] {
+           let pendingUpload = cachedRetry(for: sessionID) {
             enqueueDelivery(pendingUpload)
             return
         }
@@ -1159,6 +948,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         guard let failed = recordings.first(where: {
             $0.state == .failed && $0.enabledActions.contains(.retryToMac)
         }) else {
+            showDeliveryFailure(Self.notRetryableMessage, sessionID: nil, retry: false)
             return
         }
         await retryPersistedUpload(sessionID: failed.sessionID)
@@ -1166,7 +956,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
 
     /// Retries a specific failed catalog row after a relaunch.
     public func retryUpload(sessionID: String) async {
-        if let pendingUpload = pendingUploads[sessionID] {
+        if let pendingUpload = cachedRetry(for: sessionID) {
             enqueueDelivery(pendingUpload)
             return
         }
@@ -1175,9 +965,109 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             $0.sessionID == sessionID &&
                 ($0.enabledActions.contains(.retryToMac) || $0.enabledActions.contains(.sendToMac))
         }) else {
+            showDeliveryFailure(Self.notRetryableMessage, sessionID: sessionID, retry: false)
             return
         }
         await retryPersistedUpload(sessionID: sessionID)
+    }
+
+    /// The in-memory retry for a capture, unless its row has since been
+    /// delivered or rejected. A stale entry is dropped so the caller falls
+    /// back to the row's own eligibility.
+    private func cachedRetry(for sessionID: String) -> PendingUpload? {
+        guard let pending = pendingUploads[sessionID] else { return nil }
+        if let row = recordings.first(where: { $0.sessionID == sessionID }),
+           !row.enabledActions.contains(.retryToMac), !row.enabledActions.contains(.sendToMac) {
+            pendingUploads[sessionID] = nil
+            return nil
+        }
+        return pending
+    }
+
+    static let notRetryableMessage =
+        "This recording can't be sent to the Mac. It stays on this iPhone, and Share Audio still works."
+
+    /// Number of recordings a "Retry all" would attempt.
+    public var pendingDeliveryCount: Int {
+        ScarecrowPendingDelivery.eligibleSessionIDs(in: recordings).count
+    }
+
+    /// Starts one unprompted drain unless one is already running. Runs after
+    /// `prepare()` at launch and whenever the scene becomes active.
+    public func schedulePendingDelivery() {
+        guard pendingDeliveryTask == nil else { return }
+        pendingDeliveryTask = Task { [weak self] in
+            await self?.deliverPending(presentingFailures: false)
+            self?.pendingDeliveryTask = nil
+        }
+    }
+
+    func waitForScheduledPendingDelivery() async {
+        await pendingDeliveryTask?.value
+    }
+
+    /// The user-initiated drain behind "Retry all". Failures are shown.
+    public func retryAllPending() async {
+        await deliverPending(presentingFailures: true)
+    }
+
+    /// Sends eligible library rows one at a time, oldest first. An unprompted
+    /// run needs a paired Mac and stays quiet: rows carry the outcome, and no
+    /// failure card appears just because the Mac is not nearby.
+    private func deliverPending(presentingFailures: Bool) async {
+        guard !isDeliveringPending, isIdleForPendingDelivery,
+              presentingFailures || uploader.canAttemptAutomaticDelivery else { return }
+        isDeliveringPending = true
+        defer { isDeliveringPending = false }
+        await refreshRecordings()
+        var lastFailure: (sessionID: String, error: Error)?
+        for sessionID in ScarecrowPendingDelivery.eligibleSessionIDs(in: recordings) {
+            guard isIdleForPendingDelivery else { break }
+            do {
+                _ = try await backgroundTasks.runDelivery(named: "Scarecrow delivery") { [uploader] in
+                    try await uploader.retryPersistedUpload(sessionID: sessionID, onProgress: { _ in })
+                }
+                await refreshRecordings()
+                reconcileDrainedDelivery(sessionID: sessionID, error: nil)
+            } catch {
+                lastFailure = (sessionID, error)
+                await refreshRecordings()
+                reconcileDrainedDelivery(sessionID: sessionID, error: error)
+                if ScarecrowPendingDelivery.stopsDrain(after: error) { break }
+            }
+        }
+        if presentingFailures, let lastFailure, isIdleForPendingDelivery {
+            showDeliveryFailure(
+                "Upload failed: \(lastFailure.error.localizedDescription)",
+                sessionID: lastFailure.sessionID,
+                retry: Self.isRetryable(lastFailure.error))
+        }
+    }
+
+    /// A drained row that was delivered or rejected must not keep an older
+    /// failure card's Try again, or a cached retry, pointing at it.
+    private func reconcileDrainedDelivery(sessionID: String, error: Error?) {
+        if let error, Self.isRetryable(error) { return }
+        pendingUploads[sessionID] = nil
+        guard case .failure(let failedSessionID?, _) = deliveryState, failedSessionID == sessionID else { return }
+        if error == nil {
+            errorMessage = nil
+            canRetry = false
+            deliveryState = .success(sessionID: sessionID)
+        } else {
+            showDeliveryFailure(Self.notRetryableMessage, sessionID: sessionID, retry: false)
+        }
+    }
+
+    /// A drain never competes with a capture or a presented delivery.
+    private var isIdleForPendingDelivery: Bool {
+        guard captureState != .recording, !isRecordingPaused, closingCaptureGeneration == nil else { return false }
+        if case .uploading = deliveryState { return false }
+        return true
+    }
+
+    private static func isRetryable(_ error: Error) -> Bool {
+        ScarecrowOutbox.failureDisposition(for: error) != .contentInvalid
     }
 
     private func retryPersistedUpload(sessionID: String) async {
@@ -1186,14 +1076,16 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         errorMessage = nil
         canRetry = false
         do {
-            let result = try await uploader.retryPersistedUpload(
-                sessionID: sessionID,
-                onProgress: { [weak self] update in
-                    Task { @MainActor in
-                        guard self?.isCurrentDeliveryOperation(operationGeneration) == true else { return }
-                        self?.progress = update
-                    }
-                })
+            let result = try await backgroundTasks.runDelivery(named: "Scarecrow delivery") { [uploader] in
+                try await uploader.retryPersistedUpload(
+                    sessionID: sessionID,
+                    onProgress: { [weak self] update in
+                        Task { @MainActor in
+                            guard self?.isCurrentDeliveryOperation(operationGeneration) == true else { return }
+                            self?.progress = update
+                        }
+                    })
+            }
             guard let result else {
                 guard isCurrentDeliveryOperation(operationGeneration) else { return }
                 showDeliveryFailure("This recording is no longer available to retry.", sessionID: sessionID, retry: false)
@@ -1211,7 +1103,11 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             await refreshRecordings()
         } catch {
             guard isCurrentDeliveryOperation(operationGeneration) else { return }
-            showDeliveryFailure("Upload failed: \(error.localizedDescription)", sessionID: sessionID, retry: true)
+            showDeliveryFailure(
+                "Upload failed: \(error.localizedDescription)",
+                sessionID: sessionID,
+                retry: Self.isRetryable(error))
+            await refreshRecordings()
         }
     }
 
@@ -1235,6 +1131,10 @@ public final class ScarecrowiOSViewModel: ObservableObject {
 
     public func recordingAssetURL(sessionID: String) async throws -> URL {
         try await uploader.recordingAssetURL(sessionID: sessionID)
+    }
+
+    public func shareableRecordingAssetURL(sessionID: String) async throws -> URL {
+        try await uploader.shareableRecordingAssetURL(sessionID: sessionID)
     }
 
     private func scheduleElapsedTicker() {
@@ -1303,16 +1203,18 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             }
         }
         do {
-            let result = try await uploader.upload(
-                sessionID: pending.sessionID,
-                createdAt: pending.createdAt,
-                audioURL: pending.audioURL,
-                manifestURL: pending.manifestURL,
-                byteCount: pending.byteCount,
-                audioSHA256: pending.audioSHA256,
-                onProgress: { update in
-                    progressStream.continuation.yield(update)
-                })
+            let result = try await backgroundTasks.runDelivery(named: "Scarecrow delivery") { [uploader] in
+                try await uploader.upload(
+                    sessionID: pending.sessionID,
+                    createdAt: pending.createdAt,
+                    audioURL: pending.audioURL,
+                    manifestURL: pending.manifestURL,
+                    byteCount: pending.byteCount,
+                    audioSHA256: pending.audioSHA256,
+                    onProgress: { update in
+                        progressStream.continuation.yield(update)
+                    })
+            }
             progressStream.continuation.finish()
             await progressConsumer.value
             if pendingUploadOperationGenerations[pending.sessionID] == operationGeneration {
@@ -1341,11 +1243,21 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         } catch {
             progressStream.continuation.finish()
             await progressConsumer.value
+            let retryable = Self.isRetryable(error)
+            if !retryable, pendingUploadOperationGenerations[pending.sessionID] == operationGeneration {
+                // A Mac rejection is terminal; "Try again" must not resend it.
+                pendingUploads[pending.sessionID] = nil
+                pendingUploadOperationGenerations[pending.sessionID] = nil
+            }
             guard isCurrentDeliveryOperation(operationGeneration) else {
                 await refreshRecordings()
                 return
             }
-            showDeliveryFailure("Upload failed: \(error.localizedDescription)", sessionID: pending.sessionID, retry: true)
+            showDeliveryFailure(
+                "Upload failed: \(error.localizedDescription)",
+                sessionID: pending.sessionID,
+                retry: retryable)
+            await refreshRecordings()
         }
     }
 
@@ -1631,6 +1543,10 @@ public struct ScarecrowiOSContentView: View {
                 // Refresh the settings model as soon as delivery completes.
                 nearby.refresh()
             }
+        }
+        .onChange(of: nearby.state) { _, state in
+            // A new pairing makes waiting recordings deliverable right away.
+            if state == .paired { model.schedulePendingDelivery() }
         }
         .sheet(item: $activeAnnotationEditor, onDismiss: {
             model.discardAnnotationEditor()
@@ -2149,6 +2065,9 @@ public struct ScarecrowiOSContentView: View {
                         .accessibilityIdentifier("scarecrow.recordings.empty")
                     } else {
                         LazyVStack(spacing: 12) {
+                            if model.pendingDeliveryCount > 0 {
+                                retryAllButton
+                            }
                             ForEach(model.recordings) { recording in
                                 recordingRow(recording)
                             }
@@ -2162,6 +2081,21 @@ public struct ScarecrowiOSContentView: View {
             .task { await model.refreshRecordings() }
         }
         .accessibilityIdentifier(ScarecrowDesign.Destination.recordings.pageIdentifier)
+    }
+
+    private var retryAllButton: some View {
+        Button {
+            Task { await model.retryAllPending() }
+        } label: {
+            Label(
+                model.isDeliveringPending ? "Sending to Mac…" : "Retry all (\(model.pendingDeliveryCount))",
+                systemImage: "arrow.clockwise")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(Color.scarecrowAccent)
+        .disabled(model.isDeliveringPending)
+        .accessibilityIdentifier("scarecrow.recordings.retryAll")
     }
 
     private func recordingRow(_ recording: ScarecrowRecordingCatalogItem) -> some View {
@@ -2201,7 +2135,7 @@ public struct ScarecrowiOSContentView: View {
                             .foregroundStyle(Color.scarecrowTextSecondary)
                             .lineLimit(2)
                     }
-                    if recording.state == .failed {
+                    if recording.state == .failed, recording.enabledActions.contains(.retryToMac) {
                         Button("Retry") {
                             Task { await model.retryUpload(sessionID: recording.sessionID) }
                         }
@@ -2249,7 +2183,7 @@ public struct ScarecrowiOSContentView: View {
     private func share(_ recording: ScarecrowRecordingCatalogItem) {
         Task {
             do {
-                let sourceURL = try await model.recordingAssetURL(sessionID: recording.sessionID)
+                let sourceURL = try await model.shareableRecordingAssetURL(sessionID: recording.sessionID)
                 let record = try await modelRecording(recording)
                 sharedAudio = SharePayload(url: try await shareExporter.export(record: record, sourceURL: sourceURL))
             } catch {
@@ -2264,7 +2198,7 @@ public struct ScarecrowiOSContentView: View {
         case .sending: .sending
         case .waitingForMac: .awaitingReceipt
         case .onMac: .sent
-        case .needsRetry: .needsRetry
+        case .needsRetry, .cannotSend: .needsRetry
         }
         return ScarecrowRecordingLibraryRecord(
             sessionID: item.sessionID,
@@ -2369,7 +2303,7 @@ public struct ScarecrowiOSContentView: View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: 12) {
                 settingsCardTitle(.deviceAndTransfer)
-                Text("Direct transfer goes to your paired Mac first; iCloud takes over only when it is unavailable.")
+                Text("Recordings go only to your paired Mac over Nearby. If it is not nearby, they wait on this iPhone and send when it is.")
                     .font(ScarecrowDesign.Typography.body)
                     .foregroundStyle(Color.scarecrowTextSecondary)
                 VStack(alignment: .leading, spacing: 4) {
@@ -2553,6 +2487,7 @@ private struct ScarecrowSystemShareSheet: UIViewControllerRepresentable {
 @main
 struct ScarecrowiOSApp: App {
     @StateObject private var model: ScarecrowiOSViewModel
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         ScarecrowLog.bootstrapForApp("ios")
@@ -2571,6 +2506,7 @@ struct ScarecrowiOSApp: App {
                 microphone: LiveScarecrowiOSMicrophoneProvider(),
                 recorderFactory: LiveScarecrowiOSAudioRecorderProvider(),
                 uploader: LiveScarecrowiOSUploader(),
+                backgroundTasks: LiveScarecrowBackgroundTasks(),
                 fileDirectory: captureDirectory)
         }
         viewModel.discoverIncompleteCaptureAtLaunch()
@@ -2581,6 +2517,11 @@ struct ScarecrowiOSApp: App {
         WindowGroup {
             ScarecrowiOSContentView(model: model)
                 .task { await model.refreshPreflight() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Launch is covered after prepare() in refreshPreflight; the
+            // single-flight guard drops a second trigger while one runs.
+            if phase == .active { model.schedulePendingDelivery() }
         }
     }
 }

@@ -40,6 +40,7 @@ public enum ScarecrowRecordingTransferBadge: String, Equatable, Sendable {
     case waitingForMac = "Waiting for Mac"
     case onMac = "On Mac"
     case needsRetry = "Needs retry"
+    case cannotSend = "Can't send"
 }
 
 public enum ScarecrowRecordingAction: String, CaseIterable, Equatable, Sendable {
@@ -66,108 +67,6 @@ public struct ScarecrowRecordingResolvedState: Equatable, Sendable {
     }
 }
 
-/// Immutable recording identity and asset facts plus user-editable metadata.
-///
-/// The library owns its audio copy. Outbox staging may be removed after an
-/// exact receipt without changing the library row or its iPhone asset.
-public struct ScarecrowRecordingLibraryRecord: Codable, Equatable, Identifiable, Sendable {
-    public let id: String
-    public let sessionID: String
-    public let createdAt: Date
-    public let audioFileName: String
-    public let audioByteCount: Int64
-    public let audioSHA256: String
-    /// The library-owned canonical event sidecar. A nil triplet is a legacy
-    /// audio-only row; a non-nil triplet is an asset delivery must verify.
-    public var eventsFileName: String?
-    public var eventsByteCount: Int64?
-    public var eventsSHA256: String?
-    public var displayTitle: String?
-    public var details: String?
-    public var hasVerifiedIPhoneAsset: Bool
-    public var hasVerifiedMacAsset: Bool
-    public var transferState: ScarecrowRecordingTransferState
-    public var lastTransferError: String?
-    public var isIncomplete: Bool
-    public var isQuarantined: Bool
-    /// A transient filesystem condition, distinct from a permanent content or
-    /// metadata conflict in `isQuarantined`.
-    public var isEventSidecarUnavailable: Bool
-    public var updatedAt: Date
-
-    public init(
-        sessionID: String,
-        createdAt: Date,
-        audioFileName: String = "audio.wav",
-        audioByteCount: Int64,
-        audioSHA256: String,
-        eventsFileName: String? = nil,
-        eventsByteCount: Int64? = nil,
-        eventsSHA256: String? = nil,
-        displayTitle: String? = nil,
-        details: String? = nil,
-        hasVerifiedIPhoneAsset: Bool,
-        hasVerifiedMacAsset: Bool = false,
-        transferState: ScarecrowRecordingTransferState = .waiting,
-        lastTransferError: String? = nil,
-        isIncomplete: Bool = false,
-        isQuarantined: Bool = false,
-        isEventSidecarUnavailable: Bool = false,
-        updatedAt: Date = Date()
-    ) {
-        id = sessionID
-        self.sessionID = sessionID
-        self.createdAt = createdAt
-        self.audioFileName = audioFileName
-        self.audioByteCount = audioByteCount
-        self.audioSHA256 = audioSHA256
-        self.eventsFileName = eventsFileName
-        self.eventsByteCount = eventsByteCount
-        self.eventsSHA256 = eventsSHA256
-        self.displayTitle = displayTitle
-        self.details = details
-        self.hasVerifiedIPhoneAsset = hasVerifiedIPhoneAsset
-        self.hasVerifiedMacAsset = hasVerifiedMacAsset
-        self.transferState = transferState
-        self.lastTransferError = lastTransferError
-        self.isIncomplete = isIncomplete
-        self.isQuarantined = isQuarantined
-        self.isEventSidecarUnavailable = isEventSidecarUnavailable
-        self.updatedAt = updatedAt
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case id, sessionID, createdAt, audioFileName, audioByteCount, audioSHA256
-        case eventsFileName, eventsByteCount, eventsSHA256
-        case displayTitle, details, hasVerifiedIPhoneAsset, hasVerifiedMacAsset
-        case transferState, lastTransferError, isIncomplete, isQuarantined
-        case isEventSidecarUnavailable, updatedAt
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(String.self, forKey: .id)
-        sessionID = try container.decode(String.self, forKey: .sessionID)
-        createdAt = try container.decode(Date.self, forKey: .createdAt)
-        audioFileName = try container.decode(String.self, forKey: .audioFileName)
-        audioByteCount = try container.decode(Int64.self, forKey: .audioByteCount)
-        audioSHA256 = try container.decode(String.self, forKey: .audioSHA256)
-        eventsFileName = try container.decodeIfPresent(String.self, forKey: .eventsFileName)
-        eventsByteCount = try container.decodeIfPresent(Int64.self, forKey: .eventsByteCount)
-        eventsSHA256 = try container.decodeIfPresent(String.self, forKey: .eventsSHA256)
-        displayTitle = try container.decodeIfPresent(String.self, forKey: .displayTitle)
-        details = try container.decodeIfPresent(String.self, forKey: .details)
-        hasVerifiedIPhoneAsset = try container.decode(Bool.self, forKey: .hasVerifiedIPhoneAsset)
-        hasVerifiedMacAsset = try container.decode(Bool.self, forKey: .hasVerifiedMacAsset)
-        transferState = try container.decode(ScarecrowRecordingTransferState.self, forKey: .transferState)
-        lastTransferError = try container.decodeIfPresent(String.self, forKey: .lastTransferError)
-        isIncomplete = try container.decode(Bool.self, forKey: .isIncomplete)
-        isQuarantined = try container.decode(Bool.self, forKey: .isQuarantined)
-        isEventSidecarUnavailable = try container.decodeIfPresent(Bool.self, forKey: .isEventSidecarUnavailable) ?? false
-        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
-    }
-}
-
 public enum ScarecrowRecordingResolver {
     public static func resolve(_ record: ScarecrowRecordingLibraryRecord) -> ScarecrowRecordingResolvedState {
         let location: ScarecrowRecordingLocation
@@ -184,18 +83,21 @@ public enum ScarecrowRecordingResolver {
         case .sending: transferBadge = .sending
         case .awaitingReceipt: transferBadge = .waitingForMac
         case .sent: transferBadge = record.hasVerifiedMacAsset ? .onMac : .waitingForMac
-        case .needsRetry: transferBadge = .needsRetry
+        case .needsRetry: transferBadge = record.isQuarantined && !record.hasVerifiedMacAsset
+            ? .cannotSend : .needsRetry
         }
 
-        let isUsableLocalAsset = record.audioFileName == "audio.wav" &&
-            record.hasVerifiedIPhoneAsset && !record.isIncomplete && !record.isQuarantined
-        let isDeliveryEligible = isUsableLocalAsset &&
+        // A quarantined row cannot be delivered, but its verified local audio
+        // can still be shared and its metadata edited.
+        let isShareableLocalAsset = record.audioFileName == "audio.wav" &&
+            record.hasVerifiedIPhoneAsset && !record.isIncomplete
+        let isDeliveryEligible = isShareableLocalAsset && !record.isQuarantined &&
             !record.isEventSidecarUnavailable && !record.hasVerifiedMacAsset
         var actions: Set<ScarecrowRecordingAction> = []
-        if !record.isIncomplete && !record.isQuarantined {
+        if !record.isIncomplete {
             actions.formUnion([.rename, .editDetails])
         }
-        if isUsableLocalAsset {
+        if isShareableLocalAsset {
             actions.insert(.shareAudio)
         }
         if isDeliveryEligible {
@@ -228,6 +130,7 @@ public actor ScarecrowRecordingLibrary {
     public func start() throws {
         try FileManager.default.createDirectory(at: assetsDirectory, withIntermediateDirectories: true)
         try loadJournal()
+        releaseLegacyPhoneSideQuarantines()
         if let outboxDirectory { try migrateOutboxJournal(at: outboxDirectory) }
         try verifyPersistedAssets()
         try saveJournal()
@@ -318,9 +221,6 @@ public actor ScarecrowRecordingLibrary {
         guard var record = records[sessionID] else {
             throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
         }
-        guard !record.isQuarantined else {
-            throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
-        }
         record.displayTitle = Self.cleaned(title)
         record.updatedAt = Date()
         records[sessionID] = record
@@ -330,9 +230,6 @@ public actor ScarecrowRecordingLibrary {
     public func editDetails(sessionID: String, details: String?) throws {
         guard var record = records[sessionID] else {
             throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
-        }
-        guard !record.isQuarantined else {
-            throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
         }
         record.details = Self.cleaned(details)
         record.updatedAt = Date()
@@ -363,7 +260,7 @@ public actor ScarecrowRecordingLibrary {
         }
         record.transferState = .needsRetry
         record.lastTransferError = error
-        record.isQuarantined = true
+        record.quarantine(.macRejected)
         record.updatedAt = Date()
         records[sessionID] = record
         try saveJournal()
@@ -381,18 +278,29 @@ public actor ScarecrowRecordingLibrary {
         try saveJournal()
     }
 
+    /// The delivery and enrollment asset. Quarantined rows are refused.
     public func validatedAssetURL(for sessionID: String) throws -> URL {
+        try verifiedAudioURL(for: sessionID, allowsQuarantined: false)
+    }
+
+    /// The share-sheet asset. A quarantined row's audio is still byte-checked
+    /// against the journal; only the delivery block is ignored.
+    public func shareableAssetURL(for sessionID: String) throws -> URL {
+        try verifiedAudioURL(for: sessionID, allowsQuarantined: true)
+    }
+
+    private func verifiedAudioURL(for sessionID: String, allowsQuarantined: Bool) throws -> URL {
         guard var record = records[sessionID] else {
             throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
         }
         guard record.audioFileName == "audio.wav" else {
             record.hasVerifiedIPhoneAsset = false
-            record.isQuarantined = true
+            record.quarantine(.metadataConflict)
             records[sessionID] = record
             try saveJournal()
             throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
         }
-        guard !record.isIncomplete, !record.isQuarantined else {
+        guard !record.isIncomplete, allowsQuarantined || !record.isQuarantined else {
             throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
         }
         let url = assetsDirectory.appendingPathComponent(sessionID, isDirectory: true)
@@ -420,7 +328,7 @@ public actor ScarecrowRecordingLibrary {
         }
         guard record.hasExpectedEventSidecar else { return nil }
         guard record.hasValidEventSidecarMetadata else {
-            record.isQuarantined = true
+            record.quarantine(.metadataConflict)
             record.isEventSidecarUnavailable = false
             records[sessionID] = record
             try saveJournal()
@@ -467,6 +375,25 @@ public actor ScarecrowRecordingLibrary {
         if changed { try saveJournal() }
     }
 
+    /// Earlier builds quarantined a row when a phone-side integrity or receipt
+    /// check failed, although the Mac never rejected it. Those rows are
+    /// recognizable only by the persisted error text, which comes from the same
+    /// error descriptions, and they carry no persisted reason. This runs before
+    /// migration and asset checks, so a conflict those find still quarantines.
+    private func releaseLegacyPhoneSideQuarantines() {
+        let integrity = ScarecrowNearbyError.integrityMismatch.localizedDescription
+        let receipt = ScarecrowNearbyError.receiptInvalid("").localizedDescription
+        for (sessionID, record) in records where record.isQuarantined && record.quarantineReason == nil &&
+            !record.hasVerifiedMacAsset && record.transferState == .needsRetry {
+            guard let error = record.lastTransferError,
+                  error == integrity || error.hasPrefix(receipt) else { continue }
+            var released = record
+            released.isQuarantined = false
+            released.updatedAt = Date()
+            records[sessionID] = released
+        }
+    }
+
     private func loadJournal() throws {
         guard FileManager.default.fileExists(atPath: journalURL.path) else { return }
         let decoder = JSONDecoder()
@@ -497,7 +424,8 @@ public actor ScarecrowRecordingLibrary {
                     transferState: Self.transferState(for: source),
                     lastTransferError: source.lastError,
                     isIncomplete: source.isMarkedIncomplete,
-                    isQuarantined: true)
+                    isQuarantined: true,
+                    quarantineReason: .metadataConflict)
                 continue
             }
             let sourceURL = directory.appendingPathComponent(source.sessionID, isDirectory: true)
@@ -540,7 +468,7 @@ public actor ScarecrowRecordingLibrary {
         for (sessionID, var record) in records {
             guard record.audioFileName == "audio.wav" else {
                 record.hasVerifiedIPhoneAsset = false
-                record.isQuarantined = true
+                record.quarantine(.metadataConflict)
                 records[sessionID] = record
                 continue
             }
@@ -556,7 +484,7 @@ public actor ScarecrowRecordingLibrary {
                     record.isEventSidecarUnavailable = !Self.matchesExpectedEventSidecar(
                         dataAt: eventSidecarURL(for: sessionID), record: record)
                 } else {
-                    record.isQuarantined = true
+                    record.quarantine(.metadataConflict)
                     record.isEventSidecarUnavailable = false
                 }
             } else {
@@ -634,7 +562,7 @@ public actor ScarecrowRecordingLibrary {
             guard existing.eventsByteCount == expectedCount,
                   existing.eventsSHA256 == expectedDigest else {
                 var quarantined = existing
-                quarantined.isQuarantined = true
+                quarantined.quarantine(.metadataConflict)
                 quarantined.isEventSidecarUnavailable = false
                 quarantined.updatedAt = Date()
                 records[source.sessionID] = quarantined
