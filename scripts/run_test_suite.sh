@@ -345,6 +345,7 @@ TEST_FILES=(
   tests/test_batch_policy.py
   tests/test_batch_jobs.py
   tests/test_batch_terminal_integrity.py
+  tests/test_stt_gap_sidecar.py
   tests/test_devices.py
   tests/test_capture.py
   tests/test_audio_plane.py

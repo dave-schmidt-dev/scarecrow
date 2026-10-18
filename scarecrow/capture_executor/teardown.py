@@ -9,6 +9,7 @@ from pathlib import Path
 
 from scarecrow.aec_capture import EchoCancelledCapture
 from scarecrow.aec_capture.components import AECTerminalError
+from scarecrow.batch_jobs.dropped_intervals import write_sidecar
 from scarecrow.batching import BatchCoordinator
 from scarecrow.recorder import AudioRecorder
 from scarecrow.sys_audio import SystemAudioCapture
@@ -295,6 +296,28 @@ class TeardownMixin:
             batch.shutdown(wait=True)
         self._check_terminal_commit()
 
+    def _write_stt_gaps(self, session, batch) -> None:
+        """Leave ``stt_gaps.json`` where live STT dropped audio; never fail Stop.
+
+        Runs before finalize so the sidecar moves with a renamed session.
+        """
+        if batch is None:
+            return
+        try:
+            intervals, truncated = getattr(batch.snapshot, "dropped", ((), 0))
+            if not intervals and not truncated:
+                return
+            seconds = write_sidecar(session.session_dir, intervals, truncated)
+        except Exception:
+            log.exception("Could not record dropped transcription intervals")
+            return
+        count = len(intervals) + truncated
+        self._runtime_status(
+            f"Live transcription skipped {count} "
+            f"stretch{'es' if count != 1 else ''} of audio ({seconds:.0f} s)",
+            warning=True,
+        )
+
     def _stop_locked(
         self, session, batch, mic, system, elapsed: int, deadline=None
     ) -> object:
@@ -309,6 +332,7 @@ class TeardownMixin:
             self._transcriber.shutdown()
             self._check_terminal_commit()
         if session is not None:
+            self._write_stt_gaps(session, batch)
             session.append_event(
                 {
                     "type": "session_metrics",
