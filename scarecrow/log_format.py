@@ -52,6 +52,7 @@ _LEGACY = re.compile(
 )
 #: A Python process origin carries its pid; a Swift category never does.
 _PROCESS_ORIGIN = re.compile(r"^[a-z-]+:\d+$")
+_SAMPLED = re.compile(r" \[sampled suppressed=(\d+)\]$")
 
 
 def level_token(levelname: str) -> str:
@@ -137,9 +138,10 @@ class SlowWarningLimiter(logging.Filter):
 
     About two thirds of WARNING lines in a long session were ``Slow …`` timing
     notes, and they rotated real evidence out of a 1 MiB file. This filter
-    sits on the bridge file handler only, so records themselves (and caplog
-    assertions on them) are unchanged. The first line after a quiet window
-    reports how many were held back as ``(N similar suppressed)``.
+    sits on the non-debug bridge file handler only, so records themselves
+    (and caplog assertions on them) are unchanged. Every line it lets through
+    ends ``[sampled suppressed=N]``, N being how many were held back before
+    it, so an analyzer can tell a sampled count from a complete one.
     """
 
     def __init__(self, window_seconds: float = 60.0, clock=time.monotonic) -> None:
@@ -162,13 +164,23 @@ class SlowWarningLimiter(logging.Filter):
                 return False
             self._last[template] = now
             held = self._suppressed.pop(template, 0)
-        if held:
-            # A copy, so other handlers see the record as it was emitted.
-            record = logging.makeLogRecord(record.__dict__)
-            record.msg = f"{template} (%d similar suppressed)"
-            record.args = (*_as_tuple(record.args), held)
-            return record  # type: ignore[return-value]
-        return True
+        # A copy, so other handlers see the record as it was emitted.
+        record = logging.makeLogRecord(record.__dict__)
+        record.msg = f"{template} [sampled suppressed=%d]"
+        record.args = (*_as_tuple(record.args), held)
+        return record  # type: ignore[return-value]
+
+
+def split_sampled(message: str) -> tuple[str, int | None]:
+    """A message without its limiter mark, and the suppressed count it carried.
+
+    The count is None for a line the limiter never touched: debug logs, other
+    levels, and lines written before the mark existed.
+    """
+    match = _SAMPLED.search(message)
+    if match is None:
+        return message, None
+    return message[: match.start()], int(match.group(1))
 
 
 def _as_tuple(args: object) -> tuple:

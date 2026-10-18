@@ -116,11 +116,16 @@ def test_limiter_passes_one_slow_warning_per_template_per_window_and_counts_the_
     clock = _Clock()
     limiter = log_format.SlowWarningLimiter(window_seconds=60.0, clock=clock)
     template = "Slow capture buffering before STT submit: source=%s"
-    assert limiter.filter(_record(template, "mic")) is True
+    first = limiter.filter(_record(template, "mic"))
+    assert isinstance(first, logging.LogRecord)
+    assert first.getMessage() == (
+        "Slow capture buffering before STT submit: source=mic [sampled suppressed=0]"
+    )
     assert limiter.filter(_record(template, "sys")) is False
     assert limiter.filter(_record(template, "mic")) is False
     # A different Slow template has its own window.
-    assert limiter.filter(_record("Slow STT inference: duration=%.3fs", 2.0)) is True
+    other = limiter.filter(_record("Slow STT inference: duration=%.3fs", 2.0))
+    assert isinstance(other, logging.LogRecord)
     # Other warnings and non-warning Slow lines are never held.
     assert limiter.filter(_record("AEC failed")) is True
     assert limiter.filter(_record(template, "mic", level=logging.ERROR)) is True
@@ -130,7 +135,7 @@ def test_limiter_passes_one_slow_warning_per_template_per_window_and_counts_the_
     released = limiter.filter(original)
     assert isinstance(released, logging.LogRecord)
     assert released.getMessage() == (
-        "Slow capture buffering before STT submit: source=mic (2 similar suppressed)"
+        "Slow capture buffering before STT submit: source=mic [sampled suppressed=2]"
     )
     assert (
         original.getMessage() == "Slow capture buffering before STT submit: source=mic"
@@ -161,7 +166,7 @@ def test_bridge_log_records_bridge_info_in_the_shared_format(
     assert messages == [
         "bridge info marker",
         "runtime info marker",
-        "Slow capture: x=1",
+        "Slow capture: x=1 [sampled suppressed=0]",
     ]
     assert {entry.origin for entry in parsed} == {f"worker:{os.getpid()}"}
 
@@ -179,6 +184,40 @@ def test_debug_bridge_log_resets_the_info_floor(tmp_path, monkeypatch, restore_l
     assert parsed is not None
     assert (parsed.level, parsed.message) == ("DEBUG", "debug marker")
     assert parsed.origin.startswith("supervisor:")
+
+
+def test_debug_bridge_log_keeps_every_slow_warning_unmarked(
+    tmp_path, monkeypatch, restore_logging
+):
+    path = tmp_path / "scarecrow-bridge.log"
+    monkeypatch.setattr(logging_setup, "_bridge_log_path", lambda *, worker: path)
+    logging_setup._configure_bridge_logging(worker=True, debug=True)
+    core = logging.getLogger("scarecrow.batch_jobs.core")
+    for index in range(3):
+        core.warning("Slow capture: x=%s", index)
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    lines = path.read_text().splitlines()
+    messages = [log_format.parse_line(line).message for line in lines]
+    assert messages == ["Slow capture: x=0", "Slow capture: x=1", "Slow capture: x=2"]
+
+
+def test_capture_quality_analyzer_reports_sampled_slow_warnings():
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from analyze_capture_quality import Session, log_counts
+
+    stamp = datetime(2026, 10, 18, 9, 0)
+    prefix = "Slow capture buffering before STT submit: source=mic capture_to_submit="
+    records = [
+        (stamp, prefix + "1.0 [sampled suppressed=0]"),
+        (stamp, prefix + "2.0 [sampled suppressed=4]"),
+    ]
+    counts = log_counts(records, Session(entries=[], start=None, end=None))
+    assert counts["slow_capture_sampling"] == {"sampled_lines": 2, "suppressed": 4}
+    assert counts["slow_capture_timings"]["capture_to_submit"] == (2, 1.5, 2.0)
+    assert log_format.split_sampled("Slow x") == ("Slow x", None)
 
 
 def test_capture_quality_analyzer_reads_the_current_format_in_local_time(tmp_path):

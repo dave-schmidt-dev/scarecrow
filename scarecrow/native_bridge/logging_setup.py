@@ -71,8 +71,10 @@ def _configure_bridge_logging(*, worker: bool, debug: bool) -> Path | None:
     evidence a failed start needs); ``--debug`` (or ``SCARECROW_DEBUG``) adds
     everything else. Lines use the shared UTC format in
     :mod:`scarecrow.log_format`, tagged ``worker:<pid>`` or
-    ``supervisor:<pid>``, and repeated ``Slow …`` timing warnings are held to
-    one per minute per message so they cannot rotate real evidence out.
+    ``supervisor:<pid>``. Outside debug, repeated ``Slow …`` timing warnings
+    are held to one per minute per message so they cannot rotate real evidence
+    out; the lines kept are marked as sampled. Debug keeps every event, since
+    its larger rotation exists for exactly the analysis sampling would skew.
     """
     path = _bridge_log_path(worker=worker)
     try:
@@ -88,7 +90,8 @@ def _configure_bridge_logging(*, worker: bool, debug: bool) -> Path | None:
         # serving; it only costs diagnostics.
         return None
     handler.setFormatter(UtcIsoFormatter("worker" if worker else "supervisor"))
-    handler.addFilter(SlowWarningLimiter())
+    if not debug:
+        handler.addFilter(SlowWarningLimiter())
     logging.basicConfig(
         level=logging.DEBUG if debug else logging.WARNING,
         handlers=[handler],
