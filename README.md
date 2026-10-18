@@ -1044,7 +1044,9 @@ The file exists because the unified log cannot be pulled off a physical iPhone
 without a sysdiagnose. Application Support rather than Caches, because the
 system may purge Caches at exactly the memory pressure worth investigating.
 Records at `warning` and above flush before the next statement runs, so a crash
-cannot swallow the line explaining it.
+cannot swallow the line explaining it. The Mac app lowers that flush level to
+`info` and flushes again in `applicationWillTerminate`, so a stuck Start or a
+quit leaves its lifecycle lines on disk.
 
 `ScarecrowLog` is deliberately neither an actor nor `@MainActor`: it is called
 from the audio drain queue, the outbox actor, and the main actor, and an
@@ -1163,7 +1165,9 @@ If the mic fails to open, grant Terminal or iTerm2 microphone access:
 
 Detailed error output is written to `.logs/scarecrow.log`. Check this file if Scarecrow exits unexpectedly or transcription stops producing output. On first migration from the legacy `~/.cache/scarecrow/debug.log*` location, the full rotation is copied into `.logs/` and every source is left in place.
 
-The Mac app runs its Python half as a separate bridge process whose stderr the app discards, so it writes its own logs: `.logs/scarecrow-bridge.log` (the worker, which owns capture) and `.logs/scarecrow-bridge-supervisor.log`. They are separate files because two rotating handlers on one path race on rotation. WARNING and above are always recorded; set `SCARECROW_DEBUG=1` in the app's environment (or pass `--debug` when running the bridge directly) to add the verbose watchdog lines — a GUI launch has no command line of its own, so the environment variable is the only channel. `SCARECROW_DEBUG=1 ./scripts/build_install_mac_app.sh` forwards it to the launch, so an attended debug session still starts the app the way a Dock click does.
+The Mac app runs its Python half as a separate bridge process whose stderr the app discards, so it writes its own logs: `.logs/scarecrow-bridge.log` (the worker, which owns capture) and `.logs/scarecrow-bridge-supervisor.log`. They are separate files because two rotating handlers on one path race on rotation. WARNING and above are always recorded, plus INFO from the `scarecrow.native_bridge` and `scarecrow.native_runtime` loggers so the bridge lifecycle is on file; set `SCARECROW_DEBUG=1` in the app's environment (or pass `--debug` when running the bridge directly) to add the verbose watchdog lines — a GUI launch has no command line of its own, so the environment variable is the only channel. `SCARECROW_DEBUG=1 ./scripts/build_install_mac_app.sh` forwards it to the launch, so an attended debug session still starts the app the way a Dock click does.
+
+Every bridge line uses the Mac app's format: a UTC ISO-8601 millisecond stamp, a level token, the process tag (`[worker:<pid>]` or `[supervisor:<pid>]`), the logger name and the message. Repeated "Slow …" warnings pass once per minute per message template; the next one released carries a `(N similar suppressed)` count. `uv run python scripts/logs.py` merges the Mac app log and both bridge logs (with their rotations) into one UTC timeline; `--since 30m`, `--level WARN` and `--source app|bridge|supervisor` narrow it, and legacy local-time bridge lines are converted so they sort with the rest. In the app, **Help > Show Logs in Finder** reveals both log folders and **Help > Copy Diagnostics** copies the app version, macOS version, recorder connection and state, the recorder problem in one plain sentence, and microphone access; it never includes paths, raw error text or recording content.
 
 Slow capture diagnostics in those logs identify the source and duration of buffering before STT submission, FIFO queue wait, inference, result callback/delivery, and each Pause resource stop. With debug logging enabled, `mic_vad_drain` records content-free adjusted-energy and silence-run measurements for each mic drain. The Mac log records `transcript_delivery` ages at bridge receipt, model apply, and SwiftUI observation, plus bounded refused-command codes. Active lifecycle leases that hold VAD polling are rate-limited. These records contain timing plus numeric, content-free VAD measurements, not transcript text or audio.
 

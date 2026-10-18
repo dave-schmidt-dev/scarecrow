@@ -29,8 +29,8 @@ struct ScarecrowRecordingReportSheet: View {
                     .accessibilityIdentifier("scarecrow.report.error")
             }
             HStack {
-                Button(model.errorMessage != nil ? "Retry" : (model.artifact == nil ? "Generate Report" : "Regenerate")) { model.generate(row: row, document: document) }
-                    .disabled(model.isPending || model.templates.isEmpty).accessibilityIdentifier("scarecrow.report.generate")
+                Button(model.primaryActionTitle) { model.runPrimaryAction(row: row, document: document) }
+                    .disabled(!model.canRunPrimaryAction).accessibilityIdentifier("scarecrow.report.generate")
                 Button("Save a Copy…", systemImage: "square.and.arrow.down") {
                     Task {
                         let artifact = model.artifact

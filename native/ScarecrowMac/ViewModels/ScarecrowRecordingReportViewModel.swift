@@ -18,6 +18,7 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
     @Published var goal = "" { didSet { if oldValue != goal { navigationChanged() } } }
     @Published var cadence = "" { didSet { if oldValue != cadence { navigationChanged() } } }
     @Published private(set) var isPending = false
+    @Published private(set) var isLoadingTemplates = false
     @Published private(set) var status = "Choose a template, then generate a report."
     @Published private(set) var errorMessage: String?
     @Published private(set) var artifact: ScarecrowRecordingReportArtifact?
@@ -53,7 +54,31 @@ final class ScarecrowRecordingReportViewModel: ObservableObject {
         return reply.payloadDictionary
     }
 
+    /// The sheet's main button: a failed template list is reloaded first,
+    /// since no report can be generated without one.
+    var primaryActionTitle: String {
+        if errorMessage != nil { return "Retry" }
+        return artifact == nil ? "Generate Report" : "Regenerate"
+    }
+
+    var canRunPrimaryAction: Bool {
+        !isPending && !isLoadingTemplates && (!templates.isEmpty || errorMessage != nil)
+    }
+
+    func runPrimaryAction(row: ScarecrowMacRecordingRow, document: ScarecrowRecordingDocument) {
+        guard canRunPrimaryAction else { return }
+        if templates.isEmpty {
+            Task { await loadTemplates() }
+        } else {
+            generate(row: row, document: document)
+        }
+    }
+
     func loadTemplates() async {
+        guard !isLoadingTemplates else { return }
+        isLoadingTemplates = true
+        defer { isLoadingTemplates = false }
+        if templates.isEmpty { errorMessage = nil }
         do {
             let raw = try await request("recording_report_templates", [:])
             guard recordingWireInteger(raw["schema_version"]) == 1,

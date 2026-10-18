@@ -260,14 +260,19 @@ def test_shared_logging_is_retrievable_from_a_device() -> None:
         "Caches is purgeable; a log that vanishes under pressure is not evidence."
     )
     assert 'appendingPathComponent("Logs"' in log
-    assert "record.level >= .warning || pending.count >= flushThreshold" in log, (
+    assert "record.level >= flushLevel || pending.count >= flushThreshold" in log, (
         "Warnings must reach disk before the process can die on them."
     )
+    assert "flushLevel: ScarecrowLogLevel = .warning" in log, (
+        "The eager-flush floor defaults to warning, so iOS keeps its buffering."
+    )
 
-    for client, source in (("ios", IOS_APP.read_text()), ("mac", mac_source())):
-        assert f'ScarecrowLog.bootstrapForApp("{client}")' in source, (
-            f"The {client} app must install the log sinks at launch."
-        )
+    for client, source, call in (
+        ("ios", IOS_APP.read_text(), 'ScarecrowLog.bootstrapForApp("ios")'),
+        # The Mac flushes INFO too: a stuck Start must leave its lifecycle lines.
+        ("mac", mac_source(), 'ScarecrowLog.bootstrapForApp("mac", flushLevel: .info)'),
+    ):
+        assert call in source, f"The {client} app must install the log sinks at launch."
 
     # The launch banner is notice-level, below the threshold that flushes
     # eagerly, so it buffers. Observed on the device: the pulled file was zero

@@ -370,17 +370,24 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
             "/// Replaces the local annotation list"
         )
     ]
+    # The card names an allowlisted failure kind in one plain sentence, or
+    # falls back to the generic copy; the raw diagnostic never reaches it.
     expected_degraded_copy = (
-        f'"Recorder isn{chr(0x2019)}t available. Select Retry to reconnect."'
+        "degradedFailureKind?.plainSentence ?? "
+        f'"Recorder isn{chr(0x2019)}t available.") Select Retry to reconnect."'
     )
     assert expected_degraded_copy in annotations
-    assert ": Self.connectionDegradedCopy" in connection_recovery
+    assert (
+        "ScarecrowBridgeDiagnostic.failureKind(inPresentation: reason)"
+        in connection_recovery
+    )
+    assert ": connectionDegradedCopy" in connection_recovery
     assert "errorMessage = reason" not in connection_recovery
     assert (
         "ScarecrowLog.shared.warning(ScarecrowLogCategory.bridge, reason)"
         in connection_recovery
     )
-    assert "errorMessage = Self.connectionDegradedCopy" in terminal_recovery
+    assert "errorMessage = connectionDegradedCopy" in terminal_recovery
     assert "errorMessage = reason" not in terminal_recovery
 
     summary = content_view[

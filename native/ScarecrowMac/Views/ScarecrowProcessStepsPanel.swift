@@ -14,6 +14,8 @@ struct ScarecrowProcessStepsOverlay: View {
     let progress: String?
     let reduceMotion: Bool
     @Binding var isHidden: Bool
+    /// Lands on the failed recording in Recordings, where it can be recovered.
+    let onOpenRecording: () -> Void
 
     /// An interactive summary always owns the review surface. During Processing,
     /// an expired review also suppresses the overlay; after the run, failures stay visible.
@@ -36,7 +38,8 @@ struct ScarecrowProcessStepsOverlay: View {
                     progress: progress,
                     reduceMotion: reduceMotion,
                     showsCloseButton: model.runtimeState != .processing,
-                    onClose: { isHidden = true })
+                    onClose: { isHidden = true },
+                    onOpenRecording: model.runtimeState == .processing ? nil : onOpenRecording)
                     .frame(width: ScarecrowProcessStepsPanel.resolvedWidth(
                         regionWidth: geometry.size.width))
                     .padding(ScarecrowDesign.Spacing.m)
@@ -57,6 +60,12 @@ struct ScarecrowProcessStepsPanel: View {
     let reduceMotion: Bool
     let showsCloseButton: Bool
     let onClose: () -> Void
+    /// Offered once the run is over and a step failed; nil hides the action.
+    var onOpenRecording: (() -> Void)?
+
+    private var showsFailureAction: Bool {
+        onOpenRecording != nil && steps.contains { $0.state == .failed }
+    }
 
     /// The panel's width inside `regionWidth` after the inset on both edges:
     /// never wider than the fixed width, never wider than the room available.
@@ -94,6 +103,15 @@ struct ScarecrowProcessStepsPanel: View {
                 Label(progress, systemImage: "arrow.triangle.2.circlepath")
                     .scarecrowFont(.caption)
                     .accessibilityIdentifier("scarecrow.processing.progress")
+            }
+            if showsFailureAction, let onOpenRecording {
+                Text("Processing stopped early. Your recording is kept and can be finished from Recordings.")
+                    .scarecrowFont(.caption)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Open in Recordings", action: onOpenRecording)
+                    .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
+                    .accessibilityIdentifier("scarecrow.processing.open-recording")
             }
         }
         .padding(ScarecrowDesign.Spacing.m)

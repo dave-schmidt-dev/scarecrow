@@ -1,0 +1,328 @@
+import AppKit
+import Foundation
+import ScarecrowShared
+import XCTest
+@testable import ScarecrowMac
+
+/// The capture screen always says why Start can't run and how to fix it, a
+/// pending Start reads as Starting…, failures land on their fix, and the Help
+/// menu's diagnostics carry no private text.
+@MainActor
+final class ScarecrowVisibilityTests: XCTestCase {
+    // MARK: - Start readiness
+
+    func testStartIsEitherEnabledOrExplainedInEveryIdleState() {
+        let connections: [ScarecrowBridgeConnectionState] = [
+            .disconnected, .connecting, .restarting(attempt: 1),
+            .degraded("phase=restart-exhausted error=heartbeat-timeout"), .connected,
+        ]
+        for connection in connections {
+            for runtime in [ScarecrowBridgeRuntimeState.idle, .stopped, .discarded, .error] {
+                for permission in [ScarecrowMacMicrophonePermissionState.allowed, .denied] {
+                    let model = Self.model(permission: permission)
+                    model.apply(connection: connection)
+                    model.applyRuntimeState(runtime)
+                    XCTAssertTrue(model.canStart || model.startBlockedReason != nil,
+                                  "\(connection) \(runtime) \(permission) disables Start silently")
+                    if !model.canStart {
+                        XCTAssertNotEqual(model.startHint, "Press Start to capture this Mac.")
+                    }
+                }
+            }
+        }
+    }
+
+    func testEachBlockedReasonNamesItsFix() {
+        let model = Self.model()
+        model.apply(connection: .disconnected)
+        XCTAssertEqual(model.startBlockedReason, .init("The recorder isn’t connected.", remedy: .retryRecorder))
+        XCTAssertEqual(model.startHint, "Select Retry, then press Start.")
+
+        model.apply(connection: .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=9"))
+        XCTAssertEqual(model.startBlockedReason, .init("The recorder stopped responding.", remedy: .retryRecorder))
+
+        model.apply(connection: .connecting)
+        XCTAssertEqual(model.startBlockedReason, .init("Connecting to the recorder…"))
+        XCTAssertEqual(model.startHint, "Start will be available shortly.")
+
+        model.apply(connection: .connected)
+        model.applyRuntimeState(.idle)
+        XCTAssertNil(model.startBlockedReason)
+        XCTAssertTrue(model.canStart)
+        XCTAssertEqual(model.startHint, "Press Start to capture this Mac.")
+
+        model.applyRuntimeState(.error)
+        XCTAssertEqual(model.startBlockedReason?.remedy, .restartRecorder)
+        XCTAssertFalse(model.canStart)
+
+        model.applyRuntimeState(.recording)
+        XCTAssertNil(model.startBlockedReason, "A live recording owns the screen; nothing is blocked")
+    }
+
+    func testDeniedMicrophoneIsExplainedButLeavesStartPressable() {
+        let model = Self.model(permission: .denied)
+        model.apply(connection: .connected)
+        model.applyRuntimeState(.idle)
+        XCTAssertTrue(model.canStart, "Pressing Start re-reads a permission fixed in System Settings")
+        XCTAssertEqual(model.startBlockedReason?.remedy, .openMicrophoneSettings)
+        XCTAssertEqual(model.startHint, "Select Open Microphone Settings, then press Start.")
+    }
+
+    func testPendingStartIsNotReportedAsBlocked() {
+        let model = Self.model()
+        model.apply(connection: .connected)
+        model.applyRuntimeState(.idle)
+        model.isStarting = true
+        XCTAssertFalse(model.canStart)
+        XCTAssertNil(model.startBlockedReason)
+        XCTAssertEqual(model.startHint, "Your transcript will appear here.",
+                       "The ring and capsule already say Starting…")
+    }
+
+    func testCaptionDefersToTheSurfaceThatAlreadySaysIt() {
+        let model = Self.model(permission: .denied)
+        model.apply(connection: .degraded("phase=x error=socket-refused"))
+        XCTAssertNotNil(model.startBlockedReason)
+        XCTAssertNil(model.startCaptionReason, "The recovery banner already explains a degraded recorder")
+
+        model.apply(connection: .connecting)
+        XCTAssertNil(model.startCaptionReason, "The progress capsule already says Connecting")
+
+        model.apply(connection: .connected)
+        model.applyRuntimeState(.idle)
+        XCTAssertEqual(model.startCaptionReason?.remedy, .openMicrophoneSettings)
+        model.showsMicrophoneDeniedNotice = true
+        XCTAssertNil(model.startCaptionReason, "The microphone banner already explains it")
+    }
+
+    func testRemedyRunsItsFix() {
+        let bridge = VisibilityBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+        var opened = 0
+        model.performStartRemedy(.openMicrophoneSettings) { opened += 1 }
+        XCTAssertEqual(opened, 1)
+        XCTAssertEqual(bridge.disconnectCount, 0)
+        model.performStartRemedy(.restartRecorder) { opened += 1 }
+        XCTAssertEqual(bridge.disconnectCount, 1, "Restart Recorder reconnects the bridge")
+        XCTAssertEqual(opened, 1)
+    }
+
+    // MARK: - Microphone banner
+
+    func testDeniedStartShowsTheBannerUntilDismissedOrGranted() async throws {
+        let permission = FakeMicrophonePermission(state: .notRequested, requestedState: .denied)
+        let model = ScarecrowLocalRecorderViewModel(bridge: VisibilityBridge(), microphonePermission: permission)
+        model.apply(connection: .connected)
+        model.applyRuntimeState(.idle)
+
+        model.start()
+        try await waitUntil { !model.isRequestingMicrophonePermission }
+        XCTAssertTrue(model.showsMicrophoneDeniedNotice)
+        XCTAssertEqual(model.errorMessage, ScarecrowLocalRecorderViewModel.microphoneDeniedCopy)
+
+        model.dismissMicrophoneDeniedNotice()
+        XCTAssertFalse(model.showsMicrophoneDeniedNotice)
+        XCTAssertNil(model.errorMessage)
+
+        model.start()
+        try await waitUntil { !model.isRequestingMicrophonePermission }
+        XCTAssertTrue(model.showsMicrophoneDeniedNotice)
+        let granted = FakeMicrophonePermission(granted: true)
+        let regranted = ScarecrowLocalRecorderViewModel(bridge: VisibilityBridge(), microphonePermission: granted)
+        regranted.showsMicrophoneDeniedNotice = true
+        regranted.errorMessage = ScarecrowLocalRecorderViewModel.microphoneDeniedCopy
+        regranted.refreshMicrophonePermission()
+        XCTAssertFalse(regranted.showsMicrophoneDeniedNotice, "Returning with access granted retires the banner")
+        XCTAssertNil(regranted.errorMessage)
+    }
+
+    func testMicrophoneSettingsOpensThePrivacyPane() {
+        var opened: [URL] = []
+        var fellBack = 0
+        XCTAssertTrue(ScarecrowMacSystemSettings.openMicrophonePrivacy(
+            open: { opened.append($0); return true }, fallback: { fellBack += 1 }))
+        XCTAssertEqual(opened.map(\.absoluteString),
+                       ["x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"])
+        XCTAssertEqual(fellBack, 0)
+
+        XCTAssertFalse(ScarecrowMacSystemSettings.openMicrophonePrivacy(
+            open: { _ in false }, fallback: { fellBack += 1 }))
+        XCTAssertEqual(fellBack, 1, "A refused pane link still opens System Settings")
+    }
+
+    // MARK: - Starting ring
+
+    func testRingReadsStartingWhileStartIsPending() {
+        typealias Ring = ScarecrowMacCaptureRingAction
+        XCTAssertEqual(Ring.title(for: .start, isStartPending: true, isPausePending: false), "Starting…")
+        XCTAssertEqual(Ring.accessibilityLabel(for: .start, isStartPending: true, isPausePending: false),
+                       "Starting recording")
+        XCTAssertEqual(Ring.title(for: .start, isStartPending: false, isPausePending: false), "Start")
+        XCTAssertEqual(Ring.title(for: .pause, isStartPending: false, isPausePending: true), "Pausing…")
+        XCTAssertEqual(Ring.title(for: .resume, isStartPending: false, isPausePending: false), "Resume")
+        XCTAssertEqual(
+            Ring.resolve(canPause: false, canResume: false, canStart: false, isStartPending: true), .start)
+    }
+
+    // MARK: - Recorder failure copy
+
+    func testEveryFailureKindHasOnePlainSentenceAndRoundTrips() {
+        let kinds: [ScarecrowBridgeFailureKind] = [
+            .launcherUnavailable, .childLaunchFailed, .childExitedBeforeBind,
+            .childExitedBeforeAcknowledgement, .socketRefused, .staleEndpoint,
+            .socketReadinessTimeout, .acknowledgementTimeout, .acknowledgementMissing,
+            .acknowledgementInvalid, .peerDisconnected, .heartbeatTimeout, .restartExhausted,
+        ]
+        for kind in kinds {
+            let presentation = ScarecrowBridgeDiagnostic(
+                phase: .childLaunch, errorKind: kind, exitStatus: 1, elapsedMilliseconds: 5).presentation
+            XCTAssertEqual(ScarecrowBridgeDiagnostic.failureKind(inPresentation: presentation), kind)
+            XCTAssertTrue(kind.plainSentence.hasSuffix("."))
+            XCTAssertFalse(kind.plainSentence.contains("="))
+        }
+        XCTAssertNil(ScarecrowBridgeDiagnostic.failureKind(inPresentation: "phase=x error=/Users/owner/secret"))
+        XCTAssertNil(ScarecrowBridgeDiagnostic.failureKind(inPresentation: "phase=x"))
+    }
+
+    // MARK: - Failed Process step
+
+    func testFailedRunKeepsItsRecordingForOpenInRecordings() throws {
+        let model = Self.model()
+        model.apply(event: try Self.pipelineFinished(success: false, address: "2026-10-18_meeting"))
+        XCTAssertEqual(model.failedRecordingAddress, "2026-10-18_meeting")
+
+        model.apply(event: try Self.pipelineFinished(success: true, address: "2026-10-18_meeting"))
+        XCTAssertNil(model.failedRecordingAddress, "A later clean run must not keep the old failure")
+
+        model.apply(event: try Self.pipelineFinished(success: false, address: "gone", discarded: true))
+        XCTAssertNil(model.failedRecordingAddress, "A discarded recording has nothing to open")
+    }
+
+    func testFailedStepSpeaksPlainCopyAndKeepsTheErrorClass() {
+        let failed = ScarecrowProcessingStep(
+            step: .diarize, state: .failed, index: 3, total: 7, elapsed: 12.6,
+            error: "RuntimeError during diarize")
+        XCTAssertEqual(ScarecrowProcessStepRow.note(for: failed), "This step didn’t finish")
+        XCTAssertEqual(ScarecrowProcessStepRow.errorClass(for: failed), "RuntimeError")
+    }
+
+    // MARK: - Report retry
+
+    func testReportRetryReloadsTemplatesAfterAFailedLoad() async throws {
+        var attempts = 0
+        let model = ScarecrowRecordingReportViewModel(root: FileManager.default.temporaryDirectory) { name, _, id in
+            XCTAssertEqual(name, "recording_report_templates")
+            attempts += 1
+            if attempts == 1 { throw ScarecrowBridgeClientError.invalidFrame }
+            return .init(requestID: id, command: name, ok: true, state: "stopped", payload: [
+                "schema_version": 1, "templates": [["id": "meeting-report", "label": "Meeting report"]],
+            ])
+        }
+        await model.loadTemplates()
+        XCTAssertTrue(model.templates.isEmpty)
+        XCTAssertEqual(model.primaryActionTitle, "Retry")
+        XCTAssertTrue(model.canRunPrimaryAction, "Retry must stay pressable when templates failed to load")
+
+        await model.loadTemplates()
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(model.templates.map(\.id), ["meeting-report"])
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.primaryActionTitle, "Generate Report")
+    }
+
+    // MARK: - Help menu
+
+    func testCopyDiagnosticsCarriesOnlyAllowlistedFields() {
+        let model = Self.model(permission: .denied)
+        let raw = "phase=restart-exhausted error=heartbeat-timeout /Users/secret-owner/private token=abc"
+        model.apply(connection: .degraded(raw))
+        model.errorMessage = "Failed at /Users/secret-owner/private/session token=abc"
+
+        let report = ScarecrowMacDiagnostics.report(ScarecrowMacDiagnostics.snapshot(
+            of: model, info: ["CFBundleShortVersionString": "1.2.3", "CFBundleVersion": "45"],
+            osVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 1)))
+
+        XCTAssertEqual(report, """
+            Scarecrow 1.2.3 (45)
+            macOS: 27.0.1
+            Recorder connection: unavailable
+            Recorder problem: The recorder stopped responding. (heartbeat-timeout)
+            Recorder state: idle
+            Microphone access: denied
+            """)
+        for secret in ["/Users", "secret-owner", "token", "restart-exhausted"] {
+            XCTAssertFalse(report.contains(secret), "Diagnostics leaked \(secret)")
+        }
+    }
+
+    func testLogFoldersFollowTheLauncherCheckout() throws {
+        let app = URL(fileURLWithPath: "/var/empty/app-logs", isDirectory: true)
+        let folders = ScarecrowMacDiagnostics.logDirectories(
+            appLogDirectory: app, launcherCommand: ["/opt/checkout/native/../scripts/native_bridge_launch.sh"])
+        XCTAssertEqual(folders.map(\.path), ["/var/empty/app-logs", "/opt/checkout/.logs"])
+        XCTAssertEqual(
+            ScarecrowMacDiagnostics.logDirectories(appLogDirectory: nil, launcherCommand: ["relative.sh"]), [])
+
+        let existing = try temporaryDirectory(for: self)
+        var revealed: [URL] = []
+        let shown = ScarecrowMacDiagnostics.showLogsInFinder(
+            directories: [existing, existing.appendingPathComponent("missing")]) { revealed = $0 }
+        XCTAssertEqual(shown, [existing])
+        XCTAssertEqual(revealed, [existing], "Only folders that exist are revealed")
+    }
+
+    func testFileSinkFlushesInfoAtOnceWhenAsked() throws {
+        let directory = try temporaryDirectory(for: self)
+        let record = ScarecrowLogRecord(timestamp: Date(), level: .info, category: "ui", message: "lifecycle line")
+
+        let buffered = try ScarecrowFileLogSink(directory: directory, name: "buffered.log")
+        buffered.write(record)
+        let bufferedText = (try? String(contentsOf: buffered.fileURL, encoding: .utf8)) ?? ""
+        XCTAssertFalse(bufferedText.contains("lifecycle line"), "The default sink still buffers INFO")
+
+        let eager = try ScarecrowFileLogSink(directory: directory, name: "eager.log", flushLevel: .info)
+        eager.write(record)
+        XCTAssertTrue(try String(contentsOf: eager.fileURL, encoding: .utf8).contains("lifecycle line"))
+    }
+
+    // MARK: - Fixtures
+
+    private static func model(
+        permission: ScarecrowMacMicrophonePermissionState = .allowed
+    ) -> ScarecrowLocalRecorderViewModel {
+        ScarecrowLocalRecorderViewModel(
+            bridge: VisibilityBridge(),
+            microphonePermission: FakeMicrophonePermission(state: permission, requestedState: permission))
+    }
+
+    private static func pipelineFinished(
+        success: Bool, address: String, discarded: Bool = false
+    ) throws -> ScarecrowBridgeEvent {
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "type": "event", "event": "pipeline_finished", "state": "stopped",
+            "payload": ["success": success, "discarded": discarded, "recording_address": address],
+        ])
+        return try XCTUnwrap(ScarecrowBridgeFrameParser.parse(payload))
+    }
+
+    private func waitUntil(_ condition: @MainActor () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(2)
+        while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(condition())
+    }
+}
+
+@MainActor
+private final class VisibilityBridge: ScarecrowBridgeServing {
+    var onEvent: ((ScarecrowBridgeEvent) -> Void)?
+    var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
+    private(set) var disconnectCount = 0
+
+    func connect() async {}
+    func disconnect() { disconnectCount += 1 }
+    func reconfigure(recordingsDirectory: URL) async {}
+    func send(command: String, payload: [String: String]) async throws {}
+    func sendDecision(
+        _ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?
+    ) async throws {}
+}

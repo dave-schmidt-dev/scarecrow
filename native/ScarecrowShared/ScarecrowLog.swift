@@ -3,10 +3,11 @@ import os
 
 /// Severity ordering for Scarecrow's shared log.
 ///
-/// The raw values are the ordering, so `level >= .warning` is the flush test the
-/// file sink uses: anything at or above warning reaches disk before the next
-/// statement runs, because the failures worth reading back are exactly the ones
-/// that may kill the process before a buffered write lands.
+/// The raw values are the ordering, so `level >= flushLevel` is the flush test
+/// the file sink uses: anything at or above it (warning by default, info on the
+/// Mac) reaches disk before the next statement runs, because the failures worth
+/// reading back are exactly the ones that may kill the process before a
+/// buffered write lands.
 public enum ScarecrowLogLevel: Int, Comparable, CaseIterable, Sendable {
     case debug = 0
     case info = 1
@@ -160,6 +161,7 @@ public final class ScarecrowFileLogSink: ScarecrowLogSink, @unchecked Sendable {
     private let maximumBytes: Int
     private let retainedFiles: Int
     private let flushThreshold: Int
+    private let flushLevel: ScarecrowLogLevel
 
     private let lock = NSLock()
     private var pending: [UInt8] = []
@@ -171,13 +173,15 @@ public final class ScarecrowFileLogSink: ScarecrowLogSink, @unchecked Sendable {
         name: String = "scarecrow.log",
         maximumBytes: Int = 2 << 20,
         retainedFiles: Int = 3,
-        flushThreshold: Int = 8 << 10
+        flushThreshold: Int = 8 << 10,
+        flushLevel: ScarecrowLogLevel = .warning
     ) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         self.fileURL = directory.appendingPathComponent(name, isDirectory: false)
         self.maximumBytes = max(4 << 10, maximumBytes)
         self.retainedFiles = max(0, retainedFiles)
         self.flushThreshold = max(1, flushThreshold)
+        self.flushLevel = flushLevel
         lock.withLock { openLocked() }
     }
 
@@ -187,7 +191,7 @@ public final class ScarecrowFileLogSink: ScarecrowLogSink, @unchecked Sendable {
         let encoded = Array((record.line + "\n").utf8)
         lock.withLock {
             pending.append(contentsOf: encoded)
-            if record.level >= .warning || pending.count >= flushThreshold { flushLocked() }
+            if record.level >= flushLevel || pending.count >= flushThreshold { flushLocked() }
         }
     }
 
@@ -349,11 +353,12 @@ public final class ScarecrowLog: @unchecked Sendable {
     public static func bootstrap(
         subsystem: String = defaultSubsystem,
         minimumLevel: ScarecrowLogLevel = .debug,
-        directory: URL? = defaultLogDirectory()
+        directory: URL? = defaultLogDirectory(),
+        flushLevel: ScarecrowLogLevel = .warning
     ) -> URL? {
         var installed: [ScarecrowLogSink] = [ScarecrowOSLogSink(subsystem: subsystem)]
         var location: URL?
-        if let directory, let file = try? ScarecrowFileLogSink(directory: directory) {
+        if let directory, let file = try? ScarecrowFileLogSink(directory: directory, flushLevel: flushLevel) {
             installed.append(file)
             location = file.fileURL
         }
@@ -392,11 +397,13 @@ extension ScarecrowLog {
     public static func bootstrapForApp(
         _ client: String,
         bundle: Bundle = .main,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        flushLevel: ScarecrowLogLevel = .warning
     ) -> URL? {
         let underTest = environment["XCTestConfigurationFilePath"] != nil
             || NSClassFromString("XCTestCase") != nil
-        let location = bootstrap(directory: underTest ? nil : defaultLogDirectory())
+        let location = bootstrap(
+            directory: underTest ? nil : defaultLogDirectory(), flushLevel: flushLevel)
         let version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let build = bundle.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         shared.notice(
