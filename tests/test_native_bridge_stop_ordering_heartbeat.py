@@ -8,7 +8,6 @@ from __future__ import annotations
 import socket
 import threading
 import time
-from pathlib import Path
 
 from scarecrow.native_bridge import (
     BRIDGE_PROTOCOL,
@@ -20,7 +19,12 @@ from scarecrow.native_bridge import (
 from scarecrow.native_runtime import (
     RuntimeCoordinator,
 )
-from tests._native_bridge_support import _BridgeCapture, recv_frame, recv_until
+from tests._native_bridge_support import (
+    _BridgeCapture,
+    bridge_socket_path,
+    recv_frame,
+    recv_until,
+)
 
 
 def test_stop_response_precedes_decision_and_pipeline_finished_on_same_socket() -> None:
@@ -40,7 +44,7 @@ def test_stop_response_precedes_decision_and_pipeline_finished_on_same_socket() 
             threading.Thread(target=run, daemon=True).start()
             return True
 
-    path = Path("/tmp") / f"scarecrow-pipeline-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-pipeline-{time.time_ns()}.sock")
     runtime = RuntimeCoordinator(capture=PipelineCapture())
     server = NativeBridgeServer(path, runtime=runtime, idle_timeout=2.0)
     server.start()
@@ -121,7 +125,7 @@ def test_slow_stop_keeps_heartbeat_alive_and_response_precedes_pipeline() -> Non
             callback(True, None)
             return True
 
-    path = Path("/tmp") / f"scarecrow-slow-stop-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-slow-stop-{time.time_ns()}.sock")
     capture = SlowStopCapture()
     server = NativeBridgeServer(
         path,
@@ -206,7 +210,7 @@ def test_stop_in_flight_rejects_commands_and_decisions_but_pongs() -> None:
             self.commands.append(command.get("command"))
             return super().dispatch(command)
 
-    path = Path("/tmp") / f"scarecrow-concurrent-stop-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-concurrent-stop-{time.time_ns()}.sock")
     capture = SlowCapture()
     runtime = DispatchSpy(capture)
     server = NativeBridgeServer(path, runtime=runtime, idle_timeout=1.0)

@@ -31,6 +31,11 @@ from .framing import (
     default_socket_path,
 )
 from .logging_setup import _emit_startup_phase, log
+from .transport_guards import (
+    open_private_directory,
+    read_peer_credentials,
+    secure_bound_socket,
+)
 from .writer import _SocketWriter
 
 
@@ -53,6 +58,10 @@ class NativeBridgeServer(ConnectionMixin):
         owner_token: str | None = None,
         owner_pids: Sequence[int] = (),
         process_is_alive: Callable[[int], bool] = _process_is_alive,
+        peer_pid: int | None = None,
+        peer_credentials: Callable[
+            [socket.socket], tuple[int, int]
+        ] = read_peer_credentials,
     ) -> None:
         self.socket_path = (
             Path(socket_path) if socket_path is not None else default_socket_path()
@@ -64,6 +73,9 @@ class NativeBridgeServer(ConnectionMixin):
         self.owner_token = owner_token
         self.owner_pids = tuple(pid for pid in owner_pids if pid > 1)
         self._process_is_alive = process_is_alive
+        # Accepted peers must be this user and, when set, this exact process.
+        self.peer_pid = peer_pid if peer_pid is not None and peer_pid > 1 else None
+        self._peer_credentials = peer_credentials
         self._runtime_factory = runtime_factory
         # Transport and shutdown state exist before any runtime is built: a
         # runtime factory can emit events into _on_runtime_event.
@@ -129,37 +141,44 @@ class NativeBridgeServer(ConnectionMixin):
                 raise RuntimeError("bridge cannot start after shutdown begins")
             if self._server is not None:
                 return
-            self.socket_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            directory = self.socket_path.parent
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            dir_fd = open_private_directory(directory)
             try:
-                os.chmod(self.socket_path.parent, 0o700)
-            except OSError:
-                log.warning("could not restrict bridge directory permissions")
-            self.socket_path.unlink(missing_ok=True)
-            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                _emit_startup_phase("worker_socket_bind")
-                server.bind(str(self.socket_path))
-                os.chmod(self.socket_path, 0o600)
-                server.listen(1)
-                server.settimeout(0.5)
-                if self._stop.is_set():
-                    raise RuntimeError("bridge cannot start after shutdown begins")
-                self._server = server
-                _emit_startup_phase("worker_socket_bound")
-                if self.owner_pids:
-                    watchdog = threading.Thread(
-                        target=self._watch_owners,
-                        name="scarecrow-bridge-owner-watchdog",
-                        daemon=True,
-                    )
-                    watchdog.start()
-                    self._owner_watchdog = watchdog
-            except Exception:
-                if self._server is server:
-                    self._server = None
-                server.close()
-                self.socket_path.unlink(missing_ok=True)
-                raise
+                self._bind(directory, dir_fd)
+            finally:
+                os.close(dir_fd)
+
+    def _bind(self, directory: Path, dir_fd: int) -> None:
+        name = self.socket_path.name
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=dir_fd)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            _emit_startup_phase("worker_socket_bind")
+            server.bind(str(self.socket_path))
+            secure_bound_socket(dir_fd, directory, name)
+            server.listen(1)
+            server.settimeout(0.5)
+            if self._stop.is_set():
+                raise RuntimeError("bridge cannot start after shutdown begins")
+            self._server = server
+            _emit_startup_phase("worker_socket_bound")
+            if self.owner_pids:
+                watchdog = threading.Thread(
+                    target=self._watch_owners,
+                    name="scarecrow-bridge-owner-watchdog",
+                    daemon=True,
+                )
+                watchdog.start()
+                self._owner_watchdog = watchdog
+        except Exception:
+            if self._server is server:
+                self._server = None
+            server.close()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=dir_fd)
+            raise
 
     def stop(self) -> None:
         """Request transport shutdown without claiming terminal cleanup.

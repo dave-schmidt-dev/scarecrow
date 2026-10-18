@@ -28,7 +28,12 @@ from scarecrow.native_runtime import (
     RuntimeCoordinator,
 )
 from scarecrow.session import Session
-from tests._native_bridge_support import _BridgeCapture, recv_frame, recv_until
+from tests._native_bridge_support import (
+    _BridgeCapture,
+    bridge_socket_path,
+    recv_frame,
+    recv_until,
+)
 
 
 def test_socket_writer_coalesces_meter_after_bounded_fifo_backlog() -> None:
@@ -185,7 +190,7 @@ def test_stop_without_summary_starts_postprocessing_over_the_socket() -> None:
             threading.Thread(target=run, daemon=True).start()
             return True
 
-    path = Path("/tmp") / f"scarecrow-quickstop-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-quickstop-{time.time_ns()}.sock")
     runtime = RuntimeCoordinator(capture=QuickStopCapture())
     server = NativeBridgeServer(path, runtime=runtime, idle_timeout=2.0)
     server.start()
@@ -241,7 +246,7 @@ def test_reconnect_replays_one_unresolved_request_without_buffer_duplicate(
     adapter.request(request)
     runtime = RuntimeCoordinator(decision_adapter=adapter)
     runtime._emit(EventName.DECISION_REQUEST, **request.to_payload())
-    path = Path("/tmp") / f"scarecrow-reconnect-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-reconnect-{time.time_ns()}.sock")
     server = NativeBridgeServer(path, runtime=runtime, idle_timeout=1.0)
     server.start()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -362,7 +367,7 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
     monkeypatch.setattr(
         "scarecrow.pipeline.run_native_post_session_pipeline", resumed_pipeline
     )
-    path = Path("/tmp") / f"scarecrow-relaunch-{time.time_ns()}.sock"
+    path = bridge_socket_path(f"scarecrow-relaunch-{time.time_ns()}.sock")
     server = NativeBridgeServer(path, idle_timeout=2.0)
     waiter_captured, answered = threading.Event(), threading.Event()
     if answer_before_waiter_return:

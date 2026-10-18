@@ -295,7 +295,7 @@ final class ScarecrowGGUFSelectionTransportTests: XCTestCase {
         let bridge = ScarecrowBridgeClient(socketPath: "/fixture.sock", bridgeCommand: ["/fixture-launcher"],
             maximumRestarts: 0, ownerToken: "fixture-owner", dependencies: .init(
                 isExecutable: { _ in true }, endpointExists: { _ in true },
-                launch: { _, _, _ in child }, connect: { _ in wire },
+                launch: { _, _, _, _ in child }, connect: { _ in wire },
                 sleep: { seconds in try? await Task.sleep(for: .seconds(seconds)) }))
         var events: [String] = []
         var connected = false

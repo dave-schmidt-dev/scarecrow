@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from .framing import DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_WINDOW, default_socket_path
 from .logging_setup import (
@@ -112,6 +112,7 @@ class BridgeSupervisor:
         backoff: float = 0.2,
         env: Mapping[str, str] | None = None,
         process_factory: Callable[..., subprocess.Popen[Any]] = subprocess.Popen,
+        stdin_payload: bytes | None = None,
     ) -> None:
         if max_restarts < 0:
             raise ValueError("max_restarts must be non-negative")
@@ -121,6 +122,7 @@ class BridgeSupervisor:
         self.backoff = max(0.0, backoff)
         self.env = dict(env) if env is not None else None
         self._process_factory = process_factory
+        self._stdin_payload = stdin_payload
         self._stop = threading.Event()
         self.process: subprocess.Popen[Any] | None = None
         self.restart_count = 0
@@ -145,7 +147,11 @@ class BridgeSupervisor:
                 self.process = self._process_factory(
                     self.command,
                     env=self.env,
-                    stdin=subprocess.DEVNULL,
+                    stdin=(
+                        subprocess.DEVNULL
+                        if self._stdin_payload is None
+                        else subprocess.PIPE
+                    ),
                     close_fds=True,
                 )
             except OSError:
@@ -154,6 +160,8 @@ class BridgeSupervisor:
                 result = 127
                 log.warning("bridge worker launch failed exit_status=%d", result)
             else:
+                if self._stdin_payload is not None:
+                    _deliver_stdin(self.process, self._stdin_payload)
                 result = self.process.wait()
             if self._stop.is_set() or result == 0:
                 return int(result or 0)
@@ -181,11 +189,43 @@ class BridgeSupervisor:
         return 0
 
 
+# The ownership token arrives as one line on stdin. Same-user processes can
+# read another process's argv and initial environment (KERN_PROCARGS2), but
+# not the contents of a pipe it inherited.
+_OWNER_TOKEN_STDIN = "--owner-token-stdin"
+_MAX_OWNER_TOKEN_BYTES = 1024
+_EX_CONFIG = 78
+
+
+def _read_owner_token(stream: BinaryIO) -> str | None:
+    """Read the one-line ownership token its launcher wrote to ``stream``."""
+    line = stream.readline(_MAX_OWNER_TOKEN_BYTES + 1)
+    if len(line) > _MAX_OWNER_TOKEN_BYTES:
+        return None
+    return line.decode("utf-8", "replace").strip() or None
+
+
+def _deliver_stdin(process: subprocess.Popen[Any], payload: bytes) -> None:
+    """Write ``payload`` to a just-launched worker's stdin pipe, then close it."""
+    pipe = process.stdin
+    if pipe is None:
+        return
+    try:
+        pipe.write(payload)
+        pipe.flush()
+    except OSError:
+        # The worker already exited; ``wait`` reports its status.
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            pipe.close()
+
+
 def _worker_command(
     socket_path: Path,
     *,
     owner_pids: Sequence[int] = (),
-    owner_token: str | None = None,
+    owner_token_stdin: bool = False,
     debug: bool = False,
 ) -> list[str]:
     command = [
@@ -198,8 +238,8 @@ def _worker_command(
     ]
     for pid in owner_pids:
         command.extend(("--owner-pid", str(pid)))
-    if owner_token:
-        command.extend(("--owner-token", owner_token))
+    if owner_token_stdin:
+        command.append(_OWNER_TOKEN_STDIN)
     if debug:
         command.append("--debug")
     return command
@@ -211,19 +251,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--worker", action="store_true")
     parser.add_argument("--max-restarts", type=int, default=DEFAULT_RESTART_LIMIT)
     parser.add_argument("--owner-pid", action="append", type=int, default=[])
-    parser.add_argument(
-        "--owner-token", default=os.environ.get("SCARECROW_BRIDGE_OWNER_TOKEN")
-    )
+    parser.add_argument(_OWNER_TOKEN_STDIN, action="store_true")
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args(argv)
     debug = _debug_requested(args.debug)
     _emit_startup_phase("bridge_log_configuring")
     _configure_bridge_logging(worker=args.worker, debug=debug)
+    owner_token: str | None = None
+    if args.owner_token_stdin:
+        owner_token = _read_owner_token(sys.stdin.buffer)
+        if owner_token is None:
+            log.error("bridge owner token was not delivered on stdin")
+            return _EX_CONFIG
     socket_path = args.socket or default_socket_path()
     owner_pids = list(args.owner_pid)
-    if not owner_pids:
-        with contextlib.suppress(ValueError):
-            owner_pids.append(int(os.environ.get("SCARECROW_BRIDGE_OWNER_PID", "")))
+    app_pid: int | None = None
+    with contextlib.suppress(ValueError):
+        app_pid = int(os.environ.get("SCARECROW_BRIDGE_OWNER_PID", ""))
+    if not owner_pids and app_pid is not None:
+        owner_pids.append(app_pid)
     if args.worker:
         from scarecrow.config import config
 
@@ -232,8 +278,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _emit_startup_phase("worker_runtime_recovery")
         server = NativeBridgeServer(
             socket_path,
-            owner_token=args.owner_token,
+            owner_token=owner_token,
             owner_pids=owner_pids,
+            peer_pid=app_pid,
         )
         with _termination_signals() as cleaning_up:
             try:
@@ -248,7 +295,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _worker_command(
             socket_path,
             owner_pids=[*owner_pids, os.getpid()],
-            owner_token=args.owner_token,
+            owner_token_stdin=owner_token is not None,
             debug=debug,
         ),
         max_restarts=args.max_restarts,
@@ -257,6 +304,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "SCARECROW_BRIDGE_SOCKET": str(socket_path),
             "PYTHONUNBUFFERED": "1",
         },
+        stdin_payload=None if owner_token is None else f"{owner_token}\n".encode(),
     )
     with _termination_signals() as cleaning_up:
         try:
