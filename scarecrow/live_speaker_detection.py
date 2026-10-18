@@ -121,6 +121,7 @@ class _Session:
     library_loaded: bool = False
     failed: bool = False
     embed_failures: int = 0  # turns skipped after an error, see MAX_EMBED_FAILURES
+    embedder: object | None = None  # the one this session's turns last used
     roster: RosterState | None = None  # closed-set classifier state
     job_ids: list[str] = field(default_factory=list)  # in-flight job's line ids
     covered: set[str] = field(default_factory=set)  # those with a detect op
@@ -301,14 +302,15 @@ class LiveSpeakerDetector:
             exc,
         )
         if isinstance(exc, EmbedderUnavailableError):
-            self._embedder.drop()
+            self._embedder.drop(state.embedder)
         return True
 
     def _fail(self, state: _Session, exc: BaseException) -> None:
         with self._lock:
             state.failed = True
         log.warning("Live speaker detection stopped for this session: %s", exc)
-        self._embedder.drop()
+        if state.embedder is not None:  # never a newer session's replacement
+            self._embedder.drop(state.embedder)
         if self._on_notice is not None:
             try:
                 self._on_notice(NOTICE)
@@ -324,6 +326,7 @@ class LiveSpeakerDetector:
         embedder = self._embedder.get(lambda: self._current(state))
         if embedder is None:
             return
+        state.embedder = embedder
         duration = len(audio) / rate
         members = current_members(read_ops(state.session_dir)[0])
         roster = _uses_roster_mode(members, source, state.mic_speaker_defaults)

@@ -128,3 +128,33 @@ def test_slot_never_hands_an_embedder_to_an_ended_session() -> None:
     late = FakeEmbedder([])
     assert EmbedderSlot(lambda: late).get(lambda: False) is None
     assert late.closed
+
+
+def test_stale_failure_never_closes_the_replacement_embedder(tmp_path) -> None:
+    det = LiveSpeakerDetector(
+        embedder_factory=lambda: FakeEmbedder([]),
+        library_loader=lambda: None,
+        on_notice=lambda _notice: None,
+    )
+    det.begin(tmp_path)
+    try:
+        state = det._session
+        failed, replacement = FakeEmbedder([]), FakeEmbedder([])
+        state.embedder = failed  # the turn failed on this one
+        det._embedder._embedder = replacement  # teardown swapped it meanwhile
+        assert det._skip_failed_turn(state, EmbedderUnavailableError("late"))
+        state.embed_failures = MAX_EMBED_FAILURES
+        det._skip_failed_turn(state, EmbedderUnavailableError("late"))  # _fail
+        assert det._embedder.current is replacement and not replacement.closed
+    finally:
+        det.end()
+
+
+def test_slot_drop_with_an_expected_embedder_spares_any_other() -> None:
+    embedder = FakeEmbedder([])
+    slot = EmbedderSlot(lambda: embedder)
+    assert slot.get(lambda: True) is embedder
+    slot.drop(FakeEmbedder([]))
+    assert slot.current is embedder and not embedder.closed
+    slot.drop(embedder)
+    assert slot.current is None and embedder.closed

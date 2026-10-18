@@ -161,9 +161,15 @@ class EmbedderSlot:
         embedder.close()
         return None
 
-    def drop(self) -> None:
-        """Close the current embedder, if any; the next :meth:`get` respawns."""
+    def drop(self, expected: object | None = None) -> None:
+        """Close the current embedder, if any; the next :meth:`get` respawns.
+
+        With ``expected``, only that embedder is dropped: a stale failure
+        handler must not close the healthy replacement a new session built.
+        """
         with self._lock:
+            if expected is not None and self._embedder is not expected:
+                return
             embedder, self._embedder = self._embedder, None
         if embedder is not None:
             embedder.close()
