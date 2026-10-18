@@ -311,7 +311,7 @@ def test_annotation_arriving_during_pass_b_remains_pending(tmp_path):
 
 
 def test_activity_transitions_never_write_or_rebuild_history(tmp_path, monkeypatch):
-    import scarecrow.live_summary_activity as module
+    import scarecrow.live_summary_publication as module
 
     scheduler, _, _, _, events = bound(tmp_path)
     content = sections("Durable notes")

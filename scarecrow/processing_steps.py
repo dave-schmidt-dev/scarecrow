@@ -74,6 +74,7 @@ of the work it describes.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import threading
 import time
@@ -369,10 +370,39 @@ class ProcessingSteps:
             log.warning("processing step heartbeat did not stop promptly")
 
 
+def warn_progress(progress: Callable[..., object], message: str) -> None:
+    """Send ``message`` through ``progress`` as a warning when it accepts one.
+
+    Native runs pass ``RuntimeEvents.emit_status`` (which takes ``warning=``),
+    so the message reaches the client as a warning event; plain one-argument
+    progress callbacks (reprocess, tests) still get the text.
+    """
+    try:
+        parameters = inspect.signature(progress).parameters.values()
+    except (TypeError, ValueError):
+        parameters = ()
+    if any(p.name == "warning" or p.kind is p.VAR_KEYWORD for p in parameters):
+        progress(message, warning=True)
+    else:
+        progress(message)
+
+
+DIARIZE_FAILED = "Diarization failed; continuing without speaker labels"
+
+
+def warn_failure(progress: Callable[..., object], message: str) -> None:
+    """Log the exception being handled, then report ``message`` as a warning."""
+    log.exception(message)
+    warn_progress(progress, message)
+
+
 __all__ = [
+    "DIARIZE_FAILED",
     "HEARTBEAT_THREAD_NAME",
     "NOT_NEEDED",
     "STOP_REQUESTED",
     "SUMMARY_SKIPPED",
     "ProcessingSteps",
+    "warn_failure",
+    "warn_progress",
 ]

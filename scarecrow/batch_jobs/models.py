@@ -152,6 +152,9 @@ class BatchSnapshot:
     low_floor_pending_count: int
     low_floor_pending_elapsed: int | None
     loss: BatchLossSnapshot
+    # Where dropped audio sat (DroppedIntervalLog.snapshot): kept out of
+    # ``loss`` so status telemetry stays a flat set of numbers.
+    dropped: tuple[tuple[dict, ...], int] = ((), 0)
 
 
 @dataclass(frozen=True)

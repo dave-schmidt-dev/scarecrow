@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from scarecrow.processing_steps import ProcessingSteps
+from scarecrow.processing_steps import DIARIZE_FAILED, ProcessingSteps, warn_failure
 from scarecrow.recording_document import (
     DocumentCapacityError,
     DocumentConflictError,
@@ -267,6 +267,7 @@ def _run_native_pipeline(
         json.loads(_read_regular(checkpoint_path)) if checkpoint_path.exists() else {}
     )
     completed = set(checkpoint.get("completed", []))
+    diarize_failures: list[str] = []
     if checkpoint and checkpoint.get("version") != 2 and not skip_summary:
         raise NativePipelineIncompleteError(
             "legacy pipeline checkpoint requires explicit admission"
@@ -374,8 +375,7 @@ def _run_native_pipeline(
         started = time.monotonic()
         events: list[dict] = []
         try:
-            transcript = session_dir / "transcript.jsonl"
-            if transcript.exists():
+            if (transcript := session_dir / "transcript.jsonl").exists():
                 events = read_events(transcript)
                 ran = diarize_session(
                     session_dir,
@@ -383,10 +383,12 @@ def _run_native_pipeline(
                     events,
                     sys_audio_enabled=sys_audio_enabled,
                     progress_callback=progress_callback,
+                    strict=True,  # a failure must not checkpoint as done
                 )
                 return ran, events, time.monotonic() - started
         except Exception:
-            progress_callback("Diarization failed; continuing without speaker labels")
+            diarize_failures.append("diarize")
+            warn_failure(progress_callback, DIARIZE_FAILED)
         return False, events, time.monotonic() - started
 
     def speaker_review(events: list[dict]) -> None:
@@ -479,7 +481,8 @@ def _run_native_pipeline(
         result = diarize()
         check_processing_control()
         cached_events = result[1]
-        mark_completed("diarize")
+        if not diarize_failures:  # a failed run is retried on resume
+            mark_completed("diarize")
         return result
 
     def resumable_speaker_review(events: list[dict]) -> None:

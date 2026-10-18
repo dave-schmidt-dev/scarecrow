@@ -514,6 +514,10 @@ class Transcriber:
                 )
                 if self._bindings.on_busy is not None:
                     self._bindings.on_busy(source)
+                # The window was already drained from the recorder, so a
+                # skipped tick is lost audio and must be counted (INV-1).
+                if self._bindings.on_loss is not None:
+                    self._bindings.on_loss(source, "busy_skips", len(audio))
                 return TranscriptionResult("")
             except Exception as exc:
                 policy_retries, counts_toward_breaker, bucket = _policy_for(exc)
