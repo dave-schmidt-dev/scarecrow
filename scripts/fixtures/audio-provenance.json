@@ -90,7 +90,7 @@
       "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
       "generator": "scripts/regenerate_bridge_golden_frames.py",
       "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
-      "sha256": "54e53e1f7106febacda9d02d213b2c816a8d4137d2a41cf52e923d6dc9777788"
+      "sha256": "77c0e2fd02f7718de10d554357ec7b2e59df812c6becd3c814c7bb9d154d399a"
     },
     "tests/fixtures/bridge/capture_preferences_update.json": {
       "kind": "synthetic",
@@ -98,7 +98,7 @@
       "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
       "generator": "scripts/regenerate_bridge_golden_frames.py",
       "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
-      "sha256": "ccd9ea69c816153706b2aa9b4df49cecda799e5ab3371e8a65a2795177d62d3f"
+      "sha256": "f9f8d261cd6173da0d39dde3d8022a5973ca6a4dafc5a993f068fedaa1da3ae6"
     },
     "tests/fixtures/bridge/recording_report_templates.json": {
       "kind": "synthetic",

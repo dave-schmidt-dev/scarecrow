@@ -7,6 +7,7 @@
         "ok": true,
         "payload": {
           "active_device_id": null,
+          "app_routing_available": false,
           "capture_generation": null,
           "gain": {
             "mic": {

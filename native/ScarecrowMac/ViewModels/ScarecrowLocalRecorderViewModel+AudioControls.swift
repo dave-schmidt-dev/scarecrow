@@ -45,6 +45,7 @@ extension ScarecrowLocalRecorderViewModel {
             return "Updating app selection…"
         }
         guard captureSnapshot != nil else { return "App audio status unknown; refresh required" }
+        if needsCaptureRoutingReset { return Self.routingUnavailableNotice }
         switch captureSnapshot?.routing?.state {
         case "active": return "App selection active"
         case "pending": return "Updating app selection…"
@@ -52,6 +53,15 @@ extension ScarecrowLocalRecorderViewModel {
         default: return captureSnapshot?.preferences?.routingMode == .all ? "System audio includes all apps." : "Selection saved; app filtering unavailable"
         }
     }
+    static let routingUnavailableNotice = "System audio off: app filtering unavailable"
+    /// The recorder reported that Only/Except can never filter system audio here.
+    public var isAppRoutingUnavailable: Bool { captureSnapshot?.appRoutingAvailable == false }
+    public var offeredCaptureRoutingModes: [ScarecrowCaptureRoutingMode] {
+        isAppRoutingUnavailable ? [.all] : [.all, .include, .exclude]
+    }
+    /// A saved Only/Except that this recorder cannot apply only fences system
+    /// audio off. The UI offers a one-click reset; the saved file is untouched.
+    public var needsCaptureRoutingReset: Bool { isAppRoutingUnavailable && desiredRoutingMode != .all }
     public var canEditCapturePreferences: Bool {
         supportsCapturePreferences && captureSnapshot?.preferences?.schemaVersion == 1
             && captureSnapshot?.preferences?.revision != nil
@@ -75,6 +85,7 @@ extension ScarecrowLocalRecorderViewModel {
     public var captureRoutingScopeNotice: String? {
         guard supportsCapturePreferences else { return nil }
         if let notice = captureRoutingStartNotice { return notice }
+        if needsCaptureRoutingReset { return Self.routingUnavailableNotice }
         if desiredRoutingMode == .include, selectedCaptureApps(mode: .include).isEmpty {
             return "System audio off: no apps selected"
         }
@@ -132,7 +143,7 @@ extension ScarecrowLocalRecorderViewModel {
             : captureIntent.excludeBundleIDs ?? captureSnapshot?.preferences?.excludeBundleIDs ?? []
     }
     public func selectRoutingMode(_ mode: ScarecrowCaptureRoutingMode) {
-        guard canSelectCaptureRoutingMode else { return }
+        guard canSelectCaptureRoutingMode, offeredCaptureRoutingModes.contains(mode) else { return }
         let edit = ScarecrowCapturePreferenceEdit(routingMode: mode)
         if canEditCapturePreferences, !captureRefreshRequired {
             editCapturePreferences(edit)
@@ -145,7 +156,7 @@ extension ScarecrowLocalRecorderViewModel {
         }
     }
     public func selectCaptureApp(_ app: ScarecrowCaptureApp, selected: Bool) {
-        guard !isStarting else { return }
+        guard !isStarting, !isAppRoutingUnavailable else { return }
         let mode = desiredRoutingMode == .all ? ScarecrowCaptureRoutingMode.exclude : desiredRoutingMode
         let old = selectedCaptureApps(mode: mode)
         // Remembered missing rows can be removed, but cannot manufacture eligibility.
@@ -402,6 +413,11 @@ extension ScarecrowLocalRecorderViewModel {
         if let mute = snapshot.mute?.sys?.applied { systemMuted = mute }
         if let gain = snapshot.gain?.mic?.applied { micGain = preset(for: gain) }
         if let gain = snapshot.gain?.sys?.applied { systemGain = preset(for: gain) }
+        if isAppRoutingUnavailable, let mode = queuedCaptureEdit?.routingMode, mode != .all {
+            // A choice queued before readback never saves a filter this recorder cannot apply.
+            queuedCaptureEdit?.routingMode = nil
+            if queuedCaptureEdit == .init() { queuedCaptureEdit = nil }
+        }
         captureIntent = queuedCaptureEdit ?? .init()
         captureRefreshRequired = false
         captureNotice = nil

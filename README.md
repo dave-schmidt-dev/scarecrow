@@ -709,6 +709,11 @@ the selected microphone and source mute/gain controls use gold selection styling
 Start waits for acknowledged app preferences; pending or unknown choices remain
 visible rather than being discarded by a new recording. An empty **Only selected**
 list deliberately excludes system audio and is presented as microphone-only.
+Snapshots carry `app_routing_available`, true only with the host routing gate
+open and an app inventory provider. When it is false, Audio offers All alone; a
+saved Only/Except (which would only fence system audio off) shows MIC ONLY with
+a one-click **Use all apps**. The saved preference file is never rewritten
+without that click.
 Connection shows audio settings loading while the ordered metadata reader works.
 Its first busy or timed-out read gets one bounded retry; invalid or stale replies
 cannot enable Start, and persistent failure remains visible.

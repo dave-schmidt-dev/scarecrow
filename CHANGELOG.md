@@ -15,6 +15,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Documented raw-archive asset/source-map requirements for Batch B, failed-filter fencing, verified restoration to All, and the separate filtered-reference AEC and acoustic limitations.
 
 ### Fixed
+- Audio no longer offers Only selected or Except selected when this Mac cannot filter app audio. A saved filter that only turned system audio off now shows MIC ONLY with a one-click Use all apps; saved settings change only when you click it.
 - Speaker diarization after recording works again. pyannote now receives decoded audio instead of a file path, so it no longer needs torchcodec and a matching system FFmpeg; after a Homebrew FFmpeg upgrade every run since 2026-10-13 had failed with `NameError: AudioDecoder`.
 - Capture can start again: the recorder no longer refuses the app's audio-settings read as an invalid command. Bridge envelope metadata stayed in command arguments, so every real settings read failed and Start remained disabled with "App selection unknown".
 - Reports, Move to Trash and saving participant details during a live recording no longer fail: the document epoch sent with those requests is no longer passed to their handlers as an argument.

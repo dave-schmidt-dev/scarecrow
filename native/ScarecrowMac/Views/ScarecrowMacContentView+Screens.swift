@@ -369,6 +369,9 @@ extension ScarecrowMacContentView {
             if !model.supportsCapturePreferences {
                 return ("CONNECTED", "Capture readiness unverified", "link")
             }
+            if model.needsCaptureRoutingReset {
+                return ("MIC ONLY", ScarecrowLocalRecorderViewModel.routingUnavailableNotice, "mic")
+            }
             if model.desiredRoutingMode == .include, model.selectedCaptureApps(mode: .include).isEmpty {
                 return ("MIC ONLY", "System audio off: no apps selected", "mic")
             }
