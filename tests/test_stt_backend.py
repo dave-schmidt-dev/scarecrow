@@ -456,3 +456,20 @@ class TestContractConstants:
         for _kind, retries, _counts, bucket in transcriber_module._ERROR_POLICY:
             assert hasattr(ledger, bucket), bucket
             assert 0 <= retries <= transcriber_module._MAX_RETRIES
+
+
+def test_busy_skip_is_counted_as_lost_audio() -> None:
+    """A Busy tick drops an already-drained window, so it lands in busy_skips."""
+    losses: list[tuple[str, str, int]] = []
+    t = _daemon_transcriber(
+        TranscriberBindings(on_loss=lambda s, b, n: losses.append((s, b, n)))
+    )
+    with (
+        patch.object(client, "stt_pcm", side_effect=client.Busy("busy")),
+        patch("scarecrow.transcriber.time.sleep"),
+    ):
+        result = t.transcribe_batch(
+            np.zeros(16000, dtype=np.float32), batch_elapsed=12, source="sys"
+        )
+    assert result == ""
+    assert losses == [("sys", "busy_skips", 16000)]
