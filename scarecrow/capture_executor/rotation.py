@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import time
 from dataclasses import replace
 
@@ -10,6 +9,10 @@ from scarecrow.capture_lifecycle import OperationKind, OperationToken
 from scarecrow.capture_resources import ResourceState
 
 from .primitives import _ACTIVE_LEASE_LOG_INTERVAL, _SLOW_ACTIVE_LEASE, log
+
+# A failing poll step repeats every tick; report the first failure at once,
+# then at most one summary line (and one warning) per interval.
+_POLL_FAILURE_REPORT_INTERVAL = 30.0
 
 
 class RotationMixin:
@@ -59,10 +62,17 @@ class RotationMixin:
                     note_elapsed = getattr(implementation, "_note_live_elapsed", None)
                 if callable(note_elapsed):
                     note_elapsed(now_elapsed)
-                with contextlib.suppress(Exception):
+                try:
                     batch.poll_drain(mic, system, now_elapsed)
-                with contextlib.suppress(Exception):
+                except Exception:
+                    self._report_poll_failure(
+                        "poll_drain",
+                        "Live transcription hit an error; audio is still recording",
+                    )
+                try:
                     self._discard_raw_if_aec_alive()
+                except Exception:
+                    self._report_poll_failure("discard_raw")
             # Mirror TUI _check_segment_boundary: rotate at timed segment boundary.
             _should_rotate = False
             with self._lock:
@@ -210,7 +220,40 @@ class RotationMixin:
     def _poll_loop(self) -> None:
         interval = getattr(self._default_cfg(), "VAD_POLL_INTERVAL_MS", 250) / 1000
         while not self._stop_event.wait(max(0.05, float(interval))):
-            self.poll()
+            # One unexpected error must not end live STT and meters for the
+            # rest of the recording; the next tick retries.
+            try:
+                self.poll()
+            except Exception:
+                self._report_poll_failure(
+                    "poll",
+                    "Live capture monitoring hit an error; audio is still recording",
+                )
+
+    def _report_poll_failure(self, step: str, warning: str | None = None) -> None:
+        """Log the current exception, rate-limited per ``step``.
+
+        Called from an ``except`` block on the poll thread. The first failure
+        logs with its traceback and emits ``warning``; repeats inside the
+        report interval are only counted, then summarized on the next report.
+        """
+        failures = self.__dict__.setdefault("_poll_failures", {})
+        now = time.monotonic()
+        suppressed, last = failures.get(step, (0, float("-inf")))
+        if now - last < _POLL_FAILURE_REPORT_INTERVAL:
+            failures[step] = (suppressed + 1, last)
+            return
+        failures[step] = (0, now)
+        log.exception(
+            "Capture poll step %s failed (%d repeat(s) since the last report)",
+            step,
+            suppressed,
+        )
+        if warning is not None:
+            try:
+                self._runtime_status(warning, warning=True)
+            except Exception:
+                log.warning("Poll failure warning was not delivered", exc_info=True)
 
     def _rotate_segment(self, elapsed: int) -> None:
         """Admit one rotation and wait on the poll thread for its outcome."""
@@ -223,8 +266,11 @@ class RotationMixin:
             operation_id=f"rotation-{time.monotonic_ns()}",
             metadata={"elapsed": elapsed},
         )
-        with contextlib.suppress(Exception):
+        try:
             handle.wait(self._ROTATION_POLL_LIMIT / 10 + 2.0)
+        except Exception:
+            # The rotation reports its own outcome; the poll thread only waits.
+            log.warning("Segment rotation wait failed", exc_info=True)
 
     def _rotate_segment_transaction(
         self,
@@ -509,16 +555,25 @@ class RotationMixin:
                             raise
 
                     # Re-apply mute state to new recorders.
-                    if self._mic_muted and new_mic_recorder is not None:
-                        pause_fn = getattr(new_mic_recorder, "pause", None)
-                        if callable(pause_fn):
-                            with contextlib.suppress(Exception):
+                    for muted, recorder, source in (
+                        (self._mic_muted, new_mic_recorder, "mic"),
+                        (self._sys_muted, new_sys_capture, "system"),
+                    ):
+                        pause_fn = getattr(recorder, "pause", None)
+                        if muted and callable(pause_fn):
+                            try:
                                 pause_fn()
-                    if self._sys_muted and new_sys_capture is not None:
-                        pause_fn = getattr(new_sys_capture, "pause", None)
-                        if callable(pause_fn):
-                            with contextlib.suppress(Exception):
-                                pause_fn()
+                            except Exception:
+                                log.warning(
+                                    "Could not re-mute %s after rotation",
+                                    source,
+                                    exc_info=True,
+                                )
+                                self._runtime_status(
+                                    f"Could not keep {source} muted after "
+                                    "segment rotation",
+                                    warning=True,
+                                )
 
                     # Reset batch window starts.
                     if batch is not None:
