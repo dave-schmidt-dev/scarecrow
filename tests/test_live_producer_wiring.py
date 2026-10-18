@@ -568,7 +568,7 @@ def test_turn_admission_seals_before_drain_and_late_turns_never_touch_disk(
 
 
 @pytest.mark.parametrize("failure", ["invalid_map", "missing_digest", "journal_error"])
-def test_ancillary_archive_failure_preserves_publication_observer_detector(
+def test_ancillary_archive_failure_preserves_publication_detector(
     tmp_path, monkeypatch, failure
 ):
     import time
@@ -586,7 +586,7 @@ def test_ancillary_archive_failure_preserves_publication_observer_detector(
     persisted = PersistedEvents()
     event = transcript_event("synthetic", 1)
     persisted.record(event, "line-1")
-    published, observed, detected = [], [], []
+    published, detected = [], []
 
     def publish(*args, **kwargs):
         published.append((args, kwargs))
@@ -600,7 +600,6 @@ def test_ancillary_archive_failure_preserves_publication_observer_detector(
         publisher,
         live,
         persisted,
-        lambda *args: observed.append(args),
         detector,
         session.archive_turn_journal,
     )
@@ -623,7 +622,6 @@ def test_ancillary_archive_failure_preserves_publication_observer_detector(
     result = sink(turn)
     assert result == {"kind": "delta", "archive_span_status": "unavailable"}
     assert published[0][0][2] == {"span_map": original}
-    assert observed == [(turn, "line-1")]
     assert detected[0][0][:2] == ("line_1", "mic")
     assert session.archive_turn_journal.unavailable_reason
     assert session.drain_archive_spans(time.monotonic() + 2) is False

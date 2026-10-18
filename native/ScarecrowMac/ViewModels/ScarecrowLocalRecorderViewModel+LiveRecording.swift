@@ -84,19 +84,6 @@ extension ScarecrowLocalRecorderViewModel {
         liveMirrors[recordingID]?.orderedEntries ?? []
     }
 
-    /// Read-only shadow candidates for one entry of the recording at `address`
-    /// (or stable id). Never mutates the transcript, speaker or visibility.
-    public func shadowSuggestions(recordingAddress address: String, entryID: String) -> [ScarecrowShadowSuggestion] {
-        guard let mirror = liveMirrors.values.first(where: { $0.address == address || $0.recordingID == address }),
-              mirror.state == .live else { return [] }
-        return mirror.entries[entryID]?.shadowSuggestions ?? []
-    }
-
-    /// Number of live entries that currently carry a shadow candidate.
-    public var liveSuggestionCount: Int {
-        liveMirrors.values.reduce(0) { $0 + $1.orderedEntries.filter { !$0.shadowSuggestions.isEmpty }.count }
-    }
-
     /// Short owner-facing text when any live stream is out of sync or moved.
     public var liveSyncNotice: String? {
         if liveMirrors.values.contains(where: { $0.state != .live }) {

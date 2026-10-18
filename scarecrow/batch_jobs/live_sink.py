@@ -15,7 +15,6 @@ from __future__ import annotations
 import logging
 import threading
 from collections import deque
-from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from scarecrow.recording_document_live import LiveRecording, LiveTurn
@@ -78,13 +77,12 @@ class LiveTurnSink:
         publisher: LivePublisher,
         live: LiveRecording,
         persisted: PersistedEvents,
-        observer: Callable[[BatchTurn, str], object] | None = None,
         detector=None,
         journal=None,
     ) -> None:
         self._journal = journal
         self._publisher, self._live, self._persisted = publisher, live, persisted
-        self._observer, self._detector = observer, detector
+        self._detector = detector
         self._lock = threading.Lock()
         self._accepting = True
         self.no_pcm = 0  # persisted turns detection never saw (flush, terminal)
@@ -130,11 +128,6 @@ class LiveTurnSink:
                     }
             if journal_status is not None:
                 result = dict(result, archive_span_status=journal_status)
-            if self._observer is not None:  # shadow suggestions: enqueue only
-                try:
-                    self._observer(turn, turn_id)
-                except Exception:
-                    log.exception("live turn observer failed")
             if self._detector is not None and turn.pcm is None:
                 self.no_pcm += 1
             elif self._detector is not None:
@@ -211,11 +204,9 @@ class LiveSessionBinder:
     def __init__(
         self,
         publisher: LivePublisher,
-        observer_factory: Callable[[LiveRecording], Callable | None] | None = None,
         detector=None,
     ) -> None:
         self._publisher = publisher
-        self._observer_factory = observer_factory
         self.detector = detector  # LiveSpeakerDetector, or None when disabled
         self._persisted = PersistedEvents()
         self._sink: LiveTurnSink | None = None
@@ -242,12 +233,10 @@ class LiveSessionBinder:
             begin_archive(recording_id)
         self._publisher.attach(live, address)
         self._live, self._session, self._diverged = live, session, False
-        observer = self._observer_factory(live) if self._observer_factory else None
         self._sink = LiveTurnSink(
             self._publisher,
             live,
             self._persisted,
-            observer,
             self.detector,
             getattr(session, "archive_turn_journal", None),
         )

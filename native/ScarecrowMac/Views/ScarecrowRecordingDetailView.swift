@@ -9,8 +9,6 @@ struct ScarecrowRecordingDetailView: View {
     let recover: (ScarecrowMacRecordingRow) -> Void
     /// Returns a review model for a speaker label, or nil when voice review is not offered.
     var voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)?
-    /// Read-only shadow candidates for an entry id; nil when none are offered.
-    var shadowSuggestions: ((String) -> [ScarecrowShadowSuggestion])?
     var readingAnchor: Binding<String?>?
     var participantBridge: (any ScarecrowBridgeServing)?
     @State private var participantRows = ScarecrowParticipantRows()
@@ -27,12 +25,10 @@ struct ScarecrowRecordingDetailView: View {
     init(detail: ScarecrowRecordingDetailViewModel, back: @escaping () -> Void,
          recover: @escaping (ScarecrowMacRecordingRow) -> Void, editing: Bool = false, runtimeState: ScarecrowBridgeRuntimeState = .idle,
          readingAnchor: Binding<String?>? = nil, participantBridge: (any ScarecrowBridgeServing)? = nil,
-         voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)? = nil,
-         shadowSuggestions: ((String) -> [ScarecrowShadowSuggestion])? = nil) {
+         voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)? = nil) {
         self.readingAnchor = readingAnchor
         self.participantBridge = participantBridge
         self.voiceReview = voiceReview
-        self.shadowSuggestions = shadowSuggestions
         self.detail = detail; self.back = back; self.recover = recover; self.runtimeState = runtimeState
         _editing = State(initialValue: editing)
     }
@@ -108,7 +104,7 @@ struct ScarecrowRecordingDetailView: View {
                             if let model = voiceReview(label) {
                                 VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                                     Text(label).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
-                                    ScarecrowVoiceReviewView(model: model, suggestions: labelSuggestions(document, label))
+                                    ScarecrowVoiceReviewView(model: model)
                                 }
                             }
                         }
@@ -198,15 +194,6 @@ struct ScarecrowRecordingDetailView: View {
             return "The earlier run was waiting for a decision. This starts processing again as a new run with a new decision flow; it does not resume that old decision."
         }
         return "This starts processing again from the original recording as a new run. The original files stay in place."
-    }
-
-    /// Distinct read-only speaker suggestions across the entries spoken as `label`.
-    private func labelSuggestions(_ document: ScarecrowRecordingDocument, _ label: String) -> [ScarecrowShadowSuggestion] {
-        guard let shadowSuggestions else { return [] }
-        var seen = Set<String>()
-        return document.entries.filter { $0.speaker == label }
-            .flatMap { shadowSuggestions($0.id) }
-            .filter { $0.kind == .speaker && $0.status == .suggested && seen.insert($0.headline).inserted }
     }
 
     private func speakerLabels(_ document: ScarecrowRecordingDocument) -> [String] {
@@ -374,9 +361,6 @@ struct ScarecrowRecordingDetailView: View {
                             if entry.isModified { Text("Corrected").scarecrowFont(.caption) }
                         }
                         ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: entry.text, entry: entry)
-                        if let shadowSuggestions {
-                            ScarecrowShadowSuggestionList(suggestions: shadowSuggestions(entry.id))
-                        }
                     }
                 }.id(entry.id)
             }

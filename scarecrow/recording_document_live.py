@@ -36,7 +36,6 @@ from .recording_document_projection import (
     validate_projection_metadata,
 )
 from .recording_machine_projection import (
-    SUGGESTION_FIELDS,
     MachineStream,
     validate_machine_fields,
 )
@@ -351,20 +350,8 @@ class LiveRecording:
         )
 
     def project(self) -> dict:
-        """The single canonical projection, via the shared pure API.
-
-        A shadow candidate is attached as an additive read-only ``suggestion``
-        on its entry only; no digest or effective field depends on it.
-        """
-        projection = project_recording_document(self.materialize())
-        effective = self.machine.effective()
-        by_line = dict(enumerate(self._turn_ids))
-        for entry in projection["entries"]:
-            found = effective.get(by_line.get(entry.get("line_index"), ""), {})
-            for field in SUGGESTION_FIELDS:
-                if field in found:
-                    entry[field] = found[field]
-        return projection
+        """The single canonical projection, via the shared pure API."""
+        return project_recording_document(self.materialize())
 
     def checkpoint(self) -> dict:
         """Bounded durable live state; bytes stay in transcript.jsonl."""

@@ -413,9 +413,7 @@ TEST_FILES=(
   tests/test_live_producer_wiring.py
   tests/test_live_diarization_ipc.py
   tests/test_live_diarization_worker.py
-  tests/test_live_speaker_reconciliation.py
   tests/test_poststop_reconciliation.py
-  tests/test_transcript_echo_review.py
   tests/test_source_clock_feed.py
   tests/test_aec_capture_lifecycle.py
   tests/test_aec_terminal_integrity.py

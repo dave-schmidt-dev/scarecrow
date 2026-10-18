@@ -18,8 +18,6 @@ struct ScarecrowRecordingLibraryView: View {
     let editDetails: (ScarecrowMacRecordingRow) -> Void
     let share: (ScarecrowMacRecordingRow) -> Void
     let recover: (ScarecrowMacRecordingRow) -> Void
-    /// Read-only shadow candidates by recording address and entry id.
-    let shadowSuggestions: ((String, String) -> [ScarecrowShadowSuggestion])?
     private var selectedID: String? {
         get { library.selectedRecording }
         nonmutating set { library.selectRecording(newValue) }
@@ -29,13 +27,11 @@ struct ScarecrowRecordingLibraryView: View {
 
     init(library: ScarecrowMacRecordingsViewModel, client: ScarecrowRecordingDocumentClient,
          autoRefresh: Bool = true, capabilities: Set<String> = [], runtimeState: ScarecrowBridgeRuntimeState = .idle,
-         shadowSuggestions: ((String, String) -> [ScarecrowShadowSuggestion])? = nil,
          rename: @escaping (ScarecrowMacRecordingRow) -> Void,
          editDetails: @escaping (ScarecrowMacRecordingRow) -> Void,
          share: @escaping (ScarecrowMacRecordingRow) -> Void,
          recover: @escaping (ScarecrowMacRecordingRow) -> Void) {
         self.library = library; self.client = client; self.capabilities = capabilities; self.autoRefresh = autoRefresh; self.runtimeState = runtimeState
-        self.shadowSuggestions = shadowSuggestions
         self.rename = rename; self.editDetails = editDetails; self.share = share; self.recover = recover
         _detail = StateObject(wrappedValue: ScarecrowRecordingDetailViewModel(client: client))
         _trash = StateObject(wrappedValue: ScarecrowRecordingTrash(client: client))
@@ -83,8 +79,6 @@ struct ScarecrowRecordingLibraryView: View {
                    participantBridge: client.bridge, voiceReview: { label in
                     voiceCache.viewModel(capabilities: capabilities, bridge: client.bridge,
                                          recordingID: selectedID ?? "", label: label)
-                }, shadowSuggestions: shadowSuggestions.map { lookup in
-                    { entryID in lookup(selectedID ?? "", entryID) }
                 })
             } else {
                 HStack {

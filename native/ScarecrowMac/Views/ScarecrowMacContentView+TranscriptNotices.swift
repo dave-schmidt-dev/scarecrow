@@ -50,14 +50,4 @@ extension ScarecrowMacContentView {
                 .accessibilityIdentifier("scarecrow.mac.liveTranscript.speakerEditsLocked")
         }
     }
-
-    /// Read-only note that voice suggestions exist; nothing is named or hidden.
-    @ViewBuilder var liveSuggestionNoticeView: some View {
-        if model.liveSuggestionCount > 0 {
-            Text("\(model.liveSuggestionCount) voice suggestions — \(ScarecrowShadowSuggestion.notApplied)")
-                .scarecrowFont(ScarecrowFont.label)
-                .foregroundStyle(Color.scarecrowTextMuted)
-                .accessibilityIdentifier("scarecrow.mac.liveTranscript.suggestionNotice")
-        }
-    }
 }

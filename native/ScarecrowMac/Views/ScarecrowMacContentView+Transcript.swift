@@ -23,7 +23,6 @@ extension ScarecrowMacContentView {
                     .accessibilityIdentifier("scarecrow.capture.punctuationNotice")
             }
             liveSyncNoticeView
-            liveSuggestionNoticeView
             participantsWarningLabels
             speakerEditsLockedView
             removedLineNoticeView
