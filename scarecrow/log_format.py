@@ -164,10 +164,15 @@ class SlowWarningLimiter(logging.Filter):
                 return False
             self._last[template] = now
             held = self._suppressed.pop(template, 0)
-        # A copy, so other handlers see the record as it was emitted.
+        try:
+            message = record.getMessage()
+        except (TypeError, ValueError):
+            return True  # Leave a malformed record to logging's own error path.
+        # A copy, so other handlers see the record as it was emitted. Formatted
+        # here, so a literal "%" or mapping args cannot break the mark.
         record = logging.makeLogRecord(record.__dict__)
-        record.msg = f"{template} [sampled suppressed=%d]"
-        record.args = (*_as_tuple(record.args), held)
+        record.msg = f"{message} [sampled suppressed={held}]"
+        record.args = None
         return record  # type: ignore[return-value]
 
 
@@ -181,9 +186,3 @@ def split_sampled(message: str) -> tuple[str, int | None]:
     if match is None:
         return message, None
     return message[: match.start()], int(match.group(1))
-
-
-def _as_tuple(args: object) -> tuple:
-    if args is None:
-        return ()
-    return args if isinstance(args, tuple) else (args,)

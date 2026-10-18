@@ -142,6 +142,15 @@ def test_limiter_passes_one_slow_warning_per_template_per_window_and_counts_the_
     )
 
 
+def test_limiter_mark_survives_percent_signs_and_mapping_args():
+    limiter = log_format.SlowWarningLimiter(window_seconds=60.0, clock=_Clock())
+    literal = limiter.filter(_record("Slow disk at 100%"))
+    assert literal.getMessage() == "Slow disk at 100% [sampled suppressed=0]"
+    mapped = _record("Slow %(what)s", {"what": "drain"})
+    released = limiter.filter(mapped)
+    assert released.getMessage() == "Slow drain [sampled suppressed=0]"
+
+
 def test_bridge_log_records_bridge_info_in_the_shared_format(
     tmp_path, monkeypatch, restore_logging
 ):
