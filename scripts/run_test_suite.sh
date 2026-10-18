@@ -505,6 +505,7 @@ TEST_FILES=(
   tests/test_live_summary.py
   tests/test_live_summary_append.py
   tests/test_live_summary_activity.py
+  tests/test_live_summary_stop_lock.py
   tests/test_live_summary_child.py
   tests/test_live_summary_grammar.py
   tests/test_host_tested_versions.py

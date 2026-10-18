@@ -159,31 +159,36 @@ class LiveSummaryActivityMixin:
         status: str,
     ) -> None:
         with self._lock:
-            self._publish_locked(sections, stored, status)
+            job = self._publish_locked(sections, stored, status)
+        self._write_publication(job)
 
-    def _publish_locked(self, sections, stored, status, *, content=True) -> None:
+    def _publish_locked(self, sections, stored, status, *, content=True):
+        """Advance the revision and build its publication under ``self._lock``.
+
+        Returns the job for :meth:`_write_publication`, which the caller runs
+        after releasing the lock: the fsyncs and the emit must not hold the
+        lock that ``end()`` (and so Stop) needs.
+        """
         session_dir = self._session_dir
         if session_dir is None:
-            return
+            return None
         if not content:
             if self._emit_callback is not None:
                 try:
                     self._emit_callback(self.activity_snapshot())
                 except Exception:
                     log.warning("Live summary activity emit failed", exc_info=True)
-            return
+            return None
         names, canonical = self._name_index()
         display = _substitute_names(
             sections, names, canonical, include_attribution=True
         )
-        if content:
-            self._display_source = dict(sections) if sections is not None else None
-            self._status = status
-            self._last_refresh = self._clock()
-            self._revision += 1
-            self._content_updated_at = time.time()
-        revision, emit = self._revision, self._emit_callback
-        updated_at = self._content_updated_at
+        self._display_source = dict(sections) if sections is not None else None
+        self._status = status
+        self._last_refresh = self._clock()
+        self._revision += 1
+        self._content_updated_at = time.time()
+        revision, updated_at = self._revision, self._content_updated_at
         document = {
             "schema": SIDECAR_SCHEMA,
             "revision": revision,
@@ -206,69 +211,100 @@ class LiveSummaryActivityMixin:
             ],
             "seed_sections": bounded_seed(display),
         }
+        payload = {
+            "session_id": str(session_dir),
+            "schema": SIDECAR_SCHEMA,
+            "revision": revision,
+            "updated_at": updated_at,
+            "status": status,
+            "sections": display,
+            "activity": dict(self._activity) if self._activity else None,
+            "warnings": document["warnings"],
+            "summary_gaps": document["summary_gaps"],
+            "annotation_status": document["annotation_status"],
+        }
+        generation = getattr(self, "_generation", 0)
+        return generation, session_dir, document, payload, self._emit_callback
+
+    def _write_publication(self, job) -> None:
+        """Write and emit one built publication, outside ``self._lock``.
+
+        Writers are serialized and in revision order: a publication built
+        before a newer one that already landed is dropped, never written over
+        it.
+        """
+        if job is None:
+            return
+        io_lock = getattr(self, "_publish_io_lock", None)
+        if io_lock is None:  # a rig that skipped __init__
+            self._write_publication_serialized(job)
+            return
+        with io_lock:
+            self._write_publication_serialized(job)
+
+    def _write_publication_serialized(self, job) -> None:
+        generation, session_dir, document, payload, emit = job
+        written = (generation, document["revision"])
+        last = getattr(self, "_written_publication", None)
+        if last is not None and last[0] == generation and written <= last:
+            return
+        self._written_publication = written
         try:
-            fd, temporary = tempfile.mkstemp(
-                dir=session_dir, prefix=".live_summary-", suffix=".tmp"
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(
-                        document, handle, ensure_ascii=False, separators=(",", ":")
-                    )
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(temporary, session_dir / SIDECAR_FILENAME)
-                # The full history may exceed the draft reader's legacy byte cap.
-                # This independent bounded hint never replaces that history.
-                seed_fd, seed_temp = tempfile.mkstemp(
-                    dir=session_dir, prefix=".live_seed-", suffix=".tmp"
-                )
-                try:
-                    with os.fdopen(seed_fd, "w", encoding="utf-8") as handle:
-                        json.dump(
-                            {
-                                "schema": SIDECAR_SCHEMA,
-                                "revision": revision,
-                                "sections": document["seed_sections"],
-                            },
-                            handle,
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        )
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    os.replace(seed_temp, session_dir / SEED_FILENAME)
-                finally:
-                    with contextlib.suppress(OSError):
-                        os.unlink(seed_temp)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(temporary)
-                raise
+            _write_sidecars(session_dir, document)
         except Exception:
             log.warning("Live summary sidecar write failed", exc_info=True)
             return
-        if emit is not None:
+        if emit is None:
+            return
+        try:
             try:
-                payload = {
-                    "session_id": str(session_dir),
-                    "schema": SIDECAR_SCHEMA,
-                    "revision": revision,
-                    "updated_at": updated_at,
-                    "status": status,
-                    "sections": display,
-                    "activity": self._activity,
-                    "warnings": document["warnings"],
-                    "summary_gaps": document["summary_gaps"],
-                    "annotation_status": document["annotation_status"],
-                }
-                try:
-                    parts = snapshot_parts(payload)
-                except SummaryTransportCapacityError:
+                parts = snapshot_parts(payload)
+            except SummaryTransportCapacityError:
+                with self._lock:
                     self._warnings.add("summary_transport_unavailable")
-                    log.warning("Live summary transport capacity exceeded")
-                    parts = [capacity_error_payload(payload)]
-                for part in parts:
-                    emit(part)
-            except Exception:
-                log.warning("Live summary emit failed", exc_info=True)
+                log.warning("Live summary transport capacity exceeded")
+                parts = [capacity_error_payload(payload)]
+            for part in parts:
+                emit(part)
+        except Exception:
+            log.warning("Live summary emit failed", exc_info=True)
+
+
+def _write_sidecars(session_dir, document) -> None:
+    """Atomically replace the sidecar, then its bounded seed hint."""
+    fd, temporary = tempfile.mkstemp(
+        dir=session_dir, prefix=".live_summary-", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(document, handle, ensure_ascii=False, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, session_dir / SIDECAR_FILENAME)
+        # The full history may exceed the draft reader's legacy byte cap.
+        # This independent bounded hint never replaces that history.
+        seed_fd, seed_temp = tempfile.mkstemp(
+            dir=session_dir, prefix=".live_seed-", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(seed_fd, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "schema": SIDECAR_SCHEMA,
+                        "revision": document["revision"],
+                        "sections": document["seed_sections"],
+                    },
+                    handle,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(seed_temp, session_dir / SEED_FILENAME)
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(seed_temp)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise

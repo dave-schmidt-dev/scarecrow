@@ -145,6 +145,8 @@ class LiveSummaryScheduler(
         self._suspend_limit = float(suspend_limit)
         self._child_timeout = float(child_timeout)
         self._lock = threading.RLock()
+        # Serializes sidecar writes and emits, which run outside ``_lock``.
+        self._publish_io_lock = threading.Lock()
         self._reset_state()
 
     def _reset_state(self) -> None:
@@ -224,8 +226,13 @@ class LiveSummaryScheduler(
             self._last_refresh = self._clock()
             self._seed_speaker_ops(directory)
             self._begin_format_cache()
+            # The thread keeps this session's stop event: a thread that outlives
+            # end()'s join must not adopt the next session's fresh event.
             thread = threading.Thread(
-                target=self._run, name="live-summary", daemon=True
+                target=self._run,
+                args=(self._stop_event,),
+                name="live-summary",
+                daemon=True,
             )
             self._thread = thread
         thread.start()
@@ -260,6 +267,10 @@ class LiveSummaryScheduler(
             for handle in (thread, worker):
                 if handle is not None and handle is not threading.current_thread():
                     handle.join(2.0)
+            # Let an in-flight sidecar write land before Stop renames the dir.
+            io_lock = getattr(self, "_publish_io_lock", None)
+            if io_lock is not None and io_lock.acquire(timeout=2.0):
+                io_lock.release()
         except Exception:
             log.warning("Live summary teardown failed", exc_info=True)
 
@@ -273,8 +284,9 @@ class LiveSummaryScheduler(
         self._speaker_ops, self._seen_ops = ops, len(ops)
         self._speaker_signature = signature
 
-    def _run(self) -> None:
-        while not self._stop_event.wait(self._poll_interval):
+    def _run(self, stop: threading.Event | None = None) -> None:
+        stop = self._stop_event if stop is None else stop
+        while not stop.wait(self._poll_interval):
             for step in (
                 self._read_transcript,
                 self._poll_speaker_ops,
@@ -282,6 +294,8 @@ class LiveSummaryScheduler(
                 self._poll_admission,
                 self._maybe_start_refresh,
             ):
+                if stop.is_set():
+                    return
                 try:
                     step()
                 except Exception:
@@ -519,7 +533,8 @@ class LiveSummaryScheduler(
             stored = self._stored_state
             from scarecrow.live_summary_annotations import compose
 
-            self._publish(compose(stored, self._overlays), stored, status)
+            job = self._publish_locked(compose(stored, self._overlays), stored, status)
+        self._write_publication(job)
 
     def _fold(self, ops, entries) -> LiveSpeakerState:
         try:
