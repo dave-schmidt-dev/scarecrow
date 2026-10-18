@@ -639,7 +639,11 @@ Callers must explicitly select `.legacyCloudFallback` for the retained older
 transport; legacy uploads still have no active production Mac CloudKit consumer.
 Incomplete speech stays local, and failed enrollment keeps pending bytes and a
 visible retry notice. Completed Mac imports reconcile safe stale import markers
-before Recordings refresh without admitting processing.
+before Recordings refresh without admitting processing. Pending recordings send
+one at a time, oldest first, when the app becomes active, after preparation and on
+pairing; "Retry all (n)" sends them on demand. Only a Mac content rejection is
+terminal: phone-side receipt or integrity faults stay retryable, and a rejected row
+keeps Share Audio and rename.
 
 The [saved-recording contract](docs/ios-mac-saved-recording-contract.md) defines
 UUID/manifest/source/receipt identities, immutable originals, revisioned document
