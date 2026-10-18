@@ -13,7 +13,7 @@ from scarecrow.report_templates.schema import load_templates
 from scarecrow.runtime_protocol import RuntimeErrorCode, RuntimeResponse
 from scarecrow.summarizer.requests import safe_id
 
-from .archive_requests import failure_code, log_failure
+from .archive_requests import record_failure
 
 REPORT_COMMANDS = frozenset(
     {
@@ -199,13 +199,11 @@ def dispatch_report_command(runtime, command):
             if isinstance(exc, DocumentConflictError)
             else RuntimeErrorCode.INVALID_COMMAND
         )
-        reason = failure_code(exc, "report_request_rejected")
-        log_failure("command", "report", "-", reason, exc)
         return RuntimeResponse(
             command.request_id,
             False,
             runtime.state,
             error_code=code,
-            error=reason,
+            error=record_failure(exc, "report_request_rejected", "command", "report"),
             command=command.name.value,
         )

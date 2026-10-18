@@ -171,8 +171,9 @@ def failure_code(exc, default):
     return reason if reason in FAILURE_CODES else default
 
 
-def log_failure(stage, kind, intent_id, code, exc):
-    """Record the bounded reason; prompts and exception text stay out of logs."""
+def record_failure(exc, default, stage, kind, intent_id="-"):
+    """Return and log the bounded reason; prompts and exception text stay out."""
+    code = failure_code(exc, default)
     log.warning(
         "archive %s %s failed: intent=%s code=%s exception=%s",
         kind,
@@ -181,3 +182,4 @@ def log_failure(stage, kind, intent_id, code, exc):
         code,
         type(exc).__name__,
     )
+    return code

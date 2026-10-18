@@ -355,8 +355,9 @@ class ArchiveComponentJobsMixin:
                 self._publish_archive_result(frozen, job["raw"], text)
                 job.update(state="completed", error=None)
         except Exception as exc:
-            code = requests.failure_code(exc, "archive_job_rejected")
-            requests.log_failure("run", frozen["kind"], intent_id, code, exc)
+            code = requests.record_failure(
+                exc, "archive_job_rejected", "run", frozen["kind"], intent_id
+            )
             with self._archive_jobs_lock:
                 job.update(
                     state="cancelled" if job["cancel"].is_set() else "failed",

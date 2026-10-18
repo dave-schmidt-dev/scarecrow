@@ -15,7 +15,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Documented raw-archive asset/source-map requirements for Batch B, failed-filter fencing, verified restoration to All, and the separate filtered-reference AEC and acoustic limitations.
 
 ### Fixed
-- On-demand reports and automatic titles work on real recordings again. The capacity check measured the whole recording snapshot (about 1 MB) against a 47 KB allowance, so every realistic recording was refused; it now measures the prompt actually sent and sizes the model context from it, up to 131,072 tokens. The 1 MiB input limit is unchanged.
+- On-demand reports and automatic titles are no longer refused for realistic recordings. The capacity check measured the whole recording snapshot (about 1 MB) against a 47 KB allowance, so every realistic recording was refused; it now measures the prompt actually sent and sizes the model context from it, up to 131,072 tokens. The 1 MiB input limit is unchanged.
 - Report and title generation now asks the local model for raw JSON under a grammar. Previously the Markdown cleanup emptied JSON that lacked a `## ` heading and then forced a `## Summary` prefix, so report and title output could never parse.
 - Failed reports and titles keep a specific reason code (for example `archive_context_capacity`, `archive_output_invalid_json` or `archive_model_load_failed`) and log it at WARNING without recording content.
 - The Create Report sheet explains why a report failed in plain words (too long, model unavailable, unusable reply, busy, or recording changed) instead of a generic message or raw code. Retry stays available after the template list fails to load and reloads it.
