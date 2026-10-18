@@ -104,22 +104,28 @@ else
   done <"$paths_file"
 fi
 
-progress "cleaning Scarecrow-owned simulator leftovers"
-"$PYTHON" "$ROOT/scripts/native_mvp_gate.py" cleanup
-
+# The Python suite needs no Apple lock, so it runs before the lock wait.
 progress "running isolated Python suite"
 bash "$ROOT/scripts/run_test_suite.sh"
 
-if [[ "$shared" -eq 1 ]]; then
-  "$PYTHON" "$ROOT/scripts/native_mvp_gate.py" shared
+# Every serialized lane runs under one exclusive lock acquisition. Taking
+# the lock once per lane re-queued this push behind other agents' UI runs
+# up to four times.
+lanes=(cleanup)
+[[ "$shared" -eq 0 ]] || lanes+=(shared)
+[[ "$ios" -eq 0 ]] || lanes+=(ios)
+[[ "$mac" -eq 0 ]] || lanes+=(mac)
+ui_lock="${APPLE_UI_TEST_LOCK:-$HOME/.agent/bin/apple-ui-test-lock}"
+if [[ ! -x "$ui_lock" ]]; then
+  echo "publication gate: UI-test lock unavailable: $ui_lock" >&2
+  exit 2
 fi
-if [[ "$ios" -eq 1 ]]; then
-  "$PYTHON" "$ROOT/scripts/native_mvp_gate.py" ios
-fi
-if [[ "$mac" -eq 1 ]]; then
-  progress "running Mac unit/render suite; milestone XCUI journeys are separate"
-  "$PYTHON" "$ROOT/scripts/native_mvp_gate.py" mac
-fi
+progress "waiting once for the exclusive Apple native gate lock: ${lanes[*]}"
+# shellcheck disable=SC2016  # the inner script expands its own arguments
+"$ui_lock" --label "Scarecrow publication gate" -- \
+  bash -c 'set -euo pipefail; py=$1; gate=$2; shift 2
+    for lane; do "$py" "$gate" --inside-ui-lock "$lane"; done' \
+  _ "$PYTHON" "$ROOT/scripts/native_mvp_gate.py" "${lanes[@]}"
 if [[ "$companion" -eq 1 ]]; then
   "$PYTHON" "$ROOT/scripts/native_mvp_gate.py" companion
 fi
