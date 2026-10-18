@@ -6,9 +6,15 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Changed
+- Bridge logs use the Mac app's line format (UTC ISO-8601 milliseconds, level, process tag) and record bridge and runtime INFO. Outside debug, repeated "Slow …" warnings are limited to one per minute per message and marked `[sampled suppressed=N]`; debug logs keep every line. The Mac app writes INFO at once on a background queue and flushes on quit.
 - Mac 0.6.0 prepares the combined Recordings, guarded app-audio and phone-save reliability release. GPU scheduling defaults remain unchanged; actual GPU and owner/device qualification are reported separately.
 
 ### Added
+- The Mac capture screen says why Start is unavailable, with one fix inline: Retry, Restart Recorder, Refresh or Open Microphone Settings. The empty transcript points at the same fix, and a pending Start reads Starting… on the ring and the status capsule.
+- A denied microphone shows a dismissible banner whose button opens Privacy & Security > Microphone directly. Returning to Scarecrow with access granted clears it.
+- A failed Process step reads "This step didn’t finish" and the panel offers Open in Recordings, which lands on that recording's recovery.
+- Help > Show Logs in Finder and Help > Copy Diagnostics. A recorder that will not start is described in one plain sentence on screen and in the diagnostics.
+- `scripts/logs.py` merges the Mac app, bridge worker and supervisor logs into one UTC timeline with `--since`, `--level` and `--source` filters.
 - GPU qualification tooling supports an owner-controlled triggered collector with conservative timing and energy bounds; unsupported measurements still refuse and scheduling defaults remain unchanged.
 - Guarded macOS 26 app-audio source preparation: exact app selections, retained missing choices, explicit All return, and runtime-derived pending/active/failure presentation. Older peers retain existing device, gain and mute controls; live filtering and owner qualification remain pending.
 - Optional versioned routing details bind applied presentation to current same-tap readback and writer-acknowledged source timing. Synthetic fixtures cannot enable production routing; the global host gate remains closed.

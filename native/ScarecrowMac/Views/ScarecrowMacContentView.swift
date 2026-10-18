@@ -274,6 +274,12 @@ public struct ScarecrowMacContentView: View {
             nearby.setForegroundEligible(phase == .active)
             if phase == .active { model.refreshMicrophonePermission() }
         }
+        // scenePhase stays .active while the user is away in System Settings,
+        // so returning to the app is what re-reads microphone access.
+        .onReceive(NotificationCenter.default.publisher(
+            for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshMicrophonePermission()
+        }
         .onChange(of: model.runtimeState) { previous, state in
             let startsFreshSession = state == .recording
                 && previous != .recording

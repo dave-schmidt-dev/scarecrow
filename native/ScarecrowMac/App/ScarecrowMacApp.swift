@@ -68,6 +68,9 @@ public final class ScarecrowMacApplicationDelegate: NSObject, NSApplicationDeleg
 
     public func applicationWillTerminate(_ notification: Notification) {
         recorder?.disconnect()
+        ScarecrowLog.shared.info(ScarecrowLogCategory.ui, "scarecrow mac terminating")
+        // The last lines before quit are the ones a support question needs.
+        ScarecrowLog.shared.flush()
     }
 }
 
@@ -78,7 +81,9 @@ struct ScarecrowMacApp: App {
     private var applicationDelegate
 
     init() {
-        ScarecrowLog.bootstrapForApp("mac")
+        // INFO flushes at once on the Mac: a stuck Start or a crash must not
+        // leave its lifecycle lines in an unwritten 8 KB buffer.
+        ScarecrowLog.bootstrapForApp("mac", flushLevel: .info)
         let recordingsDirectory = ScarecrowMacLibraryLocation.resolve()
         let recorder = ScarecrowLocalRecorderViewModel(
             bridge: ScarecrowBridgeClient(
@@ -103,5 +108,14 @@ struct ScarecrowMacApp: App {
             }
         }
         .windowStyle(.hiddenTitleBar)
+        .commands {
+            CommandGroup(replacing: .help) {
+                Button("Show Logs in Finder") { ScarecrowMacDiagnostics.showLogsInFinder() }
+                Button("Copy Diagnostics") {
+                    ScarecrowMacDiagnostics.copy(
+                        ScarecrowMacDiagnostics.report(ScarecrowMacDiagnostics.snapshot(of: recorder)))
+                }
+            }
+        }
     }
 }

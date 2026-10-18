@@ -29,7 +29,8 @@ def test_mac_settings_exposes_truthful_recording_permission_actions() -> None:
     assert 'case .denied: "Denied"' in source
     assert 'label: "Microphone: \\(model.microphonePermissionState.label)"' in source
     assert 'Button("Allow Microphone")' in source
-    assert 'Button("Open System Settings")' in source
+    assert 'Button("Open Microphone Settings")' in source
+    assert "ScarecrowMacSystemSettings.openMicrophonePrivacy()" in access_card
     assert 'ProgressView("Requesting microphone access…")' in source
     assert "model.microphonePermissionState == .notRequested" in access_card
     assert "model.microphonePermissionState == .denied" in access_card
@@ -37,7 +38,7 @@ def test_mac_settings_exposes_truthful_recording_permission_actions() -> None:
         access_card.index('Button("Allow Microphone")')
     )
     assert access_card.index("model.microphonePermissionState == .denied") < (
-        access_card.index('Button("Open System Settings")')
+        access_card.index('Button("Open Microphone Settings")')
     )
 
 
@@ -49,7 +50,9 @@ def test_system_audio_guidance_never_claims_a_preflight_status() -> None:
         'recording starts."' in source
     )
     assert 'label: "System Audio Recording"' in source
-    assert source.count('Button("Open System Settings")') == 2
+    # Microphone access deep-links to its own pane; only System Audio
+    # Recording still opens the Settings app.
+    assert source.count('Button("Open System Settings")') == 1
     assert "systemAudioPermissionState" not in source
 
 

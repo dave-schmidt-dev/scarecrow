@@ -126,6 +126,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// The Process run in step order. Decisions and the run's end leave it alone so the
     /// outcome stays readable; only the next recording's start clears it.
     @Published public internal(set) var processingSteps: [ScarecrowProcessingStep] = []
+    /// The folder a failed Process run left behind, for its "Open in Recordings" action.
+    @Published public internal(set) var failedRecordingAddress: String?
+    /// The allowlisted failure behind a degraded connection; nil while connected or connecting.
+    @Published public internal(set) var degradedFailureKind: ScarecrowBridgeFailureKind?
+    /// Set when a Start was refused microphone access; cleared by Dismiss or a granted request.
+    @Published public internal(set) var showsMicrophoneDeniedNotice = false
     @Published public internal(set) var isRequestingMicrophonePermission = false
     @Published public internal(set) var isStarting = false
     @Published public internal(set) var isPausing = false

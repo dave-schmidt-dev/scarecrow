@@ -242,23 +242,7 @@ extension ScarecrowMacContentView {
                     audioControlStrip
                         .frame(maxWidth: .infinity, alignment: .center)
                 }
-                if [.idle, .stopped, .discarded].contains(model.runtimeState),
-                   let notice = model.captureRoutingScopeNotice {
-                    HStack(spacing: ScarecrowDesign.Spacing.s) {
-                        Text(notice)
-                            .scarecrowFont(.caption)
-                            .foregroundStyle(model.captureRoutingStartNotice == nil
-                                ? Color.scarecrowTextSecondary : Color.scarecrowWarning)
-                            .accessibilityIdentifier("scarecrow.capture.routing-readiness")
-                        if model.needsCaptureRoutingReset {
-                            // One explicit click restores system audio; nothing rewrites it unasked.
-                            Button("Use all apps") { model.selectRoutingMode(.all) }
-                                .buttonStyle(ScarecrowMacActionButtonStyle())
-                                .disabled(!model.canSelectCaptureRoutingMode)
-                                .accessibilityIdentifier("scarecrow.capture.routing.reset-all")
-                        }
-                    }
-                }
+                startReadinessCaption
 
                 if let notice = model.legacyRecoveryNotice {
                     legacyRecoveryActionNotice(notice)
@@ -266,11 +250,16 @@ extension ScarecrowMacContentView {
 
                 if case .degraded = model.connectionState {
                     recorderRecovery
-                } else if model.showsConnectionProgress || model.isRequestingMicrophonePermission {
+                } else if model.showsConnectionProgress || model.isRequestingMicrophonePermission
+                            || model.isStarting {
                     recorderConnectionStatus
-                } else if let error = model.errorMessage,
-                          error != model.legacyRecoveryNotice?.message {
-                    recorderActionError(error)
+                } else {
+                    if model.showsMicrophoneDeniedNotice { microphoneDeniedBanner }
+                    // The banner carries the mic copy; any other error keeps its own capsule.
+                    if let error = model.errorMessage, error != model.legacyRecoveryNotice?.message,
+                       !(model.showsMicrophoneDeniedNotice && error == ScarecrowLocalRecorderViewModel.microphoneDeniedCopy) {
+                        recorderActionError(error)
+                    }
                 }
                 if let notice = model.annotationNotice {
                     annotationStatusNotice(notice, isError: model.annotationNoticeIsError)
@@ -304,7 +293,8 @@ extension ScarecrowMacContentView {
                     model: model,
                     progress: processingProgressCaption,
                     reduceMotion: reduceMotion,
-                    isHidden: $isProcessingStepsPanelHidden)
+                    isHidden: $isProcessingStepsPanelHidden,
+                    onOpenRecording: openFailedRecording)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -478,9 +468,8 @@ extension ScarecrowMacContentView {
             : ((isEnabled || isPausePending)
                 ? (isLive ? Color.scarecrowRecording : Color.scarecrowAccent)
                 : Color.scarecrowDisabledForeground)
-        let accessibilityLabel = model.isPausing
-            ? "Pausing recording"
-            : (action ?? .start).accessibilityLabel
+        let accessibilityLabel = ScarecrowMacCaptureRingAction.accessibilityLabel(
+            for: action, isStartPending: model.isStarting, isPausePending: model.isPausing)
 
         return Button {
             switch action {
@@ -491,10 +480,9 @@ extension ScarecrowMacContentView {
             }
         } label: {
             VStack(spacing: ScarecrowDesign.Spacing.xs) {
-                Image(systemName: (action ?? .start).symbolName)
-                    .imageScale(isIdleStart ? .large : .medium)
-                    .fontWeight(.semibold)
-                Text(model.isPausing ? "Pausing…" : (action ?? .start).title)
+                captureRingSymbol(action, isIdleStart: isIdleStart)
+                Text(ScarecrowMacCaptureRingAction.title(
+                    for: action, isStartPending: model.isStarting, isPausePending: model.isPausing))
                     .scarecrowFont(isIdleStart
                         ? .system(.headline, design: .default, weight: .semibold)
                         : ScarecrowFont.eyebrow)

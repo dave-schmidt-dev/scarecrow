@@ -3,10 +3,11 @@ import os
 
 /// Severity ordering for Scarecrow's shared log.
 ///
-/// The raw values are the ordering, so `level >= .warning` is the flush test the
-/// file sink uses: anything at or above warning reaches disk before the next
-/// statement runs, because the failures worth reading back are exactly the ones
-/// that may kill the process before a buffered write lands.
+/// The raw values are the ordering, so `level >= flushLevel` is the flush test
+/// the file sink uses: anything at or above it (warning by default, info on the
+/// Mac) is handed to the file at once. Warnings and errors reach disk before the
+/// next statement runs, because the failures worth reading back are exactly the
+/// ones that may kill the process before a buffered write lands.
 public enum ScarecrowLogLevel: Int, Comparable, CaseIterable, Sendable {
     case debug = 0
     case info = 1
@@ -160,9 +161,13 @@ public final class ScarecrowFileLogSink: ScarecrowLogSink, @unchecked Sendable {
     private let maximumBytes: Int
     private let retainedFiles: Int
     private let flushThreshold: Int
+    private let flushLevel: ScarecrowLogLevel
 
     private let lock = NSLock()
     private var pending: [UInt8] = []
+    /// Serial, so batches land in the order `write` enqueued them. It owns the
+    /// handle and the rotation, keeping file I/O off the logging thread.
+    private let io = DispatchQueue(label: "com.zerodelta.scarecrow.log-file", qos: .utility)
     private var handle: FileHandle?
     private var bytesOnDisk = 0
 
@@ -171,14 +176,16 @@ public final class ScarecrowFileLogSink: ScarecrowLogSink, @unchecked Sendable {
         name: String = "scarecrow.log",
         maximumBytes: Int = 2 << 20,
         retainedFiles: Int = 3,
-        flushThreshold: Int = 8 << 10
+        flushThreshold: Int = 8 << 10,
+        flushLevel: ScarecrowLogLevel = .warning
     ) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         self.fileURL = directory.appendingPathComponent(name, isDirectory: false)
         self.maximumBytes = max(4 << 10, maximumBytes)
         self.retainedFiles = max(0, retainedFiles)
         self.flushThreshold = max(1, flushThreshold)
-        lock.withLock { openLocked() }
+        self.flushLevel = flushLevel
+        io.sync { openOnQueue() }
     }
 
     deinit { try? handle?.close() }
@@ -187,11 +194,16 @@ public final class ScarecrowFileLogSink: ScarecrowLogSink, @unchecked Sendable {
         let encoded = Array((record.line + "\n").utf8)
         lock.withLock {
             pending.append(contentsOf: encoded)
-            if record.level >= .warning || pending.count >= flushThreshold { flushLocked() }
+            if record.level >= flushLevel || pending.count >= flushThreshold { enqueueLocked() }
         }
+        if record.level >= .warning { io.sync {} }
     }
 
-    public func flush() { lock.withLock { flushLocked() } }
+    /// Returns once everything written so far is on disk; quit relies on it.
+    public func flush() {
+        lock.withLock { enqueueLocked() }
+        io.sync {}
+    }
 
     /// Every file this sink owns, newest first. The caller pulls all of them,
     /// because the interesting run may have already rotated out of the head.
@@ -203,19 +215,22 @@ public final class ScarecrowFileLogSink: ScarecrowLogSink, @unchecked Sendable {
         fileURL.appendingPathExtension(String(index))
     }
 
-    private func flushLocked() {
+    /// Hands the buffer to `io` under the lock, so batch order matches write order.
+    private func enqueueLocked() {
         guard !pending.isEmpty else { return }
-        rotateIfNeededLocked(adding: pending.count)
-        guard let handle else {
-            pending.removeAll(keepingCapacity: true)
-            return
-        }
-        try? handle.write(contentsOf: Data(pending))
-        bytesOnDisk += pending.count
+        let batch = Data(pending)
         pending.removeAll(keepingCapacity: true)
+        io.async { self.appendOnQueue(batch) }
     }
 
-    private func rotateIfNeededLocked(adding count: Int) {
+    private func appendOnQueue(_ batch: Data) {
+        rotateIfNeededOnQueue(adding: batch.count)
+        guard let handle else { return }
+        try? handle.write(contentsOf: batch)
+        bytesOnDisk += batch.count
+    }
+
+    private func rotateIfNeededOnQueue(adding count: Int) {
         guard bytesOnDisk > 0, bytesOnDisk + count > maximumBytes else { return }
         try? handle?.close()
         handle = nil
@@ -233,10 +248,10 @@ public final class ScarecrowFileLogSink: ScarecrowLogSink, @unchecked Sendable {
             try? manager.removeItem(at: rotatedURL(index: 1))
             try? manager.moveItem(at: fileURL, to: rotatedURL(index: 1))
         }
-        openLocked()
+        openOnQueue()
     }
 
-    private func openLocked() {
+    private func openOnQueue() {
         let manager = FileManager.default
         if !manager.fileExists(atPath: fileURL.path) {
             manager.createFile(atPath: fileURL.path, contents: nil)
@@ -349,11 +364,12 @@ public final class ScarecrowLog: @unchecked Sendable {
     public static func bootstrap(
         subsystem: String = defaultSubsystem,
         minimumLevel: ScarecrowLogLevel = .debug,
-        directory: URL? = defaultLogDirectory()
+        directory: URL? = defaultLogDirectory(),
+        flushLevel: ScarecrowLogLevel = .warning
     ) -> URL? {
         var installed: [ScarecrowLogSink] = [ScarecrowOSLogSink(subsystem: subsystem)]
         var location: URL?
-        if let directory, let file = try? ScarecrowFileLogSink(directory: directory) {
+        if let directory, let file = try? ScarecrowFileLogSink(directory: directory, flushLevel: flushLevel) {
             installed.append(file)
             location = file.fileURL
         }
@@ -392,11 +408,13 @@ extension ScarecrowLog {
     public static func bootstrapForApp(
         _ client: String,
         bundle: Bundle = .main,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        flushLevel: ScarecrowLogLevel = .warning
     ) -> URL? {
         let underTest = environment["XCTestConfigurationFilePath"] != nil
             || NSClassFromString("XCTestCase") != nil
-        let location = bootstrap(directory: underTest ? nil : defaultLogDirectory())
+        let location = bootstrap(
+            directory: underTest ? nil : defaultLogDirectory(), flushLevel: flushLevel)
         let version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let build = bundle.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         shared.notice(
