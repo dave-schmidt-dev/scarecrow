@@ -327,6 +327,7 @@ TEST_FILES=(
   tests/test_followup_time.py
   tests/test_entity_reconcile.py
   tests/test_processing_steps.py
+  tests/test_diarization_failure_retry.py
   tests/test_sys_audio.py
   tests/test_system_audio_terminal_integrity.py
   tests/test_system_routing_boundary.py
