@@ -66,6 +66,10 @@ def review_speakers_with_decisions(
 
     ``library`` is the same optional injection point the prompt takes; ``None``
     loads the default library and degrades to no suggestions on any error.
+
+    A decision nobody answers (``request_decision`` returns ``None``) ends the
+    review: names given so far are kept and the remaining clusters are left
+    unnamed, so the summary still runs.
     """
     ctx = _build_review_context(session_dir, n_segments, events, library)
     if not ctx.pairs:
@@ -75,7 +79,7 @@ def review_speakers_with_decisions(
     sim_map: dict[tuple[int, str], float | None] = {}
     provenance: dict[str, dict[str, str]] = {}
     confirmation_remember = {}
-    for pair in ctx.pairs:
+    for index, pair in enumerate(ctx.pairs):
         segment, label = pair
         info = ctx.seg_cluster_info[segment][label]
         suggestion = _library_suggestion(ctx, pair)
@@ -98,9 +102,14 @@ def review_speakers_with_decisions(
             },
         )
         if result is None:
-            from scarecrow.pipeline import NativePipelineIncompleteError
-
-            raise NativePipelineIncompleteError("speaker decision timed out")
+            # Nobody answered. Keep the names already given and skip the
+            # remaining clusters too: each would wait out its own timeout,
+            # and the summary must not be held hostage to speaker names.
+            log.warning(
+                "Speaker decision timed out; skipped %d unreviewed cluster(s)",
+                len(ctx.pairs) - index,
+            )
+            break
         value = result.value
         if isinstance(value, dict):
             confirmation_remember[pair] = (

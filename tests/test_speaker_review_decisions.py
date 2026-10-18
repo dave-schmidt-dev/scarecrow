@@ -225,3 +225,70 @@ def test_decision_typed_name_overrides_suggestion_admits_once(tmp_path: Path) ->
     assert stats["Bob"] == 1
     bob_meta = reloaded._speakers["Bob"][0]["meta"]
     assert bob_meta["similarity_at_admission"] is None
+
+
+class _TimingOutDecisions(_ScriptedDecisions):
+    """Replays answers; ``None`` stands for a decision nobody answered in time."""
+
+    def __call__(self, kind, prompt, *, request_id, options, context):
+        self.contexts.append(dict(context))
+        answer = self._answers.pop(0)
+        if answer is None:
+            return None
+        return DecisionResult(
+            request_id=request_id, kind=DecisionKind(kind), value=answer
+        )
+
+
+def test_decision_timeout_skips_remaining_clusters_and_keeps_names(
+    tmp_path: Path,
+) -> None:
+    """A timed-out speaker decision never aborts the pipeline (audit R4).
+
+    Names given before the timeout persist; the remaining clusters are skipped
+    rather than each waiting out its own timeout.
+    """
+    session_dir = tmp_path / "2026-06-01_14-00-00"
+    session_dir.mkdir()
+    labels = ["SPEAKER_00", "SPEAKER_01", "SPEAKER_02"]
+    events = _make_session_with_emb(
+        session_dir,
+        labels=labels,
+        embeddings=[_make_unit_vec(seed=seed) for seed in range(3)],
+        seg1_segments=[
+            {"start": 0.0, "end": 8.0, "speaker": "SPEAKER_00"},
+            {"start": 8.0, "end": 15.0, "speaker": "SPEAKER_01"},
+            {"start": 15.0, "end": 22.0, "speaker": "SPEAKER_02"},
+        ],
+    )
+    decisions = _TimingOutDecisions(["Alice", None, "Bob"])
+
+    ok = review_speakers_with_decisions(
+        session_dir,
+        1,
+        events,
+        request_decision=decisions,
+        library=_make_library(tmp_path),
+    )
+
+    assert ok is True
+    assert len(decisions.contexts) == 2  # the third cluster was never asked
+    assert load_speaker_overrides(session_dir) == {"SPEAKER_00": "Alice"}
+
+
+def test_decision_timeout_on_first_cluster_completes_without_names(
+    tmp_path: Path,
+) -> None:
+    session_dir = tmp_path / "2026-06-01_15-00-00"
+    events = _one_cluster_session(session_dir, _make_unit_vec(seed=7))
+
+    ok = review_speakers_with_decisions(
+        session_dir,
+        1,
+        events,
+        request_decision=_TimingOutDecisions([None]),
+        library=_make_library(tmp_path),
+    )
+
+    assert ok is False
+    assert load_speaker_overrides(session_dir) is None
