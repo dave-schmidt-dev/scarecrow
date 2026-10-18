@@ -54,10 +54,10 @@ from pathlib import Path
 from scarecrow.live_speaker_changes import active_ops, canonicalizer
 from scarecrow.live_speaker_labels import read_ops
 from scarecrow.live_speaker_split import split_parent, sub_entry_ids
+from scarecrow.log_format import parse_line
 
 STALL_WINDOW = timedelta(seconds=2)
 SECOND = timedelta(seconds=1)
-LOG_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) \S+ [A-Z]+ (.*)$")
 FIELD = re.compile(r"(\w+)=(\S+)")
 SLOW_CAPTURE = "Slow capture buffering before STT submit:"
 SLOW_STT = "Slow STT inference"
@@ -246,10 +246,11 @@ def read_log_lines(paths: Sequence[Path]) -> list[tuple[datetime, str]]:
     for path in paths:
         with open(path, encoding="utf-8", errors="replace") as handle:
             for line in handle:
-                match = LOG_LINE.match(line.rstrip("\n"))
-                if match is not None:
-                    stamp = datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S,%f")
-                    records.append((stamp, match[2]))
+                parsed = parse_line(line)
+                if parsed is not None:
+                    # Session stamps are local wall time; compare like with like.
+                    stamp = parsed.stamp.astimezone().replace(tzinfo=None)
+                    records.append((stamp, parsed.message))
     records.sort(key=lambda record: record[0])
     return records
 

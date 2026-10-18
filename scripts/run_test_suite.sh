@@ -363,6 +363,8 @@ TEST_FILES=(
   tests/test_native_interrupted_session_recovery.py
   tests/test_aec_warmup_analyzer.py
   tests/test_analyze_capture_quality.py
+  tests/test_log_format.py
+  tests/test_logs_merge.py
   tests/test_device_switch_analyzer.py
   tests/test_shutdown_steps.py
   tests/test_app_rotation_guard.py

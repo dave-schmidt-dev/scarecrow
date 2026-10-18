@@ -8,7 +8,13 @@ import logging.handlers
 import os
 from pathlib import Path
 
+from scarecrow.log_format import SlowWarningLimiter, UtcIsoFormatter
+
 log = logging.getLogger("scarecrow.native_bridge")
+
+#: Loggers recorded at INFO without ``--debug``: bridge lifecycle and the
+#: native runtime's command handling, the evidence a stuck Start needs.
+INFO_LOGGERS = ("scarecrow.native_bridge", "scarecrow.native_runtime")
 
 _STARTUP_PHASES = frozenset(
     {
@@ -61,9 +67,12 @@ def _configure_bridge_logging(*, worker: bool, debug: bool) -> Path | None:
     existed every Python-side warning the app produced — including which AEC
     failure branch fired — was unrecoverable, and the attended ``--debug``
     hardware gate had nothing to inspect. WARNING and above are always
-    recorded; ``--debug`` (or ``SCARECROW_DEBUG``) adds the verbose watchdog
-    lines. Mirrors ``scarecrow.__main__``'s handler, without importing it:
-    that module pulls in the whole TUI stack.
+    recorded, plus INFO from the bridge and runtime loggers (the lifecycle
+    evidence a failed start needs); ``--debug`` (or ``SCARECROW_DEBUG``) adds
+    everything else. Lines use the shared UTC format in
+    :mod:`scarecrow.log_format`, tagged ``worker:<pid>`` or
+    ``supervisor:<pid>``, and repeated ``Slow …`` timing warnings are held to
+    one per minute per message so they cannot rotate real evidence out.
     """
     path = _bridge_log_path(worker=worker)
     try:
@@ -78,14 +87,18 @@ def _configure_bridge_logging(*, worker: bool, debug: bool) -> Path | None:
         # A read-only or unwritable location must not stop the bridge from
         # serving; it only costs diagnostics.
         return None
-    handler.setFormatter(
-        logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s")
-    )
+    handler.setFormatter(UtcIsoFormatter("worker" if worker else "supervisor"))
+    handler.addFilter(SlowWarningLimiter())
     logging.basicConfig(
         level=logging.DEBUG if debug else logging.WARNING,
         handlers=[handler],
         force=True,
     )
+    # Child loggers below the root's WARNING still reach its handler:
+    # propagation checks only the emitting logger's own level. Debug resets
+    # them so they inherit the root's DEBUG again.
+    for name in INFO_LOGGERS:
+        logging.getLogger(name).setLevel(logging.NOTSET if debug else logging.INFO)
     # chmod after the handler opens the file: it can capture paths and stack
     # traces even with content scrubbed elsewhere.
     with contextlib.suppress(OSError):
