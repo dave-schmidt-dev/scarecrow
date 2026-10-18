@@ -15,6 +15,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Documented raw-archive asset/source-map requirements for Batch B, failed-filter fencing, verified restoration to All, and the separate filtered-reference AEC and acoustic limitations.
 
 ### Fixed
+- A phone event with an out-of-range legacy `elapsed` value no longer crashes the Mac app; the import is rejected instead.
 - The pre-push sensitive-content gate no longer rejects new-branch pushes when a golden fixture was regenerated later in history. Each commit's fixtures may match that commit's own provenance manifest or the tip's; drifted bytes still fail.
 - pyannote no longer reports usage off the machine. The bridge had posted file durations and speaker counts to otel.pyannote.ai every minute; pyannote, OpenTelemetry and Hugging Face Hub telemetry are now forced off at startup. Diarization also loads a cached model without contacting huggingface.co and downloads only on first run.
 - Audio no longer offers Only selected or Except selected when this Mac cannot filter app audio. A saved filter that only turned system audio off now shows MIC ONLY with a one-click Use all apps; saved settings change only when you click it.
