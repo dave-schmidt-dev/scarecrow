@@ -375,8 +375,7 @@ def _run_native_pipeline(
         started = time.monotonic()
         events: list[dict] = []
         try:
-            transcript = session_dir / "transcript.jsonl"
-            if transcript.exists():
+            if (transcript := session_dir / "transcript.jsonl").exists():
                 events = read_events(transcript)
                 ran = diarize_session(
                     session_dir,
@@ -384,6 +383,7 @@ def _run_native_pipeline(
                     events,
                     sys_audio_enabled=sys_audio_enabled,
                     progress_callback=progress_callback,
+                    strict=True,  # a failure must not checkpoint as done
                 )
                 return ran, events, time.monotonic() - started
         except Exception:

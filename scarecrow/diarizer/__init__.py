@@ -48,6 +48,7 @@ from .overrides import save_speaker_overrides as save_speaker_overrides
 from .session_run import _EMBEDDING_MODEL_ID as _EMBEDDING_MODEL_ID
 from .session_run import _EMBEDDINGS_SCHEMA_VERSION as _EMBEDDINGS_SCHEMA_VERSION
 from .session_run import _SCHEMA_VERSION as _SCHEMA_VERSION
+from .session_run import DiarizationFailedError as DiarizationFailedError
 from .session_run import _audio_path as _audio_path
 from .session_run import _cleanup_diarization_files as _cleanup_diarization_files
 from .session_run import (
@@ -73,6 +74,7 @@ __all__ = [
     "_SCHEMA_VERSION",
     "_SEG_OVERRIDES_FILENAME",
     "_SEG_OVERRIDES_VERSION",
+    "DiarizationFailedError",
     "SpeakersInfo",
     "_audio_path",
     "_cleanup_diarization_files",

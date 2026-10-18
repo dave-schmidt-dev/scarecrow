@@ -184,6 +184,7 @@ def run_native_post_session_pipeline(
                     events,
                     sys_audio_enabled=sys_audio_enabled,
                     progress_callback=progress_callback,
+                    strict=True,  # a failure must not checkpoint as done
                 )
                 return ran, events, time.monotonic() - started
         except Exception as exc:

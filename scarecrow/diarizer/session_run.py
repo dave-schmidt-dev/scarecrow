@@ -32,6 +32,10 @@ _EMBEDDINGS_SCHEMA_VERSION = 1
 _EMBEDDING_MODEL_ID = "pyannote/wespeaker-voxceleb-resnet34-LM"
 
 
+class DiarizationFailedError(RuntimeError):
+    """Diarization was attempted and failed (``diarize_session(strict=True)``)."""
+
+
 def _diarization_path(session_dir: Path, channel: str, segment: int) -> Path:
     """Build the sidecar JSON path for a given channel and segment."""
     if segment == 1:
@@ -93,6 +97,8 @@ def diarize_session(
     sys_audio_enabled: bool,
     progress_callback: Callable[[str], None] | None = None,
     protected_sidecars: set[str] | None = None,
+    *,
+    strict: bool = False,
 ) -> bool:
     """Run post-session diarization on a completed session.
 
@@ -100,6 +106,8 @@ def diarize_session(
     On failure, cleans up partial output so the summarizer sees either
     complete diarization or none.  ``protected_sidecars`` names pre-existing
     files whose safety rename failed; they are never overwritten or removed.
+    With ``strict`` a failure raises :class:`DiarizationFailedError` instead of
+    returning False, so a resumable caller can tell it from a deliberate skip.
     """
 
     def _progress(msg: str) -> None:
@@ -143,9 +151,11 @@ def diarize_session(
 
     try:
         pipeline, device_used = _diarizer_facade._load_pipeline(model_id, device)
-    except Exception:
+    except Exception as exc:
         log.exception("Failed to load diarization pipeline")
         _progress("Diarization failed (model load error).")
+        if strict:
+            raise DiarizationFailedError("model load error") from exc
         return False
 
     all_detected_speakers: set[str] = set()
@@ -291,7 +301,7 @@ def diarize_session(
                     with contextlib.suppress(OSError):
                         _stale.unlink(missing_ok=True)
 
-    except Exception:
+    except Exception as exc:
         log.exception(
             "Diarization failed on segment %s; "
             "cleaning up only that segment's partial output",
@@ -302,6 +312,8 @@ def diarize_session(
             _cleanup_segment_diarization_files(
                 session_dir, diarize_channel, current_seg, protected_names
             )
+        if strict:
+            raise DiarizationFailedError(f"segment {current_seg} failed") from exc
         return False
     finally:
         # Free pipeline before summarizer loads. Only touch PyTorch's MPS
