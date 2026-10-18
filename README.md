@@ -540,6 +540,28 @@ With `SCARECROW_HOST_TESTS` set, the runner forwards `SCARECROW_LIVE_SUMMARY_GGU
 boundary, so a GGUF configured by environment can be attested; without it they stay
 stripped.
 
+### Bridge golden frames
+
+`tests/fixtures/bridge/*.json` pins the Mac/Python bridge wire from both sides. Each file
+holds request envelopes exactly as the Swift encoders write them and the replies a real
+`NativeBridgeServer` + `RuntimeCoordinator` returned. `tests/test_native_bridge_golden_frames.py`
+replays every request through the real worker and requires the same reply;
+`ScarecrowBridgeGoldenFrameTests` requires the Swift encoders to produce those requests and
+decodes the replies through the production consumers (capture parser, Reports, Trash, live
+Participants, component status). Neither suite fakes the other side, so an envelope or reply
+drift fails both.
+
+Requests are Swift-owned: edit them only with the matching Swift encoder change. Replies are
+Python-owned: after an intended worker change, regenerate them (the bridge needs `/tmp` Unix
+sockets, so run it outside a sandbox), review the diff, and rerun the Swift tests:
+
+```bash
+.venv/bin/python scripts/regenerate_bridge_golden_frames.py
+```
+
+`--check` reports drift without writing. Per-run values are normalized: the negotiated
+document epoch, the live session directory and a journal-allocated `op_id`.
+
 ### Native Swift MVP foundation
 
 The unsigned native foundation lives under `native/ScarecrowMVP.xcodeproj`.
@@ -1184,6 +1206,7 @@ scripts/
   resummarize.py                   # re-run diarization (--diarize) and/or summarization on an existing session
   report.py                        # generate daily or weekly session roll-up reports
   run_test_suite.sh                # isolated per-file test runner (always use this, never raw pytest)
+  regenerate_bridge_golden_frames.py # rewrite tests/fixtures/bridge replies from a real bridge worker
   replay_test.py                   # feed a recorded WAV through the VAD pipeline for offline regression testing
   vad_sweep.sh                     # multi-session VAD parameter sweep with WER as primary metric
   cleanup.py                       # bulk-discard brief sessions to .discarded/ (recoverable; skips live .active sessions)

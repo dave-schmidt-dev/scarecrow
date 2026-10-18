@@ -237,6 +237,7 @@ TEST_FILES=(
   tests/test_native_bridge_close_and_teardown.py
   tests/test_native_bridge_protocol_framing.py
   tests/test_native_bridge_capability_contract.py
+  tests/test_native_bridge_golden_frames.py
   tests/test_voice_clip_transport.py
   tests/test_voice_excerpt_audio.py
   tests/test_voice_inference_worker.py

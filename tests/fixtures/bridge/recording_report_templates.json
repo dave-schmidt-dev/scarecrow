@@ -1,0 +1,104 @@
+{
+  "description": "Reports sheet template list: documentCommand under schema-3 negotiation.",
+  "exchanges": [
+    {
+      "reply": {
+        "command": "recording_report_templates",
+        "ok": true,
+        "payload": {
+          "schema_version": 1,
+          "templates": [
+            {
+              "id": "meeting-report",
+              "label": "Meeting Report",
+              "schema_version": 1,
+              "sections": [
+                {
+                  "id": "summary",
+                  "title": "Executive Summary"
+                },
+                {
+                  "id": "topics",
+                  "title": "Key Discussion Topics & Strategic Insights"
+                },
+                {
+                  "id": "open_items",
+                  "title": "Open Items"
+                },
+                {
+                  "id": "cadence",
+                  "title": "Meeting Cadence"
+                }
+              ]
+            },
+            {
+              "id": "brief-recap",
+              "label": "Brief Recap",
+              "schema_version": 1,
+              "sections": [
+                {
+                  "id": "summary",
+                  "title": "Recap"
+                },
+                {
+                  "id": "open_items",
+                  "title": "Next Steps"
+                }
+              ]
+            },
+            {
+              "id": "decisions-actions",
+              "label": "Decisions and Actions",
+              "schema_version": 1,
+              "sections": [
+                {
+                  "id": "decisions",
+                  "title": "Decisions"
+                },
+                {
+                  "id": "actions",
+                  "title": "Actions"
+                }
+              ]
+            },
+            {
+              "id": "external-call",
+              "label": "External Call",
+              "schema_version": 1,
+              "sections": [
+                {
+                  "id": "summary",
+                  "title": "Call Summary"
+                },
+                {
+                  "id": "topics",
+                  "title": "Discussion"
+                },
+                {
+                  "id": "open_items",
+                  "title": "Follow-up"
+                }
+              ]
+            }
+          ]
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000A001",
+        "state": "idle",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "recording_report_templates",
+        "payload": {},
+        "protocol": "scarecrow.native.bridge",
+        "recording_document_epoch": "0123456789abcdef0123456789abcdef",
+        "request_id": "00000000-0000-4000-8000-00000000A001",
+        "type": "command",
+        "version": 1
+      }
+    }
+  ],
+  "scenario": "archive",
+  "schema": 1
+}

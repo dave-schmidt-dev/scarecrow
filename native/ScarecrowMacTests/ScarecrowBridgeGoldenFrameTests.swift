@@ -1,0 +1,294 @@
+import Foundation
+import XCTest
+@testable import ScarecrowMac
+
+/// One request/reply pair from `tests/fixtures/bridge/<name>.json`.
+private struct GoldenExchange {
+    let request: [String: Any]
+    let reply: [String: Any]
+}
+
+/// Golden bridge frames shared with `tests/test_native_bridge_golden_frames.py`.
+///
+/// Requests are Swift-owned: production encoders must write them exactly. Replies are what a
+/// real Python worker returned for those requests (`scripts/regenerate_bridge_golden_frames.py`).
+/// Neither suite fakes the other side, so an envelope or reply drift fails both.
+private enum GoldenFrames {
+    static let epoch = "0123456789abcdef0123456789abcdef"
+
+    static var directory: URL {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("tests/fixtures/bridge")
+    }
+
+    static func exchanges(_ name: String) throws -> [GoldenExchange] {
+        let data = try Data(contentsOf: directory.appendingPathComponent("\(name).json"))
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(recordingWireInteger(fixture["schema"]), 1)
+        return try XCTUnwrap(fixture["exchanges"] as? [[String: Any]]).map {
+            GoldenExchange(request: try XCTUnwrap($0["request"] as? [String: Any]),
+                           reply: try XCTUnwrap($0["reply"] as? [String: Any]))
+        }
+    }
+
+    /// Canonical text, because `NSNumber(true).isEqual(NSNumber(1))` would hide a bool/int drift.
+    static func canonical(_ object: Any) throws -> String {
+        String(decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]),
+               as: UTF8.self)
+    }
+
+    /// The negotiation production derives from the golden `hello_ack`.
+    static func negotiation() throws -> (version: Int, epoch: String) {
+        let ack = try JSONSerialization.data(withJSONObject: try exchanges("hello")[0].reply)
+        return try XCTUnwrap(ScarecrowBridgeFrameParser.documentNegotiation(from: ack))
+    }
+
+    /// Asserts an encoded frame equals the golden request. A production caller's generated
+    /// request ID (and a component generation) is pinned to the fixture value first.
+    static func assertEncoded(_ frame: Data, equals expected: [String: Any], pinsGeneratedIDs: Bool = false,
+                              file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(frame.last, 0x0A, "frames are newline-terminated", file: file, line: line)
+        var actual = try XCTUnwrap(JSONSerialization.jsonObject(with: frame) as? [String: Any], file: file, line: line)
+        if pinsGeneratedIDs {
+            let generated = try XCTUnwrap(actual["request_id"] as? String, file: file, line: line)
+            XCTAssertNotNil(UUID(uuidString: generated), file: file, line: line)
+            actual["request_id"] = expected["request_id"]
+            if var payload = actual["payload"] as? [String: Any], payload["generation"] != nil,
+               let golden = (expected["payload"] as? [String: Any])?["generation"] {
+                XCTAssertNotNil(recordingWireInteger(payload["generation"]), file: file, line: line)
+                payload["generation"] = golden
+                actual["payload"] = payload
+            }
+        }
+        XCTAssertEqual(try canonical(actual), try canonical(expected),
+                       "Swift's encoder drifted from the golden request the Python worker accepts", file: file, line: line)
+    }
+
+    /// The golden reply as wire bytes, answering a production caller's generated request ID.
+    static func replyData(_ reply: [String: Any], requestID: String? = nil, generation: Int? = nil) throws -> Data {
+        var frame = reply
+        if let requestID {
+            frame["request_id"] = requestID
+            if var payload = frame["payload"] as? [String: Any], payload["request_id"] != nil {
+                payload["request_id"] = requestID
+                if let generation { payload["generation"] = generation }
+                frame["payload"] = payload
+            }
+        }
+        return try JSONSerialization.data(withJSONObject: frame)
+    }
+
+    /// Serves one fixture's exchanges, in order, to a production document caller.
+    @MainActor
+    static func documentSender(_ exchanges: [GoldenExchange], served: GoldenCounter)
+        -> @MainActor (String, [String: Any], String) async throws -> ScarecrowRecordingDocumentResponse {
+        let negotiation = try? negotiation()
+        return { name, payload, requestID in
+            let index = served.count
+            served.count += 1
+            guard index < exchanges.count else { throw ScarecrowBridgeClientError.invalidFrame }
+            let exchange = exchanges[index]
+            try assertEncoded(ScarecrowBridgeFrameParser.documentCommand(name, payload: payload, requestID: requestID,
+                                                                         negotiation: negotiation),
+                              equals: exchange.request, pinsGeneratedIDs: true)
+            return try XCTUnwrap(ScarecrowBridgeFrameParser.parseDocumentResponse(
+                replyData(exchange.reply, requestID: requestID)))
+        }
+    }
+}
+
+@MainActor
+private final class GoldenCounter {
+    var count = 0
+}
+
+/// A recorder bridge whose document replies come only from golden frames.
+@MainActor
+private final class GoldenDocumentBridge: ScarecrowBridgeServing {
+    var onEvent: ((ScarecrowBridgeEvent) -> Void)?
+    var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
+    let served = GoldenCounter()
+    private let sender: @MainActor (String, [String: Any], String) async throws -> ScarecrowRecordingDocumentResponse
+
+    init(_ exchanges: [GoldenExchange]) {
+        sender = GoldenFrames.documentSender(exchanges, served: served)
+    }
+
+    func connect() async {}
+    func disconnect() {}
+    func reconfigure(recordingsDirectory: URL) async {}
+    func send(command: String, payload: [String: String]) async throws {}
+    func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?) async throws {}
+    func sendDocumentCommand(name: String, payload: [String: Any], requestID: String) async throws
+        -> ScarecrowRecordingDocumentResponse {
+        try await sender(name, payload, requestID)
+    }
+}
+
+/// A component transport that encodes exactly as `ScarecrowBridgeComponentTransportState.send` does.
+@MainActor
+private final class GoldenComponentBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServing {
+    var onEvent: ((ScarecrowBridgeEvent) -> Void)?
+    var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
+    private let exchange: GoldenExchange
+    var sent = 0
+
+    init(_ exchange: GoldenExchange) { self.exchange = exchange }
+
+    func connect() async {}
+    func disconnect() {}
+    func reconfigure(recordingsDirectory: URL) async {}
+    func send(command: String, payload: [String: String]) async throws {}
+    func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?) async throws {}
+
+    func sendComponentCommand(name: String, payload: [String: Any], requestID: String,
+                              timeout: TimeInterval) async throws -> ScarecrowRecordingDocumentResponse {
+        sent += 1
+        try GoldenFrames.assertEncoded(ScarecrowBridgeFrameParser.documentCommand(name, payload: payload, requestID: requestID),
+                                       equals: exchange.request, pinsGeneratedIDs: true)
+        let generation = try XCTUnwrap(recordingWireInteger(payload["generation"]))
+        return try XCTUnwrap(ScarecrowBridgeFrameParser.parseDocumentResponse(
+            GoldenFrames.replyData(exchange.reply, requestID: requestID, generation: generation)))
+    }
+
+    func subscribeComponentConnectionStates(_ handler: @escaping @MainActor (ScarecrowBridgeConnectionState) -> Void)
+        -> ScarecrowBridgeCancellable {
+        handler(.connected)
+        return ScarecrowBridgeAnyCancellable {}
+    }
+}
+
+/// Regression for 2026-10-17: Swift's envelope keys leaked into strict Python payloads, which
+/// disabled Start and broke Reports, Trash and live participant metadata while both suites,
+/// each faking the other side, stayed green.
+@MainActor
+final class ScarecrowBridgeGoldenFrameTests: XCTestCase {
+    private func captureSnapshot(_ reply: [String: Any]) throws -> ScarecrowCaptureSnapshot {
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(try GoldenFrames.replyData(reply)))
+        XCTAssertEqual(event.success, true)
+        let snapshot = try XCTUnwrap(event.captureSnapshot)
+        XCTAssertEqual(try ScarecrowCaptureWire.snapshot(from: reply), snapshot)
+        return snapshot
+    }
+
+    func testHelloEncoderAndAcknowledgementMatchGoldenFrames() throws {
+        let exchange = try GoldenFrames.exchanges("hello")[0]
+        try GoldenFrames.assertEncoded(ScarecrowBridgeFrameParser.hello(), equals: exchange.request)
+        let ack = try GoldenFrames.replyData(exchange.reply)
+        XCTAssertTrue(ScarecrowBridgeFrameParser.validatesHelloAcknowledgement(ack))
+        let negotiation = try XCTUnwrap(ScarecrowBridgeFrameParser.documentNegotiation(from: ack))
+        XCTAssertEqual(negotiation.version, 3)
+        XCTAssertEqual(negotiation.epoch, GoldenFrames.epoch)
+        let capabilities = ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: ack)
+        XCTAssertTrue(capabilities.isSuperset(of: ["capture_snapshot", "capture_preferences_update",
+                                                   "capture_routing_details_v1", "recording_documents",
+                                                   "component_settings_v1"]), "\(capabilities)")
+    }
+
+    func testCaptureSnapshotEncoderAndReplyMatchGoldenFrames() throws {
+        let exchange = try GoldenFrames.exchanges("capture_snapshot")[0]
+        let requestID = try XCTUnwrap(exchange.request["request_id"] as? String)
+        try GoldenFrames.assertEncoded(ScarecrowBridgeFrameParser.command(
+            "capture_snapshot", payload: ["routing_details_version": "1"], requestID: requestID), equals: exchange.request)
+        let snapshot = try captureSnapshot(exchange.reply)
+        XCTAssertEqual(snapshot.routingDetailsVersion, 1)
+        XCTAssertEqual(snapshot.preferences?.schemaVersion, 1)
+        XCTAssertEqual(snapshot.preferences?.revision, 0)
+        XCTAssertEqual(snapshot.preferences?.routingMode, .all)
+        XCTAssertEqual(snapshot.preferences?.micGain, .normal)
+        XCTAssertEqual(snapshot.routing?.state, "unsupported")
+        XCTAssertEqual(snapshot.recording, false)
+    }
+
+    func testCapturePreferencesUpdateEncoderAndReplyMatchGoldenFrames() throws {
+        let cold = try captureSnapshot(try GoldenFrames.exchanges("capture_snapshot")[0].reply)
+        let revision = try XCTUnwrap(cold.preferences?.revision)
+        let exchange = try GoldenFrames.exchanges("capture_preferences_update")[0]
+        let requestID = try XCTUnwrap(exchange.request["request_id"] as? String)
+        // drainCaptureCommand: the edit's payload at the snapshot revision, plus routing details.
+        let payload = try ScarecrowCapturePreferenceEdit(micGain: .high).payload(expectedRevision: revision)
+            .merging(["routing_details_version": "1"]) { _, value in value }
+        try GoldenFrames.assertEncoded(ScarecrowBridgeFrameParser.command(
+            "capture_preferences_update", payload: payload, requestID: requestID), equals: exchange.request)
+        let snapshot = try captureSnapshot(exchange.reply)
+        XCTAssertEqual(snapshot.routingDetailsVersion, 1)
+        XCTAssertEqual(snapshot.preferences?.revision, revision + 1)
+        XCTAssertEqual(snapshot.preferences?.micGain, .high)
+        XCTAssertEqual(snapshot.gain?.mic?.desired, 2.0)
+        XCTAssertEqual(snapshot.routing?.state, "unsupported")
+    }
+
+    func testReportTemplatesLoadThroughReportsModelFromGoldenFrames() async throws {
+        let served = GoldenCounter()
+        let model = ScarecrowRecordingReportViewModel(
+            root: FileManager.default.temporaryDirectory,
+            send: GoldenFrames.documentSender(try GoldenFrames.exchanges("recording_report_templates"), served: served))
+        await model.loadTemplates()
+        XCTAssertEqual(served.count, 1)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.templates.map(\.id), ["meeting-report", "brief-recap", "decisions-actions", "external-call"])
+        XCTAssertEqual(model.templates.first?.label, "Meeting Report")
+    }
+
+    func testTrashRecoveryRefreshThroughTrashServiceFromGoldenFrames() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("golden-trash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let served = GoldenCounter()
+        let trash = ScarecrowRecordingTrash(
+            root: root, load: { _ in throw ScarecrowBridgeClientError.invalidFrame },
+            send: GoldenFrames.documentSender(try GoldenFrames.exchanges("recording_trash_status"), served: served))
+        await trash.refreshRecovery()
+        XCTAssertEqual(served.count, 1)
+        XCTAssertNil(trash.errorMessage)
+        XCTAssertTrue(trash.recovery.isEmpty)
+    }
+
+    func testLiveParticipantMetadataSaveThroughRecorderModelFromGoldenFrames() async throws {
+        let exchanges = try GoldenFrames.exchanges("live_speaker_op_participant_metadata")
+        let bridge = GoldenDocumentBridge(exchanges)
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: CaptureFakePermission())
+        addTeardownBlock { @MainActor in model.disconnect() }
+        model.connectionState = .connected
+        model.runtimeState = .recording
+        model.annotationSessionID = "golden"
+        var alice = ScarecrowParticipantRow(name: "Alice", side: .mic)
+        alice.organization = "Example"
+        alice.organizationRole = .internal
+        // Pinned so the request is reproducible; a new row would otherwise mint a random UUID.
+        alice.participantID = UUID(uuidString: "00000000-0000-4000-8000-0000000000A1")
+
+        let saved = await model.saveParticipantMetadata(ScarecrowParticipantRows(rows: [alice]))
+
+        XCTAssertTrue(saved, model.errorMessage ?? "")
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(bridge.served.count, 2)
+        let reply = try XCTUnwrap(ScarecrowBridgeFrameParser.parseDocumentResponse(
+            try GoldenFrames.replyData(exchanges[1].reply)))
+        let metadata = try XCTUnwrap((reply.payloadDictionary["participant_metadata"] as? [String: Any])
+            .flatMap(ScarecrowParticipantMetadataEnvelope.decode))
+        XCTAssertEqual(metadata.participants.map(\.organization), ["Example"])
+        XCTAssertEqual(metadata.participants.map(\.memberID), ["ls:1"])
+        XCTAssertEqual(metadata.participants.first?.participantID, alice.participantID)
+    }
+
+    func testComponentStatusThroughObservationClientFromGoldenFrames() async throws {
+        let bridge = GoldenComponentBridge(try GoldenFrames.exchanges("component_status")[0])
+        let client = ScarecrowBridgeComponentObservationClient(bridge: bridge)
+        var results: [ScarecrowComponentRole: Result<ScarecrowComponentObservation, Error>] = [:]
+        for role in ScarecrowComponentRole.allCases {
+            _ = client.observe(role) { results[role] = $0 }
+        }
+        for _ in 0..<500 where results.count < ScarecrowComponentRole.allCases.count { await Task.yield() }
+        XCTAssertEqual(bridge.sent, 1)
+        XCTAssertEqual(results.count, ScarecrowComponentRole.allCases.count)
+        for role in ScarecrowComponentRole.allCases {
+            guard case .success(let observation) = results[role] else {
+                XCTFail("\(role): \(String(describing: results[role]))")
+                continue
+            }
+            XCTAssertEqual(observation.role, role)
+            XCTAssertEqual(observation.state, .unknown)
+        }
+    }
+}

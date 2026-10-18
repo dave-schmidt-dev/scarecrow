@@ -1,0 +1,33 @@
+{
+  "description": "Trash recovery refresh: documentCommand under schema-3 negotiation.",
+  "exchanges": [
+    {
+      "reply": {
+        "command": "recording_trash_status",
+        "ok": true,
+        "payload": {
+          "has_more": false,
+          "intents": [],
+          "schema": 1,
+          "unreadable_intents": []
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000A002",
+        "state": "idle",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "recording_trash_status",
+        "payload": {},
+        "protocol": "scarecrow.native.bridge",
+        "recording_document_epoch": "0123456789abcdef0123456789abcdef",
+        "request_id": "00000000-0000-4000-8000-00000000A002",
+        "type": "command",
+        "version": 1
+      }
+    }
+  ],
+  "scenario": "archive",
+  "schema": 1
+}

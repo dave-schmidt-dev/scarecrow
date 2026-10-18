@@ -1,0 +1,186 @@
+{
+  "description": "Live Participants organization save: snapshot, then participant_metadata (a schema-3 feature op).",
+  "exchanges": [
+    {
+      "reply": {
+        "command": "live_speaker_op",
+        "ok": true,
+        "payload": {
+          "assignments": {
+            "line_1": "ls:1"
+          },
+          "notices": 0,
+          "op_id": null,
+          "participant_metadata_context": {
+            "note_sha256": "e2e98de7187507ea2c822a9cb2c0edc6b209032561bb63c4d4b2eee2d607ec95",
+            "roster_revision": "00000000000000000000000000000001",
+            "version": 1
+          },
+          "roster": [
+            {
+              "color_index": 0,
+              "home": "mic",
+              "id": "ls:1",
+              "name": "Alice"
+            },
+            {
+              "color_index": 1,
+              "home": "sys",
+              "id": "ls:2",
+              "name": "Bob"
+            }
+          ],
+          "roster_prior": {
+            "mic": "ls:1",
+            "sys": "ls:2"
+          },
+          "session_id": "<session_dir>",
+          "speakers": [
+            {
+              "color_index": 0,
+              "default": false,
+              "human": false,
+              "id": "ls:1",
+              "name": "Alice",
+              "provisional": false,
+              "roster": true
+            },
+            {
+              "color_index": 1,
+              "default": false,
+              "human": false,
+              "id": "ls:2",
+              "name": "Bob",
+              "provisional": false,
+              "roster": true
+            }
+          ],
+          "splits": {}
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000B001",
+        "state": "recording",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "live_speaker_op",
+        "payload": {
+          "op": "snapshot"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000B001",
+        "type": "command",
+        "version": 1
+      }
+    },
+    {
+      "reply": {
+        "command": "live_speaker_op",
+        "ok": true,
+        "payload": {
+          "assignments": {
+            "line_1": "ls:1"
+          },
+          "notices": 0,
+          "op_id": "<op_id>",
+          "participant_metadata": {
+            "note_sha256": "e2e98de7187507ea2c822a9cb2c0edc6b209032561bb63c4d4b2eee2d607ec95",
+            "participants": [
+              {
+                "home": "mic",
+                "member_id": "ls:1",
+                "name": "Alice",
+                "organization": "Example",
+                "organizationRole": "internal",
+                "participant_id": "00000000-0000-4000-8000-0000000000a1",
+                "revision": 0
+              }
+            ],
+            "roster_revision": "00000000000000000000000000000001",
+            "version": 1
+          },
+          "participant_metadata_context": {
+            "note_sha256": "e2e98de7187507ea2c822a9cb2c0edc6b209032561bb63c4d4b2eee2d607ec95",
+            "roster_revision": "00000000000000000000000000000001",
+            "version": 1
+          },
+          "roster": [
+            {
+              "color_index": 0,
+              "home": "mic",
+              "id": "ls:1",
+              "name": "Alice"
+            },
+            {
+              "color_index": 1,
+              "home": "sys",
+              "id": "ls:2",
+              "name": "Bob"
+            }
+          ],
+          "roster_prior": {
+            "mic": "ls:1",
+            "sys": "ls:2"
+          },
+          "session_id": "<session_dir>",
+          "speakers": [
+            {
+              "color_index": 0,
+              "default": false,
+              "human": false,
+              "id": "ls:1",
+              "name": "Alice",
+              "provisional": false,
+              "roster": true
+            },
+            {
+              "color_index": 1,
+              "default": false,
+              "human": false,
+              "id": "ls:2",
+              "name": "Bob",
+              "provisional": false,
+              "roster": true
+            }
+          ],
+          "splits": {}
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000B002",
+        "state": "recording",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "live_speaker_op",
+        "payload": {
+          "metadata": {
+            "note_sha256": "e2e98de7187507ea2c822a9cb2c0edc6b209032561bb63c4d4b2eee2d607ec95",
+            "participants": [
+              {
+                "home": "mic",
+                "member_id": "ls:1",
+                "name": "Alice",
+                "organization": "Example",
+                "organizationRole": "internal",
+                "participant_id": "00000000-0000-4000-8000-0000000000a1",
+                "revision": 0
+              }
+            ],
+            "roster_revision": "00000000000000000000000000000001",
+            "version": 1
+          },
+          "op": "participant_metadata"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "recording_document_epoch": "0123456789abcdef0123456789abcdef",
+        "request_id": "00000000-0000-4000-8000-00000000B002",
+        "type": "command",
+        "version": 1
+      }
+    }
+  ],
+  "scenario": "live",
+  "schema": 1
+}

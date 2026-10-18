@@ -1,0 +1,59 @@
+{
+  "description": "ScarecrowComponentClient status poll: the gate's generation and the default 1 s deadline.",
+  "exchanges": [
+    {
+      "reply": {
+        "command": "component_status",
+        "ok": true,
+        "payload": {
+          "generation": 1791000000001,
+          "request_id": "00000000-0000-4000-8000-00000000D001",
+          "rows": [
+            {
+              "configured": null,
+              "observation": null,
+              "role": "transcription",
+              "state": "unknown"
+            },
+            {
+              "configured": null,
+              "observation": null,
+              "role": "diarization",
+              "state": "unknown"
+            },
+            {
+              "configured": null,
+              "observation": null,
+              "role": "voice_identification",
+              "state": "unknown"
+            },
+            {
+              "configured": null,
+              "observation": null,
+              "role": "summarization",
+              "state": "unknown"
+            }
+          ]
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000D001",
+        "state": "idle",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "component_status",
+        "payload": {
+          "deadline": 1,
+          "generation": 1791000000001
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000D001",
+        "type": "command",
+        "version": 1
+      }
+    }
+  ],
+  "scenario": "capture",
+  "schema": 1
+}

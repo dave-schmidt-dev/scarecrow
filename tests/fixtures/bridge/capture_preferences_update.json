@@ -1,0 +1,103 @@
+{
+  "description": "ScarecrowCapturePreferenceEdit(micGain: .high) at the cold-read revision, with routing details.",
+  "exchanges": [
+    {
+      "reply": {
+        "command": "capture_preferences_update",
+        "ok": true,
+        "payload": {
+          "active_device_id": null,
+          "capture_generation": null,
+          "gain": {
+            "mic": {
+              "applied": null,
+              "desired": 2.0,
+              "error": null,
+              "state": "unsupported"
+            },
+            "sys": {
+              "applied": null,
+              "desired": 1.0,
+              "error": null,
+              "state": "unsupported"
+            }
+          },
+          "inventory": {
+            "apps": [],
+            "availability": "unavailable",
+            "diagnostics": [],
+            "error": "app inventory provider unavailable",
+            "generation": 0,
+            "identity_matching": "exact_bundle_id; shared helpers are separate identities",
+            "revision": 0
+          },
+          "mute": {
+            "mic": {
+              "applied": null,
+              "desired": false,
+              "error": null,
+              "state": "unsupported"
+            },
+            "sys": {
+              "applied": null,
+              "desired": false,
+              "error": null,
+              "state": "unsupported"
+            }
+          },
+          "paused": false,
+          "preferences": {
+            "exclude_bundle_ids": [],
+            "include_bundle_ids": [],
+            "mic_gain": "high",
+            "revision": 1,
+            "routing_mode": "all",
+            "schema_version": 1,
+            "sys_gain": "normal"
+          },
+          "recording": false,
+          "routing": {
+            "applied": null,
+            "binding": {
+              "state": "unavailable"
+            },
+            "desired": {
+              "exclude_bundle_ids": [],
+              "include_bundle_ids": [],
+              "routing_mode": "all"
+            },
+            "error": "routing capability receipts unavailable",
+            "receipt": null,
+            "state": "unsupported",
+            "timing": {
+              "availability": "unavailable",
+              "unknown_reason": "source clock receipts unavailable"
+            }
+          },
+          "routing_details_version": 1
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000C002",
+        "state": "idle",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "capture_preferences_update",
+        "payload": {
+          "changes": {
+            "mic_gain": "high"
+          },
+          "expected_revision": 0,
+          "routing_details_version": 1
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000C002",
+        "type": "command",
+        "version": 1
+      }
+    }
+  ],
+  "scenario": "capture",
+  "schema": 1
+}

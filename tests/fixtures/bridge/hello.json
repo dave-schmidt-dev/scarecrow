@@ -1,0 +1,52 @@
+{
+  "description": "ScarecrowBridgeFrameParser.hello() and the worker's hello_ack (document schema 3).",
+  "exchanges": [
+    {
+      "reply": {
+        "capabilities": [
+          "commands",
+          "component_settings_v1",
+          "events",
+          "decisions",
+          "audio_controls",
+          "capture_snapshot",
+          "capture_routing_details_v1",
+          "capture_preferences",
+          "capture_preferences_update",
+          "capture_inventory",
+          "input_devices",
+          "processing_recovery",
+          "meters",
+          "transcripts",
+          "quick_stop",
+          "speaker_recall",
+          "recording_documents",
+          "recording_voices_v1",
+          "recording_snapshot_v1",
+          "voice_clip_transport_v1",
+          "voice_inference_v1",
+          "recording_search"
+        ],
+        "protocol": "scarecrow.native.bridge",
+        "recording_document_epoch": "0123456789abcdef0123456789abcdef",
+        "recording_document_version": 3,
+        "type": "hello_ack",
+        "version": 1
+      },
+      "request": {
+        "protocol": "scarecrow.native.bridge",
+        "recording_document_versions": [
+          1,
+          2,
+          3
+        ],
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      }
+    }
+  ],
+  "scenario": "capture",
+  "schema": 1
+}
