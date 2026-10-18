@@ -54,8 +54,11 @@ public enum ScarecrowNearbyError: Error, Equatable, LocalizedError, Sendable {
 
     public var failureDisposition: ScarecrowTransferFailureDisposition {
         switch self {
-        case .integrityMismatch, .receiptInvalid, .terminalContentInvalid:
+        case .terminalContentInvalid:
+            // Only the paired Mac's `.error` frame classifies content as invalid.
             return .contentInvalid
+        case .integrityMismatch, .receiptInvalid:
+            return .localFault
         default:
             return .retryableIO
         }
@@ -63,8 +66,14 @@ public enum ScarecrowNearbyError: Error, Equatable, LocalizedError, Sendable {
 }
 
 public enum ScarecrowTransferFailureDisposition: String, Codable, Equatable, Sendable {
+    /// Terminal: the paired Mac rejected the package content.
     case contentInvalid = "content-invalid"
+    /// Transport failure, for example the Mac is not nearby.
     case retryableIO = "retryable-io"
+    /// A phone-side integrity or receipt check failed. The library copy stays
+    /// authoritative, so a retry rebuilds staging and tries again. Never sent
+    /// on the wire: the Mac only reports `contentInvalid`.
+    case localFault = "local-fault"
 }
 
 public enum ScarecrowNearbyConstants {

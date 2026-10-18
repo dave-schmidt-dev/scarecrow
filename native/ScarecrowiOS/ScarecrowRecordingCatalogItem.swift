@@ -35,7 +35,7 @@ public struct ScarecrowRecordingCatalogItem: Equatable, Identifiable, Sendable {
         case .publishing: .sending
         case .published: .waitingForMac
         case .acknowledged: .onMac
-        case .failed: .needsRetry
+        case .failed: record.failureDisposition == .contentInvalid ? .cannotSend : .needsRetry
         }
         enabledActions = record.isMarkedIncomplete ? [] : (
             record.state == .failed && record.failureDisposition != .contentInvalid
@@ -69,7 +69,7 @@ public struct ScarecrowRecordingCatalogItem: Equatable, Identifiable, Sendable {
         case .queued: return "Waiting to send"
         case .staging: return "Preparing"
         case .publishing: return "Sending"
-        case .published: return "Sent via iCloud"
+        case .published: return "Waiting for Mac"
         case .acknowledged: return "Delivered to Mac"
         case .failed: return "Needs retry"
         }

@@ -335,19 +335,28 @@ public actor ScarecrowOutbox {
     }
 
     /// Reconstruction shares the delivery lease so two retries cannot replace
-    /// immutable staging while another attempt is reading it.
-    public func restoreLibraryPackageIfMissing(sessionID: String) async throws {
+    /// immutable staging while another attempt is reading it. A package whose
+    /// last attempt ended in a phone-side `localFault` is restaged from the
+    /// library copy, so a retry does not re-read the same bad staging bytes.
+    public func restoreLibraryPackageIfNeeded(sessionID: String) async throws {
         try acquireDeliveryLease(sessionID)
         defer { releaseDeliveryLease(sessionID) }
-        guard records[sessionID] == nil else { return }
+        let previous = records[sessionID]
+        guard previous == nil || previous?.failureDisposition == .localFault else { return }
         guard let recordingLibrary,
               let record = await recordingLibrary.record(for: sessionID) else {
             throw ScarecrowOutboxError.packageNotFound(sessionID)
         }
         let audioURL = try await recordingLibrary.validatedAssetURL(for: sessionID)
         _ = try await recordingLibrary.validatedEventSidecarURL(for: sessionID)
-        _ = try await journalPackage(sessionID: sessionID,
+        let restaged = try await journalPackage(sessionID: sessionID,
             createdAt: record.createdAt, audioSourceURL: audioURL)
+        if let previous {
+            var carried = restaged
+            carried.retryCount = previous.retryCount
+            records[sessionID] = carried
+            try saveJournal()
+        }
     }
 
     // MARK: - Publishing
@@ -394,6 +403,8 @@ public actor ScarecrowOutbox {
             try verifyStagedPackage(record, in: packageDirectory)
         } catch {
             markPackageFailed(sessionID: sessionID, error: error)
+            try? await recordingLibrary?.updateTransfer(
+                sessionID: sessionID, state: .needsRetry, error: error.localizedDescription)
             throw error
         }
         if let nearbySender {
@@ -417,6 +428,7 @@ public actor ScarecrowOutbox {
                 throw cancellation
             } catch let error as ScarecrowNearbyError
                 where error.failureDisposition == .contentInvalid {
+                // Only the Mac's `.error` frame reaches this terminal branch.
                 markPackageFailed(sessionID: sessionID, error: error)
                 try? await recordingLibrary?.markTerminalDeliveryFailure(
                     sessionID: sessionID,
@@ -431,7 +443,10 @@ public actor ScarecrowOutbox {
                     markPackageFailed(sessionID: sessionID, error: error)
                     try? await recordingLibrary?.updateTransfer(sessionID: sessionID,
                         state: .needsRetry, error: error.localizedDescription)
-                    updateStatus(state: .error, message: "Mac unavailable. Retry when nearby.", activeSessionID: sessionID)
+                    let message = Self.failureDisposition(for: error) == .localFault
+                        ? "A delivery check failed on this iPhone. Retry to send again."
+                        : "Mac unavailable. Retry when nearby."
+                    updateStatus(state: .error, message: message, activeSessionID: sessionID)
                     throw error
                 }
                 let directFloor = directProgress.beginFallback()
@@ -907,26 +922,37 @@ public actor ScarecrowOutbox {
         guard var updated = records[sessionID] else { return }
         updated.state = .failed
         updated.lastError = error.localizedDescription
-        updated.failureDisposition = failureDisposition(for: error)
+        updated.failureDisposition = Self.failureDisposition(for: error)
         updated.retryCount += 1
         updated.updatedAt = Date()
         records[sessionID] = updated
         try? saveJournal()
     }
 
-    private func failureDisposition(for error: Error) -> ScarecrowTransferFailureDisposition {
+    /// Classifies a delivery error. Only a Mac rejection is terminal.
+    public nonisolated static func failureDisposition(for error: Error) -> ScarecrowTransferFailureDisposition {
         if let nearby = error as? ScarecrowNearbyError {
             return nearby.failureDisposition
         }
         if let outbox = error as? ScarecrowOutboxError {
             switch outbox {
-            case .receiptMismatch, .receiptValidationFailed:
-                return .contentInvalid
-            case .corruptPackage, .incompletePackage, .packageNotFound, .duplicatePublication, .invalidRecordType, .offline, .storage:
+            case .receiptMismatch, .receiptValidationFailed, .corruptPackage:
+                return .localFault
+            case .incompletePackage, .packageNotFound, .duplicatePublication, .invalidRecordType, .offline, .storage:
                 return .retryableIO
             }
         }
         return .retryableIO
+    }
+
+    /// Keeps a Mac rejection terminal across relaunch. Earlier builds also
+    /// recorded phone-side check failures as `contentInvalid`; only the Mac's
+    /// `.error` frame produces the `terminalContentInvalid` description, so
+    /// any other text is reclassified as a retryable local fault.
+    static func reloadedDisposition(of record: ScarecrowOutboxRecord) -> ScarecrowTransferFailureDisposition? {
+        guard record.failureDisposition == .contentInvalid else { return record.failureDisposition }
+        let macRejection = ScarecrowNearbyError.terminalContentInvalid("").localizedDescription
+        return record.lastError?.hasPrefix(macRejection) == true ? .contentInvalid : .localFault
     }
 
     private func acquireDeliveryLease(_ sessionID: String) throws {
@@ -1264,7 +1290,8 @@ public actor ScarecrowOutbox {
                     lastError: loaded.lastError,
                     retryCount: loaded.retryCount,
                     updatedAt: loaded.updatedAt,
-                    isMarkedIncomplete: discovered.isMarkedIncomplete)
+                    isMarkedIncomplete: discovered.isMarkedIncomplete,
+                    failureDisposition: Self.reloadedDisposition(of: loaded))
                 records[sessionID] = discovered
             }
         }

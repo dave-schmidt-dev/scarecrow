@@ -15,6 +15,11 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Documented raw-archive asset/source-map requirements for Batch B, failed-filter fencing, verified restoration to All, and the separate filtered-reference AEC and acoustic limitations.
 
 ### Fixed
+- iPhone recordings waiting for the Mac now send themselves. Scarecrow retries them one at a time at launch, when the app returns to the foreground and after pairing, finishes an in-flight send briefly in the background, and adds "Retry all (n)" to Recordings. If the Mac is not nearby, the rows stay ready without an error card.
+- A failed integrity or receipt check on the iPhone no longer locks a recording out of delivery. Only a rejection from the Mac is final; Retry rebuilds the staged copy from the library, and recordings locked this way by earlier builds become sendable again.
+- Recordings the Mac rejects show "Can't send" and keep Share Audio, Rename and Edit Details. Retry and Try again appear only when a retry can work, and a retry that cannot run now says why.
+- The Mac no longer blocks folder changes after rejecting a phone recording. Transfer state follows typed receiver events instead of status text, and transfer failures are logged with their error.
+- iPhone copy no longer mentions iCloud: the microphone permission, the "Waiting for Mac" delivery status and the Device and Transfer card describe nearby-only delivery.
 - pyannote no longer reports usage off the machine. The bridge had posted file durations and speaker counts to otel.pyannote.ai every minute; pyannote, OpenTelemetry and Hugging Face Hub telemetry are now forced off at startup. Diarization also loads a cached model without contacting huggingface.co and downloads only on first run.
 - Audio no longer offers Only selected or Except selected when this Mac cannot filter app audio. A saved filter that only turned system audio off now shows MIC ONLY with a one-click Use all apps; saved settings change only when you click it.
 - Speaker diarization after recording works again. pyannote now receives decoded audio instead of a file path, so it no longer needs torchcodec and a matching system FFmpeg; after a Homebrew FFmpeg upgrade every run since 2026-10-13 had failed with `NameError: AudioDecoder`.

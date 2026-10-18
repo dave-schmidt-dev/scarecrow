@@ -111,19 +111,15 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
         return true
     }
 
+    /// Applies a receiver event. Transfer activity follows the event case.
+    @_spi(Testing) public func receive(_ event: ScarecrowNearbyReceiverEvent) {
+        if let active = event.transferActivity { isTransferActive = active }
+        status = event.statusText
+    }
+
+    /// Shows a status note that is not a receiver event. It never changes
+    /// transfer activity.
     @_spi(Testing) public func receiveReceiverStatus(_ message: String) {
-        switch message {
-        case "Authenticating paired iPhone", "Receiving direct recording":
-            isTransferActive = true
-        case "Ready for direct transfers from the paired iPhone",
-             "Direct recording committed",
-             ScarecrowNearbyReceiver.transferFailureStatus,
-             "Direct transfer listener stopped",
-             "Direct transfers paused":
-            isTransferActive = false
-        default:
-            break
-        }
         status = message
     }
 
@@ -160,8 +156,8 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
                 pair: pair,
                 identity: try keychain.loadOrCreateIdentity(),
                 committer: ScarecrowMacCanonicalCommitter(recordingsDirectory: recordingsDirectory),
-                onStatus: { [weak self] message in
-                    Task { @MainActor in self?.receiveReceiverStatus(message) }
+                onStatus: { [weak self] event in
+                    Task { @MainActor in self?.receive(event) }
                 },
                 onCommitted: { [weak self] in
                     Task { @MainActor in self?.onRecordingCommitted() }

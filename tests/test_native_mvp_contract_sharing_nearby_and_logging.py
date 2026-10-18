@@ -342,10 +342,27 @@ def test_mac_nearby_copy_describes_receiving_and_retained_phone_retry() -> None:
         "Nearby transfer failed. The recording is still on your iPhone. "
         "Retry Nearby from your iPhone."
     )
-    assert failure in receiver
-    assert "onStatus(Self.transferFailureStatus)" in receiver
-    assert "ScarecrowNearbyReceiver.transferFailureStatus" in model
+    events = (
+        ROOT / "native" / "ScarecrowMac" / "ScarecrowNearbyReceiverEvent.swift"
+    ).read_text()
+    assert failure in events
+    assert "case .failed: return Self.transferFailureStatus" in events
+    assert "onStatus(.failed(error: error.localizedDescription))" in receiver
+    # Transfer activity follows typed events, never status-text matching.
+    assert "event.transferActivity" in model
+    assert 'case "Receiving direct recording"' not in model
     assert "Receives recordings from your paired iPhone over Nearby." in mac
     assert "Direct transfer goes to your paired iPhone first" not in mac
     assert "iCloud takes over" not in mac
-    assert "iCloud retry remains available" not in receiver + model
+    ios = IOS_APP.read_text()
+    assert "iCloud takes over" not in ios
+    assert (
+        "Sent via iCloud"
+        not in ios
+        + (
+            ROOT / "native" / "ScarecrowiOS" / "ScarecrowRecordingCatalogItem.swift"
+        ).read_text()
+    )
+    project = PROJECT.read_text()
+    assert "upload to your private iCloud database" not in project
+    assert "iCloud retry remains available" not in receiver + model + events

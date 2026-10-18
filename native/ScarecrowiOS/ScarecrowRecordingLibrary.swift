@@ -40,6 +40,7 @@ public enum ScarecrowRecordingTransferBadge: String, Equatable, Sendable {
     case waitingForMac = "Waiting for Mac"
     case onMac = "On Mac"
     case needsRetry = "Needs retry"
+    case cannotSend = "Can't send"
 }
 
 public enum ScarecrowRecordingAction: String, CaseIterable, Equatable, Sendable {
@@ -184,18 +185,21 @@ public enum ScarecrowRecordingResolver {
         case .sending: transferBadge = .sending
         case .awaitingReceipt: transferBadge = .waitingForMac
         case .sent: transferBadge = record.hasVerifiedMacAsset ? .onMac : .waitingForMac
-        case .needsRetry: transferBadge = .needsRetry
+        case .needsRetry: transferBadge = record.isQuarantined && !record.hasVerifiedMacAsset
+            ? .cannotSend : .needsRetry
         }
 
-        let isUsableLocalAsset = record.audioFileName == "audio.wav" &&
-            record.hasVerifiedIPhoneAsset && !record.isIncomplete && !record.isQuarantined
-        let isDeliveryEligible = isUsableLocalAsset &&
+        // A quarantined row cannot be delivered, but its verified local audio
+        // can still be shared and its metadata edited.
+        let isShareableLocalAsset = record.audioFileName == "audio.wav" &&
+            record.hasVerifiedIPhoneAsset && !record.isIncomplete
+        let isDeliveryEligible = isShareableLocalAsset && !record.isQuarantined &&
             !record.isEventSidecarUnavailable && !record.hasVerifiedMacAsset
         var actions: Set<ScarecrowRecordingAction> = []
-        if !record.isIncomplete && !record.isQuarantined {
+        if !record.isIncomplete {
             actions.formUnion([.rename, .editDetails])
         }
-        if isUsableLocalAsset {
+        if isShareableLocalAsset {
             actions.insert(.shareAudio)
         }
         if isDeliveryEligible {
@@ -229,6 +233,7 @@ public actor ScarecrowRecordingLibrary {
         try FileManager.default.createDirectory(at: assetsDirectory, withIntermediateDirectories: true)
         try loadJournal()
         if let outboxDirectory { try migrateOutboxJournal(at: outboxDirectory) }
+        releaseLegacyPhoneSideQuarantines()
         try verifyPersistedAssets()
         try saveJournal()
     }
@@ -318,9 +323,6 @@ public actor ScarecrowRecordingLibrary {
         guard var record = records[sessionID] else {
             throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
         }
-        guard !record.isQuarantined else {
-            throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
-        }
         record.displayTitle = Self.cleaned(title)
         record.updatedAt = Date()
         records[sessionID] = record
@@ -330,9 +332,6 @@ public actor ScarecrowRecordingLibrary {
     public func editDetails(sessionID: String, details: String?) throws {
         guard var record = records[sessionID] else {
             throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
-        }
-        guard !record.isQuarantined else {
-            throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
         }
         record.details = Self.cleaned(details)
         record.updatedAt = Date()
@@ -381,7 +380,18 @@ public actor ScarecrowRecordingLibrary {
         try saveJournal()
     }
 
+    /// The delivery and enrollment asset. Quarantined rows are refused.
     public func validatedAssetURL(for sessionID: String) throws -> URL {
+        try verifiedAudioURL(for: sessionID, allowsQuarantined: false)
+    }
+
+    /// The share-sheet asset. A quarantined row's audio is still byte-checked
+    /// against the journal; only the delivery block is ignored.
+    public func shareableAssetURL(for sessionID: String) throws -> URL {
+        try verifiedAudioURL(for: sessionID, allowsQuarantined: true)
+    }
+
+    private func verifiedAudioURL(for sessionID: String, allowsQuarantined: Bool) throws -> URL {
         guard var record = records[sessionID] else {
             throw ScarecrowRecordingLibraryError.recordingNotFound(sessionID)
         }
@@ -392,7 +402,7 @@ public actor ScarecrowRecordingLibrary {
             try saveJournal()
             throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
         }
-        guard !record.isIncomplete, !record.isQuarantined else {
+        guard !record.isIncomplete, allowsQuarantined || !record.isQuarantined else {
             throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
         }
         let url = assetsDirectory.appendingPathComponent(sessionID, isDirectory: true)
@@ -465,6 +475,24 @@ public actor ScarecrowRecordingLibrary {
             changed = true
         }
         if changed { try saveJournal() }
+    }
+
+    /// Earlier builds quarantined a row when a phone-side integrity or receipt
+    /// check failed, although the Mac never rejected it. Those rows are
+    /// recognizable only by the persisted error text, which comes from the same
+    /// error descriptions. Asset and sidecar checks still run after this.
+    private func releaseLegacyPhoneSideQuarantines() {
+        let integrity = ScarecrowNearbyError.integrityMismatch.localizedDescription
+        let receipt = ScarecrowNearbyError.receiptInvalid("").localizedDescription
+        for (sessionID, record) in records where record.isQuarantined &&
+            !record.hasVerifiedMacAsset && record.transferState == .needsRetry {
+            guard let error = record.lastTransferError,
+                  error == integrity || error.hasPrefix(receipt) else { continue }
+            var released = record
+            released.isQuarantined = false
+            released.updatedAt = Date()
+            records[sessionID] = released
+        }
     }
 
     private func loadJournal() throws {

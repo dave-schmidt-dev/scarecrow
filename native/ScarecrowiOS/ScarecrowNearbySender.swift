@@ -511,7 +511,7 @@ public final class ScarecrowNearbySender: ScarecrowNearbySending, @unchecked Sen
             switch failure.disposition {
             case .contentInvalid:
                 throw ScarecrowNearbyError.terminalContentInvalid(failure.message)
-            case .retryableIO:
+            case .retryableIO, .localFault:
                 throw ScarecrowNearbyError.timeout("paired Mac retryable failure: \(failure.message)")
             }
         }

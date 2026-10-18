@@ -4,6 +4,9 @@ import ScarecrowShared
 @MainActor
 public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
     var canReleaseCaptureStaging: Bool { get }
+    /// True when a paired Mac exists, so an unprompted drain of pending
+    /// recordings can reach it. Unpaired installs never auto-attempt.
+    var canAttemptAutomaticDelivery: Bool { get }
     @MainActor
     func prepare() async throws
 
@@ -63,6 +66,10 @@ public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
     @MainActor
     func recordingAssetURL(sessionID: String) async throws -> URL
 
+    /// The verified audio for the share sheet, including quarantined rows.
+    @MainActor
+    func shareableRecordingAssetURL(sessionID: String) async throws -> URL
+
     @MainActor
     func retryPersistedUpload(
         sessionID: String,
@@ -72,6 +79,7 @@ public protocol ScarecrowiOSUploadProviding: AnyObject, Sendable {
 
 public extension ScarecrowiOSUploadProviding {
     var canReleaseCaptureStaging: Bool { false }
+    var canAttemptAutomaticDelivery: Bool { false }
     @MainActor
     func prepare() async throws {}
 
@@ -135,6 +143,11 @@ public extension ScarecrowiOSUploadProviding {
     @MainActor
     func recordingAssetURL(sessionID: String) async throws -> URL {
         throw ScarecrowRecordingLibraryError.assetUnavailable(sessionID)
+    }
+
+    @MainActor
+    func shareableRecordingAssetURL(sessionID: String) async throws -> URL {
+        try await recordingAssetURL(sessionID: sessionID)
     }
 
     @MainActor

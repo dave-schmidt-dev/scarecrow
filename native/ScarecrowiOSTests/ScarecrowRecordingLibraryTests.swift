@@ -87,16 +87,19 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
         XCTAssertFalse(resolved.enabledActions.contains(.retryToMac))
     }
 
-    func testResolverDisablesAssetActionsForIncompleteAndQuarantinedRows() {
-        for unsafe in [
-            record(iPhone: true, mac: false, transfer: .waiting, incomplete: true),
-            record(iPhone: true, mac: false, transfer: .needsRetry, quarantined: true),
-        ] {
-            let actions = ScarecrowRecordingResolver.resolve(unsafe).enabledActions
-            XCTAssertFalse(actions.contains(.shareAudio))
-            XCTAssertFalse(actions.contains(.sendToMac))
-            XCTAssertFalse(actions.contains(.retryToMac))
-        }
+    func testResolverDisablesAssetActionsForIncompleteRowsAndDeliveryForQuarantinedRows() {
+        let incomplete = ScarecrowRecordingResolver.resolve(
+            record(iPhone: true, mac: false, transfer: .waiting, incomplete: true)).enabledActions
+        XCTAssertFalse(incomplete.contains(.shareAudio))
+        XCTAssertFalse(incomplete.contains(.sendToMac))
+        XCTAssertFalse(incomplete.contains(.retryToMac))
+
+        let quarantined = ScarecrowRecordingResolver.resolve(
+            record(iPhone: true, mac: false, transfer: .needsRetry, quarantined: true)).enabledActions
+        XCTAssertTrue(quarantined.contains(.shareAudio), "verified local audio stays shareable")
+        XCTAssertTrue(quarantined.contains(.rename))
+        XCTAssertFalse(quarantined.contains(.sendToMac))
+        XCTAssertFalse(quarantined.contains(.retryToMac))
     }
 
     func testCommitMetadataAndRelaunchPreserveImmutableIdentity() async throws {
@@ -467,19 +470,13 @@ final class ScarecrowRecordingLibraryTests: XCTestCase {
         XCTAssertTrue(quarantined.isQuarantined)
         XCTAssertFalse(quarantined.isEventSidecarUnavailable)
         let actions = ScarecrowRecordingResolver.resolve(quarantined).enabledActions
-        XCTAssertFalse(actions.contains(.rename))
+        XCTAssertTrue(actions.contains(.rename), "metadata edits stay available on quarantined rows")
         XCTAssertFalse(actions.contains(.sendToMac))
-        await XCTAssertThrowsErrorAsync { try await quarantinedLibrary.editDetails(sessionID: quarantinedID, details: "blocked") }
+        XCTAssertFalse(actions.contains(.retryToMac))
+        try await quarantinedLibrary.editDetails(sessionID: quarantinedID, details: "kept")
+        let editedValue = await quarantinedLibrary.record(for: quarantinedID)
+        let edited = try XCTUnwrap(editedValue)
+        XCTAssertEqual(edited.details, "kept")
+        XCTAssertTrue(edited.isQuarantined)
     }
-}
-
-private func XCTAssertThrowsErrorAsync(
-    _ expression: @escaping () async throws -> Void,
-    file: StaticString = #filePath,
-    line: UInt = #line
-) async {
-    do {
-        try await expression()
-        XCTFail("Expected error", file: file, line: line)
-    } catch {}
 }
