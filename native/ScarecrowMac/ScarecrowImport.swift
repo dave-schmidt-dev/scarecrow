@@ -196,7 +196,7 @@ public struct ScarecrowMacCanonicalCommitResult: Sendable {
     public let receiptURL: URL?
 }
 
-/// Transport-neutral durable commit. It performs no CloudKit operation and
+/// Transport-neutral durable commit. It performs no network operation and
 /// returns the stored exact receipt for duplicate package delivery.
 public actor ScarecrowMacCanonicalCommitter {
     private let recordingsDirectory: URL

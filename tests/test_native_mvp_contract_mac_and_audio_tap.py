@@ -21,7 +21,7 @@ MAC_SHARE_EXPORTER = ROOT / "native" / "ScarecrowMac" / "ScarecrowShareExporter.
 SHARED_AUDIO_DIAGNOSTICS = SHARED_DIR / "ScarecrowAudioDiagnostics.swift"
 
 
-CONTRACT_DOC = ROOT / "docs" / "native" / "mvp-cloudkit-contract.md"
+RETIRED_CONTRACT_DOC = ROOT / "docs" / "native" / "mvp-cloudkit-contract.md"
 INVARIANTS_DOC = ROOT / "INVARIANTS.md"
 README_DOC = ROOT / "README.md"
 
@@ -398,49 +398,19 @@ def test_mac_capture_ring_is_pause_primary_with_no_standalone_stop() -> None:
     assert "model.stop()" not in ring
 
 
-def test_inv10_invariants_and_documentation() -> None:
+def test_inv10_retirement_and_nearby_documentation() -> None:
     invariants = INVARIANTS_DOC.read_text()
-    contract_doc = CONTRACT_DOC.read_text()
     readme = README_DOC.read_text()
 
-    # INV-10 in INVARIANTS.md
+    # INV-10 is retired: the CloudKit transport is gone and nearby delivery is
+    # the only transport, so the old contract document no longer exists.
     assert "### INV-10" in invariants
-    assert "durably closed before publishing a manifest" in invariants
-    assert "deterministic order" in invariants
-    assert "surfaces every bounded wait" in invariants
-    assert "legacy package compatibility" in invariants
-    assert "tests/test_native_mvp_contract_cloudkit_gate.py" in invariants
-
-    # The retirement boundary is truthful: an existing retention gap, no
-    # replacement cloud consumer, and the exact receipt still required to purge.
-    # Line wrapping is normalized before matching the longer phrases.
-    flat_invariants = " ".join(invariants.split())
-    flat_contract = " ".join(contract_doc.split())
-    assert "no-consumer retention gap" in flat_invariants
-    assert "no replacement consumer is promised" in flat_invariants
-    assert "exact receipt is still required before purge" in flat_invariants
-
-    # mvp-cloudkit-contract.md documentation
-    assert "ScarecrowZone" in contract_doc
-    assert "SessionManifest" in contract_doc
-    assert "SessionChunk" in contract_doc
-    assert "SessionEvents" in contract_doc
-    assert "SessionAck" in contract_doc
-    assert "phone_import.json" in contract_doc
-    assert "canonical JSON Lines" in contract_doc or "JSONL" in contract_doc
-    assert "INV-10" in contract_doc
-
-    # The retention gap is stated once up top; later sections reference that
-    # boundary and do not promise a replacement consumer.
-    assert "no-consumer retention gap" in flat_contract
-    assert "No replacement cloud receiver is implied or promised" in flat_contract
     assert (
-        "exact `phone_import.json` receipt required before any purge" in flat_contract
+        "Retired 2026-10-18: CloudKit transport removed; "
+        "nearby delivery is the only transport." in invariants
     )
-    assert "no Mac process polls the zone" in flat_contract
-    assert "advances a cursor, or writes an acknowledgement" in flat_contract
-    assert "does not mean the phone actively polls a cursor" in flat_contract
-    assert "ScarecrowMacCanonicalCommitter.commitStaged" in contract_doc
+    assert "tests/test_native_mvp_contract_cloudkit_gate.py" not in invariants
+    assert not RETIRED_CONTRACT_DOC.exists()
 
     # The surviving production nearby path stays wired end to end:
     # app -> content view -> nearby view model -> receiver -> commitStaged.
@@ -461,9 +431,10 @@ def test_inv10_invariants_and_documentation() -> None:
     assert "committed.disposition != .quarantined" in receiver
     assert "receipt.canonicalData()" in receiver
 
-    # README.md documentation
-    assert "ScarecrowZone" in readme
+    # README.md documentation: nearby is the only recording transport.
     assert "phone_import.json" in readme
+    assert "CloudKit" not in readme
+    assert "ScarecrowZone" not in readme
 
     # Legacy package compatibility fixture check (v1 manifest with no events asset)
     legacy_manifest_identity = {

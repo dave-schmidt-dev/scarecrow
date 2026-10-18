@@ -1,5 +1,4 @@
 import AVFoundation
-import CloudKit
 import Combine
 import CryptoKit
 import Foundation
@@ -1376,7 +1375,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
 
 @MainActor
 public final class LiveScarecrowiOSAccountProvider: ScarecrowiOSAccountProviding {
-    public init(container: CKContainer = CKContainer(identifier: "iCloud.com.zerodelta.scarecrow.ios")) {}
+    public init() {}
 
     public func accountState() async -> ScarecrowiOSAccountState {
         // Live capture and nearby delivery have no iCloud account prerequisite.
@@ -2540,7 +2539,7 @@ private struct ScarecrowiOSTestHostMicrophone: ScarecrowiOSMicrophoneProviding {
 @MainActor
 private struct ScarecrowiOSTestHostRecorderFactory: ScarecrowiOSAudioRecorderProviding {
     func makeRecorder(at url: URL) throws -> any ScarecrowiOSAudioRecording {
-        throw ScarecrowCloudError.accountUnavailable
+        throw ScarecrowCloudError.transport("Test host has no audio recorder")
     }
 }
 
@@ -2555,6 +2554,6 @@ private final class ScarecrowiOSTestHostUploader: @unchecked Sendable, Scarecrow
         audioSHA256: String,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
     ) async throws -> ScarecrowUploadResult {
-        throw ScarecrowCloudError.accountUnavailable
+        throw ScarecrowCloudError.transport("Test host cannot upload recordings")
     }
 }

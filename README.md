@@ -565,20 +565,17 @@ document epoch, the live session directory and a journal-allocated `op_id`.
 ### Native Swift MVP foundation
 
 The unsigned native foundation lives under `native/ScarecrowMVP.xcodeproj`.
-It freezes the Development CloudKit custom-zone (`ScarecrowZone`) transport,
-`SessionManifest`/`SessionChunk`/`SessionEvents`/`SessionAck` records,
-canonical manifest asset, versioned canonical JSONL events asset (notes,
-context, tasks, speaker hints, lifecycle events), deterministic `phone_import.json`
-receipts, durable cursor persistence, and protocol-backed sync and upload seams.
-The contract requires no manual session ID, latest-only pointer, or query index,
-and accepts multiple pending packages while preserving legacy-package compatibility.
+It freezes the canonical manifest asset, versioned canonical JSONL events asset
+(notes, context, tasks, speaker hints, lifecycle events), deterministic
+`phone_import.json` receipts, and the signed nearby transfer protocol.
+The contract requires no manual session ID or latest-only pointer and accepts
+multiple pending packages while preserving legacy-package compatibility.
 Phone-originated event bytes are retained verbatim as `iphone_events.jsonl`.
 Mac consumers receive a deterministic, one-way `transcript.jsonl` compatibility
 projection; that view never becomes receipt or replay identity. A terminal Mac
-content rejection retains phone bytes and never falls through to CloudKit retry.
-With the legacy Mac CloudKit consumer retired, phone fallback uploads have no active
-production Mac cloud consumer (the no-consumer retention gap); exact receipts remain
-required before purge, and retirement does not qualify fallback or authorize deleting uploads.
+content rejection retains phone bytes and never falls through to another
+transport. Exact receipts remain required before purge, and a rejection never
+authorizes deleting uploads.
 The project predeclares synchronized Shared, iOS, Mac, and matching test folders
 so app lanes do not edit the project file. The shared contract performs no Apple-side
 writes without entitlements.
@@ -586,14 +583,14 @@ The Mac app code is split by role under `native/ScarecrowMac/` (`App/`, `Models/
 `Services/`, `ViewModels/`, `Views/`). Contract tests scan it through `mac_source()` in
 `tests/mac_source.py`, which joins those files in their original order. The microphone
 permission protocol/state/provider live in `Services/ScarecrowMicrophonePermission.swift`,
-and the session-ID validator lives in `Models/ScarecrowMacCoreTypes.swift`. Legacy Mac CloudKit
-coordinator, STT daemon, and associated test fixtures are retired.
+and the session-ID validator lives in `Models/ScarecrowMacCoreTypes.swift`. The legacy
+STT daemon and associated test fixtures are retired.
 
 Use the bounded native gate for the shared foundation:
 
 ```bash
 python3 scripts/native_mvp_gate.py shared
-python3 tests/test_native_mvp_contract_cloudkit_gate.py
+python3 tests/test_native_publication_gate_contract.py
 ```
 
 #### Native Mac checks and milestone UI gate
@@ -633,10 +630,8 @@ cleanup evidence, `root.xcresult`, `scratch-evidence`, `preferences-ledger.json`
 
 ### iPhone → Mac saved recordings
 
-Live phone delivery and the outbox default to `.nearbyOnly`: durable local capture,
+Live phone delivery and the outbox are nearby-only: durable local capture,
 nearby retry and exact receipt acknowledgement do not require cloud publication.
-Callers must explicitly select `.legacyCloudFallback` for the retained older
-transport; legacy uploads still have no active production Mac CloudKit consumer.
 Incomplete speech stays local, and failed enrollment keeps pending bytes and a
 visible retry notice. Completed Mac imports reconcile safe stale import markers
 before Recordings refresh without admitting processing. Pending recordings send
@@ -649,7 +644,7 @@ The [saved-recording contract](docs/ios-mac-saved-recording-contract.md) defines
 UUID/manifest/source/receipt identities, immutable originals, revisioned document
 edit/export anchors, the initial-projection trust limit and later owner-attended
 fictional-clip qualification. Native/synthetic checks, installation, physical
-nearby transfer, CloudKit and owner acceptance require separate evidence.
+nearby transfer and owner acceptance require separate evidence.
 
 ### iOS foreground capture and transcription
 
@@ -661,7 +656,7 @@ The current native pass is local and unsigned for acceptance purposes. Automated
 evidence is 48 shared tests, 67 iOS tests, 54 Mac tests, and 90/90 Python test
 files through the repository runner. A Development-signed physical iPhone run
 also confirmed foreground capture and live transcription; it did not validate
-transfer, import, or CloudKit receipts.
+transfer or import receipts.
 
 The native clients now use the reviewed adaptive shell. Both clients expose
 Capture, Recordings, and Settings, with microphone/access and nearby pairing
@@ -812,8 +807,8 @@ sheets, cards, and controls. Recording metadata and voice-name editors retain
 unsaved input when a save fails, so the error can be corrected and retried. Recordings expose a
 durable catalog and retry state. Nearby transfer uses authenticated paired-peer
 Bonjour with peer-to-peer links, exact durable receipts before purge and relaunch
-cleanup. Live delivery is nearby-only; retained CloudKit fallback requires explicit
-legacy policy. The Mac bridge reports heartbeat liveness and a
+cleanup. Live delivery is nearby-only: there is no cloud fallback.
+The Mac bridge reports heartbeat liveness and a
 single degraded surface. Shared native UI tokens use scalable semantic roles
 and the approved charcoal scheme: backgrounds, surfaces and borders use
 charcoal neutrals with warm neutral text. The gold action accent is unchanged;
@@ -945,8 +940,8 @@ This is local functional evidence only; signed physical-device,
 installation, transfer, and publication acceptance remain separate gates.
 
 The signed physical-device acceptance remains open for both clients, including
-screen-by-screen visual/accessibility review, reconnect/degraded states, a direct
-package larger than 1 MiB, and out-of-range CloudKit fallback. Signing,
+screen-by-screen visual/accessibility review, reconnect/degraded states, and a
+direct package larger than 1 MiB. Signing,
 entitlements, Production, TestFlight, and physical-device acceptance remain
 separate owner gates. The approved field-hat mark now supplies the iPhone light,
 dark, and tinted icons, the complete Mac icon matrix, and the in-app brand mark.

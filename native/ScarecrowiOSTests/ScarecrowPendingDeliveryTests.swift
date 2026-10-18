@@ -10,7 +10,6 @@ import XCTest
 final class ScarecrowPendingDeliveryTests: XCTestCase {
     private let firstID = "00000000-0000-4000-8000-0000000000f1"
     private let secondID = "00000000-0000-4000-8000-0000000000f2"
-    private typealias Cloud = ScarecrowOutboxTests.MockOutboxCloudTransport
 
     /// Sends according to a script, then succeeds with an exact receipt.
     final class ScriptedSender: ScarecrowNearbySending, @unchecked Sendable {
@@ -146,9 +145,9 @@ final class ScarecrowPendingDeliveryTests: XCTestCase {
         -> (ScarecrowRecordingLibrary, ScarecrowOutbox, LiveScarecrowiOSUploader) {
         let library = ScarecrowRecordingLibrary(libraryDirectory: root.appendingPathComponent("Library"))
         let outbox = ScarecrowOutbox(
-            outboxDirectory: root.appendingPathComponent("Outbox"), transport: Cloud(),
+            outboxDirectory: root.appendingPathComponent("Outbox"),
             nearbySender: sender, recordingLibrary: library,
-            deliveryPolicy: .nearbyOnly, autoPublish: false)
+            autoPublish: false)
         let uploader = LiveScarecrowiOSUploader(
             recordingLibrary: library, outbox: outbox, hasPairedMac: { paired })
         return (library, outbox, uploader)

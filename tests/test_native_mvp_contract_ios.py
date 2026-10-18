@@ -24,14 +24,14 @@ IOS_RECORDING_LIBRARY_RECORD = (
     ROOT / "native" / "ScarecrowiOS" / "ScarecrowRecordingLibraryRecord.swift"
 )
 IOS_SHARE_EXPORTER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowShareExporter.swift"
-IOS_OUTBOX = ROOT / "native" / "ScarecrowiOS" / "ScarecrowOutbox.swift"
+IOS_NEARBY_DELIVERY = ROOT / "native" / "ScarecrowiOS" / "ScarecrowNearbyDelivery.swift"
 
 
 def test_ios_recording_library_is_durable_and_independent_from_staging() -> None:
     library = (
         IOS_RECORDING_LIBRARY.read_text() + IOS_RECORDING_LIBRARY_RECORD.read_text()
     )
-    outbox = IOS_OUTBOX.read_text()
+    outbox = IOS_NEARBY_DELIVERY.read_text()
     app = IOS_APP.read_text()
     exporter = IOS_SHARE_EXPORTER.read_text()
 
@@ -200,43 +200,28 @@ def test_ios_idle_capture_guide_contract() -> None:
     assert "boundary=connection_ready outcome=succeeded elapsed_ms=" in sender
     assert "boundary=authenticated_hello outcome=succeeded elapsed_ms=" in sender
 
-    outbox = IOS_OUTBOX.read_text()
-    fallback = outbox.index('message: "Direct transfer unavailable; using iCloud"')
-    cloud_fallback = outbox.index(
-        "return try await publishCloudKit("
-        "sessionID: sessionID, onProgress: fallbackProgress)",
-        fallback,
-    )
-    assert fallback < cloud_fallback
-    assert "ScarecrowLog.shared.warning(" in outbox
-    assert "ScarecrowLogCategory.outbox" in outbox
-    assert "import OSLog" not in outbox
-    assert "Logger(" not in outbox
-    assert "boundary=direct_fallback outcome=started elapsed_ms=" in outbox
+    delivery = IOS_NEARBY_DELIVERY.read_text()
+    assert "publishCloudKit" not in delivery
+    assert "using iCloud" not in delivery
+    assert "ScarecrowCloudTransport" not in delivery
+    assert "import OSLog" not in delivery
+    assert "Logger(" not in delivery
 
     # An unreachable Mac is expected and recovered, so its boundary records must
     # not be fault-level. Pin the severity of each boundary call rather than
     # banning error logging from these files outright.
-    for source, boundary in (
-        (sender, "boundary=connection_ready outcome=failed"),
-        (sender, "boundary=authenticated_hello outcome=failed"),
-        (outbox, "boundary=direct_fallback outcome=started"),
+    for boundary in (
+        "boundary=connection_ready outcome=failed",
+        "boundary=authenticated_hello outcome=failed",
     ):
-        call = source.rindex("ScarecrowLog.shared.", 0, source.index(boundary))
-        assert source.startswith("ScarecrowLog.shared.warning(", call)
+        call = sender.rindex("ScarecrowLog.shared.", 0, sender.index(boundary))
+        assert sender.startswith("ScarecrowLog.shared.warning(", call)
 
 
-def test_ios_outbox_fences_retained_direct_progress_and_counts_attempts_safely() -> (
-    None
-):
-    """The direct-to-CloudKit hand-off must reject stale direct callbacks."""
-    outbox = IOS_OUTBOX.read_text()
-    delivery = (
-        ROOT / "native" / "ScarecrowiOS" / "ScarecrowNearbyDelivery.swift"
-    ).read_text()
-    tests = (
-        ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowOutboxTests.swift"
-    ).read_text()
+def test_ios_outbox_fences_retained_direct_progress() -> None:
+    """A stale direct-progress callback must not leak into an idle operation."""
+    delivery = IOS_NEARBY_DELIVERY.read_text()
+    outbox = delivery[delivery.index("public actor ScarecrowOutbox") :]
 
     assert "private var acceptsDirectProgress = true" in delivery
     assert "func observeAndForwardIfActive(" in delivery
@@ -244,19 +229,6 @@ def test_ios_outbox_fences_retained_direct_progress_and_counts_attempts_safely()
     assert "guard acceptsDirectProgress else { return }" in delivery
     assert "acceptsDirectProgress = false" in delivery
     assert "directProgress.observeAndForwardIfActive(" in outbox
-    assert "let directFloor = directProgress.beginFallback()" in outbox
-
-    assert "private let attemptsLock = NSLock()" in tests
-    assert "private var attemptCount = 0" in tests
-    assert "attemptsLock.withLock { attemptCount }" in tests
-    assert "func testConcurrentDirectAttemptsAreCountedExactly() async throws" in tests
-    assert "waitForConcurrentAttempts: 2" in tests
-    assert "XCTAssertEqual(nearby.attempts, 2)" in tests
-    assert (
-        "func testRetainedDirectProgressAfterFallbackIsIgnored() async throws" in tests
-    )
-    assert "nearby.emitRetainedProgress()" in tests
-    assert "XCTAssertEqual(progress.values, fallbackProgress)" in tests
 
 
 def test_ios_local_display_name_draft_survives_mid_edit_and_commits_normalized() -> (

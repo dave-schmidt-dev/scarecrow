@@ -1,5 +1,3 @@
-import CloudKit
-import CryptoKit
 import Foundation
 @_spi(Testing) @testable import ScarecrowiOS
 @testable import ScarecrowShared
@@ -8,8 +6,7 @@ import XCTest
 @MainActor
 final class ScarecrowNearbyRetryTests: XCTestCase {
     private let sessionID = "00000000-0000-4000-8000-0000000000e3"
-    private typealias Cloud = ScarecrowOutboxTests.MockOutboxCloudTransport
-    private typealias Sender = ScarecrowOutboxTests.MockNearbySender
+    private typealias Sender = StubNearbySender
 
     private func root() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -28,11 +25,11 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
     }
 
     private func outbox(in root: URL, library: ScarecrowRecordingLibrary,
-                        cloud: Cloud, sender: (any ScarecrowNearbySending)?,
+                        sender: (any ScarecrowNearbySending)?,
                         autoPublish: Bool = false) -> ScarecrowOutbox {
-        ScarecrowOutbox(outboxDirectory: root.appendingPathComponent("Outbox"), transport: cloud,
+        ScarecrowOutbox(outboxDirectory: root.appendingPathComponent("Outbox"),
                         nearbySender: sender, recordingLibrary: library,
-                        deliveryPolicy: .nearbyOnly, autoPublish: autoPublish)
+                        autoPublish: autoPublish)
     }
 
     func testRealAdapterOfflineSaveCleanupRelaunchAndLibraryOnlyRetry() async throws {
@@ -41,10 +38,8 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         let audio = try source(in: root)
         let bytes = try Data(contentsOf: audio)
         let events = ScarecrowEventsAsset(events: [.lifecycle(event: "recording_stopped", timestamp: Date())])
-        let cloud = Cloud()
-        cloud.customError = .recordNotFound("no iCloud account")
         let firstLibrary = library(in: root)
-        let firstOutbox = outbox(in: root, library: firstLibrary, cloud: cloud, sender: nil)
+        let firstOutbox = outbox(in: root, library: firstLibrary, sender: nil)
         let uploader = LiveScarecrowiOSUploader(recordingLibrary: firstLibrary, outbox: firstOutbox)
         let enrollment = ScarecrowCaptureEnrollment(directory: root)
         let intent = ScarecrowCaptureEnrollmentIntent(sessionID: sessionID, createdAt: Date(),
@@ -63,13 +58,12 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
             _ = try await uploader.retryPersistedUpload(sessionID: sessionID, onProgress: { _ in })
             XCTFail("unpaired save must remain available for retry")
         } catch {}
-        XCTAssertEqual(cloud.cloudCallCount, 0)
 
         // Simulate transport journal loss. The durable phone library is sufficient.
         try FileManager.default.removeItem(at: root.appendingPathComponent("Outbox"))
         let restoredLibrary = library(in: root)
         let sender = Sender()
-        let restoredOutbox = outbox(in: root, library: restoredLibrary, cloud: cloud, sender: sender)
+        let restoredOutbox = outbox(in: root, library: restoredLibrary, sender: sender)
         let restored = LiveScarecrowiOSUploader(recordingLibrary: restoredLibrary, outbox: restoredOutbox)
         let result = try await restored.retryPersistedUpload(sessionID: sessionID, onProgress: { _ in })
         XCTAssertEqual(result?.sessionID, sessionID)
@@ -79,60 +73,25 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: retainedURL), bytes)
         _ = try await restored.retryPersistedUpload(sessionID: sessionID, onProgress: { _ in })
         XCTAssertEqual(sender.attempts, 1, "exact receipt makes duplicate retry idempotent")
-        XCTAssertEqual(cloud.cloudCallCount, 0)
     }
 
-    func testNearbyPolicyBlocksCloudOnStartupRetryFallbackReconnectAndFetch() async throws {
+    func testNearbyPolicyRetriesOnStartupReconnectAndRelaunchWithoutARetryLoop() async throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }
         let audio = try source(in: root)
         let library = library(in: root)
         try await library.start()
-        let cloud = Cloud()
         let sender = Sender(shouldFail: true)
-        let outbox = outbox(in: root, library: library, cloud: cloud, sender: sender, autoPublish: true)
+        let outbox = outbox(in: root, library: library, sender: sender, autoPublish: true)
         try await outbox.start()
         _ = try await outbox.journalPackage(sessionID: sessionID, createdAt: Date(), audioSourceURL: audio)
         do { _ = try await outbox.publish(sessionID: sessionID); XCTFail("receipt loss must fail") } catch {}
         await outbox.connectivityChanged(isConnected: true)
-        _ = try await outbox.fetchAndProcessZoneReceipts()
         _ = try await outbox.relaunch()
         XCTAssertEqual(sender.attempts, 3, "one attempt per explicit trigger, no retry loop")
-        XCTAssertEqual(cloud.cloudCallCount, 0)
         XCTAssertTrue(outbox.hasRetainedBytes(for: sessionID))
         let pending = await outbox.package(for: sessionID)
         XCTAssertEqual(pending?.failureDisposition, .retryableIO)
-    }
-
-    func testLegacyPublishedPackageRetriesNearbyWithoutRepublishingAfterReceiptLoss() async throws {
-        let root = try root()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let audio = try source(in: root)
-        let library = library(in: root)
-        try await library.start()
-        let cloud = Cloud()
-        let legacy = ScarecrowOutbox(outboxDirectory: root.appendingPathComponent("Outbox"),
-            transport: cloud, recordingLibrary: library, deliveryPolicy: .legacyCloudFallback, autoPublish: false)
-        try await legacy.start()
-        let original = try await legacy.journalPackage(sessionID: sessionID, createdAt: Date(), audioSourceURL: audio)
-        _ = try await legacy.publish(sessionID: sessionID)
-        let callsAfterPublication = cloud.cloudCallCount
-        let failing = outbox(in: root, library: library, cloud: cloud, sender: Sender(shouldFail: true))
-        try await failing.start()
-        do { _ = try await failing.deliver(sessionID: sessionID); XCTFail("lost receipt must fail") } catch {}
-        XCTAssertTrue(failing.hasRetainedBytes(for: sessionID))
-        let sender = Sender()
-        let retried = outbox(in: root, library: library, cloud: cloud, sender: sender)
-        try await retried.start()
-        let result = try await retried.deliver(sessionID: sessionID)
-        XCTAssertEqual(result.manifestDigest, original.manifestDigest)
-        XCTAssertEqual(cloud.cloudCallCount, callsAfterPublication)
-        XCTAssertFalse(retried.hasRetainedBytes(for: sessionID))
-        let savedRecord = await library.record(for: sessionID)
-        let record = try XCTUnwrap(savedRecord)
-        XCTAssertTrue(record.hasVerifiedMacAsset)
-        let asset = try await library.validatedAssetURL(for: sessionID)
-        XCTAssertEqual(try Data(contentsOf: asset), try Data(contentsOf: audio))
     }
 
     func testTerminalContentRejectionIsNotRetriedOrRebuiltFromLibrary() async throws {
@@ -140,9 +99,8 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let audio = try source(in: root)
         let library = library(in: root)
-        let cloud = Cloud()
         let sender = Sender(terminalContentInvalid: true)
-        let outbox = outbox(in: root, library: library, cloud: cloud, sender: sender)
+        let outbox = outbox(in: root, library: library, sender: sender)
         let uploader = LiveScarecrowiOSUploader(recordingLibrary: library, outbox: outbox)
         try await uploader.commitRecordingToLibrary(sessionID: sessionID, createdAt: Date(), audioURL: audio,
             displayTitle: nil, details: nil, isIncomplete: false, eventsAsset: .init(events: [.lifecycle(event: "recording_stopped", timestamp: Date(timeIntervalSince1970: 0))]))
@@ -150,7 +108,6 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
             do { _ = try await uploader.retryPersistedUpload(sessionID: sessionID, onProgress: { _ in }); XCTFail() } catch {}
         }
         XCTAssertEqual(sender.attempts, 1)
-        XCTAssertEqual(cloud.cloudCallCount, 0)
         let savedRecord = await library.record(for: sessionID)
         let record = try XCTUnwrap(savedRecord)
         XCTAssertTrue(record.isQuarantined)
@@ -162,9 +119,8 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let audio = try source(in: root)
         let library = library(in: root)
-        let cloud = Cloud()
         let sender = Sender()
-        let outbox = outbox(in: root, library: library, cloud: cloud, sender: sender)
+        let outbox = outbox(in: root, library: library, sender: sender)
         let uploader = LiveScarecrowiOSUploader(recordingLibrary: library, outbox: outbox)
         try await uploader.commitRecordingToLibrary(sessionID: sessionID, createdAt: Date(), audioURL: audio,
             displayTitle: nil, details: nil, isIncomplete: true, eventsAsset: .init(events: []))
@@ -172,8 +128,8 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         let package = await outbox.package(for: sessionID)
         XCTAssertNil(package)
         XCTAssertEqual(sender.attempts, 0)
-        XCTAssertEqual(cloud.cloudCallCount, 0)
     }
+
     func testInterruptedStagingCleanupReenrollsFromDurableBytesAndPreservesOtherPaths() async throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -182,8 +138,7 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         let bytes = try Data(contentsOf: audio)
         try bytes.write(to: other)
         let library = library(in: root)
-        let cloud = Cloud()
-        let outbox = outbox(in: root, library: library, cloud: cloud, sender: nil)
+        let outbox = outbox(in: root, library: library, sender: nil)
         let uploader = LiveScarecrowiOSUploader(recordingLibrary: library, outbox: outbox)
         let intent = ScarecrowCaptureEnrollmentIntent(sessionID: sessionID, createdAt: Date(),
             audioURL: audio, stage: .finalized, eventsAsset: .init(events: [.lifecycle(event: "recording_stopped", timestamp: Date(timeIntervalSince1970: 0))]), displayTitle: nil,
@@ -206,7 +161,6 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         XCTAssertEqual(after?.manifestDigest, before?.manifestDigest)
         let retained = try await library.validatedAssetURL(for: sessionID)
         XCTAssertEqual(try Data(contentsOf: retained), bytes)
-        XCTAssertEqual(cloud.cloudCallCount, 0)
     }
 
     private actor HoldingSender: ScarecrowNearbySending {
@@ -229,7 +183,7 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
                 startWaiter?.resume()
                 startWaiter = nil
             }
-            return try await ScarecrowOutboxTests.MockNearbySender().send(
+            return try await StubNearbySender().send(
                 record: record, packageDirectory: packageDirectory, onProgress: onProgress)
         }
     }
@@ -240,9 +194,8 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         let audio = try source(in: root)
         let library = library(in: root)
         try await library.start()
-        let cloud = Cloud()
         let sender = HoldingSender()
-        let outbox = outbox(in: root, library: library, cloud: cloud, sender: sender)
+        let outbox = outbox(in: root, library: library, sender: sender)
         try await outbox.start()
         _ = try await outbox.journalPackage(sessionID: sessionID, createdAt: Date(), audioSourceURL: audio)
         let first = Task { try await outbox.deliver(sessionID: sessionID) }
@@ -261,18 +214,16 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         }
         await sender.release()
         _ = try await first.value
-        XCTAssertEqual(cloud.cloudCallCount, 0)
     }
 
-    func testNearbyCancellationRetainsBytesWithoutCloudFallback() async throws {
+    func testNearbyCancellationRetainsBytes() async throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }
         let audio = try source(in: root)
         let library = library(in: root)
         try await library.start()
-        let cloud = Cloud()
         let sender = Sender(shouldCancel: true)
-        let outbox = outbox(in: root, library: library, cloud: cloud, sender: sender)
+        let outbox = outbox(in: root, library: library, sender: sender)
         try await outbox.start()
         _ = try await outbox.journalPackage(sessionID: sessionID, createdAt: Date(), audioSourceURL: audio)
         do {
@@ -280,7 +231,6 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
             XCTFail("cancellation must propagate")
         } catch is CancellationError {} catch { XCTFail("unexpected cancellation error: \(error)") }
         XCTAssertEqual(sender.attempts, 1)
-        XCTAssertEqual(cloud.cloudCallCount, 0)
         XCTAssertTrue(outbox.hasRetainedBytes(for: sessionID))
     }
 
@@ -406,4 +356,51 @@ final class ScarecrowNearbyRetryTests: XCTestCase {
         XCTAssertEqual(model.deliveryState, .idle)
     }
 
+    private final class StubNearbySender: ScarecrowNearbySending, @unchecked Sendable {
+        let shouldFail: Bool
+        let shouldCancel: Bool
+        let terminalContentInvalid: Bool
+        private let lock = NSLock()
+        private var count = 0
+
+        var attempts: Int { lock.withLock { count } }
+
+        init(shouldFail: Bool = false, shouldCancel: Bool = false, terminalContentInvalid: Bool = false) {
+            self.shouldFail = shouldFail
+            self.shouldCancel = shouldCancel
+            self.terminalContentInvalid = terminalContentInvalid
+        }
+
+        func send(
+            record: ScarecrowOutboxRecord,
+            packageDirectory: URL,
+            onProgress: @Sendable @escaping (ScarecrowProgress) -> Void
+        ) async throws -> ScarecrowNearbyReceiptEnvelope {
+            lock.withLock { count += 1 }
+            if shouldCancel { throw CancellationError() }
+            if terminalContentInvalid {
+                throw ScarecrowNearbyError.terminalContentInvalid("fixture content invalid")
+            }
+            if shouldFail {
+                onProgress(.init(
+                    phase: .savingChunk,
+                    message: "Sending recording directly",
+                    fraction: 0.6))
+                throw ScarecrowNearbyError.timeout("receipt receive")
+            }
+            let receipt = PhoneImportReceipt(
+                sessionID: record.sessionID,
+                manifestDigest: try XCTUnwrap(record.manifestDigest),
+                audioSHA256: record.audioSHA256,
+                eventsSHA256: record.eventsSHA256,
+                audioByteCount: record.audioByteCount,
+                eventsByteCount: record.eventsByteCount,
+                importedAt: Date(),
+                eventCounts: [:])
+            return .init(
+                sessionID: record.sessionID,
+                receiptDigest: try receipt.receiptDigest(),
+                receipt: try receipt.canonicalData())
+        }
+    }
 }

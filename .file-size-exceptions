@@ -6,7 +6,6 @@
 native/ScarecrowMacTests/ScarecrowBridgeClientTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
 native/ScarecrowMacTests/ScarecrowMacTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
 native/ScarecrowShared/ScarecrowNearbyProtocol.swift legacy 2026-09-25: over 800 lines when the rule was adopted
-native/ScarecrowShared/ScarecrowShared.swift legacy 2026-09-25: over 800 lines when the rule was adopted
 native/ScarecrowSharedTests/ScarecrowSharedTests.swift legacy 2026-09-25: over 800 lines when the rule was adopted
 native/ScarecrowiOS/ScarecrowOutbox.swift legacy 2026-09-25: over 800 lines when the rule was adopted
 native/ScarecrowiOS/ScarecrowSpeechEngine.swift legacy 2026-09-25: over 800 lines when the rule was adopted

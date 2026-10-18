@@ -17,12 +17,10 @@ are separate boundaries.
   `.native-import-index.json` maps that identity to one committed directory.
   Exact receipt replay returns the same recording. Receipt-bound audio/events
   changes are rejected; a missing index requires verified replay, not guessed repair.
-- Live composition and the outbox initializer default to `.nearbyOnly`, including
-  startup/retry. They do not upload, fetch or fall back through CloudKit. Explicit
-  `.legacyCloudFallback` preserves the older transport behavior for callers that
-  select it. Retained cloud relay code is inactive in this slice; the retired Mac
-  CloudKit consumer means legacy uploads have no active production consumer.
-  Retain them until exact receipts permit purge; do not infer delivery from upload.
+- Live composition and the outbox are nearby-only, including startup/retry.
+  They do not upload, fetch or fall back through any other transport. Retain
+  bytes until exact receipts permit purge; do not infer delivery from an
+  attempted upload.
 - Library assets and directories are flushed before durable enrollment/intent
   retirement. Missing outbox entries can be reconstructed from verified library
   assets. Lost receipts permit nearby replay without duplicate recordings; only
@@ -88,8 +86,8 @@ retryable bytes rather than claiming a complete transferable recording.
 Before a later walkthrough/new-platform release, perform a whole-app CLEAR
 assessment and obtain owner disposition for exceptions. Phase gates use native
 unit/offscreen render checks and add no screen-seizing HID/XCUITest suite.
-Physical nearby, Apple identity/provisioning, Development/Production CloudKit,
-publication/TestFlight, install and owner acceptance remain separately authorized.
+Physical nearby, Apple identity/provisioning, publication/TestFlight, install
+and owner acceptance remain separately authorized.
 
 ## Follow-on and rollback
 

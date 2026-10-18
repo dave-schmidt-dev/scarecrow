@@ -102,11 +102,10 @@ final class ScarecrowSavedRecordingIntegrationTests: XCTestCase {
             eventCounts: fixture.expected.event_counts)
         let receiptData = try receipt.canonicalData()
         let sender = ReceiptLossSender(receipt: receiptData, receiptDigest: try receipt.receiptDigest())
-        let cloud = ScarecrowOutboxTests.MockOutboxCloudTransport()
         let outboxDirectory = root.appendingPathComponent("Outbox")
         let library = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
-        let outbox = ScarecrowOutbox(outboxDirectory: outboxDirectory, transport: cloud,
-            nearbySender: sender, recordingLibrary: library, deliveryPolicy: .nearbyOnly, autoPublish: false)
+        let outbox = ScarecrowOutbox(outboxDirectory: outboxDirectory,
+            nearbySender: sender, recordingLibrary: library, autoPublish: false)
         let uploader = LiveScarecrowiOSUploader(recordingLibrary: library, outbox: outbox)
         try await uploader.prepare()
         let validatedAudio = try await library.validatedAssetURL(for: runtimeSessionID)
@@ -135,8 +134,8 @@ final class ScarecrowSavedRecordingIntegrationTests: XCTestCase {
         // A process restart retries the same package and validates the exact
         // Swift receipt before purging transport files, never library originals.
         let restoredLibrary = ScarecrowRecordingLibrary(libraryDirectory: libraryDirectory)
-        let restoredOutbox = ScarecrowOutbox(outboxDirectory: outboxDirectory, transport: cloud,
-            nearbySender: sender, recordingLibrary: restoredLibrary, deliveryPolicy: .nearbyOnly, autoPublish: false)
+        let restoredOutbox = ScarecrowOutbox(outboxDirectory: outboxDirectory,
+            nearbySender: sender, recordingLibrary: restoredLibrary, autoPublish: false)
         let restored = LiveScarecrowiOSUploader(recordingLibrary: restoredLibrary, outbox: restoredOutbox)
         let result = try await restored.retryPersistedUpload(sessionID: runtimeSessionID, onProgress: { _ in })
         XCTAssertEqual(result?.manifestDigest, made.manifestDigest)
@@ -160,6 +159,5 @@ final class ScarecrowSavedRecordingIntegrationTests: XCTestCase {
         _ = try await restored.retryPersistedUpload(sessionID: runtimeSessionID, onProgress: { _ in })
         let afterDuplicate = await sender.attempts()
         XCTAssertEqual(afterDuplicate.count, 2, "Exact acknowledgement makes later retry idempotent")
-        XCTAssertEqual(cloud.cloudCallCount, 0)
     }
 }
