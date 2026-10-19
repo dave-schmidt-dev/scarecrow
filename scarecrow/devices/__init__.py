@@ -7,7 +7,6 @@ from .identity import DeviceTopology as DeviceTopology
 from .identity import _output_only_device_names as _output_only_device_names
 from .identity import find_input_index_by_name as find_input_index_by_name
 from .identity import input_device_uid as input_device_uid
-from .identity import is_bluetooth_input as is_bluetooth_input
 from .identity import log as log
 from .identity import snapshot_device_topology as snapshot_device_topology
 from .switching import DeviceRefreshResult as DeviceRefreshResult
@@ -26,7 +25,6 @@ __all__ = [
     "device_name",
     "find_input_index_by_name",
     "input_device_uid",
-    "is_bluetooth_input",
     "log",
     "refresh_devices",
     "snapshot_device_topology",

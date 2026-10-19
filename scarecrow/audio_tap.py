@@ -56,11 +56,10 @@ def _find_sounddevice_index(aggregate_id: int, name: str) -> int | None:
     """
     import sounddevice as sd
 
+    from scarecrow.devices.identity import find_input_index_by_name
+
     def _scan() -> int | None:
-        for i, dev in enumerate(sd.query_devices()):
-            if dev.get("max_input_channels", 0) > 0 and dev.get("name", "") == name:
-                return i
-        return None
+        return find_input_index_by_name(sd, name)
 
     idx = _scan()
     if idx is not None:
@@ -131,16 +130,13 @@ def _find_device_by_uid(uid: str) -> int | None:
     ``AudioHardwareCreateAggregateDevice`` fail opaquely with the UID buried
     in a sub-dictionary.
     """
-    from scarecrow._coreaudio import (
-        PROP_DEVICE_UID,
-        get_string_property,
-        list_device_ids,
-    )
+    from scarecrow._coreaudio import PROP_DEVICE_UID, devices_with_string_property
 
-    for device_id in list_device_ids():
-        if get_string_property(device_id, PROP_DEVICE_UID) == uid:
-            return device_id
-    return None
+    try:
+        return next(devices_with_string_property(PROP_DEVICE_UID, uid), None)
+    except OSError:
+        log.warning("CoreAudio device enumeration failed", exc_info=True)
+        return None
 
 
 def _create_mic_tap_aggregate(

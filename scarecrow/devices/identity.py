@@ -1,4 +1,4 @@
-"""Bluetooth-input detection, device-index lookup, and the device-topology snapshot."""
+"""Bluetooth name keywords, device-index lookup, and the device-topology snapshot."""
 
 from __future__ import annotations
 
@@ -22,56 +22,6 @@ _BT_KEYWORDS = (
     "nothing ear",
     "galaxy bud",
 )
-
-
-def is_bluetooth_input() -> tuple[bool, str]:
-    """Return (is_bt, device_name) for the current default input device.
-
-    app.py origin: ``_is_bluetooth_input`` (64-108), verbatim (already a
-    module-level function pre-extraction, just relocated).
-
-    Uses system_profiler SPBluetoothDataType for reliable transport-type
-    detection; falls back to keyword matching if that fails.
-    """
-    import json as _json
-    import subprocess
-
-    import sounddevice as sd
-
-    try:
-        dev_info = sd.query_devices(sd.default.device[0])
-        dev_name: str = (
-            dev_info.get("name", "") if isinstance(dev_info, dict) else str(dev_info)
-        )
-    except Exception:
-        return False, ""
-
-    # Primary: CoreAudio transport type via system_profiler
-    try:
-        result = subprocess.run(
-            ["system_profiler", "SPBluetoothDataType", "-json"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-        data = _json.loads(result.stdout)
-        bt_section = data.get("SPBluetoothDataType", [{}])[0]
-        # Devices appear under various keys; check all device_title entries
-        bt_devices = bt_section.get("device_title", [])
-        bt_names = [next(iter(d.keys())) for d in bt_devices if isinstance(d, dict)]
-        for bt_name in bt_names:
-            if dev_name.startswith(bt_name) or bt_name.startswith(dev_name):
-                return True, dev_name
-        # system_profiler succeeded but device not found in BT list
-        return False, dev_name
-    except Exception:
-        pass
-
-    # Fallback: keyword match on device name
-    low = dev_name.lower()
-    if any(kw in low for kw in _BT_KEYWORDS):
-        return True, dev_name
-    return False, dev_name
 
 
 def find_input_index_by_name(sd, name: str) -> int | None:
@@ -123,12 +73,9 @@ def input_device_uid(name: str | None) -> str | None:
             if not isinstance(default, dict):
                 raise TypeError("default input query did not return a mapping")
             name = default.get("name")
-        for device_id in _coreaudio.list_device_ids():
-            if (
-                _coreaudio.get_string_property(device_id, _coreaudio.PROP_DEVICE_NAME)
-                != name
-            ):
-                continue
+        for device_id in _coreaudio.devices_with_string_property(
+            _coreaudio.PROP_DEVICE_NAME, name
+        ):
             if not _coreaudio.has_input_streams(device_id):
                 continue
             uid = _coreaudio.get_string_property(device_id, _coreaudio.PROP_DEVICE_UID)
@@ -242,22 +189,6 @@ def snapshot_device_topology() -> DeviceTopology | None:
             uid = None
         uids.add(uid if uid else f"id:{device_id}")
     return DeviceTopology(count=len(filtered_ids), uids=frozenset(uids))
-
-
-@dataclass(frozen=True, slots=True)
-class DeviceBaseline:
-    """One CoreAudio topology baseline: external count + self-excluded UIDs.
-
-    app.py origin: ``_snapshot_device_topology`` assigned ``_ca_device_count``
-    and ``_ca_device_uids`` directly. This names the pair so the computation
-    can move while the app keeps owning the two attributes. A ``None`` return
-    from ``snapshot_device_topology`` (not a ``DeviceBaseline`` with ``None``
-    fields) is the enumeration-failure case, preserving the original
-    reset-BOTH-baselines-to-None contract.
-    """
-
-    count: int
-    uids: frozenset[str]
 
 
 def self_excluded_uids(

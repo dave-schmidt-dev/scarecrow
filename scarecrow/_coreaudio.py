@@ -10,6 +10,7 @@ import ctypes
 import ctypes.util
 import logging
 import sys
+from collections.abc import Iterator
 
 log = logging.getLogger(__name__)
 
@@ -26,14 +27,12 @@ _cf = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreFoundation"))
 
 SYSTEM_OBJECT: int = 1
 PROP_DEVICES: int = int.from_bytes(b"dev#", "big")
-PROP_DEFAULT_OUTPUT: int = int.from_bytes(b"dOut", "big")
 SCOPE_GLOBAL: int = int.from_bytes(b"glob", "big")
 SCOPE_INPUT: int = int.from_bytes(b"inpt", "big")
 ELEMENT_MAIN: int = 0
 PROP_DEVICE_UID: int = int.from_bytes(b"uid ", "big")
 PROP_DEVICE_NAME: int = int.from_bytes(b"lnam", "big")
 PROP_STREAMS: int = int.from_bytes(b"stm#", "big")
-PROP_TRANSPORT_TYPE: int = int.from_bytes(b"tran", "big")
 PROP_NOMINAL_SAMPLE_RATE: int = int.from_bytes(b"nsrt", "big")
 PROP_BUFFER_FRAME_SIZE: int = int.from_bytes(b"fsiz", "big")
 PROP_TAP_FORMAT: int = int.from_bytes(b"tfmt", "big")
@@ -53,11 +52,6 @@ PROP_PROCESS_BUNDLE_ID: int = int.from_bytes(
 PROP_PROCESS_IS_RUNNING_OUTPUT: int = int.from_bytes(
     b"piro", "big"
 )  # kAudioProcessPropertyIsRunningOutput
-
-# kAudioDeviceTransportType values
-TRANSPORT_BUILTIN: int = int.from_bytes(b"bltn", "big")
-TRANSPORT_HDMI: int = int.from_bytes(b"hdmi", "big")
-TRANSPORT_DISPLAYPORT: int = int.from_bytes(b"dprt", "big")
 
 # CoreFoundation constants
 CF_UTF8: int = 0x08000100
@@ -295,47 +289,34 @@ def has_input_streams(device_id: int) -> bool:
 
 
 def list_device_ids() -> list[int]:
-    """Return all AudioObjectIDs for audio devices on the system."""
+    """Return all AudioObjectIDs for audio devices on the system.
+
+    Raises:
+        OSError: CoreAudio refused the query. An empty list always means the
+            system reported no devices, never a failed read.
+    """
     prop = AudioObjectPropertyAddress(PROP_DEVICES, SCOPE_GLOBAL, ELEMENT_MAIN)
     size = ctypes.c_uint32(0)
-    if (
-        _ca.AudioObjectGetPropertyDataSize(
-            SYSTEM_OBJECT, ctypes.byref(prop), 0, None, ctypes.byref(size)
-        )
-        != 0
-    ):
-        return []
+    status = _ca.AudioObjectGetPropertyDataSize(
+        SYSTEM_OBJECT, ctypes.byref(prop), 0, None, ctypes.byref(size)
+    )
+    if status != 0:
+        raise OSError(f"CoreAudio device-list size query failed (status {status})")
     n = size.value // 4
     devs = (ctypes.c_uint32 * n)()
-    if (
-        _ca.AudioObjectGetPropertyData(
-            SYSTEM_OBJECT, ctypes.byref(prop), 0, None, ctypes.byref(size), devs
-        )
-        != 0
-    ):
-        return []
+    status = _ca.AudioObjectGetPropertyData(
+        SYSTEM_OBJECT, ctypes.byref(prop), 0, None, ctypes.byref(size), devs
+    )
+    if status != 0:
+        raise OSError(f"CoreAudio device-list query failed (status {status})")
     return list(devs)
 
 
-def get_default_output_device() -> tuple[int, str | None]:
-    """Return (device_id, uid) for the current default output device."""
-    prop = AudioObjectPropertyAddress(
-        PROP_DEFAULT_OUTPUT,
-        SCOPE_GLOBAL,
-        ELEMENT_MAIN,
-    )
-    size = ctypes.c_uint32(4)
-    dev_id = ctypes.c_uint32(0)
-    _ca.AudioObjectGetPropertyData(
-        SYSTEM_OBJECT,
-        ctypes.byref(prop),
-        0,
-        None,
-        ctypes.byref(size),
-        ctypes.byref(dev_id),
-    )
-    uid = get_string_property(dev_id.value, PROP_DEVICE_UID)
-    return dev_id.value, uid
+def devices_with_string_property(selector: int, value: str) -> Iterator[int]:
+    """Yield device IDs whose string property *selector* equals *value*."""
+    for device_id in list_device_ids():
+        if get_string_property(device_id, selector) == value:
+            yield device_id
 
 
 # ---------------------------------------------------------------------------
