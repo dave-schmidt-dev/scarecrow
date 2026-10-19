@@ -112,6 +112,7 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
     private let pair: ScarecrowNearbyPairRecord
     private let identity: ScarecrowInstallIdentity
     private let committer: ScarecrowMacCanonicalCommitter
+    private let quota: ScarecrowMacImportQuota
     private let queue = DispatchQueue(label: "com.zerodelta.scarecrow.nearby.receiver")
     private let onStatus: Status
     private let onCommitted: Committed
@@ -125,12 +126,14 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
         pair: ScarecrowNearbyPairRecord,
         identity: ScarecrowInstallIdentity,
         committer: ScarecrowMacCanonicalCommitter,
+        quota: ScarecrowMacImportQuota,
         onStatus: @escaping Status,
         onCommitted: @escaping Committed = {}
     ) {
         self.pair = pair
         self.identity = identity
         self.committer = committer
+        self.quota = quota
         self.onStatus = onStatus
         self.onCommitted = onCommitted
     }
@@ -260,6 +263,10 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
             guard made.manifestDigest == header.manifestDigest else {
                 throw ScarecrowNearbyError.integrityMismatch
             }
+            // Disk admission before any byte is staged. A refusal closes the
+            // connection, which the phone treats as retryable, never terminal.
+            let reservation = try quota.reserve(audioBytes: header.audioBytes, eventsBytes: header.eventsBytes)
+            defer { quota.release(reservation) }
             let stage = try await committer.createNearbyStagingDirectory()
             transferStage = stage
             let audioURL = stage.appendingPathComponent("audio.wav")
