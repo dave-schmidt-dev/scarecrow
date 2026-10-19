@@ -190,7 +190,16 @@ class ProcessingMixin:
             return
         if not delivered and holder.required and not self._far_sink_warned:
             self._far_sink_warned = True
-            log.error("AEC far-frame tee has no active system-audio sink (INV-6)")
+            if holder.target is None:
+                log.error("AEC far-frame tee has no active system-audio sink (INV-6)")
+            else:
+                # A sink exists; the routing fence withheld the frame. A saved
+                # app filter that cannot be verified keeps it withheld.
+                log.warning(
+                    "AEC far frames withheld by the system-audio routing fence "
+                    "(INV-6); system audio records silence until routing is "
+                    "verified or All is chosen"
+                )
 
     def _processing_loop(self) -> None:
         q = self._queue

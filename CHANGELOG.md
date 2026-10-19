@@ -112,6 +112,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Starting a recording with a saved Only or Except app filter that this Mac cannot apply now warns that system audio is off and to choose All apps. Before, the system track recorded silence for the whole recording, and the only notice was a Start-page line that disappeared once recording began. The log also no longer reports these withheld frames as a missing system-audio sink.
 - The Mac recorder now warns when the microphone sends only digital silence for 12 seconds (hardware mute, revoked access, dead interface), when microphone or echo-cancellation audio is dropped (repeated at most once a minute with the running total, instead of once per recording), when a pinned microphone disappears and recording falls back to the default input, and when system audio or echo cancellation could not start, with the reason.
 - The iPhone recording card shows when audio stops recording, live transcription becomes unavailable, or audio buffers are dropped, and keeps Stop on screen so captured audio can still be saved. A failed Resume stays paused with a notice instead of hiding the recording.
 - A failed iPhone recording start releases the microphone and audio session, and resuming a recovered capture no longer deletes its recovery marker when the start fails.
