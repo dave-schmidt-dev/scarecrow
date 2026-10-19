@@ -99,17 +99,14 @@ struct ScarecrowHeldTranscriptTimeline {
     }
 
     private static func group(_ rows: [ScarecrowHeldTranscriptRow]) -> [Item] {
-        var items: [Item] = []
+        var runs = ScarecrowSpeakerBlock.Runs()
         for row in rows {
             switch row {
-            case .annotation(let annotation): items.append(.annotation(annotation))
-            case .turn(let turn):
-                if case .block(let block) = items.last, block.canAppend(turn) {
-                    items[items.count - 1] = .block(block.appending(turn))
-                } else { items.append(.block(ScarecrowSpeakerBlock(turn))) }
+            case .annotation(let annotation): runs.add(annotation)
+            case .turn(let turn): runs.add(turn)
             }
         }
-        return items
+        return runs.finish()
     }
 }
 

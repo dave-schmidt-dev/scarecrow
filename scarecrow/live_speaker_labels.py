@@ -13,15 +13,13 @@ import json
 import math
 import os
 import re
-import stat
-import threading
 import time
 import uuid
-from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .live_source_entries import current_source_entries as current_source_entries
 from .live_speaker_metadata_ops import OP_KEYS as METADATA_OP_KEYS
 from .live_speaker_metadata_ops import snapshot as snapshot
 from .live_speaker_metadata_ops import validate_metadata_op
@@ -180,84 +178,6 @@ def journal_transaction(session_dir: Path | str):
             yield handle
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
-_SOURCE_CACHE = OrderedDict()
-_SOURCE_CACHE_LOCK = threading.RLock()
-
-
-def current_source_entries(session_dir):
-    """Reuse a regular source identity; retry only a concurrently changed read.
-
-    Journal callers hold their transaction throughout validation and append.
-    Two cached sessions bound retained parses; errors always evict the identity.
-    """
-    from .recording_document import DocumentValidationError
-    from .recording_document_io import load_source_entries
-
-    path = Path(session_dir) / "transcript.jsonl"
-    key = str(path.absolute())
-
-    def identity(value):
-        return (
-            value.st_dev,
-            value.st_ino,
-            value.st_size,
-            value.st_mtime_ns,
-            value.st_ctime_ns,
-        )
-
-    with _SOURCE_CACHE_LOCK:
-        for attempt in range(3):
-            directory = descriptor = None
-            try:
-                directory = os.open(
-                    path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-                )
-                descriptor = os.open(
-                    path.name,
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                    dir_fd=directory,
-                )
-                before = os.fstat(descriptor)
-                if not stat.S_ISREG(before.st_mode):
-                    raise DocumentValidationError("source must be a regular file")
-                source_id = identity(before)
-                cached = _SOURCE_CACHE.get(key)
-                if cached is not None and cached[0] == source_id:
-                    entries = cached[1]
-                else:
-                    _SOURCE_CACHE.pop(key, None)
-                    entries = tuple(load_source_entries(Path(session_dir))[1])
-                after = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-                if (
-                    not stat.S_ISREG(after.st_mode)
-                    or identity(after) != source_id
-                    or identity(os.fstat(descriptor)) != source_id
-                ):
-                    raise DocumentValidationError("artifact changed during read")
-                _SOURCE_CACHE[key] = (source_id, entries)
-                _SOURCE_CACHE.move_to_end(key)
-                while len(_SOURCE_CACHE) > 2:
-                    _SOURCE_CACHE.popitem(last=False)
-                return entries
-            except DocumentValidationError as exc:
-                _SOURCE_CACHE.pop(key, None)
-                if str(exc) != "artifact changed during read" or attempt == 2:
-                    raise
-            except OSError as exc:
-                _SOURCE_CACHE.pop(key, None)
-                raise DocumentValidationError(
-                    "source regular-file identity unavailable"
-                ) from exc
-            except Exception:
-                _SOURCE_CACHE.pop(key, None)
-                raise
-            finally:
-                if descriptor is not None:
-                    os.close(descriptor)
-                if directory is not None:
-                    os.close(directory)
 
 
 def validate_current(op, ops, entries):
@@ -578,12 +498,24 @@ def fold(
         at_words = splits.get(eid)
         return [eid] if at_words is None else sub_entry_ids(eid, at_words)
 
+    # First position of each entry, so a carry-over starts at its line instead of
+    # rescanning the transcript per detection. Rebuilt when a split reshapes it.
+    first_index: dict[str, int] = {}
+
+    def index_entries() -> None:
+        first_index.clear()
+        for i, (ek, _) in enumerate(entry_list):
+            first_index.setdefault(ek, i)
+
+    index_entries()
+
     def update_sticky(start_eid: str, spk: str, target_src: str) -> None:
-        found = False
-        for ek, sk in entry_list:
-            if ek == start_eid:
-                found = True
-            elif found and sk == target_src:
+        start = first_index.get(start_eid)
+        if start is None:
+            return
+        for i in range(start + 1, len(entry_list)):
+            ek, sk = entry_list[i]
+            if ek != start_eid and sk == target_src:
                 if ek in human_assigned or ek in detected_entries:
                     break
                 assignments[ek] = spk
@@ -615,8 +547,9 @@ def fold(
         at_words = tuple(int(w) for w in raw_words)
         sub_ids = sub_entry_ids(eid, at_words)
         src = entry_src[eid]
-        index = next(i for i, (ek, _) in enumerate(entry_list) if ek == eid)
+        index = first_index[eid]
         entry_list[index : index + 1] = [(sid, src) for sid in sub_ids]
+        index_entries()
         was_detected = eid in detected_entries
         detected_entries.discard(eid)
         assignments.pop(eid, None)

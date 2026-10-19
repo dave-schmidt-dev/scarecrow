@@ -11,7 +11,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public internal(set) var connectionState: ScarecrowBridgeConnectionState = .disconnected {
         didSet { if connectionState != .connected { resetTranscriptFormat(clearCache: false) } }
     }
-    @Published public internal(set) var runtimeState: ScarecrowBridgeRuntimeState = .idle
+    @Published public internal(set) var runtimeState: ScarecrowBridgeRuntimeState = .idle {
+        didSet { captureTranscriptMemo = nil }
+    }
     @Published public internal(set) var status = "Preparing local recorder"
     @Published public internal(set) var transcriptLines: [ScarecrowTranscriptLine] = []
     /// Monotonically advances for every appended line, including when bounded
@@ -74,7 +76,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// Highest revision already applied, so a snapshot that raced past a newer
     /// edit is discarded instead of overwriting it.
     var appliedAnnotationRevision = 0
-    var annotationSessionID: String?
+    var annotationSessionID: String? { didSet { captureTranscriptMemo = nil } }
     /// Start owns a short lifecycle lease while its response is pending. The
     /// recorder refuses read queries during that lease, so refreshes observed
     /// on capabilities/state events are deferred until start completes.
@@ -194,13 +196,24 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     var captureInventoryRevisionFloor: Int?
 
     /// Ordered live projection mirrors by stable recording id (`recording_live` stream).
-    @Published public internal(set) var liveMirrors: [String: ScarecrowLiveMirror] = [:]
+    @Published public internal(set) var liveMirrors: [String: ScarecrowLiveMirror] = [:] {
+        didSet { liveMirrorsRevision &+= 1; captureTranscriptMemo = nil }
+    }
+    /// Bumped by every mirror write, so a view can follow changes without comparing entries.
+    public private(set) var liveMirrorsRevision = 0
+    /// Turns and run breaks derived from the live mirror, speaker snapshot and punctuation
+    /// cache; every one of those inputs clears it (see `captureSpeakerTurns`).
+    var captureTranscriptMemo: (turns: [ScarecrowSpeakerTurn]?, breaks: Set<String>)?
+    /// Memo rebuilds, observable by tests.
+    var captureTranscriptBuildCount = 0
     @Published public internal(set) var liveNotice: String?
     var liveResyncInFlight: Set<String> = []
     /// Recording ids for which a document re-read was requested (observable by tests).
     var liveResyncRequestLog: [String] = []
     /// Latest live speaker journal snapshot for the active session.
-    @Published public internal(set) var liveSpeakers: ScarecrowLiveSpeakers?
+    @Published public internal(set) var liveSpeakers: ScarecrowLiveSpeakers? {
+        didSet { captureTranscriptMemo = nil }
+    }
     /// Latest live summary revision for the active session.
     @Published public internal(set) var liveSummary: ScarecrowLiveSummary?
     /// Op id of the last human speaker edit; the target of Undo.
@@ -221,10 +234,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     var liveSummaryRecoveryTask: Task<Void, Never>?
     var liveSummaryRecoveryKey: String?
     var liveSummaryRecoveryAttempts = 0
-    @Published var transcriptFormatCache: [String: ScarecrowTranscriptFormat.Window] = [:]
+    @Published var transcriptFormatCache: [String: ScarecrowTranscriptFormat.Window] = [:] {
+        didSet { captureTranscriptMemo = nil }
+    }
     @Published var transcriptFormatWarnings: [String] = []
     @Published var transcriptFormatHasGap = false
-    var transcriptFormatSession: String?
+    var transcriptFormatSession: String? { didSet { captureTranscriptMemo = nil } }
     var transcriptFormatSequence = 0
     var transcriptFormatRecoveryTask: Task<Void, Never>?
     var transcriptFormatRecoveryAttempts = 0
