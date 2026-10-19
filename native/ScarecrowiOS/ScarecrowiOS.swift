@@ -1110,22 +1110,16 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         }
     }
 
-    public func renameRecording(sessionID: String, title: String?) async {
-        do {
-            try await uploader.renameRecording(sessionID: sessionID, title: title)
-            await refreshRecordings()
-        } catch {
-            recordingCatalogState = .unavailable("Recording title could not be saved.")
-        }
+    /// Throws when the save is refused, so the editor can keep the draft and show the error.
+    public func renameRecording(sessionID: String, title: String?) async throws {
+        try await uploader.renameRecording(sessionID: sessionID, title: title)
+        await refreshRecordings()
     }
 
-    public func editRecordingDetails(sessionID: String, details: String?) async {
-        do {
-            try await uploader.editRecordingDetails(sessionID: sessionID, details: details)
-            await refreshRecordings()
-        } catch {
-            recordingCatalogState = .unavailable("Recording details could not be saved.")
-        }
+    /// Throws when the save is refused, so the editor can keep the draft and show the error.
+    public func editRecordingDetails(sessionID: String, details: String?) async throws {
+        try await uploader.editRecordingDetails(sessionID: sessionID, details: details)
+        await refreshRecordings()
     }
 
     public func recordingAssetURL(sessionID: String) async throws -> URL {
@@ -1494,9 +1488,9 @@ public struct ScarecrowiOSContentView: View {
     @StateObject private var nearby: ScarecrowiOSNearbyViewModel
     @State private var selection: ScarecrowiOSRootDestination = .capture
     @State private var activeAnnotationEditor: ScarecrowAnnotationAction?
-    @State private var renameTarget: ScarecrowRecordingCatalogItem?
-    @State private var detailsTarget: ScarecrowRecordingCatalogItem?
-    @State private var editDraft = ""
+    @StateObject private var metadataEditor = ScarecrowRecordingMetadataEditor()
+    @State private var pendingPairingRemoval: ScarecrowPairingRemoval?
+    @State private var liveTranscriptFollow = ScarecrowLiveTranscriptFollow()
     @State private var sharedAudio: SharePayload?
     @State private var shareError: String?
     @State private var isStartControlExpanded: Bool
@@ -1552,20 +1546,11 @@ public struct ScarecrowiOSContentView: View {
         }) { action in
             annotationEditor(for: action)
         }
-        .sheet(item: $renameTarget) { recording in
-            recordingMetadataEditor(
-                title: "Rename Recording",
-                prompt: "Recording name",
-                recording: recording,
-                save: { await model.renameRecording(sessionID: recording.sessionID, title: editDraft) })
-        }
-        .sheet(item: $detailsTarget) { recording in
-            recordingMetadataEditor(
-                title: "Edit Details",
-                prompt: "Recording details",
-                recording: recording,
-                showsDetailsContext: true,
-                save: { await model.editRecordingDetails(sessionID: recording.sessionID, details: editDraft) })
+        .sheet(item: Binding(
+            get: { metadataEditor.target },
+            set: { if $0 == nil { metadataEditor.close() } })
+        ) { target in
+            recordingMetadataEditor(target)
         }
         .sheet(item: $sharedAudio) { payload in
             ScarecrowSystemShareSheet(items: [payload.url])
@@ -1913,18 +1898,51 @@ public struct ScarecrowiOSContentView: View {
                 .tracking(1.1)
                 .foregroundStyle(Color.scarecrowTextMuted)
             ScrollViewReader { transcriptProxy in
-                ScrollView {
-                    Text(model.liveTranscriptDisplayText.isEmpty ? "Listening..." : model.liveTranscriptDisplayText)
-                        .font(.title3)
-                        .foregroundStyle(Color.scarecrowTextPrimary)
-                        .frame(maxWidth: .infinity, alignment: .topLeading)
-                        .padding(12)
-                    Color.clear
-                        .frame(height: 1)
-                        .id("scarecrow.liveTranscript.bottom")
-                }
-                .onChange(of: model.liveTranscriptDisplayText) {
-                    transcriptProxy.scrollTo("scarecrow.liveTranscript.bottom", anchor: .bottom)
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView {
+                        Text(model.liveTranscriptDisplayText.isEmpty ? "Listening..." : model.liveTranscriptDisplayText)
+                            .font(.title3)
+                            .foregroundStyle(Color.scarecrowTextPrimary)
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                            .padding(12)
+                        Color.clear
+                            .frame(height: 1)
+                            .id("scarecrow.liveTranscript.bottom")
+                    }
+                    .onScrollPhaseChange { _, phase in
+                        // Only the reader's own drag or fling can end following; growth and
+                        // our programmatic scrolls never do.
+                        liveTranscriptFollow.scrollInteractionChanged(
+                            userIsScrolling: phase == .tracking || phase == .interacting || phase == .decelerating)
+                    }
+                    .onScrollGeometryChange(for: Bool.self) { geometry in
+                        ScarecrowLiveTranscriptFollow.isAtLiveEdge(
+                            contentHeight: geometry.contentSize.height, visibleMaxY: geometry.visibleRect.maxY)
+                    } action: { _, atLiveEdge in
+                        liveTranscriptFollow.liveEdgeChanged(atLiveEdge: atLiveEdge)
+                    }
+                    .onChange(of: model.liveTranscriptDisplayText) { _, text in
+                        if liveTranscriptFollow.transcriptChanged(isEmpty: text.isEmpty) {
+                            transcriptProxy.scrollTo("scarecrow.liveTranscript.bottom", anchor: .bottom)
+                        }
+                    }
+                    if !liveTranscriptFollow.isFollowing && !model.liveTranscriptDisplayText.isEmpty {
+                        Button {
+                            liveTranscriptFollow.jumpToLatest()
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                                transcriptProxy.scrollTo("scarecrow.liveTranscript.bottom", anchor: .bottom)
+                            }
+                        } label: {
+                            Label("Jump to latest", systemImage: "arrow.down")
+                                .font(.caption.weight(.semibold))
+                                .frame(minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                                .padding(.horizontal, 12)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.scarecrowAccent)
+                        .padding(8)
+                        .accessibilityIdentifier("scarecrow.liveTranscript.jumpToLatest")
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -2149,14 +2167,12 @@ public struct ScarecrowiOSContentView: View {
         .contextMenu {
             if recording.enabledActions.contains(.rename) {
                 Button("Rename", systemImage: "pencil") {
-                    editDraft = recording.displayTitle ?? ""
-                    renameTarget = recording
+                    metadataEditor.begin(recording, field: .title)
                 }
             }
             if recording.enabledActions.contains(.editDetails) {
                 Button("Edit Details", systemImage: "note.text") {
-                    editDraft = recording.details ?? ""
-                    detailsTarget = recording
+                    metadataEditor.begin(recording, field: .details)
                 }
             }
             if recording.enabledActions.contains(.shareAudio) {
@@ -2211,14 +2227,11 @@ public struct ScarecrowiOSContentView: View {
             transferState: transferState)
     }
 
-    private func recordingMetadataEditor(
-        title: String,
-        prompt: String,
-        recording: ScarecrowRecordingCatalogItem,
-        showsDetailsContext: Bool = false,
-        save: @escaping () async -> Void
-    ) -> some View {
-        NavigationStack {
+    private func recordingMetadataEditor(_ target: ScarecrowRecordingMetadataEditor.Target) -> some View {
+        let recording = target.recording
+        let showsDetailsContext = target.field == .details
+        let prompt = showsDetailsContext ? "Recording details" : "Recording name"
+        return NavigationStack {
             Form {
                 if showsDetailsContext {
                     Section("Selected recording") {
@@ -2231,41 +2244,54 @@ public struct ScarecrowiOSContentView: View {
                     }
                     Section("Details") {
                         ZStack(alignment: .topLeading) {
-                            if editDraft.isEmpty {
+                            if metadataEditor.draft.isEmpty {
                                 Text("Add context, topics, or follow-up notes for this recording.")
                                     .foregroundStyle(Color.scarecrowTextSecondary)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 8)
                                     .allowsHitTesting(false)
                             }
-                            TextEditor(text: $editDraft)
+                            TextEditor(text: $metadataEditor.draft)
                                 .frame(minHeight: 160)
                                 .accessibilityLabel(prompt)
                         }
                     }
                 } else {
-                    TextEditor(text: $editDraft)
+                    TextEditor(text: $metadataEditor.draft)
                         .frame(minHeight: 160)
                         .accessibilityLabel(prompt)
                 }
+                if let error = metadataEditor.errorMessage {
+                    Section {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(Color.scarecrowError)
+                            .accessibilityIdentifier("scarecrow.recording.metadata.error")
+                    }
+                }
             }
-            .navigationTitle(title)
+            // The draft stays exactly as submitted until the save resolves.
+            .disabled(metadataEditor.isSaving)
+            .navigationTitle(showsDetailsContext ? "Edit Details" : "Rename Recording")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { renameTarget = nil; detailsTarget = nil }
+                    Button("Cancel") { metadataEditor.close() }
+                        .disabled(metadataEditor.isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        Task {
-                            await save()
-                            renameTarget = nil
-                            detailsTarget = nil
+                    if metadataEditor.isSaving {
+                        ProgressView()
+                            .accessibilityLabel("Saving")
+                    } else {
+                        Button("Save") {
+                            Task { await metadataEditor.save(using: model) }
                         }
+                        .accessibilityIdentifier("scarecrow.recording.metadata.save")
                     }
                 }
             }
         }
+        .interactiveDismissDisabled(metadataEditor.isSaving)
         .preferredColorScheme(.dark)
         .accessibilityIdentifier("scarecrow.recording.metadata.\(recording.sessionID)")
     }
@@ -2341,8 +2367,8 @@ public struct ScarecrowiOSContentView: View {
                     }
                 } else if nearby.state == .paired {
                     HStack {
-                        Button("Re-pair") { nearby.forget(); nearby.startPairing() }
-                        Button("Forget Mac", role: .destructive) { nearby.forget() }
+                        Button("Re-pair") { pendingPairingRemoval = .rePair }
+                        Button("Forget Mac", role: .destructive) { pendingPairingRemoval = .forget }
                     }
                     .buttonStyle(.bordered)
                 } else {
@@ -2354,6 +2380,31 @@ public struct ScarecrowiOSContentView: View {
             }
         }
         .accessibilityIdentifier(ScarecrowiOSSettingsSurface.nearbyTransfer.accessibilityIdentifier)
+        .confirmationDialog(
+            "Remove the saved Mac pairing?",
+            isPresented: Binding(
+                get: { pendingPairingRemoval != nil },
+                set: { if !$0 { pendingPairingRemoval = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingPairingRemoval
+        ) { action in
+            Button(action == .rePair ? "Remove and Re-pair" : "Forget Mac", role: .destructive) {
+                resolvePairingRemoval(confirmed: true)
+            }
+            .accessibilityIdentifier("scarecrow.pairing.removal.confirm")
+            Button("Cancel", role: .cancel) { resolvePairingRemoval(confirmed: false) }
+        } message: { action in
+            Text(action == .rePair
+                 ? "The saved pairing will be removed. You’ll need to confirm a new code on both devices."
+                 : "The saved pairing will be removed. Recordings will wait on this iPhone until you pair again.")
+        }
+    }
+
+    private func resolvePairingRemoval(confirmed: Bool) {
+        ScarecrowPairingRemoval.resolve(
+            &pendingPairingRemoval, confirmed: confirmed,
+            rePair: { nearby.forget(); nearby.startPairing() },
+            forget: { nearby.forget() })
     }
 
     private var recordingsSettingsCard: some View {
