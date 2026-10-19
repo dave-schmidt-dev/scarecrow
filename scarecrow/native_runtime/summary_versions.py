@@ -402,7 +402,9 @@ def _run_native_pipeline(
         )
 
     def summarize():
+        nonlocal summary_admission
         from scarecrow.session import PHASE_SUMMARIZE
+        from scarecrow.summarizer.admission_retry import retry_failed_admission
 
         current_doc = document_store.load_document(session_dir.name)
         from scarecrow.recording_human_drafts import read_draft
@@ -418,6 +420,12 @@ def _run_native_pipeline(
                 "owner edits require explicit guarded rebase"
             )
         session.stamp_active_phase(PHASE_SUMMARIZE)
+        retry = retry_failed_admission(document_store, summary_admission)
+        if retry is not None:
+            # The checkpoint rebinds to the retry so recovery never reruns the
+            # failed admission, which would only answer incomplete_admission.
+            summary_admission = retry
+            write_checkpoint()
         outcome = generate_summary_version(
             document_store,
             summary_admission,

@@ -415,6 +415,9 @@ def native_owner(tmp_path, monkeypatch):
         f"{versions}.SummaryJob": SimpleNamespace(from_payload=lambda _p: job),
         f"{versions}.persist_admission": lambda *_a: {"admission_id": "a1"},
         f"{versions}.generate_summary_version": lambda *_a, **_k: generated,
+        "scarecrow.summarizer.admission_retry.retry_failed_admission": (
+            lambda *_a: None
+        ),
         f"{versions}.version_reference": lambda *_a: {"version_id": "v1"},
         f"{versions}.reference_path": lambda *_a: directory / "summary.md",
         "scarecrow.diarizer.diarize_session": lambda *_a, **_k: True,

@@ -151,6 +151,7 @@ TEST_FILES=(
   tests/test_mac_design_hygiene.py
   tests/test_summary_requests.py
   tests/test_summary_versions.py
+  tests/test_summary_admission_retry.py
   tests/test_summary_version_exports.py
     tests/test_component_job_snapshots.py
   tests/test_component_assets.py
