@@ -260,7 +260,11 @@ final class ScarecrowLiveTranscriptIncrementalTests: XCTestCase {
             guard model.transcriptFormatSession == model.annotationSessionID else { return raw }
             return ScarecrowTranscriptFormat.display(raw, cache: model.transcriptFormatCache)
         }
+        var revision = model.captureTimelineRevision
         func assertOneBuild(_ label: String, file: StaticString = #filePath, line: UInt = #line) {
+            // Every input that rebuilds the turns also moves the pane's key.
+            XCTAssertGreaterThan(model.captureTimelineRevision, revision, label, file: file, line: line)
+            revision = model.captureTimelineRevision
             let before = model.captureTranscriptBuildCount
             let expected = fullRebuild()
             for _ in 0..<4 { XCTAssertEqual(model.captureSpeakerTurns, expected, label, file: file, line: line) }
@@ -276,17 +280,28 @@ final class ScarecrowLiveTranscriptIncrementalTests: XCTestCase {
             if step % 200 == 0 { assertOneBuild("delta \(step)") }
         }
         assertOneBuild("after the stream")
-        let revision = model.liveMirrorsRevision
+        let mirrors = model.liveMirrorsRevision
         let update = stream.delta().0
         model.applyLive(update)
-        XCTAssertEqual(model.liveMirrorsRevision, revision + 1)
+        XCTAssertEqual(model.liveMirrorsRevision, mirrors + 1)
         assertOneBuild("mirror write")
-        // A replayed event changes nothing: no follow-scroll trigger and no rebuild.
+        // A replayed event changes nothing: no follow-scroll trigger, no rebuild, same pane key.
         let builds = model.captureTranscriptBuildCount
         model.applyLive(update)
         _ = model.captureSpeakerTurns
-        XCTAssertEqual(model.liveMirrorsRevision, revision + 1)
+        XCTAssertEqual(model.liveMirrorsRevision, mirrors + 1)
         XCTAssertEqual(model.captureTranscriptBuildCount, builds)
+        XCTAssertEqual(model.captureTimelineRevision, revision)
+        // An unrelated published change leaves the pane key alone.
+        model.liveNotice = "Synthetic notice"
+        XCTAssertEqual(model.captureTimelineRevision, revision)
+        // A saved annotation moves the key without rebuilding the turns.
+        let turnsBefore = model.captureSpeakerTurns
+        model.savedAnnotations.append(ScarecrowMacSavedAnnotation(command: "note", text: "Synthetic", elapsed: 1))
+        XCTAssertEqual(model.captureTimelineRevision, revision + 1)
+        XCTAssertEqual(model.captureSpeakerTurns, turnsBefore)
+        XCTAssertEqual(model.captureTranscriptBuildCount, builds)
+        revision = model.captureTimelineRevision
 
         let ids = stream.live
         model.applyLiveSpeakers(ScarecrowLiveSpeakers(

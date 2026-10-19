@@ -43,7 +43,12 @@ from scarecrow.live_speaker_embedder import (
 )
 from scarecrow.live_speaker_embedder import ProcessEmbedder as ProcessEmbedder
 from scarecrow.live_speaker_embedder import _child_main as _child_main
-from scarecrow.live_speaker_labels import append_op, journal_transaction, read_ops
+from scarecrow.live_speaker_labels import (
+    append_backfill,
+    append_op,
+    journal_transaction,
+    read_ops,
+)
 from scarecrow.live_speaker_provisional import (
     PROVISIONAL_MATCH_THRESHOLD,
     ProvisionalPool,
@@ -634,37 +639,32 @@ class LiveSpeakerDetector:
                 if name:
                     state.name_speakers.setdefault(name, speaker_id)
                 partial_backfill = False
-                for earlier in backfill:
-                    if earlier == entry_id:
-                        continue
-                    backfill_op = {**op, "entry_id": earlier, "speaker_id": speaker_id}
-                    if promotion:
-                        backfill_op.pop("provisional", None)
-                        backfill_op["promotion"] = True
-                    else:
-                        backfill_op.pop("promotion", None)
-                        backfill_op["provisional"] = True
-                    try:
-                        append_op(
-                            state.session_dir,
-                            backfill_op,
-                            entries=list(state.entry_sources.items()),
-                            transaction=transaction,
-                        )
-                    except RecordingDocumentError as exc:
+                backfill = [earlier for earlier in backfill if earlier != entry_id]
+                kind = "promotion" if promotion else "provisional"
+                base = {
+                    k: v for k, v in op.items() if k not in ("provisional", "promotion")
+                }
+                results = append_backfill(
+                    state.session_dir,
+                    [
+                        {**base, "entry_id": e, "speaker_id": speaker_id, kind: True}
+                        for e in backfill
+                    ],
+                    entries=list(state.entry_sources.items()),
+                    transaction=transaction,
+                )
+                for earlier, result in zip(backfill, results, strict=True):
+                    if isinstance(result, RecordingDocumentError):
                         partial_backfill = True
                         log.warning(
                             "Live speaker backfill source validation rejected (%s)",
-                            type(exc).__name__,
+                            type(result).__name__,
                         )
                         continue
-                    except ValueError:
-                        if voice is not None:
-                            voice.published_entries.add(earlier)
-                        continue  # Obsolete split membership is never resurrected.
                     if voice is not None:
+                        # A refused op is obsolete split membership: never resurrected.
                         voice.published_entries.add(earlier)
-                    if cluster is not None:
+                    if cluster is not None and isinstance(result, dict):
                         state.entry_clusters[earlier] = cluster
             if partial_backfill and self._on_notice is not None:
                 try:

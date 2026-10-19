@@ -66,7 +66,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public internal(set) var isAnnotationMutationInFlight = false
     @Published public internal(set) var annotationMutationLabel: String?
     /// Annotations saved since this session started, oldest first.
-    @Published public internal(set) var savedAnnotations: [ScarecrowMacSavedAnnotation] = []
+    @Published public internal(set) var savedAnnotations: [ScarecrowMacSavedAnnotation] = [] {
+        didSet { captureTimelineRevision &+= 1 }
+    }
     /// Local session counter, bumped at every session boundary. A snapshot
     /// reply is adopted only if no boundary happened between the request and
     /// the reply — otherwise a reply about the PREVIOUS session would repaint
@@ -209,7 +211,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     var liveMirrorWriteIsQuiet = false
     /// Turns and run breaks derived from the live mirror, speaker snapshot and punctuation
     /// cache; every one of those inputs clears it (see `captureSpeakerTurns`).
-    var captureTranscriptMemo: (turns: [ScarecrowSpeakerTurn]?, breaks: Set<String>)?
+    var captureTranscriptMemo: (turns: [ScarecrowSpeakerTurn]?, breaks: Set<String>)? {
+        didSet { if captureTranscriptMemo == nil { captureTimelineRevision &+= 1 } }
+    }
+    /// Bumped whenever the Capture timeline's inputs change (the memo above or the saved
+    /// annotations), so the pane rebuilds only then, not on every unrelated model change.
+    private(set) var captureTimelineRevision = 0
     /// Memo rebuilds, observable by tests.
     var captureTranscriptBuildCount = 0
     @Published public internal(set) var liveNotice: String?
