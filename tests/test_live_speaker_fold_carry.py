@@ -6,6 +6,7 @@ import random
 
 import pytest
 
+import scarecrow.live_speaker_fold as fold_module
 import scarecrow.live_speaker_labels as labels
 from scarecrow.live_speaker_carry import StickyCarry
 from scarecrow.live_speaker_split import sub_entry_ids
@@ -36,6 +37,9 @@ class _Journal:
                     rng.randrange(len(self.entries)), rng.choice(self.entries)
                 )
         self.ops: list[dict] = []
+        # The last line transcribed when each op was journaled.
+        self.frontier = 0
+        self.at: list[int] = []
         self.splits: dict[str, tuple[int, ...]] = {}
         if roster:
             self.add({"op": "roster", "members": MEMBERS})
@@ -43,6 +47,7 @@ class _Journal:
     def add(self, op: dict) -> None:
         n = len(self.ops)
         self.ops.append({**op, "op_id": f"o{n}", "ts": float(n)})
+        self.at.append(self.frontier)
 
     def speaker(self) -> str:
         rng = self.rng
@@ -75,6 +80,7 @@ class _Journal:
     def build(self) -> list[dict]:
         rng = self.rng
         for frontier, (eid, _) in enumerate(self.entries):
+            self.frontier = frontier
             roll = rng.random()
             if roll < 0.70:
                 self.detect(eid)
@@ -171,7 +177,7 @@ def test_carry_work_per_line_is_flat(monkeypatch):
             super().__init__(*args)
             carries.append(self)
 
-    monkeypatch.setattr(labels, "StickyCarry", Counting)
+    monkeypatch.setattr(fold_module, "StickyCarry", Counting)
     per_line = {}
     for lines in (500, 2_000, 4_000):
         carries.clear()

@@ -5,6 +5,7 @@ from __future__ import annotations
 from scarecrow.summarizer.generation import admit_generation, generate_summary_version
 from scarecrow.summarizer.live_draft import _INSTRUCTION
 from scarecrow.summarizer.prompts import _TASK_PRECEDENCE, _build_prompt
+from scarecrow.summarizer.stored_snapshot import admission_prompts
 from scarecrow.summarizer.targeted_edits import admit_targeted_edit
 from tests.test_summary_requests import (
     ExistingOwner,
@@ -63,7 +64,9 @@ def test_synthesis_prompt_carries_the_same_precedence(tmp_path):
         live_draft=DRAFT,
     ).to_dict()
     assert value["synthesis_prompt"].count(_TASK_PRECEDENCE) == 1
-    assert all(p["system"].count(_TASK_PRECEDENCE) == 1 for p in value["prompts"])
+    assert all(
+        p["system"].count(_TASK_PRECEDENCE) == 1 for p in admission_prompts(value)
+    )
 
 
 def test_targeted_edit_uses_only_the_frozen_permanent_context(tmp_path, monkeypatch):
@@ -98,6 +101,6 @@ def test_targeted_edit_uses_only_the_frozen_permanent_context(tmp_path, monkeypa
         context_budget=4096,
         context="FROZEN-CONTEXT",
     ).to_dict()
-    system = child["prompts"][0]["system"]
+    system = admission_prompts(child)[0]["system"]
     assert system.count("FROZEN-CONTEXT") == 1
     assert "LIVE-CONTEXT-ON-DISK" not in system

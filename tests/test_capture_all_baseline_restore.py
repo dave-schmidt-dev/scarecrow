@@ -25,6 +25,7 @@ from scarecrow.capture_executor.routing_restore import (
 from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.capture_preferences import CapturePreferencesStore
 from tests._native_runtime_support import command
+from tests.helpers import wait_until
 from tests.test_routing_activation import production_owner as production_owner
 from tests.test_system_routing_boundary import (
     FixtureProvenance,
@@ -108,10 +109,7 @@ def _all_update(rig, expected_revision):
 
 
 def _wait_for(predicate, timeout=2.0):
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        assert time.monotonic() < deadline, "synthetic wait expired"
-        time.sleep(0.005)
+    wait_until(predicate, timeout=timeout, message="synthetic wait expired")
 
 
 def test_saved_include_empty_then_explicit_all_restores_ordinary_baseline(

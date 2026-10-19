@@ -31,6 +31,7 @@ from scarecrow.summarizer.generation import (
     admit_generation,
     generate_summary_version,
 )
+from scarecrow.summarizer.stored_snapshot import admission_events, admission_prompts
 from scarecrow.summarizer.targeted_edits import (
     admit_targeted_edit,
     apply_targeted_edits,
@@ -111,7 +112,7 @@ def test_human_revision_keeps_roster_names_and_stays_without_the_removed_line(
     assert outcome.code == "ok"
     files = _version_files(session, "human")
     assert_removed_line_absent(files)
-    events = json.loads(files["input.json"])["events"]
+    events = admission_events(json.loads(files["input.json"]))
     assert GONE not in json.dumps(events)
     assert events[0]["text"] == "Attendees: A, B, C"
     lines = {e["text"]: e["speaker"] for e in events if "speaker" in e}
@@ -130,7 +131,9 @@ def test_human_revision_after_undo_restores_the_line(tmp_path):
         admission_id="human",
         pdf_adapter=fake_pdf,
     )
-    events = json.loads(_version_files(session, "human")["input.json"])["events"]
+    events = admission_events(
+        json.loads(_version_files(session, "human")["input.json"])
+    )
     assert GONE in json.dumps(events)
 
 
@@ -158,7 +161,7 @@ def test_targeted_edit_round_sends_no_removed_line_and_publishes_none(tmp_path):
     assert GONE not in json.dumps(owner.llm.calls)
     files = _version_files(session, "round")
     assert_removed_line_absent(files)
-    events = json.loads(files["input.json"])["events"]
+    events = admission_events(json.loads(files["input.json"]))
     assert GONE not in json.dumps(events)
     assert events[0]["text"] == "Attendees: A, B, C"
 
@@ -237,8 +240,10 @@ def test_consumers_need_no_journal_after_publication(tmp_path):
         admission_id="after",
         context_budget=8192,
     )
-    assert GONE not in json.dumps(admission.to_dict()["events"])
-    assert GONE not in "".join(p["user"] for p in admission.to_dict()["prompts"])
+    assert GONE not in json.dumps(admission_events(admission.to_dict()))
+    assert GONE not in "".join(
+        p["user"] for p in admission_prompts(admission.to_dict())
+    )
 
 
 def test_republishing_is_idempotent_and_does_not_redelete_a_restored_line(tmp_path):

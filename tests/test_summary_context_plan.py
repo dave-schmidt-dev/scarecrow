@@ -12,6 +12,7 @@ from scarecrow.summarizer.context_plan import (
 )
 from scarecrow.summarizer.generation import admit_generation, generate_summary_version
 from scarecrow.summarizer.inspection import page_request, read_version_requests
+from scarecrow.summarizer.stored_snapshot import admission_prompts
 from tests.test_summary_requests import (
     ExistingOwner,
     FakeCompletion,
@@ -108,7 +109,7 @@ def test_oversized_transcript_is_chunked_then_synthesized_without_losing_tail(
 ):
     _store, session, admission, _llm, outcome, marks = chunked_run(tmp_path)
     value = admission.to_dict()
-    prompts = value["prompts"]
+    prompts = admission_prompts(value)
     assert len(prompts) > 1
     assert "\n".join(marks) == "".join(p["user"] for p in prompts)
     assert prompts[-1]["user"].endswith(marks[-1])

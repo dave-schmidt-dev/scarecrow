@@ -43,6 +43,7 @@ from tests._gpu_cadence_cases import (
     test_retained_replay_missing_or_drifting_boundaries_fail_closed,
     test_retained_replay_observes_same_pid_warmup_and_pre_teardown_resources,
 )
+from tests.helpers import suite_test_files
 
 __all__ = [
     "test_device_drain_retains_backlog_without_wait_and_schema_paths",
@@ -435,8 +436,7 @@ assert not any(n.split('.')[0] in {'scarecrow', 'numpy', 'mlx', 'torch',
         check=False,
     )
     assert run.returncode == 0, run.stderr
-    runner = (ROOT / "scripts/run_test_suite.sh").read_text()
-    assert runner.count("  tests/test_pipeline_qualification_replay.py\n") == 1
+    assert suite_test_files().count("tests/test_pipeline_qualification_replay.py") == 1
 
 
 def test_final_drain_wait_obeys_request_deadline():
