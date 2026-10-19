@@ -12,6 +12,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from scarecrow.atomic_io import full_fsync
 from scarecrow.meeting_types import normalize_meeting_type
 from scarecrow.mic_speaker_defaults import normalize_mic_speaker_defaults
 
@@ -302,7 +303,8 @@ class Session(SessionMarkerMixin, RenameMixin):
                 return
             try:
                 self._transcript_file.flush()
-                os.fsync(self._transcript_file.fileno())
+                # Only on explicit commands (annotations, mutes, flush), never per line.
+                full_fsync(self._transcript_file.fileno())
             except (OSError, ValueError) as exc:
                 self._write_failed = True
                 raise OSError("could not flush session transcript") from exc

@@ -52,6 +52,9 @@ def fsync_directory(path: StrPath | None = None, *, dir_fd: int | None = None) -
         return
     if path is None:
         raise TypeError("fsync_directory needs a path or dir_fd")
+    # No O_NOFOLLOW: syncing writes nothing, and a symlinked parent resolves to
+    # the same directory the entry was created in. Refusing it would only break
+    # symlinked recording roots (ATOMIC-IO-JOURNALS decision).
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         full_fsync(fd)
