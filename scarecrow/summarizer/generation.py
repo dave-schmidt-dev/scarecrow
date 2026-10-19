@@ -354,6 +354,15 @@ def _select(
     return GenerationOutcome(version, "selected", "ok")
 
 
+def _checked_output(journal, raw: str) -> str:
+    """Return the reasoning-stripped output of one phase, or raise on failure."""
+    check_phase_output(journal.read())
+    text = _strip_reasoning(raw)
+    if not text or text == _REASONING_ONLY_PLACEHOLDER.strip():
+        raise ValueError("empty_generation")
+    return text
+
+
 def generate_summary_version(
     store,
     admission: GenerationAdmission,
@@ -454,11 +463,7 @@ def generate_summary_version(
                         value["context_budget"],
                     )
                 stats.add(tokens)
-                check_phase_output(journal.read())
-                output = _strip_reasoning(output)
-                if not output or output == _REASONING_ONLY_PLACEHOLDER.strip():
-                    raise ValueError("empty_generation")
-                outputs.append(output)
+                outputs.append(_checked_output(journal, output))
             summary = outputs[0]
             level = 0
             while len(outputs) > 1:
@@ -487,11 +492,7 @@ def generate_summary_version(
                             value["context_budget"],
                         )
                     stats.add(tokens)
-                    check_phase_output(journal.read())
-                    text = _strip_reasoning(text)
-                    if not text or text == _REASONING_ONLY_PLACEHOLDER.strip():
-                        raise ValueError("empty_generation")
-                    merged.append(text)
+                    merged.append(_checked_output(journal, text))
                 outputs = merged
                 level += 1
                 summary = outputs[0]

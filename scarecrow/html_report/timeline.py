@@ -8,10 +8,7 @@ import json
 from .extraction import _describe_non_transcript, _format_clock
 
 
-def _render_minute(
-    minute: dict, source_idx_to_sidebar: dict[int, dict] | None = None
-) -> str:
-    source_idx_to_sidebar = source_idx_to_sidebar or {}
+def _render_minute(minute: dict) -> str:
     items = minute["items"]
     start_clock = _format_clock(minute["minute"] * 60)
     # Preview: first transcript line for the minute, truncated. When the
@@ -77,24 +74,11 @@ def _render_minute(
                 f'<div class="line divider"><span class="ts">{ts}</span>'
                 f'<span class="speaker"></span><span class="text">— divider —</span></div>'
             )
-        elif kind == "pause":
-            rows.append(
-                f'<div class="line event"><span class="ts">{ts}</span>'
-                f'<span class="speaker"></span><span class="text">Recording paused</span></div>'
-            )
-        elif kind == "resume":
-            rows.append(
-                f'<div class="line event"><span class="ts">{ts}</span>'
-                f'<span class="speaker"></span><span class="text">Recording resumed</span></div>'
-            )
-        elif kind in ("mute", "unmute"):
-            source = it.get("source", "mic")
-            label = "Mic" if source == "mic" else "Sys audio"
-            action = "muted" if kind == "mute" else "unmuted"
+        elif kind in ("pause", "resume", "mute", "unmute"):
             rows.append(
                 f'<div class="line event"><span class="ts">{ts}</span>'
                 f'<span class="speaker"></span>'
-                f'<span class="text">{html.escape(f"{label} {action}")}</span></div>'
+                f'<span class="text">{html.escape(_describe_non_transcript(it))}</span></div>'
             )
 
     body = "\n".join(rows)

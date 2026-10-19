@@ -15,12 +15,17 @@ from pathlib import Path
 
 from scarecrow.annotations import project_annotations
 from scarecrow.atomic_io import atomic_write_text
-from scarecrow.diarizer.session_run import _diarization_path
+from scarecrow.diarizer.labels import (
+    _find_speaker_at,
+    _load_diarization,
+    _map_speaker_label,
+)
+from scarecrow.diarizer.overrides import (
+    _SEG_OVERRIDES_FILENAME,
+    _load_segment_overrides,
+    load_speaker_overrides,
+)
 from scarecrow.summarizer.footer import log
-
-_OVERRIDES_FILENAME = "speakers.json"
-_SEG_OVERRIDES_FILENAME = "speakers_segments.json"
-
 
 _OUTPUT_SCOPE = ContextVar("legacy_output_scope", default=None)
 _EDIT_PARENT = ContextVar("legacy_edit_parent", default=None)
@@ -213,126 +218,6 @@ def _read_events(transcript_path: Path) -> list[dict]:
                     "Skipping malformed JSON at %s line %d", transcript_path, lineno
                 )
     return events
-
-
-def _overrides_path(session_dir: Path) -> Path:
-    return session_dir / _OVERRIDES_FILENAME
-
-
-def load_speaker_overrides(session_dir: Path) -> dict[str, str] | None:
-    """Return cluster→name mappings from ``speakers.json``, or None.
-
-    None means the file is absent, malformed, or contains no usable mappings.
-    Empty-string values are filtered out so a skip becomes "use the fallback."
-    """
-    path = _overrides_path(session_dir)
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        log.warning("Failed to read speaker overrides: %s", path)
-        return None
-    mappings = data.get("mappings")
-    if not isinstance(mappings, dict):
-        return None
-    filtered = {str(k): str(v).strip() for k, v in mappings.items() if str(v).strip()}
-    return filtered or None
-
-
-def _load_segment_overrides(session_dir: Path, segment: int) -> dict[str, str] | None:
-    """Return the label→name map for *segment* from ``speakers_segments.json``.
-
-    Reads the per-segment provenance file written by the offline labeler.
-    Returns ``None`` when the file is absent, malformed, or contains no entry
-    for *segment*.
-
-    Args:
-        session_dir: Session directory that may contain ``speakers_segments.json``.
-        segment: 1-based segment number to look up.
-
-    Returns:
-        A ``{label: name}`` mapping for this segment, or ``None`` if unavailable.
-    """
-    path = session_dir / _SEG_OVERRIDES_FILENAME
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        seg_map: dict[int, dict[str, str]] = {
-            int(seg_str): {lbl: name for lbl, name in decisions.items()}
-            for seg_str, decisions in data.get("segments", {}).items()
-        }
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        log.debug("Could not read %s: %s", path, exc)
-        return None
-    return seg_map.get(segment) or None
-
-
-def _load_diarization(session_dir: Path, segment: int) -> dict | None:
-    """Load diarization sidecar JSON for a segment. Tries sys then mic."""
-    for channel in ("sys", "mic"):
-        path = _diarization_path(session_dir, channel, segment)
-        if path.exists():
-            try:
-                return json.loads(path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                log.warning("Failed to read diarization file: %s", path)
-    return None
-
-
-def _find_speaker_at(audio_pos: float, segments: list[dict]) -> str | None:
-    """Find the speaker label for a given audio position (seconds)."""
-    for seg in segments:
-        if seg["start"] <= audio_pos <= seg["end"]:
-            return seg["speaker"]
-    # If not in a segment, find the nearest one within 5 seconds
-    best_dist = 5.0
-    best_speaker = None
-    for seg in segments:
-        mid = (seg["start"] + seg["end"]) / 2
-        dist = abs(audio_pos - mid)
-        if dist < best_dist:
-            best_dist = dist
-            best_speaker = seg["speaker"]
-    return best_speaker
-
-
-def _map_speaker_label(
-    raw_label: str,
-    speaker_names: list[str],
-    all_labels: list[str],
-    overrides: dict[str, str] | None = None,
-) -> str:
-    """Map a pyannote speaker label (SPEAKER_00) to a display name.
-
-    Resolution order:
-    1. Per-session overrides from ``speakers.json`` (review pass output) win.
-    2. ``speaker_names`` matched by sorted position (legacy /sp fallback).
-    3. Generic labels (Speaker A, Speaker B, …).
-    """
-    if overrides and raw_label in overrides:
-        return overrides[raw_label]
-
-    if not all_labels:
-        return raw_label
-
-    # Sort labels to get stable ordering (SPEAKER_00, SPEAKER_01, ...)
-    sorted_labels = sorted(set(all_labels))
-    try:
-        idx = sorted_labels.index(raw_label)
-    except ValueError:
-        idx = -1
-
-    if speaker_names and len(speaker_names) == len(sorted_labels) and idx >= 0:
-        return speaker_names[idx]
-
-    # Generic labels: Speaker A, Speaker B, ...
-    if idx >= 0:
-        letter = chr(ord("A") + idx) if idx < 26 else str(idx)
-        return f"Speaker {letter}"
-
-    return raw_label
 
 
 def label_events(
