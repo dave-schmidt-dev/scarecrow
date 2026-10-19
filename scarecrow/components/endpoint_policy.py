@@ -117,7 +117,8 @@ def _peer_owned_by_current_user(local: tuple, endpoint: Endpoint) -> bool:
     ``local`` is our client socket's ``(host, port)``. The server side of that
     connection is the TCP entry whose local address is ``endpoint`` and whose
     remote address is ``local``; its owning process must have our effective uid.
-    Fails closed: any unexpected lookup error returns False.
+    Fails closed: a process whose connections cannot be read is skipped, and
+    an error enumerating processes returns False.
     """
     euid = os.geteuid()
     want_local = (endpoint.host, endpoint.port)
@@ -128,11 +129,10 @@ def _peer_owned_by_current_user(local: tuple, endpoint: Endpoint) -> bool:
                 continue
             try:
                 connections = proc.net_connections(kind="tcp")
-            except (
-                psutil.AccessDenied,
-                psutil.NoSuchProcess,
-                psutil.ZombieProcess,
-            ):
+            except Exception:
+                # One unreadable process (macOS can raise RuntimeError, not
+                # only AccessDenied) must not hide the listener; skipping
+                # can only miss a match, never invent one.
                 continue
             for conn in connections:
                 if (

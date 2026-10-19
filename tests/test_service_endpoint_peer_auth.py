@@ -1,7 +1,9 @@
 """Peer ownership verification before any request byte (fixture servers only)."""
 
+import os
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -72,6 +74,31 @@ def test_real_lookup_fails_closed_on_psutil_error(monkeypatch):
     assert (
         endpoint_policy._peer_owned_by_current_user(("127.0.0.1", 1), endpoint) is False
     )
+
+
+def test_one_unreadable_process_does_not_hide_the_listener(monkeypatch):
+    class Conn:
+        laddr = ("127.0.0.1", 9)
+        raddr = ("127.0.0.1", 1)
+
+    class Proc:
+        def __init__(self, error=None):
+            self.info = {"uids": SimpleNamespace(effective=os.geteuid())}
+            self._error = error
+
+        def net_connections(self, kind):
+            if self._error:
+                raise self._error
+            return [Conn()]
+
+    procs = [Proc(RuntimeError("proc_pidinfo failed")), Proc()]
+    monkeypatch.setattr(
+        endpoint_policy.psutil, "process_iter", lambda attrs: iter(procs)
+    )
+    endpoint = parse_endpoint("http://127.0.0.1:9")
+    assert endpoint_policy._peer_owned_by_current_user(("127.0.0.1", 1), endpoint)
+    procs.pop()
+    assert not endpoint_policy._peer_owned_by_current_user(("127.0.0.1", 1), endpoint)
 
 
 def test_cancel_during_verification_raises_cancelled(monkeypatch):
