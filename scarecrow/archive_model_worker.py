@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import os
 import time
 from pathlib import Path
 
 from scarecrow.live_summary_child import SpawnedChild
+
+log = logging.getLogger(__name__)
+
+# Per-call bound for owner summary generation. Observed post-stop summaries,
+# model load included, finished within 35 s; 300 s is the archive job ceiling.
+SUMMARY_CALL_TIMEOUT = 120.0
 
 # Codes the child may report; anything else becomes ``archive_model_failed``.
 _CHILD_CODES = frozenset({"archive_output_capacity", "archive_output_truncated"})
@@ -23,11 +31,24 @@ def _child_code(exc):
     return "archive_model_failed"
 
 
+def _request_binding(options):
+    """Rebind the parent's exact-call journal so the child records each completion."""
+    binding = options.get("journal") if isinstance(options, dict) else None
+    if binding is None:
+        return contextlib.nullcontext()
+    from scarecrow.summarizer.requests import RequestJournal, bind_request_journal
+
+    return bind_request_journal(
+        RequestJournal(Path(binding["path"])), binding["identity"], binding["phase"]
+    )
+
+
 def _archive_child(conn, _path, payload, context_size):
     """Load only the qualified pinned local backend and serve bounded requests.
 
     A request carrying a schema is a contracted report or title: it returns the
-    model's raw JSON under a grammar. Other requests keep the summary cleanup.
+    model's raw JSON under a grammar. Other requests keep the summary cleanup,
+    journaled into the parent's request journal when the request names it.
     """
     from scarecrow.summarizer.backends import SummaryJob, _GgufBackend
 
@@ -59,7 +80,8 @@ def _archive_child(conn, _path, payload, context_size):
                     request[1], request[2], options["schema"], options["max_tokens"]
                 )
             else:
-                text, _ = backend.generate(request[1], request[2])
+                with _request_binding(options):
+                    text, _ = backend.generate(request[1], request[2])
             if not isinstance(text, str) or len(text.encode()) > 262144:
                 raise ValueError("archive_output_capacity")
             conn.send(("ok", text))
@@ -86,3 +108,58 @@ def create_archive_child(job, context_size):
 def drain_child(child, deadline):
     """Return acknowledged termination, never treating a timeout as release."""
     return child.terminate_and_reap(max(0.0, deadline - time.monotonic()))
+
+
+class ChildGgufBackend:
+    """Owner summary backend whose pinned model runs in a killable child.
+
+    llama.cpp cannot be cancelled in-thread, so every ``generate`` is bounded by
+    ``timeout`` (the first also covers the model load) and a timeout terminates
+    and reaps the child before the caller records the failure. Asset and receipt
+    validation stay with the parent; the child writes its exact completion
+    records into the parent's bound request journal.
+    """
+
+    def __init__(
+        self,
+        job,
+        ctx_size,
+        *,
+        timeout=SUMMARY_CALL_TIMEOUT,
+        child_factory=create_archive_child,
+    ):
+        if type(timeout) not in (int, float) or not 0 < timeout <= 300:
+            raise ValueError("summary_timeout_bounds")
+        self._job = job
+        self._ctx_size = ctx_size
+        self._timeout = timeout
+        self._child_factory = child_factory
+        self._child = None
+
+    def load(self):
+        """Start the child; it loads the model and announces ready on its own."""
+        self._child = self._child_factory(self._job, self._ctx_size)
+
+    def generate(self, system_prompt, user_content):
+        """Return ``(text, 0)`` from one bounded child call."""
+        from scarecrow.summarizer.requests import current_request_binding
+
+        if self._child is None:
+            raise RuntimeError("summary_child_not_loaded")
+        options = {"schema": None, "journal": current_request_binding()}
+        try:
+            text = self._child.generate(
+                system_prompt, user_content, timeout=self._timeout, options=options
+            )
+        except TimeoutError:
+            log.warning("Summary model timed out after %.0f s", self._timeout)
+            # Reap first so no late child record lands after the caller's failure.
+            self.close()
+            raise
+        return text, 0
+
+    def close(self):
+        """Terminate and reap the child; idempotent."""
+        child, self._child = self._child, None
+        if child is not None and not child.terminate_and_reap(5.0):
+            log.warning("Summary model child did not exit within 5 s")

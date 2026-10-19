@@ -179,10 +179,21 @@ class SpawnedChild:
         self.last_completion_metadata = {}
         self._reap_lock = threading.Lock()
 
-    def generate(self, system_prompt: str, user_content: str, *, timeout: float) -> str:
-        """Request one completion; raise on child error or timeout."""
+    def generate(
+        self,
+        system_prompt: str,
+        user_content: str,
+        *,
+        timeout: float,
+        options: dict | None = None,
+    ) -> str:
+        """Request one completion; raise on child error or timeout.
+
+        ``options`` is forwarded as the request's fourth element when given.
+        """
+        message = ("generate", system_prompt, user_content)
         return self._exchange(
-            ("generate", system_prompt, user_content), timeout=timeout
+            message if options is None else (*message, options), timeout=timeout
         )
 
     def generate_request(self, request, *, timeout, active_clock=time.monotonic):

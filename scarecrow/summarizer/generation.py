@@ -462,23 +462,29 @@ def generate_summary_version(
             }
         )
     except Exception as exc:
+        # A bounded owner backend raises TimeoutError after stopping its model.
+        code = "generation_failed"
+        if isinstance(exc, TimeoutError):
+            code = "generation_timeout"
+            progress("Summary model timed out; generation stopped")
         try:
             journal.append(
                 {
                     "kind": "failed",
-                    "code": "generation_failed",
+                    "code": code,
                     "exception_digest": digest(str(exc).encode()),
                 }
             )
         except Exception:
             log.warning("Generation terminal journal unavailable: journal_failed")
         log.warning(
-            "Immutable generation failed: generation_failed digest=%s",
+            "Immutable generation failed: %s digest=%s",
+            code,
             digest(str(exc).encode()),
         )
         # Publication might have succeeded before fsync/journal failure. Report
         # unknown until a subsequent read reconciles it; never claim selection.
-        return GenerationOutcome(version, "unknown", "generation_failed")
+        return GenerationOutcome(version, "unknown", code)
     finally:
         if backend is not None:
             try:

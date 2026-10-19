@@ -116,6 +116,8 @@ class NativeSummarizerProcessingOwner:
         if type(ctx_size) is not int or not 0 < ctx_size <= 524288:
             raise ValueError("Invalid context size")
         # Content identity is rechecked by validate_summary_job in _create_backend.
-        from scarecrow.summarizer.backends import _GgufBackend
+        # The model runs in a killable child so a hung generate cannot block
+        # Process; each call is bounded by SUMMARY_CALL_TIMEOUT.
+        from scarecrow.archive_model_worker import ChildGgufBackend
 
-        return _GgufBackend(Path(asset.path), ctx_size, job.generation)
+        return ChildGgufBackend(job, ctx_size)

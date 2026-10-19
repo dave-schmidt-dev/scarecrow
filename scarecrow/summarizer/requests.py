@@ -141,6 +141,15 @@ def bind_request_journal(journal: RequestJournal, identity: dict, phase: str):
         _call_binding.reset(token)
 
 
+def current_request_binding() -> dict | None:
+    """Return this worker's call binding as a detached value a child can rebind."""
+    binding = _call_binding.get()
+    if binding is None:
+        return None
+    journal, identity, phase = binding
+    return {"path": str(journal.path), "identity": json.loads(identity), "phase": phase}
+
+
 def journaled_completion(llm, *, asset_path: Path, ctx_size: int, **kwargs):
     """Capture the exact kwargs before the actual initial or retry GGUF call."""
     binding = _call_binding.get()

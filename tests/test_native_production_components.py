@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from scarecrow.archive_model_worker import SUMMARY_CALL_TIMEOUT, ChildGgufBackend
 from scarecrow.components.assets import LoadReceipt, inspect_asset
 from scarecrow.components.settings_store import Selection
 from scarecrow.components.types import ComponentRole, ReadinessState
@@ -193,6 +194,10 @@ def test_explicit_verify_uses_only_selected_asset_and_always_closes(
         assert "Selected summarizer loaded" in progress
 
 
+def forbidden_in_parent_backend(*_args):
+    raise AssertionError("the summary model must not load in the bridge process")
+
+
 def test_pinned_job_backend_preserves_admitted_asset_context_and_generation(
     tmp_path, monkeypatch
 ):
@@ -202,18 +207,25 @@ def test_pinned_job_backend_preserves_admitted_asset_context_and_generation(
     )
     generation = GenerationSettings(256, temperature=0.2, top_k=12)
     job = SummaryJob(Selection(7, asset, receipt), generation)
-    constructed = []
-
-    class FakeBackend:
-        def __init__(self, path, ctx_size, settings):
-            constructed.append((path, ctx_size, settings))
-
-    monkeypatch.setattr("scarecrow.summarizer.backends._GgufBackend", FakeBackend)
+    spawned = []
+    monkeypatch.setattr(
+        "scarecrow.summarizer.backends._GgufBackend", forbidden_in_parent_backend
+    )
     owner = NativeSummarizerProcessingOwner()
     with bind_summary_job(job, owner=owner):
         backend = _create_backend(ctx_size=8192)
-    assert isinstance(backend, FakeBackend)
-    assert constructed == [(Path(asset.path), 8192, generation)]
+    # The model loads only in the killable child, from the admitted job.
+    assert isinstance(backend, ChildGgufBackend)
+    assert backend._timeout == SUMMARY_CALL_TIMEOUT
+    backend._child_factory = lambda *args: (
+        spawned.append(args)
+        or SimpleNamespace(terminate_and_reap=lambda _timeout: True)
+    )
+    backend.load()
+    backend.close()
+    assert spawned == [(job, 8192)]
+    assert Path(spawned[0][0].selection.asset.path) == Path(asset.path)
+    assert spawned[0][0].generation == generation
 
 
 def test_default_runtime_verify_command_binds_receipt_to_pinned_summary(
@@ -286,11 +298,10 @@ def test_default_runtime_verify_command_binds_receipt_to_pinned_summary(
         job = SummaryJob(selection, GenerationSettings(256, top_k=10))
         with bind_summary_job(job, owner=runtime.component_processing_owner):
             backend = _create_backend(ctx_size=4096)
-        assert isinstance(backend, FakeBackend)
-        assert len(made) == 2
-        assert made[-1].path == Path(asset_path)
-        assert made[-1].ctx_size == 4096
-        assert made[-1].generation == job.generation
+        # Generation loads in the killable child, never in the bridge process.
+        assert isinstance(backend, ChildGgufBackend)
+        assert len(made) == 1
+        assert backend._job == job and backend._ctx_size == 4096
     finally:
         runtime.shutdown()
 

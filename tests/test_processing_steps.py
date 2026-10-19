@@ -540,6 +540,30 @@ def test_admission_failure_is_content_free_and_skips_later_steps(
     assert not heartbeat_threads()
 
 
+def test_summary_model_timeout_fails_generate_step_visibly(
+    native_owner, monkeypatch
+) -> None:
+    timed_out = SimpleNamespace(
+        code="generation_timeout", version=None, selection="unknown"
+    )
+    monkeypatch.setattr(
+        "scarecrow.native_runtime.summary_versions.generate_summary_version",
+        lambda *_a, **_k: timed_out,
+    )
+    (success, _error), _ = native_owner.start()
+    assert success is False
+    assert native_owner.sink.transitions()[-4:] == [
+        ("generate", "running"),
+        ("generate", "failed"),
+        ("review", "skipped"),
+        ("publish", "skipped"),
+    ]
+    failed = [u for u in native_owner.sink.updates if u.state is State.FAILED]
+    assert [u.error for u in failed] == ["SummaryTimeoutError during generate"]
+    assert native_owner.session.released == 0
+    assert not heartbeat_threads()
+
+
 def test_owner_skip_request_ends_steps_skipped_before_completion(
     native_owner, monkeypatch
 ) -> None:

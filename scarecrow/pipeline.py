@@ -54,6 +54,10 @@ class NativePipelineIncompleteError(RuntimeError):
     """Native processing stopped with durable work still requiring attention."""
 
 
+class SummaryTimeoutError(NativePipelineIncompleteError):
+    """The bounded summary model call timed out; its child was stopped."""
+
+
 class NativePipelineControlRequestedError(RuntimeError):
     """A durable owner control should end the pipeline at a safe boundary."""
 

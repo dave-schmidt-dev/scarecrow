@@ -256,6 +256,7 @@ def _run_native_pipeline(
     from scarecrow.pipeline import (
         NativePipelineControlRequestedError,
         NativePipelineIncompleteError,
+        SummaryTimeoutError,
         review_version,
         run_post_session_pipeline,
     )
@@ -427,6 +428,11 @@ def _run_native_pipeline(
             pdf_adapter=pdf_adapter,
             progress=progress_callback,
         )
+        if outcome.code == "generation_timeout":
+            progress_callback(
+                "Summary generation timed out; recording remains protected"
+            )
+            raise SummaryTimeoutError("summary model call timed out")
         if (
             outcome.code != "ok"
             or outcome.version is None
