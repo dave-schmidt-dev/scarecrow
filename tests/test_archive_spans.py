@@ -455,3 +455,25 @@ def test_first_terminal_proof_cannot_be_replaced(tmp_path, complete):
     asset = registry.assets[ctx.audio_asset_id]
     assert asset["written_frames"] == 4
     assert asset["terminal_status"] == ("complete" if complete else "incomplete")
+
+
+def test_closing_a_journal_whose_folder_was_removed_warns_and_rebinds(tmp_path, caplog):
+    """Owner repro 2026-10-19: a stale binding must never fail the next Start."""
+    from scarecrow.batch_jobs.live_sink import LiveSessionBinder
+    from scarecrow.native_runtime.live_publication import LivePublisher
+
+    old = Session(base_dir=tmp_path)
+    binder = LiveSessionBinder(LivePublisher(lambda **kwargs: None))
+    binder.begin("old", old.session_dir.name, old)
+    # Create the next session first so a same-second name cannot reuse the folder.
+    new = Session(base_dir=tmp_path)
+    discarded = tmp_path / ".discarded"
+    discarded.mkdir()
+    old.session_dir.rename(discarded / old.session_dir.name)
+
+    with caplog.at_level("WARNING"):
+        binder.begin("new", new.session_dir.name, new)  # ends the stale binding
+    assert binder._session is new
+    assert "removed" in caplog.text
+    binder.end(deadline=time.monotonic() + 2)
+    assert not (new.session_dir / MARKER_NAME).exists()

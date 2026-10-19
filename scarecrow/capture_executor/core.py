@@ -580,7 +580,7 @@ class HeadlessCaptureExecutor(
         """Stop without transcribing, then move the session to ``.discarded``."""
         try:
             return self._run_terminal("discard", self._discard_impl)
-        finally:  # discard never ends the binder; stop detection's child here
+        finally:  # the binder ends in _discard_impl; also stop detection's child
             if (detector := getattr(self.live_turn_sink, "detector", None)) is not None:
                 detector.end()
             self._end_live_summary()

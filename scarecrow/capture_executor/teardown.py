@@ -399,6 +399,17 @@ class TeardownMixin:
         self._join_terminal_workers(deadline)
         self._teardown_sources(deadline, retire=False)
         self._terminate_batch(batch, mic, system, deadline, flush=False)
+        # Close the live binding and its archive journal while the folder still
+        # exists; otherwise the next Start closes them against a moved folder.
+        binder = getattr(self, "live_turn_sink", None)
+        if binder is not None and session is not None:
+            try:
+                binder.end(deadline=deadline)
+            except Exception:
+                log.warning(
+                    "Live transcript binding did not close before discard",
+                    exc_info=True,
+                )
         return self._discard_locked(batch, session)
 
     def _discard_locked(self, batch, session) -> object:
