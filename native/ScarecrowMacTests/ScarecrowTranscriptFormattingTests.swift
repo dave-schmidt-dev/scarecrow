@@ -7,7 +7,8 @@ import XCTest
 @MainActor
 final class ScarecrowTranscriptFormattingTests: XCTestCase {
     private func turn(_ id: String, text: String = "hello world", parent: String? = nil, speaker: String = "ls:1") -> ScarecrowSpeakerTurn {
-        .init(id: id, elapsed: 0, source: "mic", text: text, speakerID: speaker, speakerName: "Speaker 3", parentEntryID: parent)
+        .init(id: id, elapsed: 0, source: "mic", text: text, speakerID: speaker, speakerName: "Speaker 3", parentEntryID: parent,
+              colorIndex: 4)
     }
     private func payload(_ turns: [ScarecrowSpeakerTurn], texts: [String], sequence: Int = 1, snapshot: Bool = false, id: String = String(repeating: "a", count: 64)) -> [String: Any] {
         ["session_id": "session", "sequence": sequence, "snapshot": snapshot, "removed": [] as [String], "warnings": [] as [String],
@@ -63,6 +64,7 @@ final class ScarecrowTranscriptFormattingTests: XCTestCase {
             XCTAssertEqual(displayed.map(\.text), turns.map(\.text))
             XCTAssertEqual(displayed.map(\.id), turns.map(\.id))
             XCTAssertEqual(displayed.map(\.parentEntryID), turns.map(\.parentEntryID))
+            XCTAssertEqual(displayed.map(\.colorIndex), turns.map(\.colorIndex)) // The snapshot badge color survives.
             XCTAssertEqual(model.transcriptAppendRevision, 0) // Formatting never asks follow to advance.
             XCTAssertEqual(ScarecrowSpeakerBlock(displayed[0]).text, texts[0])
         }
@@ -77,6 +79,7 @@ final class ScarecrowTranscriptFormattingTests: XCTestCase {
             let displayed = ScarecrowTranscriptFormat.display(changed, cache: cache)
             XCTAssertEqual(displayed.map(\.displayText), changed.map(\.text))
             XCTAssertTrue(displayed.allSatisfy { $0.formattedText == nil })
+            XCTAssertEqual(displayed, changed) // An unformatted turn comes back unchanged, every field.
         }
     }
 

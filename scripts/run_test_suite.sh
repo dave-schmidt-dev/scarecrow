@@ -518,6 +518,9 @@ TEST_FILES=(
   tests/test_live_speaker_provisional.py
   tests/test_live_speaker_authority.py
   tests/test_live_speaker_naming.py
+  tests/test_live_speaker_fold_carry.py
+  tests/test_live_speaker_journal_reads.py
+  tests/test_live_speaker_backfill_batch.py
   tests/test_live_summary.py
   tests/test_live_summary_append.py
   tests/test_live_summary_activity.py

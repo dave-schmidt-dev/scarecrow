@@ -80,6 +80,7 @@ public struct ScarecrowTranscriptFormat: Equatable, Sendable {
 
     /// A window is all-or-nothing, including every adjacent original member.
     static func display(_ turns: [ScarecrowSpeakerTurn], cache: [String: Window]) -> [ScarecrowSpeakerTurn] {
+        guard !cache.isEmpty else { return turns } // Nothing formatted: skip the position pass.
         let positions = Dictionary(turns.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
         var textByID: [String: String] = [:]
         for window in cache.values {
@@ -95,7 +96,7 @@ public struct ScarecrowTranscriptFormat: Equatable, Sendable {
         return turns.map { turn in
             ScarecrowSpeakerTurn(id: turn.id, elapsed: turn.elapsed, source: turn.source, text: turn.text,
                 speakerID: turn.speakerID, speakerName: turn.speakerName, isHumanLabel: turn.isHumanLabel,
-                parentEntryID: turn.parentEntryID, formattedText: textByID[turn.id])
+                parentEntryID: turn.parentEntryID, formattedText: textByID[turn.id], colorIndex: turn.colorIndex)
         }
     }
 }

@@ -55,6 +55,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - One-pass allowlisted summary templates, exact stored-request inspection (paged, digest-bound cursors) and a context plan that rejects overflow, chunks oversized input losslessly and synthesizes hierarchically without truncation; the Mac detail version list shows exact requests.
 
 ### Changed
+- Long live recordings stay responsive: replaying the speaker journal is linear per fold, no longer quadratic, each speaker write reads only the journal lines appended since the last read, a voice's earlier lines are journaled in one write and fsync, and the Mac transcript pane rebuilds only when its transcript, annotations, session or follow state change.
 - The installed Mac app no longer names the checkout it was built from: it runs the bridge through a per-user launcher shim that the installer points at the current checkout, so moving the checkout needs a reinstall, not a rebuild.
 - `speech-stack` is referenced through the gitignored repo-relative link `vendor/speech-stack`, created by `scripts/setup.py` (from `SCARECROW_SPEECH_STACK_ROOT` or the main checkout's sibling), instead of an absolute path in `pyproject.toml` and `uv.lock`.
 - Package, runtime, Mac and CHANGELOG versions are checked together by `scripts/check_versions.py` before every Mac build and install. The app records the runtime version it was built against, and the installer refuses a candidate built for a different one.
@@ -111,6 +112,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Punctuated Capture lines keep their speaker's badge color instead of falling back to a name-based color.
+- Live speaker fallback names agree between the runtime and the Mac app for every source spelling the Mac app accepts (`microphone`, `system`, empty).
 - Start after discarding a recording no longer fails with a missing `archive_turn_spans.jsonl.incomplete` file. Discard now closes the live transcript binding and its archive journal before moving the folder, and closing a journal whose folder is gone logs a warning instead of failing the next Start.
 - `scripts/cleanup.py` takes the app's recording fence and document lock before moving a recording, refuses Trash-quarantined, pending, live and already-discarded recordings, and protects action items in saved summary versions, human transcript edits and phone imports. Unreadable summary versions and phone imports stay protected even with `--force`, and `--no-summary` counts summary versions.
 - A rename that fails to move the folder keeps its pending name, a rename never replaces an existing recording folder, and a session rename is journaled even when the recording was not yet registered.
