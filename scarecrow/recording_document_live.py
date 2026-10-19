@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -39,6 +40,8 @@ from .recording_machine_projection import (
     MachineStream,
     validate_machine_fields,
 )
+
+log = logging.getLogger(__name__)
 
 LIVE_SCHEMA = "recording_live_v3"
 IMPORT_MARKERS = ("iphone_events.jsonl", "phone_import.json")
@@ -116,9 +119,11 @@ class LiveRecording:
         self.machine = machine or MachineStream(recording_id=recording_id)
         self._lines: list[bytes] = []
         self._turn_ids: list[str] = []
+        self._turn_lines: dict[str, int] = {}
         self._line_digests: dict[str, str] = {}
         self._hash = hashlib.sha256()
         self._size = 0
+        self._index = None
         self.human_revision = 0
         self.human: dict[str, dict] = {}
         self.entry_voice_overrides: dict[str, dict] = {}
@@ -134,6 +139,38 @@ class LiveRecording:
 
     def source_bytes(self) -> bytes:
         return b"".join(self._lines)
+
+    def turn_line(self, turn_id: str) -> int:
+        """Source line of an accepted turn."""
+        return self._turn_lines[turn_id]
+
+    def line_turn(self, line_index: int) -> str:
+        """Turn id of a source line; empty for sidecar additions."""
+        return self._turn_ids[line_index] if 0 <= line_index < self.count else ""
+
+    def projection_index(self):
+        """Incremental effective entries and digest; rebuilt when dropped."""
+        from .live_projection_index import LiveProjectionIndex
+
+        if self._index is None:
+            self._index = LiveProjectionIndex(self)
+        return self._index
+
+    def drop_projection_index(self) -> None:
+        """Forget the incremental index; the next read rebuilds it in full."""
+        self._index = None
+
+    def _update_index(self, step) -> None:
+        """Apply one incremental index step, or drop the index to rebuild it."""
+        if self._index is None:
+            return
+        try:
+            kept = step(self._index)
+        except Exception:
+            log.debug("live projection index dropped", exc_info=True)
+            kept = False
+        if not kept:
+            self._index = None
 
     def append_turn(
         self,
@@ -174,11 +211,13 @@ class LiveRecording:
         clock = validate_machine_fields(machine, self.recording_id) if machine else None
         self._lines.append(data)
         self._turn_ids.append(turn.turn_id)
+        self._turn_lines[turn.turn_id] = self.count - 1
         self._line_digests[turn.turn_id] = compute_digest(data)
         self._hash.update(data)
         self._size += len(data)
         if clock:
             self.machine.update(turn.turn_id, clock)
+        self._update_index(lambda index: index.append(self.count - 1, data))
         return LiveReceipt("accepted", self.count, self.prefix_digest)
 
     def machine_update(self, turn_id: str, fields: dict, *, generation: int):
@@ -190,13 +229,12 @@ class LiveRecording:
         if turn_id not in self._line_digests:
             raise OutOfOrderError("machine update for an unaccepted turn")
         self.machine.update(turn_id, fields)
+        self._update_index(lambda index: index.refresh(turn_id, fields))
         blocked: set[str] = set()
         if self.protected:
-            line = self._turn_ids.index(turn_id)
-            _, entries = parse_source_entries(self.source_bytes())
-            for entry in entries:
-                if entry.line_index == line:
-                    blocked = self.protected.get(entry.entry_id, set())
+            line = self._turn_lines[turn_id]
+            entry_id = self.projection_index().entry_for_line(line)
+            blocked = self.protected.get(entry_id, set())
         names = {"text": "text", "visible": "visible", "speaker": "speaker"}
         hit = tuple(sorted(k for k in fields if names.get(k) in blocked))
         return LiveReceipt("updated", self.count, self.prefix_digest, hit)
@@ -220,6 +258,8 @@ class LiveRecording:
         self._lines, self._turn_ids = self._lines[:keep], self._turn_ids[:keep]
         for turn_id in dropped:
             del self._line_digests[turn_id]
+            del self._turn_lines[turn_id]
+        self._index = None
         self._hash = hashlib.sha256(self.source_bytes())
         self._size = len(self.source_bytes())
         self.machine.retain(set(self._turn_ids))
@@ -282,40 +322,16 @@ class LiveRecording:
         self.human_revision = revision
         self.human = json.loads(json.dumps(corrections))
         self.entry_voice_overrides = json.loads(json.dumps(voice_entries))
+        self._index = None
 
     def materialize(self) -> RecordingDocument:
         """Build the canonical document: raw < machine < protected human fields."""
         source_sha, entries = parse_source_entries(self.source_bytes())
-        by_line = dict(enumerate(self._turn_ids))
         machine = self.machine.effective()
         result: list[RecordingEntry] = []
         for entry in entries:
-            fields = machine.get(by_line.get(entry.line_index, ""), {})
-            corr = self.human.get(entry.entry_id)
-            blocked = self.protected.get(entry.entry_id, set())
-            text, deleted = entry.text, entry.is_deleted
-            speaker, touched = entry.speaker, False
-            if "text" in fields and "text" not in blocked:
-                text, touched = fields["text"], True
-            if "visible" in fields and "visible" not in blocked:
-                deleted, touched = not fields["visible"], True
-            if "speaker" in fields and "speaker" not in blocked:
-                speaker = fields["speaker"]
-            if corr is not None:
-                if "text" in blocked or "text" not in fields:
-                    text = corr["text"]
-                if "visible" in blocked or "visible" not in fields:
-                    deleted = bool(corr["is_deleted"])
-                touched = True
-            result.append(
-                replace(
-                    entry,
-                    text=text,
-                    is_deleted=deleted,
-                    speaker=speaker,
-                    is_modified=touched,
-                )
-            )
+            fields = machine.get(self.line_turn(entry.line_index), {})
+            result.append(self.effective_entry(entry, fields))
         for key, corr in self.human.items():
             if key in METADATA_KEYS or not corr.get("is_sidecar_addition"):
                 continue
@@ -335,13 +351,33 @@ class LiveRecording:
         apply_projection(doc)
         return doc
 
+    def effective_entry(self, entry: RecordingEntry, fields: dict) -> RecordingEntry:
+        """One source entry with machine fields under protected human fields."""
+        corr = self.human.get(entry.entry_id)
+        blocked = self.protected.get(entry.entry_id, set())
+        text, deleted = entry.text, entry.is_deleted
+        speaker, touched = entry.speaker, False
+        if "text" in fields and "text" not in blocked:
+            text, touched = fields["text"], True
+        if "visible" in fields and "visible" not in blocked:
+            deleted, touched = not fields["visible"], True
+        if "speaker" in fields and "speaker" not in blocked:
+            speaker = fields["speaker"]
+        if corr is not None:
+            if "text" in blocked or "text" not in fields:
+                text = corr["text"]
+            if "visible" in blocked or "visible" not in fields:
+                deleted = bool(corr["is_deleted"])
+            touched = True
+        return replace(
+            entry, text=text, is_deleted=deleted, speaker=speaker, is_modified=touched
+        )
+
     def human_view(self, turn_id: str) -> tuple[frozenset, str | None, int]:
         """Protected human fields, human speaker override and revision for a turn."""
         entry_id = None
         if turn_id in self._line_digests:
-            line = self._turn_ids.index(turn_id)
-            _, entries = parse_source_entries(self.source_bytes())
-            entry_id = next((e.entry_id for e in entries if e.line_index == line), None)
+            entry_id = self.projection_index().entry_for_line(self._turn_lines[turn_id])
         speaker = (self.entry_voice_overrides.get(entry_id) or {}).get("name")
         return (
             frozenset(self.protected.get(entry_id, ())),
@@ -395,6 +431,7 @@ class LiveRecording:
                 raise ChangedPrefixError("duplicate live turn identity")
             live._lines.append(data)
             live._turn_ids.append(turn_id)
+            live._turn_lines[turn_id] = len(live._turn_ids) - 1
             live._line_digests[turn_id] = compute_digest(data)
             live._hash.update(data)
             live._size += len(data)
