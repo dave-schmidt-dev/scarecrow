@@ -21,6 +21,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
+from .live_speaker_assignments import TrackedAssignments
 from .live_speaker_carry import StickyCarry
 from .live_speaker_roster import (
     active_members,
@@ -36,6 +37,7 @@ _SOURCE_NAMES = {
     **dict.fromkeys(("ls:sys", "ls:system"), "System speaker"),
 }
 _DEFAULT_SOURCES = ("mic", "sys")
+_MAX_LOG = 1 << 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +178,10 @@ class FoldRun:
         self._heaps: dict[str, list[int]] = {}
         self._op_speakers: dict[str, None] = {}
         self._excluded: tuple[str, ...] = ()
+        # Lines in ``_final`` order, and each line whose speaker a resume
+        # changed (see live_speaker_assignments). Both only grow.
+        self._order: list[str] = []
+        self._log: list[str] = []
 
     # -- ops ---------------------------------------------------------------
 
@@ -395,6 +401,7 @@ class FoldRun:
                 excluded=excluded,
             )
         self._final, self._op_speakers, self._excluded = final, op_speakers, excluded
+        self._order = list(final)
         self._dirty.clear()
         self.carry.painted = self._dirty
         for op in self.active_ops:
@@ -417,7 +424,12 @@ class FoldRun:
         # Copies: the run keeps changing; a returned state must not.
         return LiveSpeakerState(
             speakers=self._speakers(spk_order),
-            assignments=dict(self._final),
+            assignments=TrackedAssignments(
+                self._final,
+                log=self._log,
+                version=len(self._log),
+                order=self._order,
+            ),
             splits=dict(self.splits),
             excluded=self._excluded,
         )
@@ -452,6 +464,7 @@ class FoldRun:
             self.assignments[eid] = self.assignments[tail]
             if self._final is not None:  # reserve its place, in line order
                 self._final[eid] = None
+                self._order.append(eid)
             if tail in self.following_protected:
                 self.following_protected.add(eid)
             self._dirty.add(eid)
@@ -470,9 +483,12 @@ class FoldRun:
             sid = canon(self.assignments[eid])
             if final.get(eid) != sid:
                 final[eid] = sid
+                self._log.append(eid)
                 if self._eligible(sid):
                     heapq.heappush(heaps.setdefault(sid, []), self.first_index[eid])
         self._dirty.clear()
+        if len(self._log) > _MAX_LOG:  # a fresh log: the next frame goes full
+            self._log = []
         firsts = []
         for sid, heap in list(heaps.items()):
             # Lazy deletion: a line that left this speaker is dropped on reading.

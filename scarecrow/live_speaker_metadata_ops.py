@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 
+from .live_speaker_assignments import TrackedAssignments
 from .participant_metadata import linked_metadata, validate_metadata
 
 OP_KEYS = {"op", "op_id", "ts", "metadata"}
@@ -81,7 +82,8 @@ def snapshot(state, *, max_bytes: int = 65536) -> dict[str, object]:
     )
     payload: dict[str, object] = {
         "speakers": spk,
-        "assignments": dict(state.assignments),
+        # A folded map is read-only and shared; any other is copied.
+        "assignments": _owned(state.assignments),
         "notices": getattr(state, "notices", 0),
         "splits": {
             str(parent): list(indexes)
@@ -117,5 +119,14 @@ def snapshot(state, *, max_bytes: int = 65536) -> dict[str, object]:
         if room < 0:
             break
         best += 1
-    payload["assignments"] = dict(items[-best:] if best else [])
+    if isinstance(state.assignments, TrackedAssignments):
+        payload["assignments"] = state.assignments.latest(best)
+    else:
+        payload["assignments"] = dict(items[-best:] if best else [])
     return payload
+
+
+def _owned(assignments):
+    if isinstance(assignments, TrackedAssignments):
+        return assignments
+    return dict(assignments)
