@@ -263,6 +263,7 @@ TEST_FILES=(
   tests/test_native_bridge_transport_guards.py
   tests/test_native_bridge_hygiene_and_logging.py
   tests/test_native_bridge_live_speaker_op.py
+  tests/test_native_bridge_live_speaker_deltas.py
   tests/test_mac_tui_parity_contract.py
   tests/test_mac_tui_parity_receipt.py
   tests/test_hooks_headless_contract.py
@@ -523,6 +524,9 @@ TEST_FILES=(
   tests/test_live_speaker_provisional.py
   tests/test_live_speaker_authority.py
   tests/test_live_speaker_naming.py
+  tests/test_live_speaker_fold_carry.py
+  tests/test_live_speaker_journal_reads.py
+  tests/test_live_speaker_backfill_batch.py
   tests/test_live_summary.py
   tests/test_live_summary_append.py
   tests/test_live_summary_activity.py

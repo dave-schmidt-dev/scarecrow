@@ -82,7 +82,7 @@
       "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
       "generator": "scripts/regenerate_bridge_golden_frames.py",
       "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
-      "sha256": "d5bb28e61387b4b839ed7549cea61f19f5f1b62929f24305de862255420b08f8"
+      "sha256": "b40260c2d17aceeb10cc49dc6b79d4ab3b0d667a9caa1ad753b625adb483a56a"
     },
     "tests/fixtures/bridge/capture_snapshot.json": {
       "kind": "synthetic",
@@ -131,6 +131,14 @@
       "generator": "scripts/regenerate_bridge_golden_frames.py",
       "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
       "sha256": "753375c2a054df9496e1561edc0632d3e14bb9a7e520bc397edc176c431e53e9"
+    },
+    "tests/fixtures/live_speaker_deltas.json": {
+      "kind": "synthetic",
+      "label": "LIVE_SPEAKER_DELTA_FRAMES",
+      "source": "seeded_random_speaker_snapshots_through_the_bridge_writer",
+      "generator": "tests/test_native_bridge_live_speaker_deltas.py fixture_frames()",
+      "description": "Invented speaker snapshots (line ids, Speaker 1-3, Alice/Bob roster) as the bridge writer framed them; no captured audio, transcript or user data.",
+      "sha256": "c7ca605027ed25390c44d2ccac38730762cd0994eecafbae9cf5a5e42d1b2a1e"
     }
   }
 }

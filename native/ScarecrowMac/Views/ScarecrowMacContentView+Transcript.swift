@@ -467,21 +467,26 @@ private struct ScarecrowHeldTranscriptPane<Content: View>: View {
     @ObservedObject var model: ScarecrowLocalRecorderViewModel
     var content: ([ScarecrowMacContentView.CaptureTimelineItem], Int) -> Content
     @State private var held = ScarecrowHeldTranscriptTimeline()
+    @State private var heldInput: Input?
 
+    /// What the projection depends on; the revision stands in for the items themselves.
     private struct Input: Equatable {
         var session: String?
         var following: Bool
-        var items: [ScarecrowMacContentView.CaptureTimelineItem]
+        var revision: Int
     }
 
     var body: some View {
         let input = Input(session: model.annotationSessionID, following: model.isFollowingTranscript,
-            items: ScarecrowMacContentView.captureTimelineItems(
+                          revision: model.captureTimelineRevision)
+        // An unrelated model change reuses the held projection: no item build or comparison.
+        let projection = input == heldInput ? held : held.updating(
+            ScarecrowMacContentView.captureTimelineItems(
                 turns: model.captureSpeakerTurns ?? [], annotations: model.savedAnnotations,
-                breaks: model.captureSpeakerBreaks))
-        let projection = held.updating(input.items, session: input.session, following: input.following)
+                breaks: model.captureSpeakerBreaks),
+            session: input.session, following: input.following)
         content(projection.items, projection.queuedCount)
-            .onAppear { held = projection }
-            .onChange(of: input) { _, _ in held = projection }
+            .onAppear { held = projection; heldInput = input }
+            .onChange(of: input) { _, _ in held = projection; heldInput = input }
     }
 }
