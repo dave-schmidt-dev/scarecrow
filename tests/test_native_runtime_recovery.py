@@ -498,6 +498,9 @@ def test_recover_interrupted_recording_refuses_corrupt_or_incomplete_wavs(
         _write_closed_wav(session.audio_path)
     _write_closed_wav(session.audio_sys_path)
     if incomplete:
+        # Bytes past a closed data chunk may be a real chunk: never salvaged.
+        with session.audio_path.open("ab") as raw:
+            raw.write(b"LIST\0\0\0\0")
         session.audio_path.with_name("audio.wav.incomplete").touch()
     transcript_before = session.transcript_path.read_text(encoding="utf-8")
     _mark_not_live(session)

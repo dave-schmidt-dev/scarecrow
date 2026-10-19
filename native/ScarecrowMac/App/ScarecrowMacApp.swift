@@ -100,7 +100,7 @@ struct ScarecrowMacApp: App {
                 Text("Scarecrow Mac test host")
                     .accessibilityIdentifier("mac-test-host")
             } else {
-                ScarecrowMacContentView(model: recorder)
+                ScarecrowMacContentView(model: recorder, loadsLibraryAtLaunch: true)
                     // The adaptor's delegate is only reliable once the scene
                     // is live; configure is idempotent across window reopens.
                     .onAppear { applicationDelegate.configure(recorder: recorder) }

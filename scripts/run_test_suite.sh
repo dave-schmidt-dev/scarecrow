@@ -233,6 +233,7 @@ TEST_FILES=(
   tests/test_native_runtime_lifecycle_decisions.py
   tests/test_native_runtime_processing_control.py
   tests/test_native_runtime_recovery.py
+  tests/test_wav_salvage.py
   tests/test_native_runtime_mute_switch.py
   tests/test_native_runtime_input_switch.py
   tests/test_native_runtime_rotation_boundary.py

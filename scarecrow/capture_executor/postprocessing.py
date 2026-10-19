@@ -24,6 +24,7 @@ from scarecrow.session import (
     durable_wav_capture_layout,
     read_active_marker,
 )
+from scarecrow.session.wav_salvage import salvage_interrupted_wavs
 
 from .primitives import log
 
@@ -431,14 +432,22 @@ class PostprocessingMixin:
                 )
                 return "protected"
             interrupted_recording = marker.get("phase") is None
-            wav_layout = (
-                durable_wav_capture_layout(child)
-                if (interrupted_recording or pending_summary_pin)
+            may_adopt_wavs = (
+                (interrupted_recording or pending_summary_pin)
                 and not checkpoint_exists
                 and not control_exists
                 and not session_is_live(child)
-                else None
             )
+            wav_layout = durable_wav_capture_layout(child) if may_adopt_wavs else None
+            if (
+                wav_layout is None
+                and may_adopt_wavs
+                and interrupted_recording
+                and not summary_pin_present
+                and salvage_interrupted_wavs(child)
+            ):
+                # A killed writer never closed its WAV headers (audit R13).
+                wav_layout = durable_wav_capture_layout(child)
             if (
                 pending_summary_pin
                 and not checkpoint_exists
