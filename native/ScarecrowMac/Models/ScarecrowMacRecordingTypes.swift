@@ -82,6 +82,15 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
 
     public var name: String { displayTitle ?? canonicalDirectoryName }
 
+    /// Legacy recordings awaiting review, and native captures cut off mid-recording.
+    public var needsRecovery: Bool {
+        switch recoveryDisposition {
+        case .legacyReprocess, .legacyUnavailable: true
+        case .nativeResume: [.interruptedRecording, .interruptedRecordingManual].contains(processingState)
+        case .none, .unavailable: false
+        }
+    }
+
     public init(
         id: String,
         canonicalDirectoryName: String,
@@ -116,6 +125,34 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         self.processingState = processingState
         self.processingPhase = processingPhase
         self.recoveryDisposition = recoveryDisposition
+    }
+}
+
+extension ScarecrowLegacyRecoveryNotice {
+    /// The Capture banner for every catalog row that needs recovery, or nil.
+    public static func catalogNotice(for rows: [ScarecrowMacRecordingRow]) -> ScarecrowLegacyRecoveryNotice? {
+        let remaining = rows.filter(\.needsRecovery)
+        guard !remaining.isEmpty else { return nil }
+        let legacy = remaining.filter { $0.recoveryDisposition != .nativeResume }
+        var sentences: [String] = []
+        let interrupted = remaining.count - legacy.count
+        if interrupted > 0 {
+            sentences.append(interrupted == 1
+                ? "1 recording was interrupted before it finished. Open Recordings and choose Recover to process it."
+                : "\(interrupted) recordings were interrupted before they finished. Open Recordings and choose Recover to process them.")
+        }
+        if !legacy.isEmpty {
+            let count = legacy.count
+            let noun = count == 1 ? "recording" : "recordings"
+            sentences.append("\(count) interrupted legacy \(noun) \(count == 1 ? "needs" : "need") review. Open Recordings to review available recovery options.")
+            if legacy.contains(where: { if case .legacyUnavailable = $0.recoveryDisposition { return true }; return false }) {
+                sentences.append("Some require manual review because their evidence is incomplete or protected.")
+            }
+            if legacy.contains(where: { $0.processingState == .awaitingDecision }) {
+                sentences.append("Reprocessing an earlier decision starts a new decision flow.")
+            }
+        }
+        return .init(count: remaining.count, message: sentences.joined(separator: " "))
     }
 }
 

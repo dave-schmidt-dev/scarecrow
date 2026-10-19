@@ -51,6 +51,7 @@ public struct ScarecrowMacContentView: View {
     @StateObject var componentsModel: ScarecrowModelsViewModel
     @StateObject var recordings: ScarecrowMacRecordingsViewModel
     @StateObject var libraryDetail: ScarecrowRecordingDetailViewModel
+    private var loadsLibraryAtLaunch = false
     @Environment(\.undoManager) private var undoManager
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) var reduceMotion
@@ -172,12 +173,16 @@ public struct ScarecrowMacContentView: View {
             panelWidth: (selection ?? .capture) == .capture ? effectiveLiveSummaryWidth : 0)
     }
 
-    public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil) {
+    /// `loadsLibraryAtLaunch` is the app's own window: it reads the library on
+    /// appear so an interrupted recording raises the recovery banner.
+    public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil,
+                loadsLibraryAtLaunch: Bool = false) {
         self.init(model: model, recordingsDirectory: recordingsDirectory,
                   componentClient: ScarecrowBridgeComponentObservationClient(bridge: model.bridge),
                   selectionClient: ScarecrowBridgeGGUFSelectionClient(bridge: model.bridge),
                   summaryTemplateClient: ScarecrowBridgeSummaryTemplateClient(bridge: model.bridge),
                   connectionClient: ScarecrowBridgeModelConnectionClient(bridge: model.bridge))
+        self.loadsLibraryAtLaunch = loadsLibraryAtLaunch
     }
 
     /// The standalone observation client is independent of capture and device routing.
@@ -271,7 +276,10 @@ public struct ScarecrowMacContentView: View {
             Self.initialCaptureFocusTarget(canStart: model.canStart),
             priority: .automatic)
         .frame(minWidth: 720, minHeight: 620)
-        .task { await model.connect() }
+        .task {
+            if loadsLibraryAtLaunch { recordings.refresh() }
+            await model.connect()
+        }
         .onChange(of: scenePhase, initial: true) { _, phase in
             nearby.setForegroundEligible(phase == .active)
             if phase == .active { model.refreshMicrophonePermission() }
@@ -408,13 +416,7 @@ public struct ScarecrowMacContentView: View {
     }
 
     private func reconcileLegacyRecoveryNotice() {
-        let remaining = recordings.rows.filter { row in
-            switch row.recoveryDisposition {
-            case .legacyReprocess, .legacyUnavailable: true
-            case .none, .nativeResume, .unavailable: false
-            }
-        }
-        guard !remaining.isEmpty else {
+        guard let notice = ScarecrowLegacyRecoveryNotice.catalogNotice(for: recordings.rows) else {
             if let previous = model.legacyRecoveryNotice,
                model.errorMessage == previous.message {
                 model.errorMessage = nil
@@ -422,17 +424,6 @@ public struct ScarecrowMacContentView: View {
             model.legacyRecoveryNotice = nil
             return
         }
-        let count = remaining.count
-        let noun = count == 1 ? "recording" : "recordings"
-        let hasManualReview = remaining.contains {
-            if case .legacyUnavailable = $0.recoveryDisposition { return true }
-            return false
-        }
-        let hasPendingDecision = remaining.contains { $0.processingState == .awaitingDecision }
-        var message = "\(count) interrupted legacy \(noun) \(count == 1 ? "needs" : "need") review. Open Recordings to review available recovery options."
-        if hasManualReview { message += " Some require manual review because their evidence is incomplete or protected." }
-        if hasPendingDecision { message += " Reprocessing an earlier decision starts a new decision flow." }
-        let notice = ScarecrowLegacyRecoveryNotice(count: count, message: message)
         guard model.legacyRecoveryNotice != notice else { return }
         if let previous = model.legacyRecoveryNotice,
            model.errorMessage == previous.message {
