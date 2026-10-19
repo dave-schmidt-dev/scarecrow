@@ -5,18 +5,25 @@ Only ``http://127.0.0.1[:port]`` and ``http://[::1][:port]`` are accepted. Names
 credentials, queries, fragments, paths, and every other scheme. The transport
 uses ``http.client`` directly: it never reads proxy environment variables,
 never follows redirects, never sends credentials, enforces a finite total
-deadline, supports cancellation, and caps the response size.
+deadline, supports cancellation, and caps the response size. The listener
+must be owned by the current user: the accepted server-side socket is verified
+before any request byte is sent, so a squatting process of another user never
+receives a transcript.
 """
 
 from __future__ import annotations
 
 import http.client
+import os
 import re
 import threading
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from urllib.parse import urlsplit
+
+import psutil
 
 
 class ServiceError(Exception):
@@ -98,6 +105,78 @@ class CancelToken:
         closer()
 
 
+_PEER_POLL_SECONDS = 0.02
+# A real local service accepts at once; a short window keeps an untrusted
+# listener from pinning a long generation timeout in a psutil polling loop.
+_PEER_VERIFY_SECONDS = 2.0
+
+
+def _peer_owned_by_current_user(local: tuple, endpoint: Endpoint) -> bool:
+    """Return True if the accepted peer socket belongs to a process of this user.
+
+    ``local`` is our client socket's ``(host, port)``. The server side of that
+    connection is the TCP entry whose local address is ``endpoint`` and whose
+    remote address is ``local``; its owning process must have our effective uid.
+    Fails closed: any unexpected lookup error returns False.
+    """
+    euid = os.geteuid()
+    want_local = (endpoint.host, endpoint.port)
+    try:
+        for proc in psutil.process_iter(["uids"]):
+            uids = proc.info.get("uids")
+            if uids is None or uids.effective != euid:
+                continue
+            try:
+                connections = proc.net_connections(kind="tcp")
+            except (
+                psutil.AccessDenied,
+                psutil.NoSuchProcess,
+                psutil.ZombieProcess,
+            ):
+                continue
+            for conn in connections:
+                if (
+                    conn.laddr
+                    and conn.raddr
+                    and tuple(conn.laddr[:2]) == want_local
+                    and tuple(conn.raddr[:2]) == local
+                ):
+                    return True
+    except Exception:  # fail closed on any lookup error
+        return False
+    return False
+
+
+def _verify_peer(
+    connection: http.client.HTTPConnection,
+    endpoint: Endpoint,
+    deadline: float,
+    cancel: CancelToken,
+) -> None:
+    """Poll until the connected listener is proven user-owned, or raise.
+
+    Bounded by ``_PEER_VERIFY_SECONDS``, ``deadline`` (monotonic) and
+    ``cancel``; never sleeps past them.
+    """
+    deadline = min(deadline, time.monotonic() + _PEER_VERIFY_SECONDS)
+    local = tuple(connection.sock.getsockname()[:2])
+    while True:
+        if cancel.cancelled:
+            raise ServiceError("cancelled")
+        if _peer_owned_by_current_user(local, endpoint):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        # Event.wait wakes immediately on cancel instead of sleeping it out.
+        cancel._event.wait(min(_PEER_POLL_SECONDS, remaining))
+    if cancel.cancelled:
+        raise ServiceError("cancelled")
+    raise ServiceError(
+        "service_untrusted", "loopback listener is not owned by this user"
+    )
+
+
 def request(
     endpoint: Endpoint,
     method: str,
@@ -110,9 +189,12 @@ def request(
 ) -> bytes:
     """Perform one bounded request and return the 2xx body bytes.
 
+    The listener's owner is verified after connect and before any byte is sent.
+
     Raises ``ServiceError`` with code ``timeout``, ``cancelled``,
-    ``service_unavailable``, ``service_lost``, ``redirect_rejected``,
-    ``authentication_required``, ``http_error`` or ``response_too_large``.
+    ``service_unavailable``, ``service_untrusted``, ``service_lost``,
+    ``redirect_rejected``, ``authentication_required``, ``http_error`` or
+    ``response_too_large``.
     """
     if not 0 < timeout <= 3600 or not 0 < max_bytes <= 64 * 1024**2:
         raise ServiceError("invalid_request", "timeout/size bound")
@@ -137,6 +219,7 @@ def request(
         fired.set()
         abort()
 
+    deadline = time.monotonic() + timeout
     timer = threading.Timer(timeout, on_deadline)
     timer.daemon = True
     timer.start()
@@ -146,6 +229,8 @@ def request(
         headers["Content-Type"] = "application/json"
     try:
         try:
+            connection.connect()
+            _verify_peer(connection, endpoint, deadline, cancel)
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
             status = response.status

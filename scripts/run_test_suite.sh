@@ -499,6 +499,7 @@ TEST_FILES=(
   tests/test_local_model_connections.py
   tests/test_service_summarizer.py
   tests/test_service_job_snapshots.py
+  tests/test_service_endpoint_peer_auth.py
   tests/test_live_speaker_labels.py
   tests/test_live_speaker_roster.py
   tests/test_live_speaker_roster_runtime.py
