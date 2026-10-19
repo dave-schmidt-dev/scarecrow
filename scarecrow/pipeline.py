@@ -58,6 +58,15 @@ class SummaryTimeoutError(NativePipelineIncompleteError):
     """The bounded summary model call timed out; its child was stopped."""
 
 
+def incomplete_generation_error(code: str) -> NativePipelineIncompleteError:
+    """Name a summary model timeout in the failed step; other codes stay generic."""
+    if code == "generation_timeout":
+        return SummaryTimeoutError("summary model call timed out")
+    return NativePipelineIncompleteError(
+        "summary generation or guarded selection incomplete"
+    )
+
+
 class NativePipelineControlRequestedError(RuntimeError):
     """A durable owner control should end the pipeline at a safe boundary."""
 
