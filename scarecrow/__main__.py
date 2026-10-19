@@ -353,7 +353,7 @@ reprocess options:
   --latest                     Use most recent session in ~/recordings
   --no-diarize                 Skip diarization, summarize only
   --model <name>               Summarizer model (e.g. gemma4)
-  --backend <gguf|mlx>         Summarizer backend
+  --backend <gguf|ollama|lmstudio>  Summarizer backend
 
 examples:
   scarecrow reprocess --latest Re-diarize + re-summarize latest session

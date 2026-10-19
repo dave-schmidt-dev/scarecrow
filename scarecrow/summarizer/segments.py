@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .backends import _GgufBackend, _MlxBackend
+from .backends import _GgufBackend
 
 
 def _extract_segment_events(events: list[dict], n_segments: int) -> list[list[dict]]:
@@ -28,7 +28,7 @@ def _summarize_events(
     session_dir: Path,
     events: list[dict],
     output_name: str,
-    be: _GgufBackend | _MlxBackend,
+    be: _GgufBackend,
 ) -> tuple[Path | None, str]:
     """Legacy write seam is closed; admitted generation owns segment calls."""
     from scarecrow.legacy_summary.pipeline import legacy_outputs

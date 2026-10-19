@@ -1,9 +1,7 @@
-"""Session summarizer — generates summary.md from transcript.jsonl using a local LLM.
+"""Legacy summarizer — writes summary.md from transcript.jsonl with a local LLM.
 
-Supports two backends:
-- **gguf** (default): llama-cpp-python with GGUF model files.
-- **mlx**: mlx-vlm for Apple Silicon native inference with optional TurboQuant
-  KV-cache compression.
+Runs the configured GGUF model (llama-cpp-python) or an explicit loopback
+service backend for deliberate legacy callers.
 """
 
 from __future__ import annotations
@@ -76,7 +74,8 @@ def summarize_session(
         output_name: Output filename — allows side-by-side benchmarking
                      (e.g. "summary_gemma.md") without overwriting production
                      summaries.
-        backend: ``"gguf"`` or ``"mlx"``.  Defaults to config value.
+        backend: ``"gguf"``, ``"ollama"`` or ``"lmstudio"``. Defaults to
+            the config value.
     """
 
     def _progress(msg: str) -> None:
