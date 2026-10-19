@@ -277,6 +277,32 @@ def test_final_flush_turns_carry_detection_pcm():
     core._jobs.close(wait=True)
     assert [turn.source for turn in turns] == ["mic", "sys"]
     _assert_detection_pcm(turns, AUDIO)
+    submitted = []
+
+    class Detector:
+        def submit(self, entry_id, source, pcm, rate, **_extra):
+            submitted.append((source, len(pcm)))
+
+    persisted = PersistedEvents()
+    sink = LiveTurnSink(FakePublisher(), LiveRecording(RID), persisted, Detector())
+    for i, turn in enumerate(turns):
+        event = {"source": turn.source, "elapsed": turn.elapsed, "text": turn.text}
+        persisted.record(event, f"line-{i}")
+        sink(turn)
+    assert sink.no_pcm == 0
+    assert submitted == [("mic", len(AUDIO)), ("sys", len(AUDIO))]
+
+
+def test_detection_pcm_ledger_is_reaped_with_its_job():
+    from tests.test_batching import AUDIO
+
+    core = coordinator([])
+    for elapsed in range(5):
+        assert core._submit("mic", AUDIO, elapsed)
+        core._mic_future.result(timeout=5)
+    assert set(core._jobs.pcm) == set(core._jobs.spans) <= core._jobs.futures
+    assert len(core._jobs.pcm) <= 1, "finished jobs kept their PCM"
+    finish(core)
 
 
 def test_terminal_tail_and_staged_turns_carry_detection_pcm():
