@@ -14,10 +14,35 @@ derived_data_root="${SCARECROW_DERIVED_DATA_ROOT:-$HOME/Library/Developer/Xcode/
 private_tmp_root="${SCARECROW_PRIVATE_TMP_ROOT:-/private/tmp}"
 user_tmp_root="${SCARECROW_USER_TEMP_ROOT:-$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)}"
 kill_command="${SCARECROW_KILL_COMMAND:-/bin/kill}"
+install_python="${SCARECROW_INSTALL_PYTHON:-$repo_root/.venv/bin/python}"
 candidate=''
 replace=0
 
 status() { printf '%s\n' "$*" >&2; }
+plist_value() {
+  /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null || true
+}
+# Never stop a recording: refuse unless every recordings root is provably idle.
+# scripts/active_recordings.py exits 0 idle, 3 active, anything else unknown.
+recording_guard() {
+  local stage="$1" output rc=0 session state
+  status "install.guard recordings stage=$stage"
+  output="$("$install_python" "$repo_root/scripts/active_recordings.py")" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3)
+      status 'install.error a recording is active; stop it in Scarecrow, then rerun the install'
+      while IFS=$'\t' read -r session state; do
+        if [[ -n "$session" ]]; then
+          printf 'install.error active=%s state=%s\n' "$session" "$state" >&2
+        fi
+      done <<<"$output"
+      ;;
+    *) status "install.error cannot confirm that no recording is active (status $rc)" ;;
+  esac
+  status 'install.error nothing was stopped or replaced'
+  return 1
+}
 usage() {
   status 'usage: scripts/install_mac_app.sh --candidate /path/to/ScarecrowMac.app [--replace]'
 }
@@ -65,6 +90,34 @@ codesign --verify --deep --strict "$candidate" >/dev/null 2>&1 || {
   exit 1
 }
 
+# Tie the app to the runtime it will launch: the candidate records the package
+# version it was built against, and it must match this checkout's.
+status 'install.verify versions'
+versions="$("$install_python" "$repo_root/scripts/check_versions.py" --repo-root "$repo_root")" || {
+  status 'install.error version metadata disagrees (see versions.error above)'
+  exit 1
+}
+package_version="${versions#package=}"
+package_version="${package_version%% *}"
+candidate_runtime="$(plist_value "$candidate" ScarecrowRuntimeVersion)"
+[[ "$candidate_runtime" == "$package_version" ]] || {
+  status "install.error candidate was built for runtime '${candidate_runtime:-missing}', this checkout is $package_version"
+  exit 1
+}
+
+# The candidate names the per-user shim (written below) or, for an Xcode build,
+# a checkout launcher that must exist.
+bridge_shim="$(scarecrow_bridge_shim_path)"
+bridge_launcher="$repo_root/scripts/native_bridge_launch.sh"
+candidate_launcher="$(plist_value "$candidate" ScarecrowBridgeLauncher)"
+if [[ "$candidate_launcher" != "$bridge_shim" ]]; then
+  [[ -n "$candidate_launcher" && -x "$candidate_launcher" ]] || {
+    status "install.error candidate bridge launcher is not executable: ${candidate_launcher:-missing}"
+    exit 1
+  }
+  status "install.warning candidate launcher is bound to a checkout path: $candidate_launcher"
+fi
+
 status "install.guard target=$target"
 if [[ -e "$target" ]]; then
   target_id="$(scarecrow_bundle_identifier "$target")"
@@ -90,6 +143,8 @@ if ((${#destination_conflicts[@]} > 0)); then
   exit 1
 fi
 
+recording_guard before-stop || exit 1
+
 status 'install.stop scan-running-copies'
 running=()
 while IFS= read -r pid; do
@@ -99,8 +154,13 @@ while IFS= read -r pid; do
 done < <(scarecrow_running_bundle_pids "$bundle_id")
 if ((${#running[@]} > 0)); then
   status "install.stop request-quit count=${#running[@]}"
-  osascript -e "tell application id \"$bundle_id\" to quit" >/dev/null 2>&1 || true
+  # Bounded: a quit confirmation sheet would otherwise hold the AppleEvent open.
+  osascript -e 'with timeout of 5 seconds' \
+    -e "tell application id \"$bundle_id\" to quit" -e 'end timeout' >/dev/null 2>&1 || true
+  status 'install.stop wait-for-exit seconds=5'
   if ! scarecrow_wait_for_bundle_exit "$bundle_id" 5; then
+    # A recording may have started since the first check; never signal it.
+    recording_guard before-term || exit 1
     status 'install.stop request-term'
     while IFS= read -r pid; do
       if [[ -n "$pid" ]]; then "$kill_command" -TERM "$pid" 2>/dev/null || true; fi
@@ -108,6 +168,7 @@ if ((${#running[@]} > 0)); then
       < <(scarecrow_running_bundle_pids "$bundle_id")
   fi
   if ! scarecrow_wait_for_bundle_exit "$bundle_id" 5; then
+    recording_guard before-kill || exit 1
     status 'install.stop request-kill'
     while IFS= read -r pid; do
       if [[ -n "$pid" ]]; then "$kill_command" -KILL "$pid" 2>/dev/null || true; fi
@@ -116,6 +177,14 @@ if ((${#running[@]} > 0)); then
   fi
   scarecrow_wait_for_bundle_exit "$bundle_id" 3 || {
     status 'install.error a running copy would not exit'
+    exit 1
+  }
+fi
+
+if [[ "$candidate_launcher" == "$bridge_shim" ]]; then
+  status "install.launcher shim=$bridge_shim checkout=$repo_root"
+  scarecrow_write_bridge_shim "$bridge_shim" "$bridge_launcher" || {
+    status "install.error could not write the bridge launcher shim: $bridge_shim"
     exit 1
   }
 fi
@@ -222,4 +291,4 @@ version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$targ
 # Read only. The plist is sealed by the code signature, so writing the stamp
 # here would break it; the build passes SCARECROW_BUILD_STAMP to xcodebuild.
 build_stamp="$(/usr/libexec/PlistBuddy -c 'Print :ScarecrowBuildStamp' "$target/Contents/Info.plist" 2>/dev/null || printf unknown)"
-status "install.complete path=$target version=$version build_stamp=$build_stamp"
+status "install.complete path=$target version=$version runtime=$package_version build_stamp=$build_stamp"

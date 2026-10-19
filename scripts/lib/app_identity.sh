@@ -261,3 +261,30 @@ scarecrow_sweep_registrations() {
   "$lsregister" -gc >/dev/null 2>&1 || true
   "$lsregister" -f "$keep" >/dev/null 2>&1
 }
+
+# The app's Info.plist names this per-user launcher rather than a checkout
+# path, so the signed app survives the checkout moving: the installer rewrites
+# the shim to point at the checkout it runs from, without a rebuild.
+scarecrow_bridge_shim_path() {
+  printf '%s\n' "${SCARECROW_BRIDGE_SHIM_PATH:-${HOME:?HOME is required}/Library/Application Support/Scarecrow/Launcher/native-bridge-launch}"
+}
+
+# Atomically write an owner-only shim that execs launcher. A wrapper, not a
+# symlink: native_bridge_launch.sh derives its checkout from BASH_SOURCE, and
+# exec keeps the pid and stdin the app's owner-token handshake relies on.
+scarecrow_write_bridge_shim() {
+  local shim="$1" launcher="$2" directory temporary
+  [[ -x "$launcher" ]] || return 1
+  directory="$(dirname "$shim")"
+  mkdir -p "$directory" || return 1
+  chmod 700 "$directory" || return 1
+  temporary="$(mktemp "$directory/.native-bridge-launch.XXXXXX")" || return 1
+  if ! {
+    printf '#!/bin/bash\n'
+    printf '# Written by scripts/install_mac_app.sh; rerun it after moving the checkout.\n'
+    printf 'exec %q "$@"\n' "$launcher"
+  } >"$temporary" || ! chmod 700 "$temporary" || ! mv -f "$temporary" "$shim"; then
+    rm -f -- "$temporary"
+    return 1
+  fi
+}

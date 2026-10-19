@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import plistlib
-import shutil
 import signal
 import subprocess
 import time
@@ -10,142 +9,25 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-LIBRARY = ROOT / "scripts/lib/app_identity.sh"
-INSTALLER = ROOT / "scripts/install_mac_app.sh"
-BUNDLE_ID = "com.zerodelta.scarecrow.mac"
-BUILD_STAMP_KEY = "ScarecrowBuildStamp"
-
-
-def _cleanup_production_bundles(root: Path) -> None:
-    for info_plist in list(root.rglob("Info.plist")):
-        try:
-            with info_plist.open("rb") as stream:
-                identifier = plistlib.load(stream).get("CFBundleIdentifier")
-        except (OSError, plistlib.InvalidFileException):
-            continue
-        if identifier == BUNDLE_ID:
-            shutil.rmtree(info_plist.parent.parent, ignore_errors=True)
+from tests._mac_installer_support import (
+    BUILD_STAMP_KEY,
+    BUNDLE_ID,
+    INSTALLER,
+    LIBRARY,
+    ROOT,
+    _bash,
+    _cleanup_production_bundles,
+    _installer_env,
+    _plant_bundle,
+    _plant_quarantined_bundle,
+    _write_lsregister,
+)
 
 
 @pytest.fixture(autouse=True)
 def _remove_planted_production_bundles(tmp_path: Path):
     yield
     _cleanup_production_bundles(tmp_path)
-
-
-def _plant_bundle(
-    path: Path, identifier: str = BUNDLE_ID, marker: str = "default"
-) -> None:
-    (path / "Contents/MacOS").mkdir(parents=True, exist_ok=True)
-    (path / "Contents/MacOS/build-marker").write_text(marker, encoding="utf-8")
-    with (path / "Contents/Info.plist").open("wb") as stream:
-        plistlib.dump(
-            {
-                "CFBundleIdentifier": identifier,
-                "CFBundleShortVersionString": "1.0",
-            },
-            stream,
-        )
-
-
-def _plant_quarantined_bundle(path: Path, *, marker: str, mtime: float) -> None:
-    """Create a non-launchable recoverable app with a controlled mtime."""
-    _plant_bundle(path, marker=marker)
-    info = path / "Contents/Info.plist"
-    info.rename(path / "Contents/Info.plist.scarecrow-disabled")
-    os.utime(path, (mtime, mtime))
-
-
-def _bash(
-    script: str, *, env: dict[str, str] | None = None
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["/bin/bash", "-c", script],
-        cwd=ROOT,
-        env={**os.environ, **(env or {})},
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-
-def _write_lsregister(path: Path) -> Path:
-    path.write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-state="${FAKE_LS_STATE:?}"
-if [[ -n "${FAKE_LS_CALL_LOG:-}" ]]; then printf '%s\\n' "$*" >> "$FAKE_LS_CALL_LOG"; fi
-case "$1" in
-  -dump)
-    while IFS= read -r app; do
-      [[ -n "$app" ]] || continue
-      printf '%s\\n' '--------------------'
-      printf 'identifier: com.zerodelta.scarecrow.mac\\n'
-      printf 'path: %s (0x1)\\n' "$app"
-    done < "$state"
-    ;;
-  -u)
-    if [[ "${FAKE_LS_KEEP_DUPLICATE:-0}" == 1 ]]; then
-      exit 1
-    fi
-    grep -Fvx "$2" "$state" > "$state.next" || true
-    mv "$state.next" "$state"
-    ;;
-  -f)
-    grep -Fvx "$2" "$state" > "$state.next" || true
-    printf '%s\\n' "$2" >> "$state.next"
-    mv "$state.next" "$state"
-    ;;
-  -gc) ;;
-  *) exit 2 ;;
-esac
-""",
-        encoding="utf-8",
-    )
-    path.chmod(0o755)
-    return path
-
-
-def _write_tool_shims(bin_dir: Path) -> None:
-    bin_dir.mkdir()
-    (bin_dir / "codesign").write_text(
-        "#!/usr/bin/env bash\n[[ ${FAKE_CODESIGN_FAIL:-0} != 1 ]]\n", encoding="utf-8"
-    )
-    (bin_dir / "ditto").write_text(
-        '#!/usr/bin/env bash\nset -e\ncp -R "$1" "$2"\n', encoding="utf-8"
-    )
-    (bin_dir / "osascript").write_text(
-        "#!/usr/bin/env bash\nexit 0\n", encoding="utf-8"
-    )
-    (bin_dir / "ps").write_text(
-        "#!/usr/bin/env bash\n# Hermetic: report no live processes.\nexit 0\n",
-        encoding="utf-8",
-    )
-    for tool in bin_dir.iterdir():
-        tool.chmod(0o755)
-
-
-def _installer_env(
-    tmp_path: Path, applications: Path, ls_state: Path
-) -> dict[str, str]:
-    bin_dir = tmp_path / "bin"
-    _write_tool_shims(bin_dir)
-    lsregister = _write_lsregister(tmp_path / "lsregister")
-    return {
-        "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        "SCARECROW_APPLICATIONS_DIR": str(applications),
-        "SCARECROW_REPOSITORY_ROOT": str(tmp_path / "repo"),
-        "SCARECROW_MAC_APP_QUARANTINE_DIR": str(
-            tmp_path / "repo/.logs/mac-app-quarantine"
-        ),
-        "SCARECROW_DERIVED_DATA_ROOT": str(tmp_path / "DerivedData"),
-        "SCARECROW_PRIVATE_TMP_ROOT": str(tmp_path / "private-tmp"),
-        "SCARECROW_USER_TEMP_ROOT": str(tmp_path / "user-tmp"),
-        "SCARECROW_LSREGISTER": str(lsregister),
-        "FAKE_LS_STATE": str(ls_state),
-        "FAKE_LS_CALL_LOG": str(tmp_path / "ls-call-log"),
-    }
 
 
 def test_quarantine_retains_recoverable_non_launchable_bundle(tmp_path: Path) -> None:

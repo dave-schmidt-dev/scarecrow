@@ -7,6 +7,7 @@ If you change requirements, launch methods, or architecture, update this too.
 
 from __future__ import annotations
 
+import os
 import shutil
 import stat
 import subprocess
@@ -76,6 +77,61 @@ def check_uv():
         print("  ✗ uv not found — install from https://docs.astral.sh/uv/")
         print()
         return False
+    print()
+    return True
+
+
+SPEECH_STACK_LINK = Path("vendor/speech-stack")
+
+
+def default_speech_stack_root(project_root=PROJECT_ROOT):
+    """``SCARECROW_SPEECH_STACK_ROOT``, else the canonical checkout's sibling.
+
+    The canonical checkout comes from git's common directory, so a linked
+    worktree (for example ``.claude/worktrees/<name>``) finds the same
+    ``speech-stack`` as the main checkout.
+    """
+    configured = os.environ.get("SCARECROW_SPEECH_STACK_ROOT")
+    if configured:
+        return Path(configured).expanduser()
+    result = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=project_root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=HOOK_COMMAND_TIMEOUT_SECONDS,
+    )
+    common = Path(result.stdout.strip()) if result.returncode == 0 else None
+    canonical = common.parent if common is not None else project_root
+    return canonical.parent / "speech-stack"
+
+
+def link_speech_stack(project_root=PROJECT_ROOT, target=None):
+    """Point ``vendor/speech-stack`` at the speech-stack checkout, idempotently.
+
+    ``pyproject.toml`` names the dependency by this repo-relative link instead
+    of an absolute path, so the checkout can live anywhere. An existing link
+    or directory is kept: it is the owner's choice.
+    """
+    print("LINKING SPEECH-STACK")
+    print("-" * 40)
+    link = project_root / SPEECH_STACK_LINK
+    target = (
+        Path(target) if target is not None else default_speech_stack_root(project_root)
+    )
+    if link.is_symlink() or link.exists():
+        print(f"  ✓ {SPEECH_STACK_LINK} -> {link.resolve()}")
+        print()
+        return link.resolve().is_dir()
+    if not (target / "pyproject.toml").is_file():
+        print(f"  ✗ speech-stack not found at {target}")
+        print("    Set SCARECROW_SPEECH_STACK_ROOT to its checkout and rerun.")
+        print()
+        return False
+    link.parent.mkdir(exist_ok=True)
+    link.symlink_to(target.resolve(), target_is_directory=True)
+    print(f"  ✓ {SPEECH_STACK_LINK} -> {target.resolve()}")
     print()
     return True
 
@@ -249,6 +305,8 @@ def main():
     if not check_python_version():
         return 1
     if not check_uv():
+        return 1
+    if not link_speech_stack():
         return 1
     if not install_deps():
         return 1

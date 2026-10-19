@@ -55,6 +55,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - One-pass allowlisted summary templates, exact stored-request inspection (paged, digest-bound cursors) and a context plan that rejects overflow, chunks oversized input losslessly and synthesizes hierarchically without truncation; the Mac detail version list shows exact requests.
 
 ### Changed
+- The installed Mac app no longer names the checkout it was built from: it runs the bridge through a per-user launcher shim that the installer points at the current checkout, so moving the checkout needs a reinstall, not a rebuild.
+- `speech-stack` is referenced through the gitignored repo-relative link `vendor/speech-stack`, created by `scripts/setup.py` (from `SCARECROW_SPEECH_STACK_ROOT` or the main checkout's sibling), instead of an absolute path in `pyproject.toml` and `uv.lock`.
+- Package, runtime, Mac and CHANGELOG versions are checked together by `scripts/check_versions.py` before every Mac build and install. The app records the runtime version it was built against, and the installer refuses a candidate built for a different one.
 - Sidecars, summaries, reviewed tasks, speaker names, settings and decision records share one durable write path (`scarecrow/atomic_io.py`): a hidden same-directory temp file, `F_FULLFSYNC` on macOS, an atomic rename and a directory sync. Writes that used to rewrite `summary.md`, `task_review.json`, diarization sidecars and speaker-name overrides in place can no longer leave a torn file after a crash or power loss.
 - Bridge logs use the Mac app's line format (UTC ISO-8601 milliseconds, level, process tag) and record bridge and runtime INFO. Outside debug, repeated "Slow …" warnings are limited to one per minute per message and marked `[sampled suppressed=N]`; debug logs keep every line. The Mac app writes INFO at once on a background queue and flushes on quit.
 - Mac 0.6.0 prepares the combined Recordings, guarded app-audio and phone-save reliability release. GPU scheduling defaults remain unchanged; actual GPU and owner/device qualification are reported separately.
@@ -104,6 +107,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- The Mac installer no longer kills a recording in progress. It refuses to quit or replace the app while any recording or post-processing run is live, or when it cannot prove none is, and checks again before escalating to TERM or KILL. The quit request is bounded so a confirmation sheet cannot stall it.
 - Leaving Recordings for Capture or Settings no longer discards the open recording: unsaved corrections, the loaded document and the chosen tab return with it, and a newer tab choice is not overwritten on return.
 - Share Audio progress, Cancel and errors now appear on the recording being shared. Repeat Share, opening another recording, search, filter and Refresh are unavailable until it finishes, while scrolling and playback stay usable.
 - Daily and weekly reports read the selected summary version, so newer recordings no longer lose their summary and tasks. A tampered version is skipped with a warning.

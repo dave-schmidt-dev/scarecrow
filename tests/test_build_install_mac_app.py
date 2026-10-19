@@ -18,6 +18,30 @@ def executable(path: Path, body: str) -> Path:
     return path
 
 
+PACKAGE = "9.9.9"
+
+
+def write_version_metadata(checkout: Path, *, runtime: str = PACKAGE) -> None:
+    """Tied package, runtime and CHANGELOG versions for the synthetic checkout."""
+    (checkout / "pyproject.toml").write_text(
+        f'[project]\nname = "scarecrow"\nversion = "{PACKAGE}"\n'
+    )
+    (checkout / "scarecrow").mkdir(exist_ok=True)
+    (checkout / "scarecrow/__init__.py").write_text(f'__version__ = "{runtime}"\n')
+    (checkout / "CHANGELOG.md").write_text(
+        f"# Changelog\n\n## [Unreleased]\n\n## [{PACKAGE}] - 2026-01-01\n"
+        "\n### Added\n- Mac 0.3.1 ships.\n"
+    )
+
+
+def GUARD_ENV(tmp_path: Path) -> dict[str, str]:  # noqa: N802
+    """Guard inputs: a stub verdict and a shim path containing a space."""
+    return {
+        "SCARECROW_INSTALL_PYTHON": "/bin/bash",
+        "SCARECROW_BRIDGE_SHIM_PATH": str(tmp_path / "Application Support/shim"),
+    }
+
+
 def environment(
     tmp_path: Path, *, build_exit: int = 0, install_exit: int = 0
 ) -> dict[str, str]:
@@ -41,6 +65,16 @@ def environment(
         "/* Mac Release */ = {CURRENT_PROJECT_VERSION = 1; "
         "MARKETING_VERSION = 0.3.1;};\n"
     )
+    write_version_metadata(checkout)
+    (checkout / "scripts/lib").mkdir()
+    for name in ("lib/app_identity.sh", "check_versions.py"):
+        shutil.copy2(ROOT / "scripts" / name, checkout / "scripts" / name)
+    # The real guard is covered by tests/test_mac_installer_guards.py; here it
+    # is a stub so these tests control its verdict.
+    executable(
+        checkout / "scripts/active_recordings.py",
+        'printf \'%s\' "${FAKE_ACTIVE_OUTPUT:-}"\nexit "${FAKE_ACTIVE_EXIT:-0}"\n',
+    )
     git_env = {
         **os.environ,
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -52,7 +86,7 @@ def environment(
     assert real_git is not None
     for args in (
         ["init", "-q"],
-        ["add", "scripts", "native"],
+        ["add", "scripts", "native", "pyproject.toml", "scarecrow", "CHANGELOG.md"],
         [
             "-c",
             "user.name=Test",
@@ -80,6 +114,7 @@ def environment(
         f"""
 printf 'build\\n' >> {log!s}
 printf '%s\\n' "$*" >> {tmp_path / "build-args.log"!s}
+printf '%s\\n' "$@" >> {tmp_path / "build-argv.log"!s}
 previous=''
 for value in "$@"; do
   case "$value" in CONFIGURATION_BUILD_DIR=*) output="${{value#*=}}";; esac
@@ -114,6 +149,7 @@ exit {install_exit}
         "SCARECROW_OPEN": str(fake_open),
         "SCARECROW_MAC_TEMP_PARENT": str(tmp_path),
         "SCARECROW_APPLICATIONS_DIR": str(tmp_path / "Applications"),
+        **GUARD_ENV(tmp_path),
     }
 
 
@@ -144,6 +180,7 @@ def environment_reuse(tmp_path: Path) -> dict[str, str]:
         "SCARECROW_OPEN": str(tmp_path / "open"),
         "SCARECROW_MAC_TEMP_PARENT": str(tmp_path),
         "SCARECROW_APPLICATIONS_DIR": str(tmp_path / "Applications"),
+        **GUARD_ENV(tmp_path),
     }
 
 
@@ -526,3 +563,57 @@ def test_untracked_native_source_changes_stamp(tmp_path: Path) -> None:
     assert (
         f"SCARECROW_BUILD_STAMP={expected}" in (tmp_path / "build-args.log").read_text()
     )
+
+
+def test_build_names_the_launcher_shim_and_runtime_version(tmp_path: Path) -> None:
+    """The plist gets a per-user shim, not this checkout, plus the runtime version.
+
+    Each xcodebuild argument is logged on its own line, so a shim path with a
+    space must arrive as one argument rather than being split.
+    """
+    result = run_wrapper(environment(tmp_path))
+
+    assert result.returncode == 0, result.stderr
+    argv = (tmp_path / "build-argv.log").read_text().splitlines()
+    shim = tmp_path / "Application Support/shim"
+    assert f"SCARECROW_BRIDGE_LAUNCHER={shim}" in argv
+    assert f"SCARECROW_RUNTIME_VERSION={PACKAGE}" in argv
+    assert f"mac-deploy.versions package={PACKAGE} mac=0.3.1" in result.stderr
+
+
+def test_active_recording_stops_the_deploy_before_building(tmp_path: Path) -> None:
+    env = environment(tmp_path)
+    env["FAKE_ACTIVE_EXIT"] = "3"
+    env["FAKE_ACTIVE_OUTPUT"] = "/r/2026-10-19_0900\trecording\n"
+
+    result = run_wrapper(env)
+
+    assert result.returncode == 1
+    assert "a recording is active" in result.stderr
+    assert "active=/r/2026-10-19_0900 state=recording" in result.stderr
+    assert not (tmp_path / "calls.log").exists()
+    assert_clean(tmp_path)
+
+
+def test_unknown_recording_state_stops_the_deploy_before_building(
+    tmp_path: Path,
+) -> None:
+    env = environment(tmp_path)
+    env["FAKE_ACTIVE_EXIT"] = "1"
+
+    result = run_wrapper(env)
+
+    assert result.returncode == 1
+    assert "cannot confirm that no recording is active" in result.stderr
+    assert not (tmp_path / "calls.log").exists()
+
+
+def test_untied_versions_stop_the_deploy_before_building(tmp_path: Path) -> None:
+    env = environment(tmp_path)
+    write_version_metadata(tmp_path / "checkout", runtime="9.9.8")
+
+    result = run_wrapper(env)
+
+    assert result.returncode == 1
+    assert "pyproject 9.9.9 != scarecrow.__version__ 9.9.8" in result.stderr
+    assert not (tmp_path / "calls.log").exists()
