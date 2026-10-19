@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +26,7 @@ from .backends import (
     bind_summary_job,
 )
 from .context_plan import SYNTHESIS_SEPARATOR, group_outputs, plan_prompts
-from .footer import log
+from .footer import _parse_footer_stats, log
 from .output_check import (
     OUTPUT_FAILURE_CODES,
     check_phase_output,
@@ -49,6 +50,7 @@ from .requests import (
 )
 from .segments import _extract_segment_events
 from .templates import validate_template
+from .version_footer import GenerationStats
 from .versions import SummaryVersion, publish_summary_version, read_summary_version
 
 
@@ -398,11 +400,15 @@ def generate_summary_version(
         with bind_summary_job(job, owner=owner, progress=progress):
             backend = _create_backend(ctx_size=value["context_budget"])
             backend.load()
+            started = time.monotonic()
+            stats = GenerationStats(
+                backend, value["prompts"], Path(job.selection.asset.path).name
+            )
             outputs = []
             for index, prompt in enumerate(value["prompts"]):
                 phase = "initial" if len(value["prompts"]) == 1 else f"segment-{index}"
                 with bind_request_journal(journal, identity, phase):
-                    output, _ = invoke_admitted_backend(
+                    output, tokens = invoke_admitted_backend(
                         backend,
                         journal,
                         identity,
@@ -411,6 +417,7 @@ def generate_summary_version(
                         prompt["user"],
                         value["context_budget"],
                     )
+                stats.add(tokens)
                 check_phase_output(journal.read())
                 output = _strip_reasoning(output)
                 if not output or output == _REASONING_ONLY_PLACEHOLDER.strip():
@@ -434,7 +441,7 @@ def generate_summary_version(
                         else f"synthesis-{level}-{number}"
                     )
                     with bind_request_journal(journal, identity, phase):
-                        text, _ = invoke_admitted_backend(
+                        text, tokens = invoke_admitted_backend(
                             backend,
                             journal,
                             identity,
@@ -443,6 +450,7 @@ def generate_summary_version(
                             SYNTHESIS_SEPARATOR.join(group),
                             value["context_budget"],
                         )
+                    stats.add(tokens)
                     check_phase_output(journal.read())
                     text = _strip_reasoning(text)
                     if not text or text == _REASONING_ONLY_PLACEHOLDER.strip():
@@ -459,7 +467,12 @@ def generate_summary_version(
         requests_digest = validate_call_evidence(
             records, job=value["job"], context_budget=value["context_budget"]
         )
-        summary += value.get("footer_suffix", "")
+        # Targeted edits keep the parent's footer; fresh generations record
+        # their own so every export re-renders the same Data band.
+        if "footer_suffix" in value:
+            summary += value["footer_suffix"]
+        else:
+            summary += stats.footer(summary, time.monotonic() - started)
         version = publish_admitted_summary(
             session,
             value,
@@ -558,7 +571,7 @@ def publish_admitted_summary(
             staging,
             summary_text=summary,
             events=value["events"],
-            stats={},
+            stats=_parse_footer_stats(summary),
             provenance=provenance,
             html_renderer=html_renderer,
             pdf_adapter=pdf_adapter,
