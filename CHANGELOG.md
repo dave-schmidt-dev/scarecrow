@@ -97,6 +97,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   packages already had no production Mac cloud consumer or acknowledgement (an
   existing no-consumer retention gap) and remain retained; the exact receipt is
   still required before purge.
+- The iPhone no longer falls back to iCloud. It sends recordings to the Mac only over the authenticated nearby connection, and the iOS and Mac apps no longer carry CloudKit code or iCloud entitlements. Recordings waiting to send stay on the phone and retry over nearby.
+- The test-only Python phone-package importer and support for legacy `corrections.json` files are gone. No existing recording used `corrections.json`; the Trash tombstone helpers that production still uses now live in `scarecrow/trash_tombstones.py`.
+- The read-only live speaker and echo suggestion prototype, Python and Mac, is gone. It was never turned on during capture, so no recording carries its data.
+- Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
 - iPhone recordings waiting for the Mac now send themselves. Scarecrow retries them one at a time at launch, when the app returns to the foreground and after pairing, finishes an in-flight send briefly in the background, and adds "Retry all (n)" to Recordings. If the Mac is not nearby, the rows stay ready without an error card.
