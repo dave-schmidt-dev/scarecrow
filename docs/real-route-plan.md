@@ -1,0 +1,342 @@
+# REAL-ROUTE plan: production per-app system-audio filtering
+
+Status: plan only (2026-10-19). Nothing here opens `Config.ROUTING_HOST_GATE_OPEN`
+(`scarecrow/config.py:225`, still `False`). The gate flip is a separate owner
+decision after the hardware run in M6.
+
+## 1. Where the code actually stands
+
+The TASKS row says three pieces are missing. The current tree already has all three
+in some form:
+
+| Row claim | Current tree |
+|---|---|
+| No system-capture `PassiveSourceClock` producer | `scarecrow/sys_audio.py:370` `bind_source_clock` builds one; `capture_executor/monitoring.py:529` binds it for `sys`. `system_audio_writer.py:179` calls `clock.acknowledge(...)` after each archive write, so writer-acknowledged envelopes are real, not stubbed. The `scarecrow/tap_routing.py` module docstring ("the actual clock producer ... remain absent") is stale. |
+| No real CATap readback mints `catap-readback` | `tap_routing_binding.py:353` `verify_production` reads, sets, and reads back `tdsc` on the owned tap through `LazyCoreAudioTapAPI`, checks aggregate topology (`acom`, `tap#`) and mints a `catap-readback` `BindingReceipt` only when `_declared_native_api` holds. |
+| `observed_inventory` has no caller | `tap_routing_owner.py:278` `_prepare_inventory` builds it with `strict_process_observations` and the HAL/workspace subscriptions. |
+
+So the gap is not new CoreAudio code. These are the gaps that keep every path
+unreachable:
+
+1. **No qualification producer.** Production code never assigns
+   `owner._qualified_app_audio_route = "same-tap"` or `owner._routing_candidate_id`.
+   Only tests do (`tests/test_routing_activation.py:364,405`,
+   `tests/test_capture_controls.py:605`). Every production path checks this first and
+   returns `unavailable` without it: `OwnerTapRouting.reconcile` (`tap_routing_owner.py:177`),
+   `admit_owner_boundary` (`routing_activation.py:382`) and `_routing_details`
+   (`capture_executor/controls.py:411`).
+2. **Inventory bootstrap deadlock.** `app_routing_available()` (`controls.py:57`)
+   needs `gate AND _app_inventory.has_provider`. The default `AudioAppInventory()` has no
+   provider. The real provider is only swapped in inside `_prepare_inventory`, which
+   runs only after qualification and only for a non-All reconcile. The Mac UI hides
+   Only/Except while availability is false. Even with the gate open, the user can
+   never pick an app, so the provider never gets installed.
+3. **No real-hardware evidence** that setting `tdsc` with bundle IDs on an existing,
+   live, mic-clocked tap actually filters audio. The README C2.3 list is still pending:
+   include/exclude, self playback, helper and conferencing identities, relaunch,
+   same-tap and acoustic checks.
+4. **The host gate stays closed.** That is intentional.
+
+Already safe, no work needed:
+
+- **All → Only mid-recording.** A recording that starts in All has no boundary
+  (`legacy_unqualified`). Changing the routing fields calls
+  `OwnerTapRouting.preferences_changed` → `install_boundary`
+  (`system_routing_boundary.py:513`), which installs a strict, baseline-restorable
+  boundary and fences system audio until readback is admitted. It never records All
+  under an Only label.
+- **Only → All restore when no filter was ever attempted.** This goes through
+  `baseline_restore_reason` (`capture_executor/routing_restore.py:51`), so the
+  "Use all apps" click un-fences mid-recording.
+
+## 2. Interim UX (gate closed)
+
+**M0: done, merged.** ROUTING-DEAD-END (`5d2364cd`, in `main`) did the following:
+
+- added `app_routing_available` to the controls snapshot (false in production);
+- made the Mac Audio controls offer All only;
+- made the app drop a filter queued before readback;
+- made a saved Only/Except show "MIC ONLY / System audio off: app filtering unavailable"
+  with a one-click "Use all apps" in the popover and on the capture screen.
+
+Tests: `tests/test_capture_routing_availability.py` and
+`native/ScarecrowMacTests/ScarecrowCaptureRoutingDeadEndTests.swift` (6 tests).
+Saved prefs are never rewritten. INV-6 holds: the fence stays visible and never
+silently becomes All.
+
+Residuals:
+
+- **M0b (recommended, about 0.5 day): server-side refusal of new filters while
+  unavailable.** In `CaptureControlsMixin.update_capture_preferences`, raise
+  `ValueError("app filtering unavailable")` when `app_routing_available()` is false and
+  the change sets `routing_mode` to `include`/`exclude` or writes a non-empty bundle
+  list. Rules:
+  - Accept gain-only changes and `routing_mode: all`, even while the stored mode is a
+    filter, so the reset path and gain edits keep working.
+  - Never rewrite an existing saved file.
+  - This closes the hole for older Mac builds without the flag, and for any other
+    bridge client.
+
+  Tension: the method's docstring promises "persist intent even when application
+  lacks routing capability receipts". That promise is for the gate-open case, where
+  intent may be ahead of readback. M0b refuses only when filtering can never apply on
+  this host. Update the docstring to match.
+
+  Tests:
+  - extend `tests/test_capture_routing_availability.py` so that, with the gate closed,
+    include/exclude writes are refused and the store revision is unchanged;
+  - gain-only writes on a stored `include` succeed;
+  - `routing_mode: all` succeeds;
+  - with the gate open and an injected provider, include is accepted;
+  - a Swift test in `ScarecrowCaptureRoutingDeadEndTests.swift` shows that a refused
+    update surfaces through the existing command-error path. It must not need a new
+    wire field.
+- **Owner action:** the owner's existing include file still needs one click on
+  "Use all apps" (by design; we do not touch `.state/capture-preferences.json`).
+- **iOS:** has no routing controls (`native/ScarecrowiOS` has no routing fields).
+  Nothing is needed there.
+
+## 3. Milestones to make filtering real
+
+Order: de-risk on hardware first (M1). Do not wire the seam before we know macOS
+honors the filter. Every Python milestone runs
+`SCARECROW_TEST_PYTHON=$PWD/.venv/bin/python bash scripts/run_test_suite.sh` and, where
+Swift changes, the headless `native_mvp_gate.py mac` lane. No XCUITest and no screen
+capture.
+
+### M1: Host routing spike (answers "does it work at all?")
+
+- **New file:** `scripts/hw_app_routing_probe.py`, an opt-in diagnostic in the style of
+  `scripts/hw_mic_recovery_reliability.py`. It is not a gate.
+- **What it does:**
+  - Runs while Scarecrow is **not** recording (INV-9: no second tap during capture).
+  - Creates its own mic+tap aggregate through `audio_tap.create_mic_tap_aggregate`.
+  - Binds `CATapRoutingBinding(LazyCoreAudioTapAPI())`.
+  - Plays a generated tone through a bundled player (for example, QuickTime Player
+    opening a scratch `.m4a`).
+  - For All / include(player) / include(other) / exclude(player) / restore-All, it does
+    the following:
+    - sets `tdsc`;
+    - reads it back;
+    - measures the tap stream's RMS for 3 s;
+    - times how long the change takes to settle;
+    - watches for stream glitches or callback gaps on the mic side.
+- **Also records:**
+  - which bundle ID `strict_process_observations` reports for browser and conferencing
+    audio (for example, a Chrome or Safari tab playing audio, and Zoom), and whether an
+    app-level bundle ID matches its helper processes;
+  - whether `processRestoreEnabled` and mute behavior read back as written.
+- **Output:**
+  - a JSON receipt under `.logs/real-route/`;
+  - scratch audio in a `scratch-dir` that is deleted on exit;
+  - nothing written to the recordings library.
+- **Gates:** the run is audible and needs System Audio Recording permission for the
+  invoking terminal or Python host, so it needs the owner's OK to run once. It is
+  otherwise agent-runnable.
+- **Exit criteria:**
+  - Include and exclude change measured RMS as expected (tone present vs. at the
+    noise floor).
+  - Readback equals what was written.
+  - The mic stream has no dropout.
+  - If any of these fail, stop and re-plan. M2–M5 assume they pass.
+- **Source rule:** CATapDescription field semantics come from `_DESCRIPTION_FIELDS`
+  (`tap_routing_binding.py:81`) and the macOS SDK headers, not from memory. The probe
+  logs the SDK header version it ran against.
+- **Headless test:** `tests/test_hw_app_routing_probe.py` imports the script with an
+  injected fake API. It checks that the script refuses to run without `--i-understand`,
+  writes only under `.logs/` and scratch, and always tears down the aggregate on
+  error. Register it in `scripts/run_test_suite.sh`.
+
+### M2: Same-tap qualification producer (core milestone)
+
+- **New module:** `scarecrow/tap_route_qualification.py`, so that
+  `tap_routing_binding.py` (639 lines) and `capture_executor/monitoring.py` (630 lines)
+  stay under 800.
+- **Function:** `qualify_same_tap(handle, api, *, capture_generation, build_id)` returns
+  `(route, candidate_id)` or `None`. It returns a value only when all of these hold:
+  - the host gate is open (checked first, so a gate-closed `main` makes **zero** new
+    HAL reads and behaves exactly as today);
+  - `_declared_native_api(api)`;
+  - `api.supports_bundle_routing()` (macOS 26 or later);
+  - the handle is the `MicTapHandle` this process allocated;
+  - `aggregate_composition` shows exactly the mic sub-device plus this tap UUID;
+  - the tap's initial `tdsc` reads back as the global, empty-exclude description we
+    created.
+- **Candidate id:** 40 hex characters, derived from tap UUID, aggregate UID, capture
+  generation and build id. It matches the `BindingReceipt.candidate_id` checks in
+  `routing_activation.binding_reason`.
+- **Call site:** `CaptureExecutor._make_aec` (`monitoring.py:532`), next to
+  `_tap_routing.bind_existing`, as a two-line call.
+- **Clearing:** the route and candidate id are cleared on every tap or aggregate
+  teardown, rebuild, rotation, recovery tier and close, before any new handle is bound.
+  A stale candidate must never qualify a new tap.
+- **Headless tests:** new `tests/test_tap_route_qualification.py`.
+  - The gate closed means no API call at all (strict mock).
+  - A substituted API method yields `None`.
+  - macOS earlier than 26 yields `None`.
+  - Topology with two taps, a wrong master, or a foreign tap UUID yields `None`.
+  - A readback mismatch yields `None`.
+  - Teardown, rebuild, rotation and recovery each clear the route. Reuse the
+    `tests/test_app_aec_routing_teardown_rebuild.py` and
+    `test_app_aec_routing_recovery_tiers.py` rigs.
+  - The candidate id changes across capture generations.
+  - Register the file in `scripts/run_test_suite.sh`.
+
+### M3: Production inventory at startup (fixes the bootstrap deadlock)
+
+- **Install point:** in `CaptureControlsMixin.bind_runtime` (`controls.py:35`), when
+  the gate is open and `LazyCoreAudioTapAPI().supports_bundle_routing()`, install the
+  production `observed_inventory(strict_process_observations, subscribe_process_list,
+  subscribe_workspace, on_change=request_refresh)`. Use `start(refresh=False)` so no
+  HAL query runs in the bind path.
+- **Retire the old path:** remove the lazy swap in `_prepare_inventory` and keep a
+  single construction helper. Do not keep both paths.
+- **Idle refresh:** refreshes run only under owner COMMAND admission. Add an admitted
+  `refresh_capture_inventory` path to the existing command or poll worker, so the
+  picker can list running apps while idle.
+- **Availability:** `app_routing_available()` additionally requires
+  `supports_bundle_routing()`, so hosts before macOS 26 keep filters hidden even with
+  the gate open.
+- **Wire format:** check that the snapshot and inventory payloads already flow without
+  touching `runtime_protocol.py` or `native_bridge/framing.py`. Both are
+  wire_smoke-pinned (`benchmarks/_pipeline_qualification/wire_smoke.py`). If a
+  protocol change turns out to be unavoidable, stop: re-pinning `SOURCE_HASHES` needs
+  owner approval.
+- **Headless tests:** extend `tests/test_capture_routing_availability.py` and
+  `tests/test_audio_app_inventory.py`.
+  - Gate closed: `has_provider` is false and no subscribe call happens (strict mocks
+    for `subscribe_process_list` and `subscribe_workspace`).
+  - Gate open on an injected macOS 26 host: the provider is installed at bind, not at
+    reconcile, and availability is true.
+  - An injected macOS 25 host gives availability false.
+  - An observer callback invalidates the inventory and requests a refresh without
+    querying.
+  - The idle admitted refresh populates the snapshot.
+  - Close unsubscribes, and retained callbacks are fenced.
+
+### M4: End-to-end headless chain at the executor level
+
+- **Executor test:** one test drives a fake-HAL `CaptureExecutor` with an injected
+  `Config(ROUTING_HOST_GATE_OPEN=True)` instance (never the module default) through:
+  - start in All;
+  - Only(app) → boundary installs;
+  - reconcile → readback;
+  - `admit_owner_boundary` → writer barrier → real `SystemAudioWriter` acknowledgement;
+  - `_routing_details` reports `applied` for `include`.
+- **Native provenance in tests:** a test-only seam marks the fake API as native. It must
+  live in the test module, not production, and must not weaken `_declared_native_api`.
+- **Negative cases,** each of which must leave system audio fenced with a visible
+  error and never `applied` All:
+  - no qualification;
+  - gate closed;
+  - substituted API;
+  - inventory revision bump mid-reconcile;
+  - preferences revision bump;
+  - capture generation bump;
+  - writer thread dead;
+  - readback mismatch;
+  - restoration failure.
+- **Coverage audit:** first check the existing coverage in
+  `tests/test_tap_routing_owner.py` (20 tests), `tests/test_routing_activation.py` (22)
+  and `tests/test_capture_controls.py`. Add only the missing executor-level path.
+- **Stale docstrings:** fix the docstrings in `tap_routing.py` and
+  `tap_routing_owner.reconcile` ("Phase 2 does not set this capability") to name the
+  M2 producer.
+- **INV-6 gate test:** add one gate test to the INV-6 `gate_test` list if it proves the
+  "filter failure fences, never All" rule end to end.
+
+### M5: Picker identities and UX (Mac, CLEAR)
+
+- **Grouping:** use M1's helper findings to decide how one picker row maps to bundle
+  IDs. For example, does "Google Chrome" need its helper bundle IDs, and do Zoom and
+  Teams helpers play the call audio? Grouping, if needed, lives in Python
+  (`audio_app_inventory.py`, 449 lines), so the readback compares the full set. The Mac
+  picker only shows rows.
+- **Picker states:** the picker keeps showing missing selections, unknown activity and
+  unavailable rows (README contract). Add an "applied / updating / failed (system audio
+  off)" status line, using the existing `_routing_details` states.
+- **AEC disclosure:** filtering changes the AEC reference. Show a one-line note in the
+  filter popover: unselected playback may echo into the mic.
+- **CLEAR:** read `~/.agent/skills/clear/SKILL.md` before any UI change.
+- **Headless tests:**
+  - Python grouping tests in `tests/test_audio_app_inventory.py`;
+  - Swift view-model and render tests in `ScarecrowCaptureRenderTests.swift` and
+    `ScarecrowCaptureColdStartRoutingTests.swift` for the applied, updating, failed and
+    helper-grouped rows.
+  - No XCUITest.
+
+### M6: Owner hardware run (justifies opening the gate)
+
+- **Setup:**
+  - an installed **candidate build** whose only difference from `main` is
+    `ROUTING_HOST_GATE_OPEN = True`, built from a local, unpushed branch;
+  - host on macOS 26 or later (current host: 27.0.1);
+  - System Audio Recording permission granted to Scarecrow.
+- **Duration:** about 90 minutes, attended. The recordings go to the owner's library,
+  so the owner chooses when to run it.
+- **Evidence:** each step records a pass/fail line in `.logs/real-route/owner-run.json`
+  with the recording id. Audio checks use `scripts/analyze_capture_quality.py` RMS on
+  `audio_sys` spans where a tone is involved.
+
+| # | Step | Pass when |
+|---|---|---|
+| 1 | Fresh All recording, no filter | Unchanged from today; no inventory dependency |
+| 2 | Only = conferencing app (Zoom or Teams call), Music playing | `audio_sys` holds call audio; Music tone absent (at the noise floor); UI shows applied |
+| 3 | Except = Music during the same call | Call present, Music absent |
+| 4 | Scarecrow's own playback (any in-app audio) | Never captured in any mode |
+| 5 | Browser call (Meet in Chrome or Safari): Only = browser | Call audio captured, so helper identities resolve |
+| 6 | Quit and relaunch the filtered app mid-recording | Routing holds by bundle ID after the PID changes, or fences visibly; never All |
+| 7 | App launched after recording start appears in the picker | Inventory updates live |
+| 8 | Only → All mid-recording | Same-tap restoration readback; system audio resumes; no new tap (INV-9) |
+| 9 | Mic or device change (AirPods connect) with a filter active | Tap rebuild re-qualifies and re-applies, or fences visibly |
+| 10 | Revoke System Audio Recording mid-filter, then relaunch | MIC ONLY fence with a reason; never silent All |
+| 11 | Relaunch Scarecrow with a saved Only | Filter applied at start before system frames are admitted |
+| 12 | Speakers, no headphones: call plus excluded Music | Mic transcript has no excess echo vs. All baseline (subjective plus AEC residual metric) |
+| 13 | Stop, then Batch B processes the recording | `archive_spans.json` shows the routing-revision context change; no unknown spans beyond the policy switch |
+
+All 13 must pass. Any "fences visibly" outcome counts as a pass only if the UI named
+it.
+
+### M7: Gate flip (owner decision, separate commit)
+
+- **One commit:** set `ROUTING_HOST_GATE_OPEN = True`, plus `CHANGELOG.md` (minor bump),
+  the README "App-audio routing" paragraph, and the INV-6 and INV-9 rationale text
+  ("global production host gate remains false" → accepted on <date>, run receipt path).
+- **No mixing:** not part of any milestone above and not bundled with code changes.
+- **Rollback:** revert that one commit. M0's dead-end UX takes over again automatically.
+
+## 4. Constraints carried through every milestone
+
+- **Hard limits:** do not touch real recordings or `.state/capture-preferences.json`;
+  no XCUITest or screen capture before M6.
+- **Pinned files:** `runtime_protocol.py`, `native_bridge/framing.py`,
+  `scarecrow/__init__.py`, `meeting_types.py` and `mic_speaker_defaults.py` are
+  wire_smoke-pinned. No milestone plans to edit them. Any need to edit one becomes an
+  owner question.
+- **File size:** 500-line target, 800 ceiling. `recorder.py` is at 791 and gets no
+  additions (the system path lives in `sys_audio.py` and executor modules anyway).
+- **Test registration:** every new test file goes into `scripts/run_test_suite.sh` in
+  the same commit (verify the file-count delta).
+- **Documentation:** each milestone updates the README routing paragraph where behavior
+  changes and adds a HISTORY entry (main checkout).
+
+## 5. Effort
+
+| Milestone | Agent effort | Notes |
+|---|---|---|
+| M0b server refusal | 0.5 day | Independent; can ship now |
+| M1 host spike | 1 day + one short attended permission/audio OK | Go/no-go for the rest |
+| M2 qualification producer | 2 days | Biggest wiring risk: clearing across rebuild, rotation and recovery |
+| M3 startup inventory | 1–1.5 days | |
+| M4 executor chain | 1–1.5 days | Smaller if existing tests already cover most links |
+| M5 picker and helpers | 1–2 days | Depends on M1 helper findings |
+| M6 owner run | ~90 min attended + 1–2 days fix buffer | |
+| M7 gate flip | 0.5 day | Owner-authored |
+
+Total: about 8–11 agent-days plus two attended sessions (M1 permission/audio OK, M6
+run). The range depends mainly on M1:
+
+- If bundle routing on a live tap does not filter, or helpers do not match, M2–M5
+  change shape (for example, a per-app tap design, which INV-9 currently forbids), and
+  this plan is re-cut.
+- If M1 passes cleanly, expect the low end.
