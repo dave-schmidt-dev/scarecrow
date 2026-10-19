@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from scarecrow.annotations import project_annotations
+from scarecrow.atomic_io import atomic_write_text, fsync_directory
 from scarecrow.diarizer.session_run import _diarization_path
 from scarecrow.summarizer.footer import log
 
@@ -438,7 +439,7 @@ def _write_error_summary(
         f"python3 scripts/resummarize.py {session_dir}\n"
         f"```\n"
     )
-    summary_path.write_text(content, encoding="utf-8")
+    atomic_write_text(summary_path, content)
     return summary_path
 
 
@@ -558,10 +559,9 @@ def compress_legacy_audio(session_dir, source, progress):
         ):
             raise ValueError("derivative extent/format mismatch")
         from scarecrow.recorder_writer import fsync_audio
-        from scarecrow.session.archive_spans import sync_directory
 
         fsync_audio(destination)
-        sync_directory(destination.parent)
+        fsync_directory(destination.parent)
         progress(f"Compressed derivative written to {destination}")
         return destination
     except Exception:

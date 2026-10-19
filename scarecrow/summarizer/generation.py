@@ -8,10 +8,12 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
+from scarecrow.atomic_io import fsync_directory
 from scarecrow.meeting_types import meeting_type_from_events
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.recording_document_projection import project_events
@@ -25,20 +27,30 @@ from .backends import (
     bind_summary_job,
 )
 from .context_plan import SYNTHESIS_SEPARATOR, group_outputs, plan_prompts
-from .footer import log
+from .footer import _parse_footer_stats, log
+from .output_check import (
+    OUTPUT_FAILURE_CODES,
+    check_phase_output,
+    check_summary_sections,
+)
 from .postprocess import render_version_exports
-from .prompts import _SYNTHESIS_PROMPT, _append_meeting_policy, _build_prompt
+from .prompts import (
+    _SYNTHESIS_PROMPT,
+    _append_meeting_policy,
+    _build_prompt,
+    _guidance_blocks,
+)
 from .requests import (
     RequestJournal,
     bind_request_journal,
     canonical,
     digest,
     safe_id,
-    sync_directory,
     validate_call_evidence,
 )
 from .segments import _extract_segment_events
 from .templates import validate_template
+from .version_footer import GenerationStats
 from .versions import SummaryVersion, publish_summary_version, read_summary_version
 
 
@@ -249,8 +261,7 @@ def admit_generation(
         (
             _SYNTHESIS_PROMPT
             + ("\n\nPermanent context:\n" + context if context else "")
-            + ("\n\nTask guidance:\n" + task_guidance if task_guidance else "")
-            + ("\n\n" + live_draft if live_draft else "")
+            + _guidance_blocks(task_guidance, live_draft)
         ),
         meeting_type,
     )
@@ -288,7 +299,7 @@ def _journal(session: Path, admission_id: str) -> RequestJournal:
     if root.is_symlink():
         raise ValueError("journal_root_symlink")
     root.mkdir(mode=0o700, exist_ok=True)
-    sync_directory(session)
+    fsync_directory(session)
     return RequestJournal(root / (safe_id(admission_id) + ".jsonl"))
 
 
@@ -365,9 +376,10 @@ def generate_summary_version(
             if records[0].get("binding_digest") != admission.sha256:
                 raise ValueError("admission_collision")
             return GenerationOutcome(None, "unknown", "incomplete_admission")
+    # The bundle's input.json is the admission; the journal binds it by digest
+    # only, so requests.json no longer carries a second full copy (audit C11).
     journal.append(
-        {"kind": "admitted", "binding_digest": admission.sha256, "admission": value},
-        require_empty=True,
+        {"kind": "admitted", "binding_digest": admission.sha256}, require_empty=True
     )
     backend = None
     version = None
@@ -389,11 +401,15 @@ def generate_summary_version(
         with bind_summary_job(job, owner=owner, progress=progress):
             backend = _create_backend(ctx_size=value["context_budget"])
             backend.load()
+            started = time.monotonic()
+            stats = GenerationStats(
+                backend, value["prompts"], Path(job.selection.asset.path).name
+            )
             outputs = []
             for index, prompt in enumerate(value["prompts"]):
                 phase = "initial" if len(value["prompts"]) == 1 else f"segment-{index}"
                 with bind_request_journal(journal, identity, phase):
-                    output, _ = invoke_admitted_backend(
+                    output, tokens = invoke_admitted_backend(
                         backend,
                         journal,
                         identity,
@@ -402,6 +418,8 @@ def generate_summary_version(
                         prompt["user"],
                         value["context_budget"],
                     )
+                stats.add(tokens)
+                check_phase_output(journal.read())
                 output = _strip_reasoning(output)
                 if not output or output == _REASONING_ONLY_PLACEHOLDER.strip():
                     raise ValueError("empty_generation")
@@ -424,7 +442,7 @@ def generate_summary_version(
                         else f"synthesis-{level}-{number}"
                     )
                     with bind_request_journal(journal, identity, phase):
-                        text, _ = invoke_admitted_backend(
+                        text, tokens = invoke_admitted_backend(
                             backend,
                             journal,
                             identity,
@@ -433,6 +451,8 @@ def generate_summary_version(
                             SYNTHESIS_SEPARATOR.join(group),
                             value["context_budget"],
                         )
+                    stats.add(tokens)
+                    check_phase_output(journal.read())
                     text = _strip_reasoning(text)
                     if not text or text == _REASONING_ONLY_PLACEHOLDER.strip():
                         raise ValueError("empty_generation")
@@ -440,11 +460,20 @@ def generate_summary_version(
                 outputs = merged
                 level += 1
                 summary = outputs[0]
+        if value.get("template") is None and value.get("origin") != "targeted":
+            # Custom templates define their own sections; targeted edits keep
+            # whatever structure the parent had.
+            check_summary_sections(summary)
         records = journal.read()
         requests_digest = validate_call_evidence(
             records, job=value["job"], context_budget=value["context_budget"]
         )
-        summary += value.get("footer_suffix", "")
+        # Targeted edits keep the parent's footer; fresh generations record
+        # their own so every export re-renders the same Data band.
+        if "footer_suffix" in value:
+            summary += value["footer_suffix"]
+        else:
+            summary += stats.footer(summary, time.monotonic() - started)
         version = publish_admitted_summary(
             session,
             value,
@@ -462,23 +491,26 @@ def generate_summary_version(
             }
         )
     except Exception as exc:
+        reason = exc.args[0] if isinstance(exc, ValueError) and exc.args else None
+        code = reason if reason in OUTPUT_FAILURE_CODES else "generation_failed"
         try:
             journal.append(
                 {
                     "kind": "failed",
-                    "code": "generation_failed",
+                    "code": code,
                     "exception_digest": digest(str(exc).encode()),
                 }
             )
         except Exception:
             log.warning("Generation terminal journal unavailable: journal_failed")
         log.warning(
-            "Immutable generation failed: generation_failed digest=%s",
+            "Immutable generation failed: %s digest=%s",
+            code,
             digest(str(exc).encode()),
         )
         # Publication might have succeeded before fsync/journal failure. Report
         # unknown until a subsequent read reconciles it; never claim selection.
-        return GenerationOutcome(version, "unknown", "generation_failed")
+        return GenerationOutcome(version, "unknown", code)
     finally:
         if backend is not None:
             try:
@@ -540,7 +572,7 @@ def publish_admitted_summary(
             staging,
             summary_text=summary,
             events=value["events"],
-            stats={},
+            stats=_parse_footer_stats(summary),
             provenance=provenance,
             html_renderer=html_renderer,
             pdf_adapter=pdf_adapter,

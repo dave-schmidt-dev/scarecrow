@@ -330,7 +330,7 @@ def test_sidecar_written_atomically(tmp_path: Path, monkeypatch) -> None:
         )
         assert source.parent == directory
         assert destination == directory / "live_summary.json"
-        assert not list(directory.glob(".live_summary-*"))
+        assert not list(directory.glob(".*.tmp"))
         document = sidecar(directory)
         assert set(document) == {
             "schema",

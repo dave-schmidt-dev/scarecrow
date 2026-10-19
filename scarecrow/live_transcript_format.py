@@ -6,12 +6,13 @@ identity/text/speaker binding so a human edit or regroup invalidates it atomical
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import re
 from collections import OrderedDict
+from pathlib import Path
 
+from scarecrow.atomic_io import atomic_write_text
 from scarecrow.live_summary_requests import Request, StructuralError
 from scarecrow.live_transcript_windows import (
     MAX_WINDOW_BYTES,
@@ -357,27 +358,15 @@ class LiveTranscriptFormatMixin:
             )
 
     def _save_format_cache(self):
-        import os
-        import tempfile
-        from pathlib import Path
-
         if self._session_dir is None:
             return
-        fd, name = tempfile.mkstemp(dir=self._session_dir, prefix=".transcript-format-")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(
-                    self.format_snapshot(),
-                    handle,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(name, Path(self._session_dir) / "live_transcript_format.json")
-        finally:
-            with contextlib.suppress(OSError):
-                os.unlink(name)
+        atomic_write_text(
+            Path(self._session_dir) / "live_transcript_format.json",
+            json.dumps(
+                self.format_snapshot(), ensure_ascii=False, separators=(",", ":")
+            ),
+            mode=0o600,
+        )
 
     def _start_format(self, window):
         import threading

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from pathlib import Path
 
+from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.recording_export.render import canonical, sha256
 from scarecrow.recording_export.storage import _regular
 
@@ -45,6 +47,9 @@ _BUILTINS = (
 )
 
 
+log = logging.getLogger(__name__)
+
+
 def _text(value, limit):
     if (
         not isinstance(value, str)
@@ -56,7 +61,7 @@ def _text(value, limit):
     return value
 
 
-def validate_template(value):
+def validate_report_template(value):
     """Return detached canonical data after rejecting unknown/coerced fields."""
     if not isinstance(value, dict) or set(value) != {
         "schema_version",
@@ -95,7 +100,7 @@ def validate_template(value):
 def builtins():
     """Return independent default definitions in stable display order."""
     return [
-        validate_template(
+        validate_report_template(
             {
                 "schema_version": 1,
                 "id": identifier,
@@ -108,7 +113,12 @@ def builtins():
 
 
 def load_templates(root: Path):
-    """Read at most sixteen contained JSON custom files; never execute templates."""
+    """Read at most sixteen contained JSON custom files; never execute templates.
+
+    A custom file that is not a regular, valid, uniquely identified template is
+    skipped with a warning naming the file, so one bad file never hides the
+    built-ins or the other custom templates (round-2 audit C15).
+    """
     result = builtins()
     directory = Path(root) / ".report-templates"
     try:
@@ -121,13 +131,19 @@ def load_templates(root: Path):
             raise ValueError("report_custom_template_capacity")
         ids = {item["id"] for item in result}
         for name in names:
-            if not name.endswith(".json") or "/" in name:
-                raise ValueError("invalid_report_template_file")
-            value = validate_template(
-                json.loads(_regular(fd, name, MAX_TEMPLATE_BYTES))
-            )
-            if value["id"] in ids:
-                raise ValueError("report_template_id_collision")
+            try:
+                if not name.endswith(".json") or "/" in name:
+                    raise ValueError("invalid_report_template_file")
+                value = validate_report_template(
+                    json.loads(_regular(fd, name, MAX_TEMPLATE_BYTES))
+                )
+                if value["id"] in ids:
+                    raise ValueError("report_template_id_collision")
+            except (OSError, ValueError, RecordingDocumentError) as exc:
+                log.warning(
+                    "Skipped custom report template %r: %s", name, type(exc).__name__
+                )
+                continue
             ids.add(value["id"])
             result.append(value)
         return result
@@ -137,4 +153,4 @@ def load_templates(root: Path):
 
 def template_digest(template):
     """Identify exact validated template bytes."""
-    return sha256(canonical(validate_template(template)))
+    return sha256(canonical(validate_report_template(template)))

@@ -13,7 +13,7 @@ import json
 import threading
 import time
 
-from scarecrow import live_summary_publication as publication
+from scarecrow import atomic_io
 from scarecrow.live_summary import LiveSummaryScheduler
 from scarecrow.live_summary_publication import DRAIN_TIMEOUT_SECONDS
 from tests.test_live_summary import FakeChild, FakeTranscriber, sections
@@ -126,14 +126,14 @@ def test_a_write_already_running_at_end_never_commits_or_emits(
     scheduler = _scheduler()
     emitted: list[dict] = []
     in_fsync, gate = threading.Event(), threading.Event()
-    real_fsync = publication.os.fsync
+    real_fsync = atomic_io.os.fsync
 
     def slow_fsync(fd) -> None:
         in_fsync.set()
         gate.wait(10)
         real_fsync(fd)
 
-    monkeypatch.setattr(publication.os, "fsync", slow_fsync)
+    monkeypatch.setattr(atomic_io.os, "fsync", slow_fsync)
     scheduler._session_dir = tmp_path
     scheduler._emit_callback = emitted.append
     writer = threading.Thread(

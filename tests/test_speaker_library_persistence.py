@@ -94,8 +94,7 @@ def test_save_replaces_tmp(tmp_path: Path) -> None:
     _admit_ok(lib, "Carol", 3)
     lib.save()
 
-    tmp_path_file = lib_path.with_suffix(".tmp")
-    assert not tmp_path_file.exists(), ".tmp should be gone after save()"
+    assert not list(tmp_path.glob("*.tmp")), ".tmp should be gone after save()"
     assert lib_path.exists()
 
 

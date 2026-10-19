@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import re
 from pathlib import Path
 
+from scarecrow.atomic_io import atomic_write_bytes
 from scarecrow.source_sample_clock import (
     ClockContext,
     canonical_digest,
@@ -46,29 +46,12 @@ def canonical_asset_id(value):
     return stem
 
 
-def sync_directory(directory):
-    fd = os.open(directory, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def atomic_json(path, value):
     """Atomic file and directory commit; caller serializes mutation ownership."""
     data = json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
     if len(data) > MAX_REGISTRY_BYTES:
         raise ArchiveSpanError("registry capacity exceeded")
-    temporary = path.with_name(path.name + ".tmp")
-    try:
-        with temporary.open("wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        sync_directory(path.parent)
-    finally:
-        temporary.unlink(missing_ok=True)
+    atomic_write_bytes(path, data)
 
 
 def _read_json(path, limit):

@@ -9,11 +9,12 @@ import stat
 import unicodedata
 import uuid
 
+from scarecrow.atomic_io import full_fsync
 from scarecrow.recording_export.render import canonical, sha256
 from scarecrow.recording_export.storage import _budget, _existing, _write_file
 
 from .render import render_report, source_rows
-from .schema import template_digest, validate_template
+from .schema import template_digest, validate_report_template
 
 CONTRACT_VERSION = 1
 SYSTEM = (
@@ -42,7 +43,7 @@ def freeze_template(template, *, goal="", cadence=None):
         raise ValueError("invalid_report_cadence")
     return {
         "report_contract": CONTRACT_VERSION,
-        "definition": validate_template(template),
+        "definition": validate_report_template(template),
         "metadata": {"goal": goal, "cadence": cadence},
     }
 
@@ -134,7 +135,7 @@ def publish_report(session, frozen, raw, model_text):
     try:
         try:
             os.mkdir("reports", mode=0o700, dir_fd=session_fd)
-            os.fsync(session_fd)
+            full_fsync(session_fd)
         except FileExistsError:
             pass
         root_fd = os.open(
@@ -159,10 +160,10 @@ def publish_report(session, frozen, raw, model_text):
         )
         _write_file(stage_fd, "report.md", content)
         _write_file(stage_fd, "manifest.json", manifest)
-        os.fsync(stage_fd)
+        full_fsync(stage_fd)
         os.rename(stage, report_id, src_dir_fd=root_fd, dst_dir_fd=root_fd)
         stage = None
-        os.fsync(root_fd)
+        full_fsync(root_fd)
         return receipt
     finally:
         if stage_fd is not None:

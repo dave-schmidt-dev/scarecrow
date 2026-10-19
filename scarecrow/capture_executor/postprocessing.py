@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 
+from scarecrow.atomic_io import atomic_write_bytes
 from scarecrow.capture_resources import ResourceState
 from scarecrow.decision_runtime import DurableDecisionAdapter
 from scarecrow.processing_steps import SUMMARY_SKIPPED, ProcessingSteps
@@ -685,12 +685,10 @@ class PostprocessingMixin:
                 "sys_audio_enabled": self._sys_audio,
                 "skip_summary": self.skip_summary,
             }
-            temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-            with temp.open("w", encoding="utf-8") as handle:
-                json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp, path)
+            atomic_write_bytes(
+                path,
+                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(),
+            )
         return {"action": effective, "pending": True}
 
     def processing_control(self) -> str | None:

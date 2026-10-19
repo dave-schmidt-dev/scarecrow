@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -17,6 +16,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from scarecrow.atomic_io import atomic_write_bytes
 from scarecrow.runtime_protocol import DecisionKind, DecisionRequest, DecisionResult
 
 log = logging.getLogger(__name__)
@@ -196,12 +196,10 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
     @staticmethod
     def _atomic_write(path: Path, payload: Mapping[str, object]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        with temp.open("w", encoding="utf-8") as handle:
-            json.dump(dict(payload), handle, sort_keys=True, separators=(",", ":"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, path)
+        atomic_write_bytes(
+            path,
+            json.dumps(dict(payload), sort_keys=True, separators=(",", ":")).encode(),
+        )
 
     def bind_session(self, session_dir: Path | str) -> None:
         """Bind and load unresolved requests left by an earlier process."""

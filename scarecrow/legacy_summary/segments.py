@@ -8,6 +8,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+from scarecrow.atomic_io import atomic_write_text
 from scarecrow.summarizer.backends import _GgufBackend, _MlxBackend
 from scarecrow.summarizer.footer import FOOTER_MARKER, log
 from scarecrow.summarizer.prompts import _build_prompt
@@ -63,6 +64,6 @@ def _summarize_events(
     from .pipeline import validate_legacy_output
 
     out_path = validate_legacy_output(session_dir, output_name)
-    out_path.write_text(summary_text, encoding="utf-8")
+    atomic_write_text(out_path, summary_text)
     log.info("Segment summary written to %s", out_path)
     return out_path, summary_text

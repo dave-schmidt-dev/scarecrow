@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
 import stat
 import threading
-import uuid
 from collections import OrderedDict
 from pathlib import Path
 
+from .atomic_io import atomic_write_bytes
 from .recording_document import (
     MAX_DOCUMENT_BYTES,
     RECORDING_DOCUMENT_FILENAME,
@@ -100,7 +99,6 @@ def _write_sidecar_atomic(
     if len(encoded) > MAX_DOCUMENT_BYTES:
         raise DocumentCapacityError("resulting document exceeds maximum byte budget")
     directory = os.open(session_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    temporary = f".{RECORDING_DOCUMENT_FILENAME}.{uuid.uuid4().hex}.tmp"
     try:
         try:
             existing = os.stat(
@@ -134,49 +132,15 @@ def _write_sidecar_atomic(
                             "upgrade predecessor differs from retained backup"
                         )
                     if saved is None:
-                        backup_tmp = f".{backup}.{uuid.uuid4().hex}.tmp"
-                        try:
-                            fd = os.open(
-                                backup_tmp,
-                                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                0o600,
-                                dir_fd=directory,
-                            )
-                            with os.fdopen(fd, "wb") as handle:
-                                handle.write(prior)
-                                handle.flush()
-                                os.fsync(handle.fileno())
-                            os.replace(
-                                backup_tmp,
-                                backup,
-                                src_dir_fd=directory,
-                                dst_dir_fd=directory,
-                            )
-                            os.fsync(directory)
-                        finally:
-                            with contextlib.suppress(FileNotFoundError):
-                                os.unlink(backup_tmp, dir_fd=directory)
-        descriptor = os.open(
-            temporary,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
+                        atomic_write_bytes(backup, prior, mode=0o600, dir_fd=directory)
+        atomic_write_bytes(
+            RECORDING_DOCUMENT_FILENAME,
+            encoded,
+            mode=0o600,
             dir_fd=directory,
+            publish=publish,
         )
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        with publish() if publish else contextlib.nullcontext():
-            os.replace(
-                temporary,
-                RECORDING_DOCUMENT_FILENAME,
-                src_dir_fd=directory,
-                dst_dir_fd=directory,
-            )
-        os.fsync(directory)
     finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(temporary, dir_fd=directory)
         os.close(directory)
 
 

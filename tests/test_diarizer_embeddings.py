@@ -445,14 +445,17 @@ class TestEmbeddingsSidecar:
 
         self._patch_session(monkeypatch, tmp_path, labels=labels, embeddings=emb)
 
-        original_write_text = _Path.write_text
+        from scarecrow.diarizer import session_run
 
-        def _selective_write_text(self, data, *args, **kwargs):  # type: ignore[override]
-            if self.name.startswith("embeddings_") and self.name.endswith(".json"):
+        original_write_text = session_run.atomic_write_text
+
+        def _selective_write_text(path, data, *args, **kwargs):
+            name = _Path(path).name
+            if name.startswith("embeddings_") and name.endswith(".json"):
                 raise OSError("disk full")
-            return original_write_text(self, data, *args, **kwargs)
+            return original_write_text(path, data, *args, **kwargs)
 
-        monkeypatch.setattr(_Path, "write_text", _selective_write_text)
+        monkeypatch.setattr(session_run, "atomic_write_text", _selective_write_text)
 
         with caplog.at_level(logging.ERROR, logger="scarecrow.diarizer"):
             result = diarize_session(

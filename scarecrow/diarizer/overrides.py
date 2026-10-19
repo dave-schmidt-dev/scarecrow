@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from scarecrow.atomic_io import atomic_write_text
+
 from .diar_pipeline import log
 
 # ---------------------------------------------------------------------------
@@ -85,9 +87,7 @@ def save_segment_overrides(
     """
     payload = {"version": _SEG_OVERRIDES_VERSION, "segments": segments_provenance}
     path = session_dir / _SEG_OVERRIDES_FILENAME
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, json.dumps(payload, indent=2))
 
 
 def save_speaker_overrides(session_dir: Path, mappings: dict[str, str]) -> None:
@@ -99,6 +99,4 @@ def save_speaker_overrides(session_dir: Path, mappings: dict[str, str]) -> None:
     cleaned = {str(k): str(v).strip() for k, v in mappings.items() if str(v).strip()}
     payload = {"version": _OVERRIDES_VERSION, "mappings": cleaned}
     path = _overrides_path(session_dir)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, json.dumps(payload, indent=2))

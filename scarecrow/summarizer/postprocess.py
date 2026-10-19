@@ -122,7 +122,12 @@ def render_version_exports(
         or any(directory.iterdir())
     ):
         raise ValueError("fresh_export_staging_required")
+    from scarecrow import config
+
     html_renderer = html_renderer or render_session_report
+    # An explicit adapter is the caller's choice; the default honours the
+    # same PDF_REPORT_ENABLED switch as the legacy path (audit C13).
+    pdf_disabled = pdf_adapter is None and not config.PDF_REPORT_ENABLED
     pdf_adapter = pdf_adapter or render_pdf
     artifacts = {"summary.md": summary_text.encode("utf-8")}
     receipts = {
@@ -158,8 +163,16 @@ def render_version_exports(
                 "exception_digest": digest(str(exc).encode()),
             }
             (directory / name).unlink(missing_ok=True)
-            log.warning("Version derivative failed: render_failed")
+            log.warning(
+                "Version derivative failed: render_failed %s %s",
+                name,
+                type(exc).__name__,
+            )
     name = "summary.pdf"
+    if pdf_disabled:
+        receipts[name] = {"available": False, "code": "pdf_disabled"}
+        log.debug("Version PDF skipped: PDF_REPORT_ENABLED=False")
+        return artifacts, receipts
     try:
         if "summary.print.html" not in artifacts:
             raise ValueError("print_unavailable")
@@ -181,5 +194,5 @@ def render_version_exports(
             "exception_digest": digest(str(exc).encode()),
         }
         (directory / name).unlink(missing_ok=True)
-        log.warning("Version derivative failed: pdf_failed")
+        log.warning("Version derivative failed: pdf_failed %s", type(exc).__name__)
     return artifacts, receipts
