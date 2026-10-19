@@ -122,18 +122,6 @@ def test_render_explicit_task_still_amber_callout(tmp_path: Path) -> None:
     assert 'class="task-flag-callout"' not in text
 
 
-def test_leftover_task_notes_excludes_zero_content() -> None:
-    """_leftover_task_notes must not surface zero-content TASK notes as leftovers."""
-    from scarecrow.html_report import _leftover_task_notes
-
-    events = [
-        {"type": "note", "tag": "TASK", "elapsed": 30, "text": ""},  # flag — skip
-        {"type": "note", "tag": "TASK", "elapsed": 60, "text": "Real task"},  # keep
-    ]
-    leftover = _leftover_task_notes(events, known=[])
-    assert leftover == ["Real task"]
-
-
 def test_build_task_correspondence_excludes_zero_content() -> None:
     """_build_task_correspondence must ignore zero-content TASK notes."""
     from scarecrow.html_report import _build_task_correspondence

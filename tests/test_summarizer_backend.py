@@ -117,7 +117,7 @@ def test_summarize_session_segments_empty_segment_placeholder(tmp_path: Path) ->
 
     call_count = 0
 
-    def mock_generate(gguf, sp, uc, ctx, *, llm=None):
+    def mock_generate(gguf, sp, uc, ctx, **_kwargs):
         nonlocal call_count
         call_count += 1
         if call_count <= 2:

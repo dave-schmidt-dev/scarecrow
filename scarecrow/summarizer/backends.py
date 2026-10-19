@@ -317,11 +317,13 @@ class _GgufBackend:
         self._llm = _load_model(self._gguf_path, self._ctx_size)
 
     def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
-        kwargs = {"llm": self._llm}
-        if self._generation is not None:
-            kwargs["generation"] = self._generation
         return _generate(
-            self._gguf_path, system_prompt, user_content, self._ctx_size, **kwargs
+            self._gguf_path,
+            system_prompt,
+            user_content,
+            self._ctx_size,
+            llm=self._llm,
+            generation=self._generation,
         )
 
     def complete_json(

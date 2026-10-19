@@ -7,7 +7,6 @@ leftover-task normalization, and task correspondence matching.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
 
 # ---------------------------------------------------------------------------
 # Transcript shaping
@@ -165,25 +164,6 @@ def _extract_participants(events: list[dict]) -> list[str]:
                     seen.add(name.lower())
                     names.append(name)
     return names
-
-
-def _leftover_task_notes(events: list[dict], known: Iterable[str]) -> list[str]:
-    """Return [TASK] note texts not already represented in Action Items."""
-    known_norm = {_normalize(t) for t in known}
-    out: list[str] = []
-    seen: set[str] = set()
-    for ev in events:
-        if ev.get("type") != "note" or (ev.get("tag") or "").upper() != "TASK":
-            continue
-        text = (ev.get("text") or "").strip()
-        if not text:
-            continue
-        norm = _normalize(text)
-        if norm in known_norm or norm in seen:
-            continue
-        seen.add(norm)
-        out.append(text)
-    return out
 
 
 def _normalize(text: str) -> str:
