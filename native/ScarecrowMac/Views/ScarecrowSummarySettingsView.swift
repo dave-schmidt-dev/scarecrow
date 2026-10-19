@@ -8,6 +8,7 @@ struct ScarecrowSummarySettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             Text("Summary template").scarecrowFont(ScarecrowFont.section)
+                .accessibilityAddTraits(.isHeader)
             TextEditor(text: $model.draft)
                 .scarecrowFont(.body.monospaced())
                 .frame(minHeight: 96, maxHeight: 160)

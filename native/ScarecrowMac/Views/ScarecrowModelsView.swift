@@ -96,6 +96,7 @@ struct ScarecrowModelsView: View {
     private var ggufSelection: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             Text("Summarizer reference").scarecrowFont(ScarecrowFont.section)
+                .accessibilityAddTraits(.isHeader)
             ScarecrowModelsPathInput(path: $model.ggufPath).frame(height: 24 * textScale)
             HStack(spacing: ScarecrowDesign.Spacing.s) {
                 action("Inspect", "inspect", enabled: model.canSelectGGUF && model.ggufPath.hasPrefix("/")) {

@@ -39,6 +39,7 @@ extension ScarecrowMacContentView {
                 .foregroundStyle(Color.scarecrowTextPrimary)
         }
         .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
     }
 
     func chooseRecordingsDirectory() {

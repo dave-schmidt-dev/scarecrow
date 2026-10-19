@@ -174,6 +174,7 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
             Text("Recording defaults")
                 .scarecrowFont(ScarecrowFont.section)
                 .foregroundStyle(Color.scarecrowTextPrimary)
+                .accessibilityAddTraits(.isHeader)
         }
     }
 

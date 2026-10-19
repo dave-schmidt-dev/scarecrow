@@ -168,3 +168,26 @@ def test_dead_destinations_are_removed_from_shared_enum_and_mac_shell() -> None:
         source = swift_code((ROOT / relative).read_text(encoding="utf-8"))
         assert not re.search(r"\bcase\s+(?:inputs|connections)\b", source), relative
         assert not re.search(r"\.(?:inputs|connections)\b", source), relative
+
+
+# Section-font text that is a message or a name, not a section title.
+SECTION_FONT_NON_HEADERS = (
+    'Text("No transcript yet")',
+    "Text(viewModel.turn.speakerName)",
+)
+
+
+def test_mac_section_titles_carry_the_header_trait() -> None:
+    """Every section-font title is a VoiceOver heading (audit round 2 section A)."""
+    missing: list[str] = []
+    for path in sorted(MAC_ROOT.rglob("*.swift")):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for number, line in enumerate(lines):
+            if "ScarecrowFont.section" not in line:
+                continue
+            context = "\n".join(lines[max(0, number - 1) : number + 1])
+            if any(name in context for name in SECTION_FONT_NON_HEADERS):
+                continue
+            if not any(".isHeader" in later for later in lines[number : number + 6]):
+                missing.append(f"{path.relative_to(ROOT)}:{number + 1}")
+    assert not missing, f"Section titles without .isHeader: {missing}"

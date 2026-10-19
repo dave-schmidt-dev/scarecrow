@@ -37,9 +37,12 @@ extension ScarecrowMacContentView {
         let source: String
         @ObservedObject var telemetry: ScarecrowMacCaptureTelemetry
         @ObservedObject var model: ScarecrowLocalRecorderViewModel
+        @Environment(\.scarecrowTextScale) private var textScale
 
         var body: some View {
             let value = source == "mic" ? telemetry.micLevel : telemetry.systemLevel
+            let scale = ScarecrowMacLevelMeterBehavior.gaugeScale(textScale: textScale)
+            let width = ScarecrowMacLevelMeterBehavior.gaugeWidth * scale
             return HStack(spacing: ScarecrowDesign.Spacing.s) {
                 Button {
                     model.setMuted(source: source, muted: !muted)
@@ -68,9 +71,20 @@ extension ScarecrowMacContentView {
                         .scarecrowFont(.system(.body, design: .default, weight: .semibold))
                         .foregroundStyle(Color.scarecrowTextPrimary)
                         ScarecrowMacLevelMeter(level: muted ? 0 : value, isMuted: muted)
-                            .frame(width: 184, alignment: .leading)
+                            .frame(width: width, alignment: .leading)
+                            // Bare shapes surface as an unknown role that
+                            // VoiceOver skips; an indicator reads its band.
+                            .accessibilityRepresentation {
+                                ProgressView(value: ScarecrowMacLevelMeterBehavior.scaledLevel(
+                                    value, muted: muted))
+                                    .accessibilityLabel("\(label) level")
+                                    .accessibilityValue(ScarecrowMacLevelMeterBehavior.accessibilityValue(
+                                        value, muted: muted))
+                                    .accessibilityAddTraits(.updatesFrequently)
+                            }
+                            .accessibilityIdentifier("\(identifier)-level")
                     }
-                    .frame(width: 184, alignment: .leading)
+                    .frame(width: width, alignment: .leading)
                     .frame(
                         minHeight: ScarecrowDesign.Metrics.minimumHitTarget,
                         alignment: .leading)
@@ -85,7 +99,7 @@ extension ScarecrowMacContentView {
                         }
                     } label: {
                         Color.clear
-                            .frame(width: 184, height: ScarecrowDesign.Metrics.minimumHitTarget)
+                            .frame(width: width, height: ScarecrowDesign.Metrics.minimumHitTarget)
                             .contentShape(Rectangle())
                     }
                     .disabled(!model.canSetGain)
@@ -96,7 +110,10 @@ extension ScarecrowMacContentView {
                 }
             }
             .opacity(muted ? 0.55 : 1)
-            .frame(minWidth: 184, maxWidth: 280, alignment: .leading)
+            .frame(
+                minWidth: width,
+                maxWidth: ScarecrowMacLevelMeterBehavior.gaugeMaxWidth * scale,
+                alignment: .leading)
             .disabled(!model.supportsAudioControls || !model.canStop)
         }
     }
@@ -112,9 +129,6 @@ extension ScarecrowMacContentView {
         private static let segmentCount = 12
         private static let segmentSpacing: CGFloat = 2
         private static let segmentHeight: CGFloat = 8
-        /// Segment fractions above these switch the ladder into caution and clip.
-        private static let cautionFraction = 0.7
-        private static let clipFraction = 0.85
 
         var body: some View {
             let lit = ScarecrowMacLevelMeterBehavior.litSegments(level, muted: isMuted)
@@ -139,9 +153,9 @@ extension ScarecrowMacContentView {
             if muted { return Color.scarecrowTextMuted.opacity(0.16) }
             let fraction = Double(index + 1) / Double(segmentCount)
             let full: Color
-            if fraction > clipFraction {
+            if fraction > ScarecrowMacLevelMeterBehavior.clipFraction {
                 full = Color.scarecrowError
-            } else if fraction > cautionFraction {
+            } else if fraction > ScarecrowMacLevelMeterBehavior.cautionFraction {
                 full = Color.scarecrowAccent
             } else {
                 full = Color.scarecrowSuccess

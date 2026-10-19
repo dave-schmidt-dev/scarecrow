@@ -8,6 +8,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ### Added
 - The Mac app has a Recording menu with keyboard shortcuts: Start Recording (Command-R), Pause or Resume Recording (Shift-Command-P) and Stop and Process (Shift-Command-S). Items enable exactly when the capture screen's buttons do.
 - VoiceOver announces recording started, paused, resumed, stopped, processing finished and discarded, and each new recorder error.
+- VoiceOver reads each Capture meter's level as Silent, Normal, Loud, Clipping or Muted, using the same bands as the meter colors. Section titles in Settings, the review page and the Audio popover are headings. At Extra Large text the Mic and System gain labels widen with the text instead of truncating.
 - Control outlines (buttons, review fields, jump-to-latest) now meet 3:1 contrast against the dark surfaces. Dividers and card edges keep their quieter color.
 - Each Recordings row has a Move to Trash button beside its Transcript and Summary links. It uses the same confirmation as the context menu. When a recording is in progress, still processing, interrupted or unverified, the button is disabled and its tooltip says why.
 - The Recordings count names the active filter, for example "Interrupted: 7", and updates as the filter or search changes.

@@ -31,6 +31,7 @@ struct ScarecrowVoicesView: View {
                 if model.isBusy { ProgressView().controlSize(.small) }
             }
             .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
             if model.library != nil, !model.isEnabled { note(ScarecrowVoicesViewModel.disabledNotice, "disabled") }
             Toggle("Remember voices after I confirm a name", isOn: Binding(
                 get: { model.rememberOn }, set: { value in Task { await model.setRemember(value) } }))
