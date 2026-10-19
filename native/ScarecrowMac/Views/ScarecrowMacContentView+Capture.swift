@@ -55,7 +55,7 @@ extension ScarecrowMacContentView {
         .overlay(alignment: .bottom) {
             Rectangle().fill(Color.scarecrowBorder).frame(height: 1)
         }
-        .animation(.easeInOut(duration: 0.22), value: resolvedSidebarWidth)
+        .animation(ScarecrowDesign.Motion.sidebar(reduceMotion: reduceMotion), value: resolvedSidebarWidth)
     }
 
     /// Switches the destination sidebar between the icon rail and labeled width.
@@ -67,7 +67,7 @@ extension ScarecrowMacContentView {
     /// expanded sidebar header or beside the brand when collapsed.
     private var sidebarToggle: some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.22)) {
+            withAnimation(ScarecrowDesign.Motion.sidebar(reduceMotion: reduceMotion)) {
                 let current = resolvedSidebarWidth
                 if showsSidebarLabels { labeledSidebarWidth = Double(current) }
                 storedSidebarWidth = Double(Self.toggledSidebarWidth(
@@ -114,7 +114,7 @@ extension ScarecrowMacContentView {
                         let finished = sidebarDragWidth ?? resolvedSidebarWidth
                         sidebarDragStartWidth = nil
                         if finished >= Self.sidebarLabelThreshold { labeledSidebarWidth = Double(finished) }
-                        withAnimation(.easeInOut(duration: 0.16)) {
+                        withAnimation(ScarecrowDesign.Motion.sidebar(reduceMotion: reduceMotion, snap: true)) {
                             storedSidebarWidth = Double(
                                 finished < Self.sidebarLabelThreshold
                                     ? Self.sidebarRailWidth
@@ -499,7 +499,7 @@ extension ScarecrowMacContentView {
         .accessibilityIdentifier(accessibilityIdentifier)
         .accessibilityLabel(accessibilityLabel)
         .animation(
-            reduceMotion ? nil : .easeInOut(duration: 0.18),
+            ScarecrowDesign.Motion.animation(.easeInOut(duration: 0.18), reduceMotion: reduceMotion),
             value: model.runtimeState)
     }
 

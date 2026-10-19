@@ -318,9 +318,9 @@ def test_navigation_and_audio_controls_adapt_to_available_space() -> None:
     assert "width: sidebarHeaderColumnWidth, alignment: .leading" in switcher
     assert "ScarecrowMacContentView.trafficLightInset + 30" in source
     assert (
-        ".animation(.easeInOut(duration: 0.22), value: resolvedSidebarWidth)"
-        in switcher
-    )
+        ".animation(ScarecrowDesign.Motion.sidebar(reduceMotion: reduceMotion), "
+        "value: resolvedSidebarWidth)"
+    ) in switcher
     assert ".padding(.horizontal, 16)" not in switcher
     assert ".padding(.top, -" not in source
     assert "List(ScarecrowDesign.Destination.allCases" not in source

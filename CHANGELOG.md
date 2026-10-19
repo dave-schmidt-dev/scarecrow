@@ -6,6 +6,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- The Mac app has a Recording menu with keyboard shortcuts: Start Recording (Command-R), Pause or Resume Recording (Shift-Command-P) and Stop and Process (Shift-Command-S). Items enable exactly when the capture screen's buttons do.
+- VoiceOver announces recording started, paused, resumed, stopped, processing finished and discarded, and each new recorder error.
+- Control outlines (buttons, review fields, jump-to-latest) now meet 3:1 contrast against the dark surfaces. Dividers and card edges keep their quieter color.
 - Each Recordings row has a Move to Trash button beside its Transcript and Summary links. It uses the same confirmation as the context menu. When a recording is in progress, still processing, interrupted or unverified, the button is disabled and its tooltip says why.
 - The Recordings count names the active filter, for example "Interrupted: 7", and updates as the filter or search changes.
 - The Mac capture screen says why Start is unavailable, with one fix inline: Retry, Restart Recorder, Refresh or Open Microphone Settings. The empty transcript points at the same fix, and a pending Start reads Starting… on the ring and the status capsule.
@@ -118,6 +121,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Remove line and Edit (summary, tasks, transcript) can be reached from the keyboard and VoiceOver, not only by hovering or clicking. A hidden speaker chip appears when it takes focus.
+- The sidebar collapse and resize animations hold still when Reduce Motion is on.
 - Punctuated Capture lines keep their speaker's badge color instead of falling back to a name-based color.
 - Live speaker fallback names agree between the runtime and the Mac app for every source spelling the Mac app accepts (`microphone`, `system`, empty).
 - Starting a recording with a saved Only or Except app filter that this Mac cannot apply now warns that system audio is off and to choose All apps. Before, the system track recorded silence for the whole recording, and the only notice was a Start-page line that disappeared once recording began. The log also no longer reports these withheld frames as a missing system-audio sink.

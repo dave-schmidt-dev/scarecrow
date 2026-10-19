@@ -108,6 +108,7 @@ struct ScarecrowMacApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
+            ScarecrowMacRecordingCommands(recorder: recorder)
             CommandGroup(replacing: .help) {
                 Button("Show Logs in Finder") { ScarecrowMacDiagnostics.showLogsInFinder() }
                 Button("Copy Diagnostics") {
