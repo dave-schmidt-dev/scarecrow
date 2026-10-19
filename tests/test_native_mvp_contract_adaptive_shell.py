@@ -120,10 +120,13 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     # a sidebar narrower than the traffic-light clearance.
     assert ".opacity(showsSidebarLabels ? 1 : 0)" in switcher
     assert (
-        ".animation(.easeInOut(duration: 0.22), value: resolvedSidebarWidth)"
-        in switcher
+        ".animation(ScarecrowDesign.Motion.sidebar(reduceMotion: reduceMotion), "
+        "value: resolvedSidebarWidth)"
+    ) in switcher
+    assert (
+        "withAnimation(ScarecrowDesign.Motion.sidebar(reduceMotion: reduceMotion))"
+        in content_view
     )
-    assert "withAnimation(.easeInOut(duration: 0.22))" in content_view
     shell = content_view[
         content_view.index("    public var body: some View") : content_view.index(
             "    var destinationSwitcher: some View"
@@ -133,8 +136,9 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert ".frame(width: resolvedSidebarWidth + 1)" in shell
     assert ".clipped()" in shell
     assert (
-        ".animation(.easeInOut(duration: 0.22), value: resolvedSidebarWidth)" in shell
-    )
+        ".animation(ScarecrowDesign.Motion.sidebar(reduceMotion: reduceMotion), "
+        "value: resolvedSidebarWidth)"
+    ) in shell
     # Auto-collapse derives visibility rather than writing the persisted
     # preference, so the user's choice reappears once the pane closes or the
     # window widens.

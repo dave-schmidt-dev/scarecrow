@@ -813,7 +813,10 @@ On Mac the destination list is a sidebar whose divider drags: release it below
 or Messages, and anywhere above that it rests at the dragged width up to 220.
 The width persists across launches alongside the show/hide preference, and at
 rail width each destination keeps its title as a tooltip and as its
-accessibility label. Recording reveals a responsive second row of audio controls;
+accessibility label. The Recording menu carries Start Recording (Command-R),
+Pause or Resume Recording (Shift-Command-P) and Stop and Process (Shift-Command-S);
+VoiceOver announces each recording state change and recorder error, and the
+sidebar animation honors Reduce Motion. Recording reveals a responsive second row of audio controls;
 processing substitutes its Skip and Discard actions. The transcript begins
 immediately below with no bottom control band. Settings fills the desktop with
 adaptive cards that collapse naturally as the window narrows. Its Appearance

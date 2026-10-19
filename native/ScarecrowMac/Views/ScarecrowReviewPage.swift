@@ -48,7 +48,7 @@ struct ScarecrowReviewPage: View {
                 }
                 .background(Color.scarecrowBackground)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.scarecrowBorder, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.scarecrowControlBorder, lineWidth: 1))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 corrections
                 actions
@@ -84,7 +84,7 @@ struct ScarecrowReviewPage: View {
                 .padding(8)
                 .background(Color.scarecrowSurface)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.scarecrowBorder, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.scarecrowControlBorder, lineWidth: 1))
                 .frame(minHeight: 240)
                 .accessibilityIdentifier("scarecrow.summary-editor")
         } else {
@@ -161,7 +161,7 @@ struct ScarecrowReviewPage: View {
                 .padding(8)
                 .background(Color.scarecrowBackground)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.scarecrowBorder, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.scarecrowControlBorder, lineWidth: 1))
                 .frame(minHeight: 64, maxHeight: 96)
                 .accessibilityIdentifier("scarecrow.review.corrections")
                 .disabled(isBusy)

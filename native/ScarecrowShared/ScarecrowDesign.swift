@@ -62,6 +62,10 @@ public enum ScarecrowDesign: Sendable {
         public static let secondaryTextHex = "#a7a6a2"
         public static let mutedTextHex = "#919398"
         public static let borderHex = "#36393e"
+        /// Outline of an interactive control or input. Dividers and card edges are
+        /// decorative and keep `border`; a control's boundary must stay visible, so
+        /// this holds 3:1 against the background and the surface (WCAG 1.4.11).
+        public static let controlBorderHex = "#6e7177"
         public static let accentHex = "#daa520"
         public static let accentStrongHex = "#e8c84a"
         public static let accentInkHex = "#100d0a"
@@ -81,6 +85,7 @@ public enum ScarecrowDesign: Sendable {
         public static let secondaryTextRGB = (r: 0xa7 / 255.0, g: 0xa6 / 255.0, b: 0xa2 / 255.0)
         public static let mutedTextRGB = (r: 0x91 / 255.0, g: 0x93 / 255.0, b: 0x98 / 255.0)
         public static let borderRGB = (r: 0x36 / 255.0, g: 0x39 / 255.0, b: 0x3e / 255.0)
+        public static let controlBorderRGB = (r: 0x6e / 255.0, g: 0x71 / 255.0, b: 0x77 / 255.0)
         public static let accentRGB = (r: 0xda / 255.0, g: 0xa5 / 255.0, b: 0x20 / 255.0)
         public static let accentStrongRGB = (r: 0xe8 / 255.0, g: 0xc8 / 255.0, b: 0x4a / 255.0)
         public static let accentInkRGB = (r: 0x10 / 255.0, g: 0x0d / 255.0, b: 0x0a / 255.0)
@@ -184,6 +189,20 @@ public enum ScarecrowDesign: Sendable {
     public static let fieldSignalFixtures: [FieldSignalState] = FieldSignalState.allCases
 
     #if canImport(SwiftUI)
+    /// Motion that honors the system Reduce Motion setting. Every animation in
+    /// either shell passes through here, so one rule decides when the UI holds still.
+    public enum Motion: Sendable {
+        /// The animation to run, or `nil` (an instant change) when Reduce Motion is on.
+        public static func animation(_ animation: Animation, reduceMotion: Bool) -> Animation? {
+            reduceMotion ? nil : animation
+        }
+
+        /// Sidebar width changes: the toggle (0.22 s), and the snap after a drag (0.16 s).
+        public static func sidebar(reduceMotion: Bool, snap: Bool = false) -> Animation? {
+            animation(.easeInOut(duration: snap ? 0.16 : 0.22), reduceMotion: reduceMotion)
+        }
+    }
+
     public enum Typography {
         public static let display = Font.system(.largeTitle, design: .default, weight: .semibold)
         public static let section = Font.system(.title3, design: .default, weight: .semibold)
@@ -263,6 +282,12 @@ public extension Color {
         red: ScarecrowDesign.Colors.borderRGB.r,
         green: ScarecrowDesign.Colors.borderRGB.g,
         blue: ScarecrowDesign.Colors.borderRGB.b
+    )
+    /// Outline of an interactive control or input; see `Colors.controlBorderHex`.
+    static let scarecrowControlBorder = Color(
+        red: ScarecrowDesign.Colors.controlBorderRGB.r,
+        green: ScarecrowDesign.Colors.controlBorderRGB.g,
+        blue: ScarecrowDesign.Colors.controlBorderRGB.b
     )
     static let scarecrowAccent = Color(
         red: ScarecrowDesign.Colors.accentRGB.r,
