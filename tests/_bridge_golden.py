@@ -19,6 +19,12 @@ Normalization is limited to values the worker generates per run:
   swapped back.
 * The live session directory (``session_id``) becomes :data:`SESSION_DIR`.
 * A journal-allocated ``live_speaker_op`` ``op_id`` becomes :data:`OP_ID`.
+* The wall-clock ``timestamp`` of a recording document mutation receipt, and of
+  the history and receipt rows in a ``recording_document`` page, becomes
+  :data:`GOLDEN_TIMESTAMP` (a number, because the Mac decodes it as a date).
+* ``history_metadata.retained_bytes`` of a page with retained history becomes
+  :data:`GOLDEN_RETAINED_BYTES`: it is the serialized size of those timestamps,
+  so it varies with their digits.
 """
 
 from __future__ import annotations
@@ -52,6 +58,11 @@ HELLO = "hello"
 GOLDEN_EPOCH = "0123456789abcdef0123456789abcdef"
 SESSION_DIR = "<session_dir>"
 OP_ID = "<op_id>"
+GOLDEN_TIMESTAMP = 1700000000.0
+GOLDEN_RETAINED_BYTES = 4096
+DOCUMENT_COMMANDS = frozenset(
+    {"recording_document", "recording_edit", "recording_undo"}
+)
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 
 # Every golden fixture. ``hello`` is the handshake each scenario opens with,
@@ -63,6 +74,9 @@ FIXTURES = (
     "capture_preferences_update",
     "recording_report_templates",
     "recording_trash_status",
+    "recording_document_read",
+    "recording_edit",
+    "recording_undo",
     "live_speaker_op_participant_metadata",
     "component_status",
 )
@@ -71,6 +85,16 @@ FIXTURES = (
 # them before the Mac asks for participant metadata.
 LIVE_NOTE = 'mic:"Alice" sys:"Bob"'
 LIVE_ROSTER_OP_ID = "00000000000000000000000000000001"
+
+# The finished recording the ``document`` scenario seeds: a synthetic two-speaker
+# transcript the document store accepts (no audio, summary or sidecar yet).
+DOCUMENT_ID = "golden_recording"
+DOCUMENT_LINES = (
+    ("mic", "Alice", 1.0, "Welcome to the review."),
+    ("sys", "Bob", 4.0, "Thanks, glad to join."),
+    ("mic", "Alice", 7.5, "First item is the budget."),
+    ("sys", "Bob", 11.0, "Budget looks fine to me."),
+)
 
 
 def fixture_path(name: str) -> Path:
@@ -150,6 +174,25 @@ def _live_session(root: Path) -> Path:
     return session
 
 
+def _document_recording(root: Path) -> Path:
+    session = root / DOCUMENT_ID
+    session.mkdir()
+    lines = [
+        {
+            "type": "transcript",
+            "source": source,
+            "speaker": speaker,
+            "elapsed": elapsed,
+            "text": text,
+        }
+        for source, speaker, elapsed, text in DOCUMENT_LINES
+    ]
+    session.joinpath("transcript.jsonl").write_text(
+        "".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8"
+    )
+    return session
+
+
 def _runtime(scenario: str, root: Path) -> tuple[RuntimeCoordinator, Path | None]:
     store = CapturePreferencesStore(root / "capture_preferences.json")
     if scenario == "live":
@@ -160,8 +203,10 @@ def _runtime(scenario: str, root: Path) -> tuple[RuntimeCoordinator, Path | None
         )
         runtime._state = RuntimeState.RECORDING
         return runtime, session
-    if scenario not in {"capture", "archive"}:
+    if scenario not in {"capture", "archive", "document"}:
         raise ValueError(f"unknown golden scenario: {scenario}")
+    if scenario == "document":
+        _document_recording(root)
     owner = NullCaptureOwner(preferences_store=store)
     return RuntimeCoordinator(capture=owner, recordings_root=root), None
 
@@ -203,7 +248,29 @@ class GoldenConnection:
             if not _HEX32.match(str(payload["op_id"])):
                 raise AssertionError(f"unexpected op_id: {payload['op_id']!r}")
             payload["op_id"] = OP_ID
+        if value.get("command") in DOCUMENT_COMMANDS and isinstance(payload, dict):
+            _pin_timestamps(payload)
         return value
+
+
+def _pin_timestamps(payload: dict) -> None:
+    """Replace the per-run ``time.time()`` stamps of a document reply."""
+    holders = [payload]
+    for key in ("history", "receipts"):
+        rows = payload.get(key)
+        if isinstance(rows, list):
+            holders.extend(row for row in rows if isinstance(row, dict))
+    for holder in holders:
+        if "timestamp" not in holder:
+            continue
+        stamp = holder["timestamp"]
+        if isinstance(stamp, bool) or not isinstance(stamp, float) or stamp <= 0:
+            raise AssertionError(f"unexpected document timestamp: {stamp!r}")
+        holder["timestamp"] = GOLDEN_TIMESTAMP
+    metadata = payload.get("history_metadata")
+    if isinstance(metadata, dict) and metadata.get("retained_count"):
+        # Every retained history row serializes its timestamp, so the size varies.
+        metadata["retained_bytes"] = GOLDEN_RETAINED_BYTES
 
 
 @contextmanager
