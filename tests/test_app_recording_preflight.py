@@ -121,25 +121,25 @@ async def test_preflight_check_warns_for_bluetooth_input() -> None:
         assert any("Possible" in message for message in warnings)
 
 
-async def test_check_recorder_warnings_surfaces_warning() -> None:
+async def test_check_recorder_overflows_surface_as_counted_warning() -> None:
+    """Overflows are counted and reported with a total, not warned once (B10)."""
     async with native_pipeline(with_runtime=True) as owner:
         recorder = owner.audio_recorder
         pcm = np.zeros((4800, 1), np.int16)
         recorder._stream.callback(pcm, len(pcm), None, "input overflow")
-        assert recorder._last_warning == "Audio input overflow"
+        assert recorder.drop_counts == {"input_overflow": 1}
         owner.poll()
         warnings = [
-            event
+            event.payload.get("message", "")
             for event in owner._runtime.drain_events()
             if event.name.value == "warning"
         ]
         assert any(
-            "Audio input overflow" in event.payload.get("message", "")
-            for event in warnings
+            message.startswith("Microphone audio dropped 1 time (input overflow 1)")
+            for message in warnings
         )
-        assert recorder._last_warning is None
         owner.poll()
         assert not any(
-            "Audio input overflow" in event.payload.get("message", "")
+            "Microphone audio dropped" in event.payload.get("message", "")
             for event in owner._runtime.drain_events()
         )

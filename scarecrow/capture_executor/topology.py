@@ -376,7 +376,17 @@ class TopologyMixin:
                         "elapsed": self.elapsed,
                     }
                 )
-                return True
+            if pinned_mic_name is not None and result.device_id is None:
+                # Only after commit: a rolled-back refresh never fell back.
+                # _mic_device_id is now None, so capture stays on the default
+                # even when the chosen mic returns; the owner must reselect it.
+                self._runtime_status(
+                    f"Selected microphone {pinned_mic_name!r} is not available; "
+                    "recording from the default input. Select it again when it "
+                    "is reconnected.",
+                    warning=True,
+                )
+            return True
         except Exception as error:
             if not transaction.committed:
                 cleanup(error)

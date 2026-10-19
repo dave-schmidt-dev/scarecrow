@@ -6,6 +6,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- Each Recordings row has a Move to Trash button beside its Transcript and Summary links. It uses the same confirmation as the context menu. When a recording is in progress, still processing, interrupted or unverified, the button is disabled and its tooltip says why.
+- The Recordings count names the active filter, for example "Interrupted: 7", and updates as the filter or search changes.
 - The Mac capture screen says why Start is unavailable, with one fix inline: Retry, Restart Recorder, Refresh or Open Microphone Settings. The empty transcript points at the same fix, and a pending Start reads Starting… on the ring and the status capsule.
 - A denied microphone shows a dismissible banner whose button opens Privacy & Security > Microphone directly. Returning to Scarecrow with access granted clears it.
 - A failed Process step reads "This step didn’t finish" and the panel offers Open in Recordings, which lands on that recording's recovery.
@@ -115,6 +117,11 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - An optional Ollama or LM Studio connection no longer sends transcripts to a program run by another user that grabbed the service's local port first. Before each request the Mac checks that the listening program runs as you. If it doesn't, nothing is sent and Settings says why.
 - A paired iPhone can no longer fill the Mac's disk. Phone imports reserve space up front and are refused while the recordings volume would drop below about 5 GB free. The iPhone keeps the recording and sends it again later.
 - A nearby device that connects to the pairing window and then goes silent now loses the pairing slot after 10 seconds, so it can no longer block a real iPhone for the whole two minutes.
+- The Mac recorder now warns when the microphone sends only digital silence for 12 seconds (hardware mute, revoked access, dead interface), when microphone or echo-cancellation audio is dropped (repeated at most once a minute with the running total, instead of once per recording), when a pinned microphone disappears and recording falls back to the default input, and when system audio or echo cancellation could not start, with the reason.
+- The iPhone recording card shows when audio stops recording, live transcription becomes unavailable, or audio buffers are dropped, and keeps Stop on screen so captured audio can still be saved. A failed Resume stays paused with a notice instead of hiding the recording.
+- A failed iPhone recording start releases the microphone and audio session, and resuming a recovered capture no longer deletes its recovery marker when the start fails.
+- The iPhone audio tap no longer takes a blocking lock on the realtime audio thread, and the Mac no longer leaks a CoreFoundation string on every device poll.
+- A task correction that only says no tasks are wanted ("No tasks needed", "remove all tasks") now clears the tasks without asking the model, on the review page and on the older task decision card. A typed task correction the older card cannot apply is no longer dropped silently: the tasks stay unchanged and the card asks again with a warning that says so.
 - A recording cut off by a crash or a killed recorder is no longer stranded. Launch shows a banner pointing to Recordings, the Needs recovery filter lists it, and Recover repairs WAV headers the recorder never closed (only the size fields; the original bytes are kept in `.wav-salvage.json` and restored if the repaired audio still fails its check) before processing it.
 - A context rebase the model cannot run no longer stops the whole live summary. The rebase alone is turned off for the rest of the recording, the panel says earlier notes couldn't be updated, and new summary and note updates keep running on the same model.
 - Start after discarding a recording no longer fails with a missing `archive_turn_spans.jsonl.incomplete` file. Discard now closes the live transcript binding and its archive journal before moving the folder, and closing a journal whose folder is gone logs a warning instead of failing the next Start.

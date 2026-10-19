@@ -273,6 +273,7 @@ TEST_FILES=(
   tests/test_recording_voice_deltas.py
   tests/test_recording_effective_snapshot.py
   tests/test_recording_trash_admission.py
+  tests/test_recording_trash_inv5.py
   tests/test_recording_export.py
   tests/test_recording_export_storage.py
   tests/test_recording_export_subtitles.py
@@ -338,6 +339,7 @@ TEST_FILES=(
   tests/test_legacy_summary_compatibility.py
   tests/test_legacy_summary_producers.py
   tests/test_task_review.py
+  tests/test_task_review_no_tasks.py
   tests/test_followup_time.py
   tests/test_entity_reconcile.py
   tests/test_processing_steps.py
@@ -419,6 +421,7 @@ TEST_FILES=(
   tests/test_routing_activation.py
   tests/test_inv9_single_tap.py
   tests/test_aec_mic_selection.py
+  tests/test_capture_visibility.py
   tests/test_audio_util.py
   tests/test_chunk_buffer.py
   tests/test_source_span_buffer.py
