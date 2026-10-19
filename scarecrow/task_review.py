@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import re
 import sys
 from collections.abc import Callable
@@ -19,6 +21,7 @@ from scarecrow.pipeline import NativePipelineIncompleteError
 log = logging.getLogger(__name__)
 
 TASK_REVIEW_FILENAME = "task_review.json"
+TASK_REVIEW_TIMEOUT = 120.0
 _TASK_TAG_RE = re.compile(r"\s*\[TASK\]\s*$", re.IGNORECASE)
 
 
@@ -266,6 +269,51 @@ def _collect_feedback_lines(
     return [line.strip() for line in lines if line.strip()]
 
 
+def _refinement_child(conn, _path, backend_name, ctx_size) -> None:
+    """Child target: load the local model and answer one refinement request.
+
+    Sends only the exception class name on failure, never message or prompt text.
+    """
+    backend = None
+    try:
+        os.nice(19)
+        from scarecrow.summarizer import _create_backend
+
+        backend = _create_backend(backend_name, ctx_size=ctx_size)
+        backend.load()
+        conn.send(("ready",))
+        message = conn.recv()
+        if message[0] == "generate":
+            text, _tokens = backend.generate(message[1], message[2])
+            conn.send(("ok", text))
+    except (EOFError, BrokenPipeError):
+        pass
+    except Exception as exc:
+        with contextlib.suppress(EOFError, BrokenPipeError, OSError):
+            conn.send(("error", type(exc).__name__))
+    finally:
+        if backend is not None:
+            backend.close()
+        conn.close()
+
+
+def _run_refinement_child(
+    system_prompt: str, user_content: str, *, ctx_size: int, timeout: float
+) -> str:
+    """Run one refinement generation in a killable child bounded by *timeout*."""
+    from scarecrow.live_summary_child import SpawnedChild
+
+    child = SpawnedChild(
+        "",
+        target=_refinement_child,
+        target_args=(config.SUMMARIZER_BACKEND, ctx_size),
+    )
+    try:
+        return child.generate(system_prompt, user_content, timeout=timeout)
+    finally:
+        child.close()
+
+
 def _refine_tasks_with_feedback(
     tasks: list[dict[str, Any]],
     feedback_lines: list[str],
@@ -275,7 +323,6 @@ def _refine_tasks_with_feedback(
     """Use the local LLM to revise the task list from freeform feedback."""
     from scarecrow.summarizer import (
         _compute_ctx_size,
-        _create_backend,
         _estimate_tokens,
         _permanent_context_block,
     )
@@ -306,13 +353,10 @@ def _refine_tasks_with_feedback(
 
     input_tokens = _estimate_tokens(system_prompt + user_content)
     ctx_size = _compute_ctx_size(input_tokens)
-    be = _create_backend(config.SUMMARIZER_BACKEND, ctx_size=ctx_size)
-    print_fn(f"  Applying task feedback with {be.name}…")
-    be.load()
-    try:
-        raw_text, _tokens = be.generate(system_prompt, user_content)
-    finally:
-        be.close()
+    print_fn("  Applying task feedback with the local model…")
+    raw_text = _run_refinement_child(
+        system_prompt, user_content, ctx_size=ctx_size, timeout=TASK_REVIEW_TIMEOUT
+    )
 
     text = raw_text.strip()
     if text.upper() == "NONE":
@@ -452,7 +496,17 @@ def prompt_for_task_review(
                     feedback_lines,
                     print_fn=print_fn,
                 )
+            except TimeoutError:
+                print_fn(
+                    f"  Task refinement timed out after {int(TASK_REVIEW_TIMEOUT)} s; "
+                    "keeping the current task list."
+                )
+                log.warning(
+                    "Task refinement timed out after %.0f s", TASK_REVIEW_TIMEOUT
+                )
+                continue
             except Exception:
+                log.warning("Task refinement failed", exc_info=True)
                 print_fn("  Task refinement failed; keeping the current task list.")
                 continue
             print_fn()

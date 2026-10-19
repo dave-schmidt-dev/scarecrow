@@ -296,10 +296,11 @@ class LiveSpeakerDetector:
             self._fail(state, exc)
             return False
         log.warning(
-            "Live speaker turn skipped (%d/%d failures): %s",
+            "Live speaker turn skipped (%d/%d failures): %r",
             state.embed_failures,
             MAX_EMBED_FAILURES,
             exc,
+            exc_info=exc,
         )
         if isinstance(exc, EmbedderUnavailableError):
             self._embedder.drop(state.embedder)
@@ -308,7 +309,9 @@ class LiveSpeakerDetector:
     def _fail(self, state: _Session, exc: BaseException) -> None:
         with self._lock:
             state.failed = True
-        log.warning("Live speaker detection stopped for this session: %s", exc)
+        log.warning(
+            "Live speaker detection stopped for this session: %r", exc, exc_info=exc
+        )
         if state.embedder is not None:  # never a newer session's replacement
             self._embedder.drop(state.embedder)
         if self._on_notice is not None:

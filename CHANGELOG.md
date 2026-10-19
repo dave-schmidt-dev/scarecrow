@@ -107,6 +107,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - iPhone Rename and Edit Details keep the sheet open with your exact text when a save fails, show why there, ignore repeat taps while saving, and close only after the save is confirmed.
 - iPhone Re-pair and Forget Mac ask for confirmation first. Cancel keeps the pairing; confirming removes it once.
 - The iPhone live transcript follows new text only while you are at the latest line. Scroll up to read and it stays put; Jump to latest returns to following.
+- A bridge worker that fails while serving or shutting down now writes the traceback to the bridge log instead of exiting silently, and a worker that stops because the Mac app quit exits cleanly, so the supervisor no longer restarts it.
+- When live speaker detection stops or skips a turn, the log names the exception type with its traceback instead of an empty reason.
+- Task review corrections in the maintenance CLI run in a separate model process limited to 120 seconds. A hung model now prints "timed out" and keeps the current task list.
 - iPhone recordings waiting for the Mac now send themselves. Scarecrow retries them one at a time at launch, when the app returns to the foreground and after pairing, finishes an in-flight send briefly in the background, and adds "Retry all (n)" to Recordings. If the Mac is not nearby, the rows stay ready without an error card.
 - A failed integrity or receipt check on the iPhone no longer locks a recording out of delivery. Only a rejection from the Mac is final; Retry rebuilds the staged copy from the library, and recordings locked this way by earlier builds become sendable again.
 - Recordings the Mac rejects show "Can't send" and keep Share Audio, Rename and Edit Details. Retry and Try again appear only when a retry can work, and a retry that cannot run now says why.
