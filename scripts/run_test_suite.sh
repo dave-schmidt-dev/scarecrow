@@ -323,6 +323,7 @@ TEST_FILES=(
   tests/test_summary_prompt_precedence.py
   tests/test_summary_version_stats.py
   tests/test_summary_storage_dedupe.py
+  tests/test_summary_pdf_switch.py
   tests/test_summarizer_backend.py
   tests/test_summarizer_targeted_edit.py
   tests/test_summarizer_segments.py
