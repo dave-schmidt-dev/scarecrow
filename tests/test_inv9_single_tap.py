@@ -263,17 +263,15 @@ async def test_native_aggregate_precedes_inputs_and_remains_single_across_swaps(
 def test_legacy_stereo_and_aggregate_mono_archives_remain_consumable(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Resolver, compression, playback, and diarizer downmix accept both formats."""
+    """Resolver, playback, and diarizer downmix accept both formats."""
     session = Session(base_dir=tmp_path)
     legacy = session.audio_sys_path
     current = session.audio_sys_path_for_segment(2)
-    sf.write(legacy, np.zeros((480, 2), dtype=np.float32), 48_000)
-    sf.write(current, np.zeros(480, dtype=np.float32), 48_000)
-
-    legacy_flac = session.compress_sys_audio()
-    current_flac = session.compress_sys_audio_segment(2)
-    assert legacy_flac is not None
-    assert current_flac is not None
+    # Older builds left FLAC archives in place of the WAVs; nothing writes them now.
+    legacy_flac = legacy.with_suffix(".flac")
+    current_flac = current.with_suffix(".flac")
+    sf.write(legacy_flac, np.zeros((480, 2), dtype=np.float32), 48_000, format="FLAC")
+    sf.write(current_flac, np.zeros(480, dtype=np.float32), 48_000, format="FLAC")
     assert resolve_audio_path(session.session_dir, "sys", 1) == legacy_flac
     assert resolve_audio_path(session.session_dir, "sys", 2) == current_flac
     assert sf.info(legacy_flac).channels == 2

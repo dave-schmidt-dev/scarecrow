@@ -12,6 +12,7 @@ from scarecrow.aec_capture.components import AECTerminalError
 from scarecrow.batch_jobs.dropped_intervals import write_sidecar
 from scarecrow.batching import BatchCoordinator
 from scarecrow.recorder import AudioRecorder
+from scarecrow.recording_document import DocumentValidationError
 from scarecrow.sys_audio import SystemAudioCapture
 from scarecrow.system_audio_terminal import SystemAudioTerminalError
 
@@ -267,6 +268,20 @@ class TeardownMixin:
         book = getattr(self, "_address_book", None)
         target = session.pending_rename_target()
         rid = book.resolve(session.session_dir.name).recording_id if book else None
+        if (
+            book is not None
+            and rid is None
+            and target is not None
+            and session.session_dir.parent.resolve() == book.root.resolve()
+        ):
+            # Journal the move even when the session was never registered,
+            # but only in the book's own root; elsewhere rename inline.
+            address = session.session_dir.name
+            try:
+                book.register(address, address)
+                rid = book.resolve(address).recording_id
+            except DocumentValidationError:
+                log.warning("Session outside the address book root; rename inline")
         if rid is None or target is None:
             session.finalize_rename()
             return
@@ -384,6 +399,17 @@ class TeardownMixin:
         self._join_terminal_workers(deadline)
         self._teardown_sources(deadline, retire=False)
         self._terminate_batch(batch, mic, system, deadline, flush=False)
+        # Close the live binding and its archive journal while the folder still
+        # exists; otherwise the next Start closes them against a moved folder.
+        binder = getattr(self, "live_turn_sink", None)
+        if binder is not None and session is not None:
+            try:
+                binder.end(deadline=deadline)
+            except Exception:
+                log.warning(
+                    "Live transcript binding did not close before discard",
+                    exc_info=True,
+                )
         return self._discard_locked(batch, session)
 
     def _discard_locked(self, batch, session) -> object:

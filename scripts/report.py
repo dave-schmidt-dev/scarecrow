@@ -231,7 +231,11 @@ def extract_action_item_details(summary_md: Path | None) -> list[dict[str, str]]
         text = summary_md.read_text(encoding="utf-8")
     except OSError:
         return []
+    return action_item_details_from_text(text)
 
+
+def action_item_details_from_text(text: str) -> list[dict[str, str]]:
+    """Parse ``## Action Items`` checkbox lines out of summary markdown."""
     items: list[dict[str, str]] = []
     for m in re.finditer(
         r"^## Action Items:?[ \t]*\n(.*?)(?=^##|\Z)", text, re.M | re.I | re.DOTALL

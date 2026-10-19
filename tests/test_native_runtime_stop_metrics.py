@@ -215,3 +215,44 @@ def test_discard_does_not_append_session_metrics(tmp_path) -> None:
     ]
     assert any(ev.get("type") == "transcript" for ev in lines)
     assert not any(ev.get("type") in {"session_metrics", "session_end"} for ev in lines)
+
+
+def test_start_after_discard_with_live_binding_succeeds(tmp_path) -> None:
+    """Owner repro 2026-10-19: start, discard, start failed with ENOENT."""
+    from scarecrow.batch_jobs.live_sink import LiveSessionBinder
+    from scarecrow.session.archive_turn_spans import JOURNAL_NAME, MARKER_NAME
+
+    sessions: list[Session] = []
+
+    def make_session(**_kwargs):
+        sessions.append(Session(base_dir=tmp_path))
+        return sessions[-1]
+
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=make_session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner, recordings_root=tmp_path)
+    assert owner._address_book.root == tmp_path.resolve()
+    # The production binder, minus the speaker-detection child process.
+    binder = LiveSessionBinder(runtime.live_publisher)
+    owner.live_turn_sink = binder
+
+    assert runtime.dispatch(command("start", surface="native")).ok
+    first = sessions[0]
+    assert binder._session is first
+    assert runtime.dispatch(command("discard", "d1")).ok
+    # Discard closed the binding and journal before moving the folder.
+    assert binder._session is None
+    discarded = tmp_path / ".discarded" / first.session_dir.name
+    assert (discarded / JOURNAL_NAME).exists()
+    assert not (discarded / MARKER_NAME).exists()
+
+    response = runtime.dispatch(command("start", "start-2", surface="native"))
+    assert response.ok, response.error
+    assert binder._session is sessions[1]
+    assert runtime.dispatch(command("stop", "stop")).ok

@@ -20,6 +20,7 @@ from .recording_document import (
     RECORDING_DOCUMENT_LOCK_FILENAME,
     DocumentCapacityError,
     DocumentConflictError,
+    DocumentCorruptError,
     DocumentReadOnlyError,
     DocumentSourceConflictError,
     DocumentUnsupportedVersionError,
@@ -275,19 +276,29 @@ class RecordingDocumentStore(RecordingMutationsMixin):
         history_metadata = {}
         corrections = {}
         from .recording_document_io import (
+            PREVIOUS_GENERATION_FILENAME,
             has_retained_upgrade,
+            read_previous_generation,
             read_sidecar_or_recovery,
         )
 
-        if (
+        present = (
             sidecar_path.exists()
             or sidecar_path.is_symlink()
             or has_retained_upgrade(session_dir)
+        )
+        if present or (
+            (session_dir / PREVIOUS_GENERATION_FILENAME).exists()
+            and read_previous_generation(session_dir) is not None
         ):
             try:
-                raw_sidecar = read_sidecar_or_recovery(session_dir)
+                raw_sidecar = read_sidecar_or_recovery(session_dir) if present else None
                 if raw_sidecar is None:
-                    raise DocumentValidationError("sidecar disappeared during read")
+                    raise (
+                        DocumentValidationError("sidecar disappeared during read")
+                        if present
+                        else DocumentCorruptError("recording_document.json is missing")
+                    )
                 (
                     revision,
                     sidecar_source_sha256,
@@ -296,6 +307,25 @@ class RecordingDocumentStore(RecordingMutationsMixin):
                     receipts,
                 ) = parse_sidecar_data(raw_sidecar, session_dir.name)
                 history_metadata = history_envelope(raw_sidecar)
+            except DocumentCorruptError as exc:
+                # Show the last good generation read-only; never promote it.
+                raw_sidecar = read_previous_generation(session_dir)
+                if raw_sidecar is None:
+                    raise
+                (
+                    revision,
+                    sidecar_source_sha256,
+                    corrections,
+                    history,
+                    receipts,
+                ) = parse_sidecar_data(raw_sidecar, session_dir.name)
+                history_metadata = history_envelope(raw_sidecar)
+                is_read_only = True
+                conflict_reason = (
+                    f"correction-state-recovered: {exc}; showing the previous "
+                    "saved generation read-only"
+                    + (f"; {conflict_reason}" if conflict_reason else "")
+                )
             except DocumentUnsupportedVersionError as exc:
                 revision, sidecar_source_sha256 = exc.revision, exc.source_sha256
                 corrections = {}

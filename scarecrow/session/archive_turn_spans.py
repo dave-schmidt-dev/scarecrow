@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import threading
 import time
 from collections import deque
 from pathlib import Path
 
-from scarecrow.atomic_io import fsync_directory
+from scarecrow.atomic_io import fsync_directory, full_fsync
 from scarecrow.source_sample_clock import ClockEnvelope, canonical_digest, identity
 from scarecrow.source_span_buffer import FrozenSpanMap
 
 from .archive_spans import ArchiveSpanError, ArchiveUnavailableError
+
+log = logging.getLogger(__name__)
 
 JOURNAL_NAME = "archive_turn_spans.jsonl"
 MARKER_NAME = JOURNAL_NAME + ".incomplete"
@@ -116,7 +120,6 @@ class ArchiveTurnJournal:
     """
 
     def __init__(self, session, recording_id):
-        import os
 
         self.session, self.recording_id = session, recording_id
         self._condition = threading.Condition()
@@ -130,10 +133,14 @@ class ArchiveTurnJournal:
         directory = session.session_dir
         if (directory / JOURNAL_NAME).exists():
             raise ArchiveSpanError("journal identity reuse")
-        (directory / MARKER_NAME).write_text("writer active\n")
+        # The marker is what recovery trusts, so its bytes are synced too.
+        with (directory / MARKER_NAME).open("w") as marker:
+            marker.write("writer active\n")
+            marker.flush()
+            full_fsync(marker.fileno())
         with (directory / JOURNAL_NAME).open("xb") as handle:
             handle.flush()
-            os.fsync(handle.fileno())
+            full_fsync(handle.fileno())
         fsync_directory(directory)
         self._thread = threading.Thread(
             target=self._run, name="archive-turn-journal", daemon=True
@@ -204,7 +211,6 @@ class ArchiveTurnJournal:
             return "queued"
 
     def _run(self):
-        import os
 
         try:
             # Hold only the journal condition for bookkeeping, never Session's
@@ -219,7 +225,9 @@ class ArchiveTurnJournal:
                         data = self._queue.popleft()
                     handle.write(data)
                     handle.flush()
-                    os.fsync(handle.fileno())
+                    # One flush per finished turn on this thread; the bounded
+                    # queue absorbs the ~11 ms drive-cache flush.
+                    full_fsync(handle.fileno())
                     with self._condition:
                         self._pending_turns -= 1
                         self._pending_bytes -= len(data)
@@ -251,12 +259,22 @@ class ArchiveTurnJournal:
         if self.error or self.unavailable_reason:
             raise ArchiveUnavailableError(self.error or self.unavailable_reason)
         with self.session._mutation_lock:
-            marker = self.session.session_dir / MARKER_NAME
+            directory = self.session.session_dir
+            if not directory.is_dir():
+                # The recording was discarded or trashed under the journal; the
+                # worker has joined, so there is nothing left to commit. Never
+                # fail the caller (often the next Start) over a folder that is gone.
+                log.warning(
+                    "Archive turn journal closed after %s was removed", directory
+                )
+                return
+            marker = directory / MARKER_NAME
             try:
                 marker.unlink(missing_ok=True)
-                fsync_directory(self.session.session_dir)
+                fsync_directory(directory)
             except OSError as exc:
                 # Restore the unavailable fence if directory commit failed.
-                marker.write_text("journal directory commit failed\n")
+                with contextlib.suppress(OSError):
+                    marker.write_text("journal directory commit failed\n")
                 self.error = "journal directory commit failed"
                 raise ArchiveUnavailableError(self.error) from exc

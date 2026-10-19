@@ -5,6 +5,36 @@ import XCTest
 import ScarecrowShared
 
 final class ScarecrowImportTests: XCTestCase {
+    func testStaleNearbyStagesAreSweptButLiveAndForeignEntriesSurvive() async throws {
+        let destination = try temporaryImportDirectory(for: self)
+        let committer = ScarecrowMacCanonicalCommitter(recordingsDirectory: destination)
+        let stale = try await committer.createNearbyStagingDirectory()
+        let live = try await committer.createNearbyStagingDirectory()
+        let root = stale.deletingLastPathComponent()
+        let old = Date(timeIntervalSinceNow: -7200)
+        try Data("partial".utf8).write(to: stale.appendingPathComponent("audio.wav"))
+        try Data("partial".utf8).write(to: live.appendingPathComponent("audio.wav"))
+        let foreign = root.appendingPathComponent("not-a-stage", isDirectory: true)
+        try FileManager.default.createDirectory(at: foreign, withIntermediateDirectories: false)
+        let target = destination.appendingPathComponent("keep", isDirectory: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let link = root.appendingPathComponent(UUID().uuidString.lowercased())
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        for url in [stale, stale.appendingPathComponent("audio.wav"), foreign, live] {
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
+        }
+
+        let removed = await committer.sweepStaleNearbyStaging()
+
+        XCTAssertEqual(removed, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+        // The live stage's directory looks old but its audio was just written.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: live.appendingPathComponent("audio.wav").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: foreign.path))
+        XCTAssertNotNil(try? FileManager.default.destinationOfSymbolicLink(atPath: link.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+    }
+
     func testSessionIDValidation() {
         XCTAssertTrue(ScarecrowMacSessionIDValidator.isValidSessionID("2026-08-23_01.test"))
         XCTAssertFalse(ScarecrowMacSessionIDValidator.isValidSessionID("../../private"))

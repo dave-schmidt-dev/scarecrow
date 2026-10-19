@@ -184,3 +184,40 @@ def test_full_fsync_propagates_plain_fsync_errors(monkeypatch):
     monkeypatch.setattr(atomic_io.os, "fsync", fail)
     with pytest.raises(OSError, match="I/O error"):
         atomic_io.full_fsync(0)
+
+
+JOURNAL_MODULES = (
+    "scarecrow/summarizer/requests.py",
+    "scarecrow/session/archive_turn_spans.py",
+    "scarecrow/session/core.py",
+    "scarecrow/live_speaker_labels.py",
+    "scarecrow/recorder_writer.py",
+)
+
+
+@pytest.mark.parametrize("relative", JOURNAL_MODULES)
+def test_append_journals_flush_the_drive_cache(relative):
+    """ATOMIC-IO-JOURNALS: journals use full_fsync, never a bare os.fsync."""
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / relative).read_text()
+    assert "os.fsync(" not in source
+    assert "full_fsync(" in source
+
+
+def test_request_journal_append_uses_full_fsync(tmp_path, monkeypatch):
+    from scarecrow.summarizer import requests
+
+    calls = []
+    real = requests.full_fsync
+
+    def record(fd):
+        calls.append(stat.S_ISREG(os.fstat(fd).st_mode))
+        real(fd)
+
+    monkeypatch.setattr(requests, "full_fsync", record)
+    journal = requests.RequestJournal(tmp_path / "calls.jsonl")
+    journal.append({"kind": "request"})
+
+    assert calls == [True]
+    assert journal.read() == [{"kind": "request"}]

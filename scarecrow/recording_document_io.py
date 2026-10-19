@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import threading
+import uuid
 from collections import OrderedDict
 from pathlib import Path
 
@@ -19,7 +20,12 @@ from .recording_document import (
     DocumentCorruptError,
     DocumentUnsupportedVersionError,
     DocumentValidationError,
+    RecordingDocumentError,
 )
+
+# The last parseable generation, kept so one bad write cannot strand every
+# human correction. Loading never promotes it: it is shown read-only.
+PREVIOUS_GENERATION_FILENAME = ".recording_document.previous.json"
 
 
 def _read_file_safe(path: Path, max_bytes: int = MAX_DOCUMENT_BYTES) -> bytes:
@@ -91,6 +97,62 @@ def read_sidecar_or_recovery(session_dir: Path) -> bytes | None:
         return None
 
 
+def read_previous_generation(session_dir: Path) -> bytes | None:
+    """Return the retained previous sidecar generation only when it parses."""
+    from .recording_document import parse_sidecar_data
+
+    try:
+        raw = _read_file_safe(session_dir / PREVIOUS_GENERATION_FILENAME)
+        parse_sidecar_data(raw, session_dir.name)
+    except (FileNotFoundError, RecordingDocumentError):
+        return None
+    return raw
+
+
+def _retain_previous_generation(session_dir: Path, directory: int) -> None:
+    """Keep the current sidecar as the previous generation before replacing it.
+
+    Only a generation that parses is retained, so a corrupt sidecar never
+    displaces a good backup. A hard link keeps the exact prior inode without
+    rewriting its bytes; the caller's publication commits the directory.
+    """
+    from .recording_document import parse_sidecar_data
+
+    try:
+        prior = _read_file_safe(session_dir / RECORDING_DOCUMENT_FILENAME)
+    except FileNotFoundError:
+        return
+    try:
+        parse_sidecar_data(prior)
+    except RecordingDocumentError:
+        return
+    staged = f".{PREVIOUS_GENERATION_FILENAME}.{uuid.uuid4().hex}.tmp"
+    try:
+        os.link(
+            RECORDING_DOCUMENT_FILENAME,
+            staged,
+            src_dir_fd=directory,
+            dst_dir_fd=directory,
+            follow_symlinks=False,
+        )
+    except OSError:
+        # Filesystems without hard links get a durable copy instead.
+        atomic_write_bytes(
+            PREVIOUS_GENERATION_FILENAME, prior, mode=0o600, dir_fd=directory
+        )
+        return
+    try:
+        os.replace(
+            staged,
+            PREVIOUS_GENERATION_FILENAME,
+            src_dir_fd=directory,
+            dst_dir_fd=directory,
+        )
+    except BaseException:
+        os.unlink(staged, dir_fd=directory)
+        raise
+
+
 def _write_sidecar_atomic(
     session_dir: Path, payload: dict[str, object], publish=None
 ) -> None:
@@ -133,6 +195,7 @@ def _write_sidecar_atomic(
                         )
                     if saved is None:
                         atomic_write_bytes(backup, prior, mode=0o600, dir_fd=directory)
+        _retain_previous_generation(session_dir, directory)
         atomic_write_bytes(
             RECORDING_DOCUMENT_FILENAME,
             encoded,
