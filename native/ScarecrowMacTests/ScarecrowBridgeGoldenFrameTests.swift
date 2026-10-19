@@ -272,6 +272,107 @@ final class ScarecrowBridgeGoldenFrameTests: XCTestCase {
         XCTAssertEqual(metadata.participants.first?.participantID, alice.participantID)
     }
 
+    // MARK: Recording documents (read, edit, undo), synthetic two-speaker recording `golden_recording`.
+
+    private static let documentID = "golden_recording"
+    private static let documentSHA = "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453"
+    private static let line0Digest = "22745d4fddb41467632738e0ed8e6f6d7bd22e24f4b51106c910f4f18ec1a472"
+    private static let line3Digest = "9a6deb967acc951bcaaa3a3666a965c1b1dfb8614d7bfbb9441701abeaa751b0"
+
+    /// The production document client over a bridge that serves only golden frames. Every
+    /// request it encodes is compared to the golden request; `mutationID`s are passed explicitly.
+    private func documentClient(_ name: String) throws -> (ScarecrowRecordingDocumentClient, GoldenDocumentBridge) {
+        let bridge = GoldenDocumentBridge(try GoldenFrames.exchanges(name))
+        let client = ScarecrowRecordingDocumentClient(bridge: bridge, recordingsDirectory: FileManager.default.temporaryDirectory)
+        return (client, bridge)
+    }
+
+    func testRecordingDocumentReadThroughClientFromGoldenFrames() async throws {
+        let (client, bridge) = try documentClient("recording_document_read")
+        let document = try await client.loadDocument(sessionID: Self.documentID)
+        XCTAssertEqual(bridge.served.count, 1)
+        XCTAssertEqual(document.sessionID, Self.documentID)
+        XCTAssertEqual(document.sourceSHA256, Self.documentSHA)
+        XCTAssertEqual(document.revision, 0)
+        XCTAssertFalse(document.isReadOnly)
+        XCTAssertFalse(document.hasMore)
+        XCTAssertEqual(document.entries.map(\.id), ["line_0", "line_1", "line_2", "line_3"])
+        XCTAssertEqual(document.entries.map(\.speaker), ["Alice", "Bob", "Alice", "Bob"])
+        XCTAssertEqual(document.entries.map(\.source), ["mic", "sys", "mic", "sys"])
+        XCTAssertEqual(document.entries.first?.text, "Welcome to the review.")
+        XCTAssertEqual(document.entries.first?.sourceDigest, Self.line0Digest)
+        XCTAssertEqual(document.entries[3].sourceDigest, Self.line3Digest)
+        XCTAssertTrue(document.entries.allSatisfy { !$0.isModified && !$0.isDeleted })
+        XCTAssertTrue(document.history.isEmpty)
+        XCTAssertTrue(document.receipts.isEmpty)
+    }
+
+    func testRecordingEditsThroughClientFromGoldenFrames() async throws {
+        let (client, bridge) = try documentClient("recording_edit")
+        let sha = Self.documentSHA
+        let text = ScarecrowRecordingEntryEdit(entryID: "line_0", expectedDigest: Self.line0Digest,
+                                               text: "Welcome to the quarterly review.")
+        let removal = ScarecrowRecordingEntryEdit(entryID: "line_3", expectedDigest: Self.line3Digest,
+                                                  text: "Budget looks fine to me.", isDeleted: true)
+        let note = ScarecrowRecordingEntryEdit(entryID: "note_golden", text: "Follow up on budget.", entryType: "note",
+                                               elapsed: 12.0, timestamp: "2026-10-01T10:00:12Z", source: "mic",
+                                               speaker: "Alice")
+        // The speaker change on a sidecar note: recording_edit ignores `speaker` on transcript lines.
+        let reassign = ScarecrowRecordingEntryEdit(entryID: "note_golden", expectedDigest: "",
+                                                   text: "Follow up on budget.", entryType: "note", speaker: "Bob")
+        var receipts: [ScarecrowRecordingMutationReceipt] = []
+        for (index, edit) in [text, removal, note, reassign].enumerated() {
+            let receipt = try await client.applyEdits(
+                sessionID: Self.documentID, mutationID: "golden-edit-\(index + 1)", expectedRevision: index,
+                expectedSourceSHA256: sha, edits: [edit])
+            XCTAssertEqual(receipt.revision, index + 1)
+            XCTAssertEqual(receipt.sourceSHA256, sha)
+            XCTAssertTrue(receipt.ok)
+            receipts.append(receipt)
+        }
+        XCTAssertEqual(receipts.map(\.mutationID), ["golden-edit-1", "golden-edit-2", "golden-edit-3", "golden-edit-4"])
+        XCTAssertEqual(Set(receipts.compactMap(\.requestDigest)).count, 4)
+
+        let document = try await client.loadDocument(sessionID: Self.documentID)
+        XCTAssertEqual(bridge.served.count, 5)
+        XCTAssertEqual(document.revision, 4)
+        XCTAssertEqual(document.sourceSHA256, sha)
+        XCTAssertEqual(document.entries.map(\.id), ["line_0", "line_1", "line_2", "line_3", "note_golden"])
+        XCTAssertEqual(document.entries[0].text, "Welcome to the quarterly review.")
+        XCTAssertEqual(document.entries[0].originalText, "Welcome to the review.")
+        XCTAssertTrue(document.entries[0].isModified)
+        XCTAssertTrue(document.entries[3].isDeleted)
+        XCTAssertFalse(document.entries[1].isDeleted)
+        XCTAssertTrue(document.entries[4].isSidecarAddition)
+        XCTAssertEqual(document.entries[4].speaker, "Bob")
+        XCTAssertEqual(document.entries[4].text, "Follow up on budget.")
+        XCTAssertEqual(document.history.map(\.revision), [1, 2, 3, 4])
+        XCTAssertEqual(document.receipts.map(\.mutationID), receipts.map(\.mutationID))
+    }
+
+    func testRecordingUndoThroughClientFromGoldenFrames() async throws {
+        let (client, bridge) = try documentClient("recording_undo")
+        let sha = Self.documentSHA
+        let edit = try await client.applyEdits(
+            sessionID: Self.documentID, mutationID: "golden-undo-edit", expectedRevision: 0, expectedSourceSHA256: sha,
+            edits: [ScarecrowRecordingEntryEdit(entryID: "line_0", expectedDigest: Self.line0Digest,
+                                                text: "Welcome to the quarterly review.")])
+        XCTAssertEqual(edit.revision, 1)
+        let undo = try await client.undo(sessionID: Self.documentID, mutationID: "golden-undo-1", expectedRevision: 1,
+                                         expectedSourceSHA256: sha)
+        XCTAssertEqual(undo.revision, 2)
+        XCTAssertEqual(undo.mutationID, "golden-undo-1")
+        XCTAssertNotEqual(undo.requestDigest, edit.requestDigest)
+
+        let document = try await client.loadDocument(sessionID: Self.documentID)
+        XCTAssertEqual(bridge.served.count, 3)
+        XCTAssertEqual(document.revision, 2)
+        XCTAssertEqual(document.entries[0].text, "Welcome to the review.")
+        XCTAssertFalse(document.entries[0].isModified)
+        XCTAssertEqual(document.history.map(\.action), ["edit", "undo"])
+        XCTAssertEqual(document.history.map(\.revision), [1, 2])
+    }
+
     func testComponentStatusThroughObservationClientFromGoldenFrames() async throws {
         let bridge = GoldenComponentBridge(try GoldenFrames.exchanges("component_status")[0])
         let client = ScarecrowBridgeComponentObservationClient(bridge: bridge)

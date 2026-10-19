@@ -139,6 +139,30 @@
       "generator": "tests/test_native_bridge_live_speaker_deltas.py fixture_frames()",
       "description": "Invented speaker snapshots (line ids, Speaker 1-3, Alice/Bob roster) as the bridge writer framed them; no captured audio, transcript or user data.",
       "sha256": "c7ca605027ed25390c44d2ccac38730762cd0994eecafbae9cf5a5e42d1b2a1e"
+    },
+    "tests/fixtures/bridge/recording_document_read.json": {
+      "kind": "synthetic",
+      "label": "BRIDGE_GOLDEN_FRAME",
+      "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
+      "generator": "scripts/regenerate_bridge_golden_frames.py",
+      "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
+      "sha256": "df116ecedee7d6c81d6929d974fbb246dab807283285cff25113dc18eaeda31b"
+    },
+    "tests/fixtures/bridge/recording_edit.json": {
+      "kind": "synthetic",
+      "label": "BRIDGE_GOLDEN_FRAME",
+      "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
+      "generator": "scripts/regenerate_bridge_golden_frames.py",
+      "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
+      "sha256": "72757d2a48ffc3402c8e8a1e0f9d4728dd4ea841ce0389423f4ccf50487abb8e"
+    },
+    "tests/fixtures/bridge/recording_undo.json": {
+      "kind": "synthetic",
+      "label": "BRIDGE_GOLDEN_FRAME",
+      "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
+      "generator": "scripts/regenerate_bridge_golden_frames.py",
+      "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
+      "sha256": "a79fdf792f6f70f5c26ff0b43b0139d2003a03756d66fbaf02f9fa7c495a298c"
     }
   }
 }
