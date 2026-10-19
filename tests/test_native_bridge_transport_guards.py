@@ -306,8 +306,13 @@ def test_unreadable_peer_credentials_fail_closed(short_dir: Path) -> None:
     try:
         client = _connect(path)
         try:
-            client.sendall(encode_frame(_HELLO))
-            assert client.recv(4096) == b""
+            # The server may close before the hello is written; a refused write
+            # is the same fail-closed outcome as an empty read.
+            try:
+                client.sendall(encode_frame(_HELLO))
+                assert client.recv(4096) == b""
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         finally:
             client.close()
         assert entered == []
