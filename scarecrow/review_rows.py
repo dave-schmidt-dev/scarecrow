@@ -17,6 +17,13 @@ from typing import Any
 _ACTIONS = frozenset({"accept", "edit"})
 _OWNER_LINE = re.compile(r"\((?P<owner>[^()]+)\)\s+(?P<text>\S.*)")
 _LEGACY_REVIEW_ID = re.compile(r"review-[0-9a-f]{64}")
+_TASK_NOUN = r"(?:tasks?|action items?|to ?dos?|follow ?ups?)"
+_NO_TASKS = re.compile(
+    rf"(?:there (?:are|were) )?(?:no|zero) {_TASK_NOUN}"
+    r"(?: (?:are |were )?(?:needed|required|necessary|here|today"
+    r"|for this (?:call|meeting|recording|session)))?"
+    rf"|(?:remove|clear|delete|drop) (?:all )?(?:(?:the|of the) )?{_TASK_NOUN}"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +38,17 @@ class ReviewAnswer:
 
 def _clean(text: str) -> str:
     return " ".join(text.split())
+
+
+def is_no_tasks_correction(text: str | None) -> bool:
+    """Return True when a whole correction says only that no tasks are wanted.
+
+    Case and punctuation are ignored, but the phrase must be the entire text
+    ("No tasks needed.", "remove all tasks"), so a correction that names a
+    task or says anything else ("no tasks for Bob") never clears the list.
+    """
+    words = _clean(re.sub(r"[^\w\s]", " ", (text or "").casefold()))
+    return bool(words) and _NO_TASKS.fullmatch(words) is not None
 
 
 def task_row(line: str, source: str) -> dict[str, Any]:

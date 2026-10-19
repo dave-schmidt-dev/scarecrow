@@ -185,10 +185,16 @@ def review_tasks_with_decision(
 
     The native post-session review asks one unified decision instead
     (:func:`scarecrow.summary_review.review_summary_and_tasks`). An explicit
-    ``tasks`` list replaces the candidates. A ``replace`` note is free text
-    that only a model could apply, and no model is called here, so it keeps
-    the candidates and reports through *warn* (default: the module logger).
+    ``tasks`` list replaces the candidates. A correction is the note of a
+    ``replace`` answer or any other free-text value (the generic decision
+    card sends its typed text as the value). A correction that only says no
+    tasks are wanted (:func:`~scarecrow.review_rows.is_no_tasks_correction`)
+    clears the tasks. Any other correction needs a model, and none is called
+    here, so it keeps the candidates and reports through *warn* (default: the
+    module logger); the native pipeline routes *warn* to its progress line.
     """
+    from scarecrow.review_rows import is_no_tasks_correction
+
     candidates = collect_task_candidates(session_dir, summary_path)
     result = request_decision(
         "task",
@@ -213,7 +219,12 @@ def review_tasks_with_decision(
         tasks = [str(item).strip() for item in raw_tasks if str(item).strip()]
     else:
         tasks = [str(item["text"]) for item in candidates]
-        if str(value).casefold() == "replace":
+        action = value.strip() if isinstance(value, str) else ""
+        replace = action.casefold() == "replace"
+        correction = (result.note or "") if replace else action
+        if is_no_tasks_correction(correction):
+            tasks = []
+        elif replace or action.casefold() not in {"", "accept"}:
             (warn or log.warning)(
                 f"Task corrections were not applied; kept the original "
                 f"{len(tasks)} task(s)."
@@ -320,7 +331,14 @@ def _refine_tasks_with_feedback(
     *,
     print_fn: Callable[..., None],
 ) -> list[dict[str, Any]]:
-    """Use the local LLM to revise the task list from freeform feedback."""
+    """Use the local LLM to revise the task list from freeform feedback.
+
+    Feedback that only says no tasks are wanted clears the list without a model.
+    """
+    from scarecrow.review_rows import is_no_tasks_correction
+
+    if is_no_tasks_correction(" ".join(feedback_lines)):
+        return []
     from scarecrow.summarizer import (
         _compute_ctx_size,
         _estimate_tokens,
