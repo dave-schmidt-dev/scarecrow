@@ -104,6 +104,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- An optional Ollama or LM Studio connection no longer sends transcripts to a program run by another user that grabbed the service's local port first. Before each request the Mac checks that the listening program runs as you. If it doesn't, nothing is sent and Settings says why.
+- A paired iPhone can no longer fill the Mac's disk. Phone imports reserve space up front and are refused while the recordings volume would drop below about 5 GB free. The iPhone keeps the recording and sends it again later.
+- A nearby device that connects to the pairing window and then goes silent now loses the pairing slot after 10 seconds, so it can no longer block a real iPhone for the whole two minutes.
 - Leaving Recordings for Capture or Settings no longer discards the open recording: unsaved corrections, the loaded document and the chosen tab return with it, and a newer tab choice is not overwritten on return.
 - Share Audio progress, Cancel and errors now appear on the recording being shared. Repeat Share, opening another recording, search, filter and Refresh are unavailable until it finishes, while scrolling and playback stay usable.
 - Daily and weekly reports read the selected summary version, so newer recordings no longer lose their summary and tasks. A tampered version is skipped with a warning.

@@ -161,6 +161,7 @@ Gate: tests/test_summary_templates.py, tests/test_summary_context_plan.py, tests
 - The embedded backend is the default; a service backend exists only by explicit adapter selection and never as a fallback for another backend's failure.
 - Admission binds the pinned compatibility-contract digest; a missing or different contract makes the adapters unavailable. Undocumented behavior is unsupported, never guessed.
 - Endpoints are literal loopback (`127.0.0.1`, `::1`) only: credentials, names, redirects and proxies are rejected. Every request has a finite deadline, bounded response, and cancellation; failures surface as stable codes.
+- Before any request byte, the accepted server socket must belong to a process with this user's uid; otherwise the request fails closed with `service_untrusted` and nothing is sent.
 - Model-list probes carry no transcript. Every generation attempt freezes an immutable request snapshot (adapter, origin, model, context, body digest, unsupported settings) before sending. No file is imported into a server store.
 
-Gate: tests/test_local_model_connections.py, tests/test_service_summarizer.py, tests/test_service_job_snapshots.py, native ScarecrowModelConnectionTests.
+Gate: tests/test_local_model_connections.py, tests/test_service_summarizer.py, tests/test_service_job_snapshots.py, tests/test_service_endpoint_peer_auth.py, native ScarecrowModelConnectionTests.
