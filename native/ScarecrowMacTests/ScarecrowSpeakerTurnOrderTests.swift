@@ -38,7 +38,7 @@ final class ScarecrowSpeakerTurnOrderTests: XCTestCase {
         XCTAssertTrue(breaks.isEmpty)
         let items = ScarecrowMacContentView.captureTimelineItems(
             turns: turns, annotations: [.init(command: "note", text: "Synthetic note", elapsed: 20)],
-            entries: entries)
+            breaks: breaks)
         XCTAssertEqual(items.count, 2)
         guard case .block(let block) = items[0], case .annotation = items[1] else {
             return XCTFail("Both lines must precede the note in one block")
@@ -59,7 +59,7 @@ final class ScarecrowSpeakerTurnOrderTests: XCTestCase {
         XCTAssertEqual(ScarecrowSpeakerBlock.breaksBefore(in: entries, splits: splits), ["parent~2"])
         let items = ScarecrowMacContentView.captureTimelineItems(
             turns: turns, annotations: [.init(command: "note", text: "Synthetic note", elapsed: 16)],
-            entries: entries, splits: splits)
+            breaks: ScarecrowSpeakerBlock.breaksBefore(in: entries, splits: splits))
         XCTAssertEqual(items.map { item -> Double in
             switch item {
             case .block(let block): return block.first.elapsed ?? 0
