@@ -247,6 +247,7 @@ async def native_pipeline(
             aggregate_id=serial * 2,
             tap_uuid=f"synthetic-tap-{serial}",
             aggregate_uid=f"{aggregate_uid_prefix}{serial}",
+            mic_uid=_kwargs.get("mic_uid", _args[0] if _args else handle.mic_uid),
         )
         allocations.append(allocated)
         return allocated
@@ -281,7 +282,9 @@ async def native_pipeline(
             ),
             patch(
                 "scarecrow.capture_factories.aggregate_factory",
-                side_effect=aggregate_factory if prepare_aggregate else lambda: None,
+                side_effect=aggregate_factory
+                if prepare_aggregate
+                else lambda *_args, **_kwargs: None,
             ),
             patch(
                 "scarecrow.aec_capture.capture.create_mic_tap_aggregate",
@@ -297,7 +300,7 @@ async def native_pipeline(
 
                 factory_options["factories"] = replace(
                     CaptureFactories.defaults(),
-                    aggregate_factory=lambda: None,
+                    aggregate_factory=lambda *_args, **_kwargs: None,
                     aec_factory=lambda **_kwargs: None,
                 )
             owner = HeadlessCaptureExecutor(

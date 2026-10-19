@@ -132,7 +132,9 @@ class _HeadlessResource:
 
 def _unit_capture_factories():
     """Keep native unit resources hardware-free at the aggregate factory seam."""
-    return replace(CaptureFactories.defaults(), aggregate_factory=lambda: None)
+    return replace(
+        CaptureFactories.defaults(), aggregate_factory=lambda *_args, **_kwargs: None
+    )
 
 
 def _batch_snapshot(active_count=0):

@@ -383,7 +383,7 @@ class DeviceControlMixin:
                 )
                 new_recorder = result.mic_recorder
             self._assert_hardware_open_admitted(resource=new_recorder)
-            fresh_aec = self._make_aec(None)
+            fresh_aec = self._make_aec(None, self._selected_mic_uid(device_name))
             self._assert_hardware_open_admitted(resource=fresh_aec)
             if fresh_aec is None:
                 if requires_aec:

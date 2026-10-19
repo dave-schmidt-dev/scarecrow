@@ -93,6 +93,62 @@ def find_input_index_by_name(sd, name: str) -> int | None:
     return None
 
 
+# app.py origin: ScarecrowApp._SELF_OWNED_AUDIO_UID_PREFIXES (3469-3472).
+# Moved to module scope with the two classmethods that were its only readers.
+SELF_OWNED_AUDIO_UID_PREFIXES: tuple[str, ...] = (
+    "com.scarecrow.mictap-",
+    "com.scarecrow.tap-",
+)
+
+
+def input_device_uid(name: str | None) -> str | None:
+    """Resolve the CoreAudio UID of the PortAudio input device named *name*.
+
+    Args:
+        name: PortAudio device name, or ``None`` for the default input device
+            an unpinned ``AudioRecorder(device=None)`` would open.
+
+    Returns:
+        The first input-capable device's non-empty CoreAudio UID that matches
+        *name* and is not a Scarecrow-owned virtual device, or ``None`` when
+        the name cannot be resolved.
+    """
+    try:
+        import sounddevice as sd
+
+        from scarecrow import _coreaudio
+
+        if name is None:
+            default = sd.query_devices(kind="input")
+            if not isinstance(default, dict):
+                raise TypeError("default input query did not return a mapping")
+            name = default.get("name")
+        for device_id in _coreaudio.list_device_ids():
+            if (
+                _coreaudio.get_string_property(device_id, _coreaudio.PROP_DEVICE_NAME)
+                != name
+            ):
+                continue
+            if not _coreaudio.has_input_streams(device_id):
+                continue
+            uid = _coreaudio.get_string_property(device_id, _coreaudio.PROP_DEVICE_UID)
+            if (
+                isinstance(uid, str)
+                and uid
+                and not uid.startswith(SELF_OWNED_AUDIO_UID_PREFIXES)
+            ):
+                return uid
+    except Exception:
+        log.warning(
+            "Could not resolve CoreAudio UID for input device %r",
+            name,
+            exc_info=True,
+        )
+        return None
+    log.warning("Could not resolve CoreAudio UID for input device %r", name)
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class DeviceTopology:
     """Immutable snapshot of the live CoreAudio device set.
@@ -186,14 +242,6 @@ def snapshot_device_topology() -> DeviceTopology | None:
             uid = None
         uids.add(uid if uid else f"id:{device_id}")
     return DeviceTopology(count=len(filtered_ids), uids=frozenset(uids))
-
-
-# app.py origin: ScarecrowApp._SELF_OWNED_AUDIO_UID_PREFIXES (3469-3472).
-# Moved to module scope with the two classmethods that were its only readers.
-SELF_OWNED_AUDIO_UID_PREFIXES: tuple[str, ...] = (
-    "com.scarecrow.mictap-",
-    "com.scarecrow.tap-",
-)
 
 
 @dataclass(frozen=True, slots=True)
