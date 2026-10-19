@@ -48,7 +48,8 @@ class StartupMixin:
                 self._audio_recorder = self._make_recorder(self._session)
                 self._assert_hardware_open_admitted()
                 self._far_sink_holder = None
-                handle = self._prepare_tap()
+                mic_uid = self._selected_mic_uid(None)
+                handle = self._prepare_tap(mic_uid)
                 self._assert_hardware_open_admitted(resource=handle)
                 if self._sys_audio or handle is not None:
                     from scarecrow.aec_capture import FarFrameSinkHolder
@@ -75,7 +76,7 @@ class StartupMixin:
                         self, self._sys_capture, "sys"
                     )
                     self._far_sink_holder.target = self._sys_capture.ingest_frames
-                self._aec_capture = self._make_aec(handle)
+                self._aec_capture = self._make_aec(handle, mic_uid)
                 # Binding the aggregate revokes any prior intake. Re-prove only
                 # the explicit legacy fixture after that identity transition.
                 boundary = self._system_boundary
