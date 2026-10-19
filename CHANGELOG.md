@@ -98,6 +98,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   or permissions change.
 
 ### Removed
+- The unused `mlx-vlm` dependency and its version pin.
 - The unsupported mlx-vlm summarizer backend and its `SCARECROW_SUMMARIZER_MLX_MODEL_ID` setting. A leftover `SCARECROW_SUMMARIZER_BACKEND=mlx` now means `gguf`.
 - Retired the legacy Mac CloudKit polling consumer and STT speech-daemon stack
   (`ScarecrowMacCoordinator.swift`, `ScarecrowSpeechStack.swift`,
@@ -118,6 +119,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Live speaker detection now also labels the last lines spoken before Stop. The final flush and the stop-time drain kept no audio for those lines, so detection skipped them.
+- Starting a recording follows the system default microphone instead of locking onto the device that was default at Start. Before, a later restart could reopen that device and warn that the selected microphone was missing after the default changed.
+- Checking for audio device changes no longer holds the capture lock while it lists devices, so a slow device query cannot stall recording controls.
+- The native test gates remove their temporary Mac apps from LaunchServices before deleting them, so Open With and `open -b` no longer see stale test copies.
 - The recorder refuses to save an Only or Except app filter while app filtering is unavailable, so an older client can no longer store a filter that would only switch system audio off. Gain edits and returning to All still work, and an existing saved filter is left untouched.
 - Phone recordings imported on the Mac, their staging folders, and the Mac and iPhone log files are now readable only by you (folders 0700, files 0600). Before, they took the default mode, so other accounts on the Mac could read imported audio and transcripts. Existing logs and their folder are tightened the next time the app starts; a recordings folder you created yourself keeps its mode.
 - A failed CoreAudio device-list read is no longer treated as every audio device being unplugged, which could make the Mac recorder see a false device change. The device baseline now stays unset until the next good read.
