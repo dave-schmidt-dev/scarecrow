@@ -178,8 +178,17 @@ public extension ScarecrowiOSAudioRecording {
 public protocol ScarecrowiOSLiveAudioRecording: ScarecrowiOSAudioRecording {
     var onTranscripts: (@Sendable ([ScarecrowSpeechTranscript]) -> Void)? { get set }
     var onPeak: (@Sendable (Double) -> Void)? { get set }
+    var onCaptureIssue: (@Sendable (ScarecrowSpeechCaptureIssue) -> Void)? { get set }
     func pause()
     func resume() throws
+}
+
+public extension ScarecrowiOSLiveAudioRecording {
+    /// Recorders with no mid-recording failure source report nothing.
+    var onCaptureIssue: (@Sendable (ScarecrowSpeechCaptureIssue) -> Void)? {
+        get { nil }
+        set {}
+    }
 }
 
 extension ScarecrowSpeechEngine: ScarecrowiOSLiveAudioRecording {}
@@ -301,6 +310,8 @@ public final class ScarecrowiOSViewModel: ObservableObject {
     @Published public private(set) var recordingCatalogState: ScarecrowRecordingCatalogState = .loading
     @Published public private(set) var isRecordingPaused = false
     @Published public private(set) var lastSpokenCommandConfirmation: String?
+    /// A mid-recording capture or transcription problem, shown in the recording card.
+    @Published public private(set) var captureNotice: ScarecrowCaptureNotice?
     /// A capture discovered during app initialization. It remains pending until
     /// the person using the app chooses how to recover it.
     @Published public private(set) var incompleteCaptureForRecovery: URL?
@@ -365,6 +376,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
 
     private func beginCaptureEvents() {
         captureGeneration += 1
+        captureNotice = nil
         frozenCaptureGeneration = nil
         acceptedCaptureEvents = []
         acceptedAnnotationValues = [:]
@@ -648,7 +660,10 @@ public final class ScarecrowiOSViewModel: ObservableObject {
             isRecordingPaused = false
             scheduleElapsedTicker()
         } catch {
-            showCaptureFailure("Could not resume recording: \(error.localizedDescription)", retry: false)
+            // The engine stays paused with its WAV open, so keep the card (and
+            // Stop) on screen: Resume can retry and Stop saves what was captured.
+            captureNotice = ScarecrowCaptureNotice(
+                .captureFailed(message: "Could not resume recording: \(error.localizedDescription)"))
         }
     }
 
@@ -664,6 +679,19 @@ public final class ScarecrowiOSViewModel: ObservableObject {
                 self?.audioLevelMeter = peak
             }
         }
+        recorder.onCaptureIssue = { [weak self] issue in
+            DispatchQueue.main.async {
+                self?.receiveCaptureIssue(issue, generation: generation)
+            }
+        }
+    }
+
+    private func receiveCaptureIssue(_ issue: ScarecrowSpeechCaptureIssue, generation: Int) {
+        guard generation == captureGeneration, frozenCaptureGeneration != generation,
+              captureState == .recording else { return }
+        let notice = ScarecrowCaptureNotice(issue)
+        if let current = captureNotice, current.rank > notice.rank { return }
+        captureNotice = notice
     }
 
     public var liveTranscriptDisplayText: String {
@@ -858,6 +886,7 @@ public final class ScarecrowiOSViewModel: ObservableObject {
         self.recorder = nil
         recordingStartedAt = nil
         isRecordingPaused = false
+        captureNotice = nil
         guard closeOutcome.isAudioProvenClosed else {
             audioOwnershipUnproven = true
             showCaptureFailure("Recording closure could not be verified. Recover the recording before starting another.", retry: false)
@@ -1711,6 +1740,9 @@ public struct ScarecrowiOSContentView: View {
         if model.captureState == .recording || model.isRecordingPaused {
             ScarecrowSessionCard {
                 VStack(alignment: .leading, spacing: 14) {
+                    if let notice = model.captureNotice {
+                        ScarecrowCaptureNoticeRow(notice: notice)
+                    }
                     liveTranscriptDisplay
                     audioMeterDisplay
                     if model.isRecordingPaused {

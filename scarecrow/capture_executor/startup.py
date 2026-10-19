@@ -146,11 +146,35 @@ class StartupMixin:
             )
             self._poll_thread.start()
             self._runtime_status("Recording")
-            if self._sys_audio and self._sys_capture is None:
-                self._runtime_status(
-                    "System audio unavailable (aggregate failed; INV-6)", warning=True
-                )
+            for warning in self._startup_degradation_warnings():
+                self._runtime_status(warning, warning=True)
             return str(self._session.session_dir)
+
+    def _startup_degradation_warnings(self) -> list[str]:
+        """Name each capture path that started degraded, with its reason."""
+        from scarecrow.aec_capture import EchoCancelledCapture
+
+        warnings = []
+        if self._sys_audio and self._sys_capture is None:
+            reason = getattr(self, "_tap_failure_reason", None) or "aggregate failed"
+            warnings.append(
+                f"System audio unavailable ({reason}; INV-6); "
+                "recording the microphone only"
+            )
+        aec = self._aec_capture
+        if (
+            self._sys_capture is not None
+            and isinstance(aec, EchoCancelledCapture)
+            and aec._stream is None
+        ):
+            # EchoCancelledCapture.start degrades to nothing (no livekit, no
+            # aggregate) and transcription falls back to the raw mic. Without
+            # a system tap there is no echo reference, so AEC is not expected
+            # and the line above (or the owner's choice) already explains it.
+            warnings.append(
+                "Echo cancellation unavailable; transcribing the raw microphone"
+            )
+        return warnings
 
     def _cleanup_failed_start(self, error, handle, transferred) -> None:
         """Close independently safe resources once, preserving primary evidence."""

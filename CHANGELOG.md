@@ -104,6 +104,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- The Mac recorder now warns when the microphone sends only digital silence for 12 seconds (hardware mute, revoked access, dead interface), when microphone or echo-cancellation audio is dropped (repeated at most once a minute with the running total, instead of once per recording), when a pinned microphone disappears and recording falls back to the default input, and when system audio or echo cancellation could not start, with the reason.
+- The iPhone recording card shows when audio stops recording, live transcription becomes unavailable, or audio buffers are dropped, and keeps Stop on screen so captured audio can still be saved. A failed Resume stays paused with a notice instead of hiding the recording.
+- A failed iPhone recording start releases the microphone and audio session, and resuming a recovered capture no longer deletes its recovery marker when the start fails.
+- The iPhone audio tap no longer takes a blocking lock on the realtime audio thread, and the Mac no longer leaks a CoreFoundation string on every device poll.
 - Leaving Recordings for Capture or Settings no longer discards the open recording: unsaved corrections, the loaded document and the chosen tab return with it, and a newer tab choice is not overwritten on return.
 - Share Audio progress, Cancel and errors now appear on the recording being shared. Repeat Share, opening another recording, search, filter and Refresh are unavailable until it finishes, while scrolling and playback stay usable.
 - Daily and weekly reports read the selected summary version, so newer recordings no longer lose their summary and tasks. A tampered version is skipped with a warning.

@@ -232,6 +232,9 @@ class MonitoringMixin:
                 mic._last_warning = None
         raw_healthy = self._progress_health("mic", mic, muted=mic_muted)
         self._raw_mic_healthy = raw_healthy
+        self._check_mic_silence(mic, active=raw_healthy is True and not mic_muted)
+        self._check_drop_counts("mic", mic)
+        self._check_drop_counts("aec", aec)
         policy_suppressed = (
             boundary is not None
             and getattr(boundary, "baseline_restorable", False)
@@ -480,12 +483,13 @@ class MonitoringMixin:
         return devices.input_device_uid(device_name)
 
     def _prepare_tap(self, mic_uid: str | None = None):
+        self._tap_failure_reason = None
         if self._mic_tap_handle is not None:
             return self._mic_tap_handle
         from scarecrow.audio_tap_allocation import PartialTapAllocationError
 
         try:
-            return (
+            handle = (
                 self._aggregate_factory(mic_uid=mic_uid)
                 if mic_uid
                 else self._aggregate_factory()
@@ -502,8 +506,14 @@ class MonitoringMixin:
                     reason=str(error),
                 )
             raise
-        except Exception:
+        except Exception as error:
+            # Raw mic capture still works without the aggregate; keep the
+            # reason so startup can say why system audio is missing.
+            log.warning("Mic+tap aggregate creation failed", exc_info=True)
+            self._tap_failure_reason = type(error).__name__
             return None
+        self._tap_failure_reason = None if handle is not None else "not created"
+        return handle
 
     def _make_system_capture(self, session, handle):
         if not self._sys_audio or handle is None:

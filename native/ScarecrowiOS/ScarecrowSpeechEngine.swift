@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import CoreMedia
 import Foundation
+import os
 import ScarecrowShared
 import Speech
 
@@ -93,7 +94,11 @@ final class ScarecrowPCMBufferHandoff: @unchecked Sendable {
         var state: SlotState = .free
     }
 
-    private let lock = NSLock()
+    /// The tap takes this lock on AVFAudio's realtime thread. An `NSLock` there
+    /// can make the audio thread wait on a lower-priority holder (priority
+    /// inversion, heard as a dropout); an unfair lock donates priority to the
+    /// holder, the same choice `ScarecrowTapCounters` makes.
+    private let lock = OSAllocatedUnfairLock()
     private var maximumFrames: Int
     private var maximumChannels: Int
     private var slots: [Slot]
@@ -121,7 +126,7 @@ final class ScarecrowPCMBufferHandoff: @unchecked Sendable {
     /// Only ever grows, and must be called before the tap is installed: it
     /// reallocates the slots, so it is not safe against a running producer.
     func reserve(frames: Int, channels: Int) {
-        lock.withLock {
+        lock.withLockUnchecked {
             let targetFrames = max(maximumFrames, frames)
             let targetChannels = max(maximumChannels, channels)
             guard targetFrames != maximumFrames || targetChannels != maximumChannels else {
@@ -154,7 +159,7 @@ final class ScarecrowPCMBufferHandoff: @unchecked Sendable {
         }
         let frameCount = Int(buffer.frameLength)
         let channelCount = Int(buffer.format.channelCount)
-        return lock.withLock {
+        return lock.withLockUnchecked {
             guard slots[producerIndex].state == .free else { return .queueFull }
             let slotIndex = producerIndex
             producerIndex = (producerIndex + 1) % slots.count
@@ -176,7 +181,7 @@ final class ScarecrowPCMBufferHandoff: @unchecked Sendable {
     private var readyCount = 0
 
     func dequeue() -> Frame? {
-        lock.withLock {
+        lock.withLockUnchecked {
             guard readyCount > 0 else { return nil }
             let index = ready[readyHead]
             readyHead = (readyHead + 1) % ready.count
@@ -187,20 +192,20 @@ final class ScarecrowPCMBufferHandoff: @unchecked Sendable {
     }
 
     func withSamples<T>(_ frame: Frame, _ body: (UnsafeBufferPointer<Float>) throws -> T) rethrows -> T {
-        try lock.withLock {
+        try lock.withLockUnchecked {
             precondition(slots[frame.index].state == .processing)
             return try slots[frame.index].samples.withUnsafeBufferPointer(body)
         }
     }
 
     func release(_ frame: Frame) {
-        lock.withLock {
+        lock.withLockUnchecked {
             slots[frame.index].frameCount = 0
             slots[frame.index].state = .free
         }
     }
 
-    var droppedBufferCount: Int { lock.withLock { slots.filter { $0.state != .free }.count } }
+    var droppedBufferCount: Int { lock.withLockUnchecked { slots.filter { $0.state != .free }.count } }
 
     var frameCapacity: Int { maximumFrames }
     var channelCapacity: Int { maximumChannels }
@@ -240,6 +245,19 @@ final class ScarecrowSpeechLifecycle {
         guard state == .paused else { return false }
         state = .recording
         return true
+    }
+    /// Resumes only if the input actually restarts. A failed restart leaves the
+    /// lifecycle paused, so a later Resume can retry and Stop still finalizes,
+    /// instead of claiming `.recording` with no microphone attached.
+    func resume(restartingInput restart: () throws -> Void) throws -> Bool {
+        guard resume() else { return false }
+        do {
+            try restart()
+            return true
+        } catch {
+            state = .paused
+            throw error
+        }
     }
     func beginFinalization() -> Bool {
         guard state == .recording || state == .paused else { return false }
@@ -455,6 +473,9 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     public var onModelState: (@Sendable (ScarecrowSpeechModelState) -> Void)?
     public var onTranscripts: (@Sendable ([ScarecrowSpeechTranscript]) -> Void)?
     public var onPeak: (@Sendable (Double) -> Void)?
+    /// Mid-recording failures. Always delivered on a later main-queue turn, so
+    /// a caller that wires this right after `start()` cannot miss one.
+    public var onCaptureIssue: (@Sendable (ScarecrowSpeechCaptureIssue) -> Void)?
 
     private let outputURL: URL
     private let incompleteURL: URL
@@ -485,6 +506,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     /// The stream itself is wired before the worker timer starts.
     private var analyzerInputIsAvailable = false
     private var closeTask: Task<ScarecrowSpeechCloseOutcome, Never>?
+    private var inputTapInstalled = false
 
     public init(url: URL, resumesExistingCapture: Bool = false) {
         outputURL = url
@@ -581,8 +603,16 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             )
         } catch {
             ScarecrowLog.shared.error(ScarecrowLogCategory.engine, "capture failed to start: \(error)")
+            // Release what was opened before the failure: a half-started tap
+            // or an active session would keep the microphone.
+            stopInput()
+            deactivateAudioSession()
             try? newWriter.closeDurably()
-            try? FileManager.default.removeItem(at: incompleteURL)
+            // A resumed capture's marker is its only recovery evidence; removing
+            // it orphans the recovered WAV. Only a brand-new capture's goes.
+            if !resumesExistingCapture {
+                try? FileManager.default.removeItem(at: incompleteURL)
+            }
             throw error
         }
     }
@@ -593,8 +623,12 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     }
 
     public func resume() throws {
-        guard lifecycle.resume() else { return }
-        try reconfigureInput()
+        do {
+            guard try lifecycle.resume(restartingInput: { try reconfigureInput() }) else { return }
+        } catch {
+            stopInput()
+            throw error
+        }
         captureState = .recording
     }
 
@@ -739,12 +773,18 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             format: nil,
             block: scarecrowTapBlock(handoff: handoff, counters: tapCounters)
         )
+        inputTapInstalled = true
         engine.prepare()
         try engine.start()
     }
 
     private func stopInput() {
-        engine.inputNode.removeTap(onBus: 0)
+        // Only touch the input node once a tap exists: reading `inputNode`
+        // creates it, which a start that failed before the tap never needed.
+        if inputTapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            inputTapInstalled = false
+        }
         engine.stop()
     }
 
@@ -769,7 +809,19 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
             },
             onFailure: { [weak self] message in
                 ScarecrowLog.shared.error(ScarecrowLogCategory.audio, "worker failure: \(message)")
-                scarecrowOnMain { self?.captureState = .failed(message: message) }
+                scarecrowOnMain {
+                    guard let self else { return }
+                    // While recording this is news; after Stop the close
+                    // outcome already carries it.
+                    if self.isRecording { self.onCaptureIssue?(.captureFailed(message: message)) }
+                    self.captureState = .failed(message: message)
+                }
+            },
+            onDroppedBuffers: { [weak self] count in
+                scarecrowOnMain {
+                    guard let self, self.isRecording else { return }
+                    self.onCaptureIssue?(.audioDropped(count: count))
+                }
             })
         self.worker = worker
         // AsyncStream invokes its builder synchronously. Assigning on the
@@ -814,12 +866,14 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
                 self.resultTask = Task { [weak self, transcriber] in
                     do {
                         for try await result in transcriber.results { self?.accept(result) }
-                    } catch { self?.fail("Transcription stopped: \(error.localizedDescription)") }
+                    } catch {
+                        self?.fail("Transcription stopped: \(error.localizedDescription)", issue: .transcription)
+                    }
                 }
                 try await analyzer.start(inputSequence: stream)
             } catch {
                 self.analyzerInputIsAvailable = false
-                self.fail("Transcription could not start: \(error.localizedDescription)")
+                self.fail("Transcription could not start: \(error.localizedDescription)", issue: .transcription)
             }
         }
     }
@@ -856,7 +910,13 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     }
 
     private func publishModelState(_ state: ScarecrowSpeechModelState) {
-        scarecrowOnMain { [weak self] in self?.onModelState?(state) }
+        scarecrowOnMain { [weak self] in
+            guard let self else { return }
+            self.onModelState?(state)
+            if case let .unavailable(message) = state, self.isRecording {
+                self.onCaptureIssue?(.transcriptionUnavailable(message: message))
+            }
+        }
     }
 
     private func observeAudioSessionChanges() {
@@ -903,7 +963,17 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
 
     private func removeObservers() { observers.forEach(NotificationCenter.default.removeObserver); observers.removeAll() }
 
-    private func fail(_ message: String) {
-        scarecrowOnMain { [weak self] in self?.captureState = .failed(message: message) }
+    private enum FailureKind { case capture, transcription }
+
+    private func fail(_ message: String, issue kind: FailureKind = .capture) {
+        scarecrowOnMain { [weak self] in
+            guard let self else { return }
+            if self.isRecording {
+                self.onCaptureIssue?(kind == .capture
+                    ? .captureFailed(message: message)
+                    : .transcriptionUnavailable(message: message))
+            }
+            self.captureState = .failed(message: message)
+        }
     }
 }

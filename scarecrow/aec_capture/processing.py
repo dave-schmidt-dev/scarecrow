@@ -118,6 +118,8 @@ class ProcessingMixin:
         self._last_callback_time = time.monotonic()
         self._first_callback_received = True
         if status:
+            if "input overflow" in str(status).lower():
+                self._input_overflows += 1
             log.warning("AEC aggregate stream status: %s", status)
 
         with self._lock:
@@ -150,11 +152,21 @@ class ProcessingMixin:
             # system audio and AEC can feed that audio into the mic lane.
             mic_block = np.zeros_like(far_block)
         if self._queue is not None and (not mic_paused or not far_paused):
-            with contextlib.suppress(queue.Full):
+            try:
                 # Carry the pause bit through the queue: the processing thread
                 # may observe a later resume before this callback's block is
                 # processed, but muted output must never enter the STT buffer.
                 self._queue.put_nowait((mic_block, far_block, mic_paused, epoch))
+            except queue.Full:
+                self._queue_drops += 1
+
+    @property
+    def drop_counts(self) -> dict[str, int]:
+        """Blocks lost before AEC: device overflows and a full DSP queue."""
+        return {
+            "input_overflow": self._input_overflows,
+            "queue_full": self._queue_drops,
+        }
 
     def _tee_far_frames(self, far_block: np.ndarray) -> None:
         """Hand raw far frames to the holder's current sink without waiting.

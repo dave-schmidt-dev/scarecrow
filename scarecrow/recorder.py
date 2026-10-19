@@ -73,6 +73,9 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
         self._disk_write_failed: bool = False
         self._last_warning: str | None = None
         self._last_status_warning: str = ""
+        # Overflows are counted, not warned once: the owner's monitor reports
+        # the running total (capture_executor/capture_signals.py).
+        self._input_overflows = 0
 
         # Durable-close contract (INV-2: one owner closes; INV-1: no read until closed)
         self._writer_join_timeout: float = 5.0
@@ -96,6 +99,9 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
         self._callback_count = 0
         self._last_write_at = 0.0
         self._write_count = 0
+        # Last callback with any non-zero sample. A restart needs no reset:
+        # the silence check never looks earlier than the newest first frame.
+        self._last_signal_at = 0.0
         # Heartbeat: track last callback time to detect device loss
         self._last_callback_time: float = 0.0
         self._first_callback_received: bool = False
@@ -162,13 +168,14 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
         if status:
             status_str = str(status).lower()
             if "input overflow" in status_str:
-                warning_str = "Audio input overflow"
+                self._input_overflows += 1
             else:
                 warning_str = f"Audio device error: {status}"
-            if warning_str != self._last_status_warning:
-                self._last_status_warning = warning_str
-                self._last_warning = warning_str
-                logging.getLogger(__name__).warning("sounddevice status: %s", status)
+                if warning_str != self._last_status_warning:
+                    self._last_status_warning = warning_str
+                    self._last_warning = warning_str
+                    log = logging.getLogger(__name__)
+                    log.warning("sounddevice status: %s", status)
 
         with self._lock:
             if not self._recording:
@@ -196,6 +203,8 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
                 # raw: pre-gain copy of the PortAudio buffer view — written to
                 # disk so replaying the FLAC produces the original signal level.
                 raw = indata.copy()
+                if raw.any():
+                    self._last_signal_at = now
                 # data_copy: post-gain audio for transcription and peak meter.
                 gain = self._cfg.MIC_GAIN
                 if gain != 1.0:
@@ -615,7 +624,13 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
                 "last_write_at": self._last_write_at,
                 "write_count": self._write_count,
                 "write_failed": self._disk_write_failed,
+                "last_signal_at": self._last_signal_at,
             }
+
+    @property
+    def drop_counts(self) -> dict[str, int]:
+        """Audio PortAudio reported lost since this recorder was built."""
+        return {"input_overflow": self._input_overflows}
 
     @property
     def is_stream_dead(self) -> bool:
