@@ -9,6 +9,8 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
     public typealias Payload = ScarecrowMacShareExporter.AudioExport
     public typealias Export = @Sendable (ScarecrowMacRecordingRow, String, UUID) async throws -> Payload
     @Published public private(set) var pendingRecordingID: String?
+    /// The recording identifier associated with the current audio export error, if any.
+    @Published public private(set) var errorRecordingID: String?
     @Published public private(set) var errorMessage: String?
     @Published public var payload: Payload?
     private var requestID: UUID?
@@ -68,8 +70,9 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
     public func share(_ row: ScarecrowMacRecordingRow, channelName: String) {
         guard !isPending, payload == nil else { return }
         let id = UUID()
+        errorRecordingID = row.id
         guard acquire(id) else { return }
-        requestID = id; inFlightID = id; pendingRecordingID = row.id; errorMessage = nil
+        requestID = id; inFlightID = id; pendingRecordingID = row.id; errorMessage = nil; errorRecordingID = nil
         let operation = export; let discard = discard
         task = Task { [weak self] in
             defer { if Self.busy.value == id { Self.busy.send(nil) } }
@@ -87,6 +90,7 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
                 guard let self else { return }
                 guard self.requestID == id else { self.drained(id); return }
                 release(id); pendingRecordingID = nil; requestID = nil; inFlightID = nil; task = nil
+                errorRecordingID = row.id
                 errorMessage = error is CancellationError
                     ? "Audio sharing was cancelled. Try again."
                     : "Audio could not be shared. \(error.localizedDescription) Try again."
@@ -98,6 +102,7 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
     public func prepare(row: ScarecrowMacRecordingRow, document: ScarecrowRecordingDocument) {
         guard !isPending, let client = documentClient else { return }
         let id = UUID()
+        errorRecordingID = nil
         guard acquire(id) else { return }
         let selectedOptions = options
         requestID = id; inFlightID = id; pendingRecordingID = row.id
@@ -126,7 +131,10 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
                 drained(id); requestID = nil
             } catch {
                 guard let self else { return }
-                if requestID == id { errorMessage = "Export could not be prepared. \(error.localizedDescription)" }
+                if requestID == id {
+                    errorRecordingID = nil
+                    errorMessage = "Export could not be prepared. \(error.localizedDescription)"
+                }
                 drained(id); requestID = nil
             }
         }
@@ -144,6 +152,7 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
     public func chooseAndSave(_ choose: @escaping @MainActor () async -> URL?) {
         guard !isPending, let artifact, artifact.options == options else { return }
         let id = UUID()
+        errorRecordingID = nil
         guard acquire(id) else { return }
         requestID = id; inFlightID = id; pendingRecordingID = artifact.selection.recordingID
         errorMessage = nil
@@ -162,7 +171,10 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
                 drained(id); requestID = nil
             } catch {
                 guard let self else { return }
-                if requestID == id { errorMessage = "Copy could not be saved. \(error.localizedDescription)" }
+                if requestID == id {
+                    errorRecordingID = nil
+                    errorMessage = "Copy could not be saved. \(error.localizedDescription)"
+                }
                 drained(id); requestID = nil
             }
         }
@@ -198,6 +210,7 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
         guard !isPending, let artifact, artifact.options == options else { return nil }
         if case .share = action, sharedArtifact != nil { return nil }
         let id = UUID()
+        errorRecordingID = nil
         guard acquire(id) else { return nil }
         requestID = id; inFlightID = id; pendingRecordingID = artifact.selection.recordingID
         errorMessage = nil; statusMessage = nil
@@ -218,7 +231,10 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
                 return result.url
             } catch {
                 guard let self else { return nil }
-                if requestID == id { errorMessage = "Export action failed. \(error.localizedDescription)" }
+                if requestID == id {
+                    errorRecordingID = nil
+                    errorMessage = "Export action failed. \(error.localizedDescription)"
+                }
                 drained(id); requestID = nil
                 return nil
             }
@@ -231,6 +247,7 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
 
     public func cancel() {
         guard isPending else { return }
+        errorRecordingID = pendingRecordingID
         requestID = nil; task?.cancel()
         errorMessage = "Export was cancelled. Try again."
     }
@@ -251,7 +268,7 @@ public final class ScarecrowRecordingExportViewModel: ObservableObject {
     }
 
     public func navigationChanged() {
-        cancel(); payload = nil; artifact = nil; sharedArtifact = nil; statusMessage = nil; errorMessage = nil
+        cancel(); payload = nil; artifact = nil; sharedArtifact = nil; statusMessage = nil; errorMessage = nil; errorRecordingID = nil
     }
 }
 

@@ -1,5 +1,7 @@
+import AppKit
 import AVFAudio
 import Foundation
+import SwiftUI
 import XCTest
 @testable import ScarecrowMac
 
@@ -152,6 +154,119 @@ final class ScarecrowMacAudioExportTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingAndErrorAreKeyedToTheSharedRecording() async throws {
+        let fixture = try fixture()
+        let gate = HeldAudioExporter(exporter: fixture.exporter)
+        let model = ScarecrowRecordingExportViewModel(export: { row, channel, id in
+            try await gate.export(row, channel: channel, id: id)
+        }, discard: { fixture.exporter.discardUnpresented($0) })
+        model.share(fixture.row, channelName: "mic")
+        XCTAssertEqual(model.pendingRecordingID, fixture.row.id)
+        XCTAssertNil(model.errorRecordingID)
+        model.cancel()
+        XCTAssertEqual(model.errorRecordingID, fixture.row.id)
+        XCTAssertNotNil(model.errorMessage)
+        await gate.release()
+        await settle(model)
+        model.navigationChanged()
+        XCTAssertNil(model.errorRecordingID)
+    }
+
+    @MainActor
+    func testMountedLibraryAudioExportPendingScopedToRowAndDisablesSearch() async throws {
+        ScarecrowHostingAccessibility.enable(for: self)
+        let fixture1 = try fixture()
+        let row1 = fixture1.row
+        let row2 = ScarecrowMacRecordingRow(
+            id: "session_2", canonicalDirectoryName: "session_2", displayTitle: "Second Session",
+            recordedAt: Date(), source: .local, byteCount: nil, location: .mac, transferBadge: nil,
+            enabledActions: [.shareAudio], audioURL: fixture1.session.appendingPathComponent("audio.wav"),
+            audioInventory: row1.audioInventory
+        )
+        let gate = HeldAudioExporter(exporter: fixture1.exporter)
+        let model = ScarecrowRecordingExportViewModel(export: { row, channel, id in
+            try await gate.export(row, channel: channel, id: id)
+        }, discard: { fixture1.exporter.discardUnpresented($0) })
+        // The export lease is process-wide; a failed assertion must not leave it held for later tests.
+        addTeardownBlock { @MainActor in await gate.release(); await self.settle(model); model.navigationChanged() }
+
+        let library = ScarecrowMacRecordingsViewModel(
+            recordingsDirectory: fixture1.root,
+            initialRows: [row1, row2]
+        )
+        let bridge = CaptureFakeBridge()
+        let client = ScarecrowRecordingDocumentClient(bridge: bridge, recordingsDirectory: fixture1.root)
+
+        let view = ScarecrowRecordingLibraryView(
+            library: library,
+            client: client,
+            autoRefresh: false,
+            audioExport: model
+        )
+        let host = NSHostingView(rootView: AnyView(view))
+        host.frame = NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        addTeardownBlock { @MainActor in
+            window.contentView = nil
+            window.close()
+        }
+
+        await ScarecrowHostingAccessibility.drain(host)
+
+        model.share(row1, channelName: "mic")
+        model.share(row1, channelName: "mic")
+        await ScarecrowHostingAccessibility.drain(host)
+
+        let calls = await gate.calls
+        XCTAssertEqual(calls, 1)
+
+        let pendingElement = await ScarecrowHostingAccessibility.element("scarecrow.recordings.share.pending", in: host)
+        let pending = try XCTUnwrap(pendingElement)
+        let ancestors = ancestorIdentifiers(of: pending)
+        XCTAssertTrue(ancestors.contains("scarecrow.recording.\(row1.id)"))
+        XCTAssertFalse(ancestors.contains("scarecrow.recording.\(row2.id)"))
+
+        let search = try XCTUnwrap(ScarecrowHostingAccessibility.elements(in: host).first {
+            ScarecrowHostingAccessibility.value($0, "accessibilityRole") as? String == NSAccessibility.Role.textField.rawValue
+        }, "The library search field is reachable through AX")
+        XCTAssertEqual(ScarecrowHostingAccessibility.isEnabled(search), false)
+
+        let cancelElement = await ScarecrowHostingAccessibility.element("scarecrow.recordings.share.cancel", in: host)
+        let cancel = try XCTUnwrap(cancelElement)
+        XCTAssertEqual(ScarecrowHostingAccessibility.isEnabled(cancel), true)
+
+        await gate.release()
+        await settle(model)
+        await ScarecrowHostingAccessibility.drain(host)
+
+        XCTAssertNotNil(model.payload)
+        let pendingAfter = await ScarecrowHostingAccessibility.element("scarecrow.recordings.share.pending", in: host, timeout: 0.1)
+        XCTAssertNil(pendingAfter)
+    }
+
+    @MainActor
+    private func ancestorIdentifiers(of element: NSObject) -> [String] {
+        var identifiers: [String] = []
+        var current: NSObject? = element
+        var seen = Set<ObjectIdentifier>()
+        while let obj = current, identifiers.count < 60, seen.insert(ObjectIdentifier(obj)).inserted {
+            if let id = ScarecrowHostingAccessibility.value(obj, "accessibilityIdentifier") as? String, !id.isEmpty {
+                identifiers.append(id)
+            }
+            if let parent = ScarecrowHostingAccessibility.value(obj, "accessibilityParent") as? NSObject {
+                current = parent
+            } else if let view = obj as? NSView {
+                current = view.superview
+            } else {
+                break
+            }
+        }
+        return identifiers
+    }
+
+    @MainActor
     private func settle(_ model: ScarecrowRecordingExportViewModel) async {
         let deadline = Date().addingTimeInterval(2)
         while model.isPending && Date() < deadline { await Task.yield() }
@@ -159,7 +274,7 @@ final class ScarecrowMacAudioExportTests: XCTestCase {
     }
 }
 
-private actor HeldAudioExporter {
+actor HeldAudioExporter {
     let exporter: ScarecrowMacShareExporter
     private(set) var calls = 0
     private var released = false
