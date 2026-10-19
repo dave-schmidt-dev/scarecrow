@@ -57,6 +57,16 @@ def test_nearby_pairing_ui_and_bonjour_contract() -> None:
     assert "ScarecrowNearbyPairingClient" in ios_sender
     assert "browser.start(queue: queue)" in ios_sender
     assert ios_sender.count("ScarecrowNearbyParameters.pairing()") == 2
+    # One shared framed transport; no per-caller copy of the frame IO.
+    shared_framed = (SHARED_DIR / "ScarecrowFramedConnection.swift").read_text()
+    assert "ScarecrowNearbyFrameCodec.encode(frame)" in shared_framed
+    for caller in (
+        ios_sender,
+        mac_pairing,
+        MAC_NEARBY_RECEIVER.read_text(),
+    ):
+        assert "ScarecrowFramedConnection(" in caller
+        assert "receiveExact" not in caller
     assert "NWListener(using: ScarecrowNearbyParameters.pairing())" in mac_pairing
     assert "private var slot = ScarecrowNearbyPairingSlot()" in mac_pairing
     assert "armLeaseTimer(identifier, connection: connection)" in mac_pairing
