@@ -233,8 +233,10 @@ def run_tests(
             "-configuration", "Debug", "-parallel-testing-enabled", "NO",
             "-derivedDataPath", derived_data,
             "-resultBundlePath", str(Path(output) / "result.xcresult"),
-            "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
         ]  # fmt: skip
+        # Ad-hoc, the Mac host (app bundle ID) re-asked for ~/Documents every build.
+        if scheme != "ScarecrowMacTests":
+            command += ["CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO"]
         if scheme in {"ScarecrowMacTests", "ScarecrowSharedTests", "ScarecrowiOSTests"}:
             command.append(f"CONFIGURATION_BUILD_DIR={Path(output) / 'Debug'}")
         if scheme == "ScarecrowMacTests":

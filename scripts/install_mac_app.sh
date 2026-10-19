@@ -94,6 +94,14 @@ codesign --verify --deep --strict "$candidate" >/dev/null 2>&1 || {
   status 'install.error candidate failed strict signature verification'
   exit 1
 }
+# Privacy grants (Documents, microphone) are stored against the designated
+# requirement. An ad-hoc build's requirement is its own cdhash, so every
+# rebuild would lose them; only an identity-signed candidate keeps them.
+requirement="$(codesign --display --requirements - "$candidate" 2>/dev/null || true)"
+if [[ "$requirement" != *'designated => '*'anchor apple'* || "$requirement" == *cdhash* ]]; then
+  status 'install.error candidate is not identity-signed; its privacy grants would not survive a rebuild'
+  exit 1
+fi
 
 # Tie the app to the runtime it will launch: the candidate records the package
 # version it was built against, and it must match this checkout's.
