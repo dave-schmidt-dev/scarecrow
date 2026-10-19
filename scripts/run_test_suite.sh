@@ -173,6 +173,7 @@ TEST_FILES=(
   tests/test_capture_routing_liveness.py
   tests/test_capture_callback_controls.py
   tests/test_archive_spans.py
+  tests/test_atomic_io.py
   tests/test_capture_compatibility.py
   tests/test_capture_preferences.py
   tests/test_component_readiness.py
