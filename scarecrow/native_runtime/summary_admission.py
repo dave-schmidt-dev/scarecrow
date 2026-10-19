@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
-import tempfile
 import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
 
 from scarecrow.archive_model_worker import drain_child
+from scarecrow.atomic_io import atomic_write_bytes, fsync_directory
 from scarecrow.components.assets import inspect_asset, verify_with_owner
 from scarecrow.components.settings_store import Selection
 from scarecrow.session import read_active_marker
@@ -23,7 +22,7 @@ from scarecrow.summarizer.generation import (
     GenerationAdmission,
     admit_generation,
 )
-from scarecrow.summarizer.requests import canonical, digest, safe_id, sync_directory
+from scarecrow.summarizer.requests import canonical, digest, safe_id
 from scarecrow.summarizer.versions import (
     _read_regular,
     _write_exclusive,
@@ -33,20 +32,7 @@ from scarecrow.summarizer.versions import (
 
 def atomic_json(path: Path, value: dict):
     """Fsync bounded metadata then atomically replace in its explicit namespace."""
-    raw = canonical(value)
-    with tempfile.NamedTemporaryFile(
-        dir=path.parent, prefix=".summary-metadata-", delete=False
-    ) as handle:
-        temporary = Path(handle.name)
-        try:
-            os.chmod(temporary, 0o600)
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
-            os.replace(temporary, path)
-            sync_directory(path.parent)
-        finally:
-            temporary.unlink(missing_ok=True)
+    atomic_write_bytes(path, canonical(value), mode=0o600)
 
 
 def persist_admission(store, admission: GenerationAdmission):
@@ -68,8 +54,8 @@ def _persist_admission(store, admission, permit):
     permit.check_current()
     try:
         _write_exclusive(path, admission.canonical_json)
-        sync_directory(directory)
-        sync_directory(session)
+        fsync_directory(directory)
+        fsync_directory(session)
     except FileExistsError:
         if _read_regular(path) != admission.canonical_json:
             raise ValueError("admission_collision") from None

@@ -13,6 +13,7 @@ from typing import Any
 
 from scarecrow import config
 from scarecrow.annotations import project_annotations
+from scarecrow.atomic_io import atomic_write_text
 from scarecrow.pipeline import NativePipelineIncompleteError
 
 log = logging.getLogger(__name__)
@@ -76,7 +77,7 @@ def save_task_review(session_dir: Path, tasks: list[dict[str, Any]]) -> Path:
         "tasks": tasks,
     }
     path = task_review_path(session_dir)
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
     return path
 
 
@@ -125,7 +126,7 @@ def rewrite_summary_action_items(summary_path: Path, tasks: list[str]) -> None:
         text = summary_path.read_text(encoding="utf-8")
     except OSError:
         return
-    summary_path.write_text(reviewed_tasks_text(text, tasks), encoding="utf-8")
+    atomic_write_text(summary_path, reviewed_tasks_text(text, tasks))
 
 
 def reviewed_tasks_text(text: str, tasks: list[str]) -> str:

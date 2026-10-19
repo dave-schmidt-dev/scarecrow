@@ -306,8 +306,8 @@ def test_encoded_selection_capacity_and_exact_reader_writer_boundary(
     original = store.snapshot()
     with monkeypatch.context() as patch:
         patch.setattr(
-            "scarecrow.capture_preferences.tempfile.mkstemp",
-            lambda **_kwargs: pytest.fail("oversized intent created temporary"),
+            "scarecrow.capture_preferences.atomic_write_bytes",
+            lambda *_args, **_kwargs: pytest.fail("oversized intent was written"),
         )
         with pytest.raises(ValueError, match="capacity"):
             store.update({"include_bundle_ids": ids}, 0)

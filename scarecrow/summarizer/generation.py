@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
+from scarecrow.atomic_io import fsync_directory
 from scarecrow.meeting_types import meeting_type_from_events
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.recording_document_projection import project_events
@@ -34,7 +35,6 @@ from .requests import (
     canonical,
     digest,
     safe_id,
-    sync_directory,
     validate_call_evidence,
 )
 from .segments import _extract_segment_events
@@ -288,7 +288,7 @@ def _journal(session: Path, admission_id: str) -> RequestJournal:
     if root.is_symlink():
         raise ValueError("journal_root_symlink")
     root.mkdir(mode=0o700, exist_ok=True)
-    sync_directory(session)
+    fsync_directory(session)
     return RequestJournal(root / (safe_id(admission_id) + ".jsonl"))
 
 

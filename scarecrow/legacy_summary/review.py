@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -12,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from scarecrow.atomic_io import atomic_write_text
 from scarecrow.pipeline import NativePipelineIncompleteError
 
 SUMMARY_REVIEW_FILENAME = "summary_review.json"
@@ -76,18 +76,9 @@ def _persist_edited_summary_body(summary_path: Path, edited_body: str) -> bool:
     updated = replacement + hidden + footer
     if updated == original:
         return False
-    temp = summary_path.with_name(f".{summary_path.name}.{os.getpid()}.tmp")
-    try:
-        with temp.open("w", encoding="utf-8") as handle:
-            handle.write(updated)
-            if not updated.endswith("\n"):
-                handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, summary_path)
-    finally:
-        if temp.exists():
-            temp.unlink()
+    atomic_write_text(
+        summary_path, updated if updated.endswith("\n") else updated + "\n"
+    )
     return True
 
 
@@ -106,12 +97,7 @@ def _save_summary_review(
     if feedback_rounds:
         payload["feedback_rounds"] = feedback_rounds
     path = summary_review_path(session_dir)
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with temp.open("w", encoding="utf-8") as handle:
-        handle.write(json.dumps(payload, indent=2) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temp, path)
+    atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
     return path
 
 

@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from scarecrow.atomic_io import atomic_write_bytes, full_fsync
 from scarecrow.recording_document import (
     DocumentValidationError,
     validate_address_format,
@@ -55,16 +56,6 @@ class HandoffReceipt:
     address: str
     old_address: str
     detail: str = ""
-
-
-def _write_json(path: Path, value: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("wb") as handle:
-        handle.write(json.dumps(value, sort_keys=True).encode())
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
 
 
 def _contained(root: Path, address: str) -> str:
@@ -126,7 +117,9 @@ class AddressBook:
                 self._records[record["recording_id"]] = record
 
     def _save(self, record: dict) -> None:
-        _write_json(self.root / STATE_DIR / f"{record['recording_id']}.json", record)
+        path = self.root / STATE_DIR / f"{record['recording_id']}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(path, json.dumps(record, sort_keys=True).encode())
         self._records[record["recording_id"]] = record
 
     def register(self, recording_id: str, address: str) -> None:
@@ -218,12 +211,7 @@ class AddressBook:
             directory = self.root / address
             if not directory.is_dir():  # never recreate
                 return SidecarReceipt("stale", res.recording_id)
-            tmp = directory / f".{name}.tmp"
-            with tmp.open("wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, directory / name)
+            atomic_write_bytes(directory / name, data)
             return SidecarReceipt(
                 "durable", res.recording_id, address, directory / name
             )
@@ -450,30 +438,12 @@ class RecordingFence:
 
     def write(self, record: dict) -> None:
         """Atomically persist and fsync an intent under the transaction lock."""
-        import uuid
-
         name = self._key(record["address"]) + ".json"
         raw = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
         if len(raw) > 65536:
             raise DocumentValidationError("Trash intent exceeds bound")
         with self.directory_fd() as directory:
-            temp = "." + uuid.uuid4().hex + ".tmp"
-            fd = os.open(
-                temp,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o600,
-                dir_fd=directory,
-            )
-            try:
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(raw)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
-                os.fsync(directory)
-            finally:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(temp, dir_fd=directory)
+            atomic_write_bytes(name, raw, mode=0o600, dir_fd=directory)
 
     def check(self, address: str) -> None:
         """Reject every new owner of a pending or tombstoned recording."""
@@ -601,7 +571,7 @@ class RecordingFence:
         (directory / ".scarecrow-trash-action.json").unlink(missing_ok=True)
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            os.fsync(fd)
+            full_fsync(fd)
         finally:
             os.close(fd)
         record.update(state=outcome, detail="original canonical source verified")

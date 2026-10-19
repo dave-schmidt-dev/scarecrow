@@ -12,13 +12,12 @@ import fcntl
 import functools
 import hashlib
 import json
-import os
 import re
-import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from scarecrow.atomic_io import atomic_write_bytes
 from scarecrow.diarizer.excerpt_embeddings import (
     EXTRACTION_EXCERPT,
     ExcerptEmbedding,
@@ -136,14 +135,9 @@ class VoiceReferenceStore:
     def _save(self) -> None:
         self._data["revision"] = self._data.get("revision", 0) + 1
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".voiceref-")
-        try:
-            with os.fdopen(fd, "w") as handle:
-                json.dump(self._data, handle, sort_keys=True)
-            os.replace(tmp, self.path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        atomic_write_bytes(
+            self.path, json.dumps(self._data, sort_keys=True).encode(), mode=0o600
+        )
 
     # -- names and pending references -------------------------------------
     def names(self) -> dict[str, str]:

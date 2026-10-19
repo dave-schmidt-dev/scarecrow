@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
-import os
-import tempfile
 
+from .atomic_io import atomic_write_bytes
 from .recording_document import (
     DocumentCapacityError,
     DocumentConflictError,
@@ -78,27 +78,18 @@ def _write(store, session, draft):
     path = session / DRAFT_FILENAME
     if path.is_symlink():
         raise DocumentValidationError("symlink human draft")
-    with tempfile.NamedTemporaryFile(
-        dir=session, prefix=".human-draft-", delete=False
-    ) as handle:
-        temporary = handle.name
-        try:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
-            with store._publish():
-                if (
-                    compute_digest(_read_file_safe(session / "transcript.jsonl"))
-                    != draft["binding"]["source_sha256"]
-                ):
-                    raise DocumentConflictError("human draft source changed")
-                os.replace(temporary, path)
-                from .summarizer.requests import sync_directory
 
-                sync_directory(session)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+    @contextlib.contextmanager
+    def publish():
+        with store._publish():
+            if (
+                compute_digest(_read_file_safe(session / "transcript.jsonl"))
+                != draft["binding"]["source_sha256"]
+            ):
+                raise DocumentConflictError("human draft source changed")
+            yield
+
+    atomic_write_bytes(path, raw, mode=0o600, publish=publish)
 
 
 def _editable(doc):
