@@ -159,7 +159,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "private var header" not in mac
     app = mac[mac.index("@main\nstruct ScarecrowMacApp") :]
     assert "@StateObject private var recorder" in app
-    assert "ScarecrowMacContentView(model: recorder)" in app
+    assert "ScarecrowMacContentView(model: recorder, loadsLibraryAtLaunch: true)" in app
     assert "makeModel()" not in app
     assert "WindowGroup" not in app
     assert 'Window("Scarecrow", id: "main")' in app
