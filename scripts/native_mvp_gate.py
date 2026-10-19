@@ -21,9 +21,11 @@ from contextlib import suppress
 from pathlib import Path
 
 try:
+    from scripts import launchservices
     from scripts import native_defaults_guard as defaults_guard
     from scripts.native_gate_temp import run_with_native_temp_hygiene
 except ModuleNotFoundError:  # run as a script: scripts/ is sys.path[0]
+    import launchservices
     import native_defaults_guard as defaults_guard
     from native_gate_temp import run_with_native_temp_hygiene
 
@@ -139,17 +141,20 @@ def run_companion_gate(*, timeout: float) -> None:
     """Build and ad-hoc verify the companion in a disposable output root."""
     require_tools("xcrun", "plutil", "codesign")
     with tempfile.TemporaryDirectory(prefix="scarecrow-companion-gate-") as output:
-        run(
-            [
-                "env",
-                "SIGN_IDENTITY=-",
-                "bash",
-                str(ROOT / "scripts" / "tcc_spike" / "build.sh"),
-                "--output-root",
-                output,
-            ],
-            timeout=timeout,
-        )
+        try:
+            run(
+                [
+                    "env",
+                    "SIGN_IDENTITY=-",
+                    "bash",
+                    str(ROOT / "scripts" / "tcc_spike" / "build.sh"),
+                    "--output-root",
+                    output,
+                ],
+                timeout=timeout,
+            )
+        finally:
+            launchservices.unregister_apps_in(Path(output), progress)
 
 
 def has_swift_sources(*directories: str) -> bool:
@@ -190,7 +195,12 @@ def run_tests(
         if scheme == "ScarecrowMacTests":
             command.append("DEBUG_INFORMATION_FORMAT=dwarf-with-dsym")
         command.extend(f"-only-testing:{selector}" for selector in only_testing or ())
-        run(command, timeout=xcode_timeout)
+        try:
+            run(command, timeout=xcode_timeout)
+        finally:
+            # Xcode registers the test host it builds here; the registration
+            # would outlive this directory (GATE-REGISTRY).
+            launchservices.unregister_apps_in(Path(output) / "Debug", progress)
 
 
 def _ios_26_runtime_version(runtime: str) -> tuple[int, ...] | None:

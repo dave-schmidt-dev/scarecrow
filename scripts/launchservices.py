@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 LSREGISTER = (
@@ -47,3 +48,29 @@ def unregister(path: Path | str) -> bool:
         log.warning("lsregister -u %s exited %d", path, result.returncode)
         return False
     return True
+
+
+def unregister_apps_in(directory: Path, progress: Callable[[str], object]) -> None:
+    """Unregister each ``*.app`` directly inside *directory* before it is deleted.
+
+    Symlinked bundles and bundles resolving outside *directory* are skipped, so
+    a planted link can never unregister an installed app. Every bundle is
+    attempted, then the first interruption is raised.
+    """
+    if not directory.is_dir():
+        return
+    root = directory.resolve()
+    interrupted: BaseException | None = None
+    for bundle in sorted(directory.glob("*.app")):
+        try:
+            if bundle.is_symlink() or not bundle.is_dir():
+                continue
+            if not bundle.resolve().is_relative_to(root):
+                continue
+            progress(f"unregistering temporary {bundle.name} from LaunchServices")
+            unregister(bundle)
+        except BaseException as error:
+            if interrupted is None:
+                interrupted = error
+    if interrupted is not None:
+        raise interrupted

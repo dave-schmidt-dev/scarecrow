@@ -126,7 +126,11 @@ def _tree(root: Path) -> tuple[Path, Path, dict[str, str]]:
     temp_root.mkdir()
     gate = scripts / "native_mvp_gate.py"
     shutil.copy2(GATE, gate)
-    for sibling in ("native_defaults_guard.py", "native_gate_temp.py"):
+    for sibling in (
+        "launchservices.py",
+        "native_defaults_guard.py",
+        "native_gate_temp.py",
+    ):
         shutil.copy2(GATE.with_name(sibling), scripts)
     install_fake_defaults(fake_bin)
     fake = fake_bin / "xcodebuild"

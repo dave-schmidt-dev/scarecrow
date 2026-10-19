@@ -92,7 +92,7 @@ else
         mac=1 ;;
       native/ScarecrowMac-Info.plist)
         mac=1 ;;
-      native/ScarecrowMVP.xcodeproj/*|scripts/native_mvp_gate.py|scripts/native_gate_temp.py)
+      native/ScarecrowMVP.xcodeproj/*|scripts/native_mvp_gate.py|scripts/native_gate_temp.py|scripts/launchservices.py)
         shared=1; ios=1; mac=1 ;;
       native/*)
         shared=1; ios=1; mac=1 ;;
