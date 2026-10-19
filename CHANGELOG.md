@@ -119,6 +119,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 - A failed CoreAudio device-list read is no longer treated as every audio device being unplugged, which could make the Mac recorder see a false device change. The device baseline now stays unset until the next good read.
+- An optional Ollama or LM Studio connection no longer sends transcripts to a program run by another user that grabbed the service's local port first. Before each request the Mac checks that the listening program runs as you. If it doesn't, nothing is sent and Settings says why.
+- A paired iPhone can no longer fill the Mac's disk. Phone imports reserve space up front and are refused while the recordings volume would drop below about 5 GB free. The iPhone keeps the recording and sends it again later.
+- A nearby device that connects to the pairing window and then goes silent now loses the pairing slot after 10 seconds, so it can no longer block a real iPhone for the whole two minutes.
 - Punctuated Capture lines keep their speaker's badge color instead of falling back to a name-based color.
 - Live speaker fallback names agree between the runtime and the Mac app for every source spelling the Mac app accepts (`microphone`, `system`, empty).
 - Starting a recording with a saved Only or Except app filter that this Mac cannot apply now warns that system audio is off and to choose All apps. Before, the system track recorded silence for the whole recording, and the only notice was a Start-page line that disappeared once recording began. The log also no longer reports these withheld frames as a missing system-audio sink.
