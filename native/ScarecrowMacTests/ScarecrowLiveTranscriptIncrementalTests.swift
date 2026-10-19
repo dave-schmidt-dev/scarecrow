@@ -277,9 +277,16 @@ final class ScarecrowLiveTranscriptIncrementalTests: XCTestCase {
         }
         assertOneBuild("after the stream")
         let revision = model.liveMirrorsRevision
-        model.applyLive(stream.delta().0)
-        XCTAssertGreaterThan(model.liveMirrorsRevision, revision)
+        let update = stream.delta().0
+        model.applyLive(update)
+        XCTAssertEqual(model.liveMirrorsRevision, revision + 1)
         assertOneBuild("mirror write")
+        // A replayed event changes nothing: no follow-scroll trigger and no rebuild.
+        let builds = model.captureTranscriptBuildCount
+        model.applyLive(update)
+        _ = model.captureSpeakerTurns
+        XCTAssertEqual(model.liveMirrorsRevision, revision + 1)
+        XCTAssertEqual(model.captureTranscriptBuildCount, builds)
 
         let ids = stream.live
         model.applyLiveSpeakers(ScarecrowLiveSpeakers(

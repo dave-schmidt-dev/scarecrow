@@ -197,10 +197,16 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
 
     /// Ordered live projection mirrors by stable recording id (`recording_live` stream).
     @Published public internal(set) var liveMirrors: [String: ScarecrowLiveMirror] = [:] {
-        didSet { liveMirrorsRevision &+= 1; captureTranscriptMemo = nil }
+        didSet {
+            guard !liveMirrorWriteIsQuiet else { return }
+            liveMirrorsRevision &+= 1
+            captureTranscriptMemo = nil
+        }
     }
-    /// Bumped by every mirror write, so a view can follow changes without comparing entries.
+    /// Bumped by every mirror change, so a view can follow changes without comparing entries.
     public private(set) var liveMirrorsRevision = 0
+    /// Set while `applyLive` moves a mirror out and back without changing it.
+    var liveMirrorWriteIsQuiet = false
     /// Turns and run breaks derived from the live mirror, speaker snapshot and punctuation
     /// cache; every one of those inputs clears it (see `captureSpeakerTurns`).
     var captureTranscriptMemo: (turns: [ScarecrowSpeakerTurn]?, breaks: Set<String>)?

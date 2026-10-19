@@ -6,13 +6,18 @@ extension ScarecrowLocalRecorderViewModel {
     func applyLive(_ update: ScarecrowLiveUpdate) {
         // Taken out of the dictionary so the mirror is uniquely referenced and each
         // delta mutates it in place instead of copying every entry.
+        // Taking it out and putting back an unchanged mirror is quiet: no revision, memo kept.
         let known = liveMirrors[update.recordingID] != nil
+        liveMirrorWriteIsQuiet = true
         var mirror = liveMirrors.removeValue(forKey: update.recordingID)
             ?? ScarecrowLiveMirror(recordingID: update.recordingID, address: update.address ?? update.recordingID)
+        liveMirrorWriteIsQuiet = false
         let outcome = mirror.apply(update)
         switch outcome {
         case .duplicate, .stale:
+            liveMirrorWriteIsQuiet = true
             if known { liveMirrors[update.recordingID] = mirror }
+            liveMirrorWriteIsQuiet = false
             return
         case .rejected(let reason):
             liveNotice = "Live update refused (\(reason)); showing the last accepted transcript."
