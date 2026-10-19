@@ -181,6 +181,9 @@ TEST_FILES=(
   tests/test_native_runtime_components.py
   tests/test_native_production_components.py
   tests/test_mac_installer.py
+  tests/test_mac_installer_guards.py
+  tests/test_check_versions.py
+  tests/test_packaging_paths.py
   tests/test_build_install_mac_app.py
   tests/test_native_publication_gate_contract.py
   tests/test_native_mac_ui_recordings_evidence.py

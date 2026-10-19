@@ -13,6 +13,9 @@ dist/
 # Virtual environment
 .venv/
 
+# Local dependency links created by scripts/setup.py (vendor/speech-stack)
+/vendor/
+
 # Scratch working files. A scratchpad/ committed at the repository root
 # went stale within days and sat unreferenced for a month; scratch belongs
 # in the session scratchpad, not in git.
