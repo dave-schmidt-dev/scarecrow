@@ -346,7 +346,6 @@ def test_real_session_phase_stamps_keep_current_owner_lease_until_pipeline_retur
         "phase": "compress",
     }
     (session / ".active").write_text(json.dumps(marker))
-    monkeypatch.setattr(ActualSession, "compress_audio_segment", lambda *_a: None)
     monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *_a, **k: False)
     result = run_native_post_session_pipeline(
         ActualSession.open_existing(session),

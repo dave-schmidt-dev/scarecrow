@@ -22,6 +22,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from scarecrow.atomic_io import full_fsync
+
 from .live_speaker_metadata_ops import OP_KEYS as METADATA_OP_KEYS
 from .live_speaker_metadata_ops import snapshot as snapshot
 from .live_speaker_metadata_ops import validate_metadata_op
@@ -366,7 +368,8 @@ def _write_ops(transaction, operations):
         )
     )
     transaction.flush()
-    os.fsync(transaction.fileno())
+    # Human ops and per-turn detections are rare enough for a drive-cache flush.
+    full_fsync(transaction.fileno())
 
 
 def append_op(

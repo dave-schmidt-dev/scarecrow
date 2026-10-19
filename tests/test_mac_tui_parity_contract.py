@@ -153,7 +153,6 @@ def test_processing_controls_are_persistent_across_processing_and_review_ui() ->
         assert {node.value for node in actions.elts} == {"skip", "discard"}, module
         for name, effect in (
             ("controlled_request_decision", "request_decision"),
-            ("resumable_compress", "compress"),
             ("resumable_diarize", "diarize"),
             ("resumable_speaker_review", "speaker_review"),
             ("resumable_summarize", "summarize"),

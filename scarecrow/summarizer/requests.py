@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
-from scarecrow.atomic_io import fsync_directory
+from scarecrow.atomic_io import fsync_directory, full_fsync
 
 MAX_VALUE_BYTES = 8 * 1024 * 1024
 MAX_JOURNAL_BYTES = 64 * 1024 * 1024
@@ -99,7 +99,8 @@ class RequestJournal:
                 if count <= 0:
                     raise OSError("journal_write")
                 view = view[count:]
-            os.fsync(fd)
+            # Once per model call, so the drive-cache flush costs nothing visible.
+            full_fsync(fd)
         finally:
             os.close(fd)
         fsync_directory(self.path.parent)

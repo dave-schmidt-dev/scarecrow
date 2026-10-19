@@ -82,10 +82,6 @@ async def _live_step_order(tmp_path: Path, *, phases=False):
 
         with (
             patch(
-                "scarecrow.legacy_summary.native_pipeline.compress_legacy_audio",
-                side_effect=lambda *_a: record("compress"),
-            ),
-            patch(
                 "scarecrow.diarizer.diarize_session",
                 side_effect=lambda *_a, **kw: record("diarize") or True,
             ),
@@ -209,7 +205,6 @@ async def test_deliberate_legacy_live_and_reprocess_preserve_order_and_originals
     reprocess_order = _reprocess_step_order(tmp_path / "reprocess")
 
     assert live_order == [
-        "compress",
         "diarize",
         "speaker_review",
         "summarize",
@@ -225,9 +220,9 @@ async def test_deliberate_legacy_live_and_reprocess_preserve_order_and_originals
         "render",
     ]
 
-    # Modulo the two documented forks (compression + speaker review are
-    # live-only), the shared portion of the sequence must match exactly.
-    live_shared = [s for s in live_order if s not in {"compress", "speaker_review"}]
+    # Modulo the documented fork (speaker review is live-only), the shared
+    # portion of the sequence must match exactly. Neither path compresses audio.
+    live_shared = [s for s in live_order if s != "speaker_review"]
     assert live_shared == reprocess_order
 
 
@@ -247,7 +242,6 @@ async def test_post_exit_pipeline_stamps_marker_phase_at_each_step(
 ) -> None:
     """Real native worker stamps phases before each effect and releases last."""
     from scarecrow.session import (
-        PHASE_COMPRESS,
         PHASE_DIARIZE,
         PHASE_REVIEW,
         PHASE_SUMMARIZE,
@@ -255,7 +249,6 @@ async def test_post_exit_pipeline_stamps_marker_phase_at_each_step(
 
     steps = await _live_step_order(tmp_path, phases=True)
     assert steps == [
-        ("compress", PHASE_COMPRESS),
         ("diarize", PHASE_DIARIZE),
         ("speaker_review", PHASE_DIARIZE),
         ("summarize", PHASE_SUMMARIZE),

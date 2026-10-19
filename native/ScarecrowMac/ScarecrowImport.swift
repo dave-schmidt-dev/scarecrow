@@ -243,6 +243,43 @@ public actor ScarecrowMacCanonicalCommitter {
         return stage
     }
 
+    /// Removes nearby transfer stages a crash left behind. Only real
+    /// directories named by `createNearbyStagingDirectory` qualify, and only
+    /// when neither the stage nor any direct child changed within `age`, so a
+    /// live transfer is never touched. Returns how many stages were removed.
+    @discardableResult
+    public func sweepStaleNearbyStaging(olderThan age: TimeInterval = 3600, now: Date = Date()) -> Int {
+        let root = recordingsDirectory.appendingPathComponent(".nearby-transfer-staging", isDirectory: true)
+        guard isDirectoryWithoutFollowingSymlinks(root),
+              let names = try? FileManager.default.contentsOfDirectory(atPath: root.path)
+        else { return 0 }
+        var removed = 0
+        for name in names {
+            guard let uuid = UUID(uuidString: name), uuid.uuidString.lowercased() == name else { continue }
+            let stage = root.appendingPathComponent(name, isDirectory: true)
+            guard isDirectoryWithoutFollowingSymlinks(stage),
+                  let children = try? FileManager.default.contentsOfDirectory(atPath: stage.path)
+            else { continue }
+            let paths = [stage.path] + children.map { stage.appendingPathComponent($0).path }
+            let fresh = paths.contains { path in
+                var info = stat()
+                guard lstat(path, &info) == 0 else { return true }
+                let modified = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
+                return now.timeIntervalSince(modified) < age
+            }
+            if fresh { continue }
+            do {
+                try FileManager.default.removeItem(at: stage)
+                removed += 1
+            } catch {
+                ScarecrowLog.shared.warning(
+                    ScarecrowLogCategory.importer,
+                    "could not remove stale nearby stage \(name): \(error.localizedDescription)")
+            }
+        }
+        return removed
+    }
+
     public func commit(
         _ package: ScarecrowMacCanonicalPackage,
         onProgress: @Sendable @escaping (ScarecrowProgress) -> Void

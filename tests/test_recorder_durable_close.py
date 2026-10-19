@@ -166,7 +166,7 @@ def test_clean_stop_removes_marker_and_is_durable(
     assert not marker_path.exists(), "Marker must be removed after clean stop"
 
 
-def test_finalize_rename_after_durable_close_yields_flac_no_partial(
+def test_finalize_rename_after_durable_close_keeps_complete_wav(
     tmp_path: Path, mock_sd
 ) -> None:
     """Bug 1 / INV-1 regression: the deferred rename (``set_pending_name()`` +
@@ -178,12 +178,11 @@ def test_finalize_rename_after_durable_close_yields_flac_no_partial(
 
     Uses the real ``soundfile`` package (only ``sounddevice`` is mocked here
     — headless, no hardware) so the writer thread performs a genuine
-    durable close, and a real ``Session`` so ``finalize_rename()`` and
-    ``compress_audio_segment()`` operate on real files on disk. If the
-    directory moved before the writer's marker cleanup ran (the pre-fix
-    hazard), that cleanup would target a stale path and silently fail,
-    leaving a stray ``.incomplete`` marker that would cause
-    ``compress_audio_segment`` to treat the segment as partial.
+    durable close, and a real ``Session`` so ``finalize_rename()`` operates on
+    real files on disk. If the directory moved before the writer's marker
+    cleanup ran (the pre-fix hazard), that cleanup would target a stale path
+    and silently fail, leaving a stray ``.incomplete`` marker that marks the
+    segment partial.
     """
     from scarecrow.session import Session
 
@@ -214,11 +213,8 @@ def test_finalize_rename_after_durable_close_yields_flac_no_partial(
     assert session.session_dir != original_dir
     assert not original_dir.exists()
 
-    flac_path = session.compress_audio_segment(1)
-    assert flac_path is not None
-    assert flac_path.exists()
-    assert flac_path.suffix == ".flac"
-    assert not flac_path.with_name(flac_path.name + ".partial").exists()
+    # The closed WAV moved with the directory and is the kept archive.
+    assert (session.session_dir / wav_path.name).exists()
     assert not (session.session_dir / "audio.wav.incomplete").exists()
 
     session.finalize()

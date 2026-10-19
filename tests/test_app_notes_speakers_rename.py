@@ -121,7 +121,9 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
         session, mic, system = owner.session, owner.audio_recorder, owner.sys_capture
         original_dir = session.session_dir
         assert _command(owner, CommandName.NAME, text="failed rename").ok
-        move, saved = Path.rename, {}
+        import scarecrow.session.rename as rename_module
+
+        move, saved = rename_module.rename_noreplace, {}
         primary = OSError("synthetic directory rename failure")
 
         def failed_move(path, target):
@@ -136,8 +138,9 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
                 raise primary
             return move(path, target)
 
+        # The move is a no-replace rename (renamex_np), not Path.rename.
         with patch.object(
-            Path, "rename", side_effect=failed_move, autospec=True
+            rename_module, "rename_noreplace", side_effect=failed_move
         ) as effect:
             response = _command(owner, CommandName.STOP)
             error = owner._terminal_error

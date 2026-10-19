@@ -8,7 +8,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from scarecrow.atomic_io import fsync_directory
+from scarecrow.atomic_io import fsync_directory, full_fsync
 from scarecrow.source_sample_clock import ClockEnvelope, canonical_digest, identity
 from scarecrow.source_span_buffer import FrozenSpanMap
 
@@ -116,7 +116,6 @@ class ArchiveTurnJournal:
     """
 
     def __init__(self, session, recording_id):
-        import os
 
         self.session, self.recording_id = session, recording_id
         self._condition = threading.Condition()
@@ -130,10 +129,14 @@ class ArchiveTurnJournal:
         directory = session.session_dir
         if (directory / JOURNAL_NAME).exists():
             raise ArchiveSpanError("journal identity reuse")
-        (directory / MARKER_NAME).write_text("writer active\n")
+        # The marker is what recovery trusts, so its bytes are synced too.
+        with (directory / MARKER_NAME).open("w") as marker:
+            marker.write("writer active\n")
+            marker.flush()
+            full_fsync(marker.fileno())
         with (directory / JOURNAL_NAME).open("xb") as handle:
             handle.flush()
-            os.fsync(handle.fileno())
+            full_fsync(handle.fileno())
         fsync_directory(directory)
         self._thread = threading.Thread(
             target=self._run, name="archive-turn-journal", daemon=True
@@ -204,7 +207,6 @@ class ArchiveTurnJournal:
             return "queued"
 
     def _run(self):
-        import os
 
         try:
             # Hold only the journal condition for bookkeeping, never Session's
@@ -219,7 +221,9 @@ class ArchiveTurnJournal:
                         data = self._queue.popleft()
                     handle.write(data)
                     handle.flush()
-                    os.fsync(handle.fileno())
+                    # One flush per finished turn on this thread; the bounded
+                    # queue absorbs the ~11 ms drive-cache flush.
+                    full_fsync(handle.fileno())
                     with self._condition:
                         self._pending_turns -= 1
                         self._pending_bytes -= len(data)

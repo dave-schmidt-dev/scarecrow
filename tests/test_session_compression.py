@@ -1,10 +1,10 @@
-"""
-FLAC/atomic compression (INV-6), segment path helpers, rename, and I/O failure handling
-(open failures, incomplete segments).
+"""Final audio path selection, segment path helpers, rename, and I/O failures.
+
+The Session FLAC compression mixin was deleted (no production caller); its
+WAV-unlinking path must not come back (see test_wav_unlinking_mixin_is_gone).
 """
 
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -15,42 +15,8 @@ from scarecrow.session import (
 from tests._session_support import _read_jsonl
 
 # ---------------------------------------------------------------------------
-# Session I/O failure handling
+# Final audio path
 # ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# FLAC compression
-# ---------------------------------------------------------------------------
-
-
-def test_compress_audio_creates_flac(tmp_path: Path) -> None:
-    """compress_audio must create a FLAC file and remove the WAV."""
-    session = Session(base_dir=tmp_path)
-
-    import numpy as np
-    import soundfile as sf
-
-    audio = np.zeros(16000, dtype=np.float32)  # 1 second of silence
-    sf.write(session.audio_path, audio, 16000)
-    assert session.audio_path.exists()
-
-    result = session.compress_audio()
-
-    assert result is not None
-    assert result.suffix == ".flac"
-    assert result.exists()
-    assert not session.audio_path.exists()  # WAV deleted
-    session.finalize()
-
-
-def test_compress_audio_returns_none_when_no_wav(tmp_path: Path) -> None:
-    """compress_audio must return None when no WAV file exists."""
-    session = Session(base_dir=tmp_path)
-    # Don't create any audio file
-    result = session.compress_audio()
-    assert result is None
-    session.finalize()
 
 
 def test_final_audio_path_prefers_flac(tmp_path: Path) -> None:
@@ -61,8 +27,8 @@ def test_final_audio_path_prefers_flac(tmp_path: Path) -> None:
     import soundfile as sf
 
     audio = np.zeros(16000, dtype=np.float32)
-    sf.write(session.audio_path, audio, 16000)
-    session.compress_audio()
+    # Historic recordings may carry a FLAC written by older builds.
+    sf.write(session.audio_path.with_suffix(".flac"), audio, 16000, format="FLAC")
 
     assert session.final_audio_path.suffix == ".flac"
     session.finalize()
@@ -72,76 +38,6 @@ def test_final_audio_path_falls_back_to_wav(tmp_path: Path) -> None:
     """final_audio_path must return WAV path when no FLAC exists."""
     session = Session(base_dir=tmp_path)
     assert session.final_audio_path == session.audio_path
-    session.finalize()
-
-
-# ---------------------------------------------------------------------------
-# Atomic compression (INV-6): an interrupted/failed compression must never
-# leave a partial FLAC that could shadow the original WAV.
-# ---------------------------------------------------------------------------
-
-
-def test_compress_interrupt_leaves_no_flac(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """If os.replace is interrupted mid-commit, no FLAC survives, the WAV is
-    untouched, and the .tmp file is cleaned up (mic full-read path).
-    """
-    import numpy as np
-    import soundfile as sf
-
-    session = Session(base_dir=tmp_path)
-    audio = np.zeros(16000, dtype=np.float32)
-    sf.write(session.audio_path, audio, 16000)
-    original_bytes = session.audio_path.read_bytes()
-
-    def raising_replace(*args, **kwargs):
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(os, "replace", raising_replace)
-
-    with pytest.raises(KeyboardInterrupt):
-        session.compress_audio()
-
-    flac_path = session.audio_path.with_suffix(".flac")
-    tmp_file = flac_path.with_name(flac_path.name + ".tmp")
-    assert not flac_path.exists(), "No FLAC must survive an interrupted compression"
-    assert session.audio_path.exists(), "Original WAV must still exist"
-    assert session.audio_path.read_bytes() == original_bytes, "WAV must be unchanged"
-    assert not tmp_file.exists(), "Stray .tmp file must be cleaned up"
-    session.finalize()
-
-
-def test_compress_sys_audio_interrupt_leaves_no_flac(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """If os.replace is interrupted mid-commit, no FLAC survives, the WAV is
-    untouched, and the .tmp file is cleaned up (sys streaming path).
-    """
-    import numpy as np
-    import soundfile as sf
-
-    session = Session(base_dir=tmp_path)
-    audio = np.zeros((48000, 2), dtype=np.float32)
-    sf.write(session.audio_sys_path, audio, 48000)
-    original_bytes = session.audio_sys_path.read_bytes()
-
-    def raising_replace(*args, **kwargs):
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(os, "replace", raising_replace)
-
-    with pytest.raises(KeyboardInterrupt):
-        session.compress_sys_audio()
-
-    sys_flac = session.audio_sys_path.with_suffix(".flac")
-    tmp_file = sys_flac.with_name(sys_flac.name + ".tmp")
-    assert not sys_flac.exists(), "No FLAC must survive an interrupted compression"
-    assert session.audio_sys_path.exists(), "Original WAV must still exist"
-    assert session.audio_sys_path.read_bytes() == original_bytes, (
-        "WAV must be unchanged"
-    )
-    assert not tmp_file.exists(), "Stray .tmp file must be cleaned up"
     session.finalize()
 
 
@@ -256,35 +152,6 @@ def test_write_segment_boundary(tmp_path: Path) -> None:
     assert boundaries[0]["elapsed"] == 3600
 
 
-def test_compress_audio_segment_1(tmp_path: Path) -> None:
-    """compress_audio_segment(1) compresses audio.wav."""
-    import numpy as np
-    import soundfile as sf
-
-    session = Session(base_dir=tmp_path)
-    audio = np.zeros(16000, dtype=np.float32)
-    sf.write(session.audio_path_for_segment(1), audio, 16000)
-    result = session.compress_audio_segment(1)
-    assert result is not None
-    assert result.suffix == ".flac"
-    assert not session.audio_path_for_segment(1).exists()
-    session.finalize()
-
-
-def test_compress_audio_segment_2(tmp_path: Path) -> None:
-    """compress_audio_segment(2) compresses audio_seg2.wav."""
-    import numpy as np
-    import soundfile as sf
-
-    session = Session(base_dir=tmp_path)
-    audio = np.zeros(16000, dtype=np.float32)
-    sf.write(session.audio_path_for_segment(2), audio, 16000)
-    result = session.compress_audio_segment(2)
-    assert result is not None
-    assert result.name == "audio_seg2.flac"
-    session.finalize()
-
-
 # ---------------------------------------------------------------------------
 # Session I/O failure handling
 # ---------------------------------------------------------------------------
@@ -359,58 +226,16 @@ def test_append_event_handles_open_failure(tmp_path: Path) -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# Durable-close gate in compress_audio_segment / compress_sys_audio_segment
-# ---------------------------------------------------------------------------
+def test_wav_unlinking_mixin_is_gone() -> None:
+    """AUDIT-20261018-DATA-SAFETY: no Session path deletes a WAV after compressing."""
+    import importlib.util
 
-
-def test_compress_refuses_incomplete_segment(tmp_path: Path) -> None:
-    """compress_audio_segment and compress_sys_audio_segment must return None
-    and move the WAV to .partial when a .incomplete marker is present (INV-1).
-    """
-    import numpy as np
-    import soundfile as sf
-
-    from scarecrow.session import Session, segment_wav_is_incomplete
-
-    session = Session(base_dir=tmp_path)
-
-    # --- mic segment ---
-    wav_mic = session.audio_path_for_segment(1)
-    audio = np.zeros(16000, dtype=np.float32)
-    sf.write(wav_mic, audio, 16000)
-    # Simulate writer that never durably closed
-    marker_mic = wav_mic.with_name(wav_mic.name + ".incomplete")
-    marker_mic.write_text("pid=99999\n")
-
-    assert segment_wav_is_incomplete(wav_mic) is True
-
-    result = session.compress_audio_segment(1)
-
-    assert result is None, "compress_audio_segment must return None for incomplete WAV"
-    partial_mic = wav_mic.with_name(wav_mic.name + ".partial")
-    assert partial_mic.exists(), "WAV must be moved to .partial to preserve raw bytes"
-    assert not wav_mic.exists(), "Original WAV must not remain after moving to .partial"
-    flac_mic = wav_mic.with_suffix(".flac")
-    assert not flac_mic.exists(), "No FLAC must be written for an incomplete segment"
-
-    # --- sys segment ---
-    wav_sys = session.audio_sys_path_for_segment(1)
-    sf.write(wav_sys, np.zeros((16000, 2), dtype=np.float32), 48000)
-    marker_sys = wav_sys.with_name(wav_sys.name + ".incomplete")
-    marker_sys.write_text("pid=99999\n")
-
-    assert segment_wav_is_incomplete(wav_sys) is True
-
-    result_sys = session.compress_sys_audio_segment(1)
-
-    assert result_sys is None, (
-        "compress_sys_audio_segment must return None for incomplete WAV"
-    )
-    partial_sys = wav_sys.with_name(wav_sys.name + ".partial")
-    assert partial_sys.exists(), "Sys WAV must be moved to .partial"
-    assert not wav_sys.exists()
-    flac_sys = wav_sys.with_suffix(".flac")
-    assert not flac_sys.exists()
-
-    session.finalize()
+    assert importlib.util.find_spec("scarecrow.session.audio_compression") is None
+    for name in (
+        "_compress_wav_to_flac",
+        "compress_audio",
+        "compress_sys_audio",
+        "compress_audio_segment",
+        "compress_sys_audio_segment",
+    ):
+        assert not hasattr(Session, name), name

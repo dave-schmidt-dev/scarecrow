@@ -333,44 +333,6 @@ def _run_native_pipeline(
     if not checkpoint_path.exists():
         write_checkpoint()
 
-    def compress() -> None:
-        from scarecrow.legacy_summary.pipeline import compress_legacy_audio
-        from scarecrow.session import PHASE_COMPRESS
-
-        session.stamp_active_phase(PHASE_COMPRESS)
-        for segment in range(1, n_segments + 1):
-            progress_callback(f"Compressing audio segment {segment}/{n_segments}")
-            mic_wav = session.audio_path_for_segment(segment)
-            mic_flac = mic_wav.with_suffix(".flac")
-            if mic_flac.exists():
-                progress_callback(f"Audio segment {segment} already compressed")
-            elif compress_legacy_audio(session_dir, mic_wav, progress_callback) is None:
-                partial = mic_wav.with_name(mic_wav.name + ".partial")
-                progress_callback(
-                    "Audio compression incomplete; raw recording protected as "
-                    f"{(partial if partial.exists() else mic_wav).name}"
-                )
-            if sys_audio_enabled:
-                progress_callback(
-                    f"Compressing system audio segment {segment}/{n_segments}"
-                )
-                sys_wav = session.audio_sys_path_for_segment(segment)
-                sys_flac = sys_wav.with_suffix(".flac")
-                if sys_flac.exists():
-                    progress_callback(
-                        f"System audio segment {segment} already compressed"
-                    )
-                elif (
-                    compress_legacy_audio(session_dir, sys_wav, progress_callback)
-                    is None
-                ):
-                    partial = sys_wav.with_name(sys_wav.name + ".partial")
-                    protected = partial if partial.exists() else sys_wav
-                    progress_callback(
-                        "System audio compression incomplete; raw recording "
-                        f"protected as {protected.name}"
-                    )
-
     def diarize() -> tuple[bool, list[dict], float]:
         from scarecrow.diarizer import diarize_session, read_events
         from scarecrow.session import PHASE_DIARIZE
@@ -464,13 +426,6 @@ def _run_native_pipeline(
 
     cached_events: list[dict] = []
 
-    def resumable_compress() -> None:
-        check_processing_control()
-        if "compress" not in completed:
-            compress()
-            check_processing_control()
-            mark_completed("compress")
-
     def resumable_diarize() -> tuple[bool, list[dict], float]:
         nonlocal cached_events
         check_processing_control()
@@ -524,7 +479,6 @@ def _run_native_pipeline(
         session_dir,
         progress_callback=progress_callback,
         summarize_fn=resumable_summarize,
-        compress_fn=resumable_compress,
         skip_summary=skip_summary,
         diarize_fn=resumable_diarize,
         speaker_review_hook=resumable_speaker_review,
