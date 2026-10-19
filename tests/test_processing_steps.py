@@ -560,6 +560,7 @@ def test_summary_model_timeout_fails_generate_step_visibly(
     ]
     failed = [u for u in native_owner.sink.updates if u.state is State.FAILED]
     assert [u.error for u in failed] == ["SummaryTimeoutError during generate"]
+    assert [u.detail for u in failed] == ["the summary model timed out"]
     assert native_owner.session.released == 0
     assert not heartbeat_threads()
 
@@ -585,3 +586,43 @@ def test_owner_skip_request_ends_steps_skipped_before_completion(
     assert tail == [(step.value, "skipped") for step in PROCESSING_STEP_ORDER[2:]]
     assert {u.detail for u in updates[-5:]} == {STOP_REQUESTED}
     assert not heartbeat_threads()
+
+
+@pytest.mark.parametrize(
+    ("code", "phrase"),
+    [
+        ("truncated_output", "the model reply was cut off at its length limit"),
+        (
+            "interrupted_admission",
+            "an earlier attempt was interrupted; process again to retry",
+        ),
+        ("generation_in_progress", "another summary attempt is already running"),
+        ("private text from an exception", "the summary model failed"),
+    ],
+)
+def test_incomplete_summary_fails_generate_step_with_its_reason(
+    native_owner, monkeypatch, code, phrase
+) -> None:
+    outcome = SimpleNamespace(code=code, version=None, selection="unknown")
+    monkeypatch.setattr(
+        "scarecrow.native_runtime.summary_versions.generate_summary_version",
+        lambda *_a, **_k: outcome,
+    )
+    (success, _error), _ = native_owner.start()
+    assert success is False
+    failed = [u for u in native_owner.sink.updates if u.state is State.FAILED]
+    assert [(u.step.value, u.detail) for u in failed] == [("generate", phrase)]
+    assert [u.error for u in failed] == ["SummaryIncompleteError during generate"]
+    assert all("private" not in str(u.to_payload()) for u in native_owner.sink.updates)
+
+
+def test_untyped_failure_clears_the_running_detail() -> None:
+    sink = Sink()
+    steps = ProcessingSteps(sink, RUNNER_STEPS, heartbeat_seconds=NO_HEARTBEAT)
+    steps.announce()
+    steps.start("diarize", detail="finding speakers")
+    steps.fail("diarize", RuntimeError(SECRET))
+    failed = [u for u in sink.updates if u.state is State.FAILED]
+    assert [(u.detail, u.error) for u in failed] == [
+        ("", "RuntimeError during diarize")
+    ]

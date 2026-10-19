@@ -191,6 +191,18 @@ def test_generate_requires_explicit_load_and_a_model():
             jbytes(dict(OLLAMA_CHAT, eval_count=9999)),
             "output_budget_exceeded",
         ),
+        (
+            "ollama",
+            jbytes(dict(OLLAMA_CHAT, done_reason="length")),
+            "truncated_output",
+        ),
+        (
+            "lmstudio",
+            jbytes(
+                dict(LMS_CHAT, stats={"input_tokens": 12, "total_output_tokens": 512})
+            ),
+            "truncated_output",
+        ),
         ("lmstudio", jbytes({"output": "x"}), "malformed_response"),
         (
             "lmstudio",

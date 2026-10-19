@@ -6,6 +6,7 @@ Legacy adapters and revisions share this publication and selection service.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -19,6 +20,12 @@ from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.recording_document_projection import project_events
 from scarecrow.recording_document_snapshot import RecordingJobSnapshot
 
+from .attempt_lease import (
+    acquire_lease,
+    attempt_state,
+    existing_attempt_code,
+    read_attempt,
+)
 from .backends import (
     _REASONING_ONLY_PLACEHOLDER,
     SummaryJob,
@@ -49,6 +56,7 @@ from .requests import (
     validate_call_evidence,
 )
 from .segments import _extract_segment_events
+from .stored_snapshot import compact_snapshot, expand_snapshot
 from .templates import validate_template
 from .version_footer import GenerationStats
 from .versions import SummaryVersion, publish_summary_version, read_summary_version
@@ -233,30 +241,39 @@ def admit_generation(
     events = summary_events(raw, projection, session, source_events=source_events)
     n_segments = 1 + sum(e.get("type") == "segment_boundary" for e in events)
     parts = _extract_segment_events(events, n_segments)
-    prompts = []
-    for part in parts:
-        system, user, _ = _build_prompt(
-            part,
-            frozen_context=context,
-            task_guidance=task_guidance,
-            live_draft=live_draft,
-            template=template,
-            meeting_type=meeting_type,
-        )
-        if user.strip():
-            prompts.append({"system": system, "user": user})
+
+    def segment_prompts(draft: str) -> list[dict]:
+        built = []
+        for part in parts:
+            system, user, _ = _build_prompt(
+                part,
+                frozen_context=context,
+                task_guidance=task_guidance,
+                live_draft=draft,
+                template=template,
+                meeting_type=meeting_type,
+            )
+            if user.strip():
+                built.append({"system": system, "user": user})
+        return built
+
+    prompts = segment_prompts(live_draft)
     if not prompts:
         raise ValueError("empty_input")
     frozen_job = SummaryJob.from_payload(job.to_payload())
     if not frozen_job.selection.load_verified:
         raise ValueError("qualified_selection_required")
     if context_budget is None:
+        from .context_window import context_cap
         from .events import _compute_ctx_size, _estimate_tokens
 
         with bind_summary_job(frozen_job):
             context_budget = _compute_ctx_size(
                 max(_estimate_tokens(p["system"] + p["user"]) for p in prompts)
             )
+        cap = context_cap(Path(frozen_job.selection.asset.path))
+        if cap:
+            context_budget = min(context_budget, cap)
     synthesis_prompt = _append_meeting_policy(
         (
             _SYNTHESIS_PROMPT
@@ -265,18 +282,24 @@ def admit_generation(
         ),
         meeting_type,
     )
-    prompts, context_plan = plan_prompts(
-        prompts,
-        synthesis_prompt,
-        context_budget=context_budget,
-        output_budget=frozen_job.generation.output_budget,
-        chars_per_token=frozen_job.generation.chars_per_token,
-    )
+    sizes = {
+        "context_budget": context_budget,
+        "output_budget": frozen_job.generation.output_budget,
+        "chars_per_token": frozen_job.generation.chars_per_token,
+    }
+    # A run of several requests reads the live draft once, in synthesis. A
+    # single request has no synthesis, so the draft stays in its prompt.
+    planned = None
+    if live_draft:
+        planned = plan_prompts(segment_prompts(""), synthesis_prompt, **sizes)
+        if len(planned[0]) == 1:
+            planned = None
+    prompts, context_plan = planned or plan_prompts(prompts, synthesis_prompt, **sizes)
     value = {
         "admission_id": admission_id,
         "recording_id": recording_id,
         "expected_revision": expected_revision,
-        "snapshot": projection,
+        "snapshot": compact_snapshot(projection),
         "events": events,
         "job": frozen_job.to_payload(),
         "context_budget": context_budget,
@@ -370,21 +393,33 @@ def generate_summary_version(
             if select
             else GenerationOutcome(version, "unselected", "ok")
         )
-    if journal.path.exists():
-        records = journal.read()
-        if records:
-            if records[0].get("binding_digest") != admission.sha256:
-                raise ValueError("admission_collision")
-            return GenerationOutcome(None, "unknown", "incomplete_admission")
-    # The bundle's input.json is the admission; the journal binds it by digest
-    # only, so requests.json no longer carries a second full copy (audit C11).
-    journal.append(
-        {"kind": "admitted", "binding_digest": admission.sha256}, require_empty=True
-    )
+    records = read_attempt(journal)
+    if records != []:
+        if records and records[0].get("binding_digest") != admission.sha256:
+            raise ValueError("admission_collision")
+        state = attempt_state(journal, records)
+        return GenerationOutcome(
+            None, "unknown", existing_attempt_code(state, version_id)
+        )
+    # The lease is held until the terminal record is durable, so a crashed
+    # worker's journal is recognisably stale (see attempt_lease).
+    lease = acquire_lease(journal)
+    if lease is None:
+        return GenerationOutcome(None, "unknown", "generation_in_progress")
+    try:
+        # The bundle's input.json is the admission; the journal binds it by
+        # digest only, so requests.json carries no second full copy (audit C11).
+        journal.append(
+            {"kind": "admitted", "binding_digest": admission.sha256},
+            require_empty=True,
+        )
+    except BaseException:
+        os.close(lease)
+        raise
     backend = None
     version = None
     try:
-        snapshot = RecordingJobSnapshot(canonical(value["snapshot"]))
+        snapshot = RecordingJobSnapshot(canonical(expand_snapshot(value["snapshot"])))
         raw_path = session / "transcript.jsonl"
         if (
             raw_path.is_symlink()
@@ -516,6 +551,7 @@ def generate_summary_version(
         # unknown until a subsequent read reconciles it; never claim selection.
         return GenerationOutcome(version, "unknown", code)
     finally:
+        os.close(lease)
         if backend is not None:
             try:
                 backend.close()
@@ -596,24 +632,3 @@ def publish_admitted_summary(
         )
     finally:
         shutil.rmtree(staging)
-
-
-def freeze_parent(*args, **kwargs):
-    """Compatibility export for the shared revision domain."""
-    from .targeted_edits import freeze_parent as implementation
-
-    return implementation(*args, **kwargs)
-
-
-def publish_human_revision(*args, **kwargs):
-    """Compatibility export for truthful human-child publication."""
-    from .targeted_edits import publish_human_revision as implementation
-
-    return implementation(*args, **kwargs)
-
-
-def reexport_summary_version(*args, **kwargs):
-    """Compatibility export for explicit immutable re-export."""
-    from .targeted_edits import reexport_summary_version as implementation
-
-    return implementation(*args, **kwargs)

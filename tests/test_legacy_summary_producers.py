@@ -15,6 +15,7 @@ from scarecrow.legacy_summary.pipeline import (
 from scarecrow.pipeline import (
     NativePipelineControlRequestedError,
     NativePipelineIncompleteError,
+    SummaryIncompleteError,
     run_native_post_session_pipeline,
 )
 from scarecrow.summarizer import (
@@ -430,3 +431,24 @@ def test_real_qualified_admission_without_owner_never_discovers_legacy(
             session, summary_job=job, summary_admission=admission, document_store=store
         )
     assert original_hashes(session) == before
+
+
+def test_legacy_summary_that_returns_none_fails_with_its_typed_reason(
+    producer, monkeypatch
+):
+    session, _backend = producer
+
+    def unavailable(*_args, **kwargs):
+        from scarecrow.summarizer.incomplete_reasons import note_unavailable
+
+        return note_unavailable("transcript_required", kwargs["progress_callback"])
+
+    monkeypatch.setattr(summarizer, "summarize_session_segments", unavailable)
+    with pytest.raises(SummaryIncompleteError) as caught:
+        native(session)
+    assert caught.value.reason == "transcript_required"
+    assert caught.value.step_detail == "the original transcript is missing"
+    monkeypatch.setattr(summarizer, "summarize_session_segments", lambda *a, **k: None)
+    with pytest.raises(SummaryIncompleteError) as caught:
+        native(session)
+    assert caught.value.reason == "legacy_generation_failed"

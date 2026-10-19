@@ -56,7 +56,9 @@ Client rules:
   ``skipped``.  An owner Skip or Discard request ends the active step and every
   unfinished step as ``skipped`` with detail ``"stop requested"``.  A step that
   does not apply is ``skipped`` with detail ``"not needed"`` or, after Stop
-  without summary, ``"summary skipped"``.
+  without summary, ``"summary skipped"``.  A ``failed`` step's detail is
+  ``""`` or, for a typed summary failure, its fixed reason phrase
+  (``summarizer.incomplete_reasons.REASONS``); never the running detail.
 - ``elapsed_s`` is ``0.0`` for a step that never started.
 - ``detail`` and ``error`` are content-free: fixed phrases, an exception class
   name and a step name only; never transcript, summary, path or exception
@@ -294,7 +296,13 @@ class ProcessingSteps:
             return thread
         kind = type(error).__name__ if error is not None else "Incomplete"
         self._errors[step] = _clip(f"{kind} during {step.value}")
-        thread = self._end_locked(step, ProcessingStepState.FAILED)
+        # Only typed errors carry a reason phrase; never the running detail.
+        reason = getattr(error, "step_detail", "")
+        thread = self._end_locked(
+            step,
+            ProcessingStepState.FAILED,
+            detail=reason if isinstance(reason, str) else "",
+        )
         self._skip_unfinished_locked("")
         return thread
 

@@ -18,6 +18,7 @@ from scarecrow.pipeline import (
     NativePipelineControlRequestedError,
     NativePipelineIncompleteError,
     PostSessionResult,
+    SummaryIncompleteError,
     run_post_session_pipeline,
 )
 from scarecrow.processing_steps import DIARIZE_FAILED, warn_failure
@@ -167,8 +168,10 @@ def run_native_post_session_pipeline(
     def summarize() -> Path | None:
         from scarecrow.session import PHASE_SUMMARIZE
         from scarecrow.summarizer import summarize_session_segments
+        from scarecrow.summarizer.incomplete_reasons import clear_unavailable
 
         session.stamp_active_phase(PHASE_SUMMARIZE)
+        clear_unavailable()
         try:
             return summarize_session_segments(
                 session_dir,
@@ -284,7 +287,11 @@ def run_native_post_session_pipeline(
             summary_sha256 = hashlib.sha256(summary_path.read_bytes()).hexdigest()
             mark_completed("summarize")
         else:
-            raise NativePipelineIncompleteError("legacy summary generation incomplete")
+            from scarecrow.summarizer import last_unavailable_reason
+
+            raise SummaryIncompleteError(
+                last_unavailable_reason("legacy_generation_failed")
+            )
         return result
 
     def resumable_review(result: Path) -> Path | None:

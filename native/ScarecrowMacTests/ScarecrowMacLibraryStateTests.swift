@@ -74,9 +74,10 @@ final class ScarecrowMacLibraryStateTests: XCTestCase {
         callbacks.last?(.success(())); callbacks.last?(.success(()))
         XCTAssertEqual(service.position, 5); XCTAssertFalse(service.isPlaying)
     }
-    private func row(_ address: String, title: String, state: ScarecrowMacRecordingRow.ProcessingState = .complete) -> ScarecrowMacRecordingRow {
+    private func row(_ address: String, title: String, state: ScarecrowMacRecordingRow.ProcessingState = .complete,
+                     actions: Set<ScarecrowMacRecordingRow.Action> = []) -> ScarecrowMacRecordingRow {
         .init(id: address, canonicalDirectoryName: address, displayTitle: title, recordedAt: Date(timeIntervalSince1970: 0),
-              source: .local, byteCount: 1, location: .mac, transferBadge: nil, enabledActions: [],
+              source: .local, byteCount: 1, location: .mac, transferBadge: nil, enabledActions: actions,
               audioURL: URL(fileURLWithPath: "/synthetic/audio.wav"), processingState: state)
     }
     func testVisibleCountTracksAsynchronousSearchAndFilter() async throws {
@@ -93,6 +94,48 @@ final class ScarecrowMacLibraryStateTests: XCTestCase {
         XCTAssertEqual(library.visibleRows.map(\.canonicalDirectoryName), ["beta"])
         library.filter = .active; XCTAssertEqual(library.matchingCount, 0)
         library.filter = .all; XCTAssertEqual(library.matchingCount, 1)
+    }
+    func testCountLabelNamesTheFilterAndFollowsIt() throws {
+        let library = ScarecrowMacRecordingsViewModel(recordingsDirectory: try scratch(), initialRows: [
+            row("alpha", title: "Alpha"), row("beta", title: "Beta", state: .interrupted),
+            row("gamma", title: "Gamma", state: .interruptedRecording), row("delta", title: "Delta", state: .active)])
+        XCTAssertEqual(library.matchingCountLabel, "4 recordings")
+        library.filter = .interrupted; XCTAssertEqual(library.matchingCountLabel, "Interrupted: 2")
+        library.filter = .active; XCTAssertEqual(library.matchingCountLabel, "Active: 1")
+        library.filter = .processing; XCTAssertEqual(library.matchingCountLabel, "Processing: 0")
+        library.filter = .interrupted; library.search("Gamma")
+        XCTAssertEqual(library.matchingCountLabel, "Interrupted: 1")
+    }
+    func testTrashIsOfferedOnlyForVerifiedCompleteRowsAndExplainsEveryRefusal() {
+        let trashable = row("alpha", title: "Alpha", actions: Set(ScarecrowMacRecordingRow.Action.allCases))
+        XCTAssertNil(ScarecrowMacRecordingsViewModel.trashUnavailableReason(trashable))
+        let unverified = row("beta", title: "Beta")
+        XCTAssertEqual(ScarecrowMacRecordingsViewModel.trashUnavailableReason(unverified),
+                       "This recording's files could not be verified, so it cannot move to Trash.")
+        let states: [ScarecrowMacRecordingRow.ProcessingState] = [.active, .processing, .awaitingDecision, .interrupted,
+                                                                  .interruptedRecording, .interruptedRecordingManual]
+        for state in states {
+            // A stale action set never overrides the live lifecycle state (INV-5).
+            let protected = row("p", title: "P", state: state, actions: [.trash])
+            let reason = ScarecrowMacRecordingsViewModel.trashUnavailableReason(protected)
+            XCTAssertNotNil(reason, "\(state) must refuse Trash")
+            XCTAssertFalse(reason?.isEmpty ?? true)
+        }
+        XCTAssertEqual(ScarecrowMacRecordingsViewModel.trashUnavailableReason(row("a", title: "A", state: .active)),
+                       "Recording is in progress. Stop it before moving it to Trash.")
+    }
+    func testTrashDrainStopsTheRowPlayingWithoutWaitingOnItsOwnLease() async throws {
+        let root = try scratch(); let channel = try syntheticInventory(root)
+        let playback = ScarecrowRecordingPlayback(segmentPlayer: { _, _, _ in { } })
+        playback.playVerifiedChannel(channel, recordingID: "synthetic")
+        XCTAssertTrue(playback.isPlaying); XCTAssertEqual(playback.recordingID, "synthetic")
+        try await ScarecrowRecordingArchiveOperations.freezeAndDrain(root: root, recordingID: "synthetic",
+                                                                     intentID: "intent-library", timeout: 2)
+        XCTAssertNil(playback.recordingID); XCTAssertFalse(playback.isPlaying)
+        playback.playVerifiedChannel(channel, recordingID: "synthetic")
+        XCTAssertNotNil(playback.error, "A fenced recording cannot start playback again")
+        XCTAssertFalse(playback.isPlaying)
+        try ScarecrowRecordingArchiveOperations.releaseFence(root: root, recordingID: "synthetic", intentID: "intent-library")
     }
     func testModelNavigationAndRelaunchKeepReadingStateAndRemovedRowsClearSelection() async throws {
         let root = try scratch(); let rows = [row("alpha", title: "Alpha")]

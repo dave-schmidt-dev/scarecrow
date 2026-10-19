@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_text
-from scarecrow.summarizer.backends import _GgufBackend, _MlxBackend
+from scarecrow.summarizer.backends import _GgufBackend
 from scarecrow.summarizer.footer import FOOTER_MARKER, log
 from scarecrow.summarizer.prompts import _build_prompt
 
@@ -32,7 +32,7 @@ def _summarize_events(
     session_dir: Path,
     events: list[dict],
     output_name: str,
-    be: _GgufBackend | _MlxBackend,
+    be: _GgufBackend,
 ) -> tuple[Path | None, str]:
     """Summarize a list of events and write to *output_name*.
 

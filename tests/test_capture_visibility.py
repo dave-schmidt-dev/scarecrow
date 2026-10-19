@@ -9,6 +9,7 @@ CoreFoundation string leaked on every topology poll.
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import queue
 from unittest.mock import patch
@@ -17,7 +18,9 @@ import numpy as np
 import pytest
 
 from scarecrow import _coreaudio, devices
-from scarecrow.aec_capture import EchoCancelledCapture
+from scarecrow.aec_capture import EchoCancelledCapture, FarFrameSinkHolder
+from scarecrow.audio_app_inventory import AppObservation, AudioAppInventory
+from scarecrow.capture_preferences import CapturePreferencesStore
 from scarecrow.config import Config
 from scarecrow.native_runtime import (
     EventName,
@@ -328,6 +331,88 @@ async def test_failed_aggregate_reason_reaches_runtime_warning() -> None:
         "System audio unavailable (not created; INV-6); recording the microphone only"
         in messages
     )
+
+
+def _routing_owner(tmp_path, mode: str, *, gate: bool = False, provider=None):
+    path = tmp_path / "capture-preferences.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "revision": 2,
+                "routing_mode": mode,
+                "include_bundle_ids": [],
+                "exclude_bundle_ids": [],
+                "mic_gain": "normal",
+                "sys_gain": "normal",
+            }
+        )
+    )
+    cfg = Config()
+    cfg.ROUTING_HOST_GATE_OPEN = gate
+    owner = ScarecrowHeadlessCaptureOwner(
+        cfg=cfg,
+        sys_audio=True,
+        preferences_store=CapturePreferencesStore(path),
+        app_inventory=AudioAppInventory(provider) if provider else None,
+    )
+    owner._sys_capture = object()
+    return owner
+
+
+FENCED_WARNING = (
+    "System audio is off: the saved app filter can't be used on this Mac. "
+    "Choose All apps to record it."
+)
+
+
+@pytest.mark.parametrize("mode", ["include", "exclude"])
+def test_saved_filter_that_cannot_apply_is_announced_at_start(tmp_path, mode) -> None:
+    # Owner 2026-10-19: a saved Only-with-no-apps fenced system audio for the
+    # whole recording; the only notice was an idle Start-page line.
+    owner = _routing_owner(tmp_path, mode)
+    assert owner._startup_degradation_warnings() == [FENCED_WARNING]
+
+
+def test_all_mode_and_applicable_filters_do_not_warn(tmp_path) -> None:
+    assert _routing_owner(tmp_path, "all")._startup_degradation_warnings() == []
+    applicable = _routing_owner(
+        tmp_path,
+        "include",
+        gate=True,
+        provider=lambda: [AppObservation("com.example.app", 111)],
+    )
+    assert applicable._startup_degradation_warnings() == []
+
+
+class _RefusingBoundary:
+    def callback(self, frames, sink):
+        return 0, False
+
+
+def test_fenced_far_frames_are_not_reported_as_a_missing_sink(caplog) -> None:
+    cap = object.__new__(EchoCancelledCapture)
+    cap._far_sink_warned = False
+    holder = FarFrameSinkHolder(required=True, boundary=_RefusingBoundary())
+    holder.target = lambda block: None
+    cap._far_sink_holder = holder
+    block = np.zeros(480, dtype=np.float32)
+
+    with caplog.at_level(logging.WARNING, logger="scarecrow.aec_capture"):
+        cap._tee_far_frames(block)
+        cap._tee_far_frames(block)
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 1
+    assert "withheld by the system-audio routing fence" in messages[0]
+
+    caplog.clear()
+    cap._far_sink_warned = False
+    holder.target = None
+    with caplog.at_level(logging.WARNING, logger="scarecrow.aec_capture"):
+        cap._tee_far_frames(block)
+    assert [r.getMessage() for r in caplog.records] == [
+        "AEC far-frame tee has no active system-audio sink (INV-6)"
+    ]
 
 
 # --- B7: pinned mic falls back to the default --------------------------------

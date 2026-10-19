@@ -17,6 +17,7 @@ MAX_ITEMS = 100_000
 MAX_ARRAY_ITEMS = 1_000_000
 MAX_ARRAY_VALUES = 2_000_000
 MAX_VALUES = 1_000_000
+SMALL_ARRAY = 4096
 # ggml block element counts and byte sizes (ggml-common.h block structures).
 LAYOUTS = {
     0: (1, 4),
@@ -50,10 +51,12 @@ class GGUFMetadata:
 class Reader:
     """Bound reads and allocation independently of attacker supplied counts."""
 
-    def __init__(self, stream: BinaryIO):
+    def __init__(self, stream: BinaryIO, *, keep_arrays: bool = False):
         self.stream = stream
         self.items = 0
         self.array_values = 0
+        # Return short numeric arrays (per-layer shapes) instead of None.
+        self.keep_arrays = keep_arrays
 
     def read(self, size: int) -> bytes:
         if size < 0 or self.stream.tell() + size > MAX_HEADER:
@@ -114,9 +117,11 @@ class Reader:
                 raise ValueError("Invalid GGUF array")
             if count > MAX_ARRAY_VALUES - self.array_values:
                 raise ValueError("GGUF array value budget exceeded")
-            for _ in range(count):
-                self.value(subtype, depth + 1, array_item=True)
-            return None
+            values = [
+                self.value(subtype, depth + 1, array_item=True) for _ in range(count)
+            ]
+            keep = self.keep_arrays and count <= SMALL_ARRAY and subtype not in (8, 9)
+            return values if keep else None
         raise ValueError("Unknown GGUF metadata type")
 
 
@@ -203,3 +208,28 @@ def inspect_metadata(stream: BinaryIO, size: int) -> GGUFMetadata:
         metadata.get("general.license"),
         tensors,
     )
+
+
+def read_context_facts(stream: BinaryIO) -> dict:
+    """Return the ``<architecture>.*`` metadata that sizes a context window.
+
+    Reads only the key/value header, keeping short per-layer arrays such as
+    ``attention.head_count_kv`` and ``attention.sliding_window_pattern``. Keys
+    are returned without the architecture prefix. Raises ValueError on a
+    malformed header; the caller decides what an unreadable model means.
+    """
+    reader = Reader(stream, keep_arrays=True)
+    if reader.read(4) != b"GGUF" or reader.number("I") not in (2, 3):
+        raise ValueError("Unsupported GGUF magic/version")
+    _tensors, entries = reader.number("Q"), reader.number("Q")
+    if entries > MAX_ITEMS:
+        raise ValueError("Invalid GGUF counts")
+    metadata = {}
+    for _ in range(entries):
+        key = reader.text()
+        metadata[key] = reader.value(reader.number("I"))
+    architecture = metadata.get("general.architecture")
+    if not isinstance(architecture, str):
+        raise ValueError("Missing/invalid architecture")
+    prefix = architecture + "."
+    return {k[len(prefix) :]: v for k, v in metadata.items() if k.startswith(prefix)}

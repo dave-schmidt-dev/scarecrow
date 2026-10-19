@@ -273,6 +273,7 @@ TEST_FILES=(
   tests/test_recording_voice_deltas.py
   tests/test_recording_effective_snapshot.py
   tests/test_recording_trash_admission.py
+  tests/test_recording_trash_inv5.py
   tests/test_recording_export.py
   tests/test_recording_export_storage.py
   tests/test_recording_export_subtitles.py
@@ -499,6 +500,7 @@ TEST_FILES=(
   tests/test_summary_templates.py
   tests/test_summary_context_plan.py
   tests/test_summary_live_draft.py
+  tests/test_summary_prompt_shape.py
   tests/test_summary_live_speaker_names.py
   tests/test_summary_roster.py
   tests/test_roster_corrections.py
