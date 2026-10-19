@@ -44,6 +44,11 @@ public final class LiveScarecrowiOSAudioRecorder: ScarecrowiOSLiveAudioRecording
         set { speechEngine.onPeak = newValue }
     }
 
+    public var onCaptureIssue: (@Sendable (ScarecrowSpeechCaptureIssue) -> Void)? {
+        get { speechEngine.onCaptureIssue }
+        set { speechEngine.onCaptureIssue = newValue }
+    }
+
     public init(url: URL) throws {
         speechEngine = ScarecrowSpeechEngine(url: url)
     }

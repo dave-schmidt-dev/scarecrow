@@ -247,10 +247,16 @@ def get_string_property(device_id: int, selector: int) -> str | None:
         != 0
     ):
         return None
-    buf = ctypes.create_string_buffer(256)
-    if _cf.CFStringGetCString(cfstr_val, buf, 256, CF_UTF8):
-        return buf.value.decode("utf-8")
-    return None
+    # The property getter returns a +1 CFString (Copy rule). Topology polls
+    # read names and UIDs every few hundred ms, so an unreleased string here
+    # leaks continuously for the whole recording.
+    try:
+        buf = ctypes.create_string_buffer(256)
+        if _cf.CFStringGetCString(cfstr_val, buf, 256, CF_UTF8):
+            return buf.value.decode("utf-8")
+        return None
+    finally:
+        cfrelease(cfstr_val)
 
 
 def get_uint32_property(device_id: int, selector: int) -> int | None:

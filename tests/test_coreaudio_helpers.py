@@ -181,6 +181,9 @@ class TestGetAudioProcessBundleId:
             patch.object(_mod._ca, "AudioObjectGetPropertyDataSize") as mock_size,
             patch.object(_mod._ca, "AudioObjectGetPropertyData") as mock_data,
             patch.object(_mod._cf, "CFStringGetCString") as mock_cfstr,
+            # The fake writes a sentinel, not a real CFString; releasing it
+            # for real would crash. The release itself is still asserted.
+            patch.object(_mod._cf, "CFRelease") as mock_release,
         ):
             _install_size_response(mock_size, byte_count=ctypes.sizeof(ctypes.c_void_p))
             _install_property_response(mock_data, value=bundle, kind="cfstring")
@@ -188,6 +191,7 @@ class TestGetAudioProcessBundleId:
             result = _mod.get_audio_process_bundle_id(99)
 
         assert result == bundle
+        mock_release.assert_called_once()
 
     def test_failure(self) -> None:
         with patch.object(_mod._ca, "AudioObjectGetPropertyDataSize", return_value=1):

@@ -338,6 +338,7 @@ TEST_FILES=(
   tests/test_legacy_summary_compatibility.py
   tests/test_legacy_summary_producers.py
   tests/test_task_review.py
+  tests/test_task_review_no_tasks.py
   tests/test_followup_time.py
   tests/test_entity_reconcile.py
   tests/test_processing_steps.py
@@ -419,6 +420,7 @@ TEST_FILES=(
   tests/test_routing_activation.py
   tests/test_inv9_single_tap.py
   tests/test_aec_mic_selection.py
+  tests/test_capture_visibility.py
   tests/test_audio_util.py
   tests/test_chunk_buffer.py
   tests/test_source_span_buffer.py
