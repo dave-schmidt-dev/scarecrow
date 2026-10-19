@@ -32,10 +32,7 @@ class RenameMixin:
             return
 
         # Close transcript file before rename
-        if self._transcript_file is not None:
-            self._transcript_file.flush()
-            self._transcript_file.close()
-            self._transcript_file = None
+        self._close_transcript_file()
 
         new_dir = self._rename_target(slug)
         if new_dir == self._session_dir:
@@ -43,15 +40,24 @@ class RenameMixin:
         self._move_session_dir(new_dir)
 
         # Write rename event (lazy open will reopen transcript at new path)
-        self.append_event(
-            {
-                "type": "session_renamed",
-                "timestamp": audio_layout.datetime.now().isoformat(timespec="seconds"),
-                "name": name,
-                "slug": slug,
-                "session_dir": str(self._session_dir),
-            }
-        )
+        self.append_event(self._session_renamed_event(name, slug))
+
+    def _close_transcript_file(self) -> None:
+        """Flush and close the transcript handle if open (lazy open reopens it)."""
+        if self._transcript_file is not None:
+            self._transcript_file.flush()
+            self._transcript_file.close()
+            self._transcript_file = None
+
+    def _session_renamed_event(self, name: str | None, slug: str) -> dict:
+        """The ``session_renamed`` transcript event for the current directory."""
+        return {
+            "type": "session_renamed",
+            "timestamp": audio_layout.datetime.now().isoformat(timespec="seconds"),
+            "name": name,
+            "slug": slug,
+            "session_dir": str(self._session_dir),
+        }
 
     def _rename_target(self, slug: str) -> Path:
         """First free ``<timestamp>_<slug>[-N]`` sibling, or the current directory.
@@ -148,10 +154,7 @@ class RenameMixin:
         # case. In the normal flow finalize_rename() runs after finalize()
         # has already closed it.
         transcript_was_live = self._transcript_file is not None and not self._finalized
-        if self._transcript_file is not None:
-            self._transcript_file.flush()
-            self._transcript_file.close()
-            self._transcript_file = None
+        self._close_transcript_file()
 
         new_dir = self._rename_target(slug)
         unchanged = new_dir == self._session_dir
@@ -162,13 +165,7 @@ class RenameMixin:
         if unchanged:
             return
 
-        event = {
-            "type": "session_renamed",
-            "timestamp": audio_layout.datetime.now().isoformat(timespec="seconds"),
-            "name": name,
-            "slug": slug,
-            "session_dir": str(self._session_dir),
-        }
+        event = self._session_renamed_event(name, slug)
         if transcript_was_live:
             # Lazy reopen (via append_event) picks the transcript back up
             # at the new path, same as rename()'s live-session path.

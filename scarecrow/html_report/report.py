@@ -150,6 +150,20 @@ def render_session_report(
     )
 
     timeline_blocks = _assemble_timeline_blocks(minutes, sidebar_items)
+
+    def render_callout(block: dict) -> str | None:
+        """Render a non-minute block (task, flag, outcomes); None for minutes."""
+        kind = block["kind"]
+        if kind == "task":
+            return _render_task_callout(block, source_idx_to_sidebar)
+        if kind == "task_flag":
+            return _render_task_flag_callout(block, events)
+        if kind == "outcomes_header":
+            return _render_outcomes_header()
+        if kind == "outcome":
+            return _render_outcome_callout(block)
+        return None
+
     if print_mode:
         # Digest variant: NO minute-by-minute transcript. Only the flagged
         # moments (explicit TASK callouts + ⚑ moment-flags, chronological)
@@ -157,15 +171,13 @@ def render_session_report(
         flagged_parts: list[str] = []
         outcome_parts: list[str] = []
         for block in timeline_blocks:
-            kind = block["kind"]
-            if kind == "task":
-                flagged_parts.append(_render_task_callout(block, source_idx_to_sidebar))
-            elif kind == "task_flag":
-                flagged_parts.append(_render_task_flag_callout(block, events))
-            elif kind == "outcomes_header":
-                outcome_parts.append(_render_outcomes_header())
-            elif kind == "outcome":
-                outcome_parts.append(_render_outcome_callout(block))
+            rendered = render_callout(block)
+            if rendered is None:
+                continue
+            if block["kind"] in ("task", "task_flag"):
+                flagged_parts.append(rendered)
+            else:
+                outcome_parts.append(rendered)
         flagged_html = "\n".join(flagged_parts)
         outcomes_html = "\n".join(outcome_parts)
         minutes_html = ""  # unused in the print template
@@ -175,19 +187,12 @@ def render_session_report(
         if timeline_blocks:
             rendered_blocks: list[str] = []
             for block in timeline_blocks:
-                kind = block["kind"]
-                if kind == "minute":
-                    rendered_blocks.append(_render_minute(block, source_idx_to_sidebar))
-                elif kind == "task":
-                    rendered_blocks.append(
-                        _render_task_callout(block, source_idx_to_sidebar)
-                    )
-                elif kind == "task_flag":
-                    rendered_blocks.append(_render_task_flag_callout(block, events))
-                elif kind == "outcomes_header":
-                    rendered_blocks.append(_render_outcomes_header())
-                elif kind == "outcome":
-                    rendered_blocks.append(_render_outcome_callout(block))
+                if block["kind"] == "minute":
+                    rendered_blocks.append(_render_minute(block))
+                else:
+                    rendered = render_callout(block)
+                    if rendered is not None:
+                        rendered_blocks.append(rendered)
             minutes_html = "\n".join(rendered_blocks)
         else:
             minutes_html = '<p class="meta">No transcript events.</p>'

@@ -205,8 +205,6 @@ final class ScarecrowPCMBufferHandoff: @unchecked Sendable {
         }
     }
 
-    var droppedBufferCount: Int { lock.withLockUnchecked { slots.filter { $0.state != .free }.count } }
-
     var frameCapacity: Int { maximumFrames }
     var channelCapacity: Int { maximumChannels }
 }
@@ -501,6 +499,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     private var transcriber: SpeechTranscriber?
     private var analysisTask: Task<Void, Never>?
     private var resultTask: Task<Void, Never>?
+    private var installProgressTask: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
     /// Set only after an analyzer has been prepared to receive the stream.
     /// The stream itself is wired before the worker timer starts.
@@ -721,6 +720,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
     }
 
     private func finishClose(_ speechAcknowledgement: ScarecrowSpeechCloseOutcome.SpeechAcknowledgement) {
+        stopInstallProgress()
         lifecycle.finish()
         switch speechAcknowledgement {
         case .finalized:
@@ -849,6 +849,7 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
                 do {
                     if let request = try await AssetInventory.assetInstallationRequest(supporting: modules) {
                         self.reportInstallProgress(request.progress)
+                        defer { self.stopInstallProgress() }
                         try await request.downloadAndInstall()
                     }
                 } catch { self.publishModelState(.unavailable(message: error.localizedDescription)); return }
@@ -887,12 +888,20 @@ public final class ScarecrowSpeechEngine: NSObject, ScarecrowiOSAudioRecording {
 
     private func reportInstallProgress(_ progress: Progress) {
         onModelState?(.downloading(fraction: progress.fractionCompleted))
-        Task { [weak self] in
+        installProgressTask?.cancel()
+        installProgressTask = Task { [weak self] in
             while !progress.isFinished && !Task.isCancelled {
-                self?.publishModelState(.downloading(fraction: progress.fractionCompleted))
+                guard let self else { return }
+                self.publishModelState(.downloading(fraction: progress.fractionCompleted))
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
+    }
+
+    /// Ends progress polling once the install returns, fails, or capture closes.
+    private func stopInstallProgress() {
+        installProgressTask?.cancel()
+        installProgressTask = nil
     }
 
     private func accept(_ result: SpeechTranscriber.Result) {

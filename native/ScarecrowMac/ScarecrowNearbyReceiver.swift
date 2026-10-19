@@ -105,215 +105,6 @@ enum ScarecrowNearbyReceiverRuntime {
     }
 }
 
-/// Finite, user-started Bonjour pairing window. Pairing uses ephemeral ECDH;
-/// the displayed SAS authenticates the exchange but is never used as a key.
-public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
-    public typealias Approval = @MainActor @Sendable (String) async -> Bool
-    public typealias Paired = @MainActor @Sendable (ScarecrowNearbyPairRecord) -> Void
-
-    private let keychain: ScarecrowNearbyKeychain
-    private let queue = DispatchQueue(label: "com.zerodelta.scarecrow.nearby.pairing-server")
-    private let lock = NSLock()
-    private var listener: NWListener?
-    private var expiry: DispatchWorkItem?
-    private var deadline: Date?
-    private var pairingInProgress = false
-    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
-
-    public init(keychain: ScarecrowNearbyKeychain) { self.keychain = keychain }
-
-    public func start(
-        duration: TimeInterval = ScarecrowNearbyConstants.pairingWindow,
-        onStatus: @MainActor @Sendable @escaping (String) -> Void,
-        approval: @escaping Approval,
-        onPaired: @escaping Paired
-    ) throws {
-        stop()
-        let listener = try NWListener(using: ScarecrowNearbyParameters.pairing())
-        listener.service = .init(name: nil, type: ScarecrowNearbyConstants.pairingServiceType)
-        listener.newConnectionHandler = { [weak self] connection in
-            guard let self else { return }
-            Task { await self.handle(connection, approval: approval, onStatus: onStatus, onPaired: onPaired) }
-        }
-        listener.stateUpdateHandler = { state in
-            Task { @MainActor in
-                switch state {
-                case .ready: onStatus("Pairing window open for two minutes")
-                case .failed: onStatus("Nearby pairing unavailable")
-                default: break
-                }
-            }
-        }
-        let expiry = DispatchWorkItem { [weak self] in
-            self?.stop()
-            Task { @MainActor in onStatus("Pairing window expired") }
-        }
-        lock.withLock {
-            self.listener = listener
-            self.expiry = expiry
-            self.deadline = Date().addingTimeInterval(max(1, duration))
-        }
-        listener.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + max(1, duration), execute: expiry)
-    }
-
-    public func stop() {
-        let state = lock.withLock { () -> (NWListener?, DispatchWorkItem?, [NWConnection]) in
-            defer {
-                listener = nil; expiry = nil; deadline = nil
-                pairingInProgress = false; activeConnections.removeAll()
-            }
-            return (listener, expiry, Array(activeConnections.values))
-        }
-        state.1?.cancel(); state.0?.cancel(); state.2.forEach { $0.cancel() }
-    }
-
-    private func handle(
-        _ connection: NWConnection,
-        approval: @escaping Approval,
-        onStatus: @MainActor @Sendable @escaping (String) -> Void,
-        onPaired: @escaping Paired
-    ) async {
-        let identifier = ObjectIdentifier(connection)
-        let admitted = lock.withLock { () -> Bool in
-            guard pairingInProgress == false, let deadline, deadline > Date() else { return false }
-            pairingInProgress = true
-            activeConnections[identifier] = connection
-            return true
-        }
-        guard admitted else { connection.cancel(); return }
-        defer {
-            connection.cancel()
-            lock.withLock {
-                activeConnections.removeValue(forKey: identifier)
-                pairingInProgress = false
-            }
-        }
-        do {
-            try await ready(connection)
-            try requireOpenWindow()
-            let commitmentFrame = try await receive(on: connection)
-            try requireOpenWindow()
-            guard commitmentFrame.kind == .pairingCommit, commitmentFrame.sequence == 0 else {
-                throw ScarecrowNearbyError.pairingProtocolMismatch
-            }
-            let commitment = try JSONDecoder().decode(
-                ScarecrowNearbyPairingCommitment.self,
-                from: commitmentFrame.payload)
-            try commitment.validate()
-            let identity = try keychain.loadOrCreateIdentity()
-            let localDisplayName = ScarecrowNearbyPairingOffer.normalizedDisplayName(
-                Host.current().localizedName)
-                ?? ScarecrowNearbyPairingOffer.normalizedDisplayName(ProcessInfo.processInfo.hostName)
-            let session = try ScarecrowNearbyPairingSession(
-                role: .mac,
-                identity: identity,
-                displayName: localDisplayName)
-            try await send(.init(kind: .pairingOffer, sequence: 0, payload: try encode(session.offer)), on: connection)
-            let phoneFrame = try await receive(on: connection)
-            try requireOpenWindow()
-            guard phoneFrame.kind == .pairingOffer, phoneFrame.sequence == 1 else {
-                throw ScarecrowNearbyError.pairingProtocolMismatch
-            }
-            try commitment.verify(reveal: phoneFrame.payload)
-            let phone = try JSONDecoder().decode(ScarecrowNearbyPairingOffer.self, from: phoneFrame.payload)
-            try phone.validateVersion()
-            guard phone.role == .phone else { throw ScarecrowNearbyError.wrongRole }
-            let transcript = try session.transcript(with: phone)
-            await onStatus("Confirm this code on iPhone")
-            guard await approval(transcript.shortCode) else {
-                try? await send(.init(kind: .pairingDenied, sequence: 2, payload: Data()), on: connection)
-                throw ScarecrowNearbyError.pairingDenied
-            }
-            try requireOpenWindow()
-            let phoneConfirmationFrame = try await receive(on: connection)
-            try requireOpenWindow()
-            guard phoneConfirmationFrame.kind == .pairingConfirm,
-                  phoneConfirmationFrame.sequence == 2 else { throw ScarecrowNearbyError.pairingDenied }
-            try session.validateConfirmation(
-                JSONDecoder().decode(ScarecrowNearbyPairingConfirmation.self, from: phoneConfirmationFrame.payload),
-                from: phone)
-            let macConfirmation = try session.confirmation(for: phone, role: .mac)
-            try await send(.init(kind: .pairingConfirm, sequence: 2, payload: try encode(macConfirmation)), on: connection)
-
-            let material = try ScarecrowNearbyPairingMaterial.make(transcriptDigest: transcript.digest)
-            let sealed = try session.sealMaterial(material, for: phone)
-            try requireOpenWindow()
-            try await send(.init(kind: .pairingRecord, sequence: 3, payload: sealed), on: connection)
-            let pair = try material.pairRecord(for: phone)
-            try keychain.savePair(pair)
-            stop()
-            await onPaired(pair)
-            await onStatus("Paired with this iPhone")
-        } catch {
-            await onStatus(error.localizedDescription)
-        }
-    }
-
-    private func requireOpenWindow() throws {
-        guard lock.withLock({ deadline.map { $0 > Date() } ?? false }) else {
-            throw ScarecrowNearbyError.pairingExpired
-        }
-    }
-
-    private func ready(_ connection: NWConnection) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            final class State: @unchecked Sendable { let lock = NSLock(); var done = false }
-            let state = State()
-            connection.stateUpdateHandler = { value in
-                switch value {
-                case .ready:
-                    if state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) { continuation.resume() }
-                case .failed, .cancelled:
-                    if state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) {
-                        continuation.resume(throwing: ScarecrowNearbyError.pairingDenied)
-                    }
-                default: break
-                }
-            }
-            connection.start(queue: queue)
-        }
-    }
-
-    private func send(_ frame: ScarecrowNearbyFrame, on connection: NWConnection) async throws {
-        let data = try ScarecrowNearbyFrameCodec.encode(frame)
-        try await withCheckedThrowingContinuation { continuation in
-            connection.send(content: data, completion: .contentProcessed { error in
-                error == nil ? continuation.resume() : continuation.resume(throwing: ScarecrowNearbyError.pairingDenied)
-            })
-        }
-    }
-
-    private func receive(on connection: NWConnection) async throws -> ScarecrowNearbyFrame {
-        let prefix = try await receiveExact(4, on: connection)
-        let length = prefix.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        guard length <= UInt32(ScarecrowNearbyConstants.maximumFrameBytes) else {
-            throw ScarecrowNearbyError.frameTooLarge(Int(length))
-        }
-        return try ScarecrowNearbyFrameCodec.decode(prefix + (try await receiveExact(Int(length), on: connection)))
-    }
-
-    private func receiveExact(_ count: Int, on connection: NWConnection) async throws -> Data {
-        var result = Data()
-        while result.count < count {
-            let chunk: Data = try await withCheckedThrowingContinuation { continuation in
-                connection.receive(minimumIncompleteLength: 1, maximumLength: count - result.count) { data, _, complete, error in
-                    if let data, !data.isEmpty { continuation.resume(returning: data) }
-                    else if complete || error != nil { continuation.resume(throwing: ScarecrowNearbyError.pairingDenied) }
-                    else { continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("empty pairing receive")) }
-                }
-            }
-            result.append(chunk)
-        }
-        return result
-    }
-
-    private func encode<T: Encodable>(_ value: T) throws -> Data {
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return try encoder.encode(value)
-    }
-}
-
 public final class ScarecrowNearbyReceiver: @unchecked Sendable {
     public typealias Status = @Sendable (ScarecrowNearbyReceiverEvent) -> Void
     public typealias Committed = @Sendable () -> Void
@@ -321,6 +112,7 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
     private let pair: ScarecrowNearbyPairRecord
     private let identity: ScarecrowInstallIdentity
     private let committer: ScarecrowMacCanonicalCommitter
+    private let quota: ScarecrowMacImportQuota
     private let queue = DispatchQueue(label: "com.zerodelta.scarecrow.nearby.receiver")
     private let onStatus: Status
     private let onCommitted: Committed
@@ -334,12 +126,14 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
         pair: ScarecrowNearbyPairRecord,
         identity: ScarecrowInstallIdentity,
         committer: ScarecrowMacCanonicalCommitter,
+        quota: ScarecrowMacImportQuota,
         onStatus: @escaping Status,
         onCommitted: @escaping Committed = {}
     ) {
         self.pair = pair
         self.identity = identity
         self.committer = committer
+        self.quota = quota
         self.onStatus = onStatus
         self.onCommitted = onCommitted
     }
@@ -473,6 +267,10 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
             guard made.manifestDigest == header.manifestDigest else {
                 throw ScarecrowNearbyError.integrityMismatch
             }
+            // Disk admission before any byte is staged. A refusal closes the
+            // connection, which the phone treats as retryable, never terminal.
+            let reservation = try quota.reserve(audioBytes: header.audioBytes, eventsBytes: header.eventsBytes)
+            defer { quota.release(reservation) }
             let stage = try await committer.createNearbyStagingDirectory()
             transferStage = stage
             let audioURL = stage.appendingPathComponent("audio.wav")

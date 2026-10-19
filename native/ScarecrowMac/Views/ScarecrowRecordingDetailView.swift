@@ -352,9 +352,9 @@ struct ScarecrowRecordingDetailView: View {
                             Text(Self.elapsed(entry.elapsed)).scarecrowFont(.caption.monospaced())
                             if let speaker = entry.speaker {
                                 Text(speaker).scarecrowFont(.caption.weight(.medium))
-                                    .foregroundStyle(Self.speakerColor(speaker))
+                                    .foregroundStyle(Color.scarecrowSpeakerColor(forName: speaker))
                                     .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(Self.speakerColor(speaker).opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                                    .background(Color.scarecrowSpeakerColor(forName: speaker).opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
                             }
                             Text(Self.sourceLabel(entry.source)).scarecrowFont(.caption.monospaced())
                                 .foregroundStyle(Self.sourceColor(entry.source))
@@ -443,9 +443,6 @@ struct ScarecrowRecordingDetailView: View {
     static func recoveryLabel(for row: ScarecrowMacRecordingRow) -> String {
         if case .legacyReprocess = row.recoveryDisposition { return "Reprocess…" }
         return recoveryLabel(row.processingState)
-    }
-    private static func speakerColor(_ speaker: String) -> Color {
-        Color.scarecrowSpeakerColor(forName: speaker)
     }
     private static func sourceLabel(_ source: String) -> String {
         switch ScarecrowTranscriptLane(source: source) {

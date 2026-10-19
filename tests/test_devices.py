@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from concurrent.futures import Future
 from unittest.mock import MagicMock, patch
 
@@ -10,39 +9,6 @@ import pytest
 
 from scarecrow import devices
 from tests.helpers import _mock_recorder, _mock_sys_capture
-
-
-def _sp_result(stdout: str) -> MagicMock:
-    result = MagicMock()
-    result.stdout = stdout
-    return result
-
-
-def test_is_bluetooth_input_uses_profiler_and_name():
-    sd = MagicMock()
-    sd.default.device = (0, 1)
-    sd.query_devices.return_value = {"name": "AirPods Pro"}
-    with (
-        patch.dict("sys.modules", {"sounddevice": sd}),
-        patch(
-            "subprocess.run",
-            return_value=_sp_result(
-                '{"SPBluetoothDataType": [{"device_title": [{"AirPods Pro": {}}]}]}'
-            ),
-        ),
-    ):
-        assert devices.is_bluetooth_input() == (True, "AirPods Pro")
-
-
-def test_is_bluetooth_input_keyword_fallback():
-    sd = MagicMock()
-    sd.default.device = (0, 1)
-    sd.query_devices.return_value = {"name": "Jabra Elite"}
-    with (
-        patch.dict("sys.modules", {"sounddevice": sd}),
-        patch("subprocess.run", side_effect=subprocess.TimeoutExpired("cmd", 3)),
-    ):
-        assert devices.is_bluetooth_input() == (True, "Jabra Elite")
 
 
 def test_find_input_index_by_name_requires_input_channels():

@@ -189,8 +189,11 @@ def test_missing_or_oversized_stdin_token_fails_closed(monkeypatch, payload) -> 
 def test_real_worker_receives_token_without_exposing_it(short_dir: Path) -> None:
     received = short_dir / "received"
     script = (
-        "import sys, time, pathlib\n"
-        f"pathlib.Path({str(received)!r}).write_bytes(sys.stdin.buffer.readline())\n"
+        "import os, sys, time, pathlib\n"
+        # Write then rename, so the poll below never reads a half-written file.
+        f"tmp = pathlib.Path({str(received)!r} + '.tmp')\n"
+        "tmp.write_bytes(sys.stdin.buffer.readline())\n"
+        f"os.replace(tmp, {str(received)!r})\n"
         "time.sleep(30)\n"
     )
     bridge = supervisor.BridgeSupervisor(
