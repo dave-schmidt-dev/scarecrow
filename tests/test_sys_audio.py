@@ -235,45 +235,6 @@ def test_sys_capture_ingestion_ignored_after_recording_gate_closes(
     capture.stop()
 
 
-def test_compress_sys_audio_streaming(tmp_path: Path) -> None:
-    import soundfile as sf
-
-    from scarecrow.session import Session
-
-    session = Session(base_dir=tmp_path)
-    audio = np.zeros((48000, 1), dtype=np.float32)
-    sf.write(session.audio_sys_path, audio, 48000)
-
-    result = session.compress_sys_audio()
-
-    assert result is not None
-    assert result.suffix == ".flac"
-    assert result.exists()
-    assert not session.audio_sys_path.exists()
-    session.finalize()
-
-
-def test_compress_sys_audio_no_file(tmp_path: Path) -> None:
-    from scarecrow.session import Session
-
-    session = Session(base_dir=tmp_path)
-    assert session.compress_sys_audio() is None
-    session.finalize()
-
-
-def test_compress_sys_audio_independent_of_mic(tmp_path: Path) -> None:
-    import soundfile as sf
-
-    from scarecrow.session import Session
-
-    session = Session(base_dir=tmp_path)
-    sf.write(session.audio_sys_path, np.zeros((48000, 1), dtype=np.float32), 48000)
-
-    assert session.compress_audio() is None
-    assert session.compress_sys_audio() is not None
-    session.finalize()
-
-
 def test_drain_buffer_returns_float32_16khz(output_path: Path, mock_sf) -> None:
     capture = _make_capture(output_path)
     chunk = np.zeros(48000, dtype=np.int16)
@@ -504,7 +465,7 @@ def test_sys_durable_close_marker_contract(output_path: Path, mock_sf) -> None:
     assert capture.terminal_outcome.writer_terminated is False
 
 
-def test_sys_finalize_rename_after_durable_close_yields_flac(
+def test_sys_finalize_rename_after_durable_close_keeps_complete_wav(
     tmp_path: Path,
 ) -> None:
     from scarecrow.session import Session
@@ -523,7 +484,8 @@ def test_sys_finalize_rename_after_durable_close_yields_flac(
     session.finalize_rename()
     assert session.session_dir != original_dir
     assert not original_dir.exists()
-    assert session.compress_sys_audio_segment(1) is not None
+    assert (session.session_dir / wav_path.name).exists()
+    assert not (session.session_dir / (wav_path.name + ".incomplete")).exists()
     session.finalize()
 
 

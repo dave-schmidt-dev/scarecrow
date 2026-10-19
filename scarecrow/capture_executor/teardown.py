@@ -268,8 +268,14 @@ class TeardownMixin:
         book = getattr(self, "_address_book", None)
         target = session.pending_rename_target()
         rid = book.resolve(session.session_dir.name).recording_id if book else None
-        if book is not None and rid is None and target is not None:
-            # Journal the move even when the session was never registered.
+        if (
+            book is not None
+            and rid is None
+            and target is not None
+            and session.session_dir.parent.resolve() == book.root.resolve()
+        ):
+            # Journal the move even when the session was never registered,
+            # but only in the book's own root; elsewhere rename inline.
             address = session.session_dir.name
             try:
                 book.register(address, address)

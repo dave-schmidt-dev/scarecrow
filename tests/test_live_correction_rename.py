@@ -326,3 +326,18 @@ def test_unregistered_session_rename_is_journaled(tmp_path):
     reopened = AddressBook(tmp_path)  # durable journal, not memory
     assert reopened.resolve(old).status == "redirect"
     assert reopened.resolve(old).address == new
+
+
+def test_session_outside_the_book_root_renames_inline(tmp_path):
+    from types import SimpleNamespace
+
+    from scarecrow.capture_executor.teardown import TeardownMixin
+
+    session = _stopped_session_with_name(tmp_path / "recordings")
+    old = session.session_dir.name
+    other = tmp_path / "other-root"
+    other.mkdir()
+    book = AddressBook(other)
+    TeardownMixin._finalize_session_rename(SimpleNamespace(_address_book=book), session)
+    assert session.session_dir.name == f"{old[:19]}_team-sync"
+    assert book.resolve(old).recording_id is None
