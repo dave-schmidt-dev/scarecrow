@@ -26,6 +26,11 @@ from .backends import (
 )
 from .context_plan import SYNTHESIS_SEPARATOR, group_outputs, plan_prompts
 from .footer import log
+from .output_check import (
+    OUTPUT_FAILURE_CODES,
+    check_phase_output,
+    check_summary_sections,
+)
 from .postprocess import render_version_exports
 from .prompts import _SYNTHESIS_PROMPT, _append_meeting_policy, _build_prompt
 from .requests import (
@@ -402,6 +407,7 @@ def generate_summary_version(
                         prompt["user"],
                         value["context_budget"],
                     )
+                check_phase_output(journal.read())
                 output = _strip_reasoning(output)
                 if not output or output == _REASONING_ONLY_PLACEHOLDER.strip():
                     raise ValueError("empty_generation")
@@ -433,6 +439,7 @@ def generate_summary_version(
                             SYNTHESIS_SEPARATOR.join(group),
                             value["context_budget"],
                         )
+                    check_phase_output(journal.read())
                     text = _strip_reasoning(text)
                     if not text or text == _REASONING_ONLY_PLACEHOLDER.strip():
                         raise ValueError("empty_generation")
@@ -440,6 +447,10 @@ def generate_summary_version(
                 outputs = merged
                 level += 1
                 summary = outputs[0]
+        if value.get("template") is None and value.get("origin") != "targeted":
+            # Custom templates define their own sections; targeted edits keep
+            # whatever structure the parent had.
+            check_summary_sections(summary)
         records = journal.read()
         requests_digest = validate_call_evidence(
             records, job=value["job"], context_budget=value["context_budget"]
@@ -462,23 +473,26 @@ def generate_summary_version(
             }
         )
     except Exception as exc:
+        reason = exc.args[0] if isinstance(exc, ValueError) and exc.args else None
+        code = reason if reason in OUTPUT_FAILURE_CODES else "generation_failed"
         try:
             journal.append(
                 {
                     "kind": "failed",
-                    "code": "generation_failed",
+                    "code": code,
                     "exception_digest": digest(str(exc).encode()),
                 }
             )
         except Exception:
             log.warning("Generation terminal journal unavailable: journal_failed")
         log.warning(
-            "Immutable generation failed: generation_failed digest=%s",
+            "Immutable generation failed: %s digest=%s",
+            code,
             digest(str(exc).encode()),
         )
         # Publication might have succeeded before fsync/journal failure. Report
         # unknown until a subsequent read reconciles it; never claim selection.
-        return GenerationOutcome(version, "unknown", "generation_failed")
+        return GenerationOutcome(version, "unknown", code)
     finally:
         if backend is not None:
             try:

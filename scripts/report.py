@@ -233,7 +233,9 @@ def extract_action_item_details(summary_md: Path | None) -> list[dict[str, str]]
         return []
 
     items: list[dict[str, str]] = []
-    for m in re.finditer(r"^## Action Items\n(.*?)(?=^##|\Z)", text, re.M | re.DOTALL):
+    for m in re.finditer(
+        r"^## Action Items:?[ \t]*\n(.*?)(?=^##|\Z)", text, re.M | re.I | re.DOTALL
+    ):
         for line in m.group(1).splitlines():
             stripped = line.strip()
             if not stripped.startswith("- ["):
@@ -259,7 +261,9 @@ def extract_first_summary_para(summary_md: Path | None) -> str:
     except OSError:
         return ""
 
-    m = re.search(r"^## Summary\n(.*?)(?=^##|\Z)", text, re.M | re.DOTALL)
+    m = re.search(
+        r"^## Summary:?[ \t]*\n(.*?)(?=^##|\Z)", text, re.M | re.I | re.DOTALL
+    )
     if not m:
         return ""
     for para in m.group(1).split("\n\n"):
