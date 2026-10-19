@@ -1189,7 +1189,6 @@ scarecrow/
   diarizer.py           # post-session speaker diarization via pyannote-audio; label_events()
   html_report.py        # renders summary.html from summary.md + transcript events (no LLM calls)
   native_bridge.py      # versioned bidirectional Unix-socket bridge for the headless runtime (Mac shell control plane)
-  native_import.py      # crash-safe import of immutable phone recording packages into canonical sessions
   native_runtime/       # native lifecycle admission and headless capture/session/pipeline owner
   pdf_report.py         # digest summary.pdf via WeasyPrint (graceful skip on render failure)
   pipeline.py           # post-session cleanup sequence (stop, finalize, compress, diarize, summarize)
@@ -1197,7 +1196,6 @@ scarecrow/
   runtime.py            # local process environment and HF offline setup
   segments.py           # segment-boundary enumeration and metadata consolidation (shared leaf)
   session.py            # timestamped session directories and transcript JSONL files
-  shutdown.py           # retained shared elapsed-time formatting
   speaker_bootstrap.py  # speaker library management (import/label/prune/rebuild from diarization)
   speaker_library.py    # voice fingerprint storage and threshold calibration (per-person embeddings)
   speaker_recall.py     # speaker recall helpers (prior-session hint lookup)
@@ -1207,6 +1205,7 @@ scarecrow/
   sys_audio.py          # aggregate-fed mono system audio archival + VAD drain buffer
   task_review.py        # interactive post-call task review with LLM-assisted refinement
   transcriber.py        # VAD batching and speech-stack daemon client for transcription
+  trash_tombstones.py   # retained phone-import proofs for recoverable Trash admission and release
 assets/
   scarecrow-icon.svg # generated compatibility copy of the brand mark
 scripts/
@@ -1391,23 +1390,15 @@ suggestions only; names and a removal revision tombstone stay), and historical-n
 import as preview then confirm. Playback needs the 32.0 real-wire receipt and
 Confirm needs complete verified PCM; unmet gates stay visible. With Voices
 disabled every mutation is refused and the library file is left byte-identical.
-#### Live speaker and echo suggestions (Task 6.1, shadow only, headless)
+#### Live speaker embedding jobs (headless)
 
 `live_diarization_{ipc,worker,supervisor}.py` adapt `live_speaker_embed` jobs
 inside the shared 3.2 inference child (one inference owner; the scheduler only
 owns the bounded backlog, an offer-counted deadline, cancel, crash-recovery
 count and visible device/failure status). Capture callbacks only enqueue; load,
-wait and environment/network changes are rejected from them. `live_speaker_reconciliation.py`,
-`transcript_echo_review.py` and `live_speaker_shadow.py`
-turn results into read-only `suggestion` / `echo_suggestion` machine fields that
-are never applied: no automatic naming, hiding or enrollment, protected human
-fields win, echo candidates stay visible and restore pins visibility. Runtime
-failure becomes an `unavailable` suggestion. `live_speaker_activation.py` rejects
-activation without candidate, configuration, held-out, live and authority
-receipts; `LiveSpeakerShadow.rollback()` stops owned live jobs and proves the
-candidate/evidence/visibility digests unchanged. The shadow observer is not
-wired by default and real source spans stay unavailable until a trusted provider
-exists. The Mac views show "Suggestion — not applied" read-only.
+wait and environment/network changes are rejected from them. The read-only
+shadow suggestion chain that once sat on top of these jobs was removed on
+2026-10-18; it was never wired into capture.
 
 ### Pinned native summary jobs
 
