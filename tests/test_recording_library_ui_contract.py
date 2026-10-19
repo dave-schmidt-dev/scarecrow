@@ -139,3 +139,7 @@ def test_row_trash_control_reuses_the_one_confirmation_and_names_the_filter_coun
     assert "Text(library.matchingCountLabel)" in library
     assert '"\\(filter.rawValue): \\(count)"' in controls
     assert "testTrashDrainStopsTheRowPlayingWithoutWaitingOnItsOwnLease" in native_tests
+    render = (
+        ROOT / "native/ScarecrowMacTests/ScarecrowRecordingRenderTests.swift"
+    ).read_text()
+    assert "library-interrupted-\\(width).png" in render

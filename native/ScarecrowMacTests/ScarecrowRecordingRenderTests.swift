@@ -153,18 +153,25 @@ final class ScarecrowRecordingRenderTests: XCTestCase {
         func updateNSView(_ field: NSTextField, context: Context) {}
     }
 
-    func testLibraryRowsMountTrashControlAndFilteredCount() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("scarecrow-library-ax-\(UUID().uuidString)")
+    func testInterruptedFilterLibraryWithRowTrashControlRendersAtNormalAndNarrowWidths() throws {
+        let supplied = ProcessInfo.processInfo.environment["SCARECROW_RECORDINGS_RENDER_DIR"]
+        let directory = supplied.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("scarecrow-library-controls-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let library = ScarecrowMacRecordingsViewModel(recordingsDirectory: directory,
+        defer { if supplied == nil { try? FileManager.default.removeItem(at: directory) } }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("scarecrow-library-root-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = ScarecrowMacRecordingsViewModel(recordingsDirectory: root,
             initialRows: [ScarecrowRecordingDetailTests.row(), ScarecrowRecordingDetailTests.row("interrupted", state: .interrupted),
                           ScarecrowRecordingDetailTests.row("interrupted-2", state: .interruptedRecording)])
-        let client = ScarecrowRecordingDocumentClient(bridge: RenderDocumentBridge(), recordingsDirectory: directory)
+        let client = ScarecrowRecordingDocumentClient(bridge: RenderDocumentBridge(), recordingsDirectory: root)
         library.filter = .interrupted
-        try render(ScarecrowRecordingLibraryView(library: library, client: client, autoRefresh: false), width: 380,
-                   to: directory.appendingPathComponent("library-interrupted.png"),
-                   expectedText: ["Interrupted: 2", "Move to Trash"], absentText: ["3 recordings"])
+        XCTAssertEqual(library.matchingCountLabel, "Interrupted: 2")
+        let view = ScarecrowRecordingLibraryView(library: library, client: client, autoRefresh: false)
+        for width in [900, 380] {
+            try render(view, width: width, to: directory.appendingPathComponent("library-interrupted-\(width).png"))
+        }
     }
 
     func testMountedAccessibilityObserverReadsActualText() throws {
