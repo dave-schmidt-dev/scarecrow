@@ -90,6 +90,19 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
         colorIndexes: [String: Int] = [:],
         excluded: Set<String> = []
     ) -> [ScarecrowSpeakerTurn] {
+        timeline(from: entries, speakers: speakers, journalAssignments: journalAssignments,
+                 splits: splits, colorIndexes: colorIndexes, excluded: excluded).turns
+    }
+
+    /// `turns(from:)` and `ScarecrowSpeakerBlock.breaksBefore(in:)` from one ordering pass.
+    public static func timeline(
+        from entries: [ScarecrowLiveEntry],
+        speakers: [String: String] = [:],
+        journalAssignments: [String: (speakerID: String, name: String)] = [:],
+        splits: [String: [Int]] = [:],
+        colorIndexes: [String: Int] = [:],
+        excluded: Set<String> = []
+    ) -> (turns: [ScarecrowSpeakerTurn], breaks: Set<String>) {
         var turns: [ScarecrowSpeakerTurn] = []
         turns.reserveCapacity(entries.count)
 
@@ -111,7 +124,8 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
             return (nil, defaultName(forSource: sourceKey), false)
         }
 
-        for row in orderedRows(from: entries, splits: splits, excluded: excluded) {
+        let rows = orderedRows(from: entries, splits: splits, excluded: excluded)
+        for row in rows {
             let entry = row.entry
             if let entryType = entry.entryType, entryType != "transcript" { continue }
             let resolved = resolveSpeaker(
@@ -125,7 +139,22 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
                 colorIndex: resolved.id.flatMap { colorIndexes[$0] }))
         }
 
-        return turns
+        return (turns, breaks(in: rows))
+    }
+
+    /// Rows that follow a divider or annotation, which ends a run even with no rendered turn.
+    fileprivate static func breaks(in rows: [OrderedRow]) -> Set<String> {
+        var result = Set<String>()
+        var interrupted = false
+        for row in rows {
+            if let type = row.entry.entryType, type != "transcript" {
+                interrupted = true
+            } else {
+                if interrupted { result.insert(row.id) }
+                interrupted = false
+            }
+        }
+        return result
     }
 
     fileprivate struct OrderedRow {
@@ -197,7 +226,7 @@ public struct ScarecrowSpeakerTurn: Identifiable, Equatable, Sendable {
 
 /// Display-only run. Identity and edit addresses remain anchored to original turns.
 public struct ScarecrowSpeakerBlock: Identifiable, Equatable, Sendable {
-    public let turns: [ScarecrowSpeakerTurn]
+    public private(set) var turns: [ScarecrowSpeakerTurn]
     public var id: String { turns[0].id }
     public var first: ScarecrowSpeakerTurn { turns[0] }
     public var text: String {
@@ -205,7 +234,6 @@ public struct ScarecrowSpeakerBlock: Identifiable, Equatable, Sendable {
             .filter { !$0.isEmpty }.joined(separator: " ")
     }
     public init(_ turn: ScarecrowSpeakerTurn) { turns = [turn] }
-    private init(turns: [ScarecrowSpeakerTurn]) { self.turns = turns }
 
     /// Split pieces merge like whole lines: Rejoin stays reachable because the block's
     /// editor lists every original turn, including each split piece.
@@ -213,34 +241,29 @@ public struct ScarecrowSpeakerBlock: Identifiable, Equatable, Sendable {
         guard let last = turns.last else { return false }
         return turn.continues(last)
     }
-    public func appending(_ turn: ScarecrowSpeakerTurn) -> Self { Self(turns: turns + [turn]) }
+    /// Extends the run in place; callers keep the open block outside any array so this stays O(1).
+    public mutating func append(_ turn: ScarecrowSpeakerTurn) { turns.append(turn) }
 
     /// An intervening divider or annotation ends a run even if it has no rendered turn.
     public static func breaksBefore(
         in entries: [ScarecrowLiveEntry], excluded: Set<String> = [], splits: [String: [Int]] = [:]
     ) -> Set<String> {
-        var result = Set<String>()
-        var interrupted = false
-        for row in ScarecrowSpeakerTurn.orderedRows(from: entries, splits: splits, excluded: excluded) {
-            if let type = row.entry.entryType, type != "transcript" {
-                interrupted = true
-            } else {
-                if interrupted { result.insert(row.id) }
-                interrupted = false
-            }
-        }
-        return result
+        ScarecrowSpeakerTurn.breaks(
+            in: ScarecrowSpeakerTurn.orderedRows(from: entries, splits: splits, excluded: excluded))
     }
 
     public static func group(_ turns: [ScarecrowSpeakerTurn], breaksBefore: Set<String> = []) -> [Self] {
         var blocks: [Self] = []
+        var open: Self?
         for turn in turns {
-            if let last = blocks.last, !breaksBefore.contains(turn.id), last.canAppend(turn) {
-                blocks[blocks.count - 1] = last.appending(turn)
+            if !breaksBefore.contains(turn.id), open?.canAppend(turn) == true {
+                open?.append(turn)
             } else {
-                blocks.append(Self(turn))
+                if let block = open { blocks.append(block) }
+                open = Self(turn)
             }
         }
+        if let block = open { blocks.append(block) }
         return blocks
     }
 }

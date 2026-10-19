@@ -99,7 +99,7 @@ extension ScarecrowMacContentView {
                                 scrollTranscriptToLatest(proxy)
                             }
                         }
-                        .onChange(of: model.liveMirrors) { _, _ in
+                        .onChange(of: model.liveMirrorsRevision) { _, _ in
                             if model.isFollowingTranscript {
                                 scrollTranscriptToLatest(proxy)
                             }
@@ -258,12 +258,11 @@ extension ScarecrowMacContentView {
         }
     }
 
+    /// `breaks` names turns that start a new run (`ScarecrowSpeakerBlock.breaksBefore`).
     static func captureTimelineItems(
         turns: [ScarecrowSpeakerTurn],
         annotations: [ScarecrowMacSavedAnnotation],
-        entries: [ScarecrowLiveEntry] = [],
-        excluded: Set<String> = [],
-        splits: [String: [Int]] = [:]
+        breaks: Set<String> = []
     ) -> [CaptureTimelineItem] {
         let sortedAnnotations = annotations.enumerated().sorted { first, second in
             if first.element.elapsed != second.element.elapsed {
@@ -272,32 +271,19 @@ extension ScarecrowMacContentView {
             return first.offset < second.offset
         }.map(\.element)
 
-        var items: [CaptureTimelineItem] = []
-        items.reserveCapacity(turns.count + sortedAnnotations.count)
+        var runs = ScarecrowSpeakerBlock.Runs()
         var annIndex = 0
-
-        let breaks = ScarecrowSpeakerBlock.breaksBefore(
-            in: entries, excluded: excluded, splits: splits)
         for turn in turns {
             let turnElapsed = turn.elapsed ?? 0
+            // An annotation between two lines starts a new run.
             while annIndex < sortedAnnotations.count && sortedAnnotations[annIndex].elapsed < turnElapsed {
-                items.append(.annotation(sortedAnnotations[annIndex]))
+                runs.add(sortedAnnotations[annIndex])
                 annIndex += 1
             }
-            // An annotation between two lines starts a new run.
-            if case .block(let last) = items.last, !breaks.contains(turn.id), last.canAppend(turn) {
-                items[items.count - 1] = .block(last.appending(turn))
-            } else {
-                items.append(.block(ScarecrowSpeakerBlock(turn)))
-            }
+            runs.add(turn, breaking: breaks.contains(turn.id))
         }
-
-        while annIndex < sortedAnnotations.count {
-            items.append(.annotation(sortedAnnotations[annIndex]))
-            annIndex += 1
-        }
-
-        return items
+        for annotation in sortedAnnotations[annIndex...] { runs.add(annotation) }
+        return runs.finish()
     }
 
     /// Stacked elapsed recording time over wall-clock time, as the TUI shows it.
@@ -492,8 +478,7 @@ private struct ScarecrowHeldTranscriptPane<Content: View>: View {
         let input = Input(session: model.annotationSessionID, following: model.isFollowingTranscript,
             items: ScarecrowMacContentView.captureTimelineItems(
                 turns: model.captureSpeakerTurns ?? [], annotations: model.savedAnnotations,
-                entries: model.captureLiveMirror?.orderedEntries ?? [],
-                excluded: model.liveExcludedEntries, splits: model.liveSpeakerSplits))
+                breaks: model.captureSpeakerBreaks))
         let projection = held.updating(input.items, session: input.session, following: input.following)
         content(projection.items, projection.queuedCount)
             .onAppear { held = projection }

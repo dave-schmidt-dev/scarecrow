@@ -87,6 +87,79 @@ def validate_machine_fields(fields: object, recording_id: str | None = None) -> 
     return copy.deepcopy(fields)
 
 
+def _member_size(key: str, fields: dict) -> int:
+    """Bytes ``"key":{...}`` adds inside the checkpoint's JSON object."""
+    return _size(key) + 1 + _size(fields)
+
+
+class _StagedTurns:
+    """Copy-on-write staging of one ``turn -> fields`` map for an atomic update.
+
+    Untouched turns stay shared with the committed map. Within one update the
+    callers only add or extend turns before they drop any, so ``commit``
+    reproduces the key order a full copy would have had. With ``sizes`` it
+    also tracks ``_size`` of the staged map without re-serializing it.
+    """
+
+    def __init__(
+        self, base: dict[str, dict], sizes: dict[str, int] | None = None, total=0
+    ) -> None:
+        self.base, self.sizes = base, sizes
+        self.edits: dict[str, dict | None] = {}
+        self.members: dict[str, int | None] = {}
+        self.total, self.count = total, len(base)
+
+    def get(self, turn_id: str) -> dict | None:
+        return self.edits[turn_id] if turn_id in self.edits else self.base.get(turn_id)
+
+    def turns(self):
+        """Staged turns in order: committed ones, then new ones as added."""
+        for turn_id in self.base:
+            if self.get(turn_id) is not None:
+                yield turn_id
+        for turn_id in list(self.edits):
+            if turn_id not in self.base and self.edits[turn_id] is not None:
+                yield turn_id
+
+    def merge(self, turn_id: str, fields: dict) -> None:
+        """``setdefault(turn_id, {}).update(fields)`` on a private copy."""
+        self._set(turn_id, {**(self.get(turn_id) or {}), **fields})
+
+    def drop(self, turn_id: str, key: str) -> None:
+        """Remove one field; a turn left empty is removed."""
+        value = {k: v for k, v in self.get(turn_id).items() if k != key}
+        self._set(turn_id, value or None)
+
+    def _set(self, turn_id: str, value: dict | None) -> None:
+        if self.sizes is not None:
+            if turn_id in self.members:
+                old = self.members[turn_id]
+            else:
+                old = self.sizes.get(turn_id)
+            new = None if value is None else _member_size(turn_id, value)
+            self.total += (new or 0) - (old or 0)
+            self.count += (new is not None) - (old is not None)
+            self.members[turn_id] = new
+        self.edits[turn_id] = value
+
+    def size(self) -> int:
+        """``_size`` of the staged map."""
+        return 2 + self.total + max(self.count - 1, 0)
+
+    def commit(self) -> int:
+        """Apply the staged turns to the base map; returns the member total."""
+        for turn_id, value in self.edits.items():
+            if value is None:
+                self.base.pop(turn_id, None)
+                if self.sizes is not None:
+                    self.sizes.pop(turn_id, None)
+            else:
+                self.base[turn_id] = value
+                if self.sizes is not None:
+                    self.sizes[turn_id] = self.members[turn_id]
+        return self.total if self.sizes is not None else 0
+
+
 class MachineStream:
     """Latest-wins machine fields with byte-driven checkpoint compaction."""
 
@@ -105,9 +178,16 @@ class MachineStream:
         self.compacted_revision = 0
         self._delta_size = 0
         self._effective: dict[str, dict] = {}
+        self._checkpoint_sizes: dict[str, int] = {}
+        self._checkpoint_total = 0
 
     def update(self, turn_id: str, fields: dict) -> int:
-        """Append one delta; no-op updates keep the revision unchanged."""
+        """Append one delta; no-op updates keep the revision unchanged.
+
+        Staging copies only the turns this update touches and keeps the
+        checkpoint's serialized size incrementally, so an update costs the same
+        at any transcript length. A refused update leaves no trace.
+        """
         if not isinstance(turn_id, str) or not turn_id:
             raise DocumentValidationError("machine update requires a turn id")
         fields = validate_machine_fields(fields, self.recording_id)
@@ -123,59 +203,59 @@ class MachineStream:
         # Stage candidate state without mutating self
         candidate_deltas = [*self.deltas, delta]
         candidate_delta_size = self._delta_size + delta_sz
-        candidate_checkpoint = {k: dict(v) for k, v in self.checkpoint.items()}
+        checkpoint = _StagedTurns(
+            self.checkpoint, self._checkpoint_sizes, self._checkpoint_total
+        )
         candidate_compacted_revision = self.compacted_revision
-        candidate_effective = {k: dict(v) for k, v in self._effective.items()}
-        candidate_effective.setdefault(turn_id, {}).update(copy.deepcopy(fields))
+        effective = _StagedTurns(self._effective)
+        effective.merge(turn_id, copy.deepcopy(fields))
 
         # Compact deltas exceeding budget into candidate checkpoint
         while candidate_deltas and candidate_delta_size > self.delta_budget:
             oldest = candidate_deltas.pop(0)
-            candidate_checkpoint.setdefault(oldest["turn_id"], {}).update(
-                oldest["fields"]
-            )
+            checkpoint.merge(oldest["turn_id"], oldest["fields"])
             candidate_compacted_revision = oldest["revision"]
             candidate_delta_size -= _size(oldest)
 
         # Bound checkpoint growth: prune span_map from oldest checkpoint turns
         # if exceeding max_bytes
-        if _size(candidate_checkpoint) + candidate_delta_size > self.max_bytes:
-            for ck_turn_id in list(candidate_checkpoint.keys()):
-                if "span_map" in candidate_checkpoint[ck_turn_id]:
-                    del candidate_checkpoint[ck_turn_id]["span_map"]
-                    if not candidate_checkpoint[ck_turn_id]:
-                        del candidate_checkpoint[ck_turn_id]
+        if checkpoint.size() + candidate_delta_size > self.max_bytes:
+            for ck_turn_id in checkpoint.turns():
+                if "span_map" in checkpoint.get(ck_turn_id):
+                    checkpoint.drop(ck_turn_id, "span_map")
                     # A retained delta re-supplies span_map on replay, so the
                     # live effective value must survive to keep them equal.
-                    if (
-                        ck_turn_id in candidate_effective
-                        and "span_map" in candidate_effective[ck_turn_id]
-                        and not any(
-                            d["turn_id"] == ck_turn_id and "span_map" in d["fields"]
-                            for d in candidate_deltas
-                        )
+                    if "span_map" in (effective.get(ck_turn_id) or {}) and not any(
+                        d["turn_id"] == ck_turn_id and "span_map" in d["fields"]
+                        for d in candidate_deltas
                     ):
-                        del candidate_effective[ck_turn_id]["span_map"]
-                        if not candidate_effective[ck_turn_id]:
-                            del candidate_effective[ck_turn_id]
-                    if (
-                        _size(candidate_checkpoint) + candidate_delta_size
-                        <= self.max_bytes
-                    ):
+                        effective.drop(ck_turn_id, "span_map")
+                    if checkpoint.size() + candidate_delta_size <= self.max_bytes:
                         break
 
         # Check total byte budget atomically
-        if _size(candidate_checkpoint) + candidate_delta_size > self.max_bytes:
+        if checkpoint.size() + candidate_delta_size > self.max_bytes:
             raise DocumentCapacityError("machine projection exceeds byte budget")
 
         # Commit candidate state
         self.revision = next_revision
         self.deltas = candidate_deltas
         self._delta_size = candidate_delta_size
-        self.checkpoint = candidate_checkpoint
+        self._checkpoint_total = checkpoint.commit()
         self.compacted_revision = candidate_compacted_revision
-        self._effective = candidate_effective
+        effective.commit()
         return self.revision
+
+    def _reset_checkpoint_sizes(self) -> None:
+        """Recount the checkpoint's serialized member sizes after a rebuild."""
+        self._checkpoint_sizes = {
+            k: _member_size(k, v) for k, v in self.checkpoint.items()
+        }
+        self._checkpoint_total = sum(self._checkpoint_sizes.values())
+
+    def fields(self, turn_id: str) -> dict:
+        """Latest machine fields of one turn (shallow; values are not copied)."""
+        return dict(self._effective.get(turn_id, {}))
 
     def effective(self) -> dict[str, dict]:
         """Detached latest machine fields by turn id."""
@@ -185,6 +265,7 @@ class MachineStream:
         """Drop machine state for turns removed by explicit tail recovery."""
         merged = {k: v for k, v in self._effective.items() if k in turn_ids}
         self.checkpoint, self.deltas, self._delta_size = merged, [], 0
+        self._reset_checkpoint_sizes()
         self.revision += 1
         self.compacted_revision = self.revision
         self._effective = copy.deepcopy(merged)
@@ -243,6 +324,7 @@ class MachineStream:
             raise DocumentCorruptError(f"invalid machine projection: {exc}") from exc
         stream.compacted_revision = state["compacted_revision"]
         stream.revision = expected
+        stream._reset_checkpoint_sizes()
         if _size(stream.checkpoint) + stream._delta_size > stream.max_bytes:
             raise DocumentCapacityError("machine projection exceeds byte budget")
         return stream
