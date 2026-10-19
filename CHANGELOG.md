@@ -103,6 +103,14 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Daily and weekly reports read the selected summary version, so newer recordings no longer lose their summary and tasks. A tampered version is skipped with a warning.
+- A summary attempt that failed is retried on the next Process run under a derived version id, up to three times, instead of staying stuck as incomplete.
+- A post-stop summary cut off at the output limit, or missing its Summary section, is no longer published; it fails with `truncated_output` or `missing_sections`. Section headings now match case-insensitively in the HTML and weekly reports.
+- Reviewed tasks now take precedence over the live notes draft and the base task rules, the live-notes correction line stays inside the Summary section, and targeted edits use only the frozen permanent context.
+- Each generated summary version records its model, tokens, words and time in the footer again, and the HTML Data band shows them. Targeted edits keep the parent's footer.
+- A summary version's request journal binds the admission by digest instead of a full second copy; a synthetic 4-segment recording drops from 13.1 MB to 5.5 MB of summary storage.
+- Version exports honour `SCARECROW_PDF_REPORT_ENABLED=false`, and export failures log the exception type.
+- One unreadable or invalid custom report template is skipped with a warning instead of hiding every template, and fenced report JSON from the model is parsed.
 - iPhone Rename and Edit Details keep the sheet open with your exact text when a save fails, show why there, ignore repeat taps while saving, and close only after the save is confirmed.
 - iPhone Re-pair and Forget Mac ask for confirmation first. Cancel keeps the pairing; confirming removes it once.
 - The iPhone live transcript follows new text only while you are at the latest line. Scroll up to read and it stays put; Jump to latest returns to following.
