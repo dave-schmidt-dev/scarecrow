@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from scarecrow.native_runtime.summary_versions import prepare_pipeline_admission
-from scarecrow.pipeline import NativePipelineIncompleteError
+from scarecrow.pipeline import NativePipelineIncompleteError, SummaryIncompleteError
 from scarecrow.summarizer.admission_retry import MAX_RETRIES, retry_failed_admission
 from scarecrow.summarizer.attempt_lease import LEASE_SUFFIX
 from scarecrow.summarizer.generation import (
@@ -227,3 +227,45 @@ def test_pipeline_rerun_after_worker_crash_generates_retry(tmp_path, monkeypatch
     checkpoint = json.loads((session / ".native-pipeline.json").read_text())
     assert checkpoint["summary_version"]["version_id"] == admission_id + "-retry-1"
     assert len(owner.llm.calls) == 1
+
+
+@pytest.mark.parametrize("second_hop", ["failed", "crashed"])
+def test_pipeline_retry_chain_advances_past_a_failed_retry(
+    tmp_path, monkeypatch, second_hop
+):
+    store, session, job = synthetic(tmp_path)
+    admission = prepare_pipeline_admission(
+        store, Session(session), job, context_budget=4096
+    )
+    monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *a, **k: False)
+    with pytest.raises(NativePipelineIncompleteError):
+        run(store, session, job, _failing_owner(), admission)
+    with pytest.raises(NativePipelineIncompleteError):
+        run(store, session, job, _failing_owner(), None)
+    base = admission.to_dict()["admission_id"]
+    if second_hop == "crashed":
+        journal = session / "summary_requests" / f"{base}-retry-1.jsonl"
+        lines = journal.read_bytes().splitlines(keepends=True)
+        assert json.loads(lines[-1])["kind"] == "failed"
+        journal.write_bytes(b"".join(lines[:-1]))
+    owner = ExistingOwner(FakeCompletion())
+    run(store, session, job, owner, None)
+    checkpoint = json.loads((session / ".native-pipeline.json").read_text())
+    assert checkpoint["summary_version"]["version_id"] == base + "-retry-2"
+    assert len(owner.llm.calls) == 1
+
+
+def test_pipeline_reports_spent_retry_budget(tmp_path, monkeypatch):
+    store, session, job = synthetic(tmp_path)
+    admission = prepare_pipeline_admission(
+        store, Session(session), job, context_budget=4096
+    )
+    monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *a, **k: False)
+    for first in [admission] + [None] * MAX_RETRIES:
+        with pytest.raises(NativePipelineIncompleteError):
+            run(store, session, job, _failing_owner(), first)
+    owner = ExistingOwner(FakeCompletion())
+    with pytest.raises(SummaryIncompleteError) as caught:
+        run(store, session, job, owner, None)
+    assert caught.value.reason == "retry_exhausted"
+    assert owner.llm.calls == []
