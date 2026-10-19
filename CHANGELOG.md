@@ -5,10 +5,6 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
-### Changed
-- Bridge logs use the Mac app's line format (UTC ISO-8601 milliseconds, level, process tag) and record bridge and runtime INFO. Outside debug, repeated "Slow …" warnings are limited to one per minute per message and marked `[sampled suppressed=N]`; debug logs keep every line. The Mac app writes INFO at once on a background queue and flushes on quit.
-- Mac 0.6.0 prepares the combined Recordings, guarded app-audio and phone-save reliability release. GPU scheduling defaults remain unchanged; actual GPU and owner/device qualification are reported separately.
-
 ### Added
 - The Mac capture screen says why Start is unavailable, with one fix inline: Retry, Restart Recorder, Refresh or Open Microphone Settings. The empty transcript points at the same fix, and a pending Start reads Starting… on the ring and the status capsule.
 - A denied microphone shows a dismissible banner whose button opens Privacy & Security > Microphone directly. Returning to Scarecrow with access granted clears it.
@@ -19,6 +15,88 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Guarded macOS 26 app-audio source preparation: exact app selections, retained missing choices, explicit All return, and runtime-derived pending/active/failure presentation. Older peers retain existing device, gain and mute controls; live filtering and owner qualification remain pending.
 - Optional versioned routing details bind applied presentation to current same-tap readback and writer-acknowledged source timing. Synthetic fixtures cannot enable production routing; the global host gate remains closed.
 - Documented raw-archive asset/source-map requirements for Batch B, failed-filter fencing, verified restoration to All, and the separate filtered-reference AEC and acoustic limitations.
+- Recordings retains selection and reading position, shows filtered counts, and plays/shares every ordered segment of the selected audio channel with guarded progress and cancellation.
+- Click-to-edit archived transcript, summary, notes and tasks; structured participant/organization metadata and recording defaults; compact versioned correction history with safe legacy-reader behavior.
+- Snapshot-bound Markdown/TXT/JSON exports, native Save a Copy/Reveal/Share, grounded local report templates and automatic title proposals that preserve manual names.
+- Confirmed recoverable macOS Trash with archive fencing and durable recovery journals; raw-source-bound post-stop speaker reconciliation and SRT/VTT export that explicitly refuse unqualified timing, edits, mixed sources and unjoined assets.
+- Comparable GPU-workload receipt tooling and guarded cadence-selection validation; actual GPU measurement and tuning remain pending, with baseline defaults unchanged and no policy selected or applied.
+- Batch B library/output features and owner-check documentation. Actual GPU measurement and owner/device qualification remain separate; scheduling defaults are unchanged and no optimization is applied.
+- Choose General, Class or Work summary focus for a recording and save a default for future recordings in Settings. While idle, Context can select the next recording's type; annotation writes still require an active or paused recording. The session-start type remains fixed for live summary passes and final corrections.
+- Live summary speaker attribution is shown separately from item text; adjacent items with matching attribution are grouped unless a time marker separates them, while VoiceOver and full-text output retain each complete item.
+- Display punctuation processes closed transcript windows and seals an unchanged trailing window after six seconds of quiet instead of resubmitting a growing prefix.
+- **Capture actions** provides access to the canonical Participants editor from the secondary menu; **Add person** remains available from a speaker popup.
+- Debug tool `scripts/analyze_capture_quality.py <session_dir>` counts capture-quality signals for one recording (row order inversions, rows missing a speaker, lines per minute, detection work lost at Stop, slow-capture warnings, mic drain gates); it prints counts and timings only, never transcript text, speaker names or paths.
+- A speaker popup can add a person to Participants and assign the line to them; existing names are reused case-insensitively, and adding is unavailable when the list is full.
+- In the current source candidate, a short reply may automatically split across roster speakers when the voice changes. Rejoin original line recombines the parts; manual splitting is unavailable and the split remains live-only. Longer-reply and new-voice cases remain under implementation and are not qualified.
+- Process shows an ordered, animated step list with each step's state, position (i of n), elapsed time and error, plus a small swaying scarecrow beside the running step; Reduce Motion keeps it still.
+- Mac 0.5.4: Participants mode. List up to 12 known names in the Participants note before Record; use bare names or `mic:` / `sys:` lines to identify each person's side. Lines matching a listed voice use that person's name, while unmatched voices can keep automatic Speaker N labels. Picking a listed name relabels that voice's earlier and later lines, and Undo restores its placeholder identity and number. Summaries, tasks, the finished recording and exports use selected participant names, and the post-stop summary lists named attendees. With no list, or more than 12 names, Capture works as before.
+- Mac 0.5.4: Remove line. Hover a transcript line, or use its context menu, to remove a stray line; Undo brings it back. Removed lines are left out of summaries, tasks, the finished recording and exports, and voices are not learned from them. After Process they can be restored from the recording's history.
+- Mac 0.5.4: Each speaker gets its own badge color from an eight-color palette.
+- Mac 0.5.1: The live summary is append-only. Each refresh adds only new critical points (decisions, commitments, open questions, key facts) instead of rewriting everything. It rewrites in full only when you reassign or rejoin a line's speaker, and folds in Context, Notes and Tasks only when they change. A refresh waits at least twice as long as the previous one took, so the GPU stays free for transcription.
+- Mac 0.5.1: Live summary items carry the recording time they came from. The panel shows a time label at most every two minutes per section and follows new content like the transcript, pausing when you scroll up.
+- Mac 0.5.1: The post-stop summary starts from the final live summary as a labeled draft. It keeps every point the transcript supports, adds nuance and anything missed, and the transcript wins on any disagreement, with a "Corrected from live notes" line when a draft point changed. Without a usable live summary it behaves as before.
+- Mac 0.5.0: Capture has a resizable, collapsible live summary panel on the right (Overview, Key points, Decisions, Action items, Open questions). It refreshes about every 30 seconds or 75 new words, and right away when Context, Notes or Tasks change, using a local model that pauses whenever transcription or speaker detection is busy. The post-stop summary is unchanged. Set `SCARECROW_LIVE_SUMMARY=0` to turn it off.
+- Mac 0.5.0: A live line splits into separate rows when the speaker changes mid-line, so each part gets its own speaker. "Rejoin original line" undoes a split. Set `SCARECROW_LIVE_SPLIT=0` to turn it off.
+- Transcript events carry per-word timings from speech-to-text when the speech daemon provides them.
+- Mac 0.4.1: The sidebar shows the app version and build number.
+- Mac 0.4.0: Capture shows a speaker-first live transcript, one row per turn. Click a speaker chip to rename that speaker, merge it into another, split this turn or this and following turns to a new speaker, or undo the last edit. Edits are journaled per recording and survive an app restart.
+- Mac 0.4.0: Live speaker detection is on by default. New voices appear as "Speaker 1, 2, 3"; a voice that matches your trained library at the high tier is named automatically, and your edits always win. Set `SCARECROW_LIVE_SPEAKER_DETECTION=0` to turn it off.
+- Mac 0.4.0: When post-processing releases a recording, speaker names you set live are saved to the recording, so Recordings show them. Unnamed and library-only speakers are left to post-stop diarization.
+- Native functional pipeline qualification with synthetic hardware/model seams, real archive writers and VAD/source routing; regression controls reject swapped transcript labels and retain incomplete evidence on mic/system writer-close failure.
+- Optional loopback Ollama and LM Studio summarizer adapters bound to a pinned compatibility contract (fail closed if it is missing): literal-loopback endpoint policy, GET-only transcript-free discovery, per-attempt immutable request snapshots, bounded timeout/cancel/malformed handling, and a Models "Local model service" section. The embedded backend remains the default.
+- Shadow-only live speaker and echo suggestions on the shared isolated voice inference child: bounded live scheduler with visible backlog/device/failure state, read-only never-applied candidates with history, activation gate and rollback digests, and "Suggestion — not applied" markers in the Mac views.
+- Mac-only Voices Settings card: identity rename/color, reference playback, confirmed reassignment/removal, tentative review, Remember preference (default ON) and preview-then-confirm historical import over the canonical reference store.
+- Isolated voice inference worker (supervised local child, cached-only pinned adapter, bounded queue/deadline/cancel/crash retry) with runtime commands that stay responsive during slow inference.
+- Excerpt embeddings computed from the exact canonical PCM artifact used for playback, with span/preprocessing provenance.
+- Pending voice references (at most one per name) that never match, and are rejected on any compatibility mismatch, without an exact 32.1 calibration receipt.
+- Native Mac detail browses and previews immutable summary versions, selects current-input versions, and retries uncertain selections with the same receipt-bound mutation ID; stale-input versions remain preview-only.
+- The default native bridge composes passive dependency readiness with an explicit selected-GGUF owner; package availability does not imply a loaded runtime, and pinned summaries retain their admitted asset and generation.
+- Speaker library schema 2 with explicit `migrate_library`/`rollback_library`; migrated and unprovenanced references are `legacy_ineligible`, and schema-2 libraries suggest nothing until calibrated thresholds exist.
+- One-pass allowlisted summary templates, exact stored-request inspection (paged, digest-bound cursors) and a context plan that rejects overflow, chunks oversized input losslessly and synthesizes hierarchically without truncation; the Mac detail version list shows exact requests.
+
+### Changed
+- Bridge logs use the Mac app's line format (UTC ISO-8601 milliseconds, level, process tag) and record bridge and runtime INFO. Outside debug, repeated "Slow …" warnings are limited to one per minute per message and marked `[sampled suppressed=N]`; debug logs keep every line. The Mac app writes INFO at once on a background queue and flushes on quit.
+- Mac 0.6.0 prepares the combined Recordings, guarded app-audio and phone-save reliability release. GPU scheduling defaults remain unchanged; actual GPU and owner/device qualification are reported separately.
+- Mac 0.5.5: The Mac app package version is 0.5.5.
+- Current-source Capture uses one microphone selector, separate source gain and mute controls with gold selected-state styling, and concise pending/unknown/failure notices; ineffective app-routing selectors are omitted. Saved Mic-people preferences only bias microphone speaker labels for high-profile ties within 1e-6; invalid saved names are filtered, and preferences do not add Participants membership. A manually chosen mic participant list, an unscoped list, or an explicit empty list overrides that preference; a system-only list leaves it independent and preserves open-set Mic identity while System assignments remain rostered.
+- While you are scrolled up in the Capture transcript, the view holds still: new rows append below, late rows that belong earlier wait, and Jump to latest shows how many are waiting; scrolling back to the bottom or jumping shows them.
+- The live summary, notes and transcript rows show elapsed time in one format: MM:SS, or H:MM:SS past an hour.
+- Summary and tasks share one review page with owners on task rows, one Corrections box and a "No tasks" button; row edits and removals save directly, and corrections revise summary and tasks together.
+- After Process finishes, the app stays in its current destination and refreshes the Recordings catalog; choose the finished recording there to open its saved Summary.
+- Speaker edits are locked while the recording processes, with a visible explanation.
+- Mac 0.5.2: iOS uses shared dark tokens (`#17191c` background, `#232529` surface, neutral text/borders, gold actions and coral recording); the dark UI stripe and Mac/iOS launcher icons use the charcoal `#17191c` field while preserving the textured tan artwork. Gold action accents are unchanged; the coral recording accent is lightly tuned to `#db7059` for 4.732:1 contrast on the surface.
+- Mac 0.5.2: Capture groups consecutive speaker turns, keeps original edits stable while detections arrive, and gives transcript and summary independent follow controls. Summary resizing and collapsed updates remain visible at narrow widths; annotation Enter saves only after success and Shift+Enter adds a line.
+- Mac 0.5.2: Live notes append bounded critical points, retain complete older history, and track Context/Note/Task contributions independently. Header activity, pending notes and persistent failures remain visible; malformed output has finite retries and preserves good content.
+- Mac 0.5.2: Display punctuation shares the existing local child, preserves every word and number, and falls back to original text after failure. A bounded independent cache and sequence recovery support reconnects without rewriting raw text or moving the reader.
+- Mac 0.5.2: Speaker edits share atomic journal validation and ID allocation. Novel split voices remain Unidentified until separate turns corroborate them; promotion preserves human corrections and does not publish provisional/default names as human voices.
+- Mac 0.5.2: Activity updates no longer rewrite saved summary history, and idle punctuation polling reuses unchanged window membership. Non-ASCII spelling stays exact while ASCII capitalization remains allowed.
+- Mac 0.5.2: Unreadable or over-capacity transcript evidence rejects speaker changes without stopping recording or retaining an unpublished voice allocation; retryable concurrent reads have a finite budget.
+- Capture keeps reading position independently in transcript and live notes, shows live-summary activity and active elapsed time, groups same-speaker chunks with original-turn edits, and requests only material new notes. Annotation popovers use the invoked category; Return saves and Shift-Return adds a line.
+- Screen-seizing verification (XCUITest, real-HID UI automation, screen capture) runs only at a major milestone: a release, an owner-qualification install, or a walkthrough (`native_mvp_gate.py mac-ui`). Commit hooks, push hooks, and phase gates stay headless; INV-12 and a hook contract test enforce it.
+- Native shared, iOS, Mac, and all gates reuse the checkout-local `.build/native-ui-derived-data` cache; Shared, iOS and Mac test runtime products and per-invocation XCTest result bundles remain temporary and are removed on success, failure, timeout, or signal.
+- Per-app tap routing activates only with owner-minted source-clock provenance and an explicit host gate (closed by default).
+- Prerelease Mac UI journeys locate the fixture window as Window or Dialog,
+  dismiss Help through the application, and no longer drag-resize the window;
+  720/1040-point layout stays covered by headless mounted render tests.
+- Mac Models readiness uses recorder status observations, keeps configured, asset, and runtime
+  evidence distinct, and orders status commands with GGUF selection commands.
+- The Mac microphone permission protocol, state and live provider move unchanged to
+  `native/ScarecrowMac/Services/ScarecrowMicrophonePermission.swift`; no owner, bytes
+  or permissions change.
+
+### Removed
+- Retired the legacy Mac CloudKit polling consumer and STT speech-daemon stack
+  (`ScarecrowMacCoordinator.swift`, `ScarecrowSpeechStack.swift`,
+  `ScarecrowMacViewModel.swift`, the legacy STT test suite
+  `ScarecrowMacLegacySTTTests.swift`, and the CloudKit sync/scheduler/receiver
+  components in `ScarecrowImport.swift`). The surviving Mac receive path is the
+  authenticated phone-to-Mac local nearby transfer, which commits through the
+  canonical local committer with durable `phone_import.json` receipts and
+  quarantine handling. This retirement did not break an active receiver and
+  neither qualifies nor deletes existing fallback uploads: uploaded phone
+  packages already had no production Mac cloud consumer or acknowledgement (an
+  existing no-consumer retention gap) and remain retained; the exact receipt is
+  still required before purge.
 
 ### Fixed
 - iPhone recordings waiting for the Mac now send themselves. Scarecrow retries them one at a time at launch, when the app returns to the foreground and after pairing, finishes an in-flight send briefly in the background, and adds "Retry all (n)" to Recordings. If the Mac is not nearby, the rows stay ready without an error card.
@@ -96,64 +174,6 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Mac 0.5.3: Capture keeps the speaker transcript after Stop when the recording folder is renamed, instead of falling back to the mic/system lanes.
 - Mac 0.5.3: Split pieces of the same continuing speaker render as one row, and every speaker row uses one elapsed-time format.
 - Mac 0.5.3: A single sub-0.15 s microphone token is dropped before transcription output, and the slow-capture warning no longer counts the window's own length.
-
-### Changed
-- Mac 0.5.5: The Mac app package version is 0.5.5.
-- Current-source Capture uses one microphone selector, separate source gain and mute controls with gold selected-state styling, and concise pending/unknown/failure notices; ineffective app-routing selectors are omitted. Saved Mic-people preferences only bias microphone speaker labels for high-profile ties within 1e-6; invalid saved names are filtered, and preferences do not add Participants membership. A manually chosen mic participant list, an unscoped list, or an explicit empty list overrides that preference; a system-only list leaves it independent and preserves open-set Mic identity while System assignments remain rostered.
-- While you are scrolled up in the Capture transcript, the view holds still: new rows append below, late rows that belong earlier wait, and Jump to latest shows how many are waiting; scrolling back to the bottom or jumping shows them.
-- The live summary, notes and transcript rows show elapsed time in one format: MM:SS, or H:MM:SS past an hour.
-- Summary and tasks share one review page with owners on task rows, one Corrections box and a "No tasks" button; row edits and removals save directly, and corrections revise summary and tasks together.
-- After Process finishes, the app stays in its current destination and refreshes the Recordings catalog; choose the finished recording there to open its saved Summary.
-- Speaker edits are locked while the recording processes, with a visible explanation.
-- Mac 0.5.2: iOS uses shared dark tokens (`#17191c` background, `#232529` surface, neutral text/borders, gold actions and coral recording); the dark UI stripe and Mac/iOS launcher icons use the charcoal `#17191c` field while preserving the textured tan artwork. Gold action accents are unchanged; the coral recording accent is lightly tuned to `#db7059` for 4.732:1 contrast on the surface.
-- Mac 0.5.2: Capture groups consecutive speaker turns, keeps original edits stable while detections arrive, and gives transcript and summary independent follow controls. Summary resizing and collapsed updates remain visible at narrow widths; annotation Enter saves only after success and Shift+Enter adds a line.
-- Mac 0.5.2: Live notes append bounded critical points, retain complete older history, and track Context/Note/Task contributions independently. Header activity, pending notes and persistent failures remain visible; malformed output has finite retries and preserves good content.
-- Mac 0.5.2: Display punctuation shares the existing local child, preserves every word and number, and falls back to original text after failure. A bounded independent cache and sequence recovery support reconnects without rewriting raw text or moving the reader.
-- Mac 0.5.2: Speaker edits share atomic journal validation and ID allocation. Novel split voices remain Unidentified until separate turns corroborate them; promotion preserves human corrections and does not publish provisional/default names as human voices.
-- Mac 0.5.2: Activity updates no longer rewrite saved summary history, and idle punctuation polling reuses unchanged window membership. Non-ASCII spelling stays exact while ASCII capitalization remains allowed.
-- Mac 0.5.2: Unreadable or over-capacity transcript evidence rejects speaker changes without stopping recording or retaining an unpublished voice allocation; retryable concurrent reads have a finite budget.
-
-### Added
-- Recordings retains selection and reading position, shows filtered counts, and plays/shares every ordered segment of the selected audio channel with guarded progress and cancellation.
-- Click-to-edit archived transcript, summary, notes and tasks; structured participant/organization metadata and recording defaults; compact versioned correction history with safe legacy-reader behavior.
-- Snapshot-bound Markdown/TXT/JSON exports, native Save a Copy/Reveal/Share, grounded local report templates and automatic title proposals that preserve manual names.
-- Confirmed recoverable macOS Trash with archive fencing and durable recovery journals; raw-source-bound post-stop speaker reconciliation and SRT/VTT export that explicitly refuse unqualified timing, edits, mixed sources and unjoined assets.
-- Comparable GPU-workload receipt tooling and guarded cadence-selection validation; actual GPU measurement and tuning remain pending, with baseline defaults unchanged and no policy selected or applied.
-- Batch B library/output features and owner-check documentation. Actual GPU measurement and owner/device qualification remain separate; scheduling defaults are unchanged and no optimization is applied.
-- Choose General, Class or Work summary focus for a recording and save a default for future recordings in Settings. While idle, Context can select the next recording's type; annotation writes still require an active or paused recording. The session-start type remains fixed for live summary passes and final corrections.
-- Live summary speaker attribution is shown separately from item text; adjacent items with matching attribution are grouped unless a time marker separates them, while VoiceOver and full-text output retain each complete item.
-- Display punctuation processes closed transcript windows and seals an unchanged trailing window after six seconds of quiet instead of resubmitting a growing prefix.
-- **Capture actions** provides access to the canonical Participants editor from the secondary menu; **Add person** remains available from a speaker popup.
-- Debug tool `scripts/analyze_capture_quality.py <session_dir>` counts capture-quality signals for one recording (row order inversions, rows missing a speaker, lines per minute, detection work lost at Stop, slow-capture warnings, mic drain gates); it prints counts and timings only, never transcript text, speaker names or paths.
-- A speaker popup can add a person to Participants and assign the line to them; existing names are reused case-insensitively, and adding is unavailable when the list is full.
-- In the current source candidate, a short reply may automatically split across roster speakers when the voice changes. Rejoin original line recombines the parts; manual splitting is unavailable and the split remains live-only. Longer-reply and new-voice cases remain under implementation and are not qualified.
-- Process shows an ordered, animated step list with each step's state, position (i of n), elapsed time and error, plus a small swaying scarecrow beside the running step; Reduce Motion keeps it still.
-- Mac 0.5.4: Participants mode. List up to 12 known names in the Participants note before Record; use bare names or `mic:` / `sys:` lines to identify each person's side. Lines matching a listed voice use that person's name, while unmatched voices can keep automatic Speaker N labels. Picking a listed name relabels that voice's earlier and later lines, and Undo restores its placeholder identity and number. Summaries, tasks, the finished recording and exports use selected participant names, and the post-stop summary lists named attendees. With no list, or more than 12 names, Capture works as before.
-- Mac 0.5.4: Remove line. Hover a transcript line, or use its context menu, to remove a stray line; Undo brings it back. Removed lines are left out of summaries, tasks, the finished recording and exports, and voices are not learned from them. After Process they can be restored from the recording's history.
-- Mac 0.5.4: Each speaker gets its own badge color from an eight-color palette.
-- Mac 0.5.1: The live summary is append-only. Each refresh adds only new critical points (decisions, commitments, open questions, key facts) instead of rewriting everything. It rewrites in full only when you reassign or rejoin a line's speaker, and folds in Context, Notes and Tasks only when they change. A refresh waits at least twice as long as the previous one took, so the GPU stays free for transcription.
-- Mac 0.5.1: Live summary items carry the recording time they came from. The panel shows a time label at most every two minutes per section and follows new content like the transcript, pausing when you scroll up.
-- Mac 0.5.1: The post-stop summary starts from the final live summary as a labeled draft. It keeps every point the transcript supports, adds nuance and anything missed, and the transcript wins on any disagreement, with a "Corrected from live notes" line when a draft point changed. Without a usable live summary it behaves as before.
-- Mac 0.5.0: Capture has a resizable, collapsible live summary panel on the right (Overview, Key points, Decisions, Action items, Open questions). It refreshes about every 30 seconds or 75 new words, and right away when Context, Notes or Tasks change, using a local model that pauses whenever transcription or speaker detection is busy. The post-stop summary is unchanged. Set `SCARECROW_LIVE_SUMMARY=0` to turn it off.
-- Mac 0.5.0: A live line splits into separate rows when the speaker changes mid-line, so each part gets its own speaker. "Rejoin original line" undoes a split. Set `SCARECROW_LIVE_SPLIT=0` to turn it off.
-- Transcript events carry per-word timings from speech-to-text when the speech daemon provides them.
-- Mac 0.4.1: The sidebar shows the app version and build number.
-- Mac 0.4.0: Capture shows a speaker-first live transcript, one row per turn. Click a speaker chip to rename that speaker, merge it into another, split this turn or this and following turns to a new speaker, or undo the last edit. Edits are journaled per recording and survive an app restart.
-- Mac 0.4.0: Live speaker detection is on by default. New voices appear as "Speaker 1, 2, 3"; a voice that matches your trained library at the high tier is named automatically, and your edits always win. Set `SCARECROW_LIVE_SPEAKER_DETECTION=0` to turn it off.
-- Mac 0.4.0: When post-processing releases a recording, speaker names you set live are saved to the recording, so Recordings show them. Unnamed and library-only speakers are left to post-stop diarization.
-- Native functional pipeline qualification with synthetic hardware/model seams, real archive writers and VAD/source routing; regression controls reject swapped transcript labels and retain incomplete evidence on mic/system writer-close failure.
-- Optional loopback Ollama and LM Studio summarizer adapters bound to a pinned compatibility contract (fail closed if it is missing): literal-loopback endpoint policy, GET-only transcript-free discovery, per-attempt immutable request snapshots, bounded timeout/cancel/malformed handling, and a Models "Local model service" section. The embedded backend remains the default.
-- Shadow-only live speaker and echo suggestions on the shared isolated voice inference child: bounded live scheduler with visible backlog/device/failure state, read-only never-applied candidates with history, activation gate and rollback digests, and "Suggestion — not applied" markers in the Mac views.
-- Mac-only Voices Settings card: identity rename/color, reference playback, confirmed reassignment/removal, tentative review, Remember preference (default ON) and preview-then-confirm historical import over the canonical reference store.
-- Isolated voice inference worker (supervised local child, cached-only pinned adapter, bounded queue/deadline/cancel/crash retry) with runtime commands that stay responsive during slow inference.
-- Excerpt embeddings computed from the exact canonical PCM artifact used for playback, with span/preprocessing provenance.
-- Pending voice references (at most one per name) that never match, and are rejected on any compatibility mismatch, without an exact 32.1 calibration receipt.
-- Native Mac detail browses and previews immutable summary versions, selects current-input versions, and retries uncertain selections with the same receipt-bound mutation ID; stale-input versions remain preview-only.
-- The default native bridge composes passive dependency readiness with an explicit selected-GGUF owner; package availability does not imply a loaded runtime, and pinned summaries retain their admitted asset and generation.
-- Speaker library schema 2 with explicit `migrate_library`/`rollback_library`; migrated and unprovenanced references are `legacy_ineligible`, and schema-2 libraries suggest nothing until calibrated thresholds exist.
-- One-pass allowlisted summary templates, exact stored-request inspection (paged, digest-bound cursors) and a context plan that rejects overflow, chunks oversized input losslessly and synthesizes hierarchically without truncation; the Mac detail version list shows exact requests.
-
-### Fixed
 - Mic-default validation filters malformed names, and system-only rosters preserve uncovered Mic identities in the speaker journal. Live-summary attribution keeps ordinary words such as “will,” “may” and “mark” intact even when a speaker has one of those names.
 - Mac 0.5.2: Speaker chips retain full names, transcript scrolling holds its reading position and offers Jump to latest, and a successful command clears its transient busy warning.
 - Mac 0.5.2: Default microphone and system speaker identities can be renamed directly; global merges remain limited to confirmed numbered voices.
@@ -163,36 +183,6 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Mac 0.5.2: Native bridge startup remains idle and leaves interrupted session markers and decision journals untouched. Recover is an explicit action for the selected Recordings row; pending decisions are delivered only to that recovery's live connection.
 - Mac 0.5.2: Recordings offers targeted recovery for a safe recorded-phase session with a structurally complete pinned summary job and either no pipeline checkpoint or an exact recognized, regular version-2 pre-step-admission checkpoint bounded to 8 MiB; runtime admission validates the full pin and checkpoint. Version-1, malformed, unknown, incomplete and symlinked checkpoints, unsafe evidence and live ownership remain unavailable or guarded.
 - Mac 0.5.2: Capture's automatic focus priority respects macOS keyboard-navigation preferences; when the system assigns default focus it targets Start when ready or Capture navigation while connecting. The summary divider remains keyboard-accessible under All Controls, supports arrow resizing and Return reset, and retains pointer and VoiceOver controls; Recordings and Settings have distinct navigation focus IDs.
-
-### Changed
-- Capture keeps reading position independently in transcript and live notes, shows live-summary activity and active elapsed time, groups same-speaker chunks with original-turn edits, and requests only material new notes. Annotation popovers use the invoked category; Return saves and Shift-Return adds a line.
-- Screen-seizing verification (XCUITest, real-HID UI automation, screen capture) runs only at a major milestone: a release, an owner-qualification install, or a walkthrough (`native_mvp_gate.py mac-ui`). Commit hooks, push hooks, and phase gates stay headless; INV-12 and a hook contract test enforce it.
-- Native shared, iOS, Mac, and all gates reuse the checkout-local `.build/native-ui-derived-data` cache; Shared, iOS and Mac test runtime products and per-invocation XCTest result bundles remain temporary and are removed on success, failure, timeout, or signal.
-- Per-app tap routing activates only with owner-minted source-clock provenance and an explicit host gate (closed by default).
-- Prerelease Mac UI journeys locate the fixture window as Window or Dialog,
-  dismiss Help through the application, and no longer drag-resize the window;
-  720/1040-point layout stays covered by headless mounted render tests.
-- Mac Models readiness uses recorder status observations, keeps configured, asset, and runtime
-  evidence distinct, and orders status commands with GGUF selection commands.
-- The Mac microphone permission protocol, state and live provider move unchanged to
-  `native/ScarecrowMac/Services/ScarecrowMicrophonePermission.swift`; no owner, bytes
-  or permissions change.
-
-### Removed
-- Retired the legacy Mac CloudKit polling consumer and STT speech-daemon stack
-  (`ScarecrowMacCoordinator.swift`, `ScarecrowSpeechStack.swift`,
-  `ScarecrowMacViewModel.swift`, the legacy STT test suite
-  `ScarecrowMacLegacySTTTests.swift`, and the CloudKit sync/scheduler/receiver
-  components in `ScarecrowImport.swift`). The surviving Mac receive path is the
-  authenticated phone-to-Mac local nearby transfer, which commits through the
-  canonical local committer with durable `phone_import.json` receipts and
-  quarantine handling. This retirement did not break an active receiver and
-  neither qualifies nor deletes existing fallback uploads: uploaded phone
-  packages already had no production Mac cloud consumer or acknowledgement (an
-  existing no-consumer retention gap) and remain retained; the exact receipt is
-  still required before purge.
-
-### Fixed
 - Mac 0.4.1: Renaming a live speaker now saves. The rename and snapshot requests were rejected because the Mac's request envelope leaked into the speaker change. Enter or Save saves, the typed name survives new lines, and a failed save stays open with the error.
 - Mac 0.4.1: The live transcript stays where you scroll until you return to the bottom or use the jump-to-latest arrow.
 - Mac 0.4.1: Recording details open in a popover that closes on save; save confirmations clear after 6 seconds; the sidebar button switches between icons and labels instead of hiding the sidebar.
