@@ -215,6 +215,43 @@ extension ScarecrowRecoveryNoticeTests {
         text.lowercased().filter { $0.isLetter || $0.isNumber }
     }
 
+    /// Audit R13: a capture stranded mid-recording raises the Capture banner and
+    /// is listed under Needs recovery, where Recover salvages it.
+    func testInterruptedNativeRecordingsRaiseTheCatalogNoticeAndRecoveryFilter() {
+        func row(_ name: String, _ state: ScarecrowMacRecordingRow.ProcessingState,
+                 _ disposition: ScarecrowMacRecordingRow.RecoveryDisposition) -> ScarecrowMacRecordingRow {
+            .init(id: name, canonicalDirectoryName: name, recordedAt: Date(timeIntervalSince1970: 0),
+                  source: .local, byteCount: nil, location: .mac, transferBadge: nil,
+                  enabledActions: [], audioURL: URL(fileURLWithPath: "/synthetic/\(name)/audio.wav"),
+                  processingState: state, recoveryDisposition: disposition)
+        }
+        let stranded = row("2026-10-16_11-03-44", .interruptedRecordingManual, .nativeResume)
+        let resumable = row("2026-10-17_16-30-19", .interruptedRecording, .nativeResume)
+        let summarizing = row("2026-10-17_09-00-00", .interrupted, .nativeResume)
+        let legacy = row("2026-10-01_09-00-00", .interrupted, .legacyReprocess(markerDigest: "d"))
+        let complete = row("2026-10-18_09-00-00", .complete, .none)
+
+        XCTAssertNil(ScarecrowLegacyRecoveryNotice.catalogNotice(for: [complete, summarizing]))
+        XCTAssertEqual(
+            ScarecrowLegacyRecoveryNotice.catalogNotice(for: [stranded, complete]),
+            .init(count: 1, message: "1 recording was interrupted before it finished. Open Recordings and choose Recover to process it."))
+        let mixed = ScarecrowLegacyRecoveryNotice.catalogNotice(for: [stranded, resumable, legacy])
+        XCTAssertEqual(mixed?.count, 3)
+        XCTAssertTrue(mixed?.message.hasPrefix("2 recordings were interrupted before they finished.") == true)
+        XCTAssertTrue(mixed?.message.contains("1 interrupted legacy recording needs review.") == true)
+        XCTAssertEqual(
+            ScarecrowLegacyRecoveryNotice.catalogNotice(for: [legacy])?.message,
+            "1 interrupted legacy recording needs review. Open Recordings to review available recovery options.")
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = ScarecrowMacRecordingsViewModel(
+            recordingsDirectory: root,
+            initialRows: [stranded, resumable, summarizing, legacy, complete])
+        library.filter = .recovery
+        XCTAssertEqual(Set(library.visibleRows.map(\.id)), [stranded.id, resumable.id, legacy.id])
+    }
+
     fileprivate func mountRoot(_ model: ScarecrowLocalRecorderViewModel) throws -> NSView {
         let suite = "ScarecrowRecoveryNotice.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
