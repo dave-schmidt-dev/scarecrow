@@ -22,9 +22,9 @@ def _coerce_knob_value(field_name: str, raw_value: str):
     field-specific parser duplicated here.
 
     Deliberately restricted to ``bool``/``int``/``float``/``str`` --
-    ``Config`` also has ``Path``/``Path | None``/``float | None`` fields
-    (e.g. ``DEFAULT_RECORDINGS_DIR``, ``OBSIDIAN_VAULT_DIR``,
-    ``SUMMARIZER_MLX_KV_BITS``) that aren't meaningful sweep knobs for this
+    ``Config`` also has ``Path``/``Path | None`` fields (e.g.
+    ``DEFAULT_RECORDINGS_DIR``, ``OBSIDIAN_VAULT_DIR``) that aren't
+    meaningful sweep knobs for this
     harness; rejecting them here, by declared type, keeps the error at
     argument-resolution time instead of a confusing failure deeper in the
     replay loop.

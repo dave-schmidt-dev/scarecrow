@@ -293,7 +293,8 @@ def test_admission_with_draft_contains_draft_key(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_admission_draft_appears_in_segment_system_prompt(tmp_path: Path) -> None:
+def test_single_request_admission_keeps_draft_in_its_prompt(tmp_path: Path) -> None:
+    """One request has no synthesis pass, so its own prompt carries the draft."""
     store, _session, job = synthetic(tmp_path)
     draft = "Live notes draft test content unique sentinel XYZ."
     admission = admit_generation(
@@ -306,7 +307,30 @@ def test_admission_draft_appears_in_segment_system_prompt(tmp_path: Path) -> Non
         live_draft=draft,
     )
     value = admission.to_dict()
-    assert any(draft in p["system"] for p in value["prompts"])
+    assert len(value["prompts"]) == 1
+    assert draft in value["prompts"][0]["system"]
+
+
+def test_segment_prompts_leave_the_draft_to_synthesis(tmp_path: Path) -> None:
+    """Audit C11: several requests read the draft once, in synthesis only."""
+    store, _session, job = synthetic(tmp_path, segments=True)
+    draft = "Live notes draft segment sentinel QRS."
+    value = admit_generation(
+        store,
+        "synthetic",
+        0,
+        job,
+        admission_id="segments",
+        context_budget=4096,
+        live_draft=draft,
+    ).to_dict()
+    plain = admit_generation(
+        store, "synthetic", 0, job, admission_id="plain", context_budget=4096
+    ).to_dict()
+    assert len(value["prompts"]) == 2
+    assert not any(draft in p["system"] for p in value["prompts"])
+    assert value["prompts"] == plain["prompts"]
+    assert draft in value["synthesis_prompt"]
 
 
 def test_admission_draft_appears_in_synthesis_prompt(tmp_path: Path) -> None:

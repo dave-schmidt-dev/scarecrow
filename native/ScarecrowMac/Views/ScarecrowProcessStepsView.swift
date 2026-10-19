@@ -133,12 +133,15 @@ struct ScarecrowProcessStepRow: View {
             : String(format: "%d:%02d", minutes, rest)
     }
 
-    /// A failure reads in plain words; the exception class stays in the
-    /// tooltip and the spoken label for a support question.
+    /// A failure reads in plain words, with the runtime's fixed reason phrase
+    /// when it sent one; the exception class stays in the tooltip and the
+    /// spoken label for a support question.
     static func note(for step: ScarecrowProcessingStep) -> String? {
         switch step.state {
         case .failed:
-            return "This step didn’t finish"
+            return step.detail.isEmpty
+                ? "This step didn’t finish"
+                : "This step didn’t finish: \(step.detail)"
         case .waiting:
             return "Waiting for your decision"
         default:

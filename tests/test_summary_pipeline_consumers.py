@@ -122,7 +122,7 @@ def test_selection_conflict_preserves_good_unselected_bundle(tmp_path, monkeypat
     )
     owner = ExistingOwner(FakeCompletion())
     monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *a, **k: False)
-    with pytest.raises(NativePipelineIncompleteError, match="guarded selection"):
+    with pytest.raises(NativePipelineIncompleteError, match="selection_rejected"):
         run(store, session, job, owner, admission)
     assert (
         read_summary_version(session, admission.to_dict()["admission_id"]).manifest[
@@ -248,7 +248,7 @@ def test_automatic_pipeline_refuses_to_regenerate_selected_human_text(
     )
     assert edited.selection == "selected"
     monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *a, **k: False)
-    with pytest.raises(NativePipelineIncompleteError, match="explicit guarded rebase"):
+    with pytest.raises(NativePipelineIncompleteError, match="owner_edits_rebase"):
         run(store, session, job, owner, admission)
     assert len(owner.llm.calls) == 1
     assert (

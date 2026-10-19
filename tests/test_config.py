@@ -21,7 +21,6 @@ _OVERRIDE_ENV_VARS = (
     "SCARECROW_SEGMENT_DURATION_SECONDS",
     "SCARECROW_SUMMARIZER_GGUF_REPO_ID",
     "SCARECROW_SUMMARIZER_GGUF_FILENAME",
-    "SCARECROW_SUMMARIZER_MLX_MODEL_ID",
     "SCARECROW_PDF_RENDER_TIMEOUT_SECONDS",
     "SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR",
     "SCARECROW_LIVE_SUMMARY",
@@ -89,19 +88,19 @@ def test_summarizer_backend_default_is_gguf() -> None:
     assert Config().SUMMARIZER_BACKEND == "gguf"
 
 
-def test_summarizer_backend_env_var_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    """SCARECROW_SUMMARIZER_BACKEND overrides the backend with no rebuild."""
-    monkeypatch.setenv("SCARECROW_SUMMARIZER_BACKEND", "mlx")
-    assert Config().SUMMARIZER_BACKEND == "mlx"
+def test_removed_mlx_backend_setting_reads_as_gguf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A leftover SCARECROW_SUMMARIZER_BACKEND=mlx still starts, as gguf."""
+    monkeypatch.setenv("SCARECROW_SUMMARIZER_BACKEND", " MLX ")
+    assert Config().SUMMARIZER_BACKEND == "gguf"
 
 
 def test_summarizer_backend_invalid_raises_value_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("SCARECROW_SUMMARIZER_BACKEND", "bogus")
-    with pytest.raises(
-        ValueError, match="SCARECROW_SUMMARIZER_BACKEND must be 'gguf' or 'mlx'"
-    ):
+    with pytest.raises(ValueError, match="SCARECROW_SUMMARIZER_BACKEND must be 'gguf'"):
         Config()
 
 
@@ -283,13 +282,11 @@ def test_model_ids_env_var_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     """Summarizer model-ID settings override independently with no rebuild."""
     monkeypatch.setenv("SCARECROW_SUMMARIZER_GGUF_REPO_ID", "acme/custom-gguf")
     monkeypatch.setenv("SCARECROW_SUMMARIZER_GGUF_FILENAME", "custom.gguf")
-    monkeypatch.setenv("SCARECROW_SUMMARIZER_MLX_MODEL_ID", "acme/custom-mlx")
 
     cfg = Config()
 
     assert cfg.SUMMARIZER_GGUF_REPO_ID == "acme/custom-gguf"
     assert cfg.SUMMARIZER_GGUF_FILENAME == "custom.gguf"
-    assert cfg.SUMMARIZER_MLX_MODEL_ID == "acme/custom-mlx"
 
 
 # ---------------------------------------------------------------------------
@@ -318,7 +315,7 @@ def test_module_getattr_resolves_field_not_in_module_dict() -> None:
 
 
 def test_module_getattr_matches_singleton_for_all_new_settings() -> None:
-    """__getattr__ resolves each of the six newly-overridable settings."""
+    """__getattr__ resolves each newly-overridable setting."""
     names = (
         "DEFAULT_RECORDINGS_DIR",
         "OBSIDIAN_VAULT_DIR",
@@ -327,7 +324,6 @@ def test_module_getattr_matches_singleton_for_all_new_settings() -> None:
         "SEGMENT_DURATION_SECONDS",
         "SUMMARIZER_GGUF_REPO_ID",
         "SUMMARIZER_GGUF_FILENAME",
-        "SUMMARIZER_MLX_MODEL_ID",
     )
     for name in names:
         # See test_module_getattr_resolves_field_not_in_module_dict: other
