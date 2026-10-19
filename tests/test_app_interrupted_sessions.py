@@ -328,7 +328,7 @@ def test_unreadable_recordings_dir_logs_and_is_not_fatal(
 
 
 # ---------------------------------------------------------------------------
-# ScarecrowApp._check_interrupted_sessions
+# Native runtime launch recovery for interrupted sessions
 # ---------------------------------------------------------------------------
 
 

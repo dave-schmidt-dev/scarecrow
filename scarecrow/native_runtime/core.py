@@ -451,6 +451,3 @@ class RuntimeCoordinator(
         self._closed.set()
         if active_operation is None:
             self.lifecycle.close()
-
-    def wait_closed(self, timeout: float | None = None) -> bool:
-        return self._closed.wait(timeout)

@@ -1,7 +1,7 @@
 """
 System-audio segment detection, and main()'s logging/chmod setup (log level,
-RotatingFileHandler config, debug-log permissions, legacy-log migration, recordings-root
-chmod), via the isolated-main-run helper.
+RotatingFileHandler config, debug-log permissions, recordings-root chmod), via
+the isolated-main-run helper.
 """
 
 from __future__ import annotations
@@ -118,66 +118,6 @@ def test_main_chmods_debug_log_to_0o600(tmp_path: Path) -> None:
     assert log_path.exists()
     mode = stat.S_IMODE(log_path.stat().st_mode)
     assert mode == 0o600
-
-
-def test_main_copies_legacy_debug_log_without_deleting_or_renaming_source(
-    tmp_path: Path,
-    capsys,
-) -> None:
-    """First migration copies ~/.cache/scarecrow/debug.log into .logs/ and
-    leaves the legacy file in place (neither deleted nor renamed)."""
-    legacy = tmp_path / ".cache" / "scarecrow" / "debug.log"
-    legacy.parent.mkdir(parents=True)
-    payload = "legacy-debug-log-unique-line\n"
-    legacy.write_text(payload, encoding="utf-8")
-    rotation = legacy.with_name("debug.log.1")
-    rotation.write_text("older\n", encoding="utf-8")
-
-    from scarecrow import __main__
-
-    with (
-        patch.object(__main__, "_project_root", return_value=tmp_path),
-        patch.object(__main__.Path, "home", return_value=tmp_path),
-    ):
-        assert __main__._prepare_debug_log() == tmp_path / ".logs" / "scarecrow.log"
-
-    copied = tmp_path / ".logs" / "scarecrow.log"
-    assert copied.exists()
-    assert payload in copied.read_text(encoding="utf-8")
-    assert copied.with_name("scarecrow.log.1").read_text(encoding="utf-8") == "older\n"
-    assert legacy.exists(), "legacy source must be retained"
-    assert rotation.exists(), "legacy rotation must be retained"
-    assert legacy.read_text(encoding="utf-8") == payload
-    assert {p.name for p in legacy.parent.iterdir()} == {"debug.log", "debug.log.1"}
-    notice = capsys.readouterr().err
-    assert "copied 2 old log file" in notice
-    assert "left in place" in notice
-
-
-def test_main_does_not_overwrite_existing_project_log_from_legacy(
-    tmp_path: Path,
-) -> None:
-    """If .logs/scarecrow.log already exists, a leftover cache log is not copied
-    over it."""
-    project_log = tmp_path / ".logs" / "scarecrow.log"
-    project_log.parent.mkdir(parents=True)
-    project_log.write_text("already-project-local\n", encoding="utf-8")
-    legacy = tmp_path / ".cache" / "scarecrow" / "debug.log"
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text("should-not-replace\n", encoding="utf-8")
-
-    from scarecrow import __main__
-
-    with (
-        patch.object(__main__, "_project_root", return_value=tmp_path),
-        patch.object(__main__.Path, "home", return_value=tmp_path),
-    ):
-        assert __main__._prepare_debug_log() == tmp_path / ".logs" / "scarecrow.log"
-
-    contents = project_log.read_text(encoding="utf-8")
-    assert "already-project-local" in contents
-    assert "should-not-replace" not in contents
-    assert legacy.read_text(encoding="utf-8") == "should-not-replace\n"
 
 
 @pytest.mark.parametrize(

@@ -271,11 +271,6 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
         """Owner ledger; acknowledged object identity is never recreated."""
         return self._clock.ledger if self._clock else None
 
-    def _ack_write(self, frames: int, ok: bool) -> None:
-        clock = self._clock
-        if clock is not None:
-            clock.written(frames, ok)
-
     def start(self) -> None:
         """Opens sounddevice InputStream with callback, opens SoundFile for writing."""
         import sounddevice as sd

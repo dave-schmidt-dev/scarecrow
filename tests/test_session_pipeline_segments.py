@@ -1,7 +1,6 @@
 """
 _count_segments regression coverage (sys-source/input-device switches, eventless bumps),
-the P5.1 reprocess model-derived-filename consistency end-to-end test, and
-run_finalized_artifact_pipeline's pending-rename handling.
+and the P5.1 reprocess model-derived-filename consistency end-to-end test.
 """
 
 from __future__ import annotations
@@ -10,10 +9,6 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from scarecrow.pipeline import (
-    FinalizedArtifact,
-    run_finalized_artifact_pipeline,
-)
 from scarecrow.summarizer import render_html_and_pdf_from_disk as real_export
 from scarecrow.summarizer import (
     summarize_session_segments as _real_summarize_session_segments,
@@ -326,57 +321,3 @@ def test_reprocess_model_override_multisegment_consistent_output_name(
     assert "Original synthesized summary" in original_html.read_text()
     assert "EDITED synthesized summary" not in original_html.read_text()
     assert call_count == 4
-
-
-# ---------------------------------------------------------------------------
-# run_finalized_artifact_pipeline: pending rename before phase-2 execution
-# ---------------------------------------------------------------------------
-
-
-def test_run_finalized_artifact_pipeline_uses_renamed_session_dir(
-    tmp_path: Path,
-) -> None:
-    """A pending rename must move the session directory before phase-2 runs,
-    and all downstream consumers (diarize, summarize) must receive the
-    renamed directory rather than the pre-rename path. After the pipeline
-    completes, the .active liveness marker must be released.
-    """
-    from scarecrow.session import Session, read_active_marker
-
-    real_session = Session(base_dir=tmp_path)
-    real_session.set_pending_name("renamed-topic")
-    orig_dir = real_session.session_dir
-    assert (orig_dir / ".active").exists()
-
-    artifact = FinalizedArtifact(
-        session=real_session,
-        n_segments=1,
-        sys_audio_enabled=False,
-        skip_summary=False,
-    )
-
-    with (
-        patch("scarecrow.diarizer.diarize_session", return_value=True) as mock_diarize,
-        patch("scarecrow.speaker_review.prompt_for_speaker_review"),
-        patch(
-            "scarecrow.summarizer.summarize_session_segments", return_value=None
-        ) as mock_summarize,
-    ):
-        run_finalized_artifact_pipeline(
-            artifact,
-            progress_callback=lambda msg: None,
-        )
-
-    renamed_dir = real_session.session_dir
-    assert renamed_dir != orig_dir
-    assert not orig_dir.exists()
-    assert renamed_dir.exists()
-
-    mock_diarize.assert_called_once()
-    assert mock_diarize.call_args[0][0] == renamed_dir
-
-    mock_summarize.assert_called_once()
-    assert mock_summarize.call_args[0][0] == renamed_dir
-
-    assert not (renamed_dir / ".active").exists()
-    assert read_active_marker(renamed_dir) is None

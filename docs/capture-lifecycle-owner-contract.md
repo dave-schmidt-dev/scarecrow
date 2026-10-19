@@ -58,7 +58,7 @@ Every current-state claim in this table names its repository source and symbol.
 |---|---|---|
 | Raw-device restart | The TUI watchdog sets `_rotation_pending`, calls `AudioRecorder.restart_stream` off the Textual loop, and carries the prepared result through `DeviceRebuildTransaction` (`scarecrow/app.py::ScarecrowApp._check_device_loss`; `scarecrow/capture_devices.py::DeviceRebuildTransaction`). | Admit `raw-device-restart` through the owner with an operation-ID-bound exclusive rebuild lease; commit only after the restarted recorder proves ready. |
 | Discard-quit | The TUI confirmation path dispatches blocking cleanup and later renames/exits (`scarecrow/app.py::ScarecrowApp.action_discard_quit`; `scarecrow/app.py::ScarecrowApp._execute_discard_quit`). The shared executor performs terminal close and discard under coordinator admission (`scarecrow/capture_executor.py::HeadlessCaptureExecutor.discard`). | Admit `discard-quit` as terminal and exclusive; it supersedes rebuild leases, waits only to their deadlines, quarantines unresolved resources, and performs rename only after capture writers are closed. |
-| Cleanup-after-exit | The coordinator admits terminal close and the executor joins repeated stop/discard/shutdown calls (`scarecrow/native_runtime.py::RuntimeCoordinator.dispatch_operation`; `scarecrow/capture_executor.py::CaptureExecutor._run_terminal`). The TUI keeps its fixed step list in `scarecrow/app.py::ScarecrowApp.cleanup_after_exit`; downstream work consumes `scarecrow/pipeline.py::FinalizedArtifact` and releases `.active` after completion. | Keep one terminal operation and preserve the required shutdown ordering below. |
+| Cleanup-after-exit | The coordinator admits terminal close and the executor joins repeated stop/discard/shutdown calls (`scarecrow/native_runtime.py::RuntimeCoordinator.dispatch_operation`; `scarecrow/capture_executor.py::CaptureExecutor._run_terminal`). The TUI keeps its fixed step list in `scarecrow/app.py::ScarecrowApp.cleanup_after_exit`; downstream work consumes the native finalized capture boundary and releases `.active` after completion. | Keep one terminal operation and preserve the required shutdown ordering below. |
 | Rotation | Both surfaces use the shared prepare/commit/rollback transaction (`scarecrow/capture_rotation.py::RotationTransaction`). The TUI admits the transaction through `RuntimeCoordinator`; the headless executor admits it on the poll thread and waits only there (`scarecrow/app.py::ScarecrowApp._finalize_rotation`; `scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner._rotate_segment`). | Keep the boundary write and recorder-slot swap as one commit guarded by the operation lease; stale or failed preparation must tear down every uncommitted replacement. |
 | AEC replacement | Both adapters use the shared handle-transfer effect and replacement transaction (`scarecrow/capture_aec.py::prepare_aec_replacement`; `scarecrow/app.py::ScarecrowApp._recover_aec_tier2`; `scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner._aec_tier2_replace`). | Admit `aec-replacement` through the owner, keep raw mic as the declared fallback during prepare, and never create another Process Tap or aggregate as fallback. |
 | Device switch | Both adapters retain their surface-specific preparation but use the shared prepared-resource transaction (`scarecrow/capture_devices.py::DeviceRebuildTransaction`; `scarecrow/app.py::ScarecrowApp._switch_input_device`; `scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner.switch_input`). | Admit `device-switch` through the owner; commit the new device identity, segment, and capture slots atomically. |
@@ -159,7 +159,7 @@ bounded reaper may retry teardown away from the UI loop; process exit remains
 fail-closed if durable writer closure cannot be proven. Existing bounded waits
 include rotation polling and executor/transcriber shutdown
 (`scarecrow/app.py::ScarecrowApp._poll_rotation_flush`;
-`scarecrow/shutdown.py::shutdown_executor`; `scarecrow/shutdown.py::shutdown_transcriber`).
+`scarecrow/native_runtime.py::RuntimeCoordinator.dispatch_operation`).
 Terminal close is serialized by the coordinator and executor; unresolved
 lifecycle leases still use the existing bounded quarantine path.
 
@@ -175,10 +175,10 @@ durable close, drains only results already admitted, shuts down the batch
 executor and transcriber, writes metrics/end metadata, finalizes the session,
 clears capture slots and the writer lease, and only then publishes capture
 closed. Compression, diarization, summary, and final `.active` release occur
-after capture closure. The TUI step inventory remains
-`scarecrow/shutdown.py::CLEANUP_STEP_NAMES`; the finalized-artifact boundary
-and marker release are owned by
-`scarecrow/pipeline.py::run_finalized_artifact_pipeline`.
+after capture closure. Terminal cleanup ordering and the `.active` marker
+release are owned by the native coordinator and executor
+(`scarecrow/native_runtime.py::RuntimeCoordinator.dispatch_operation`;
+`scarecrow/capture_executor.py::CaptureExecutor._run_terminal`).
 
 `discard-quit` follows the same hardware closure prefix but skips transcript
 flush, metrics, and end-header; it may rename only after closure. If rename

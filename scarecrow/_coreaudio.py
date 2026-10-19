@@ -299,16 +299,6 @@ def list_device_ids() -> list[int]:
     return list(devs)
 
 
-def find_device_by_name(name_substring: str) -> int | None:
-    """Find a CoreAudio device ID by name substring (case-insensitive)."""
-    needle = name_substring.lower()
-    for d in list_device_ids():
-        name = get_string_property(d, PROP_DEVICE_NAME)
-        if name and needle in name.lower():
-            return d
-    return None
-
-
 def get_default_output_device() -> tuple[int, str | None]:
     """Return (device_id, uid) for the current default output device."""
     prop = AudioObjectPropertyAddress(

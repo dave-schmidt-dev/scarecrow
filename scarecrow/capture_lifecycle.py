@@ -226,26 +226,6 @@ class CaptureLifecycle:
         """
         return bool(getattr(self._executor, "runs_inline", False))
 
-    def replace_executor(
-        self, executor: Executor, *, owns_executor: bool = False
-    ) -> None:
-        """Replace an idle lifecycle executor.
-
-        Callers may only replace the executor before admitting work so an
-        operation can never move between execution pools mid-lease.
-        """
-        with self._lock:
-            if self._active is not None:
-                raise LifecycleError(
-                    "cannot replace executor while an operation is active"
-                )
-            previous = self._executor
-            previous_owned = self._owns_executor
-            self._executor = executor
-            self._owns_executor = owns_executor
-        if previous_owned:
-            previous.shutdown(wait=False, cancel_futures=True)
-
     def dispatch_operation(
         self,
         kind: OperationKind | str,
@@ -591,70 +571,3 @@ __all__ = [
     "OperationState",
     "OperationToken",
 ]
-
-
-def _dispatch_rebuild_operation(
-    app,
-    kind: OperationKind,
-    transaction: object,
-    on_commit: Callable[[object], None],
-    on_error: Callable[[Exception], None],
-    *,
-    operation_id: str,
-    label: str,
-) -> None:
-    """Admit one device/AEC rebuild and marshal its commit to Textual.
-
-    Production calls use the lifecycle's thread-pool worker, so hardware
-    preparation is never performed on the Textual loop and the operation
-    lease remains active through commit. Focused tests may inject an inline
-    lifecycle executor while preserving the same admission path.
-    """
-
-    def execute(token: OperationToken) -> object:
-        prepared = transaction.prepare()
-        active = app._runtime_owner.lifecycle.active
-        if (
-            active is None
-            or active.token.operation_id != token.operation_id
-            or active.expired
-        ):
-            transaction.rollback()
-            raise RuntimeError(f"{label} lifecycle lease is stale")
-        committed = threading.Event()
-        commit_error: list[BaseException] = []
-
-        def commit_on_loop() -> None:
-            try:
-                on_commit(prepared)
-            except BaseException as exc:
-                commit_error.append(exc)
-            finally:
-                committed.set()
-
-        if app._runtime_owner.lifecycle.runs_inline:
-            commit_on_loop()
-        else:
-            app.call_from_thread(commit_on_loop)
-        if not committed.wait(max(0.1, token.deadline - time.monotonic())):
-            transaction.rollback()
-            raise TimeoutError(f"{label} commit timed out")
-        if commit_error:
-            raise commit_error[0]
-        return prepared
-
-    def complete(outcome) -> None:
-        if not outcome.ok:
-            error = RuntimeError(outcome.error or f"{label} failed")
-            if getattr(app, "_thread_id", None) == threading.get_ident():
-                on_error(error)
-            else:
-                app._post_to_ui(on_error, error)
-
-    app._runtime_owner.dispatch_capture_operation(
-        kind,
-        execute,
-        operation_id=operation_id,
-        deadline=30.0,
-        on_complete=complete,
-    )

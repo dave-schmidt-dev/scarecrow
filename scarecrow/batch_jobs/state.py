@@ -60,14 +60,6 @@ class BatchJobLedger:
     def source_future(self, source: str) -> Future | None:
         return self.current[source]
 
-    def set_source_future(self, source: str, future: Future | None) -> None:
-        with self.lock:
-            self._guard_mutation()
-            self.current[source] = future
-
-    def source_queue(self, source: str) -> list[Future]:
-        return self.queues[source]
-
     def discard(self, future: Future) -> None:
         with self.lock:
             self._guard_mutation()

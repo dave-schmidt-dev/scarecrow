@@ -99,10 +99,6 @@ class ResourceGraph:
         """Return operation-local resources, if any."""
         return self._prepared.get(operation_id)
 
-    def release_prepared(self, operation_id: str) -> object | None:
-        """Forget operation-local resources after commit or rollback."""
-        return self._prepared.pop(operation_id, None)
-
     def quarantine(
         self,
         name: str,

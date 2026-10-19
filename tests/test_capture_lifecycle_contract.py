@@ -70,7 +70,6 @@ def test_contract_is_explicitly_migration_state_and_source_cited() -> None:
         "scarecrow/native_runtime.py::ScarecrowHeadlessCaptureOwner",
         "scarecrow/audio_plane.py::AudioPlane",
         "scarecrow/capture_rotation.py::RotationTransaction",
-        "scarecrow/shutdown.py::CLEANUP_STEP_NAMES",
     ):
         assert source in text
 

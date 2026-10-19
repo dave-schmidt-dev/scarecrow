@@ -13,7 +13,6 @@ import numpy as np
 
 from scarecrow import config
 from scarecrow.native_runtime import EventName, RuntimeState
-from scarecrow.shutdown import _format_elapsed
 from scarecrow.transcriber import client
 from tests.native_pipeline_harness import (
     _bounded_wait,
@@ -58,7 +57,6 @@ async def test_info_bar_renders_idle_state():
         response = command(owner, "status")
         assert response.ok and response.state is RuntimeState.IDLE
         assert owner.elapsed == owner.word_count == 0
-        assert _format_elapsed(owner.elapsed) == "00:00:00"
 
 
 async def test_info_bar_renders_word_count():
@@ -74,7 +72,7 @@ async def test_info_bar_renders_elapsed_time():
     async with native_pipeline(with_runtime=True, raw_only=True) as owner:
         owner._started_at -= 3661
         event = meter(owner)
-        assert _format_elapsed(int(event.payload["elapsed"])) == "01:01:01"
+        assert int(event.payload["elapsed"]) == 3661
 
 
 async def test_info_bar_renders_recording_state_label():

@@ -528,21 +528,6 @@ class LiveSummaryScheduler(
             self._child = child
         return child
 
-    def _publish_stored(
-        self,
-        status: str,
-        generation: int | None = None,
-        projection: str | None = None,
-    ) -> None:
-        """Publish the stored pass A sections under a non-ok status."""
-        with self._lock:
-            if generation is not None and not self._valid_generation(generation):
-                return
-            stored = self._stored_state
-            from scarecrow.live_summary_annotations import compose
-
-            self._publish_locked(compose(stored, self._overlays), stored, status)
-
     def _fold(self, ops, entries) -> LiveSpeakerState:
         try:
             return fold(ops, entries)

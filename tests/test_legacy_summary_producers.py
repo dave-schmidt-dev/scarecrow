@@ -16,10 +16,8 @@ from scarecrow.legacy_summary.pipeline import (
     deliberate_legacy_default,
 )
 from scarecrow.pipeline import (
-    FinalizedArtifact,
     NativePipelineControlRequestedError,
     NativePipelineIncompleteError,
-    run_finalized_artifact_pipeline,
     run_native_post_session_pipeline,
 )
 from scarecrow.summarizer import (
@@ -208,20 +206,23 @@ def test_native_control_preserves_checkpoint_and_never_generates(producer):
     assert backend.calls == [] and original_hashes(session) == before
 
 
-def test_actual_cli_and_finalized_consumer_preserve_originals(producer):
+def test_actual_cli_consumer_preserves_originals(producer):
     from scarecrow.__main__ import _summarize_existing_session
 
     session, backend = producer
-    first = _summarize_existing_session(
+    originals = {
+        name: (session.session_dir / name).read_bytes()
+        for name in ("audio.wav", "transcript.jsonl")
+    }
+    result = _summarize_existing_session(
         session.session_dir, n_segments=1, backend=None, model=None
     )
-    before = original_hashes(session)
-    result = run_finalized_artifact_pipeline(
-        FinalizedArtifact(session, 1, False, False)
+    assert result.is_file()
+    assert all(
+        (session.session_dir / name).read_bytes() == raw
+        for name, raw in originals.items()
     )
-    assert result.summary_path.is_file() and result.summary_path != first
-    assert original_hashes(session) == before and session.released == 1
-    assert len(backend.calls) == 2
+    assert len(backend.calls) == 1
 
 
 async def test_actual_tui_post_exit_consumer_preserves_originals(producer):

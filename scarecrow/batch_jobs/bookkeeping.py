@@ -1,6 +1,6 @@
 """
 Breaker-probe admission/settlement, clock/sample-rate helpers, and small future-set
-queries (pending/both-done/snapshot/drop) -- called from, but not the hottest path of,
+queries (pending/snapshot/drop) -- called from, but not the hottest path of,
 submit().
 """
 
@@ -15,13 +15,9 @@ from .models import BatchLossSnapshot, BatchSnapshot
 class _BookkeepingMixin:
     """
     Breaker-probe admission/settlement, clock/sample-rate helpers, and small future-set
-    queries (pending/both-done/snapshot/drop) -- called from, but not the hottest path
+    queries (pending/snapshot/drop) -- called from, but not the hottest path
     of, submit().
     """
-
-    def _both_done(self) -> bool:
-        """Convenience wrapper: neither source has an in-flight future."""
-        return not self._has_inflight("mic") and not self._has_inflight("sys")
 
     def _has_pending(self) -> bool:
         """app.py origin: ``bool(self._batch_futures)`` cleanup-needed gate

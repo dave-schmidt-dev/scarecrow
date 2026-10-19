@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
-import shutil
 import sys
 import time
 from pathlib import Path
@@ -22,65 +20,6 @@ configure_runtime_environment()
 # ``_max_ondisk_segment`` — used only transitively by the leaf — from being
 # stripped as an unused import by ruff ``--fix``/vulture.
 __all__ = ["_count_segments", "_max_ondisk_segment"]
-
-
-def _project_root() -> Path:
-    """Repository root (parent of the ``scarecrow`` package)."""
-    return Path(__file__).resolve().parent.parent
-
-
-def _debug_log_path() -> Path:
-    """Project-local runtime debug log (``<repo>/.logs/scarecrow.log``)."""
-    return _project_root() / ".logs" / "scarecrow.log"
-
-
-def _legacy_debug_log_path() -> Path:
-    """Pre-migration location; left in place after a copy."""
-    return Path.home() / ".cache" / "scarecrow" / "debug.log"
-
-
-def _prepare_debug_log() -> Path:
-    """Return the project-local log path, copying the legacy rotation once.
-
-    New runs write to ``<repo>/.logs/scarecrow.log``. If that file does not
-    exist yet and ``~/.cache/scarecrow/debug.log`` does, the legacy file is
-    and its rotations are copied into place. Sources are left unchanged — not
-    deleted or renamed — and the one-time notice says so explicitly.
-    """
-    log_path = _debug_log_path()
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(log_path.parent, 0o700)
-    if log_path.exists():
-        return log_path
-    legacy = _legacy_debug_log_path()
-    if not legacy.is_file():
-        return log_path
-    copied = 0
-    try:
-        for source in sorted(legacy.parent.glob("debug.log*")):
-            suffix = source.name[len("debug.log") :]
-            destination = log_path.with_name(log_path.name + suffix)
-            if destination.exists():
-                continue
-            shutil.copy2(source, destination)
-            copied += 1
-            with contextlib.suppress(OSError):
-                os.chmod(destination, 0o600)
-    except OSError as exc:
-        print(
-            f"warning: could not copy the legacy log at {legacy}: {exc}",
-            file=sys.stderr,
-        )
-        return log_path
-    if copied:
-        print(
-            f"note: copied {copied} old log file(s) from {legacy.parent} into "
-            f"{log_path.parent}. The originals were left in place; remove that "
-            "directory yourself when you no longer want the duplicate.",
-            file=sys.stderr,
-        )
-    return log_path
 
 
 # ---------------------------------------------------------------------------

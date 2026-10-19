@@ -378,7 +378,6 @@ TEST_FILES=(
   tests/test_app_recording_preflight.py
   tests/test_app_recording_pause_resume.py
   tests/test_app_recording_rotation.py
-  tests/test_app_format_elapsed.py
   tests/test_app_pause_resume.py
   tests/test_app_vad_events.py
   tests/test_app_echo_ordering.py

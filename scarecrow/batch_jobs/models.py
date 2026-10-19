@@ -106,14 +106,6 @@ class BatchLossLedger:
         if samples and sample_rate > 0:
             self.dropped_audio_seconds += samples / sample_rate
 
-    @property
-    def total_drops(self) -> int:
-        return sum(
-            value
-            for name, value in vars(self).items()
-            if name != "dropped_audio_seconds" and isinstance(value, int)
-        )
-
     def as_dict(self) -> dict[str, float]:
         return dict(vars(self))
 

@@ -264,12 +264,6 @@ class SystemAudioCapture(
             return self._aec_gap_missed_frames
 
     @property
-    def aec_gap_duration_seconds(self) -> float:
-        """Cumulative duration of accounted AEC gaps."""
-        with self._lock:
-            return self._aec_gap_duration_seconds
-
-    @property
     def aec_gap_events(self) -> tuple[dict[str, object], ...]:
         """Structured start/end markers for tests and session diagnostics."""
         with self._lock:

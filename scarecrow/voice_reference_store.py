@@ -274,10 +274,6 @@ class VoiceReferenceStore:
         """Monotonic count of persisted mutations."""
         return self._data.get("revision", 0)
 
-    def library_bytes(self) -> bytes:
-        """Exact persisted library bytes (empty before the first write)."""
-        return self.path.read_bytes() if self.path.exists() else b""
-
     def remember_on(self) -> bool:
         """Remember preference; ON until the owner explicitly turns it OFF."""
         return self._data.get("prefs", {}).get("remember_on", True) is True

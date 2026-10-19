@@ -8,7 +8,6 @@ from unittest.mock import patch
 import pytest
 
 from scarecrow.native_runtime import CommandName, RuntimeCommand
-from scarecrow.pipeline import FinalizedArtifact, run_finalized_artifact_pipeline
 from tests.helpers import _read_jsonl
 from tests.native_pipeline_harness import (
     inject_mic_burst,
@@ -60,7 +59,7 @@ async def test_mn_command_sets_pending_name() -> None:
 
 
 async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
-    """Native Stop closes both actual archives before rename and FLAC derivatives."""
+    """Native Stop closes both actual archives before rename."""
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
         session, mic, system = owner.session, owner.audio_recorder, owner.sys_capture
         aec, batch = owner.aec_capture, owner._batch
@@ -102,17 +101,7 @@ async def test_mn_finalize_rename_moves_dir_only_after_durable_close() -> None:
         assert renamed_dir.exists() and not original_dir.exists()
         assert renamed_dir.name.endswith("_justin-and-tom")
         assert session.active_marker_path.exists() and owner.post_processing_pending
-        # Genuine downstream maintenance compression; skip_summary also skips
-        # neural diarization. This does not fabricate a native processing receipt.
-        result = run_finalized_artifact_pipeline(
-            FinalizedArtifact(session, 1, True, True),
-            progress_callback=lambda _message: None,
-        )
-        assert result.skipped
         owner.complete_postprocessing()
-        derivatives = list((renamed_dir / "legacy_derivatives").glob("*/audio*.flac"))
-        assert {p.name for p in derivatives} == {"audio.flac", "audio_sys.flac"}
-        assert len(derivatives) == 2 and derivatives[0].parent != derivatives[1].parent
         assert all(
             (renamed_dir / name).read_bytes() == raw
             for name, raw in original_wavs.items()

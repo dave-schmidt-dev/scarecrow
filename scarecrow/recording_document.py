@@ -690,21 +690,6 @@ class RecordingDocument:
         ]
         return "\n".join(lines)
 
-    def page_entries(
-        self,
-        cursor: int = 0,
-        byte_budget: int = DEFAULT_PAGE_BYTES,
-        *,
-        request_id: str = "",
-        command_name: str = "recording_document",
-        state_str: str = "idle",
-    ) -> tuple[list[dict[str, object]], int | None, bool]:
-        """Return entry section and next whole-document cursor."""
-        payload = budget_document_response_payload(
-            self, cursor, byte_budget, request_id, command_name, state_str
-        )
-        return payload["entries"], payload["next_cursor"], payload["has_more"]
-
     def to_summary_dict(self) -> dict[str, object]:
         """Compact presentation summary of the document."""
         from .recording_document_projection import project_recording_document
