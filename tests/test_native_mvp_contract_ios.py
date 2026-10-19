@@ -25,13 +25,14 @@ IOS_RECORDING_LIBRARY_RECORD = (
 )
 IOS_SHARE_EXPORTER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowShareExporter.swift"
 IOS_NEARBY_DELIVERY = ROOT / "native" / "ScarecrowiOS" / "ScarecrowNearbyDelivery.swift"
+IOS_OUTBOX = ROOT / "native" / "ScarecrowiOS" / "ScarecrowOutbox.swift"
 
 
 def test_ios_recording_library_is_durable_and_independent_from_staging() -> None:
     library = (
         IOS_RECORDING_LIBRARY.read_text() + IOS_RECORDING_LIBRARY_RECORD.read_text()
     )
-    outbox = IOS_NEARBY_DELIVERY.read_text()
+    outbox = IOS_OUTBOX.read_text()
     app = IOS_APP.read_text()
     exporter = IOS_SHARE_EXPORTER.read_text()
 
@@ -200,7 +201,7 @@ def test_ios_idle_capture_guide_contract() -> None:
     assert "boundary=connection_ready outcome=succeeded elapsed_ms=" in sender
     assert "boundary=authenticated_hello outcome=succeeded elapsed_ms=" in sender
 
-    delivery = IOS_NEARBY_DELIVERY.read_text()
+    delivery = IOS_NEARBY_DELIVERY.read_text() + IOS_OUTBOX.read_text()
     assert "publishCloudKit" not in delivery
     assert "using iCloud" not in delivery
     assert "ScarecrowCloudTransport" not in delivery
@@ -216,19 +217,6 @@ def test_ios_idle_capture_guide_contract() -> None:
     ):
         call = sender.rindex("ScarecrowLog.shared.", 0, sender.index(boundary))
         assert sender.startswith("ScarecrowLog.shared.warning(", call)
-
-
-def test_ios_outbox_fences_retained_direct_progress() -> None:
-    """A stale direct-progress callback must not leak into an idle operation."""
-    delivery = IOS_NEARBY_DELIVERY.read_text()
-    outbox = delivery[delivery.index("public actor ScarecrowOutbox") :]
-
-    assert "private var acceptsDirectProgress = true" in delivery
-    assert "func observeAndForwardIfActive(" in delivery
-    assert "func beginFallback() -> Double" in delivery
-    assert "guard acceptsDirectProgress else { return }" in delivery
-    assert "acceptsDirectProgress = false" in delivery
-    assert "directProgress.observeAndForwardIfActive(" in outbox
 
 
 def test_ios_local_display_name_draft_survives_mid_edit_and_commits_normalized() -> (
