@@ -101,6 +101,7 @@ final class ScarecrowModelConnectionViewModel: ObservableObject {
     static func message(for code: String) -> String {
         switch code {
         case "service_unavailable": return "Nothing is listening at that address. Start the service, then check again."
+        case "service_untrusted": return "The program at that address is not running as you, so nothing was sent to it."
         case "service_lost": return "The service closed the connection. Check it, then retry."
         case "timeout": return "The service did not answer in time."
         case "cancelled": return "The check was cancelled."

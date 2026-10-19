@@ -138,3 +138,56 @@ def test_snapshot_does_not_query_provider_for_availability(tmp_path):
     owner._app_inventory = AudioAppInventory(forbidden)
     owner._cfg = cfg
     assert owner.app_routing_available() is True
+
+
+# REAL-ROUTE M0b: a filter that can never apply is refused, never persisted.
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"routing_mode": "include"},
+        {"routing_mode": "exclude"},
+        {"routing_mode": "include", "include_bundle_ids": ["com.example.app"]},
+        {"include_bundle_ids": ["com.example.app"]},
+        {"exclude_bundle_ids": ["com.example.app"]},
+    ],
+)
+def test_production_defaults_refuse_new_app_filter(tmp_path, changes):
+    store = CapturePreferencesStore(tmp_path / "prefs.json")
+    owner = _owner(store)
+    runtime = RuntimeCoordinator(capture=owner)
+    try:
+        response = runtime.dispatch(
+            command("capture_preferences_update", changes=changes, expected_revision=0)
+        )
+        assert not response.ok
+        assert response.error == "app filtering is unavailable; choose All"
+    finally:
+        runtime.shutdown()
+    assert store.snapshot().revision == 0
+    assert store.snapshot().routing_mode == "all"
+    assert not store.path.exists()
+
+
+def test_saved_include_still_accepts_gain_and_empty_list_edits(tmp_path):
+    store = _saved_store(tmp_path)
+    owner = _owner(store)
+    gain = owner.update_capture_preferences({"mic_gain": "high"}, 2)
+    assert gain["preferences"]["mic_gain"] == "high"
+    cleared = owner.update_capture_preferences({"include_bundle_ids": []}, 3)
+    # Clearing the (already empty) list is accepted; unchanged intent keeps rev 3.
+    assert cleared["preferences"]["routing_mode"] == "include"
+    assert cleared["preferences"]["revision"] == 3
+    with pytest.raises(ValueError, match="app filtering is unavailable"):
+        owner.update_capture_preferences({"routing_mode": "exclude"}, 3)
+    assert store.snapshot().routing_mode == "include"
+    assert store.snapshot().revision == 3
+
+
+def test_open_gate_with_inventory_accepts_app_filter(tmp_path):
+    store = CapturePreferencesStore(tmp_path / "prefs.json")
+    owner = _owner(store, gate=True, provider=_provider)
+    result = owner.update_capture_preferences(
+        {"routing_mode": "include", "include_bundle_ids": ["com.example.app"]}, 0
+    )
+    assert result["preferences"]["routing_mode"] == "include"
+    assert result["preferences"]["include_bundle_ids"] == ["com.example.app"]

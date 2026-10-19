@@ -137,6 +137,26 @@ def render_version_exports(
             **provenance,
         }
     }
+
+    def collect(name: str) -> None:
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("invalid_derivative")
+        artifacts[name] = _read_regular(path)
+        receipts[name] = {
+            "available": True,
+            "sha256": digest(artifacts[name]),
+            **provenance,
+        }
+
+    def fail(name: str, code: str, exc: Exception) -> None:
+        receipts[name] = {
+            "available": False,
+            "code": code,
+            "exception_digest": digest(str(exc).encode()),
+        }
+        (directory / name).unlink(missing_ok=True)
+
     for name, print_mode in (("summary.html", False), ("summary.print.html", True)):
         try:
             html_renderer(
@@ -147,22 +167,9 @@ def render_version_exports(
                 output_name=name,
                 print_mode=print_mode,
             )
-            path = directory / name
-            if path.is_symlink() or not path.is_file():
-                raise ValueError("invalid_derivative")
-            artifacts[name] = _read_regular(path)
-            receipts[name] = {
-                "available": True,
-                "sha256": digest(artifacts[name]),
-                **provenance,
-            }
+            collect(name)
         except Exception as exc:
-            receipts[name] = {
-                "available": False,
-                "code": "render_failed",
-                "exception_digest": digest(str(exc).encode()),
-            }
-            (directory / name).unlink(missing_ok=True)
+            fail(name, "render_failed", exc)
             log.warning(
                 "Version derivative failed: render_failed %s %s",
                 name,
@@ -178,21 +185,8 @@ def render_version_exports(
             raise ValueError("print_unavailable")
         if not pdf_adapter(directory / "summary.print.html", directory / name):
             raise ValueError("pdf_unavailable")
-        path = directory / name
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("invalid_derivative")
-        artifacts[name] = _read_regular(path)
-        receipts[name] = {
-            "available": True,
-            "sha256": digest(artifacts[name]),
-            **provenance,
-        }
+        collect(name)
     except Exception as exc:
-        receipts[name] = {
-            "available": False,
-            "code": "pdf_failed",
-            "exception_digest": digest(str(exc).encode()),
-        }
-        (directory / name).unlink(missing_ok=True)
+        fail(name, "pdf_failed", exc)
         log.warning("Version derivative failed: pdf_failed %s", type(exc).__name__)
     return artifacts, receipts

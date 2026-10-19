@@ -201,9 +201,8 @@ def test_production_default_does_not_load_framework_or_promote_fixture(
                 routing_details_version=1,
             )
         )
-        assert response.ok
-        assert response.payload["routing"]["applied"] is None
-        assert response.payload["routing"]["binding"]["state"] == "unavailable"
+        # REAL-ROUTE M0b: the closed production gate refuses an inapplicable filter.
+        assert not response.ok and "app filtering is unavailable" in response.error
     finally:
         owner.close_capture_controls()
         runtime.shutdown()

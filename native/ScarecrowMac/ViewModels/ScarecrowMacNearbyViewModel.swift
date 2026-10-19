@@ -22,6 +22,8 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
     @Published public private(set) var recordingsDirectory: URL
     private let onRecordingCommitted: @MainActor @Sendable () -> Void
     private var receiver: ScarecrowNearbyReceiver?
+    /// One aggregate disk reservation ledger that outlives receiver restarts.
+    private var importQuota: ScarecrowMacImportQuota
     private var approval: CheckedContinuation<Bool, Never>?
     private var foregroundEligible = false
 
@@ -32,7 +34,9 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
     ) {
         self.keychain = keychain
         self.pairingServer = ScarecrowNearbyPairingServer(keychain: keychain)
-        self.recordingsDirectory = (recordingsDirectory ?? ScarecrowMacLibraryLocation.resolve()).standardizedFileURL
+        let directory = (recordingsDirectory ?? ScarecrowMacLibraryLocation.resolve()).standardizedFileURL
+        self.recordingsDirectory = directory
+        self.importQuota = ScarecrowMacImportQuota(recordingsDirectory: directory)
         self.onRecordingCommitted = onRecordingCommitted
         refreshPairState()
     }
@@ -106,6 +110,7 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
             return false
         }
         self.recordingsDirectory = recordingsDirectory.standardizedFileURL
+        importQuota = ScarecrowMacImportQuota(recordingsDirectory: self.recordingsDirectory)
         reconcileTransferListener()
         return true
     }
@@ -155,6 +160,7 @@ public final class ScarecrowMacNearbyViewModel: ObservableObject {
                 pair: pair,
                 identity: try keychain.loadOrCreateIdentity(),
                 committer: ScarecrowMacCanonicalCommitter(recordingsDirectory: recordingsDirectory),
+                quota: importQuota,
                 onStatus: { [weak self] event in
                     Task { @MainActor in self?.receive(event) }
                 },

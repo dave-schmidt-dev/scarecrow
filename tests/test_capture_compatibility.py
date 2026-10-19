@@ -27,6 +27,7 @@ from tests._native_runtime_support import (
     _HeadlessTranscriber,
     _RotatingHeadlessBatch,
     command,
+    filterable_inventory,
 )
 
 
@@ -273,7 +274,7 @@ def test_default_tui_plane_retarget_and_recovery_gap_preserve_unqualified_pcm(tm
 
 
 def test_fresh_all_pcm_then_unsupported_filtered_intent_fences_sys(tmp_path):
-    fixture = owner_fixture(tmp_path)
+    fixture = owner_fixture(tmp_path, app_inventory=filterable_inventory())
     try:
         assert fixture.runtime.dispatch(command("start")).ok
         emit(fixture.owner._aec_capture)

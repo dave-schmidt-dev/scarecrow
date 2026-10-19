@@ -92,6 +92,7 @@ final class ScarecrowModelConnectionTests: XCTestCase {
         model.model = "m"
         for (code, fragment) in [("service_unavailable", "Nothing is listening"),
                                  ("authentication_required", "Credentials are not supported"),
+                                 ("service_untrusted", "nothing was sent"),
                                  ("contract_unavailable", "unavailable"),
                                  ("timeout", "did not answer")] {
             service.probeResults = [.success(state(.failed(code)))]

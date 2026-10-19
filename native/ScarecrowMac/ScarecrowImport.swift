@@ -223,7 +223,7 @@ public actor ScarecrowMacCanonicalCommitter {
     }
 
     public func createNearbyStagingDirectory() throws -> URL {
-        try FileManager.default.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
+        try ScarecrowPrivateFiles.createDirectory(at: recordingsDirectory)
         guard isDirectoryWithoutFollowingSymlinks(recordingsDirectory) else {
             throw ScarecrowNearbyError.integrityMismatch
         }
@@ -233,10 +233,10 @@ public actor ScarecrowMacCanonicalCommitter {
                 throw ScarecrowNearbyError.integrityMismatch
             }
         } else {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+            try ScarecrowPrivateFiles.createDirectory(at: root, withIntermediateDirectories: false)
         }
         let stage = root.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
-        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+        try ScarecrowPrivateFiles.createDirectory(at: stage, withIntermediateDirectories: false)
         guard isDirectoryWithoutFollowingSymlinks(stage) else {
             throw ScarecrowNearbyError.integrityMismatch
         }
@@ -286,12 +286,12 @@ public actor ScarecrowMacCanonicalCommitter {
     ) throws -> ScarecrowMacCanonicalCommitResult {
         let transferStage = recordingsDirectory.appendingPathComponent(".native-import-staging", isDirectory: true)
             .appendingPathComponent("data-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: transferStage, withIntermediateDirectories: true)
+        try ScarecrowPrivateFiles.createDirectory(at: transferStage)
         let audioURL = transferStage.appendingPathComponent("audio.wav")
         let eventsURL = transferStage.appendingPathComponent("iphone_events.jsonl")
         do {
-            try package.audioData.write(to: audioURL, options: .atomic)
-            if let data = package.eventsData { try data.write(to: eventsURL, options: .atomic) }
+            try package.audioData.writeOwnerOnly(to: audioURL)
+            if let data = package.eventsData { try data.writeOwnerOnly(to: eventsURL) }
             let result = try commitStaged(
                 .init(
                     document: package.document,
@@ -328,7 +328,7 @@ public actor ScarecrowMacCanonicalCommitter {
             throw ScarecrowNearbyError.integrityMismatch
         }
 
-        try FileManager.default.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
+        try ScarecrowPrivateFiles.createDirectory(at: recordingsDirectory)
         let indexURL = recordingsDirectory.appendingPathComponent(".native-import-index.json")
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -406,9 +406,9 @@ public actor ScarecrowMacCanonicalCommitter {
 
         onProgress(.init(phase: .importingPackage, message: "Committing phone recording", fraction: 0.72))
         let stagingRoot = recordingsDirectory.appendingPathComponent(".native-import-staging", isDirectory: true)
-        try FileManager.default.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+        try ScarecrowPrivateFiles.createDirectory(at: stagingRoot)
         let stage = stagingRoot.appendingPathComponent("\(document.sessionID)-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
+        try ScarecrowPrivateFiles.createDirectory(at: stage)
         do {
             try testingBeforeVerifiedCopy?()
             try copyVerifiedFile(
@@ -425,12 +425,12 @@ public actor ScarecrowMacCanonicalCommitter {
                 let events = try ScarecrowEventsAsset.decodeCanonicalJSONL(
                     Data(contentsOf: stage.appendingPathComponent("iphone_events.jsonl"), options: .mappedIfSafe))
                 try events.legacyTranscriptJSONL(sessionDirectory: destination.lastPathComponent)
-                    .write(to: stage.appendingPathComponent("transcript.jsonl"), options: .atomic)
+                    .writeOwnerOnly(to: stage.appendingPathComponent("transcript.jsonl"))
             } else {
-                try Data().write(to: stage.appendingPathComponent("iphone_events.jsonl"), options: .atomic)
+                try Data().writeOwnerOnly(to: stage.appendingPathComponent("iphone_events.jsonl"))
                 try ScarecrowEventsAsset(events: []).legacyTranscriptJSONL(
                     sessionDirectory: destination.lastPathComponent)
-                    .write(to: stage.appendingPathComponent("transcript.jsonl"), options: .atomic)
+                    .writeOwnerOnly(to: stage.appendingPathComponent("transcript.jsonl"))
             }
             let receipt = PhoneImportReceipt(
                 sessionID: document.sessionID,
@@ -441,10 +441,9 @@ public actor ScarecrowMacCanonicalCommitter {
                 eventsByteCount: document.eventsBytes,
                 importedAt: Date(),
                 eventCounts: eventCounts)
-            try receipt.canonicalData().write(
-                to: stage.appendingPathComponent("phone_import.json"), options: .atomic)
+            try receipt.canonicalData().writeOwnerOnly(to: stage.appendingPathComponent("phone_import.json"))
             let marker = try ScarecrowNativeImportMarker.make()
-            try marker.data.write(to: stage.appendingPathComponent(".active"), options: .atomic)
+            try marker.data.writeOwnerOnly(to: stage.appendingPathComponent(".active"))
             try synchronizeCanonicalDirectory(stage)
             try permit.checkCurrent()
             try FileManager.default.moveItem(at: stage, to: destination)
@@ -532,7 +531,7 @@ public actor ScarecrowMacCanonicalCommitter {
         try JSONSerialization.data(
             withJSONObject: object,
             options: [.sortedKeys, .withoutEscapingSlashes]
-        ).write(to: url, options: .atomic)
+        ).writeOwnerOnly(to: url)
         try durability.synchronizeFile(at: url)
         try durability.synchronizeDirectory(at: recordingsDirectory)
     }
@@ -695,7 +694,7 @@ public actor ScarecrowMacCanonicalCommitter {
 
     private func quarantine(stage: URL, sessionID: String, digest: String) throws {
         let root = recordingsDirectory.appendingPathComponent(".native-import-quarantine", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try ScarecrowPrivateFiles.createDirectory(at: root)
         try FileManager.default.moveItem(
             at: stage,
             to: root.appendingPathComponent("\(sessionID)-\(digest.prefix(16))-\(UUID().uuidString)"))
@@ -703,11 +702,11 @@ public actor ScarecrowMacCanonicalCommitter {
 
     private func quarantineIncomingCollision(_ package: ScarecrowMacCanonicalStagedPackage) throws {
         let stagingRoot = recordingsDirectory.appendingPathComponent(".native-import-staging", isDirectory: true)
-        try FileManager.default.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+        try ScarecrowPrivateFiles.createDirectory(at: stagingRoot)
         let stage = stagingRoot.appendingPathComponent(
             "\(package.document.sessionID)-\(UUID().uuidString)",
             isDirectory: true)
-        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
+        try ScarecrowPrivateFiles.createDirectory(at: stage)
         do {
             try copyVerifiedFile(
                 package.audioURL,
@@ -724,7 +723,7 @@ public actor ScarecrowMacCanonicalCommitter {
                     digest: eventsDigest)
             }
             let manifestURL = stage.appendingPathComponent("manifest.json")
-            try package.document.canonicalData().write(to: manifestURL, options: .atomic)
+            try package.document.canonicalData().writeOwnerOnly(to: manifestURL)
             try durability.synchronizeFile(at: manifestURL)
             try durability.synchronizeDirectory(at: stage)
             try quarantine(

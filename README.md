@@ -647,7 +647,12 @@ before Recordings refresh without admitting processing. Pending recordings send
 one at a time, oldest first, when the app becomes active, after preparation and on
 pairing; "Retry all (n)" sends them on demand. Only a Mac content rejection is
 terminal: phone-side receipt or integrity faults stay retryable, and a rejected row
-keeps Share Audio and rename.
+keeps Share Audio and rename. The Mac reserves twice each package's declared bytes
+(stage plus canonical copy) across all in-flight transfers and refuses one that would
+leave under 5 GiB free (`ScarecrowImportQuota.swift`); the refusal closes the
+connection, so the phone retries later. A pairing peer must finish the commit/reveal
+exchange within the 10 s handshake lease or lose the single pairing slot; after a
+verified reveal the human code check is bounded by the two-minute window.
 
 The [saved-recording contract](docs/ios-mac-saved-recording-contract.md) defines
 UUID/manifest/source/receipt identities, immutable originals, revisioned document
@@ -751,7 +756,9 @@ fixtures and decoded values cannot activate production routing.
 `ROUTING_HOST_GATE_OPEN` remains false. Fresh **All** capture retains the existing
 unfiltered/AEC path without requiring app inventory or filter qualification. A
 failed include/exclude operation fences system delivery instead of silently
-switching to All. Returning from an attempted filter to All requires admitted
+switching to All. While the gate is closed the recorder refuses to save a new
+Only/Except filter; gain edits and All remain accepted, and an existing saved
+filter is reported, never rewritten. Returning from an attempted filter to All requires admitted
 same-tap restoration/readback; failed restoration retains that fence. This is the
 rollback path, not permission to flip the global gate. Filtering changes the AEC
 reference: unselected/own playback can receive less echo cancellation, and direct
@@ -1535,7 +1542,9 @@ connection). Adapters bind only the native APIs in the pinned compatibility cont
 `scarecrow/components/connections.py`); a missing or changed contract makes every
 adapter unavailable. `components/endpoint_policy.py` accepts only literal
 `http://127.0.0.1[:port]` or `http://[::1][:port]` (no names, credentials, paths,
-redirects, or proxies) and bounds time, size and cancellation. Discovery is GET-only
+redirects, or proxies), bounds time, size and cancellation, and sends nothing until
+psutil shows the accepted server socket belongs to a process running as this user
+(`service_untrusted` otherwise, so a port squatter never sees a transcript). Discovery is GET-only
 with no transcript; `summarizer/service_backends.py` generates non-streaming, freezes a
 request snapshot per attempt, and refuses unsupported context/output/tool responses
 rather than falling back. Models shows a "Local model service" section over
@@ -1543,4 +1552,5 @@ rather than falling back. Models shows a "Local model service" section over
 imported into server stores.
 
 Gate: tests/test_local_model_connections.py, tests/test_service_summarizer.py,
-tests/test_service_job_snapshots.py, native ScarecrowModelConnectionTests.
+tests/test_service_job_snapshots.py, tests/test_service_endpoint_peer_auth.py, native
+ScarecrowModelConnectionTests.
