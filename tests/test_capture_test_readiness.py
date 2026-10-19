@@ -29,7 +29,7 @@ from scarecrow.native_bridge import (
 )
 from scarecrow.native_runtime import RuntimeState
 from tests._native_runtime_support import _MIC_AMPLITUDE, _SYS_AMPLITUDE
-from tests.helpers import _read_jsonl
+from tests.helpers import _read_jsonl, wait_until_async
 from tests.native_pipeline_harness import (
     inject_mic_burst,
     inject_sys_burst,
@@ -215,18 +215,16 @@ async def test_capture_readiness_bridge_lifecycle(
             # Without this, several virtual seconds injected before the first
             # poll can replay raw and cleaned copies with identical text keys.
             inject_sys_burst(owner, amplitude=0, loud_chunks=0, silent_chunks=1)
-            deadline = time.monotonic() + 2
-            while owner._pending_raw_flush or owner._stt_source_kind != "aec":
-                assert time.monotonic() < deadline
+
+            def aec_ready():
                 owner.poll()
-                await asyncio.sleep(0.005)
+                return not owner._pending_raw_flush and owner._stt_source_kind == "aec"
+
+            await wait_until_async(aec_ready, timeout=2)
             assert not _events(owner)
             # PCM injection runs faster than wall time. Let the first VAD drain
             # advance its real window stamp before later replaying identical text.
-            deadline = time.monotonic() + 2
-            while int(owner.elapsed) == 0:
-                assert time.monotonic() < deadline
-                await asyncio.sleep(0.01)
+            await wait_until_async(lambda: int(owner.elapsed) > 0, interval=0.01)
             baseline = len(_events(owner))
             inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
             inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
@@ -256,10 +254,9 @@ async def test_capture_readiness_bridge_lifecycle(
             # Identical source/text in the same recording second is deliberately
             # deduplicated. Wait for a new real recording second, never replay an
             # old event as evidence of resumed capture.
-            deadline = time.monotonic() + 2
-            while int(owner.elapsed) <= prior_second:
-                assert time.monotonic() < deadline
-                await asyncio.sleep(0.01)
+            await wait_until_async(
+                lambda: int(owner.elapsed) > prior_second, interval=0.01
+            )
             # Replay the same source sequence used before Pause, so source
             # ordering is not an extra changing variable in this lifecycle check.
             inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
@@ -294,10 +291,7 @@ async def test_capture_readiness_bridge_lifecycle(
                     assert len(pcm) > fenced_count
             # The active marker belongs to deferred model work until that work
             # completes; audio closure above is never inferred from this marker.
-            deadline = time.monotonic() + 2
-            while not model_completions:
-                assert time.monotonic() < deadline
-                await asyncio.sleep(0.005)
+            await wait_until_async(lambda: model_completions)
             assert runtime.state is RuntimeState.PROCESSING
             assert session.active_marker_path.exists()
             owner.complete_postprocessing()

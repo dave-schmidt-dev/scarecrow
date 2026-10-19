@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import socket
-import tempfile
 import threading
 import time
-from collections.abc import Iterator
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
@@ -29,10 +27,9 @@ from tests._native_bridge_support import _BridgeCapture, recv_frame
 
 
 @pytest.fixture
-def short_socket_path() -> Iterator[Path]:
+def short_socket_path(short_socket_dir: Path) -> Path:
     """Provide a test-owned Unix socket path below macOS's length limit."""
-    with tempfile.TemporaryDirectory(prefix="scb-", dir="/tmp") as directory:
-        yield Path(directory) / "bridge.sock"
+    return short_socket_dir / "bridge.sock"
 
 
 def test_stop_is_stopping_until_close_completes_terminal_cleanup(

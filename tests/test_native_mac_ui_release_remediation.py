@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.helpers import suite_test_files
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -133,9 +135,8 @@ def test_audio_entry_has_one_identifier_and_actual_journey_assertion():
 
 
 def test_release_regression_is_registered_once():
-    runner = (ROOT / "scripts/run_test_suite.sh").read_text()
-    files = runner.split("TEST_FILES=(", 1)[1].split(")", 1)[0]
-    assert files.split().count("tests/test_native_mac_ui_release_remediation.py") == 1
+    gate = suite_test_files()
+    assert gate.count("tests/test_native_mac_ui_release_remediation.py") == 1
     for path in ["native_mac_ui_gate.py", "native_mac_ui_evidence.py"]:
         ast.parse((ROOT / "scripts" / path).read_text())
 

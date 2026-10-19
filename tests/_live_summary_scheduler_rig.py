@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +14,7 @@ from scarecrow.live_summary import (
     PASS_B_SYSTEM,
     LiveSummaryScheduler,
 )
+from tests.helpers import wait_until
 
 RATE = 16000
 
@@ -96,10 +96,7 @@ def append_event(directory: Path, event: dict[str, object]) -> None:
 
 
 def wait_for(predicate, timeout: float = 6.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        assert time.monotonic() < deadline, "timed out"
-        time.sleep(0.005)
+    wait_until(predicate, timeout=timeout)
 
 
 class Signals:

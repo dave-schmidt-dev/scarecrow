@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from tests.helpers import suite_test_files
+
 ROOT = Path(__file__).resolve().parents[1]
 MAC = ROOT / "native" / "ScarecrowMac"
 
@@ -80,13 +82,12 @@ def test_offscreen_native_fixtures_and_python_contract_are_registered():
     render = (
         ROOT / "native/ScarecrowMacTests/ScarecrowRecordingRenderTests.swift"
     ).read_text()
-    runner = (ROOT / "scripts/run_test_suite.sh").read_text()
     assert "SCARECROW_RECORDINGS_RENDER_DIR" in render
     assert "NSHostingView" in render
     assert "bitmapImageRepForCachingDisplay" in render
     assert "[900, 380]" in render
     assert "colors.count" in render
-    assert "tests/test_recording_library_ui_contract.py" in runner
+    assert "tests/test_recording_library_ui_contract.py" in suite_test_files()
 
 
 def test_legacy_recovery_notice_routes_to_filter_and_requires_new_run_confirmation():

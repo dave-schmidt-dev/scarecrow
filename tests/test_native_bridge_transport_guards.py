@@ -5,14 +5,11 @@ from __future__ import annotations
 import ctypes
 import io
 import os
-import shutil
 import socket
 import stat
 import sys
-import tempfile
 import threading
 import time
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -31,16 +28,6 @@ from tests._native_bridge_support import _BridgeCapture, recv_frame
 
 _TOKEN = "synthetic-owner-token"
 _HELLO = {"protocol": BRIDGE_PROTOCOL, "versions": [BRIDGE_VERSION], "type": "hello"}
-
-
-@pytest.fixture
-def short_dir() -> Iterator[Path]:
-    """A private directory short enough for an AF_UNIX path (104 bytes)."""
-    directory = Path(tempfile.mkdtemp(prefix="scg-", dir="/tmp"))
-    try:
-        yield directory
-    finally:
-        shutil.rmtree(directory, ignore_errors=True)
 
 
 def _runtime() -> RuntimeCoordinator:
@@ -186,8 +173,8 @@ def test_missing_or_oversized_stdin_token_fails_closed(monkeypatch, payload) -> 
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS")
-def test_real_worker_receives_token_without_exposing_it(short_dir: Path) -> None:
-    received = short_dir / "received"
+def test_real_worker_receives_token_without_exposing_it(short_socket_dir: Path) -> None:
+    received = short_socket_dir / "received"
     script = (
         "import os, sys, time, pathlib\n"
         # Write then rename, so the poll below never reads a half-written file.
@@ -257,9 +244,9 @@ def test_peer_rejection_policy(credentials, expected_pid, reason) -> None:
     ids=["wrong-uid", "wrong-pid"],
 )
 def test_server_closes_rejected_peer_without_reading_or_replying(
-    short_dir: Path, credentials
+    short_socket_dir: Path, credentials
 ) -> None:
-    path = short_dir / "b.sock"
+    path = short_socket_dir / "b.sock"
     server = NativeBridgeServer(
         path,
         runtime=_runtime(),
@@ -284,8 +271,8 @@ def test_server_closes_rejected_peer_without_reading_or_replying(
         _stop(server, thread)
 
 
-def test_server_accepts_owning_process_peer(short_dir: Path) -> None:
-    path = short_dir / "b.sock"
+def test_server_accepts_owning_process_peer(short_socket_dir: Path) -> None:
+    path = short_socket_dir / "b.sock"
     server = NativeBridgeServer(
         path, runtime=_runtime(), owner_token=_TOKEN, peer_pid=os.getpid()
     )
@@ -298,11 +285,11 @@ def test_server_accepts_owning_process_peer(short_dir: Path) -> None:
         _stop(server, thread)
 
 
-def test_unreadable_peer_credentials_fail_closed(short_dir: Path) -> None:
+def test_unreadable_peer_credentials_fail_closed(short_socket_dir: Path) -> None:
     def unreadable(_conn):
         raise OSError("no credentials")
 
-    path = short_dir / "b.sock"
+    path = short_socket_dir / "b.sock"
     server = NativeBridgeServer(path, runtime=_runtime(), peer_credentials=unreadable)
     entered = _instrument(server)
     thread = _serve(server)
@@ -328,14 +315,14 @@ def test_unreadable_peer_credentials_fail_closed(short_dir: Path) -> None:
 
 @pytest.mark.parametrize("bypass_depth_scan", [False, True])
 def test_nesting_bomb_is_rejected_and_worker_survives(
-    short_dir: Path, monkeypatch, bypass_depth_scan: bool
+    short_socket_dir: Path, monkeypatch, bypass_depth_scan: bool
 ) -> None:
     from scarecrow.native_bridge import connection
 
     if bypass_depth_scan:
         # Exercise the RecursionError backstop behind the depth scan.
         monkeypatch.setattr(connection, "require_bounded_depth", lambda _raw: None)
-    path = short_dir / "b.sock"
+    path = short_socket_dir / "b.sock"
     server = NativeBridgeServer(path, runtime=_runtime())
     thread = _serve(server)
     try:
@@ -377,8 +364,8 @@ def test_depth_scan_stays_linear_on_unterminated_escaped_strings() -> None:
 # D7: endpoint permissions.
 
 
-def test_socket_directory_and_socket_are_owner_only(short_dir: Path) -> None:
-    runtime_dir = short_dir / "rt"
+def test_socket_directory_and_socket_are_owner_only(short_socket_dir: Path) -> None:
+    runtime_dir = short_socket_dir / "rt"
     runtime_dir.mkdir(mode=0o755)
     os.chmod(runtime_dir, 0o755)
     path = runtime_dir / "b.sock"
@@ -392,7 +379,7 @@ def test_socket_directory_and_socket_are_owner_only(short_dir: Path) -> None:
 
 
 def test_socket_that_cannot_be_restricted_fails_closed(
-    short_dir: Path, monkeypatch
+    short_socket_dir: Path, monkeypatch
 ) -> None:
     real_chmod = os.chmod
 
@@ -402,7 +389,7 @@ def test_socket_that_cannot_be_restricted_fails_closed(
         return real_chmod(target, mode, **kwargs)
 
     monkeypatch.setattr(transport_guards.os, "chmod", chmod)
-    path = short_dir / "b.sock"
+    path = short_socket_dir / "b.sock"
     previous = os.umask(0o022)
     try:
         server = NativeBridgeServer(path, runtime=_runtime())
@@ -426,10 +413,10 @@ def test_directory_this_user_does_not_own_is_refused() -> None:
         server.close()
 
 
-def test_symlinked_socket_directory_is_refused(short_dir: Path) -> None:
-    real = short_dir / "real"
+def test_symlinked_socket_directory_is_refused(short_socket_dir: Path) -> None:
+    real = short_socket_dir / "real"
     real.mkdir(mode=0o700)
-    link = short_dir / "link"
+    link = short_socket_dir / "link"
     link.symlink_to(real)
     server = NativeBridgeServer(link / "b.sock", runtime=_runtime())
     try:
@@ -440,13 +427,13 @@ def test_symlinked_socket_directory_is_refused(short_dir: Path) -> None:
         server.close()
 
 
-def test_bound_socket_check_detects_swapped_directory(short_dir: Path) -> None:
-    directory = short_dir / "rt"
+def test_bound_socket_check_detects_swapped_directory(short_socket_dir: Path) -> None:
+    directory = short_socket_dir / "rt"
     directory.mkdir(mode=0o700)
     dir_fd = transport_guards.open_private_directory(directory)
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        directory.rename(short_dir / "moved")
+        directory.rename(short_socket_dir / "moved")
         directory.mkdir(mode=0o700)
         listener.bind(str(directory / "b.sock"))
         with pytest.raises(PermissionError, match="changed during bind"):
@@ -456,11 +443,11 @@ def test_bound_socket_check_detects_swapped_directory(short_dir: Path) -> None:
         os.close(dir_fd)
 
 
-def test_bound_socket_check_rejects_non_socket_entry(short_dir: Path) -> None:
-    dir_fd = transport_guards.open_private_directory(short_dir)
+def test_bound_socket_check_rejects_non_socket_entry(short_socket_dir: Path) -> None:
+    dir_fd = transport_guards.open_private_directory(short_socket_dir)
     try:
-        (short_dir / "b.sock").write_text("not a socket")
+        (short_socket_dir / "b.sock").write_text("not a socket")
         with pytest.raises(PermissionError, match="not this user's socket"):
-            transport_guards.secure_bound_socket(dir_fd, short_dir, "b.sock")
+            transport_guards.secure_bound_socket(dir_fd, short_socket_dir, "b.sock")
     finally:
         os.close(dir_fd)

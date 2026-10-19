@@ -142,7 +142,7 @@ capture.
 - **Headless test:** `tests/test_hw_app_routing_probe.py` imports the script with an
   injected fake API. It checks that the script refuses to run without `--i-understand`,
   writes only under `.logs/` and scratch, and always tears down the aggregate on
-  error. Register it in `scripts/run_test_suite.sh`.
+  error. The runner discovers it as `tests/test_*.py`.
 
 ### M2: Same-tap qualification producer (core milestone)
 
@@ -177,7 +177,7 @@ capture.
     `tests/test_app_aec_routing_teardown_rebuild.py` and
     `test_app_aec_routing_recovery_tiers.py` rigs.
   - The candidate id changes across capture generations.
-  - Register the file in `scripts/run_test_suite.sh`.
+  - The runner discovers the file; no registration step.
 
 ### M3: Production inventory at startup (fixes the bootstrap deadlock)
 
@@ -312,8 +312,8 @@ it.
   owner question.
 - **File size:** 500-line target, 800 ceiling. `recorder.py` is at 791 and gets no
   additions (the system path lives in `sys_audio.py` and executor modules anyway).
-- **Test registration:** every new test file goes into `scripts/run_test_suite.sh` in
-  the same commit (verify the file-count delta).
+- **Test registration:** `scripts/run_test_suite.sh` discovers every `tests/test_*.py`;
+  check the file-count delta in its summary line.
 - **Documentation:** each milestone updates the README routing paragraph where behavior
   changes and adds a HISTORY entry (main checkout).
 

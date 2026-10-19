@@ -37,6 +37,7 @@ from scarecrow.recording_document_io import load_source_entries
 from scarecrow.session import Session
 from scarecrow.speaker_library import SampleMeta, SpeakerLibrary, migrate_library
 from scarecrow.speaker_library.primitives import EMBEDDING_MODEL_ID
+from tests.helpers import wait_until
 
 RATE = 16000
 
@@ -116,10 +117,7 @@ def detector(embedder, library=None, **kw) -> LiveSpeakerDetector:
 
 
 def wait_for(predicate, timeout: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        assert time.monotonic() < deadline, "timed out"
-        time.sleep(0.005)
+    wait_until(predicate, timeout=timeout)
 
 
 def detects(path) -> list[dict]:

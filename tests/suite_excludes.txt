@@ -1,0 +1,4 @@
+# Files kept out of scripts/run_test_suite.sh. One path per line, each with a
+# reason after '#'. Every other tests/**/test_*.py runs in the gate.
+
+tests/test_integration.py  # needs a running speech daemon: preload_batch_model() raises when nothing listens
