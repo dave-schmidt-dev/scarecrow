@@ -93,7 +93,8 @@ final class ScarecrowSpeakerChipWidthTests: XCTestCase {
     func testBlockRowKeepsShortNamesWholeAndTruncatesALongOneInsideTheColumn() throws {
         let width = minimumReadingWidth
         func blockRow(_ name: String) -> AnyView {
-            let block = ScarecrowSpeakerBlock(turn(name, id: "line_0")).appending(turn(name, id: "line_1"))
+            var block = ScarecrowSpeakerBlock(turn(name, id: "line_0"))
+            block.append(turn(name, id: "line_1"))
             return AnyView(ScarecrowSpeakerBlockRow(
                 block: block, otherSpeakers: [], lastHumanOpID: nil, newSpeakerID: nil, onSpeakerOp: nil))
         }
