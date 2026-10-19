@@ -6,10 +6,7 @@ extension ScarecrowBridgeClientError {
         guard case .commandFailed(let message, let code) = self else { return false }
         return code == "busy" || (code == nil && message == "command operation is active")
     }
-    var isRecorderTimeout: Bool {
-        guard case .commandFailed(let message, let code) = self else { return false }
-        return code == nil && message == "Recorder response timed out."
-    }
+    var isRecorderTimeout: Bool { self == .responseTimeout }
 }
 
 /// Command provenance prevents a successful read from hiding an unrelated failure.

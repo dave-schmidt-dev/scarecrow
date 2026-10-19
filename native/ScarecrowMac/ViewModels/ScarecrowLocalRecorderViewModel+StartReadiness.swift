@@ -64,6 +64,53 @@ extension ScarecrowLocalRecorderViewModel {
         return reason
     }
 
+    /// The Capture header's readiness badge, derived here beside the Start gate.
+    ///
+    /// It is a separate derivation from `canStart` and `startGateReason`, so the badge and Start
+    /// can differ; `ScarecrowCaptureReadinessCharacterizationTests` pins each such case.
+    /// Precedence, first match wins: connection state, then any error text, then runtime state,
+    /// then Start or the microphone prompt in flight, then the routing notice, then the routing mode.
+    public var recorderAccess: ScarecrowRecorderAccess {
+        switch connectionState {
+        case .connected:
+            if let error = errorMessage, !error.isEmpty {
+                return .init("NEEDS ACTION", error, "exclamationmark.triangle")
+            }
+            switch runtimeState {
+            case .recording: return .init("ACTIVE", status, "record.circle")
+            case .paused: return .init("PAUSED", status, "pause.circle")
+            case .processing: return .init("PROCESSING", status, "gearshape.2")
+            case .error: return .init("NEEDS ACTION", status, "exclamationmark.triangle")
+            default: break
+            }
+            if isStarting || isRequestingMicrophonePermission {
+                return .init("PREPARING", status, "hourglass")
+            }
+            if let notice = captureRoutingStartNotice {
+                return .init("CHECK AUDIO", notice, "slider.horizontal.3")
+            }
+            if !supportsCapturePreferences {
+                return .init("CONNECTED", "Capture readiness unverified", "link")
+            }
+            if needsCaptureRoutingReset {
+                return .init("MIC ONLY", Self.routingUnavailableNotice, "mic")
+            }
+            if desiredRoutingMode == .include, selectedCaptureApps(mode: .include).isEmpty {
+                return .init("MIC ONLY", "System audio off: no apps selected", "mic")
+            }
+            if desiredRoutingMode != .all, captureSnapshot?.routing?.state != "active" {
+                return .init("CHECK AUDIO", captureRoutingScopeNotice ?? captureRoutingLabel, "slider.horizontal.3")
+            }
+            return .init("READY", status, "checkmark.circle")
+        case .connecting, .restarting:
+            return .init("CONNECTING", status, "arrow.triangle.2.circlepath")
+        case .disconnected:
+            return .init("NEEDS ACTION", status, "bolt.horizontal.circle")
+        case .degraded:
+            return .init("NEEDS ACTION", errorMessage ?? status, "exclamationmark.triangle")
+        }
+    }
+
     /// The empty transcript's next step. It points at the fix rather than
     /// repeating the reason, which the caption or a banner already shows.
     public var startHint: String {

@@ -344,47 +344,8 @@ extension ScarecrowMacContentView {
             .accessibilityIdentifier("scarecrow.settings.retryRecorder")
     }
 
-    var recorderAccess: (label: String, detail: String, symbolName: String) {
-        switch model.connectionState {
-        case .connected:
-            if let error = model.errorMessage, !error.isEmpty {
-                return ("NEEDS ACTION", error, "exclamationmark.triangle")
-            }
-            switch model.runtimeState {
-            case .recording: return ("ACTIVE", model.status, "record.circle")
-            case .paused: return ("PAUSED", model.status, "pause.circle")
-            case .processing: return ("PROCESSING", model.status, "gearshape.2")
-            case .error: return ("NEEDS ACTION", model.status, "exclamationmark.triangle")
-            default: break
-            }
-            if model.isStarting || model.isRequestingMicrophonePermission {
-                return ("PREPARING", model.status, "hourglass")
-            }
-            if let notice = model.captureRoutingStartNotice {
-                return ("CHECK AUDIO", notice, "slider.horizontal.3")
-            }
-            if !model.supportsCapturePreferences {
-                return ("CONNECTED", "Capture readiness unverified", "link")
-            }
-            if model.needsCaptureRoutingReset {
-                return ("MIC ONLY", ScarecrowLocalRecorderViewModel.routingUnavailableNotice, "mic")
-            }
-            if model.desiredRoutingMode == .include, model.selectedCaptureApps(mode: .include).isEmpty {
-                return ("MIC ONLY", "System audio off: no apps selected", "mic")
-            }
-            if model.desiredRoutingMode != .all, model.captureSnapshot?.routing?.state != "active" {
-                return ("CHECK AUDIO", model.captureRoutingScopeNotice ?? model.captureRoutingLabel, "slider.horizontal.3")
-            }
-            return ("READY", model.status, "checkmark.circle")
-        case .connecting, .restarting:
-            return ("CONNECTING", model.status, "arrow.triangle.2.circlepath")
-        case .disconnected:
-            return ("NEEDS ACTION", model.status, "bolt.horizontal.circle")
-        case .degraded:
-            return ("NEEDS ACTION", model.errorMessage ?? model.status, "exclamationmark.triangle")
-        }
-    }
-
+    /// The header badge; the view model owns the derivation beside the Start gate.
+    var recorderAccess: ScarecrowRecorderAccess { model.recorderAccess }
 }
 
 /// Consume the requested action before invoking its owner, including repeated submissions.

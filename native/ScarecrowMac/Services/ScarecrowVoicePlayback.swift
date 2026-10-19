@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import ScarecrowShared
 
 /// Result of a playback request; real playback stays gated on the 32.0 smoke receipt.
 public enum ScarecrowVoicePlaybackResult: Equatable, Sendable {
@@ -27,7 +28,7 @@ public enum ScarecrowVoicePlayback {
     /// Accept only a structured receipt reference, never arbitrary nonempty text.
     public static func isRealWireReceipt(_ value: String) -> Bool {
         guard value.hasPrefix(realWireReceiptPrefix) else { return false }
-        return ScarecrowVoiceWire.isSHA256Hex(String(value.dropFirst(realWireReceiptPrefix.count)))
+        return ScarecrowHex.isLowercaseSHA256(String(value.dropFirst(realWireReceiptPrefix.count)))
     }
 
     /// De-interleaves canonical bytes into a float32 non-interleaved buffer. No decode, crop or seek.

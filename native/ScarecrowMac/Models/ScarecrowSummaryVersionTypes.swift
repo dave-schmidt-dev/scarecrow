@@ -1,4 +1,5 @@
 import Foundation
+import ScarecrowShared
 
 public struct ScarecrowSummaryVersionParent: Equatable, Sendable {
     public let origin: String
@@ -17,8 +18,8 @@ public struct ScarecrowSummaryVersionParent: Equatable, Sendable {
         let manifestDigest = object["manifest_digest"] as? String
         let summaryDigest = object["summary_digest"] as? String
         if let versionID, !isSafeSummaryVersionID(versionID) { return nil }
-        if let manifestDigest, !isSHA256(manifestDigest) { return nil }
-        if let summaryDigest, !isSHA256(summaryDigest) { return nil }
+        if let manifestDigest, !ScarecrowHex.isLowercaseSHA256(manifestDigest) { return nil }
+        if let summaryDigest, !ScarecrowHex.isLowercaseSHA256(summaryDigest) { return nil }
         if origin == "version" {
             guard versionID != nil, manifestDigest != nil, summaryDigest != nil else { return nil }
         } else if origin == "unknown-legacy" {
@@ -60,9 +61,9 @@ public struct ScarecrowSummaryVersion: Identifiable, Equatable, Sendable {
 
     static func decode(_ value: [String: Any], currentInputDigest: String) -> ScarecrowSummaryVersion? {
         guard let versionID = value["version_id"] as? String, isSafeSummaryVersionID(versionID),
-              let manifestDigest = value["manifest_digest"] as? String, isSHA256(manifestDigest),
-              let summaryDigest = value["summary_digest"] as? String, isSHA256(summaryDigest),
-              let inputDigest = value["input_digest"] as? String, isSHA256(inputDigest),
+              let manifestDigest = value["manifest_digest"] as? String, ScarecrowHex.isLowercaseSHA256(manifestDigest),
+              let summaryDigest = value["summary_digest"] as? String, ScarecrowHex.isLowercaseSHA256(summaryDigest),
+              let inputDigest = value["input_digest"] as? String, ScarecrowHex.isLowercaseSHA256(inputDigest),
               let origin = value["origin"] as? String,
               ["model", "targeted", "human", "export", "unknown"].contains(origin),
               let selected = recordingWireBoolean(value["selected"]),
@@ -95,7 +96,7 @@ public struct ScarecrowSummaryVersion: Identifiable, Equatable, Sendable {
             guard let receipt = value[name] as? [String: Any],
                   let available = recordingWireBoolean(receipt["available"]) else { return nil }
             if available {
-                guard let digest = receipt["sha256"] as? String, isSHA256(digest) else { return nil }
+                guard let digest = receipt["sha256"] as? String, ScarecrowHex.isLowercaseSHA256(digest) else { return nil }
             } else if let code = receipt["code"] as? String, !code.isEmpty {
                 result.append(.init(name: name, available: false, failureCode: code))
                 continue
@@ -136,10 +137,6 @@ public struct ScarecrowSummaryVersionPreview: Equatable, Sendable {
     public let inputDigest: String
     public let version: ScarecrowSummaryVersion
     public let text: String
-}
-
-func isSHA256(_ value: String) -> Bool {
-    value.count == 64 && value.allSatisfy { "0123456789abcdef".contains($0) }
 }
 
 func isSafeSummaryVersionID(_ value: String) -> Bool {

@@ -40,10 +40,6 @@ public enum ScarecrowVoiceWire {
     public static func cancelPayload(clipRequestID: String) -> [String: Any] {
         ["clip_request_id": clipRequestID]
     }
-
-    static func isSHA256Hex(_ value: String) -> Bool {
-        value.utf8.count == 64 && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
-    }
 }
 
 /// Mirrors `PCMMetadata`.

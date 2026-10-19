@@ -245,8 +245,7 @@ extension ScarecrowLocalRecorderViewModel {
             catch {
                 guard !isAudio || audioEpoch == captureEpoch else { return }
                 if name == "pause",
-                   error as? ScarecrowBridgeClientError == .commandFailed(
-                       "Recorder response timed out.") {
+                   error as? ScarecrowBridgeClientError == .responseTimeout {
                     if runtimeState == .paused {
                         clearTransientRecorderTimeout(command: name)
                         return
@@ -262,8 +261,7 @@ extension ScarecrowLocalRecorderViewModel {
                 onFailure?()
                 if name == "start",
                    runtimeState == .recording,
-                   error as? ScarecrowBridgeClientError == .commandFailed(
-                       "Recorder response timed out.") {
+                   error as? ScarecrowBridgeClientError == .responseTimeout {
                     clearTransientRecorderTimeout(command: name)
                     return
                 }
