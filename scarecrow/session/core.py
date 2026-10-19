@@ -21,7 +21,6 @@ from .active_marker import (
     _atomic_active_marker,
     _this_process_create_time,
 )
-from .audio_compression import AudioCompressionMixin
 from .audio_layout import log, resolve_audio_path
 from .rename import RenameMixin
 
@@ -29,7 +28,7 @@ if TYPE_CHECKING:
     from scarecrow.config import Config
 
 
-class Session(SessionMarkerMixin, RenameMixin, AudioCompressionMixin):
+class Session(SessionMarkerMixin, RenameMixin):
     """Manages a recording session's files."""
 
     def __init__(

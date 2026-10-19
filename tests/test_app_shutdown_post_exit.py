@@ -12,8 +12,6 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-import soundfile as sf
-
 from scarecrow import diarizer, summarizer
 from scarecrow.native_runtime import CommandName, RuntimeCommand
 from tests._native_runtime_support import _MIC_AMPLITUDE
@@ -127,29 +125,23 @@ async def test_post_exit_cleanup_skips_diarize_on_quick_quit(tmp_path: Path) -> 
         assert not owner.session.active_marker_path.exists()
 
 
-async def test_post_exit_cleanup_surfaces_audio_compression_failure(
+async def test_post_exit_processing_keeps_raw_wav_and_writes_no_flac(
     tmp_path: Path,
 ) -> None:
+    """AUDIT-20261018-DATA-SAFETY: the unread FLAC derivative step is gone."""
     async with native_pipeline(with_runtime=True, recordings_dir=tmp_path) as owner:
         inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE, silent_chunks=0)
         session = owner.session
         assert _stop(owner).ok
         wav = session.audio_path_for_segment(1)
-        actual_open = sf.SoundFile
-
-        def fail_flac(file, *args, **kwargs):
-            if kwargs.get("format") == "FLAC":
-                raise OSError("synthetic compression disk full")
-            return actual_open(file, *args, **kwargs)
-
-        with patch.object(sf, "SoundFile", side_effect=fail_flac):
-            completed, events = await _pipeline(owner)
-        assert wav.exists()
+        raw = wav.read_bytes()
+        completed, events = await _pipeline(owner)
+        assert completed.payload["success"]
+        assert session.audio_path_for_segment(1).read_bytes() == raw
+        assert not list(session.session_dir.rglob("*.flac"))
+        assert not (session.session_dir / "legacy_derivatives").exists()
         messages = [e.payload.get("message", "") for e in events]
-        assert any(
-            "Audio compression incomplete" in m and wav.name in m for m in messages
-        )
-        assert completed.payload["success"]  # optional compression preserves raw WAV
+        assert not any("ompress" in m for m in messages)
 
 
 async def test_post_exit_cleanup_keeps_marker_live_during_phase2(
@@ -160,15 +152,17 @@ async def test_post_exit_cleanup_keeps_marker_live_during_phase2(
         assert _stop(owner).ok
         assert session._finalized and session.active_marker_path.exists()
         observed = []
-        from scarecrow.legacy_summary import native_pipeline as native_steps
+        from scarecrow.legacy_summary import native_pipeline as shared_pipeline
 
-        actual_compress = native_steps.compress_legacy_audio
+        actual_run = shared_pipeline.run_post_session_pipeline
 
-        def compress(*args, **kwargs):
+        def run_steps(*args, **kwargs):
             observed.append(session.active_marker_path.exists())
-            return actual_compress(*args, **kwargs)
+            return actual_run(*args, **kwargs)
 
-        with patch.object(native_steps, "compress_legacy_audio", side_effect=compress):
+        with patch.object(
+            shared_pipeline, "run_post_session_pipeline", side_effect=run_steps
+        ):
             completed, _events = await _pipeline(owner)
         assert observed == [True] and completed.payload["success"]
         assert (
