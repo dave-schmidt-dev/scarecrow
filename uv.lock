@@ -3747,7 +3747,7 @@ requires-dist = [
     { name = "pyobjc-framework-coreaudio", specifier = ">=11.0" },
     { name = "sounddevice" },
     { name = "soundfile" },
-    { name = "speech-stack", editable = "/Users/dave/Documents/Projects/speech-stack" },
+    { name = "speech-stack", editable = "vendor/speech-stack" },
     { name = "torchvision", specifier = ">=0.26.0" },
     { name = "weasyprint", specifier = ">=69.0" },
 ]
@@ -4095,7 +4095,7 @@ wheels = [
 [[package]]
 name = "speech-stack"
 version = "0.1.0"
-source = { editable = "/Users/dave/Documents/Projects/speech-stack" }
+source = { editable = "vendor/speech-stack" }
 dependencies = [
     { name = "en-core-web-sm" },
     { name = "espeakng-loader" },

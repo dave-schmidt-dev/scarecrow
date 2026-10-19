@@ -109,7 +109,11 @@ constraint-dependencies = [
 # resolve the lock inside scarecrow's site-packages, breaking the cross-process
 # "one GPU child at a time" guarantee (S-INV-3). Editable keeps __file__ pointing
 # at the speech-stack source so the shared lock is genuinely shared.
-speech-stack = { path = "/Users/dave/Documents/Projects/speech-stack", editable = true }
+#
+# The path is a gitignored repo-relative link (scripts/setup.py creates it,
+# pointing at SCARECROW_SPEECH_STACK_ROOT or the checkout's sibling
+# speech-stack), so the checkout and its worktrees can live anywhere.
+speech-stack = { path = "vendor/speech-stack", editable = true }
 
 [dependency-groups]
 dev = [

@@ -83,6 +83,13 @@ git clone <repo-url> && cd scarecrow
 python3 scripts/setup.py   # checks prereqs, installs deps, shows launch options
 ```
 
+`speech-stack` is an editable dependency named by the gitignored link
+`vendor/speech-stack`, so no absolute path is committed. `scripts/setup.py`
+creates the link before `uv sync`, pointing at `SCARECROW_SPEECH_STACK_ROOT` when
+set, otherwise at `speech-stack` beside the main checkout (linked worktrees find
+the same one). A new worktree needs `python3 scripts/setup.py`, or the link, before
+`uv sync`.
+
 > **Maintainer note:** `scripts/setup.py` is the first thing new users run. Keep it in sync with README.md and pyproject.toml — if you change requirements, launch methods, or architecture, update the setup script too.
 
 ## Launch Contract
@@ -1030,12 +1037,40 @@ and LaunchServices state and therefore remains an attended, owner-authorized
 step. The local quarantine retains the two newest full recoverable app copies;
 receipt and evidence files remain available after that retention pass.
 
+The installer never stops a recording. Before it quits the app, and again
+before any TERM or KILL, `scripts/active_recordings.py` checks every recordings
+root (the app's environment override, its saved library folder and
+`~/recordings`) for a live `.active` marker. A live recording or post-processing
+run, or a scan that cannot prove the roots idle, makes the installer refuse
+without stopping or replacing anything; stop the recording and rerun. A session
+awaiting a decision does not block, because it survives relaunch. An app that
+does not quit within 5 seconds is usually asking to confirm, so the installer
+refuses rather than signalling it; `--force-stop` allows TERM and KILL for a hung
+app, still re-checking for a recording before each signal.
+
+The app's `ScarecrowBridgeLauncher` names a per-user shim,
+`~/Library/Application Support/Scarecrow/Launcher/native-bridge-launch`, rather
+than this checkout. The installer rewrites that owner-only shim to exec the
+checkout's `scripts/native_bridge_launch.sh`, so after moving the checkout a
+reinstall is enough; no rebuild or re-signing.
+
+Versions are checked together by `scripts/check_versions.py`: `pyproject.toml`
+and `scarecrow.__version__` agree, both Mac configurations share one
+`MARKETING_VERSION`, the package version is released in CHANGELOG or prepared in
+`[Unreleased]`, and the CHANGELOG names the Mac version. The build seals the
+package version into the app as `ScarecrowRuntimeVersion`, and the installer
+refuses a candidate built for a different runtime than its checkout. The Mac
+and package version numbers stay separate.
+
 For normal local development, build, replace the canonical app, normalize
 LaunchServices, and open the installed copy in one command:
 
 ```bash
 scripts/build_install_mac_app.sh
 ```
+
+It runs the version and recording checks before the build, so an active
+recording or untied versions fail in seconds rather than after compiling.
 
 #### Native logging and device diagnostics
 
