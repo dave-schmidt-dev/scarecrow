@@ -12,6 +12,7 @@ from scarecrow.recording_document import (
     DocumentReadOnlyError,
 )
 from scarecrow.summarizer.generation import admit_generation, generate_summary_version
+from scarecrow.summarizer.stored_snapshot import admission_events, admission_prompts
 from tests.test_summary_pipeline_consumers import run
 from tests.test_summary_requests import (
     ExistingOwner,
@@ -141,14 +142,17 @@ def test_admission_contains_added_task_and_resolved_corrected_note(tmp_path):
     )
     value = admission.to_dict()
     assert not any(
-        e["type"] in {"annotation_update", "annotation_delete"} for e in value["events"]
+        e["type"] in {"annotation_update", "annotation_delete"}
+        for e in admission_events(value)
     )
-    assert any(e.get("text") == "canonical saved correction" for e in value["events"])
-    assert any(e.get("text") == "added canonical task" for e in value["events"])
-    prompts = "\n".join(p["user"] for p in value["prompts"])
+    assert any(
+        e.get("text") == "canonical saved correction" for e in admission_events(value)
+    )
+    assert any(e.get("text") == "added canonical task" for e in admission_events(value))
+    prompts = "\n".join(p["user"] for p in admission_prompts(value))
     assert "canonical saved correction" in prompts and "added canonical task" in prompts
     assert "raw older update" not in prompts
-    assert sum(e["type"] == "segment_boundary" for e in value["events"]) == 1
+    assert sum(e["type"] == "segment_boundary" for e in admission_events(value)) == 1
 
 
 def test_selected_summary_presentation_verifies_bundle_and_staleness(tmp_path):
@@ -214,8 +218,12 @@ def test_added_archived_task_enters_every_frozen_prompt(tmp_path):
     value = admit_generation(
         store, session.name, 1, job, admission_id="task-input", context_budget=4096
     ).to_dict()
-    assert any(e.get("text") == "only canonical added task" for e in value["events"])
-    assert "only canonical added task" in "\n".join(p["user"] for p in value["prompts"])
+    assert any(
+        e.get("text") == "only canonical added task" for e in admission_events(value)
+    )
+    assert "only canonical added task" in "\n".join(
+        p["user"] for p in admission_prompts(value)
+    )
 
 
 def test_raw_annotation_history_cannot_override_archive_wording(tmp_path):
@@ -250,7 +258,7 @@ def test_raw_annotation_history_cannot_override_archive_wording(tmp_path):
     value = admit_generation(
         store, session.name, 1, job, admission_id="wording-input", context_budget=4096
     ).to_dict()
-    prompts = "\n".join(p["user"] for p in value["prompts"])
+    prompts = "\n".join(p["user"] for p in admission_prompts(value))
     assert "final archived wording" in prompts and "older update" not in prompts
 
 

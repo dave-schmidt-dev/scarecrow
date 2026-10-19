@@ -14,6 +14,7 @@ import pytest
 from scarecrow.capture_lifecycle import OperationKind, OperationToken
 from scarecrow.system_audio_terminal import SystemAudioTerminalError
 from scarecrow.system_routing_boundary import SourceSpan, SystemRoutingBoundary
+from tests.helpers import wait_until
 from tests.native_pipeline_harness import native_pipeline
 
 
@@ -97,10 +98,7 @@ def hold(lock):
 
 
 def wait_for(predicate):
-    until = time.monotonic() + 1.0
-    while not predicate():
-        assert time.monotonic() < until
-        time.sleep(0.001)
+    wait_until(predicate, timeout=1.0, interval=0.001)
 
 
 def retained(owner, system, holder, session, batch, boundary, prior_epoch):

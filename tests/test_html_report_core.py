@@ -1,6 +1,6 @@
 """
 Core extraction helpers (_split_sections, _extract_action_items, _extract_subject,
-_extract_participants, _bucket_events_by_minute, _leftover_task_notes,
+_extract_participants, _bucket_events_by_minute,
 _build_task_correspondence, _flatten_minute_blocks) and base render_session_report
 output.
 """
@@ -16,7 +16,6 @@ from scarecrow.html_report import (
     _extract_participants,
     _extract_subject,
     _flatten_minute_blocks,
-    _leftover_task_notes,
     _split_sections,
     render_session_report,
 )
@@ -90,12 +89,6 @@ def test_bucket_events_by_minute_groups_and_orders() -> None:
     assert all(it["kind"] == "note" and it["tag"] == "TASK" for it in by_minute[1])
     # Minute 2: transcript + pause
     assert [it["kind"] for it in by_minute[2]] == ["transcript", "pause"]
-
-
-def test_leftover_task_notes_excludes_already_in_action_items() -> None:
-    known = ["Send recap email."]  # close match w/ punctuation
-    leftover = _leftover_task_notes(_SAMPLE_EVENTS, known)
-    assert leftover == ["Order replacement part"]
 
 
 def test_render_session_report_writes_html_file(tmp_path: Path) -> None:

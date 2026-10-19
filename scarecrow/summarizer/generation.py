@@ -18,7 +18,6 @@ from scarecrow.atomic_io import fsync_directory
 from scarecrow.meeting_types import meeting_type_from_events
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.recording_document_projection import project_events
-from scarecrow.recording_document_snapshot import RecordingJobSnapshot
 
 from .attempt_lease import (
     acquire_lease,
@@ -56,7 +55,13 @@ from .requests import (
     validate_call_evidence,
 )
 from .segments import _extract_segment_events
-from .stored_snapshot import compact_snapshot, expand_snapshot
+from .stored_snapshot import (
+    admission_events,
+    admission_prompts,
+    compact_events,
+    compact_prompts,
+    compact_snapshot,
+)
 from .templates import validate_template
 from .version_footer import GenerationStats
 from .versions import SummaryVersion, publish_summary_version, read_summary_version
@@ -300,13 +305,13 @@ def admit_generation(
         "recording_id": recording_id,
         "expected_revision": expected_revision,
         "snapshot": compact_snapshot(projection),
-        "events": events,
+        **compact_events(events, projection),
         "job": frozen_job.to_payload(),
         "context_budget": context_budget,
         "context": context,
         "task_guidance": task_guidance,
         "template": template,
-        "prompts": prompts,
+        **compact_prompts(prompts, projection),
         "context_plan": context_plan,
         "synthesis_prompt": synthesis_prompt,
     }
@@ -428,7 +433,10 @@ def generate_summary_version(
     backend = None
     version = None
     try:
-        snapshot = RecordingJobSnapshot(canonical(expand_snapshot(value["snapshot"])))
+        # The digests are kept verbatim in the stored snapshot; rebuilding the
+        # whole projection here would only re-copy the transcript.
+        snapshot = value["snapshot"]
+        prompts = admission_prompts(value)
         raw_path = session / "transcript.jsonl"
         if (
             raw_path.is_symlink()
@@ -439,7 +447,7 @@ def generate_summary_version(
         identity = {
             "admission_digest": admission.sha256,
             "job": value["job"],
-            "input_digest": snapshot.input_digest,
+            "input_digest": snapshot["input_digest"],
         }
         progress("Generating immutable summary version")
         with bind_summary_job(job, owner=owner, progress=progress):
@@ -447,11 +455,11 @@ def generate_summary_version(
             backend.load()
             started = time.monotonic()
             stats = GenerationStats(
-                backend, value["prompts"], Path(job.selection.asset.path).name
+                backend, prompts, Path(job.selection.asset.path).name
             )
             outputs = []
-            for index, prompt in enumerate(value["prompts"]):
-                phase = "initial" if len(value["prompts"]) == 1 else f"segment-{index}"
+            for index, prompt in enumerate(prompts):
+                phase = "initial" if len(prompts) == 1 else f"segment-{index}"
                 with bind_request_journal(journal, identity, phase):
                     output, tokens = invoke_admitted_backend(
                         backend,
@@ -599,12 +607,13 @@ def publish_admitted_summary(
     publication_guard=None,
 ):
     """Publish matching derivatives from one frozen input without legacy IO."""
+    events = admission_events(value)
     provenance = {
         "version_id": value["admission_id"],
         "input_digest": value["snapshot"]["input_digest"],
         "request_digest": request_digest,
         "summary_digest": digest(summary.encode()),
-        "events_digest": digest(canonical(value["events"])),
+        "events_digest": digest(canonical(events, limit=None)),
         "settings_digest": digest(canonical(value["job"])),
     }
     staging = Path(tempfile.mkdtemp(prefix=".generation-", dir=session))
@@ -612,7 +621,7 @@ def publish_admitted_summary(
         artifacts, receipts = render_version_exports(
             staging,
             summary_text=summary,
-            events=value["events"],
+            events=events,
             stats=_parse_footer_stats(summary),
             provenance=provenance,
             html_renderer=html_renderer,

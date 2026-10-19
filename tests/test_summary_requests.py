@@ -17,6 +17,7 @@ from scarecrow.summarizer.requests import (
     bind_request_journal,
     canonical,
 )
+from scarecrow.summarizer.stored_snapshot import admission_events
 from tests.test_component_job_snapshots import fixture_bytes
 
 
@@ -210,7 +211,7 @@ def test_snapshot_corrections_frozen_and_segment_synthesis_calls(tmp_path, monke
         task_guidance="explicit guidance",
     )
     detached = admission.to_dict()
-    detached["events"][0]["text"] = "outside mutation"
+    detached["snapshot"]["source_digest"] = "outside mutation"
     monkeypatch.setattr("scarecrow.config.SUMMARIZER_OUTPUT_BUDGET", 12345)
     llm = FakeCompletion()
     owner = ExistingOwner(llm)
@@ -306,7 +307,7 @@ def test_human_names_annotations_visibility_are_frozen(tmp_path):
     user = owner.llm.calls[0]["messages"][1]["content"]
     assert "[Human]: fixture" in user and "keep task" in user
     assert "hide note" not in user
-    assert len(admission.to_dict()["events"]) == 2
+    assert len(admission_events(admission.to_dict())) == 2
     assert admission.to_dict()["snapshot"]["visibility"][hidden["entry_id"]] is False
 
 

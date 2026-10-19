@@ -29,8 +29,6 @@ from scarecrow.live_speaker_changes import (
     SPLIT_HOP_SECONDS,
     SPLIT_MAX_WINDOWS,
     SPLIT_WINDOW_SECONDS,
-    active_ops,
-    canonicalizer,
     change_word_indexes,
     mono_float,
     select_speech_window,
@@ -43,11 +41,11 @@ from scarecrow.live_speaker_embedder import (
 )
 from scarecrow.live_speaker_embedder import ProcessEmbedder as ProcessEmbedder
 from scarecrow.live_speaker_embedder import _child_main as _child_main
+from scarecrow.live_speaker_journal_view import read_facts
 from scarecrow.live_speaker_labels import (
     append_backfill,
     append_op,
     journal_transaction,
-    read_ops,
 )
 from scarecrow.live_speaker_provisional import (
     PROVISIONAL_MATCH_THRESHOLD,
@@ -55,7 +53,6 @@ from scarecrow.live_speaker_provisional import (
     human_voice_speaker,
 )
 from scarecrow.live_speaker_reply_detection import emit_roster_reply_split
-from scarecrow.live_speaker_roster import current_members
 from scarecrow.live_speaker_roster_detection import (
     ROSTER_CHANGE,
     ROSTER_JOIN,
@@ -336,7 +333,7 @@ class LiveSpeakerDetector:
             return
         state.embedder = embedder
         duration = len(audio) / rate
-        members = current_members(read_ops(state.session_dir)[0])
+        members = list(read_facts(state.session_dir).members)
         roster = _uses_roster_mode(members, source, state.mic_speaker_defaults)
         splittable = self._split_enabled and words is not None and len(words) >= 2
         if splittable and SPLIT_MIN_LINE_SECONDS <= duration < DETECTION_PCM_SECONDS:
@@ -494,8 +491,9 @@ class LiveSpeakerDetector:
 
         try:
             with journal_transaction(state.session_dir) as transaction:
-                ops = active_ops(read_ops(state.session_dir)[0])
-                canon = canonicalizer(ops)
+                # The scans below read only human ops; detections are most ops.
+                facts = read_facts(state.session_dir)
+                ops, canon = facts.human, facts.canon
                 self._learn_from_humans(state, ops, canon)
                 # Snapshot only bounded voice/provisional state, not turn history.
                 rollback = (
@@ -603,7 +601,7 @@ class LiveSpeakerDetector:
                     op["provisional"] = True
                 elif promotion:
                     op["promotion"] = True
-                roster_members = current_members(ops)
+                roster_members = list(facts.members)
                 open_source = bool(roster_members) and not _uses_roster_mode(
                     roster_members, source, state.mic_speaker_defaults
                 )

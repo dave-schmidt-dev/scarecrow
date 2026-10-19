@@ -16,6 +16,7 @@ import pytest
 
 from benchmarks._pipeline_qualification import EvidenceError, digest
 from benchmarks._pipeline_qualification import wire_smoke as smoke
+from tests.helpers import suite_test_files
 
 
 def quiet(spec, **kwargs):
@@ -414,9 +415,7 @@ def test_source_bytes_fail_closed(source, fault, monkeypatch):
 
 
 def test_runner_registration_is_unique():
-    runner = (smoke.ROOT / "scripts/run_test_suite.sh").read_text()
-    block = runner.split("TEST_FILES=(\n", 1)[1].split("\n)", 1)[0]
-    entries = [line.strip() for line in block.splitlines() if line.strip()]
+    entries = list(suite_test_files())
     assert len(entries) == len(set(entries))
     for name in ("wire_smoke", "schedule"):
         assert entries.count(f"tests/test_pipeline_qualification_{name}.py") == 1

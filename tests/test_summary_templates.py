@@ -5,6 +5,7 @@ import pytest
 from scarecrow.components.settings_store import SettingsStore
 from scarecrow.summarizer.generation import admit_generation, generate_summary_version
 from scarecrow.summarizer.prompts import _SYSTEM_PROMPT_TEMPLATE, _scale_prompt
+from scarecrow.summarizer.stored_snapshot import admission_prompts
 from scarecrow.summarizer.templates import render_template, validate_template
 from tests.test_summary_requests import (
     ExistingOwner,
@@ -95,7 +96,7 @@ def test_transcript_text_cannot_execute_or_expand_placeholders(tmp_path):
         context_budget=4096,
         template=template,
     )
-    prompt = admission.to_dict()["prompts"][0]
+    prompt = admission_prompts(admission.to_dict())[0]
     assert prompt["user"] == "{summary_guidance} {unknown} {{x}} {0}"
     assert prompt["system"].startswith("TEMPLATE 1-2 short paragraphs")
     assert "{summary_guidance}" not in prompt["system"]

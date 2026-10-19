@@ -6,6 +6,7 @@ import pytest
 
 from scarecrow.html_report import render_session_report
 from scarecrow.summarizer.generation import admit_generation, generate_summary_version
+from scarecrow.summarizer.stored_snapshot import admission_events
 from tests.test_summary_requests import ExistingOwner, FakeCompletion, synthetic
 
 
@@ -45,7 +46,9 @@ def test_exports_bind_exact_inputs_and_exclude_failed_derivatives(tmp_path, fail
     provenance = manifest["provenance"]
     bundle = session / "summary_versions/v1"
     assert all(call["summary_md_text"] == outcome.version.summary for call in calls)
-    assert all(call["events"] == admission.to_dict()["events"] for call in calls)
+    assert all(
+        call["events"] == admission_events(admission.to_dict()) for call in calls
+    )
     assert (
         provenance["summary_digest"]
         == hashlib.sha256(outcome.version.summary_bytes).hexdigest()

@@ -1,4 +1,4 @@
-"""The milestone UI gate unregisters its staged apps before deleting them.
+"""Native gates unregister their temporary apps before deleting them.
 
 A fake ``SCARECROW_LSREGISTER`` records each call and whether the bundle still
 existed, so these tests never touch the host's LaunchServices database.
@@ -15,6 +15,7 @@ import pytest
 
 from scripts import launchservices
 from scripts import native_mac_ui_gate as ui
+from scripts import native_mvp_gate as mvp
 from tests._native_mac_ui_permissions import seed_products
 
 STAGED_APPS = (
@@ -186,3 +187,95 @@ def test_suite_jobs_cannot_reach_host_launchservices(monkeypatch) -> None:
 
     monkeypatch.setattr(launchservices.subprocess, "run", no_spawn)
     assert launchservices.unregister("/Applications/Unrelated.app") is False
+
+
+def _build_output(command) -> Path:
+    """Return the temporary product directory a gate command builds into."""
+    for value in command:
+        if value.startswith("CONFIGURATION_BUILD_DIR="):
+            return Path(value.removeprefix("CONFIGURATION_BUILD_DIR="))
+    return Path(command[command.index("--output-root") + 1])
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [None, SystemExit("synthetic xcodebuild failure"), KeyboardInterrupt()],
+    ids=["success", "failure", "interrupt"],
+)
+@pytest.mark.parametrize("lane", ["mac", "companion"])
+def test_mvp_gate_unregisters_each_temp_app_before_deletion(
+    tmp_path, monkeypatch, lane, outcome
+) -> None:
+    """The leak was ``scarecrow-native-xcresult-*/Debug/ScarecrowMac.app``."""
+    log = tmp_path / "lsregister.log"
+    monkeypatch.setenv(
+        "SCARECROW_LSREGISTER", str(_fake_lsregister(tmp_path / "lsregister", log))
+    )
+    installed = tmp_path / "Applications/ScarecrowMac.app"
+    installed.mkdir(parents=True)
+    built: list[Path] = []
+
+    def run(command, *, timeout):
+        output = _build_output(command)
+        name = "ScarecrowMac.app" if lane == "mac" else "Scarecrow Companion.app"
+        output.mkdir(parents=True, exist_ok=True)
+        (output / name).mkdir()
+        (output / "Linked.app").symlink_to(installed)
+        built.append(output / name)
+        if outcome is not None:
+            raise outcome
+
+    monkeypatch.setattr(mvp, "run", run)
+    monkeypatch.setattr(mvp, "require_tools", lambda *_names: None)
+    lines: list[str] = []
+    monkeypatch.setattr(mvp, "progress", lines.append)
+
+    def gate():
+        if lane == "mac":
+            mvp.run_tests(
+                "ScarecrowMacTests",
+                "platform=macOS",
+                derived_data="dd",
+                xcode_timeout=1,
+            )
+        else:
+            mvp.run_companion_gate(timeout=1)
+
+    if outcome is None:
+        gate()
+    else:
+        with pytest.raises(type(outcome)):
+            gate()
+    assert len(built) == 1
+    assert _calls(log) == [f"-u {built[0]} exists"], "symlinked app was unregistered"
+    assert not built[0].exists(), "temporary product outlived the gate"
+    assert installed.is_dir()
+    assert [line for line in lines if "LaunchServices" in line] == [
+        f"unregistering temporary {built[0].name} from LaunchServices"
+    ]
+
+
+def test_unregister_apps_in_attempts_every_app_then_raises_first_interrupt(
+    tmp_path, monkeypatch
+) -> None:
+    bundles = [tmp_path / name for name in ("A.app", "B.app", "C.app")]
+    for bundle in bundles:
+        bundle.mkdir()
+    (tmp_path / "notes.txt").write_text("not a bundle", encoding="utf-8")
+    attempted: list[Path] = []
+    first = KeyboardInterrupt()
+
+    def unregister(path):
+        attempted.append(path)
+        if len(attempted) == 1:
+            raise first
+        if len(attempted) == 2:
+            raise SystemExit(143)
+        return True
+
+    monkeypatch.setattr(launchservices, "unregister", unregister)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        launchservices.unregister_apps_in(tmp_path, lambda _message: None)
+    assert caught.value is first
+    assert attempted == bundles
+    launchservices.unregister_apps_in(tmp_path / "absent", lambda _message: None)

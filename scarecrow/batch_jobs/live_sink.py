@@ -85,7 +85,7 @@ class LiveTurnSink:
         self._detector = detector
         self._lock = threading.Lock()
         self._accepting = True
-        self.no_pcm = 0  # persisted turns detection never saw (flush, terminal)
+        self.no_pcm = 0  # persisted turns that reached detection without PCM
 
     def __call__(self, turn: BatchTurn) -> dict:
         """Publish ``turn``'s span map; a turn never persisted publishes nothing."""

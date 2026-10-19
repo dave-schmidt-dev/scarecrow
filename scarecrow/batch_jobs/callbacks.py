@@ -209,7 +209,7 @@ class _CallbacksMixin:
 
         ``spans`` is passed explicitly by the shutdown flush (which runs on the
         caller's thread); worker results read the span map frozen with the job.
-        ``pcm`` (worker results only) feeds live speaker detection.
+        ``pcm`` (the job's detection tail) feeds live speaker detection.
         """
         if self._jobs.terminal_error is not None:
             if strict:

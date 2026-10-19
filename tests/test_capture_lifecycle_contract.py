@@ -7,11 +7,11 @@ from pathlib import Path
 import pytest
 
 from tests import python_source
+from tests.helpers import suite_test_files
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = ROOT / "docs" / "capture-lifecycle-owner-contract.md"
 INVARIANTS = ROOT / "INVARIANTS.md"
-RUNNER = ROOT / "scripts" / "run_test_suite.sh"
 
 
 def _calls(source: str) -> set[str]:
@@ -228,9 +228,7 @@ def test_contract_maps_all_relevant_invariants_including_inv5() -> None:
 
 
 def test_contract_test_is_registered_in_authoritative_runner() -> None:
-    assert "tests/test_capture_lifecycle_contract.py" in RUNNER.read_text(
-        encoding="utf-8"
-    )
+    assert "tests/test_capture_lifecycle_contract.py" in suite_test_files()
 
 
 def test_lifecycle_and_resource_modules_do_not_construct_capture_hardware() -> None:

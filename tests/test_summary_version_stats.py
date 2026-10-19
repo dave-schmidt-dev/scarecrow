@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from scarecrow.summarizer.footer import FOOTER_MARKER, _parse_footer_stats
 from scarecrow.summarizer.generation import admit_generation, generate_summary_version
+from scarecrow.summarizer.stored_snapshot import admission_prompts
 from scarecrow.summarizer.targeted_edits import admit_targeted_edit
 from tests.test_summary_requests import (
     ExistingOwner,
@@ -47,7 +48,7 @@ def test_segmented_version_sums_tokens_and_counts_segments(tmp_path):
     admission = admit_generation(
         store, "synthetic", 0, job, admission_id="seg", context_budget=4096
     )
-    n_prompts = len(admission.to_dict()["prompts"])
+    n_prompts = len(admission_prompts(admission.to_dict()))
     assert n_prompts > 1
     _generate(store, admission)
     text = (session / "summary_versions" / "seg" / "summary.md").read_text()

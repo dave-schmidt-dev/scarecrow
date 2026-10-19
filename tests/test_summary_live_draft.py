@@ -7,6 +7,7 @@ from pathlib import Path
 
 from scarecrow.summarizer.generation import admit_generation
 from scarecrow.summarizer.live_draft import load_live_draft
+from scarecrow.summarizer.stored_snapshot import admission_prompts
 from scarecrow.summarizer.targeted_edits import admit_targeted_edit
 from tests.test_summary_requests import (
     synthetic,
@@ -307,8 +308,8 @@ def test_single_request_admission_keeps_draft_in_its_prompt(tmp_path: Path) -> N
         live_draft=draft,
     )
     value = admission.to_dict()
-    assert len(value["prompts"]) == 1
-    assert draft in value["prompts"][0]["system"]
+    assert len(admission_prompts(value)) == 1
+    assert draft in admission_prompts(value)[0]["system"]
 
 
 def test_segment_prompts_leave_the_draft_to_synthesis(tmp_path: Path) -> None:
@@ -327,9 +328,9 @@ def test_segment_prompts_leave_the_draft_to_synthesis(tmp_path: Path) -> None:
     plain = admit_generation(
         store, "synthetic", 0, job, admission_id="plain", context_budget=4096
     ).to_dict()
-    assert len(value["prompts"]) == 2
-    assert not any(draft in p["system"] for p in value["prompts"])
-    assert value["prompts"] == plain["prompts"]
+    assert len(admission_prompts(value)) == 2
+    assert not any(draft in p["system"] for p in admission_prompts(value))
+    assert admission_prompts(value) == admission_prompts(plain)
     assert draft in value["synthesis_prompt"]
 
 
@@ -396,7 +397,7 @@ def test_targeted_edit_records_draft_without_reseeding(tmp_path: Path) -> None:
     )
     value = child.to_dict()
     assert value["live_draft"] == draft
-    assert not any(draft in p["system"] for p in value["prompts"])
+    assert not any(draft in p["system"] for p in admission_prompts(value))
 
 
 def test_targeted_edit_without_draft_no_live_draft_key(tmp_path: Path) -> None:

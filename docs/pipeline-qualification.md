@@ -233,14 +233,10 @@ three is a preliminary arithmetic guard, not a powered statistical study.
 
 ## Runner integration hunk
 
-The new test is registered exactly once; the runner already uses the candidate
-ROOT as PYTHONPATH when an external interpreter is supplied.
-
-```diff
- TEST_FILES=(
-+  tests/test_pipeline_qualification_metrics.py
-   tests/test_mac_installer.py
-```
+The new test runs exactly once. The runner discovers it as `tests/test_*.py`
+(this section first recorded a hand-registered `TEST_FILES` entry; the manifest
+was retired 2026-10-19), and already uses the candidate ROOT as PYTHONPATH when
+an external interpreter is supplied.
 
 ## Exact schema receipt
 

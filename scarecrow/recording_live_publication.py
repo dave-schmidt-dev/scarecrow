@@ -129,6 +129,7 @@ def _summary_saw(selected: Mapping, session: Path, projection: dict) -> bool:
     try:
         from .summarizer.generation import summary_events
         from .summarizer.requests import safe_id
+        from .summarizer.stored_snapshot import admission_events
         from .summarizer.versions import _read_regular
 
         path = session / "summary_versions" / safe_id(selected["version_id"])
@@ -137,7 +138,8 @@ def _summary_saw(selected: Mapping, session: Path, projection: dict) -> bool:
             return False
         transcript = (session / "transcript.jsonl").read_bytes()
         now = summary_events(transcript, projection, session)
-        return _prompt_view(json.loads(raw)["events"]) == _prompt_view(now)
+        frozen = admission_events(json.loads(raw))
+        return _prompt_view(frozen) == _prompt_view(now)
     except Exception:
         log.warning("selected summary comparison unavailable", exc_info=True)
         return False

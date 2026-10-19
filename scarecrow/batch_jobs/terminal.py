@@ -152,6 +152,7 @@ class _TerminalMixin:
                             text,
                             elapsed,
                             self._jobs.spans.get(future),
+                            self._jobs.pcm.get(future),
                             words=words,
                         )
                     )
@@ -193,7 +194,14 @@ class _TerminalMixin:
                     )
                     if text:
                         staged.append(
-                            BatchTurn(source, text, elapsed, spans, words=words)
+                            BatchTurn(
+                                source,
+                                text,
+                                elapsed,
+                                spans,
+                                self._jobs.pcm.get(future),
+                                words=words,
+                            )
                         )
             except BaseException as exc:
                 errors.append(exc)
@@ -253,6 +261,7 @@ class _TerminalMixin:
                         turn.elapsed,
                         turn.span_map,
                         strict=True,
+                        pcm=turn.pcm,
                         words=turn.words,
                     )
                 except BaseException as exc:

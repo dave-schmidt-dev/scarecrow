@@ -29,22 +29,43 @@ class TopologyMixin:
                 device_id = value
         return uid, device_id
 
+    def _topology_poll_key(self):
+        """Return the graph a topology reading belongs to, or None to skip.
+
+        Caller holds ``self._lock``.
+        """
+        if not self._recording or self._paused or self._session is None:
+            return None
+        runtime = self._runtime
+        if runtime is not None and runtime.lifecycle.active is not None:
+            return None
+        if self._resource_graph.quarantined():
+            return None
+        return (
+            self._session,
+            self._capture_generation,
+            self._segment,
+            self._topology_identity(),
+        )
+
     def sync_audio_devices_if_stale(self) -> bool:
         """Observe count/UID changes and dispatch one actual native refresh."""
         from scarecrow import devices
         from scarecrow.devices.switching import device_name
 
         with self._lock:
-            if not self._recording or self._paused or self._session is None:
+            observed = self._topology_poll_key()
+        if observed is None:
+            return False
+        # Enumeration can stall while devices churn; never hold the capture
+        # lock across it. A graph change meanwhile discards the reading.
+        topology = devices.snapshot_device_topology()
+        if topology is None:
+            return False
+        with self._lock:
+            if self._topology_poll_key() != observed:
                 return False
             runtime = self._runtime
-            if runtime is not None and runtime.lifecycle.active is not None:
-                return False
-            if self._resource_graph.quarantined():
-                return False
-            topology = devices.snapshot_device_topology()
-            if topology is None:
-                return False
             uid, device_id = self._topology_identity()
             count = external_device_count(topology, device_id)
             uids = self_excluded_uids(topology, uid, device_id)

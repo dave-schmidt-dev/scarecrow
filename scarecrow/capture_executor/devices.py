@@ -12,6 +12,7 @@ from scarecrow.capture_devices import DeviceRebuildTransaction
 from scarecrow.capture_lifecycle import OperationKind, OperationToken
 from scarecrow.capture_resources import ResourceState
 
+from .controls import active_input_device_id
 from .primitives import _PreparedInputSwitch
 
 
@@ -162,13 +163,7 @@ class DeviceControlMixin:
             if isinstance(device, Mapping)
             and int(device.get("max_input_channels", 0) or 0) > 0
         ]
-        active_device_id = self._mic_device_id
-        if active_device_id is None:
-            opened_device_id = getattr(self._audio_recorder, "_opened_device_id", None)
-            if isinstance(opened_device_id, int) and not isinstance(
-                opened_device_id, bool
-            ):
-                active_device_id = opened_device_id
+        active_device_id = active_input_device_id(self)
         selected = next(
             (item for item in devices if item["id"] == active_device_id), None
         )

@@ -8,6 +8,7 @@ from scarecrow.native_runtime.summary_versions import (
     load_admission,
     prepare_pipeline_admission,
 )
+from scarecrow.summarizer.stored_snapshot import admission_events
 from tests.test_summary_pipeline_consumers import Session
 from tests.test_summary_requests import synthetic
 
@@ -40,7 +41,7 @@ def test_persisted_projection_is_independent_of_future_settings_and_edits(
         context_budget=2048,
     )
     value = admission.to_dict()
-    assert value["events"][0]["text"] == "admitted human correction"
+    assert admission_events(value)[0]["text"] == "admitted human correction"
     assert value["context"] == "explicit context" and value["context_budget"] == 2048
     ref = json.loads((session / ".native-pipeline.json").read_text())["admission"]
     assert load_admission(store, session.name, ref) == admission

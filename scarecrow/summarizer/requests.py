@@ -19,12 +19,16 @@ MAX_VALUE_BYTES = 8 * 1024 * 1024
 MAX_JOURNAL_BYTES = 64 * 1024 * 1024
 
 
-def canonical(value: object) -> bytes:
-    """Serialize detached finite JSON with a hard capacity bound."""
+def canonical(value: object, *, limit: int | None = MAX_VALUE_BYTES) -> bytes:
+    """Serialize detached finite JSON with a hard capacity bound.
+
+    ``limit=None`` is only for in-memory values rebuilt from an admission that
+    was itself bounded when stored (identity digests and exactness checks).
+    """
     raw = json.dumps(
         value, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
-    if len(raw) > MAX_VALUE_BYTES:
+    if limit is not None and len(raw) > limit:
         raise ValueError("value_capacity")
     return raw
 

@@ -140,9 +140,13 @@ semantic events contain all visible canonical additions and resolved annotation
 state, so raw historical controls cannot overwrite effective corrections. Native
 summary presentation verifies the selected immutable bundle and its stale state;
 legacy root text is available only when no version is selected.
+A stored admission holds the transcript once: its events and prompt lines refer to
+the frozen snapshot entries, and each reference form is kept only when it expands
+to the exact admitted value. Admissions stored with full lists load unchanged.
 
 Gate: tests/test_summary_pipeline_consumers.py, tests/test_summary_projection.py,
 tests/test_native_summary_versions.py, tests/test_recording_projection_parity.py,
+tests/test_summary_storage_dedupe.py,
 plus the runner-registered tests/test_release_blockers.py and executed native
 ScarecrowShipmentBlockerTests class after the exact remediation is integrated.
 
