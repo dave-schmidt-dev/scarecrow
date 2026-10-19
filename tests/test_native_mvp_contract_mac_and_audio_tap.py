@@ -335,10 +335,8 @@ def test_mac_transcript_preserves_time_and_original_entries_in_speaker_blocks() 
         "turns: model.captureSpeakerTurns ?? [], annotations: model.savedAnnotations,"
         in held
     )
-    assert "entries: model.captureLiveMirror?.orderedEntries ?? []" in held
-    assert (
-        "excluded: model.liveExcludedEntries, splits: model.liveSpeakerSplits" in held
-    )
+    # Run breaks come from the same memoized ordering pass as the turns.
+    assert "breaks: model.captureSpeakerBreaks))" in held
     assert "Text(ScarecrowSpeakerTurnRow.elapsedLabel(block.first.elapsed))" in mac
     assert "ForEach(block.turns) { turn in" in mac
     assert "ScarecrowSpeakerTurnRow(" in mac
@@ -418,7 +416,7 @@ def test_inv10_retirement_and_nearby_documentation() -> None:
     content_view = MAC_CONTENT_VIEW.read_text()
     nearby_view_model = MAC_NEARBY_VIEW_MODEL.read_text()
     receiver = MAC_NEARBY_RECEIVER.read_text()
-    assert "ScarecrowMacContentView(model: recorder)" in app
+    assert "ScarecrowMacContentView(model: recorder, loadsLibraryAtLaunch: true)" in app
     assert "ScarecrowMacNearbyViewModel(" in content_view
     assert "recordingsDirectory: directory," in content_view
     assert "onRecordingCommitted" in content_view

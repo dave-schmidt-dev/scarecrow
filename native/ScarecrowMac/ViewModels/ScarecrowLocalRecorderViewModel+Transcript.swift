@@ -479,16 +479,30 @@ extension ScarecrowLocalRecorderViewModel {
 
     /// Projected speaker turns for the active recording from its live mirror.
     /// Returns nil when no mirror uniquely matches the current session, signalling lane fallback.
-    public var captureSpeakerTurns: [ScarecrowSpeakerTurn]? {
-        guard let mirror = captureLiveMirror else { return nil }
-        let raw = ScarecrowSpeakerTurn.turns(
+    /// Built once per change of its inputs, however often a view body reads it.
+    public var captureSpeakerTurns: [ScarecrowSpeakerTurn]? { captureTranscript.turns }
+
+    /// Turns that start a new display run in `captureSpeakerTurns`.
+    var captureSpeakerBreaks: Set<String> { captureTranscript.breaks }
+
+    private var captureTranscript: (turns: [ScarecrowSpeakerTurn]?, breaks: Set<String>) {
+        if let memo = captureTranscriptMemo { return memo }
+        captureTranscriptBuildCount += 1
+        let built = buildCaptureTranscript()
+        captureTranscriptMemo = built
+        return built
+    }
+
+    private func buildCaptureTranscript() -> (turns: [ScarecrowSpeakerTurn]?, breaks: Set<String>) {
+        guard let mirror = captureLiveMirror else { return (nil, []) }
+        let (raw, breaks) = ScarecrowSpeakerTurn.timeline(
             from: mirror.orderedEntries,
             journalAssignments: liveSpeakerTurnMap,
             splits: liveSpeakerSplits,
             colorIndexes: liveSpeakerColorIndexes,
             excluded: liveExcludedEntries)
-        guard transcriptFormatSession == annotationSessionID else { return raw }
-        return ScarecrowTranscriptFormat.display(raw, cache: transcriptFormatCache)
+        guard transcriptFormatSession == annotationSessionID else { return (raw, breaks) }
+        return (ScarecrowTranscriptFormat.display(raw, cache: transcriptFormatCache), breaks)
     }
 
     func record(_ error: Error) {

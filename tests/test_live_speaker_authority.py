@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import numpy as np
 import pytest
 
+import scarecrow.live_source_entries as source_cache
 import scarecrow.live_speaker_detection as detection
 import scarecrow.live_speaker_labels as labels
 import scarecrow.native_runtime.live_speakers as runtime_speakers
@@ -308,23 +309,25 @@ def test_source_identity_cache_reuses_only_unchanged_regular_files(
             + json.dumps({"type": "transcript", "text": "another", "source": "mic"})
             + "\n"
         )
-        assert len(labels.current_source_entries(path)) == 2
-        assert len(calls) == 2
+        grown = labels.current_source_entries(path)
+        # An append parses only the new line, exactly as a full parse would.
+        assert len(calls) == 1
+        assert list(grown) == original(path)[1]
         replacement = path / "replacement"
         replacement.write_bytes(source.read_bytes())
         os.replace(replacement, source)
         labels.current_source_entries(path)
-        assert len(calls) == 3
+        assert len(calls) == 2
         before = source.stat()
         source.write_bytes(source.read_bytes().replace(b"another", b"changed"))
         os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
         assert labels.current_source_entries(path)[1].text == "changed"
-        assert len(calls) == 4  # ctime invalidates even same size/restored mtime.
+        assert len(calls) == 3  # ctime invalidates even same size/restored mtime.
         source.unlink()
         source.symlink_to(path / "replacement")
         with pytest.raises(RecordingDocumentError):
             labels.current_source_entries(path)
-        assert str(source.absolute()) not in labels._SOURCE_CACHE
+        assert str(source.absolute()) not in source_cache._SOURCE_CACHE
     finally:
         coordinator.shutdown()
 
@@ -383,7 +386,7 @@ def test_only_changed_during_read_retries_and_never_appends_partial_op(
             assert exc.value.code.value == "unavailable"
             assert labels.read_ops(path)[0] == []
             assert len(attempts) == 1
-        labels._SOURCE_CACHE.clear()
+        source_cache._SOURCE_CACHE.clear()
         attempts.clear()
 
         def changed(_):
@@ -479,8 +482,8 @@ def test_source_parse_cache_retains_at_most_two_session_identities(tmp_path):
         )
         labels.current_source_entries(directory)
         paths.append(str((directory / "transcript.jsonl").absolute()))
-        assert len(labels._SOURCE_CACHE) <= 2
-    assert list(labels._SOURCE_CACHE) == paths[-2:]
+        assert len(source_cache._SOURCE_CACHE) <= 2
+    assert list(source_cache._SOURCE_CACHE) == paths[-2:]
 
 
 def test_pending_backfill_document_rejection_keeps_main_and_continues_later_items(
