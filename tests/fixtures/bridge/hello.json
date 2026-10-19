@@ -25,7 +25,8 @@
           "recording_snapshot_v1",
           "voice_clip_transport_v1",
           "voice_inference_v1",
-          "recording_search"
+          "recording_search",
+          "live_speaker_deltas_v1"
         ],
         "protocol": "scarecrow.native.bridge",
         "recording_document_epoch": "0123456789abcdef0123456789abcdef",
@@ -34,6 +35,9 @@
         "version": 1
       },
       "request": {
+        "capabilities": [
+          "live_speaker_deltas_v1"
+        ],
         "protocol": "scarecrow.native.bridge",
         "recording_document_versions": [
           1,

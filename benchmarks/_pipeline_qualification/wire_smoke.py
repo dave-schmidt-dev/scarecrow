@@ -21,7 +21,7 @@ from .manifest import validate_excerpt
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_HASHES = {
     "scarecrow/native_bridge/framing.py": "e325fab59e787c3c98945cefc27a5adb20789d631732e92cb37a790bdf6aa582",
-    "scarecrow/runtime_protocol.py": "83286e32c2785dd5470c1d70ef8da630510700d053406aa93ff1d2c3e4757bc6",
+    "scarecrow/runtime_protocol.py": "09326689108b41e8d277a8e00a80418dbf75b987d522cb296484da0c2421af12",
     "scarecrow/__init__.py": "8db4c65a5a82ee6a8e64696ef30e3d7de0683bbcf29cd3a1805438a6cfb9caa4",
     "scarecrow/meeting_types.py": "5fa8f529f6c31677b352cc8fe8898a6c9902a8928d8f7344f76459841780548c",
     "scarecrow/mic_speaker_defaults.py": "26d33b9f2bab785bbb47c17043b15b1b07cda2f77dd8b16acafc6c49a810d958",

@@ -181,6 +181,8 @@ class EventName(StrEnum):
     PIPELINE_FINISHED = "pipeline_finished"
     RECORDING_LIVE = "recording_live"
     LIVE_SPEAKERS = "live_speakers"
+    # Only to a client that opted in at hello (native_bridge/live_speaker_deltas.py).
+    LIVE_SPEAKERS_DELTA = "live_speakers_delta"
     LIVE_SUMMARY = "live_summary"
     TRANSCRIPT_FORMAT = "transcript_format"
     PROCESSING_STEP = "processing_step"

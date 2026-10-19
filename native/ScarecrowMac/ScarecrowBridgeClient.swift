@@ -354,6 +354,8 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
     }
 
     private var documentCapability: Bool?
+    /// This connection's `live_speakers` chain; reset with each hello.
+    private var liveSpeakerChain = ScarecrowLiveSpeakerDeltaChain()
     private var documentNegotiation: (version: Int, epoch: String)?
 
     public func sendDocumentCommand(
@@ -483,6 +485,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
                     continue
                 }
                 do {
+                    liveSpeakerChain.reset()
                     try transport.write(ScarecrowBridgeFrameParser.hello(ownerToken: ownerToken))
                     let acknowledgement: Data?
                     do {
@@ -576,6 +579,16 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
 
     @discardableResult
     func consume(_ frame: Data, receivedAt: Date? = nil) throws -> Bool {
+        var frame = frame
+        switch liveSpeakerChain.resolve(frame) {
+        case .unchanged: break
+        case .rebuilt(let full): frame = full
+        case .dropped: return true
+        case .mismatch:
+            onEvent?(.init(name: "live_speakers_resync", state: nil, text: nil, source: nil,
+                           micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+            return true
+        }
         if let response = try? ScarecrowBridgeFrameParser.parseDocumentResponse(frame),
            ScarecrowBridgeComponentTransportState.commands.contains(response.command) {
             guard frame.count <= 65_536 else { throw ScarecrowBridgeClientError.invalidFrame }

@@ -1,0 +1,1598 @@
+{
+  "description": "live_speakers / live_speakers_delta frames as the bridge writer sent them, each with the full payload a client must rebuild (tests/test_native_bridge_live_speaker_deltas.py).",
+  "steps": [
+    {
+      "expected": {
+        "assignments": {
+          "line_0": "ls:1",
+          "line_1": "ls:2",
+          "line_2": "ls:3",
+          "line_3": "ls:1"
+        },
+        "notices": 0,
+        "session_id": "/rec/one",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers",
+        "payload": {
+          "assignments": {
+            "line_0": "ls:1",
+            "line_1": "ls:2",
+            "line_2": "ls:3",
+            "line_3": "ls:1"
+          },
+          "notices": 0,
+          "session_id": "/rec/one",
+          "speakers": [
+            {
+              "color_index": 1,
+              "human": false,
+              "id": "ls:1",
+              "name": "Speaker 1"
+            },
+            {
+              "color_index": 2,
+              "human": false,
+              "id": "ls:2",
+              "name": "Speaker 2"
+            },
+            {
+              "color_index": 3,
+              "human": true,
+              "id": "ls:3",
+              "name": "Alice"
+            }
+          ]
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 0,
+        "state": "recording",
+        "timestamp": 1000.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_0": "ls:1",
+          "line_1": "ls:2",
+          "line_2": "ls:3",
+          "line_3": "ls:1",
+          "line_5": "ls:1"
+        },
+        "notices": 1,
+        "session_id": "/rec/one",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 0,
+          "changes": {
+            "notices": 1
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_5": "ls:1"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 1,
+          "session_id": "/rec/one"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 1,
+        "state": "recording",
+        "timestamp": 1001.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_0": "ls:1",
+          "line_1": "ls:2",
+          "line_2": "ls:3",
+          "line_3": "ls:1",
+          "line_5": "ls:1",
+          "line_7": "ls:1"
+        },
+        "notices": 2,
+        "session_id": "/rec/one",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 1,
+          "changes": {
+            "notices": 2
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_7": "ls:1"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 2,
+          "session_id": "/rec/one"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 2,
+        "state": "recording",
+        "timestamp": 1002.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_0": "ls:1",
+          "line_1": "ls:2",
+          "line_2": "ls:3",
+          "line_3": "ls:1",
+          "line_5": "ls:1",
+          "line_7": "ls:1"
+        },
+        "notices": 3,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "session_id": "/rec/one",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 2,
+          "changes": {
+            "notices": 3,
+            "participant_metadata": {
+              "r1": {
+                "title": "Host"
+              }
+            }
+          },
+          "patches": {},
+          "removed": [],
+          "revision": 3,
+          "session_id": "/rec/one"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 3,
+        "state": "recording",
+        "timestamp": 1003.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_0": "ls:1",
+          "line_1": "ls:2",
+          "line_10": "ls:2",
+          "line_2": "ls:3",
+          "line_3": "ls:1",
+          "line_5": "ls:1",
+          "line_7": "ls:1"
+        },
+        "notices": 0,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "session_id": "/rec/one",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 3,
+          "changes": {
+            "notices": 0
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_10": "ls:2"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 4,
+          "session_id": "/rec/one"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 4,
+        "state": "recording",
+        "timestamp": 1004.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_0": "ls:1",
+          "line_1": "ls:2",
+          "line_10": "ls:2",
+          "line_12": "ls:1",
+          "line_2": "ls:3",
+          "line_3": "ls:1",
+          "line_5": "ls:1",
+          "line_7": "ls:1"
+        },
+        "notices": 1,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "session_id": "/rec/one",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 4,
+          "changes": {
+            "notices": 1
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_12": "ls:1"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 5,
+          "session_id": "/rec/one"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 5,
+        "state": "recording",
+        "timestamp": 1005.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_0": "ls:1",
+          "line_1": "ls:2",
+          "line_10": "ls:2",
+          "line_12": "ls:1",
+          "line_14": "ls:3",
+          "line_2": "ls:3",
+          "line_3": "ls:1",
+          "line_5": "ls:1",
+          "line_7": "ls:1"
+        },
+        "notices": 2,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "session_id": "/rec/one",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 5,
+          "changes": {
+            "notices": 2
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_14": "ls:3"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 6,
+          "session_id": "/rec/one"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 6,
+        "state": "recording",
+        "timestamp": 1006.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_0": "ls:1",
+          "line_1": "ls:2",
+          "line_10": "ls:2",
+          "line_12": "ls:1",
+          "line_14": "ls:3",
+          "line_2": "ls:3",
+          "line_3": "ls:1",
+          "line_5": "ls:1",
+          "line_7": "ls:2"
+        },
+        "notices": 3,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "session_id": "/rec/one",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 6,
+          "changes": {
+            "notices": 3
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_7": "ls:2"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 7,
+          "session_id": "/rec/one"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 7,
+        "state": "recording",
+        "timestamp": 1007.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_0": "ls:1",
+          "line_1": "ls:2",
+          "line_10": "ls:2",
+          "line_12": "ls:1",
+          "line_14": "ls:3",
+          "line_17": "ls:3",
+          "line_2": "ls:3",
+          "line_3": "ls:1",
+          "line_5": "ls:1",
+          "line_7": "ls:2"
+        },
+        "notices": 0,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "session_id": "/rec/one",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 7,
+          "changes": {
+            "notices": 0
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_17": "ls:3"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 8,
+          "session_id": "/rec/one"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 8,
+        "state": "recording",
+        "timestamp": 1008.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_0": "ls:1",
+          "line_1": "ls:2",
+          "line_10": "ls:2",
+          "line_12": "ls:1",
+          "line_14": "ls:3",
+          "line_17": "ls:3",
+          "line_2": "ls:3",
+          "line_3": "ls:1",
+          "line_5": "ls:1",
+          "line_7": "ls:2"
+        },
+        "notices": 1,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/one",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 8,
+          "changes": {
+            "notices": 1,
+            "roster_prior": {
+              "mic": "r1"
+            }
+          },
+          "patches": {},
+          "removed": [],
+          "revision": 9,
+          "session_id": "/rec/one"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 9,
+        "state": "recording",
+        "timestamp": 1009.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_0": "ls:1",
+          "line_1": "ls:2",
+          "line_10": "ls:2",
+          "line_12": "ls:1",
+          "line_14": "ls:3",
+          "line_17": "ls:3",
+          "line_2": "ls:3",
+          "line_20": "ls:3",
+          "line_3": "ls:1",
+          "line_5": "ls:1",
+          "line_7": "ls:2"
+        },
+        "notices": 2,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/one",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 9,
+          "changes": {
+            "notices": 2
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_20": "ls:3"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 10,
+          "session_id": "/rec/one"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 10,
+        "state": "recording",
+        "timestamp": 1010.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_0": "ls:1",
+          "line_1": "ls:2",
+          "line_10": "ls:2",
+          "line_12": "ls:1",
+          "line_14": "ls:3",
+          "line_17": "ls:3",
+          "line_2": "ls:3",
+          "line_20": "ls:3",
+          "line_22": "ls:1",
+          "line_3": "ls:1",
+          "line_5": "ls:1",
+          "line_7": "ls:2"
+        },
+        "notices": 3,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/one",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 10,
+          "changes": {
+            "notices": 3
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_22": "ls:1"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 11,
+          "session_id": "/rec/one"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 11,
+        "state": "recording",
+        "timestamp": 1011.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {},
+        "notices": 0,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/two",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers",
+        "payload": {
+          "assignments": {},
+          "notices": 0,
+          "participant_metadata": {
+            "r1": {
+              "title": "Host"
+            }
+          },
+          "roster_prior": {
+            "mic": "r1"
+          },
+          "session_id": "/rec/two",
+          "speakers": [
+            {
+              "color_index": 1,
+              "human": false,
+              "id": "ls:1",
+              "name": "Speaker 1"
+            },
+            {
+              "color_index": 2,
+              "human": false,
+              "id": "ls:2",
+              "name": "Speaker 2"
+            },
+            {
+              "color_index": 3,
+              "human": true,
+              "id": "ls:3",
+              "name": "Alice"
+            }
+          ]
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 12,
+        "state": "recording",
+        "timestamp": 1012.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_13": "ls:2"
+        },
+        "notices": 1,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/two",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 0,
+          "changes": {
+            "notices": 1
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_13": "ls:2"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 1,
+          "session_id": "/rec/two"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 13,
+        "state": "recording",
+        "timestamp": 1013.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_13": "ls:2",
+          "line_15": "ls:1"
+        },
+        "notices": 2,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/two",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 1,
+          "changes": {
+            "notices": 2
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_15": "ls:1"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 2,
+          "session_id": "/rec/two"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 14,
+        "state": "recording",
+        "timestamp": 1014.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_13": "ls:2",
+          "line_15": "ls:1",
+          "line_17": "ls:2"
+        },
+        "notices": 3,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/two",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 2,
+          "changes": {
+            "notices": 3
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_17": "ls:2"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 3,
+          "session_id": "/rec/two"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 15,
+        "state": "recording",
+        "timestamp": 1015.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_13": "ls:2",
+          "line_15": "ls:1",
+          "line_17": "ls:2",
+          "line_19": "ls:2"
+        },
+        "notices": 0,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/two",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 3,
+          "changes": {
+            "notices": 0
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_19": "ls:2"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 4,
+          "session_id": "/rec/two"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 16,
+        "state": "recording",
+        "timestamp": 1016.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_13": "ls:2",
+          "line_15": "ls:1",
+          "line_17": "ls:2",
+          "line_19": "ls:2",
+          "line_21": "ls:2"
+        },
+        "notices": 1,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/two",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 4,
+          "changes": {
+            "notices": 1
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_21": "ls:2"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 5,
+          "session_id": "/rec/two"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 17,
+        "state": "recording",
+        "timestamp": 1017.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_13": "ls:2",
+          "line_15": "ls:1",
+          "line_17": "ls:2",
+          "line_19": "ls:2",
+          "line_21": "ls:2"
+        },
+        "notices": 2,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/two",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 5,
+          "changes": {
+            "notices": 2
+          },
+          "patches": {},
+          "removed": [],
+          "revision": 6,
+          "session_id": "/rec/two"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 18,
+        "state": "recording",
+        "timestamp": 1018.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_13": "ls:2",
+          "line_15": "ls:1",
+          "line_17": "ls:2",
+          "line_19": "ls:2",
+          "line_21": "ls:2"
+        },
+        "notices": 3,
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/two",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 6,
+          "changes": {
+            "notices": 3
+          },
+          "patches": {},
+          "removed": [
+            "participant_metadata"
+          ],
+          "revision": 7,
+          "session_id": "/rec/two"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 19,
+        "state": "recording",
+        "timestamp": 1019.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_13": "ls:2",
+          "line_15": "ls:1",
+          "line_17": "ls:2",
+          "line_19": "ls:2",
+          "line_21": "ls:2",
+          "line_25": "ls:2"
+        },
+        "notices": 0,
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/two",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 7,
+          "changes": {
+            "notices": 0
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_25": "ls:2"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 8,
+          "session_id": "/rec/two"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 20,
+        "state": "recording",
+        "timestamp": 1020.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_13": "ls:2",
+          "line_15": "ls:1",
+          "line_17": "ls:2",
+          "line_19": "ls:2",
+          "line_21": "ls:2",
+          "line_25": "ls:2",
+          "line_27": "ls:2"
+        },
+        "notices": 1,
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/two",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 8,
+          "changes": {
+            "notices": 1
+          },
+          "patches": {
+            "assignments": {
+              "set": {
+                "line_27": "ls:2"
+              },
+              "unset": []
+            }
+          },
+          "removed": [],
+          "revision": 9,
+          "session_id": "/rec/two"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 21,
+        "state": "recording",
+        "timestamp": 1021.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_13": "ls:2",
+          "line_15": "ls:1",
+          "line_17": "ls:2",
+          "line_19": "ls:2",
+          "line_21": "ls:2",
+          "line_25": "ls:2",
+          "line_27": "ls:2"
+        },
+        "notices": 2,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/two",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 9,
+          "changes": {
+            "notices": 2,
+            "participant_metadata": {
+              "r1": {
+                "title": "Host"
+              }
+            }
+          },
+          "patches": {},
+          "removed": [],
+          "revision": 10,
+          "session_id": "/rec/two"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 22,
+        "state": "recording",
+        "timestamp": 1022.0,
+        "type": "event",
+        "version": 1
+      }
+    },
+    {
+      "expected": {
+        "assignments": {
+          "line_13": "ls:2",
+          "line_15": "ls:1",
+          "line_17": "ls:2",
+          "line_19": "ls:2",
+          "line_21": "ls:2",
+          "line_25": "ls:2",
+          "line_27": "ls:2"
+        },
+        "notices": 3,
+        "participant_metadata": {
+          "r1": {
+            "title": "Host"
+          }
+        },
+        "roster": [
+          {
+            "id": "r1",
+            "name": "Alice"
+          }
+        ],
+        "roster_prior": {
+          "mic": "r1"
+        },
+        "session_id": "/rec/two",
+        "speakers": [
+          {
+            "color_index": 1,
+            "human": false,
+            "id": "ls:1",
+            "name": "Speaker 1"
+          },
+          {
+            "color_index": 2,
+            "human": false,
+            "id": "ls:2",
+            "name": "Speaker 2"
+          },
+          {
+            "color_index": 3,
+            "human": true,
+            "id": "ls:3",
+            "name": "Alice"
+          }
+        ]
+      },
+      "frame": {
+        "event": "live_speakers_delta",
+        "payload": {
+          "base_revision": 10,
+          "changes": {
+            "notices": 3,
+            "roster": [
+              {
+                "id": "r1",
+                "name": "Alice"
+              }
+            ]
+          },
+          "patches": {},
+          "removed": [],
+          "revision": 11,
+          "session_id": "/rec/two"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "sequence": 23,
+        "state": "recording",
+        "timestamp": 1023.0,
+        "type": "event",
+        "version": 1
+      }
+    }
+  ]
+}

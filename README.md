@@ -257,7 +257,7 @@ If you'd rather provide explicit name mappings upfront, the old syntax still wor
 
 ### Live speakers in Capture (Mac 0.4.0)
 
-While recording, Capture shows one row per transcribed turn: time, a speaker chip and the text. Click the chip to rename the speaker, merge it into another speaker, split this turn (or this and every following turn) to a new speaker, or undo your last edit. Every edit is appended to `<session>/speaker_ops.jsonl`; the runtime folds that journal into the speakers you see (`scarecrow/live_speaker_labels.py`, command `live_speaker_op`, event `live_speakers`).
+While recording, Capture shows one row per transcribed turn: time, a speaker chip and the text. Click the chip to rename the speaker, merge it into another speaker, split this turn (or this and every following turn) to a new speaker, or undo your last edit. Every edit is appended to `<session>/speaker_ops.jsonl`; the runtime folds that journal into the speakers you see (`scarecrow/live_speaker_labels.py`, command `live_speaker_op`, event `live_speakers`, or `live_speakers_delta` changes for a client that opts in with `live_speaker_deltas_v1`; `scarecrow/native_bridge/live_speaker_deltas.py`).
 
 Default microphone and system identities can be renamed directly. Global merge remains limited to confirmed numbered voices; provisional and unknown identities are not shared rename or merge targets. Per-line assignment remains available.
 
