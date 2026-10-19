@@ -119,7 +119,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
-- Live speaker detection now also labels the last lines spoken before Stop. The final flush and the stop-time drain kept no audio for those lines, so detection skipped them.
+- The last lines spoken before Stop now go to live speaker detection like every other line. The final flush and the stop-time drain kept no audio for them, so detection skipped them. Detection still ends at Stop, so lines it has not reached by then stay unlabeled.
 - Starting a recording follows the system default microphone instead of locking onto the device that was default at Start. Before, a later restart could reopen that device and warn that the selected microphone was missing after the default changed.
 - Checking for audio device changes no longer holds the capture lock while it lists devices, so a slow device query cannot stall recording controls.
 - The native test gates remove their temporary Mac apps from LaunchServices before deleting them, so Open With and `open -b` no longer see stale test copies.
