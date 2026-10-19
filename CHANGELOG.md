@@ -6,6 +6,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- The Mac app has a Recording menu with keyboard shortcuts: Start Recording (Command-R), Pause or Resume Recording (Shift-Command-P) and Stop and Process (Shift-Command-S). Items enable exactly when the capture screen's buttons do.
+- VoiceOver announces recording started, paused, resumed, stopped, processing finished and discarded, and each new recorder error.
+- Control outlines (buttons, review fields, jump-to-latest) now meet 3:1 contrast against the dark surfaces. Dividers and card edges keep their quieter color.
 - Each Recordings row has a Move to Trash button beside its Transcript and Summary links. It uses the same confirmation as the context menu. When a recording is in progress, still processing, interrupted or unverified, the button is disabled and its tooltip says why.
 - The Recordings count names the active filter, for example "Interrupted: 7", and updates as the filter or search changes.
 - The Mac capture screen says why Start is unavailable, with one fix inline: Retry, Restart Recorder, Refresh or Open Microphone Settings. The empty transcript points at the same fix, and a pending Start reads Starting… on the ring and the status capsule.
@@ -120,6 +123,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 - Choosing a summary version on the Mac is now also checked against the transcript the app last read. If the transcript was replaced in the meantime, the choice is refused as stale instead of being applied to the newer transcript.
+- Remove line and Edit (summary, tasks, transcript) can be reached from the keyboard and VoiceOver, not only by hovering or clicking. A hidden speaker chip appears when it takes focus.
+- The sidebar collapse and resize animations hold still when Reduce Motion is on.
 - The recorder refuses to save an Only or Except app filter while app filtering is unavailable, so an older client can no longer store a filter that would only switch system audio off. Gain edits and returning to All still work, and an existing saved filter is left untouched.
 - Phone recordings imported on the Mac, their staging folders, and the Mac and iPhone log files are now readable only by you (folders 0700, files 0600). Before, they took the default mode, so other accounts on the Mac could read imported audio and transcripts. Existing logs and their folder are tightened the next time the app starts; a recordings folder you created yourself keeps its mode.
 - A failed CoreAudio device-list read is no longer treated as every audio device being unplugged, which could make the Mac recorder see a false device change. The device baseline now stays unset until the next good read.

@@ -240,7 +240,7 @@ public struct ScarecrowMacContentView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .animation(.easeInOut(duration: 0.22), value: resolvedSidebarWidth)
+                .animation(ScarecrowDesign.Motion.sidebar(reduceMotion: reduceMotion), value: resolvedSidebarWidth)
             }
             // Keep every destination inside the hosting window's proposal.
             // Without this boundary, a fixed annotation pane or editor can

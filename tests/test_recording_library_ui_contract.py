@@ -32,6 +32,9 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     assert 'kind: "tasks"' in view
     assert 'kind: "transcript"' in view
     assert ".onTapGesture { detail.beginInline(" in inline
+    # Keyboard reach: focusable, and Space or Return starts the edit.
+    assert ".focusable()" in inline
+    assert ".onKeyPress(keys: [.space, .return])" in inline
     assert "detail.setInlineText" in inline
     assert "Task.sleep(for: .milliseconds(450))" in editing
     assert "await self.flushInline()" in editing

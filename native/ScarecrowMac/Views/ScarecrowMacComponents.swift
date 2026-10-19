@@ -36,7 +36,7 @@ struct ScarecrowMacActionButtonStyle: ButtonStyle {
             background = Color.scarecrowSurface
             foreground = Color.scarecrowError
         }
-        let border: Color = emphasis == .prominent ? Color.scarecrowAccent : Color.scarecrowBorder
+        let border: Color = emphasis == .prominent ? Color.scarecrowAccent : Color.scarecrowControlBorder
         return configuration.label
             .scarecrowFont(ScarecrowFont.label)
             .padding(.horizontal, ScarecrowDesign.Spacing.m)
