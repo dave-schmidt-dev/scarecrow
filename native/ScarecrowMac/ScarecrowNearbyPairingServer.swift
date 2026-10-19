@@ -2,6 +2,48 @@
 import Network
 import ScarecrowShared
 
+/// The pairing server's single slot. An admitted peer must finish the
+/// unauthenticated commit and reveal exchange within a short handshake lease;
+/// once its commitment verifies, the lease extends to the window end, so only
+/// the human code check is bounded by the window. A silent peer therefore
+/// cannot hold the only slot for the whole window.
+struct ScarecrowNearbyPairingSlot: Equatable {
+    private(set) var holder: ObjectIdentifier?
+    private(set) var leaseDeadline: Date?
+
+    /// Admits `id` while the window is open and the slot is free or its lease lapsed.
+    mutating func admit(
+        _ id: ObjectIdentifier, now: Date, window: Date?, handshake: TimeInterval
+    ) -> Bool {
+        guard let window, window > now else { return false }
+        if holder != nil, let leaseDeadline, leaseDeadline > now { return false }
+        holder = id
+        leaseDeadline = min(window, now.addingTimeInterval(max(0.001, handshake)))
+        return true
+    }
+
+    /// Extends the current holder's unexpired lease to the window end.
+    mutating func extend(_ id: ObjectIdentifier, now: Date, window: Date?) -> Bool {
+        guard !isExpired(id, now: now), let window, window > now else { return false }
+        leaseDeadline = window
+        return true
+    }
+
+    func lease(for id: ObjectIdentifier) -> Date? { holder == id ? leaseDeadline : nil }
+
+    /// True when `id` no longer holds the slot or its lease has lapsed.
+    func isExpired(_ id: ObjectIdentifier, now: Date) -> Bool {
+        guard holder == id, let leaseDeadline else { return true }
+        return leaseDeadline <= now
+    }
+
+    mutating func release(_ id: ObjectIdentifier) {
+        guard holder == id else { return }
+        holder = nil
+        leaseDeadline = nil
+    }
+}
+
 /// Finite, user-started Bonjour pairing window. Pairing uses ephemeral ECDH;
 /// the displayed SAS authenticates the exchange but is never used as a key.
 public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
@@ -14,10 +56,17 @@ public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
     private var listener: NWListener?
     private var expiry: DispatchWorkItem?
     private var deadline: Date?
-    private var pairingInProgress = false
+    private var slot = ScarecrowNearbyPairingSlot()
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
+    private let handshakeTimeout: TimeInterval
 
-    public init(keychain: ScarecrowNearbyKeychain) { self.keychain = keychain }
+    public init(
+        keychain: ScarecrowNearbyKeychain,
+        handshakeTimeout: TimeInterval = ScarecrowNearbyConstants.handshakeTimeout
+    ) {
+        self.keychain = keychain
+        self.handshakeTimeout = handshakeTimeout
+    }
 
     public func start(
         duration: TimeInterval = ScarecrowNearbyConstants.pairingWindow,
@@ -58,7 +107,7 @@ public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
         let state = lock.withLock { () -> (NWListener?, DispatchWorkItem?, [NWConnection]) in
             defer {
                 listener = nil; expiry = nil; deadline = nil
-                pairingInProgress = false; activeConnections.removeAll()
+                slot = .init(); activeConnections.removeAll()
             }
             return (listener, expiry, Array(activeConnections.values))
         }
@@ -73,17 +122,19 @@ public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
     ) async {
         let identifier = ObjectIdentifier(connection)
         let admitted = lock.withLock { () -> Bool in
-            guard pairingInProgress == false, let deadline, deadline > Date() else { return false }
-            pairingInProgress = true
+            guard slot.admit(identifier, now: Date(), window: deadline, handshake: handshakeTimeout) else {
+                return false
+            }
             activeConnections[identifier] = connection
             return true
         }
         guard admitted else { connection.cancel(); return }
+        armLeaseTimer(identifier, connection: connection)
         defer {
             connection.cancel()
             lock.withLock {
                 activeConnections.removeValue(forKey: identifier)
-                pairingInProgress = false
+                slot.release(identifier)
             }
         }
         do {
@@ -116,6 +167,12 @@ public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
             let phone = try JSONDecoder().decode(ScarecrowNearbyPairingOffer.self, from: phoneFrame.payload)
             try phone.validateVersion()
             guard phone.role == .phone else { throw ScarecrowNearbyError.wrongRole }
+            // The verified reveal ends the unauthenticated exchange; the human
+            // code check may now use the rest of the window.
+            guard lock.withLock({ slot.extend(identifier, now: Date(), window: deadline) }) else {
+                throw ScarecrowNearbyError.pairingExpired
+            }
+            armLeaseTimer(identifier, connection: connection)
             let transcript = try session.transcript(with: phone)
             await onStatus("Confirm this code on iPhone")
             guard await approval(transcript.shortCode) else {
@@ -143,8 +200,33 @@ public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
             await onPaired(pair)
             await onStatus("Paired with this iPhone")
         } catch {
-            await onStatus(error.localizedDescription)
+            let leaseLapsed = lock.withLock {
+                (deadline.map { $0 > Date() } ?? false) && slot.isExpired(identifier, now: Date())
+            }
+            await onStatus(leaseLapsed ? "Pairing attempt timed out; try again" : error.localizedDescription)
         }
+    }
+
+    /// Cancels `connection` once its slot lease lapses, which fails any pending
+    /// ready, receive or send and frees the slot. A later extension re-arms it.
+    private func armLeaseTimer(_ identifier: ObjectIdentifier, connection: NWConnection) {
+        guard let lease = lock.withLock({ slot.lease(for: identifier) }) else {
+            connection.cancel()
+            return
+        }
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let (expired, current) = self.lock.withLock {
+                (self.slot.isExpired(identifier, now: Date()), self.slot.lease(for: identifier))
+            }
+            if expired {
+                connection.cancel()
+            } else if current == lease {
+                // Fired a hair early; an extension re-arms its own timer.
+                self.armLeaseTimer(identifier, connection: connection)
+            }
+        }
+        queue.asyncAfter(deadline: .now() + max(0, lease.timeIntervalSinceNow), execute: timer)
     }
 
     private func requireOpenWindow() throws {

@@ -18,6 +18,9 @@ SHARED_NEARBY = SHARED_DIR / "ScarecrowNearbyProtocol.swift"
 
 
 MAC_NEARBY_RECEIVER = ROOT / "native" / "ScarecrowMac" / "ScarecrowNearbyReceiver.swift"
+MAC_NEARBY_PAIRING = (
+    ROOT / "native" / "ScarecrowMac" / "ScarecrowNearbyPairingServer.swift"
+)
 
 
 SHARED_LOG = SHARED_DIR / "ScarecrowLog.swift"
@@ -30,11 +33,8 @@ def test_nearby_pairing_ui_and_bonjour_contract() -> None:
     mac_plist = (ROOT / "native" / "ScarecrowMac-Info.plist").read_text()
     nearby = (SHARED_DIR / "ScarecrowNearbyProtocol.swift").read_text()
     ios_sender_path = ROOT / "native" / "ScarecrowiOS" / "ScarecrowNearbySender.swift"
-    mac_receiver_path = (
-        ROOT / "native" / "ScarecrowMac" / "ScarecrowNearbyReceiver.swift"
-    )
     ios_sender = ios_sender_path.read_text()
-    mac_receiver = mac_receiver_path.read_text()
+    mac_pairing = MAC_NEARBY_PAIRING.read_text()
 
     for identifier in (
         "scarecrow.pairing.start",
@@ -57,10 +57,11 @@ def test_nearby_pairing_ui_and_bonjour_contract() -> None:
     assert "ScarecrowNearbyPairingClient" in ios_sender
     assert "browser.start(queue: queue)" in ios_sender
     assert ios_sender.count("ScarecrowNearbyParameters.pairing()") == 2
-    assert "NWListener(using: ScarecrowNearbyParameters.pairing())" in mac_receiver
-    assert "pairingInProgress" in mac_receiver
-    assert "activeConnections" in mac_receiver
-    assert "requireOpenWindow()" in mac_receiver
+    assert "NWListener(using: ScarecrowNearbyParameters.pairing())" in mac_pairing
+    assert "private var slot = ScarecrowNearbyPairingSlot()" in mac_pairing
+    assert "armLeaseTimer(identifier, connection: connection)" in mac_pairing
+    assert "activeConnections" in mac_pairing
+    assert "requireOpenWindow()" in mac_pairing
     assert "scenePhase == .active" not in mac
     assert "nearby.setForegroundEligible(phase == .active)" in mac
     assert "nearby.forget(); nearby.startPairing()" in ios
@@ -142,9 +143,9 @@ def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
     assert 'Text("This iPhone name")' in ios
     assert 'Text("Shown on your Mac")' in ios
     assert 'Text("Re-pair updates the name on your Mac.")' in ios
-    mac_receiver = MAC_NEARBY_RECEIVER.read_text()
-    assert "Host.current().localizedName" in mac_receiver
-    assert "ProcessInfo.processInfo.hostName" in mac_receiver
+    mac_pairing = MAC_NEARBY_PAIRING.read_text()
+    assert "Host.current().localizedName" in mac_pairing
+    assert "ProcessInfo.processInfo.hostName" in mac_pairing
 
 
 def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> None:
