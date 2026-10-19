@@ -65,21 +65,31 @@ final class ScarecrowTranscriptPaneIncrementalTests: XCTestCase {
         }
     }
 
-    private func items(_ turns: [ScarecrowSpeakerTurn]) -> [Item] {
-        ScarecrowMacContentView.captureTimelineItems(turns: turns, annotations: [])
+    /// Production-shaped input: annotation rows and run breaks among the lines.
+    private func items(_ turns: [ScarecrowSpeakerTurn], _ annotations: [ScarecrowMacSavedAnnotation],
+                       breaks: Set<String>) -> [Item] {
+        ScarecrowMacContentView.captureTimelineItems(turns: turns, annotations: annotations, breaks: breaks)
     }
 
     func testHeldAppendPathEqualsTheFullReconcile() {
         var rng = Rng(state: 11)
         for round in 0..<20 {
             var turns: [ScarecrowSpeakerTurn] = []
+            var annotations: [ScarecrowMacSavedAnnotation] = []
+            var breaks = Set<String>()
             var next = 0
             func appendLine() {
                 turns.append(turn(next, source: rng.chance(30) ? "sys" : "mic", speaker: "ls:\(1 + rng.next(3))"))
+                if rng.chance(15) { breaks.insert(turns[turns.count - 1].id) }
+                if rng.chance(8) {
+                    let id = UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", annotations.count + 1000 * round))!
+                    annotations.append(.init(id: id, command: "note", text: "Note \(next)", elapsed: Double(next) + 0.5))
+                }
                 next += 1
             }
             for _ in 0..<(5 + rng.next(30)) { appendLine() }
-            var fast = ScarecrowHeldTranscriptTimeline().updating(items(turns), session: "s", following: true)
+            var fast = ScarecrowHeldTranscriptTimeline().updating(items(turns, annotations, breaks: breaks),
+                                                                  session: "s", following: true)
             var full = fast
             full.appendFastPath = false
             var appendOnlyHeld = 0
@@ -108,7 +118,7 @@ final class ScarecrowTranscriptPaneIncrementalTests: XCTestCase {
                         turn(2, source: parent.source ?? "mic", speaker: "ls:2", parent: parent.id)])
                 }
                 let following = rng.chance(10)
-                let incoming = items(turns)
+                let incoming = items(turns, annotations, breaks: breaks)
                 let before = fast.fastAppends
                 fast = fast.updating(incoming, session: "s", following: following)
                 full = full.updating(incoming, session: "s", following: following)
