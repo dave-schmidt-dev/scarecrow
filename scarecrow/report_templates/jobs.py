@@ -14,7 +14,7 @@ from scarecrow.recording_export.render import canonical, sha256
 from scarecrow.recording_export.storage import _budget, _existing, _write_file
 
 from .render import render_report, source_rows
-from .schema import template_digest, validate_template
+from .schema import template_digest, validate_report_template
 
 CONTRACT_VERSION = 1
 SYSTEM = (
@@ -43,7 +43,7 @@ def freeze_template(template, *, goal="", cadence=None):
         raise ValueError("invalid_report_cadence")
     return {
         "report_contract": CONTRACT_VERSION,
-        "definition": validate_template(template),
+        "definition": validate_report_template(template),
         "metadata": {"goal": goal, "cadence": cadence},
     }
 

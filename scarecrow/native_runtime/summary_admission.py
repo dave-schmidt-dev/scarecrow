@@ -70,6 +70,18 @@ def load_admission(store, recording_id, reference):
         return result
 
 
+def resume_admission(store, recording_id, reference):
+    """Load a checkpointed admission, or its retry when that attempt failed.
+
+    A failed attempt never reruns under its own id; the pipeline's next
+    checkpoint write binds the returned retry admission.
+    """
+    from scarecrow.summarizer.admission_retry import retry_failed_admission
+
+    admission = load_admission(store, recording_id, reference)
+    return retry_failed_admission(store, admission) or admission
+
+
 def _load_admission(store, recording_id, reference):
     session = store.validate_address(recording_id)
     directory = session / "summary_requests"

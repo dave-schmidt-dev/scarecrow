@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -166,7 +167,16 @@ def journaled_completion(llm, *, asset_path: Path, ctx_size: int, **kwargs):
             }
         )
         raise RuntimeError("completion_failed") from None
-    journal.append({"kind": "call_completed", "request_digest": request.sha256})
+    finish_reason = None
+    with contextlib.suppress(AttributeError, IndexError, KeyError, TypeError):
+        finish_reason = response["choices"][0].get("finish_reason")
+    journal.append(
+        {
+            "kind": "call_completed",
+            "request_digest": request.sha256,
+            "finish_reason": finish_reason if isinstance(finish_reason, str) else None,
+        }
+    )
     return response
 
 
