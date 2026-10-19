@@ -1,9 +1,8 @@
 """Session summarizer — generates summary.md from transcript.jsonl using a local LLM.
 
-Supports two backends:
-- **gguf** (default): llama-cpp-python with GGUF model files.
-- **mlx**: mlx-vlm for Apple Silicon native inference with optional TurboQuant
-  KV-cache compression.
+Qualified generation runs a frozen admission on the existing processing owner's
+GGUF model (llama-cpp-python). Explicit loopback service backends (Ollama,
+LM Studio) serve only deliberate legacy and review callers.
 """
 
 from __future__ import annotations
@@ -21,13 +20,7 @@ from .backends import (
     _GgufBackend as _GgufBackend,
 )
 from .backends import (
-    _MlxBackend as _MlxBackend,
-)
-from .backends import (
     _strip_reasoning as _strip_reasoning,
-)
-from .backends import (
-    _write_error_summary as _write_error_summary,
 )
 from .events import (
     _compute_ctx_size as _compute_ctx_size,
@@ -44,13 +37,7 @@ from .footer import (
 from .footer import (
     _split_summary_footer as _split_summary_footer,
 )
-from .footer import (
-    log as log,
-)
 from .generation import GenerationAdmission, generate_summary_version
-from .gguf_discovery import (
-    _MODEL_PATTERNS as _MODEL_PATTERNS,
-)
 from .gguf_discovery import (
     _discover_gguf as _discover_gguf,
 )
@@ -92,9 +79,7 @@ from .targeted_edits import apply_targeted_edits as apply_targeted_edits
 
 __all__ = [
     "FOOTER_MARKER",
-    "_MODEL_PATTERNS",
     "_GgufBackend",
-    "_MlxBackend",
     "_build_prompt",
     "_compute_ctx_size",
     "_create_backend",
@@ -112,7 +97,6 @@ __all__ = [
     "_split_summary_footer",
     "_strip_reasoning",
     "_summarize_events",
-    "_write_error_summary",
     "apply_targeted_edits",
     "last_unavailable_reason",
     "render_html_and_pdf_from_disk",
@@ -164,7 +148,7 @@ def render_html_and_pdf_from_disk(
             summary_path=summary_path,
         )
 
-    from .generation import reexport_summary_version
+    from .targeted_edits import reexport_summary_version
 
     if (
         store is None

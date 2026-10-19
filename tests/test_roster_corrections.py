@@ -30,11 +30,11 @@ from scarecrow.summarizer.events import _read_events
 from scarecrow.summarizer.generation import (
     admit_generation,
     generate_summary_version,
-    publish_human_revision,
 )
 from scarecrow.summarizer.targeted_edits import (
     admit_targeted_edit,
     apply_targeted_edits,
+    publish_human_revision,
 )
 from tests.test_summary_requests import ExistingOwner, FakeCompletion, fake_pdf
 from tests.test_summary_roster import (

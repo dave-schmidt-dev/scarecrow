@@ -69,8 +69,8 @@ def test_exports_bind_exact_inputs_and_exclude_failed_derivatives(tmp_path, fail
 
 def test_reexport_publishes_child_and_never_renders_completed_bundle(tmp_path):
     from scarecrow.summarizer import render_html_and_pdf_from_disk
-    from scarecrow.summarizer.generation import reexport_summary_version
     from scarecrow.summarizer.postprocess import render_version_exports
+    from scarecrow.summarizer.targeted_edits import reexport_summary_version
     from scarecrow.summarizer.versions import list_summary_versions
     from tests.test_summary_requests import fake_pdf
 

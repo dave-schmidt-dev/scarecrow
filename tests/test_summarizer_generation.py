@@ -9,7 +9,6 @@ import pytest
 from scarecrow.live_speaker_labels import append_op
 from scarecrow.summarizer import (
     _generate,
-    _write_error_summary,
     summarize_session,
     summarize_session_segments,
 )
@@ -115,7 +114,6 @@ def test_unqualified_facade_and_error_never_touch_originals(
         )
         is None
     )
-    assert _write_error_summary(tmp_path, "sensitive failure", filename) is None
     assert path.read_bytes() == b"protected"
     assert progress
 

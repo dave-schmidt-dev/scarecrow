@@ -616,24 +616,3 @@ def publish_admitted_summary(
         )
     finally:
         shutil.rmtree(staging)
-
-
-def freeze_parent(*args, **kwargs):
-    """Compatibility export for the shared revision domain."""
-    from .targeted_edits import freeze_parent as implementation
-
-    return implementation(*args, **kwargs)
-
-
-def publish_human_revision(*args, **kwargs):
-    """Compatibility export for truthful human-child publication."""
-    from .targeted_edits import publish_human_revision as implementation
-
-    return implementation(*args, **kwargs)
-
-
-def reexport_summary_version(*args, **kwargs):
-    """Compatibility export for explicit immutable re-export."""
-    from .targeted_edits import reexport_summary_version as implementation
-
-    return implementation(*args, **kwargs)

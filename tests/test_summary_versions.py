@@ -217,8 +217,8 @@ def test_publication_os_exclusive_even_for_empty_target(tmp_path):
 def test_human_publication_crash_recovers_without_fabricated_model_calls(
     tmp_path, monkeypatch, when
 ):
-    from scarecrow.summarizer.generation import publish_human_revision
     from scarecrow.summarizer.requests import RequestJournal
+    from scarecrow.summarizer.targeted_edits import publish_human_revision
 
     store, session, _job = synthetic(tmp_path)
     path = session / "summary.md"

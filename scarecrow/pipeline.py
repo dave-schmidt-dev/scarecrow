@@ -164,10 +164,11 @@ def review_version(
         task_line,
     )
     from scarecrow.summarizer.backends import SummaryJob
-    from scarecrow.summarizer.generation import freeze_parent, generate_summary_version
+    from scarecrow.summarizer.generation import generate_summary_version
     from scarecrow.summarizer.requests import canonical, digest
     from scarecrow.summarizer.targeted_edits import (
         admit_targeted_edit,
+        freeze_parent,
         publish_nonmodel_revision,
     )
     from scarecrow.summarizer.versions import (

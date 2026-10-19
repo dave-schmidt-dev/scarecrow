@@ -346,7 +346,7 @@ def reference_path(session, reference):
 
 
 def _select_path(store, recording_id, path, expected_revision):
-    from scarecrow.summarizer.generation import freeze_parent
+    from scarecrow.summarizer.targeted_edits import freeze_parent
 
     session = store.validate_address(recording_id)
     _, parent = freeze_parent(session, path)
