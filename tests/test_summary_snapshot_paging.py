@@ -9,6 +9,7 @@ from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.runtime_protocol import CommandName, RuntimeCommand, RuntimeErrorCode
 from scarecrow.summarizer.generation import admit_generation, generate_summary_version
 from scarecrow.summarizer.inspection import read_version_requests, request_text
+from scarecrow.summarizer.stored_snapshot import admission_prompts
 from tests.test_summary_requests import (
     ExistingOwner,
     FakeCompletion,
@@ -242,7 +243,7 @@ def test_saved_template_is_frozen_into_runtime_admission(tmp_path):
         )
         value = admission.to_dict()
         assert value["template"] == template
-        assert value["prompts"][0]["system"].startswith("SAVED ")
+        assert admission_prompts(value)[0]["system"].startswith("SAVED ")
         assert owner.llm.calls == []
     finally:
         runtime.shutdown()

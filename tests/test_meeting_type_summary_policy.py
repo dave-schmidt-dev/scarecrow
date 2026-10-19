@@ -17,6 +17,7 @@ from scarecrow.live_summary_sections import CONTEXT_REBASE_SYSTEM
 from scarecrow.meeting_types import summary_policy
 from scarecrow.summarizer.generation import admit_generation, generate_summary_version
 from scarecrow.summarizer.prompts import _targeted_edit_prompt
+from scarecrow.summarizer.stored_snapshot import admission_prompts
 from scarecrow.summarizer.targeted_edits import (
     admit_targeted_edit,
     apply_targeted_edits,
@@ -208,8 +209,8 @@ def test_final_segment_and_synthesis_requests_use_admitted_type(
     value = admission.to_dict()
     policy = summary_policy(meeting_type)
     assert value["meeting_type"] == meeting_type
-    assert len(value["prompts"]) == 2
-    assert all(policy in prompt["system"] for prompt in value["prompts"])
+    assert len(admission_prompts(value)) == 2
+    assert all(policy in prompt["system"] for prompt in admission_prompts(value))
     assert policy in value["synthesis_prompt"]
 
     # A changed policy source after admission cannot alter any provider request.
@@ -251,7 +252,7 @@ def test_general_and_legacy_missing_type_keep_final_prompts_byte_identical(
         missing_value["snapshot"]["source_digest"]
         != explicit_value["snapshot"]["source_digest"]
     )
-    assert missing_value["prompts"] == explicit_value["prompts"]
+    assert admission_prompts(missing_value) == admission_prompts(explicit_value)
     assert missing_value["synthesis_prompt"] == explicit_value["synthesis_prompt"]
 
 
@@ -275,7 +276,7 @@ def test_targeted_correction_uses_and_freezes_parent_recording_type(
     )
     policy = summary_policy(meeting_type)
     assert admission.to_dict()["meeting_type"] == meeting_type
-    assert policy in admission.to_dict()["prompts"][0]["system"]
+    assert policy in admission_prompts(admission.to_dict())[0]["system"]
     general_prompt = _targeted_edit_prompt("Body", ["Round"])
     assert (
         _targeted_edit_prompt("Body", ["Round"], meeting_type="general")

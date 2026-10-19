@@ -15,7 +15,11 @@ from scarecrow.summarizer.generation import (
     generate_summary_version,
 )
 from scarecrow.summarizer.requests import canonical
-from scarecrow.summarizer.stored_snapshot import compact_snapshot, expand_snapshot
+from scarecrow.summarizer.stored_snapshot import (
+    admission_prompts,
+    compact_snapshot,
+    expand_snapshot,
+)
 from scarecrow.summarizer.versions import read_summary_version
 from tests.test_summary_requests import (
     ExistingOwner,
@@ -136,7 +140,7 @@ def test_admission_window_is_demand_sized_under_the_cap(tmp_path, monkeypatch):
         store, "synthetic", 0, job, admission_id="b", context_budget=None
     ).to_dict()
     assert roomy["context_budget"] == uncapped["context_budget"] < 262144
-    assert len(roomy["prompts"]) == len(uncapped["prompts"]) == 1
+    assert len(admission_prompts(roomy)) == len(admission_prompts(uncapped)) == 1
 
 
 def test_admission_past_the_cap_is_split_and_synthesized(tmp_path, monkeypatch):
@@ -153,7 +157,7 @@ def test_admission_past_the_cap_is_split_and_synthesized(tmp_path, monkeypatch):
     ).to_dict()
     assert [str(p) for p in seen] == [str(job.selection.asset.path)]
     assert value["context_budget"] == 4096
-    assert len(value["prompts"]) > 1
+    assert len(admission_prompts(value)) > 1
     assert value["context_plan"]["context_budget"] == 4096
 
 
