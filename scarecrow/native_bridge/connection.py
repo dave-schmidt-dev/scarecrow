@@ -15,6 +15,7 @@ from scarecrow.runtime_protocol import (
     RuntimeEvent,
 )
 
+from . import live_speaker_deltas
 from .framing import (
     BRIDGE_PROTOCOL,
     BRIDGE_VERSION,
@@ -147,6 +148,13 @@ class ConnectionMixin:
             }
             if self.owner_token is not None:
                 acknowledgement["owner_token"] = self.owner_token
+            requested = hello.get("capabilities")
+            if (
+                isinstance(requested, list)
+                and live_speaker_deltas.CAPABILITY in requested
+            ):
+                writer.live_speaker_deltas = live_speaker_deltas.DeltaEncoder()
+                acknowledgement["capabilities"].append(live_speaker_deltas.CAPABILITY)
             writer.send(acknowledgement)
             # A reconnecting client lost its live-stream state: have it re-read.
             resync = getattr(

@@ -510,18 +510,26 @@ def test_pending_backfill_document_rejection_keeps_main_and_continues_later_item
             labels.append_op(path, {"op": "split", "entry_id": parent, "at_words": [1]})
         for entry in ["line_0~1", "line_0~2"]:
             detector._emit_detect(state, entry, "mic", vector, parent="line_0")
-        attempted = []
-        original = detection.append_op
+        reads, admitted = [], []
+        read_source = labels.current_source_entries
+        prepare = labels._prepare_append_op
 
-        def append(directory, operation, **kwargs):
-            attempted.append(operation["entry_id"])
-            if operation["entry_id"] == "line_0~1":
+        def source_read(directory):
+            reads.append(directory)
+            if len(reads) == 2:  # the first backfill item, line_0~1
                 raise DocumentValidationError("artifact changed during read")
-            return original(directory, operation, **kwargs)
+            return read_source(directory)
 
-        monkeypatch.setattr(detection, "append_op", append)
+        def admit(raw, *args, **kwargs):
+            admitted.append(raw["entry_id"])
+            return prepare(raw, *args, **kwargs)
+
+        monkeypatch.setattr(labels, "current_source_entries", source_read)
+        monkeypatch.setattr(labels, "_prepare_append_op", admit)
         detector._emit_detect(state, "line_1~1", "mic", vector, parent="line_1")
-        assert attempted == ["line_1~1", "line_0~1", "line_0~2"]
+        # Each backfill item rereads the source, so the rejection skips only it.
+        assert len(reads) == 3
+        assert admitted == ["line_1~1", "line_0~2"]
         ops = labels.read_ops(path)[0]
         assert [op["entry_id"] for op in ops[-2:]] == ["line_1~1", "line_0~2"]
         published_id = ops[-2]["speaker_id"]

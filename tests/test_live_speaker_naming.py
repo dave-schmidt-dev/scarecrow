@@ -8,7 +8,9 @@ named line's voice keeps that name when it stabilizes and is promoted.
 from __future__ import annotations
 
 import queue
+import re
 from contextlib import contextmanager
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -125,6 +127,38 @@ def test_numbered_voices_show_their_number_and_defaults_their_source() -> None:
     assert names(fold([detect("a", "ls:custom")], entries))["ls:custom"] == (
         "Unidentified"
     )
+
+
+def test_numbers_stay_put_through_merge_and_removal() -> None:
+    entries = [(f"l{i}", "mic") for i in range(5)]
+    ops = [detect(f"l{i}", f"ls:{i + 1}") for i in range(4)]
+    ops = [{**op, "op_id": f"o{i}", "ts": float(i)} for i, op in enumerate(ops)]
+    ops += [
+        {"op": "merge", "from_speaker_id": "ls:2", "into_speaker_id": "ls:1"},
+        {"op": "exclude", "entry_id": "l2"},
+    ]
+    shown = names(fold(ops, entries))
+    assert shown["ls:1"] == "Speaker 1" and shown["ls:4"] == "Speaker 4"
+    assert labels.next_speaker_id(ops) == "ls:5"  # a merged number is never reused
+
+
+def test_source_fallback_names_match_the_mac_fallback() -> None:
+    """Python and the Swift sticky fallback name each source spelling alike."""
+    swift = (
+        Path(__file__).parents[1]
+        / "native/ScarecrowMac/Models/ScarecrowSpeakerTurn.swift"
+    ).read_text()
+    body = swift[swift.index("func defaultName(forSource") :]
+    body = body[: body.index("default:")]
+    cases = re.findall(r"case ([^:]+): return \"([^\"]+)\"", body)
+    assert len(cases) == 2
+    entries = []
+    for spellings, name in cases:
+        for spelling in re.findall(r'"([^"]*)"', spellings):
+            entries.append((f"line_{len(entries)}", spelling))
+            assert labels._SOURCE_NAMES[f"ls:{spelling}"] == name
+    shown = names(fold([], entries))
+    assert not any(re.fullmatch(r"Speaker \d+", name) for name in shown.values())
 
 
 def test_runtime_names_a_new_speaker_in_one_transaction(tmp_path, monkeypatch):

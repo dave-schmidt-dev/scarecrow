@@ -23,6 +23,7 @@ from .framing import (
     BridgeProtocolError,
     encode_frame,
 )
+from .live_speaker_deltas import DeltaEncoder
 from .logging_setup import log
 
 
@@ -30,6 +31,8 @@ class _QueuedFrame(bytes):
     """One byte-compatible frame with its local send-order position."""
 
     order: int
+    # A full ``live_speakers`` frame the writer may send as a delta.
+    live_speakers = False
 
     def __new__(cls, frame: bytes, order: int) -> _QueuedFrame:
         queued = super().__new__(cls, frame)
@@ -54,6 +57,8 @@ class _SocketWriter:
         )
         self.archive_control_queue: Queue[bytes | None] = Queue(maxsize=16)
         self.dropped = 0
+        # Set by the connection when the client's hello opts in to deltas.
+        self.live_speaker_deltas: DeltaEncoder | None = None
         self._outbound_lock = threading.Lock()
         self._outbound_order = 0
         self._pending_processing_steps: dict[ProcessingStepName, _QueuedFrame] = {}
@@ -134,6 +139,7 @@ class _SocketWriter:
                 return False
             self._outbound_order += 1
             queued = _QueuedFrame(frame, self._outbound_order)
+            queued.live_speakers = event_name == EventName.LIVE_SPEAKERS.value
             if processing_step is not None:
                 if processing_step in self._pending_processing_steps:
                     with self._meter_lock:
@@ -237,6 +243,8 @@ class _SocketWriter:
                             return
             if frame is None:
                 return
+            if getattr(frame, "live_speakers", False):
+                frame = self._live_speakers_frame(frame)
             try:
                 self.conn.sendall(frame)
             except OSError:
@@ -253,6 +261,20 @@ class _SocketWriter:
                 nonmeter_frames_since_meter = 0
             else:
                 nonmeter_frames_since_meter += 1
+
+    def _live_speakers_frame(self, frame: bytes) -> bytes:
+        """The full frame, or its delta for a client that opted in."""
+        encoder = self.live_speaker_deltas
+        if encoder is None:
+            return frame
+        try:
+            return encoder.encode(frame)
+        except Exception:
+            # Never let the delta path stop the writer. A full frame resets
+            # the client's chain, and a fresh encoder sends full next.
+            log.exception("live speaker delta failed; sending the full frame")
+            self.live_speaker_deltas = DeltaEncoder()
+            return bytes(frame)
 
     def _take_processing_step_before(
         self, queued_frame: _QueuedFrame | None

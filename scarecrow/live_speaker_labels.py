@@ -21,6 +21,8 @@ from pathlib import Path
 from scarecrow.atomic_io import full_fsync
 
 from .live_source_entries import current_source_entries as current_source_entries
+from .live_speaker_carry import StickyCarry
+from .live_speaker_journal_reads import read_journal
 from .live_speaker_metadata_ops import OP_KEYS as METADATA_OP_KEYS
 from .live_speaker_metadata_ops import snapshot as snapshot
 from .live_speaker_metadata_ops import validate_metadata_op
@@ -37,10 +39,15 @@ from .live_speaker_roster import (
     validate_roster_fields,
 )
 from .live_speaker_split import sub_entry_ids, validate_at_words
+from .recording_document import RecordingDocumentError
 
 JOURNAL_FILENAME = "speaker_ops.jsonl"
 MAX_NAME_LENGTH, MAX_ID_LENGTH = 80, 128
-_SOURCE_NAMES = {"ls:mic": "Mic speaker", "ls:sys": "System speaker"}
+# The Mac fallback's source spellings (ScarecrowSpeakerTurn.defaultName).
+_SOURCE_NAMES = {
+    **dict.fromkeys(("ls:mic", "ls:microphone", "ls:"), "Mic speaker"),
+    **dict.fromkeys(("ls:sys", "ls:system"), "System speaker"),
+}
 _OP_KEYS = {
     "detect": {
         "op",
@@ -237,6 +244,11 @@ def validate_current(op, ops, entries):
 def _append_context(session_dir, entries):
     """Load the journal's authoritative entry context once for a write."""
     ops, _ = read_ops(session_dir)
+    return (ops, *_source_context(session_dir, entries))
+
+
+def _source_context(session_dir, entries):
+    """The speaker entries and source words a write validates against."""
     source_path = Path(session_dir) / "transcript.jsonl"
     source_entries = None
     if source_path.exists() or source_path.is_symlink():
@@ -244,7 +256,7 @@ def _append_context(session_dir, entries):
         entries = speaker_entries(source_entries)
     elif entries is None:
         entries = []
-    return ops, entries, source_entries
+    return entries, source_entries
 
 
 def _prepare_append_op(
@@ -379,28 +391,42 @@ def append_ops(
     return validated
 
 
+def append_backfill(
+    session_dir: Path | str,
+    operations: Sequence[Mapping[str, object]],
+    *,
+    entries=None,
+    transaction,
+) -> list[dict[str, object] | Exception]:
+    """Admit independent backfill ops one by one and append them in one write.
+
+    Each op rereads the source words, so a document rejection skips only that
+    op, and a refused op (ValueError) is left out of what later ops see: the
+    same outcome as one ``append_op`` each, with one write and fsync in place of
+    one per op. Returns, per op, the written op or the error that skipped it.
+    """
+    if not operations:
+        return []
+    projected = read_ops(session_dir)[0]
+    results: list[dict[str, object] | Exception] = []
+    for raw in operations:
+        try:
+            item_entries, source_entries = _source_context(session_dir, entries)
+            item = _prepare_append_op(raw, projected, item_entries, source_entries)
+        except (RecordingDocumentError, ValueError) as exc:
+            results.append(exc)
+            continue
+        projected.append(item)
+        results.append(item)
+    written = [item for item in results if isinstance(item, dict)]
+    if written:
+        _write_ops(transaction, written)
+    return results
+
+
 def read_ops(session_dir: Path | str) -> tuple[list[dict[str, object]], int]:
-    """Read all valid ops from the session journal."""
-    path = Path(session_dir) / JOURNAL_FILENAME
-    if not path.exists():
-        return [], 0
-    valid_ops, skipped = [], 0
-    try:
-        with open(path, encoding="utf-8") as handle:
-            for line in handle:
-                if not line.strip():
-                    continue
-                try:
-                    raw = json.loads(line)
-                    if isinstance(raw, dict):
-                        valid_ops.append(validate_op(raw))
-                    else:
-                        skipped += 1
-                except Exception:
-                    skipped += 1
-    except OSError:
-        return [], 0
-    return valid_ops, skipped
+    """Read all valid ops from the session journal, parsing only appended lines."""
+    return read_journal(Path(session_dir) / JOURNAL_FILENAME, validate_op)
 
 
 def default_speaker_id(source: str) -> str:
@@ -500,8 +526,8 @@ def fold(
         at_words = splits.get(eid)
         return [eid] if at_words is None else sub_entry_ids(eid, at_words)
 
-    # First position of each entry, so a carry-over starts at its line instead of
-    # rescanning the transcript per detection. Rebuilt when a split reshapes it.
+    # First position of each entry, where its carry-over starts. Rebuilt when a
+    # split reshapes the list.
     first_index: dict[str, int] = {}
 
     def index_entries() -> None:
@@ -510,17 +536,9 @@ def fold(
             first_index.setdefault(ek, i)
 
     index_entries()
-
-    def update_sticky(start_eid: str, spk: str, target_src: str) -> None:
-        start = first_index.get(start_eid)
-        if start is None:
-            return
-        for i in range(start + 1, len(entry_list)):
-            ek, sk = entry_list[i]
-            if ek != start_eid and sk == target_src:
-                if ek in human_assigned or ek in detected_entries:
-                    break
-                assignments[ek] = spk
+    carry = StickyCarry(
+        entry_list, first_index, assignments, human_assigned, detected_entries
+    )
 
     # Confirmation applies from the human op onward: an earlier detection into a
     # speaker the user later names keeps its turns.
@@ -552,6 +570,7 @@ def fold(
         index = first_index[eid]
         entry_list[index : index + 1] = [(sid, src) for sid in sub_ids]
         index_entries()
+        carry.after_split(index, len(sub_ids) - 1)
         was_detected = eid in detected_entries
         detected_entries.discard(eid)
         assignments.pop(eid, None)
@@ -589,11 +608,14 @@ def fold(
                     assignments[tid] not in confirmed_so_far
                     and (promotion or t_spk not in confirmed_so_far)
                 ):
+                    src = entry_src.get(tid, "mic")
+                    carry.before_write(tid, src, carries=not promotion)
                     assignments[tid] = t_spk
                     detected_entries.add(tid)
                     if not promotion:
-                        update_sticky(tid, t_spk, entry_src.get(tid, "mic"))
+                        carry.start(tid, t_spk, src)
         elif ot == "assign":
+            carry.flush()
             eid = str(op.get("entry_id", ""))
             t_spk = canon(str(op.get("speaker_id", "")))
             human_targets.add(t_spk)
@@ -620,6 +642,7 @@ def fold(
                             detected_entries.discard(ek)
                             following_protected.add(ek)
         elif ot == "merge":
+            carry.flush()
             f_spk = canon(str(op.get("from_speaker_id", "")))
             i_spk = canon(str(op.get("into_speaker_id", "")))
             confirmed_so_far.add(i_spk)
@@ -627,8 +650,12 @@ def fold(
                 if v == f_spk:
                     assignments[k] = i_spk
         elif ot == "split":
+            eid = str(op.get("entry_id", ""))
+            if eid in first_index:
+                carry.before_split(eid, entry_src[eid])
             apply_split(op)
 
+    carry.flush()
     final_assignments = {eid: canon(spk) for eid, spk in assignments.items()}
     excluded = excluded_entries(active_ops, splits)
     if members:

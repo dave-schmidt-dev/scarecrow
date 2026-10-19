@@ -197,8 +197,12 @@ public enum ScarecrowBridgeFrameParser {
         "live_summary_snapshot"
     ]
 
+    /// Opts this client in to `live_speakers_delta` frames (`ScarecrowLiveSpeakerDeltaChain`).
+    static let liveSpeakerDeltasCapability = "live_speaker_deltas_v1"
+
     public static func hello(ownerToken: String? = nil) throws -> Data {
-        var frame: [String: Any] = ["protocol": protocolName, "type": "hello", "versions": [version], "recording_document_versions": [1, 2, 3]]
+        var frame: [String: Any] = ["protocol": protocolName, "type": "hello", "versions": [version], "recording_document_versions": [1, 2, 3],
+                                    "capabilities": [liveSpeakerDeltasCapability]]
         if let ownerToken { frame["owner_token"] = ownerToken }
         return try encode(frame)
     }
