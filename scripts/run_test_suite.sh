@@ -423,6 +423,7 @@ TEST_FILES=(
   tests/test_inv9_single_tap.py
   tests/test_aec_mic_selection.py
   tests/test_capture_visibility.py
+  tests/test_capture_topology_poll.py
   tests/test_audio_util.py
   tests/test_chunk_buffer.py
   tests/test_source_span_buffer.py
