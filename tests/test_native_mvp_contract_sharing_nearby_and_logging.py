@@ -5,12 +5,12 @@ and device-retrievable shared logging.
 
 from tests._native_mvp_contract_support import (
     DESIGN,
-    IOS_APP,
     IOS_NEARBY_SENDER,
     PROJECT,
     ROOT,
     SHARED_DIR,
     configuration_settings,
+    ios_app_source,
 )
 from tests.mac_source import mac_source
 
@@ -27,7 +27,7 @@ SHARED_LOG = SHARED_DIR / "ScarecrowLog.swift"
 
 
 def test_nearby_pairing_ui_and_bonjour_contract() -> None:
-    ios = IOS_APP.read_text()
+    ios = ios_app_source()
     mac = mac_source()
     project = PROJECT.read_text()
     mac_plist = (ROOT / "native" / "ScarecrowMac-Info.plist").read_text()
@@ -89,7 +89,7 @@ def test_nearby_pairing_ui_and_bonjour_contract() -> None:
 def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
     """User-facing labels stay stable while pairing identifiers stay internal."""
     mac = mac_source()
-    ios = IOS_APP.read_text()
+    ios = ios_app_source()
     project = PROJECT.read_text()
     mac_plist = (ROOT / "native" / "ScarecrowMac-Info.plist").read_text()
 
@@ -119,11 +119,7 @@ def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
     mac_card = mac[
         mac.index("private var deviceDetails") : mac.index("var settingsScreen")
     ]
-    ios_card = ios[
-        ios.index("private var deviceAndTransferCard") : ios.index(
-            "private struct ScarecrowAccessRow"
-        )
-    ]
+    ios_card = ios[ios.index("private var deviceAndTransferCard") : ios.index("@main")]
     for label, peer_name, card in (
         ("Paired iPhone", "nearby.peerDisplayName", mac_card),
         ("Paired Mac", "nearby.peerDisplayName", ios_card),
@@ -151,7 +147,7 @@ def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
 def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> None:
     design = DESIGN.read_text()
     mac = mac_source()
-    ios = IOS_APP.read_text()
+    ios = ios_app_source()
 
     assert "public enum SettingsCard: CaseIterable, Identifiable, Sendable" in design
     assert "public static let settingsCards = SettingsCard.allCases" in design
@@ -220,9 +216,7 @@ def test_settings_cards_share_visual_hierarchy_and_keep_platform_content() -> No
         ) in title_helper
         assert ".foregroundStyle(Color.scarecrowTextPrimary)" in title_helper
 
-    access_card = ios[
-        ios.index("private var accessCard") : ios.index("private var captureCard")
-    ]
+    access_card = ios[ios.index("var accessCard") : ios.index("var captureCard")]
     assert "settingsCardTitle(.access)" in access_card
     assert "ScarecrowAccessRow(" in access_card
     assert 'Button("Allow Microphone")' in access_card
@@ -278,7 +272,7 @@ def test_shared_logging_is_retrievable_from_a_device() -> None:
     )
 
     for client, source, call in (
-        ("ios", IOS_APP.read_text(), 'ScarecrowLog.bootstrapForApp("ios")'),
+        ("ios", ios_app_source(), 'ScarecrowLog.bootstrapForApp("ios")'),
         # The Mac flushes INFO too: a stuck Start must leave its lifecycle lines.
         ("mac", mac_source(), 'ScarecrowLog.bootstrapForApp("mac", flushLevel: .info)'),
     ):
@@ -313,7 +307,7 @@ def test_shared_logging_is_retrievable_from_a_device() -> None:
 
 def test_models_mount_is_mac_only_and_uses_standalone_injected_client() -> None:
     mac = mac_source()
-    ios = IOS_APP.read_text()
+    ios = ios_app_source()
     design = DESIGN.read_text()
     settings = mac[
         mac.index("var settingsScreen") : mac.index(
@@ -369,7 +363,7 @@ def test_mac_nearby_copy_describes_receiving_and_retained_phone_retry() -> None:
     assert "Receives recordings from your paired iPhone over Nearby." in mac
     assert "Direct transfer goes to your paired iPhone first" not in mac
     assert "iCloud takes over" not in mac
-    ios = IOS_APP.read_text()
+    ios = ios_app_source()
     assert "iCloud takes over" not in ios
     assert (
         "Sent via iCloud"

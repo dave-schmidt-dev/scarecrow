@@ -4,7 +4,7 @@ The adaptive shell and fixed recording-control contract (single large contract t
 
 import re
 
-from tests._native_mvp_contract_support import DESIGN, IOS_APP, ROOT
+from tests._native_mvp_contract_support import DESIGN, ROOT, ios_app_source
 from tests.mac_source import mac_source
 from tests.python_source import module_text
 
@@ -12,7 +12,7 @@ from tests.python_source import module_text
 def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     """Both native clients expose the reviewed shell and a stable primary control."""
     design = DESIGN.read_text()
-    ios = IOS_APP.read_text()
+    ios = ios_app_source()
     mac = mac_source()
 
     for destination in ("capture", "recordings", "settings"):
@@ -77,16 +77,14 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     )
     assert ".safeAreaInset(edge: .bottom, spacing: 0) { captureRail }" in capture_root
     capture_rail = ios[
-        ios.index("private var captureRail") : ios.index("private var recordingRail")
+        ios.index("var captureRail") : ios.index("private var recordingRail")
     ]
     assert capture_rail.count("annotationActionRow") == 1
     assert capture_rail.index("annotationActionRow") < capture_rail.index(
         "recordingRail"
     )
     capture_card = ios[
-        ios.index("private var captureCard") : ios.index(
-            "private var audioMeterDisplay"
-        )
+        ios.index("var captureCard") : ios.index("private var audioMeterDisplay")
     ]
     assert "annotationActionRow" not in capture_card
 

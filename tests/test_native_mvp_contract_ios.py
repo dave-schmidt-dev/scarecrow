@@ -5,11 +5,11 @@ annotations, and off-main-actor audio drain/tap wiring.
 
 from tests._native_mvp_contract_support import (
     DESIGN,
-    IOS_APP,
     IOS_AUDIO_WORKER,
     IOS_NEARBY_SENDER,
     IOS_SPEECH_ENGINE,
     ROOT,
+    ios_app_source,
 )
 
 IOS_CAPTURE_ACTION_POLICY = (
@@ -33,7 +33,7 @@ def test_ios_recording_library_is_durable_and_independent_from_staging() -> None
         IOS_RECORDING_LIBRARY.read_text() + IOS_RECORDING_LIBRARY_RECORD.read_text()
     )
     outbox = IOS_OUTBOX.read_text()
-    app = IOS_APP.read_text()
+    app = ios_app_source()
     exporter = IOS_SHARE_EXPORTER.read_text()
 
     assert "public actor ScarecrowRecordingLibrary" in library
@@ -82,7 +82,7 @@ def test_ios_recording_library_is_durable_and_independent_from_staging() -> None
 
 
 def test_ios_recording_has_no_hidden_cap_and_compact_editors_are_informative() -> None:
-    app = IOS_APP.read_text()
+    app = ios_app_source()
     tests = (
         ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowiOSTests.swift"
     ).read_text()
@@ -99,13 +99,13 @@ def test_ios_recording_has_no_hidden_cap_and_compact_editors_are_informative() -
         "testExplicitStopAfterThirtySecondsCompletesUploadWithoutCancellation" in tests
     )
     assert "testElapsedTimeExcludesPauseAndResumesFromAccumulatedDuration" in tests
-    assert "private var activeSegmentStartedAt: Date?" in app
-    assert "private var accumulatedActiveSeconds: TimeInterval = 0" in app
-    assert "private func activeElapsedSeconds(at date: Date)" in app
+    assert "var activeSegmentStartedAt: Date?" in app
+    assert "var accumulatedActiveSeconds: TimeInterval = 0" in app
+    assert "func activeElapsedSeconds(at date: Date)" in app
 
     annotation_row = app[
         app.index("private var annotationActionRow") : app.index(
-            "private func annotationEditor"
+            "func annotationEditor"
         )
     ]
     assert ".labelStyle(.iconOnly)" not in annotation_row
@@ -114,9 +114,7 @@ def test_ios_recording_has_no_hidden_cap_and_compact_editors_are_informative() -
     assert ".frame(height: ScarecrowDesign.Metrics.minimumHitTarget)" in annotation_row
 
     metadata_editor = app[
-        app.index("private func recordingMetadataEditor") : app.index(
-            "var settingsScreen"
-        )
+        app.index("func recordingMetadataEditor") : app.index("var settingsScreen")
     ]
     for required_copy in (
         'Section("Selected recording")',
@@ -143,11 +141,11 @@ def test_ios_recording_has_no_hidden_cap_and_compact_editors_are_informative() -
 
 
 def test_ios_idle_capture_guide_contract() -> None:
-    app = IOS_APP.read_text()
+    app = ios_app_source()
 
     capture_root = app[
         app.index("private func rootView(for destination:") : app.index(
-            "private var captureRail"
+            "private var idleCaptureGuide"
         )
     ]
     assert "if Self.showsIdleCaptureGuide(for: model.captureState)" in capture_root
@@ -156,7 +154,7 @@ def test_ios_idle_capture_guide_contract() -> None:
 
     idle_guide = app[
         app.index("private var idleCaptureGuide") : app.index(
-            "private var audioMeterDisplay"
+            "private struct ScarecrowSystemShareSheet"
         )
     ]
     assert 'Text("Ready when you are.")' in idle_guide
@@ -180,9 +178,7 @@ def test_ios_idle_capture_guide_contract() -> None:
     assert ".animation(" not in design
 
     action = app[
-        app.index("private func primaryCaptureAction()") : app.index(
-            "private var accessCard"
-        )
+        app.index("private func primaryCaptureAction()") : app.index("var accessCard")
     ]
     assert IOS_CAPTURE_ACTION_POLICY.exists()
     # SwiftUI completion must forward the same attempt identity to the policy.
@@ -227,7 +223,7 @@ def test_ios_idle_capture_guide_contract() -> None:
 def test_ios_local_display_name_draft_survives_mid_edit_and_commits_normalized() -> (
     None
 ):
-    app = IOS_APP.read_text()
+    app = ios_app_source()
 
     nearby_model = app[
         app.index("public final class ScarecrowiOSNearbyViewModel") : app.index(
@@ -261,9 +257,7 @@ def test_ios_local_display_name_draft_survives_mid_edit_and_commits_normalized()
     )
 
     nearby_card = app[
-        app.index("private var deviceAndTransferCard") : app.index(
-            "private struct ScarecrowAccessRow"
-        )
+        app.index("private var deviceAndTransferCard") : app.index("@main")
     ]
     assert "get: { nearby.localDisplayNameDraft }" in nearby_card
     assert "set: { nearby.updateLocalDisplayNameDraft($0) }" in nearby_card
@@ -271,12 +265,12 @@ def test_ios_local_display_name_draft_survives_mid_edit_and_commits_normalized()
 
 
 def test_ios_spoken_annotations_and_bounded_transcript_contract() -> None:
-    app = IOS_APP.read_text()
+    app = ios_app_source()
     tests = (
         ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowiOSTests.swift"
     ).read_text()
 
-    editor_start = app.index("private func annotationEditor")
+    editor_start = app.index("func annotationEditor")
     speaker_editor = app[
         app.index("case .speaker:", editor_start) : app.index(
             "case .context:", editor_start
@@ -323,7 +317,7 @@ def test_ios_spoken_annotations_and_bounded_transcript_contract() -> None:
     assert ".layoutPriority(1)" in transcript_view
     assert "model.liveTranscripts" not in transcript_view
     capture_root = app[
-        app.index("private func rootView") : app.index("private var captureRail")
+        app.index("private func rootView") : app.index("private var idleCaptureGuide")
     ]
     recording_branch = capture_root[
         capture_root.index(
