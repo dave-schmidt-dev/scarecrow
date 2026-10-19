@@ -79,6 +79,9 @@ public enum ScarecrowBridgeClientError: Error, Equatable, LocalizedError, Sendab
     case commandFailed(String, code: String? = nil)
     case unsupportedDocuments
     case lifecycle(ScarecrowBridgeDiagnostic)
+    /// The recorder did not answer a command in time. Only the bridge's waiter was abandoned; the
+    /// recorder may still be running the operation.
+    case responseTimeout
 
     public var errorDescription: String? {
         switch self {
@@ -87,6 +90,7 @@ public enum ScarecrowBridgeClientError: Error, Equatable, LocalizedError, Sendab
         case .commandFailed(let message, _): return message
         case .unsupportedDocuments: return "This recorder does not support recording documents."
         case .lifecycle(let diagnostic): return diagnostic.presentation
+        case .responseTimeout: return "Recorder response timed out."
         }
     }
 }

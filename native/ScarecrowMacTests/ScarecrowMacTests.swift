@@ -492,8 +492,7 @@ final class ScarecrowMacTests: XCTestCase {
             bridge: bridge,
             microphonePermission: FakeMicrophonePermission(granted: true))
         bridge.emitConnection(.connected)
-        bridge.commandErrors["start"] = ScarecrowBridgeClientError.commandFailed(
-            "Recorder response timed out.")
+        bridge.commandErrors["start"] = ScarecrowBridgeClientError.responseTimeout
         bridge.beforeCommandReturns = { command in
             guard command == "start" else { return }
             bridge.emit(.init(
@@ -518,8 +517,7 @@ final class ScarecrowMacTests: XCTestCase {
             bridge: bridge,
             microphonePermission: FakeMicrophonePermission(granted: true))
         bridge.emitConnection(.connected)
-        bridge.commandErrors["start"] = ScarecrowBridgeClientError.commandFailed(
-            "Recorder response timed out.")
+        bridge.commandErrors["start"] = ScarecrowBridgeClientError.responseTimeout
 
         model.start()
         await waitForStart(on: bridge)
@@ -755,8 +753,7 @@ final class ScarecrowMacTests: XCTestCase {
         let bridge = FakeBridge()
         let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
         bridge.emitConnection(.connected)
-        bridge.commandErrors["input_devices"] = ScarecrowBridgeClientError.commandFailed(
-            "Recorder response timed out.")
+        bridge.commandErrors["input_devices"] = ScarecrowBridgeClientError.responseTimeout
 
         bridge.emit(.init(
             name: "capabilities", state: nil, text: nil, source: nil,
@@ -779,8 +776,7 @@ final class ScarecrowMacTests: XCTestCase {
     func testSuccessfulBridgeActivityClearsOnlyTransientTimeout() async {
         let bridge = FakeBridge()
         let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
-        bridge.commandError = ScarecrowBridgeClientError.commandFailed(
-            "Recorder response timed out.")
+        bridge.commandError = ScarecrowBridgeClientError.responseTimeout
         model.refreshInputDevices()
         await waitForCommandCount(1, on: bridge)
         await Task.yield()
@@ -1258,8 +1254,7 @@ final class ScarecrowMacTests: XCTestCase {
     func testPauseTimeoutKeepsPendingUntilRecorderStateResolves() async {
         let bridge = FakeBridge()
         let model = modelWithLiveSession(bridge)
-        bridge.commandErrors["pause"] = ScarecrowBridgeClientError.commandFailed(
-            "Recorder response timed out.")
+        bridge.commandErrors["pause"] = ScarecrowBridgeClientError.responseTimeout
 
         model.pause()
         await waitForCommandCount(1, on: bridge)

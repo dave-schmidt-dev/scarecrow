@@ -313,13 +313,15 @@ final class ScarecrowCaptureControlsTests: XCTestCase {
     }
 
     func testVMRejectedEditRefreshesBeforeLatestIntentRebase() async throws {
-        for failure in ["stale", "BUSY", "capture_failure", "Recorder response timed out."] {
+        let failures: [ScarecrowBridgeClientError] = [
+            .commandFailed("stale"), .commandFailed("BUSY"), .commandFailed("capture_failure"), .responseTimeout]
+        for failure in failures {
         let bridge = CaptureFakeBridge(); let model = CaptureFakeBridge.model(bridge)
         try await bridge.hydrate(model)
         model.setGain(source: "mic", preset: "low"); await bridge.dispatched(1)
         model.setGain(source: "mic", preset: "high")
         bridge.reply(nil, command: "capture_preferences_update", ok: false, state: .error)
-        bridge.finish(1, error: ScarecrowBridgeClientError.commandFailed(failure))
+        bridge.finish(1, error: failure)
         await bridge.dispatched(2)
         XCTAssertEqual(bridge.calls[2].name, "capture_snapshot")
         XCTAssertEqual(model.runtimeState, .recording); XCTAssertEqual(model.appliedMicGain, 1)

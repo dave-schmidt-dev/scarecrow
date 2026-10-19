@@ -233,7 +233,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
             try await awaiter.wait(requestID: "decision-3", timeout: 0.01) {}
             XCTFail("missing response must time out")
         } catch {
-            XCTAssertEqual(error as? ScarecrowBridgeClientError, .commandFailed("Recorder response timed out."))
+            XCTAssertEqual(error as? ScarecrowBridgeClientError, .responseTimeout)
         }
     }
 

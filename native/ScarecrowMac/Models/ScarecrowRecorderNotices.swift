@@ -1,5 +1,18 @@
 import Foundation
 
+/// The Capture header's readiness badge: a short label, the line under it, and its SF Symbol.
+public struct ScarecrowRecorderAccess: Equatable, Sendable {
+    public let label: String
+    public let detail: String
+    public let symbolName: String
+
+    public init(_ label: String, _ detail: String, _ symbolName: String) {
+        self.label = label
+        self.detail = detail
+        self.symbolName = symbolName
+    }
+}
+
 /// Why Start cannot record right now, in plain words, with at most one inline
 /// fix. One value drives both the capture caption (message and button) and the
 /// empty transcript's subtitle (message only), so the two never disagree.
