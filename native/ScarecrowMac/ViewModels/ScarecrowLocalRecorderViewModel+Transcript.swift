@@ -172,6 +172,10 @@ extension ScarecrowLocalRecorderViewModel {
             applyLiveSpeakers(liveSpeakers)
             return
         }
+        if event.name == "live_speakers_resync" {
+            requestSpeakerSnapshot(force: true)
+            return
+        }
         if let format = event.transcriptFormat {
             applyTranscriptFormat(format)
             return

@@ -39,7 +39,12 @@ from __future__ import annotations
 import ctypes
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 import scarecrow._coreaudio as _mod
+
+# Captured at import: conftest pins list_device_ids for every test.
+_REAL_LIST_DEVICE_IDS = _mod.list_device_ids
 
 # ---------------------------------------------------------------------------
 # Buffer-writing helpers
@@ -142,6 +147,40 @@ class TestGetAudioProcessList:
             result = _mod.get_audio_process_list()
 
         assert result == []
+
+
+class TestListDeviceIds:
+    def test_happy(self) -> None:
+        ids = [7, 8]
+        with (
+            patch.object(_mod._ca, "AudioObjectGetPropertyDataSize") as mock_size,
+            patch.object(_mod._ca, "AudioObjectGetPropertyData") as mock_data,
+        ):
+            _install_size_response(mock_size, byte_count=len(ids) * 4)
+            _install_property_response(mock_data, value=ids, kind="array_uint32")
+            assert _REAL_LIST_DEVICE_IDS() == ids
+
+    def test_failed_query_raises_instead_of_reporting_no_devices(self) -> None:
+        # An empty list read as "every device unplugged" and moved the
+        # topology baseline; a failed read must leave the baseline unset.
+        with (
+            patch.object(_mod._ca, "AudioObjectGetPropertyDataSize", return_value=1),
+            pytest.raises(OSError),
+        ):
+            _REAL_LIST_DEVICE_IDS()
+        with (
+            patch.object(_mod._ca, "AudioObjectGetPropertyDataSize") as mock_size,
+            patch.object(_mod._ca, "AudioObjectGetPropertyData", return_value=1),
+        ):
+            _install_size_response(mock_size, byte_count=8)
+            with pytest.raises(OSError):
+                _REAL_LIST_DEVICE_IDS()
+
+    def test_topology_snapshot_is_unset_when_enumeration_fails(self) -> None:
+        from scarecrow.devices import snapshot_device_topology
+
+        with patch.object(_mod, "list_device_ids", side_effect=OSError("refused")):
+            assert snapshot_device_topology() is None
 
 
 # ---------------------------------------------------------------------------

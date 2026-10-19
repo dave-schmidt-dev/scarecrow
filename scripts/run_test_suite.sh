@@ -263,6 +263,7 @@ TEST_FILES=(
   tests/test_native_bridge_transport_guards.py
   tests/test_native_bridge_hygiene_and_logging.py
   tests/test_native_bridge_live_speaker_op.py
+  tests/test_native_bridge_live_speaker_deltas.py
   tests/test_mac_tui_parity_contract.py
   tests/test_mac_tui_parity_receipt.py
   tests/test_hooks_headless_contract.py
@@ -509,6 +510,7 @@ TEST_FILES=(
   tests/test_local_model_connections.py
   tests/test_service_summarizer.py
   tests/test_service_job_snapshots.py
+  tests/test_service_endpoint_peer_auth.py
   tests/test_live_speaker_labels.py
   tests/test_live_speaker_roster.py
   tests/test_live_speaker_roster_runtime.py
@@ -523,6 +525,9 @@ TEST_FILES=(
   tests/test_live_speaker_provisional.py
   tests/test_live_speaker_authority.py
   tests/test_live_speaker_naming.py
+  tests/test_live_speaker_fold_carry.py
+  tests/test_live_speaker_journal_reads.py
+  tests/test_live_speaker_backfill_batch.py
   tests/test_live_summary.py
   tests/test_live_summary_append.py
   tests/test_live_summary_activity.py
@@ -610,6 +615,16 @@ BATCH_LOGS=()
 BATCH_STARTS=()
 BATCH_UPDATES=()
 
+signal_job() {
+  # Send a signal to the job's process group, or to the pid if no group is alive.
+  local sig="$1" pid="$2"
+  if kill -0 -- "-$pid" 2>/dev/null; then
+    kill -"$sig" -- "-$pid" 2>/dev/null || true
+  elif kill -0 "$pid" 2>/dev/null; then
+    kill -"$sig" "$pid" 2>/dev/null || true
+  fi
+}
+
 collect_job() {
   # Inspect one job; return 1 while it is still within its launch-time budget.
   local idx="$1"
@@ -632,17 +647,9 @@ collect_job() {
 
   if [ -z "$rc" ]; then
     if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" -ne "$$" ]; then
-      if kill -0 -- "-$pid" 2>/dev/null; then
-        kill -TERM -- "-$pid" 2>/dev/null || true
-      elif kill -0 "$pid" 2>/dev/null; then
-        kill -TERM "$pid" 2>/dev/null || true
-      fi
+      signal_job TERM "$pid"
       sleep 0.1
-      if kill -0 -- "-$pid" 2>/dev/null; then
-        kill -KILL -- "-$pid" 2>/dev/null || true
-      elif kill -0 "$pid" 2>/dev/null; then
-        kill -KILL "$pid" 2>/dev/null || true
-      fi
+      signal_job KILL "$pid"
       wait "$pid" 2>/dev/null || true
     fi
     echo "TIMEOUT: $f (>${PER_TEST_TIMEOUT}s)"

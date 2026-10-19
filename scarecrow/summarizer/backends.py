@@ -236,20 +236,24 @@ def _generate(
     if owns_llm:
         llm = _load_model(gguf_path, ctx_size)
     try:
-        # Chat completion — works for all models via embedded chat template.
-        response = journaled_completion(
-            llm,
+        completion = dict(
             asset_path=gguf_path,
             ctx_size=ctx_size,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
             max_tokens=generation.output_budget,
-            temperature=generation.temperature,
             repeat_penalty=generation.repeat_penalty,
             top_k=generation.top_k,
             top_p=generation.top_p,
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+        # Chat completion — works for all models via embedded chat template.
+        response = journaled_completion(
+            llm,
+            messages=messages,
+            temperature=generation.temperature,
+            **completion,
         )
         raw_text = response["choices"][0]["message"]["content"]
         log.debug("Raw model output: %s", _redacted_digest(raw_text))
@@ -268,18 +272,9 @@ def _generate(
         prefix = "## Summary\n\n"
         response2 = journaled_completion(
             llm,
-            asset_path=gguf_path,
-            ctx_size=ctx_size,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-                {"role": "assistant", "content": prefix},
-            ],
-            max_tokens=generation.output_budget,
+            messages=[*messages, {"role": "assistant", "content": prefix}],
             temperature=generation.retry_temperature,
-            repeat_penalty=generation.repeat_penalty,
-            top_k=generation.top_k,
-            top_p=generation.top_p,
+            **completion,
         )
         raw_text2 = response2["choices"][0]["message"]["content"]
         log.debug("Retry raw output: %s", _redacted_digest(raw_text2))
