@@ -26,6 +26,8 @@
 	<string>$(SCARECROW_BRIDGE_LAUNCHER)</string>
 	<key>ScarecrowBuildStamp</key>
 	<string>$(SCARECROW_BUILD_STAMP)</string>
+	<key>ScarecrowRuntimeVersion</key>
+	<string>$(SCARECROW_RUNTIME_VERSION)</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Scarecrow connects directly to the one iPhone you explicitly pair on your local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
