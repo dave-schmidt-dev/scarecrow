@@ -208,8 +208,8 @@ final class ScarecrowVisibilityTests: XCTestCase {
 
     func testFailedSummaryStepShowsItsReasonPhrase() {
         let failed = ScarecrowProcessingStep(
-            step: .generate, state: .failed, index: 5, total: 7, elapsed: 30,
-            detail: "the summary model timed out",
+            step: .generate, state: .failed, index: 5, total: 7,
+            detail: "the summary model timed out", elapsed: 30,
             error: "SummaryTimeoutError during generate")
         XCTAssertEqual(ScarecrowProcessStepRow.note(for: failed),
                        "This step didn’t finish: the summary model timed out")
