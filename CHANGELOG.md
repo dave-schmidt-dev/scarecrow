@@ -55,6 +55,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - One-pass allowlisted summary templates, exact stored-request inspection (paged, digest-bound cursors) and a context plan that rejects overflow, chunks oversized input losslessly and synthesizes hierarchically without truncation; the Mac detail version list shows exact requests.
 
 ### Changed
+- Sidecars, summaries, reviewed tasks, speaker names, settings and decision records share one durable write path (`scarecrow/atomic_io.py`): a hidden same-directory temp file, `F_FULLFSYNC` on macOS, an atomic rename and a directory sync. Writes that used to rewrite `summary.md`, `task_review.json`, diarization sidecars and speaker-name overrides in place can no longer leave a torn file after a crash or power loss.
 - Bridge logs use the Mac app's line format (UTC ISO-8601 milliseconds, level, process tag) and record bridge and runtime INFO. Outside debug, repeated "Slow …" warnings are limited to one per minute per message and marked `[sampled suppressed=N]`; debug logs keep every line. The Mac app writes INFO at once on a background queue and flushes on quit.
 - Mac 0.6.0 prepares the combined Recordings, guarded app-audio and phone-save reliability release. GPU scheduling defaults remain unchanged; actual GPU and owner/device qualification are reported separately.
 - Mac 0.5.5: The Mac app package version is 0.5.5.

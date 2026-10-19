@@ -433,6 +433,7 @@ On an unclean shutdown (crash, force-kill, disk full), three additional artifact
 - `<name>.wav.incomplete` — sits beside a WAV whose writer thread never flushed and durably closed it (INV-1). Its presence, not its content, marks the segment incomplete; downstream steps (compression, diarization, summarization) refuse to read a WAV under this marker.
 - `<name>.wav.partial` — the raw WAV renamed aside during segment compression because its `.incomplete` marker was present — preserved rather than risking a truncated FLAC.
 - `<name>.flac.tmp` — the in-progress target of an atomic FLAC compression; committed into the final `<name>.flac` via `os.replace` on success, and removed on failure so a partial write can never shadow a good file (INV-6).
+- `.<name>.<hex>.tmp` — the hidden staging file of an atomic sidecar, summary or settings write (`scarecrow/atomic_io.py`). Writes are flushed with `F_FULLFSYNC`, renamed over the target and committed with a directory sync, so a crash leaves either the old or the new file plus at most this stray temp, which directory scanners skip by its `.tmp` suffix.
 
 ### Transcript format (JSON Lines)
 
@@ -1178,6 +1179,7 @@ scarecrow/
   _coreaudio.py         # low-level CoreAudio/CoreFoundation ctypes helpers (process tap, device config)
   _pdf_render_worker.py # subprocess worker for WeasyPrint PDF render (timeout + resource isolation)
   aec_capture.py        # signal-level AEC: mic+tap aggregate + WebRTC AEC3 echo cancellation
+  atomic_io.py          # shared durable atomic writes (same-dir temp, F_FULLFSYNC, os.replace, directory fsync)
   audio_tap.py          # macOS Process Tap API — system audio capture + mic+tap AEC aggregate
   audio_util.py         # shared audio finalize (resample) + ChunkBuffer VAD-drain buffer
   batch_policy.py       # VAD windows, speech gates, and circuit-breaker policy

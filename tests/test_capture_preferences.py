@@ -244,7 +244,7 @@ def test_write_denied_keeps_original_and_revision(tmp_path, monkeypatch):
         store.update({"sys_gain": "high"}, 1)
     assert path.read_bytes() == original
     assert json.loads(original)["revision"] == 1
-    assert not list(tmp_path.glob(".capture-preferences-*"))
+    assert not list(tmp_path.glob(".*.tmp"))
 
 
 @pytest.mark.parametrize(
@@ -272,7 +272,7 @@ def test_lock_errors_preserve_original_and_revision(
         store.update({"sys_gain": "high"}, saved.revision)
     assert path.read_bytes() == original
     assert store.snapshot() == saved
-    assert not list(tmp_path.glob(".capture-preferences-*"))
+    assert not list(tmp_path.glob(".*.tmp"))
 
 
 def test_load_denied_is_failure(tmp_path, monkeypatch):
