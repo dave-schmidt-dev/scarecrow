@@ -29,9 +29,9 @@ _INSTRUCTION = (
     "transcript supports, with its time stamp. Add nuance and context, and "
     "add any decisions, commitments, action items and open questions the draft "
     "missed. The transcript is authoritative: if a draft point contradicts it, "
-    "follow the transcript. Only if you corrected or removed a draft point, add "
-    'one final line starting "Corrected from live notes:" that names what '
-    "changed."
+    "follow the transcript. Only if you corrected or removed a draft point, end "
+    'the ## Summary section with one sentence starting "Corrected from live '
+    'notes:" that names what changed; it is part of that section, not a new one.'
 )
 
 

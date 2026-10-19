@@ -32,7 +32,12 @@ from .output_check import (
     check_summary_sections,
 )
 from .postprocess import render_version_exports
-from .prompts import _SYNTHESIS_PROMPT, _append_meeting_policy, _build_prompt
+from .prompts import (
+    _SYNTHESIS_PROMPT,
+    _append_meeting_policy,
+    _build_prompt,
+    _guidance_blocks,
+)
 from .requests import (
     RequestJournal,
     bind_request_journal,
@@ -254,8 +259,7 @@ def admit_generation(
         (
             _SYNTHESIS_PROMPT
             + ("\n\nPermanent context:\n" + context if context else "")
-            + ("\n\nTask guidance:\n" + task_guidance if task_guidance else "")
-            + ("\n\n" + live_draft if live_draft else "")
+            + _guidance_blocks(task_guidance, live_draft)
         ),
         meeting_type,
     )
