@@ -93,6 +93,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   or permissions change.
 
 ### Removed
+- The unsupported mlx-vlm summarizer backend and its `SCARECROW_SUMMARIZER_MLX_MODEL_ID` setting. A leftover `SCARECROW_SUMMARIZER_BACKEND=mlx` now means `gguf`.
 - Retired the legacy Mac CloudKit polling consumer and STT speech-daemon stack
   (`ScarecrowMacCoordinator.swift`, `ScarecrowSpeechStack.swift`,
   `ScarecrowMacViewModel.swift`, the legacy STT test suite
@@ -112,6 +113,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- A summary run whose worker crashed no longer reports "incomplete" forever. Each run holds a lease until it finishes, so Process retries a crashed run (at most three times) and never starts a second run while one is still going. Summaries cut off by Ollama or LM Studio now fail as truncated instead of being published.
+- A failed summary step now says why, for example "This step didn’t finish: the summary model timed out" or "an earlier attempt was interrupted; process again to retry", instead of a bare "This step didn’t finish".
 - A recording cut off by a crash or a killed recorder is no longer stranded. Launch shows a banner pointing to Recordings, the Needs recovery filter lists it, and Recover repairs WAV headers the recorder never closed (only the size fields; the original bytes are kept in `.wav-salvage.json` and restored if the repaired audio still fails its check) before processing it.
 - A context rebase the model cannot run no longer stops the whole live summary. The rebase alone is turned off for the rest of the recording, the panel says earlier notes couldn't be updated, and new summary and note updates keep running on the same model.
 - Start after discarding a recording no longer fails with a missing `archive_turn_spans.jsonl.incomplete` file. Discard now closes the live transcript binding and its archive journal before moving the folder, and closing a journal whose folder is gone logs a warning instead of failing the next Start.
