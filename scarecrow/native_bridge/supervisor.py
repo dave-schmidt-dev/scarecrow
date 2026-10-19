@@ -282,15 +282,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             owner_pids=owner_pids,
             peer_pid=app_pid,
         )
+        signaled = False
+        failed = False
         with _termination_signals() as cleaning_up:
             try:
                 server.serve_forever()
             except KeyboardInterrupt:
-                return 0
+                signaled = True
+            except Exception:
+                failed = True
+                log.exception("bridge worker serve loop failed")
             finally:
                 cleaning_up()
-                server.close()
-        return 0
+                try:
+                    server.close()
+                except Exception:
+                    failed = True
+                    log.exception("bridge worker shutdown failed")
+        # A signal or an owner-gone shutdown is a normal stop: exiting nonzero
+        # would make the supervisor restart a worker nobody wants.
+        if signaled or getattr(server, "owner_exited", False):
+            return 0
+        return 1 if failed else 0
     supervisor = BridgeSupervisor(
         _worker_command(
             socket_path,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,7 +12,10 @@ import pytest
 from scarecrow.native_runtime import DecisionKind, DecisionResult
 from scarecrow.pipeline import NativePipelineIncompleteError
 from scarecrow.task_review import (
+    TASK_REVIEW_TIMEOUT,
     _refine_tasks_with_feedback,
+    _refinement_child,
+    _run_refinement_child,
     collect_task_candidates,
     load_reviewed_tasks,
     prompt_for_task_review,
@@ -288,20 +292,9 @@ def test_native_post_session_edit_round_makes_zero_refine_calls(
 def test_refine_tasks_rejects_output_without_task_lines(monkeypatch) -> None:
     """Prose from the model must raise, not silently empty the task list."""
 
-    class _ProseBackend:
-        name = "fake"
-
-        def load(self) -> None:
-            return None
-
-        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
-            return "Sure, I updated your tasks.", 5
-
-        def close(self) -> None:
-            return None
-
     monkeypatch.setattr(
-        "scarecrow.summarizer._create_backend", lambda *a, **k: _ProseBackend()
+        "scarecrow.task_review._run_refinement_child",
+        lambda *a, **k: "Sure, I updated your tasks.",
     )
     with pytest.raises(ValueError, match="no task lines"):
         _refine_tasks_with_feedback(
@@ -312,20 +305,8 @@ def test_refine_tasks_rejects_output_without_task_lines(monkeypatch) -> None:
 
 
 def test_refine_tasks_returns_empty_for_none_when_tasks_exist(monkeypatch) -> None:
-    class _NoneBackend:
-        name = "fake"
-
-        def load(self) -> None:
-            return None
-
-        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
-            return " none ", 5
-
-        def close(self) -> None:
-            return None
-
     monkeypatch.setattr(
-        "scarecrow.summarizer._create_backend", lambda *a, **k: _NoneBackend()
+        "scarecrow.task_review._run_refinement_child", lambda *a, **k: " none "
     )
     assert (
         _refine_tasks_with_feedback(
@@ -345,20 +326,8 @@ def test_refine_tasks_returns_empty_for_none_when_tasks_exist(monkeypatch) -> No
 
 
 def test_refine_tasks_returns_empty_for_none_without_tasks(monkeypatch) -> None:
-    class _NoneBackend:
-        name = "fake"
-
-        def load(self) -> None:
-            return None
-
-        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
-            return "NONE", 5
-
-        def close(self) -> None:
-            return None
-
     monkeypatch.setattr(
-        "scarecrow.summarizer._create_backend", lambda *a, **k: _NoneBackend()
+        "scarecrow.task_review._run_refinement_child", lambda *a, **k: "NONE"
     )
     assert (
         _refine_tasks_with_feedback(
@@ -399,23 +368,11 @@ def test_refine_tasks_with_feedback_injects_permanent_context(
 
     captured_system_prompts: list[str] = []
 
-    class _FakeBackend:
-        name = "fake-model"
-        footer_info = "ctx 4096"
+    def _fake_run(system_prompt: str, user_content: str, **kwargs) -> str:
+        captured_system_prompts.append(system_prompt)
+        return "- [ ] Send recap to Dave"
 
-        def load(self) -> None:
-            return None
-
-        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
-            captured_system_prompts.append(system_prompt)
-            return "- [ ] Send recap to Dave", 50
-
-        def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(
-        "scarecrow.summarizer._create_backend", lambda *args, **kwargs: _FakeBackend()
-    )
+    monkeypatch.setattr("scarecrow.task_review._run_refinement_child", _fake_run)
 
     tasks = [
         {
@@ -466,3 +423,101 @@ def test_expiry_receipts_only_generated_items_without_rewriting(
     receipt = json.loads((tmp_path / "task_review.json").read_text())
     assert [row["text"] for row in receipt["tasks"]] == generated
     assert all(row["sources"] == ["generated"] for row in receipt["tasks"])
+
+
+def test_run_refinement_child_propagates_timeout_and_closes(monkeypatch) -> None:
+    """A hung model surfaces as TimeoutError and the child is always closed."""
+    seen: dict[str, object] = {"closed": False}
+
+    class _FakeChild:
+        def __init__(self, path, *, target, target_args) -> None:
+            seen["target"] = target
+            seen["target_args"] = target_args
+
+        def generate(self, system: str, user: str, *, timeout: float) -> str:
+            seen["timeout"] = timeout
+            raise TimeoutError("no answer")
+
+        def close(self) -> None:
+            seen["closed"] = True
+
+    monkeypatch.setattr("scarecrow.live_summary_child.SpawnedChild", _FakeChild)
+    with pytest.raises(TimeoutError):
+        _run_refinement_child("sys", "user", ctx_size=4096, timeout=7.5)
+    assert seen["timeout"] == 7.5
+    assert seen["closed"] is True
+    assert seen["target"] is _refinement_child
+    assert seen["target_args"][1] == 4096
+
+
+def test_prompt_for_task_review_keeps_tasks_when_refinement_times_out(
+    tmp_path: Path, monkeypatch
+) -> None:
+    summary = tmp_path / "summary.md"
+    summary.write_text(
+        "## Summary\nMeeting.\n\n## Action Items\n- [ ] Send recap\n\n"
+        "---\n*Generated by Scarecrow*\n",
+        encoding="utf-8",
+    )
+    responses = iter(["e", "drop 1", "", "a"])
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+    def _hang(*args, **kwargs) -> str:
+        raise TimeoutError("no answer")
+
+    monkeypatch.setattr("scarecrow.task_review._run_refinement_child", _hang)
+    printed: list[str] = []
+
+    selected, rewritten = prompt_for_task_review(
+        tmp_path,
+        summary,
+        input_fn=lambda _: next(responses),
+        print_fn=lambda *args, **kwargs: printed.append(" ".join(map(str, args))),
+    )
+
+    assert any(
+        f"timed out after {int(TASK_REVIEW_TIMEOUT)} s" in line for line in printed
+    )
+    assert selected == ["Send recap"]
+    assert rewritten is True
+
+
+class _ChildBackend:
+    name = "fake"
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.closed = False
+
+    def load(self) -> None:
+        return None
+
+    def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
+        if self.error is not None:
+            raise self.error
+        return "- [ ] Send recap", 5
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (None, ("ok", "- [ ] Send recap")),
+        (ValueError("secret prompt"), ("error", "ValueError")),
+    ],
+    ids=["ok", "error-class-only"],
+)
+def test_refinement_child_replies_over_pipe(monkeypatch, error, expected) -> None:
+    backend = _ChildBackend(error)
+    monkeypatch.setattr("scarecrow.summarizer._create_backend", lambda *a, **k: backend)
+    monkeypatch.setattr("os.nice", lambda _n: 0)
+    parent, child = multiprocessing.Pipe()
+    parent.send(("generate", "system", "user"))
+
+    _refinement_child(child, "", "gguf", 4096)
+
+    assert parent.recv() == ("ready",)
+    assert parent.recv() == expected
+    assert backend.closed is True

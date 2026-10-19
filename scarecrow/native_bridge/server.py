@@ -86,6 +86,9 @@ class NativeBridgeServer(ConnectionMixin):
         self._client_lock = threading.Lock()
         self._version: int | None = None
         self._owner_watchdog: threading.Thread | None = None
+        # Set by the owner watchdog before it closes the server, so the worker
+        # entry point can tell an owner-gone shutdown from a failure.
+        self.owner_exited = False
         self._stop_finalizing = threading.Event()
         # ``stop`` only ends transport service.  ``close`` owns the terminal
         # runtime/writer/path teardown below, and concurrent callers either
@@ -326,7 +329,11 @@ class NativeBridgeServer(ConnectionMixin):
     def _watch_owners(self) -> None:
         while not self._stop.wait(0.25):
             if not all(self._process_is_alive(pid) for pid in self.owner_pids):
-                self.close()
+                self.owner_exited = True
+                try:
+                    self.close()
+                except Exception:
+                    log.exception("bridge owner-exit shutdown failed")
                 return
 
     def __enter__(self) -> NativeBridgeServer:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import shutil
 import subprocess
 import threading
@@ -379,6 +380,33 @@ def test_crashing_embedder_keeps_every_line_and_notices_once(tmp_path):
     assert notices == [NOTICE] and embedder.closed
     assert detects(session.session_dir) == []
     session.finalize()
+
+
+def _failure_session(tmp_path) -> tuple[LiveSpeakerDetector, detection._Session]:
+    det = detector(FakeEmbedder([]))
+    return det, detection._Session(session_dir=tmp_path, jobs=queue.Queue())
+
+
+def _assert_logs_repr_and_traceback(caplog, exc) -> None:
+    (record,) = [r for r in caplog.records if r.name == detection.__name__]
+    assert "RuntimeError()" in record.getMessage()
+    assert record.exc_info[1] is exc
+
+
+def test_fail_logs_exception_repr_and_traceback(tmp_path, caplog):
+    caplog.set_level(logging.WARNING, logger=detection.__name__)
+    det, state = _failure_session(tmp_path)
+    exc = RuntimeError()  # no message: %s would render empty
+    det._fail(state, exc)
+    _assert_logs_repr_and_traceback(caplog, exc)
+
+
+def test_skipped_turn_logs_exception_repr_and_traceback(tmp_path, caplog):
+    caplog.set_level(logging.WARNING, logger=detection.__name__)
+    det, state = _failure_session(tmp_path)
+    exc = RuntimeError()
+    assert det._skip_failed_turn(state, exc) is True
+    _assert_logs_repr_and_traceback(caplog, exc)
 
 
 def test_detect_entry_id_is_the_document_entry_id(tmp_path):

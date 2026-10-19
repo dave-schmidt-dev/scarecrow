@@ -62,22 +62,11 @@ def test_refinement_parser_keeps_the_day_time_and_zone(tmp_path, monkeypatch):
     )
     prompts: list[str] = []
 
-    class _ScriptedBackend:
-        name = "scripted"
+    def _fake_run(system_prompt: str, user_content: str, **kwargs) -> str:
+        prompts.append(user_content)
+        return f"- [ ] {ITEM}\n- [ ] {OTHER}\n"
 
-        def load(self) -> None:
-            return None
-
-        def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
-            prompts.append(user_content)
-            return f"- [ ] {ITEM}\n- [ ] {OTHER}\n", 20
-
-        def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(
-        "scarecrow.summarizer._create_backend", lambda *a, **k: _ScriptedBackend()
-    )
+    monkeypatch.setattr("scarecrow.task_review._run_refinement_child", _fake_run)
     tasks = [
         {"text": ITEM, "normalized": NORMALIZED, "sources": ["generated"]},
         {"text": OTHER, "normalized": "send the deck", "sources": ["generated"]},

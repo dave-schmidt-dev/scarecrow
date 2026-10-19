@@ -65,6 +65,15 @@ def test_nearby_pairing_ui_and_bonjour_contract() -> None:
     assert "nearby.setForegroundEligible(phase == .active)" in mac
     assert "nearby.forget(); nearby.startPairing()" in ios
     assert "nearby.forget(); nearby.startPairing()" in mac
+    # CLEAR-2: both platforms remove a saved pairing only after a confirmation dialog.
+    for source in (ios, mac):
+        assert "ScarecrowPairingRemoval.resolve(" in source
+        assert "Remove and Re-pair" in source
+    assert 'Button("Re-pair") { pendingPairingRemoval = .rePair }' in ios
+    assert (
+        'Button("Forget Mac", role: .destructive) { pendingPairingRemoval = .forget }'
+        in ios
+    )
     assert "Declare iOS Bonjour Services" in project
     nearby_card = mac[
         mac.index("private var deviceAndTransferCard") : mac.index(
