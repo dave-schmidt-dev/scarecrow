@@ -6,6 +6,11 @@ parse of the bytes it has already seen and parses only the appended lines.
 Reuse is decided on content, not file metadata: the cached bytes must be an
 exact prefix of the new read and end in a newline, so the split point is a
 line boundary for the text-mode reader. Anything else takes the full parse.
+
+Reads share one parsed :class:`JournalOp` per line instead of copying every op
+on every read; a ``JournalOp`` refuses in-place edits, so a caller cannot
+change what later reads return. The shared objects are also how
+``live_speaker_journal_view`` recognizes a journal that only grew.
 """
 
 from __future__ import annotations
@@ -19,6 +24,35 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _MAX_CACHED_JOURNALS = 4
+
+
+class JournalOp(dict):
+    """One validated journal op as read: a dict that refuses in-place edits.
+
+    Copy it (``dict(op)``, ``{**op}``) to change a value.
+    """
+
+    __slots__ = ()
+
+    def _refuse(self, *_args, **_kwargs):
+        raise TypeError("journal ops are shared and read-only; copy before editing")
+
+    __setitem__ = __delitem__ = __ior__ = _refuse
+    clear = pop = popitem = setdefault = update = _refuse
+
+    def copy(self) -> dict[str, object]:
+        return dict(self)
+
+    def __copy__(self) -> dict[str, object]:
+        return dict(self)
+
+    def __deepcopy__(self, memo) -> dict[str, object]:
+        import copy
+
+        return copy.deepcopy(dict(self), memo)
+
+    def __reduce__(self):
+        return (dict, (dict(self),))
 
 
 @dataclass(frozen=True)
@@ -44,7 +78,7 @@ def _parse(
         try:
             raw = json.loads(line)
             if isinstance(raw, dict):
-                ops.append(validate(raw))
+                ops.append(JournalOp(validate(raw)))
             else:
                 skipped += 1
         except Exception:
@@ -73,8 +107,8 @@ def read_journal(
 ) -> tuple[list[dict[str, object]], int]:
     """All valid ops of ``path`` and the number of skipped lines.
 
-    A missing or unreadable journal reads as empty. Each call returns fresh
-    op dicts, so a caller that edits one cannot change the cache.
+    A missing or unreadable journal reads as empty. Each call returns a fresh
+    list of the shared, read-only :class:`JournalOp` objects.
     """
     key = str(path.absolute())
     with _LOCK:
@@ -92,4 +126,4 @@ def read_journal(
         _CACHE[key] = parsed
         while len(_CACHE) > _MAX_CACHED_JOURNALS:
             _CACHE.popitem(last=False)
-        return [dict(op) for op in parsed.ops], parsed.skipped
+        return list(parsed.ops), parsed.skipped

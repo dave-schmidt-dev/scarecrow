@@ -23,11 +23,15 @@ def roster_identity(ops):
     return active_members(ops), str(active[-1].get("op_id", "")) if active else ""
 
 
-def fold_metadata(ops, members, note_digest=None):
-    """Resolve only explicit metadata under the current note/roster anchors."""
+def fold_metadata(ops, members, note_digest=None, *, active=None):
+    """Resolve only explicit metadata under the current note/roster anchors.
+
+    ``active`` may give the undo-resolved roster and metadata ops of ``ops``
+    (other kinds are ignored) so a live snapshot need not resolve ``ops`` again.
+    """
     from .live_speaker_changes import reconciled_ops
 
-    active = reconciled_ops(ops)
+    active = reconciled_ops(ops) if active is None else active
     _, revision = roster_identity(active)
     values = [op["metadata"] for op in active if op.get("op") == "participant_metadata"]
     if not values:
@@ -103,15 +107,15 @@ def snapshot(state, *, max_bytes: int = 65536) -> dict[str, object]:
     payload["assignments"] = {}
     while _size(payload) > max_bytes and payload["speakers"]:
         payload["speakers"] = payload["speakers"][1:]
+    # Keep the latest assignments that fit. Each kept ``"id":"speaker"`` adds
+    # its own bytes plus a comma, so the walk from the end stops after at most
+    # max_bytes worth of items, whatever the transcript length.
     items = list(state.assignments.items())
-    low, high, best = 0, len(items), 0
-    while low <= high:
-        mid = (low + high) // 2
-        payload["assignments"] = dict(items[-mid:] if mid else [])
-        if _size(payload) <= max_bytes:
-            best, low = mid, mid + 1
-        else:
-            high = mid - 1
-
+    room, best = max_bytes - _size(payload) + 1, 0
+    for key, value in reversed(items):
+        room -= len(json.dumps(key)) + len(json.dumps(value)) + 2
+        if room < 0:
+            break
+        best += 1
     payload["assignments"] = dict(items[-best:] if best else [])
     return payload

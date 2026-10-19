@@ -527,6 +527,7 @@ TEST_FILES=(
   tests/test_live_speaker_naming.py
   tests/test_live_speaker_fold_carry.py
   tests/test_live_speaker_journal_reads.py
+  tests/test_live_speaker_journal_view.py
   tests/test_live_speaker_backfill_batch.py
   tests/test_live_summary.py
   tests/test_live_summary_append.py

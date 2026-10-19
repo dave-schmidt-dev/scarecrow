@@ -35,6 +35,8 @@ class StickyCarry:
         # are already painted.
         self._pending: dict[str, list] = {}
         self.visits = 0
+        # When set, every line a carry paints is added (a resumed fold's changes).
+        self.painted: set | None = None
 
     def _walk(self, start, stop, speaker, source, skip) -> bool:
         """Eager paint of ``[start, stop)``; False when a barrier ends it first."""
@@ -46,6 +48,8 @@ class StickyCarry:
                 if entry_id in self._human or entry_id in self._detected:
                     return False
                 assignments[entry_id] = speaker
+                if self.painted is not None:
+                    self.painted.add(entry_id)
         return True
 
     def _paint(self, source: str, stop: int) -> None:

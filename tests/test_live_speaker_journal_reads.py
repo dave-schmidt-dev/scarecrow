@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import random
 
@@ -105,10 +106,18 @@ def test_random_appends_read_like_a_plain_read(tmp_path):
 
 
 def test_returned_ops_cannot_change_the_cache(tmp_path):
+    """Reads share read-only ops (no per-read copy); editing one is refused."""
     (tmp_path / JOURNAL_FILENAME).write_bytes(_op(random.Random(1), 1).rstrip() + b"\n")
     ops, _ = read_ops(tmp_path)
-    ops[0]["speaker_id"] = "ls:99"
+    with pytest.raises(TypeError):
+        ops[0]["speaker_id"] = "ls:99"
+    with pytest.raises(TypeError):
+        ops[0].update(speaker_id="ls:99")
+    edited = {**ops[0], "speaker_id": "ls:99"}
+    assert copy.deepcopy(ops[0]) == dict(ops[0]) != edited
     ops.append({"op": "bogus"})
+    again, _ = read_ops(tmp_path)
+    assert again[0] is ops[0]
     assert read_ops(tmp_path) == _plain_read(tmp_path)
 
 
