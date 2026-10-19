@@ -261,8 +261,13 @@ class TopologyMixin:
             inputs_closed = True
             self._assert_hardware_open_admitted(token)
             if not raw_only:
+                mic_uid = self._selected_mic_uid(pinned_mic_name)
                 try:
-                    fresh["handle"] = self._aggregate_factory()
+                    fresh["handle"] = (
+                        self._aggregate_factory(mic_uid=mic_uid)
+                        if mic_uid
+                        else self._aggregate_factory()
+                    )
                 except PartialTapAllocationError as error:
                     self._topology_retain(
                         token, error.allocation, "partial-allocation", error
@@ -318,7 +323,7 @@ class TopologyMixin:
                     holder.target = fresh["sys"].ingest_frames
             if not raw_only:
                 self._assert_hardware_open_admitted(token)
-                fresh["aec"] = self._make_aec(fresh["handle"])
+                fresh["aec"] = self._make_aec(fresh["handle"], mic_uid)
                 handle_transferred = fresh["aec"] is not None
                 self._assert_hardware_open_admitted(token, resource=fresh["aec"])
                 if fresh["aec"] is None:

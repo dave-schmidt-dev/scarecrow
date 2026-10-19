@@ -9,6 +9,8 @@ struct ScarecrowRecordingLibraryView: View {
     @State private var confirmsRestore: ScarecrowRecordingTrash.Pending?
     @State private var confirmsRemoved: ScarecrowRecordingTrash.Pending?
     @StateObject private var detail: ScarecrowRecordingDetailViewModel
+    @ObservedObject private var audioExport: ScarecrowRecordingExportViewModel
+    private var exportPending: Bool { audioExport.isPending }
     let runtimeState: ScarecrowBridgeRuntimeState
     let autoRefresh: Bool
     let client: ScarecrowRecordingDocumentClient
@@ -27,13 +29,16 @@ struct ScarecrowRecordingLibraryView: View {
 
     init(library: ScarecrowMacRecordingsViewModel, client: ScarecrowRecordingDocumentClient,
          autoRefresh: Bool = true, capabilities: Set<String> = [], runtimeState: ScarecrowBridgeRuntimeState = .idle,
-         rename: @escaping (ScarecrowMacRecordingRow) -> Void,
-         editDetails: @escaping (ScarecrowMacRecordingRow) -> Void,
-         share: @escaping (ScarecrowMacRecordingRow) -> Void,
-         recover: @escaping (ScarecrowMacRecordingRow) -> Void) {
+         detail: ScarecrowRecordingDetailViewModel? = nil,
+         audioExport: ScarecrowRecordingExportViewModel? = nil,
+         rename: @escaping (ScarecrowMacRecordingRow) -> Void = { _ in },
+         editDetails: @escaping (ScarecrowMacRecordingRow) -> Void = { _ in },
+         share: @escaping (ScarecrowMacRecordingRow) -> Void = { _ in },
+         recover: @escaping (ScarecrowMacRecordingRow) -> Void = { _ in }) {
         self.library = library; self.client = client; self.capabilities = capabilities; self.autoRefresh = autoRefresh; self.runtimeState = runtimeState
         self.rename = rename; self.editDetails = editDetails; self.share = share; self.recover = recover
-        _detail = StateObject(wrappedValue: ScarecrowRecordingDetailViewModel(client: client))
+        self.audioExport = audioExport ?? .inert
+        _detail = StateObject(wrappedValue: detail ?? ScarecrowRecordingDetailViewModel(client: client))
         _trash = StateObject(wrappedValue: ScarecrowRecordingTrash(client: client))
     }
 
@@ -85,15 +90,18 @@ struct ScarecrowRecordingLibraryView: View {
                     Text("Library").scarecrowFont(.title2)
                     Spacer()
                     Button("Refresh", systemImage: "arrow.clockwise") { library.refresh() }
-                        .buttonStyle(ScarecrowMacActionButtonStyle()).disabled(library.isRefreshing)
+                        .buttonStyle(ScarecrowMacActionButtonStyle()).disabled(library.isRefreshing || exportPending)
                         .accessibilityIdentifier("scarecrow.recordings.refresh")
                 }
                 TextField("Search title or transcript", text: Binding(get: { library.query }, set: { value in library.search(value) }))
                     .textFieldStyle(.roundedBorder)
+                    .disabled(exportPending)
+                    .accessibilityIdentifier("scarecrow.recordings.search")
                 Picker("Filter", selection: $library.filter) {
                     ForEach(ScarecrowMacRecordingsViewModel.Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.menu)
+                .disabled(exportPending)
                 .accessibilityIdentifier("scarecrow.recordings.filter")
                 if library.isRefreshing { ProgressView("Refreshing recordings…") }
                 if library.isSearching { ProgressView("Searching corrected transcripts…") }
@@ -141,8 +149,12 @@ struct ScarecrowRecordingLibraryView: View {
         .onAppear {
             if consumeOpenRequest() { return }
             if let selectedID, let row = library.rows.first(where: { $0.canonicalDirectoryName == selectedID }) {
-                detail.selectedTab = library.readingState.detailTabs[selectedID] ?? "Transcript"
-                Task { await detail.select(row) }
+                if detail.row?.canonicalDirectoryName == selectedID {
+                    detail.updateRow(row)
+                } else {
+                    detail.selectedTab = library.readingState.detailTabs[selectedID] ?? "Transcript"
+                    Task { await detail.select(row) }
+                }
             }
         }
         .onChange(of: detail.selectedTab) { _, tab in
@@ -192,7 +204,9 @@ struct ScarecrowRecordingLibraryView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(exportPending)
                 .accessibilityIdentifier("scarecrow.recordings.row.\(row.id).open")
+                ScarecrowRowAudioExportStatus(row: row, model: audioExport)
                 ScarecrowLibraryPlaybackControls(row: row, root: library.recordingsDirectory, playback: library.playback)
                 Text(row.processingState.libraryLabel).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
                 if let phase = row.processingPhase { Text(phase).scarecrowFont(.caption.monospaced()) }
@@ -207,10 +221,12 @@ struct ScarecrowRecordingLibraryView: View {
                 HStack {
                     Button("Transcript") { open(row, tab: "Transcript") }
                         .buttonStyle(ScarecrowMacArtifactChipStyle())
+                        .disabled(exportPending)
                         .accessibilityIdentifier(ScarecrowMacContentView.artifactButtonIdentifier(sessionID: row.id, kind: .transcript))
                         .accessibilityLabel(ScarecrowMacContentView.artifactButtonAccessibilityLabel(sessionID: row.id, kind: .transcript))
                     Button("Summary") { open(row, tab: "Summary") }
                         .buttonStyle(ScarecrowMacArtifactChipStyle())
+                        .disabled(exportPending)
                         .accessibilityIdentifier(ScarecrowMacContentView.artifactButtonIdentifier(sessionID: row.id, kind: .summary))
                         .accessibilityLabel(ScarecrowMacContentView.artifactButtonAccessibilityLabel(sessionID: row.id, kind: .summary))
                 }
@@ -221,16 +237,16 @@ struct ScarecrowRecordingLibraryView: View {
             }
         }
         .contextMenu {
-            if row.enabledActions.contains(.rename) { Button("Rename") { rename(row) } }
-            if row.enabledActions.contains(.editDetails) { Button("Edit Details") { editDetails(row) } }
-            if row.enabledActions.contains(.shareAudio) { Button("Share Audio", systemImage: "square.and.arrow.up") { share(row) } }
-            if row.enabledActions.contains(.trash) { Button("Move to Trash…", role: .destructive) { confirmsTrash = row }.disabled(trash.pendingAddress != nil) }
+            if row.enabledActions.contains(.rename) { Button("Rename") { rename(row) }.disabled(exportPending) }
+            if row.enabledActions.contains(.editDetails) { Button("Edit Details") { editDetails(row) }.disabled(exportPending) }
+            if row.enabledActions.contains(.shareAudio) { Button("Share Audio", systemImage: "square.and.arrow.up") { share(row) }.disabled(exportPending) }
+            if row.enabledActions.contains(.trash) { Button("Move to Trash…", role: .destructive) { confirmsTrash = row }.disabled(trash.pendingAddress != nil || exportPending) }
             if row.enabledActions.contains(.recover) {
                 if case .legacyReprocess = row.recoveryDisposition {
-                    Button("Review recovery options") { open(row, tab: "Transcript") }
+                    Button("Review recovery options") { open(row, tab: "Transcript") }.disabled(exportPending)
                 } else if case .nativeResume = row.recoveryDisposition {
                     Button(ScarecrowRecordingDetailView.recoveryLabel(for: row)) { recover(row) }
-                        .disabled(recoveryIsBusy)
+                        .disabled(recoveryIsBusy || exportPending)
                 }
             }
         }

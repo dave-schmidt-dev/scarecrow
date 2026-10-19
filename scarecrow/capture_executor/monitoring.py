@@ -473,13 +473,23 @@ class MonitoringMixin:
 
         bind_source_clock(self, recorder, session, "mic", segment=segment)
 
-    def _prepare_tap(self):
+    def _selected_mic_uid(self, device_name: str | None) -> str | None:
+        """CoreAudio UID of the mic the raw archive records (None = default input)."""
+        from scarecrow import devices
+
+        return devices.input_device_uid(device_name)
+
+    def _prepare_tap(self, mic_uid: str | None = None):
         if self._mic_tap_handle is not None:
             return self._mic_tap_handle
         from scarecrow.audio_tap_allocation import PartialTapAllocationError
 
         try:
-            return self._aggregate_factory()
+            return (
+                self._aggregate_factory(mic_uid=mic_uid)
+                if mic_uid
+                else self._aggregate_factory()
+            )
         except PartialTapAllocationError as error:
             token = self.current_operation_token
             for name, resource in (("allocation", error.allocation), ("error", error)):
@@ -510,16 +520,20 @@ class MonitoringMixin:
         capture._gain = self._default_cfg().SYS_GAIN
         return capture
 
-    def _make_aec(self, handle):
+    def _make_aec(self, handle, mic_uid: str | None = None):
         if handle is not None:
             self._tap_routing.bind_existing(
                 handle, lambda: getattr(self._aec_capture, "_handle", None) is handle
             )
-        return self._aec_factory(
-            cfg=self._default_cfg(),
-            mic_tap_handle=handle,
-            far_sink_holder=self._far_sink_holder,
-        )
+        uid = mic_uid or getattr(handle, "mic_uid", None)
+        kwargs = {
+            "cfg": self._default_cfg(),
+            "mic_tap_handle": handle,
+            "far_sink_holder": self._far_sink_holder,
+        }
+        if isinstance(uid, str) and uid:
+            kwargs["mic_uid"] = uid
+        return self._aec_factory(**kwargs)
 
     def _on_batch_transcript(
         self,

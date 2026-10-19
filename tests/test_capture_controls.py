@@ -460,7 +460,9 @@ def test_start_callbacks_obey_retained_mutes_and_saved_gains(
 
     owner.begin_postprocessing = finish_postprocessing
     owner._poll_loop = lambda: None
-    owner._aggregate_factory = lambda: SimpleNamespace(sample_rate=48000)
+    owner._aggregate_factory = lambda *_args, **_kwargs: SimpleNamespace(
+        sample_rate=48000
+    )
     runtime = RuntimeCoordinator(capture=owner, recordings_root=tmp_path)
     expected = tuple(GAIN_PRESETS[value] for value in saved)
     try:

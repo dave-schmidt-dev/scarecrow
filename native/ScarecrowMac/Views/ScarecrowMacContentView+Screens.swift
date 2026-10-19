@@ -15,6 +15,8 @@ extension ScarecrowMacContentView {
                     client: ScarecrowRecordingDocumentClient(bridge: model.bridge, recordingsDirectory: recordingsDirectory),
                     capabilities: model.capabilities,
                     runtimeState: model.runtimeState,
+                    detail: libraryDetail,
+                    audioExport: exports.model,
                     rename: { metadataEditor.beginRename($0) },
                     editDetails: { metadataEditor.beginEditDetails($0) },
                     share: { row in
@@ -40,7 +42,6 @@ extension ScarecrowMacContentView {
                             break
                         }
                     })
-                    .disabled(exports.model.isPending)
             }
             .id(shareExporter.recordingsDirectory.standardizedFileURL)
         }
@@ -416,19 +417,7 @@ private struct ScarecrowAudioExportHost<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            if model.isPending {
-                HStack {
-                    ProgressView("Preparing audio…")
-                    Button("Cancel") { model.cancel() }
-                }.accessibilityIdentifier("scarecrow.recordings.share.pending")
-            }
-            if let error = model.errorMessage {
-                Text(error).foregroundStyle(Color.scarecrowError)
-                    .accessibilityIdentifier("scarecrow.recordings.share.error")
-            }
-            content(.init(model: model, selectChannel: { channelRow = $0 }))
-        }
+        content(.init(model: model, selectChannel: { channelRow = $0 }))
         .confirmationDialog("Share audio channel", isPresented: Binding(
             get: { channelRow != nil }, set: { if !$0 { channelRow = nil } }),
             titleVisibility: .visible) {

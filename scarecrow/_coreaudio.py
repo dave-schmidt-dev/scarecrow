@@ -28,9 +28,11 @@ SYSTEM_OBJECT: int = 1
 PROP_DEVICES: int = int.from_bytes(b"dev#", "big")
 PROP_DEFAULT_OUTPUT: int = int.from_bytes(b"dOut", "big")
 SCOPE_GLOBAL: int = int.from_bytes(b"glob", "big")
+SCOPE_INPUT: int = int.from_bytes(b"inpt", "big")
 ELEMENT_MAIN: int = 0
 PROP_DEVICE_UID: int = int.from_bytes(b"uid ", "big")
 PROP_DEVICE_NAME: int = int.from_bytes(b"lnam", "big")
+PROP_STREAMS: int = int.from_bytes(b"stm#", "big")
 PROP_TRANSPORT_TYPE: int = int.from_bytes(b"tran", "big")
 PROP_NOMINAL_SAMPLE_RATE: int = int.from_bytes(b"nsrt", "big")
 PROP_BUFFER_FRAME_SIZE: int = int.from_bytes(b"fsiz", "big")
@@ -269,6 +271,16 @@ def get_uint32_property(device_id: int, selector: int) -> int | None:
     ):
         return None
     return value.value
+
+
+def has_input_streams(device_id: int) -> bool:
+    """Return True when a device exposes at least one input stream."""
+    prop = AudioObjectPropertyAddress(PROP_STREAMS, SCOPE_INPUT, ELEMENT_MAIN)
+    size = ctypes.c_uint32(0)
+    status = _ca.AudioObjectGetPropertyDataSize(
+        device_id, ctypes.byref(prop), 0, None, ctypes.byref(size)
+    )
+    return status == 0 and size.value > 0
 
 
 # ---------------------------------------------------------------------------

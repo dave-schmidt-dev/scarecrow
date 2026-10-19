@@ -50,6 +50,7 @@ public struct ScarecrowMacContentView: View {
     @StateObject var nearby: ScarecrowMacNearbyViewModel
     @StateObject var componentsModel: ScarecrowModelsViewModel
     @StateObject var recordings: ScarecrowMacRecordingsViewModel
+    @StateObject var libraryDetail: ScarecrowRecordingDetailViewModel
     @Environment(\.undoManager) private var undoManager
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) var reduceMotion
@@ -201,6 +202,8 @@ public struct ScarecrowMacContentView: View {
         _shareExporter = State(initialValue: ScarecrowMacShareExporter(recordingsDirectory: directory))
         let recordingsModel = recordingsModel ?? ScarecrowMacRecordingsViewModel(recordingsDirectory: directory)
         _recordings = StateObject(wrappedValue: recordingsModel)
+        _libraryDetail = StateObject(wrappedValue: ScarecrowRecordingDetailViewModel(
+            client: ScarecrowRecordingDocumentClient(bridge: model.bridge, recordingsDirectory: directory)))
         _nearby = StateObject(wrappedValue: nearbyModel ?? ScarecrowMacNearbyViewModel(
             recordingsDirectory: directory,
             onRecordingCommitted: { [weak recordingsModel] in recordingsModel?.refresh() }

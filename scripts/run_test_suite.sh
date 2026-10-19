@@ -412,6 +412,7 @@ TEST_FILES=(
   tests/test_app_audio_recorder_host.py
   tests/test_routing_activation.py
   tests/test_inv9_single_tap.py
+  tests/test_aec_mic_selection.py
   tests/test_audio_util.py
   tests/test_chunk_buffer.py
   tests/test_source_span_buffer.py

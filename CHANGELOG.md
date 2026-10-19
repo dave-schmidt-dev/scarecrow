@@ -104,6 +104,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Leaving Recordings for Capture or Settings no longer discards the open recording: unsaved corrections, the loaded document and the chosen tab return with it, and a newer tab choice is not overwritten on return.
+- Share Audio progress, Cancel and errors now appear on the recording being shared. Repeat Share, opening another recording, search, filter and Refresh are unavailable until it finishes, while scrolling and playback stay usable.
 - Daily and weekly reports read the selected summary version, so newer recordings no longer lose their summary and tasks. A tampered version is skipped with a warning.
 - A summary attempt that failed is retried on the next Process run under a derived version id, up to three times, instead of staying stuck as incomplete.
 - A post-stop summary cut off at the output limit, or missing its Summary section, is no longer published; it fails with `truncated_output` or `missing_sections`. Section headings now match case-insensitively in the HTML and weekly reports.
@@ -118,6 +120,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - A bridge worker that fails while serving or shutting down now writes the traceback to the bridge log instead of exiting silently, and a worker that stops because the Mac app quit exits cleanly, so the supervisor no longer restarts it.
 - When live speaker detection stops or skips a turn, the log names the exception type with its traceback instead of an empty reason.
 - Task review corrections in the maintenance CLI run in a separate model process limited to 120 seconds. A hung model now prints "timed out" and keeps the current task list.
+- Echo cancellation now listens to the microphone you record with. Before, it always used the built-in mic, so with an external mic selected the archive held that mic while the transcript came from the built-in one. The selected mic is used at start, after switching inputs and after an audio-device refresh.
 - A hung summary model no longer blocks Process: native summary generation runs in a killable child, each model call is limited to 120 seconds, and a timeout fails the generate step with a visible error while the recording stays protected.
 - iPhone recordings waiting for the Mac now send themselves. Scarecrow retries them one at a time at launch, when the app returns to the foreground and after pairing, finishes an in-flight send briefly in the background, and adds "Retry all (n)" to Recordings. If the Mac is not nearby, the rows stay ready without an error card.
 - A failed integrity or receipt check on the iPhone no longer locks a recording out of delivery. Only a rejection from the Mac is final; Retry rebuilds the staged copy from the library, and recordings locked this way by earlier builds become sendable again.

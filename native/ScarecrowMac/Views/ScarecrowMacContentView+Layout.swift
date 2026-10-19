@@ -64,6 +64,8 @@ extension ScarecrowMacContentView {
             recordingsDirectory = directory
             shareExporter = ScarecrowMacShareExporter(recordingsDirectory: directory)
             recordings.reconfigure(recordingsDirectory: directory)
+            libraryDetail.reconfigure(client: ScarecrowRecordingDocumentClient(bridge: model.bridge, recordingsDirectory: directory))
+            Task { await libraryDetail.select(nil) }
             guard nearby.reconfigure(recordingsDirectory: directory) else { return }
             Task { await model.reconfigure(recordingsDirectory: directory) }
         } catch {
