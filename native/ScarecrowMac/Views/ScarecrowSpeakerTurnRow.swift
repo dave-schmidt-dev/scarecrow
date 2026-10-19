@@ -20,6 +20,9 @@ public struct ScarecrowSpeakerTurnRow: View {
 
     @State private var isPresented = false
     @State private var isHovering = false
+    /// Keyboard focus reveals the same hover-only controls, so Tab reaches them.
+    @FocusState private var chipFocused: Bool
+    @FocusState private var removeFocused: Bool
 
     public init(
         turn: ScarecrowSpeakerTurn,
@@ -60,6 +63,7 @@ public struct ScarecrowSpeakerTurnRow: View {
                     ScarecrowSpeakerChipLabel(name: turn.speakerName, color: Self.badgeColor(for: turn))
                 }
                 .buttonStyle(.plain)
+                .focused($chipFocused)
                 .opacity(showsSpeakerLabel ? 1 : 0)
                 .help(showsSpeakerLabel ? turn.speakerName : "")
                 .accessibilityHidden(!showsSpeakerLabel)
@@ -105,16 +109,24 @@ public struct ScarecrowSpeakerTurnRow: View {
         .accessibilityIdentifier("scarecrow.capture.turn.\(turn.id)")
     }
 
-    /// Hover action beside the line it removes; the context menu offers the same without hovering.
+    /// Whether the Remove line control is drawn: under the pointer or holding keyboard focus.
+    private var showsRemoveLine: Bool { isHovering || removeFocused }
+
+    /// Action beside the line it removes. It stays in the tree while hidden so Tab and
+    /// VoiceOver reach it; it only draws, and only takes clicks, once revealed.
     @ViewBuilder private var removeLineButton: some View {
-        if let onRemoveLine, isHovering {
+        if let onRemoveLine {
             Button { onRemoveLine(turn.id) } label: {
+                // Hidden by color, not opacity: SwiftUI drops a transparent view from
+                // the accessibility tree, which is the reach this button exists for.
                 Image(systemName: "minus.circle")
-                    .foregroundStyle(Color.scarecrowTextSecondary)
+                    .foregroundStyle(showsRemoveLine ? Color.scarecrowTextSecondary : Color.clear)
                     .padding(ScarecrowDesign.Spacing.xs)
-                    .background(Color.scarecrowBackground.opacity(0.9), in: Circle())
+                    .background(showsRemoveLine ? Color.scarecrowBackground.opacity(0.9) : Color.clear, in: Circle())
             }
             .buttonStyle(.plain)
+            .focused($removeFocused)
+            .allowsHitTesting(showsRemoveLine)
             .disabled(!turn.canRemoveLine)
             .help(removeLineHelp)
             .accessibilityLabel("Remove line")
@@ -129,7 +141,7 @@ public struct ScarecrowSpeakerTurnRow: View {
 
     /// Split segments always show their chip: it is the only way to reach Rejoin.
     private var showsSpeakerLabel: Bool {
-        !isContinuation || turn.parentEntryID != nil || isHovering || isPresented
+        !isContinuation || turn.parentEntryID != nil || isHovering || isPresented || chipFocused
     }
 
     /// Shared by turn and block rows: `MM:SS`, or `H:MM:SS` past an hour.

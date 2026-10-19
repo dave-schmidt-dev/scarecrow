@@ -32,6 +32,13 @@ struct ScarecrowRecordingInlineEditor: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                     .onTapGesture { detail.beginInline(kind: kind, text: text, entry: entry) }
+                    // Tab (with Full Keyboard Access) reaches the text and Space or Return
+                    // starts the edit; a tap gesture alone was pointer-only.
+                    .focusable()
+                    .onKeyPress(keys: [.space, .return]) { _ in
+                        detail.beginInline(kind: kind, text: text, entry: entry)
+                        return .handled
+                    }
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { detail.beginInline(kind: kind, text: text, entry: entry) }
                     .accessibilityIdentifier("scarecrow.recording.inline.\(kind).text")

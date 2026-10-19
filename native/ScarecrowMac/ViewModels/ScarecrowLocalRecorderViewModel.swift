@@ -12,8 +12,15 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         didSet { if connectionState != .connected { resetTranscriptFormat(clearCache: false) } }
     }
     @Published public internal(set) var runtimeState: ScarecrowBridgeRuntimeState = .idle {
-        didSet { captureTranscriptMemo = nil }
+        didSet {
+            captureTranscriptMemo = nil
+            if let text = ScarecrowRecordingAnnouncement.runtime(from: oldValue, to: runtimeState) {
+                announce(text)
+            }
+        }
     }
+    /// Speaks a recorder state change or error to VoiceOver. Tests replace it to record calls.
+    var announce: (String) -> Void = { ScarecrowMacAccessibilityAnnouncer.post($0) }
     @Published public internal(set) var status = "Preparing local recorder"
     @Published public internal(set) var transcriptLines: [ScarecrowTranscriptLine] = []
     /// Monotonically advances for every appended line, including when bounded
@@ -43,7 +50,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public var wordCount: Int { telemetry.wordCount }
     @Published public internal(set) var pendingDecision: ScarecrowBridgeDecisionRequest?
     @Published public internal(set) var errorMessage: String? {
-        didSet { recorderCommandFailure = nil }
+        didSet {
+            recorderCommandFailure = nil
+            if errorMessage != oldValue, let text = ScarecrowRecordingAnnouncement.error(errorMessage) {
+                announce(text)
+            }
+        }
     }
     var recorderCommandFailure: ScarecrowRecorderCommandFailure?
     @Published public internal(set) var legacyRecoveryNotice: ScarecrowLegacyRecoveryNotice?

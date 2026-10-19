@@ -277,7 +277,8 @@ struct ScarecrowCaptureAction: NSViewRepresentable {
         button.layer?.borderWidth = 1
         button.layer?.backgroundColor = nsColor(selected && enabled ? Color.scarecrowAccent
             : enabled ? Color.scarecrowSurface : Color.scarecrowDisabledBackground).cgColor
-        button.layer?.borderColor = nsColor(selected && enabled ? Color.scarecrowAccent : Color.scarecrowBorder).cgColor
+        button.layer?.borderColor = nsColor(selected && enabled ? Color.scarecrowAccent
+            : enabled ? Color.scarecrowControlBorder : Color.scarecrowBorder).cgColor
         button.contentTintColor = nsColor(selected && enabled ? Color.scarecrowAccentInk
             : enabled ? Color.scarecrowTextPrimary : Color.scarecrowDisabledForeground)
     }

@@ -174,7 +174,7 @@ struct ScarecrowLiveSummaryPanel: View {
                     RoundedRectangle(
                         cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius, style: .continuous
                     )
-                    .strokeBorder(Color.scarecrowBorder)
+                    .strokeBorder(Color.scarecrowControlBorder)
                 )
             )
             .foregroundStyle(Color.scarecrowTextPrimary)
