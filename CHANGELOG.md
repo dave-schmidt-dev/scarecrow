@@ -104,6 +104,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- iPhone Rename and Edit Details keep the sheet open with your exact text when a save fails, show why there, ignore repeat taps while saving, and close only after the save is confirmed.
+- iPhone Re-pair and Forget Mac ask for confirmation first. Cancel keeps the pairing; confirming removes it once.
+- The iPhone live transcript follows new text only while you are at the latest line. Scroll up to read and it stays put; Jump to latest returns to following.
 - iPhone recordings waiting for the Mac now send themselves. Scarecrow retries them one at a time at launch, when the app returns to the foreground and after pairing, finishes an in-flight send briefly in the background, and adds "Retry all (n)" to Recordings. If the Mac is not nearby, the rows stay ready without an error card.
 - A failed integrity or receipt check on the iPhone no longer locks a recording out of delivery. Only a rejection from the Mac is final; Retry rebuilds the staged copy from the library, and recordings locked this way by earlier builds become sendable again.
 - Recordings the Mac rejects show "Can't send" and keep Share Audio, Rename and Edit Details. Retry and Try again appear only when a retry can work, and a retry that cannot run now says why.
