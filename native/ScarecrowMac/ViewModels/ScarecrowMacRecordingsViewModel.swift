@@ -161,11 +161,7 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
             case .processing: matchesFilter = row.processingState == .processing || row.processingState == .awaitingDecision
             case .ready: matchesFilter = row.processingState == .complete
             case .interrupted: matchesFilter = [.interrupted, .interruptedRecording, .interruptedRecordingManual].contains(row.processingState)
-            case .recovery:
-                switch row.recoveryDisposition {
-                case .legacyReprocess, .legacyUnavailable: matchesFilter = true
-                case .none, .nativeResume, .unavailable: matchesFilter = false
-                }
+            case .recovery: matchesFilter = row.needsRecovery
             }
             let matchesTitle = row.name.localizedCaseInsensitiveContains(effectiveQuery)
             return matchesFilter && (effectiveQuery.isEmpty || matchesTitle || searchResults.contains { $0.address == row.canonicalDirectoryName })

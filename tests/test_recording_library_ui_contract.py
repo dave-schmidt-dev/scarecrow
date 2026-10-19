@@ -96,6 +96,7 @@ def test_legacy_recovery_notice_routes_to_filter_and_requires_new_run_confirmati
     library = (MAC / "Views/ScarecrowRecordingLibraryView.swift").read_text()
     root = (MAC / "Views/ScarecrowMacContentView.swift").read_text()
     recordings = (MAC / "ViewModels/ScarecrowMacRecordingsViewModel.swift").read_text()
+    row_types = (MAC / "Models/ScarecrowMacRecordingTypes.swift").read_text()
     controls = (
         MAC / "ViewModels/ScarecrowLocalRecorderViewModel+Controls.swift"
     ).read_text()
@@ -107,7 +108,8 @@ def test_legacy_recovery_notice_routes_to_filter_and_requires_new_run_confirmati
     assert '"action": "reprocess_legacy"' in controls
     assert "model.recoverProcessing(sessionID: row.canonicalDirectoryName)" in screens
     assert 'case recovery = "Needs recovery"' in recordings
-    assert "case .legacyReprocess, .legacyUnavailable" in recordings
+    assert "case .recovery: matchesFilter = row.needsRecovery" in recordings
+    assert "case .legacyReprocess, .legacyUnavailable: true" in row_types
     assert 'Button("Reprocess as a new run")' in detail
     assert "does not resume that old decision" in detail
     assert 'Button("Review recovery options")' in library

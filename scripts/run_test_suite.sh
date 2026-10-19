@@ -233,6 +233,7 @@ TEST_FILES=(
   tests/test_native_runtime_lifecycle_decisions.py
   tests/test_native_runtime_processing_control.py
   tests/test_native_runtime_recovery.py
+  tests/test_wav_salvage.py
   tests/test_native_runtime_mute_switch.py
   tests/test_native_runtime_input_switch.py
   tests/test_native_runtime_rotation_boundary.py
@@ -288,6 +289,8 @@ TEST_FILES=(
   tests/test_recording_revision_capacity.py
   tests/test_recording_document_live.py
   tests/test_transcript_projection.py
+  tests/test_live_projection_index.py
+  tests/test_live_source_entries.py
   tests/test_live_correction_rename.py
   tests/test_native_runtime_recording_documents.py
   tests/test_native_runtime_live_publication.py
