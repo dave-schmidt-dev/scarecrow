@@ -17,12 +17,11 @@ import collections
 import contextlib
 import json
 import logging
-import os
-import tempfile
 import threading
 import time
 from collections.abc import Callable
 
+from scarecrow.atomic_io import atomic_write_bytes
 from scarecrow.live_summary_requests import SEED_FILENAME
 from scarecrow.live_summary_transport import (
     SummaryTransportCapacityError,
@@ -196,20 +195,26 @@ def emit_bounded(emit: Callable[[object], object], payload, deadline: float) -> 
         log.warning("Live summary final activity emit is still blocked")
 
 
-def _write_json_atomic(directory, name, prefix, value, live) -> bool:
-    fd, temporary = tempfile.mkstemp(dir=directory, prefix=prefix, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, ensure_ascii=False, separators=(",", ":"))
-            handle.flush()
-            os.fsync(handle.fileno())
+class _SessionEndedError(Exception):
+    """Raised inside the publish fence once the session has ended."""
+
+
+def _write_json_atomic(directory, name, value, live) -> bool:
+    @contextlib.contextmanager
+    def fence():
         if not live():
-            return False  # fenced by end(): never commit into an ended session
-        os.replace(temporary, directory / name)
-        return True
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(temporary)
+            # fenced by end(): never commit into an ended session
+            raise _SessionEndedError
+        yield
+
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    try:
+        atomic_write_bytes(
+            directory / name, text.encode("utf-8"), mode=0o600, publish=fence
+        )
+    except _SessionEndedError:
+        return False
+    return True
 
 
 def write_sidecars(session_dir, document, live: Callable[[], bool]) -> bool:
@@ -217,9 +222,7 @@ def write_sidecars(session_dir, document, live: Callable[[], bool]) -> bool:
 
     Returns False, committing nothing further, once ``live()`` turns false.
     """
-    if not _write_json_atomic(
-        session_dir, SIDECAR_FILENAME, ".live_summary-", document, live
-    ):
+    if not _write_json_atomic(session_dir, SIDECAR_FILENAME, document, live):
         return False
     # The full history may exceed the draft reader's legacy byte cap.
     # This independent bounded hint never replaces that history.
@@ -228,4 +231,4 @@ def write_sidecars(session_dir, document, live: Callable[[], bool]) -> bool:
         "revision": document["revision"],
         "sections": document["seed_sections"],
     }
-    return _write_json_atomic(session_dir, SEED_FILENAME, ".live_seed-", seed, live)
+    return _write_json_atomic(session_dir, SEED_FILENAME, seed, live)

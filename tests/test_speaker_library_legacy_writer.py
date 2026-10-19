@@ -141,7 +141,7 @@ def test_reject_load_save_commit_and_external_replacement(
         with pytest.raises(LibraryUnavailableError):
             lib.save()
         assert path.read_bytes() == raw
-        assert not path.with_suffix(".tmp").exists()
+        assert not list(tmp_path.glob("*.tmp"))
 
 
 @pytest.mark.parametrize("raw", _bad_payloads())
@@ -261,18 +261,18 @@ def test_recheck_at_publication_retains_external_corruption(
     lib.save()
     lib.set_thresholds(0.72, 0.58)
     raw = b"corrupted-external-replacement"
-    chmod = persistence.os.chmod
+    write = persistence.atomic_write_bytes
 
-    def replace_before_rename(target: Path, mode: int) -> None:
-        chmod(target, mode)
+    def replace_before_rename(target, data, **kwargs) -> None:
         path.write_bytes(raw)
+        write(target, data, **kwargs)
 
-    monkeypatch.setattr(persistence.os, "chmod", replace_before_rename)
+    monkeypatch.setattr(persistence, "atomic_write_bytes", replace_before_rename)
     with pytest.raises(LibraryUnavailableError):
         lib.save()
     assert not lib.available
     assert path.read_bytes() == raw
-    assert not path.with_suffix(".tmp").exists()
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_schema1_cli_reads_preserve_identity_bytes(

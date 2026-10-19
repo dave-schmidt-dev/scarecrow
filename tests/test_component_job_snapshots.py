@@ -790,5 +790,5 @@ def test_component_staging_does_not_hold_coordinator_fence(
         release.set()
     assert finished.wait(1)
     assert not store.path.exists()
-    assert not list(store.root.glob(".selection-*"))
+    assert not list(store.root.glob(".*.tmp"))
     assert runtime.component_selection_snapshot() is initial

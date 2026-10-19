@@ -12,6 +12,7 @@ from pathlib import Path
 
 from scarecrow import config
 from scarecrow import diarizer as _diarizer_facade
+from scarecrow.atomic_io import atomic_write_text
 from scarecrow.session import resolve_audio_path
 
 from .diar_pipeline import log
@@ -244,7 +245,7 @@ def diarize_session(
                         out_path,
                     )
                 else:
-                    out_path.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+                    atomic_write_text(out_path, json.dumps(sidecar, indent=2))
                 _progress(
                     f"  {len(segments)} segments, {wall_time:.1f}s ({device_used})"
                 )
@@ -276,8 +277,8 @@ def diarize_session(
                         )
                     else:
                         try:
-                            emb_path.write_text(
-                                json.dumps(emb_sidecar, indent=2), encoding="utf-8"
+                            atomic_write_text(
+                                emb_path, json.dumps(emb_sidecar, indent=2)
                             )
                         except OSError:
                             log.exception(

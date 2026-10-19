@@ -8,10 +8,11 @@ import time
 from collections import deque
 from pathlib import Path
 
+from scarecrow.atomic_io import fsync_directory
 from scarecrow.source_sample_clock import ClockEnvelope, canonical_digest, identity
 from scarecrow.source_span_buffer import FrozenSpanMap
 
-from .archive_spans import ArchiveSpanError, ArchiveUnavailableError, sync_directory
+from .archive_spans import ArchiveSpanError, ArchiveUnavailableError
 
 JOURNAL_NAME = "archive_turn_spans.jsonl"
 MARKER_NAME = JOURNAL_NAME + ".incomplete"
@@ -133,7 +134,7 @@ class ArchiveTurnJournal:
         with (directory / JOURNAL_NAME).open("xb") as handle:
             handle.flush()
             os.fsync(handle.fileno())
-        sync_directory(directory)
+        fsync_directory(directory)
         self._thread = threading.Thread(
             target=self._run, name="archive-turn-journal", daemon=True
         )
@@ -253,7 +254,7 @@ class ArchiveTurnJournal:
             marker = self.session.session_dir / MARKER_NAME
             try:
                 marker.unlink(missing_ok=True)
-                sync_directory(self.session.session_dir)
+                fsync_directory(self.session.session_dir)
             except OSError as exc:
                 # Restore the unavailable fence if directory commit failed.
                 marker.write_text("journal directory commit failed\n")

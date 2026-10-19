@@ -9,7 +9,7 @@ from datetime import datetime
 from scarecrow.recording_document_projection import scope_key
 from scarecrow.recording_export.render import ExportOptions, _escape, public_projection
 
-from .schema import validate_template
+from .schema import validate_report_template
 
 
 def source_rows(snapshot):
@@ -55,6 +55,15 @@ def report_date(snapshot):
             except ValueError:
                 pass
     return None
+
+
+_FENCE = re.compile(r"\A\s*```(?:json)?[ \t]*\n(.*?)\n[ \t]*```\s*\Z", re.DOTALL)
+
+
+def _unfenced(text):
+    """Return *text* without one surrounding Markdown code fence (audit C14)."""
+    match = _FENCE.match(text)
+    return match.group(1) if match else text
 
 
 def _normal(text):
@@ -118,7 +127,7 @@ def grounded_sections(snapshot, template, model_text):
     """
     if not isinstance(model_text, str) or len(model_text.encode()) > 262144:
         raise ValueError("report_output_capacity")
-    value = json.loads(model_text)
+    value = json.loads(_unfenced(model_text))
     if (
         not isinstance(value, dict)
         or set(value) != {"sections"}
@@ -184,7 +193,7 @@ def grounded_sections(snapshot, template, model_text):
 
 def render_report(snapshot, template, model_text, *, goal="", cadence=None):
     """Render one grounded Markdown report and its explicit source references."""
-    template = validate_template(template)
+    template = validate_report_template(template)
     sections, warnings, refs = grounded_sections(snapshot, template, model_text)
     _, participants = source_rows(snapshot)
     lines = [

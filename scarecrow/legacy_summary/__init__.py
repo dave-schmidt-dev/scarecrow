@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from scarecrow.annotations import project_annotations
+from scarecrow.atomic_io import atomic_write_text
 from scarecrow.summarizer.backends import _strip_reasoning
 from scarecrow.summarizer.events import (
     _compute_ctx_size,
@@ -147,7 +148,7 @@ def summarize_session(
         summary_text += footer
 
         summary_path = validate_legacy_output(session_dir, output_name)
-        summary_path.write_text(summary_text, encoding="utf-8")
+        atomic_write_text(summary_path, summary_text)
 
         _progress(
             f"Summary complete — {summary_words} words, "
@@ -292,8 +293,8 @@ def summarize_session_segments(
                 seg_name = f"summary_seg{i}.md"
                 if not seg_evs:
                     placeholder = "## Summary\n\nNo speech detected in this segment.\n"
-                    validate_legacy_output(session_dir, seg_name).write_text(
-                        placeholder, encoding="utf-8"
+                    atomic_write_text(
+                        validate_legacy_output(session_dir, seg_name), placeholder
                     )
                     continue
                 _progress(f"Summarizing segment {i}/{n_segments}…")
@@ -307,8 +308,8 @@ def summarize_session_segments(
                     seg_summaries.append(seg_text)
                 else:
                     placeholder = "## Summary\n\nNo speech detected in this segment.\n"
-                    validate_legacy_output(session_dir, seg_name).write_text(
-                        placeholder, encoding="utf-8"
+                    atomic_write_text(
+                        validate_legacy_output(session_dir, seg_name), placeholder
                     )
 
             if not seg_summaries:
@@ -360,7 +361,7 @@ def summarize_session_segments(
         overall_text += footer
 
         summary_path = validate_legacy_output(session_dir, output_name)
-        summary_path.write_text(overall_text, encoding="utf-8")
+        atomic_write_text(summary_path, overall_text)
 
         _progress(
             f"Summary complete — {overall_words} words, "

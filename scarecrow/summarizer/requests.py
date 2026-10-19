@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -11,6 +12,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+
+from scarecrow.atomic_io import fsync_directory
 
 MAX_VALUE_BYTES = 8 * 1024 * 1024
 MAX_JOURNAL_BYTES = 64 * 1024 * 1024
@@ -99,7 +102,7 @@ class RequestJournal:
             os.fsync(fd)
         finally:
             os.close(fd)
-        sync_directory(self.path.parent)
+        fsync_directory(self.path.parent)
 
     @staticmethod
     def _decode(raw: bytes) -> list[dict]:
@@ -117,15 +120,6 @@ class RequestJournal:
             return self._decode(os.read(fd, MAX_JOURNAL_BYTES + 1))
         finally:
             os.close(fd)
-
-
-def sync_directory(path: Path) -> None:
-    """Persist directory entries after publication or journal creation."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 _call_binding: ContextVar[tuple | None] = ContextVar("summary_call", default=None)
@@ -173,7 +167,16 @@ def journaled_completion(llm, *, asset_path: Path, ctx_size: int, **kwargs):
             }
         )
         raise RuntimeError("completion_failed") from None
-    journal.append({"kind": "call_completed", "request_digest": request.sha256})
+    finish_reason = None
+    with contextlib.suppress(AttributeError, IndexError, KeyError, TypeError):
+        finish_reason = response["choices"][0].get("finish_reason")
+    journal.append(
+        {
+            "kind": "call_completed",
+            "request_digest": request.sha256,
+            "finish_reason": finish_reason if isinstance(finish_reason, str) else None,
+        }
+    )
     return response
 
 

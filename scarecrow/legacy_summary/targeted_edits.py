@@ -12,6 +12,7 @@ from pathlib import Path
 
 from scarecrow import summarizer as _summarizer_facade
 from scarecrow.annotations import project_annotations
+from scarecrow.atomic_io import atomic_write_text
 from scarecrow.summarizer.backends import _REASONING_ONLY_PLACEHOLDER, _strip_reasoning
 from scarecrow.summarizer.events import (
     _compute_ctx_size,
@@ -177,7 +178,7 @@ def apply_targeted_edits(
 
         # --- Step 10: write summary.md ---
         new_summary_text = revised_body + footer
-        summary_path.write_text(new_summary_text, encoding="utf-8")
+        atomic_write_text(summary_path, new_summary_text)
 
         # --- Step 11: re-sync Obsidian + re-render HTML ---
         transcript_path = session_dir / "transcript.jsonl"

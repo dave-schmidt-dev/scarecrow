@@ -340,9 +340,16 @@ def test_main_restores_handlers_and_preserves_primary_cleanup_failure(monkeypatc
 
     monkeypatch.setattr(supervisor, "NativeBridgeServer", lambda *a, **k: Server())
     monkeypatch.setattr(supervisor, "_configure_bridge_logging", lambda **k: None)
-    with pytest.raises(RuntimeError) as caught:
-        supervisor.main(["--worker"])
-    assert caught.value is error
+    logged = []
+    monkeypatch.setattr(
+        supervisor.log,
+        "exception",
+        lambda *a, **k: logged.append(sys.exc_info()[1]),
+    )
+    # A signal stop exits 0; the cleanup failure is logged with its traceback,
+    # not masked by the repeated signal's KeyboardInterrupt.
+    assert supervisor.main(["--worker"]) == 0
+    assert logged == [error]
     assert all(signal.getsignal(sig) is handler for sig, handler in before.items())
 
 

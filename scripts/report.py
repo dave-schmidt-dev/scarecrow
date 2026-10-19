@@ -167,8 +167,11 @@ def read_session_meta(session_dir: Path) -> dict | None:
     name_part = session_dir.name[len("YYYY-MM-DD_HH-MM-SS_") :]
     slug = name_part if len(session_dir.name) > 19 else ""
 
+    from scarecrow.report_summary_source import selected_summary_path
+
     return {
         "dir": session_dir,
+        "summary_md": selected_summary_path(session_dir),
         "start_dt": start_dt,
         "elapsed_seconds": max(0, elapsed_seconds),
         "word_count": word_count,
@@ -177,6 +180,11 @@ def read_session_meta(session_dir: Path) -> dict | None:
 
 
 _suppress = contextlib.suppress
+
+
+def _summary_md(meta: dict) -> Path | None:
+    """Selected summary file for a session (``None`` when it failed verification)."""
+    return meta["summary_md"] if "summary_md" in meta else meta["dir"] / "summary.md"
 
 
 # ---------------------------------------------------------------------------
@@ -210,14 +218,14 @@ def extract_transcript_preview(session_dir: Path, max_chars: int = 200) -> str:
     return ""
 
 
-def extract_action_items(summary_md: Path) -> list[str]:
+def extract_action_items(summary_md: Path | None) -> list[str]:
     """Return checkbox lines from all ## Action Items sections."""
     return [item["text"] for item in extract_action_item_details(summary_md)]
 
 
-def extract_action_item_details(summary_md: Path) -> list[dict[str, str]]:
+def extract_action_item_details(summary_md: Path | None) -> list[dict[str, str]]:
     """Return action items with normalized text for matching and deduping."""
-    if not summary_md.exists():
+    if summary_md is None or not summary_md.exists():
         return []
     try:
         text = summary_md.read_text(encoding="utf-8")
@@ -225,7 +233,9 @@ def extract_action_item_details(summary_md: Path) -> list[dict[str, str]]:
         return []
 
     items: list[dict[str, str]] = []
-    for m in re.finditer(r"^## Action Items\n(.*?)(?=^##|\Z)", text, re.M | re.DOTALL):
+    for m in re.finditer(
+        r"^## Action Items:?[ \t]*\n(.*?)(?=^##|\Z)", text, re.M | re.I | re.DOTALL
+    ):
         for line in m.group(1).splitlines():
             stripped = line.strip()
             if not stripped.startswith("- ["):
@@ -242,16 +252,18 @@ def extract_action_item_details(summary_md: Path) -> list[dict[str, str]]:
     return items
 
 
-def extract_first_summary_para(summary_md: Path) -> str:
+def extract_first_summary_para(summary_md: Path | None) -> str:
     """Return first non-empty paragraph from the ## Summary section (≤300 chars)."""
-    if not summary_md.exists():
+    if summary_md is None or not summary_md.exists():
         return ""
     try:
         text = summary_md.read_text(encoding="utf-8")
     except OSError:
         return ""
 
-    m = re.search(r"^## Summary\n(.*?)(?=^##|\Z)", text, re.M | re.DOTALL)
+    m = re.search(
+        r"^## Summary:?[ \t]*\n(.*?)(?=^##|\Z)", text, re.M | re.I | re.DOTALL
+    )
     if not m:
         return ""
     for para in m.group(1).split("\n\n"):
@@ -263,7 +275,7 @@ def extract_first_summary_para(summary_md: Path) -> str:
     return ""
 
 
-def extract_session_brief(summary_md: Path, max_sentences: int = 2) -> str:
+def extract_session_brief(summary_md: Path | None, max_sentences: int = 2) -> str:
     """Return a 1-2 sentence session brief from the summary section."""
     para = extract_first_summary_para(summary_md)
     if not para:
@@ -353,12 +365,12 @@ def generate_weekly_overview(sessions_by_day: dict[date, list[dict]]) -> str:
                 f"{_fmt_duration(meta['elapsed_seconds'])} · "
                 f"{meta['word_count']:,} words"
             )
-            brief = extract_session_brief(meta["dir"] / "summary.md")
+            brief = extract_session_brief(_summary_md(meta))
             if not brief:
                 brief = extract_transcript_preview(meta["dir"])
             if brief:
                 lines.append(f"  Summary: {brief}")
-            tasks = extract_action_items(meta["dir"] / "summary.md")
+            tasks = extract_action_items(_summary_md(meta))
             if tasks:
                 lines.append("  Tasks:")
                 lines.extend(f"  - {task}" for task in tasks)
@@ -455,7 +467,7 @@ def format_report(
             total_elapsed += meta["elapsed_seconds"]
             total_words += meta["word_count"]
 
-            items = extract_action_items(meta["dir"] / "summary.md")
+            items = extract_action_items(_summary_md(meta))
             if items:
                 all_action_items.append((_action_item_label(meta), items))
             if _is_notable(meta):
@@ -490,7 +502,7 @@ def format_report(
                     if slug
                     else "recording"
                 )
-                brief = extract_session_brief(meta["dir"] / "summary.md")
+                brief = extract_session_brief(_summary_md(meta))
                 if not brief:
                     brief = extract_transcript_preview(meta["dir"])
                 lines.append(
@@ -538,7 +550,7 @@ def format_report(
                 else:
                     lines.append(f"### [{time_str}] {dur_str} - {words_str} words")
 
-                para = extract_first_summary_para(meta["dir"] / "summary.md")
+                para = extract_first_summary_para(_summary_md(meta))
                 if not para:
                     para = extract_transcript_preview(meta["dir"])
                 if para:

@@ -100,7 +100,7 @@ def test_actual_pipeline_protects_originals_selects_task_child_and_resumes(
     assert checkpoint["review_version"]["version_id"] == child.version_id
     assert run(store, session, job, owner, None).summary_path == result.summary_path
     assert len(owner.llm.calls) == 1
-    assert not list(session.glob(".summary-metadata-*"))
+    assert not list(session.glob(".*.tmp"))
 
 
 def test_selection_conflict_preserves_good_unselected_bundle(tmp_path, monkeypatch):

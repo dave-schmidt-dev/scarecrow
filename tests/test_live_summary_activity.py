@@ -325,7 +325,7 @@ def test_activity_transitions_never_write_or_rebuild_history(tmp_path, monkeypat
     def forbidden(*args, **kwargs):
         raise AssertionError("activity must not write or rebuild content")
 
-    monkeypatch.setattr(module.tempfile, "mkstemp", forbidden)
+    monkeypatch.setattr(module, "atomic_write_bytes", forbidden)
     monkeypatch.setattr(scheduler, "_name_index", forbidden)
     for phase in ("preparing", "inference", "yielding", None):
         scheduler._set_activity(phase)

@@ -343,3 +343,102 @@ def test_native_startup_phase_allowlist_matches_python() -> None:
         phases.append(literal.group(1))
     assert len(phases) == len(set(phases)), "native startup phases must be unique"
     assert set(phases) == native_bridge_module.logging_setup._STARTUP_PHASES
+
+
+def _worker_main(monkeypatch, tmp_path, server_class, caplog):
+    """Run ``supervisor.main`` as a worker against a fake server class."""
+    from scarecrow.native_bridge import supervisor
+
+    monkeypatch.setattr(supervisor, "_configure_bridge_logging", lambda **_kw: None)
+    monkeypatch.setattr(supervisor, "_restrict_recording_permissions", lambda _p: None)
+    monkeypatch.setattr(supervisor, "_emit_startup_phase", lambda _phase: None)
+    monkeypatch.setattr(supervisor, "NativeBridgeServer", server_class)
+    monkeypatch.setattr(supervisor.log, "propagate", True)
+    caplog.set_level("DEBUG", logger="scarecrow.native_bridge")
+    return supervisor.main(["--worker", "--socket", str(tmp_path / "s.sock")])
+
+
+def _fake_server(*, serve_error=None, close_error=None, owner_exited=False):
+    class FakeServer:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.owner_exited = owner_exited
+
+        def serve_forever(self) -> None:
+            if serve_error is not None:
+                raise serve_error
+
+        def close(self) -> None:
+            if close_error is not None:
+                raise close_error
+
+    return FakeServer
+
+
+def _logged_exceptions(caplog) -> list[BaseException]:
+    return [r.exc_info[1] for r in caplog.records if r.exc_info and r.exc_info[1]]
+
+
+def test_worker_serve_failure_is_logged_with_traceback_and_exits_one(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    boom = RuntimeError("boom")
+    status = _worker_main(monkeypatch, tmp_path, _fake_server(serve_error=boom), caplog)
+    assert status == 1
+    assert _logged_exceptions(caplog) == [boom]
+    assert "bridge worker serve loop failed" in caplog.text
+
+
+def test_worker_owner_gone_close_failure_is_logged_and_exits_zero(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    timeout = TimeoutError("close timed out")
+    server = _fake_server(close_error=timeout, owner_exited=True)
+    status = _worker_main(monkeypatch, tmp_path, server, caplog)
+    assert status == 0
+    assert _logged_exceptions(caplog) == [timeout]
+    assert "bridge worker shutdown failed" in caplog.text
+
+
+def test_worker_close_failure_without_owner_exit_exits_one(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    status = _worker_main(
+        monkeypatch, tmp_path, _fake_server(close_error=OSError("x")), caplog
+    )
+    assert status == 1
+
+
+def test_worker_signal_stop_exits_zero_even_if_close_fails(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    server = _fake_server(serve_error=KeyboardInterrupt(), close_error=OSError("x"))
+    assert _worker_main(monkeypatch, tmp_path, server, caplog) == 0
+
+
+def test_worker_clean_serve_and_close_exits_zero_without_errors(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    assert _worker_main(monkeypatch, tmp_path, _fake_server(), caplog) == 0
+    assert not [r for r in caplog.records if r.levelno >= 40]
+
+
+def test_owner_watchdog_flags_exit_and_logs_failed_close(monkeypatch, caplog) -> None:
+    caplog.set_level("DEBUG", logger="scarecrow.native_bridge")
+    from scarecrow.native_bridge.logging_setup import log
+
+    monkeypatch.setattr(log, "propagate", True)
+    failure = TimeoutError("close timed out")
+
+    def failing_close() -> None:
+        raise failure
+
+    server = NativeBridgeServer.__new__(NativeBridgeServer)
+    server.owner_exited = False
+    server.owner_pids = (4242,)
+    server._stop = threading.Event()
+    server._process_is_alive = lambda _pid: False
+    server.close = failing_close
+    server._watch_owners()
+    assert server.owner_exited is True
+    assert "bridge owner-exit shutdown failed" in caplog.text
+    assert _logged_exceptions(caplog) == [failure]

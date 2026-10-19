@@ -5,11 +5,11 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import tempfile
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from ..atomic_io import atomic_write_bytes
 from .assets import Asset, LoadReceipt, inspect_asset
 from .gguf_metadata import GGUFMetadata
 
@@ -105,22 +105,13 @@ class SettingsStore:
         data = json.dumps({"schema": 1, **asdict(selection)}, sort_keys=True).encode()
         if len(data) > 65536:
             raise ValueError("Settings exceed capacity")
-        descriptor, name = tempfile.mkstemp(dir=self.root, prefix=".selection-")
-        try:
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            # Inspection, flock and staging precede the caller's short fence.
-            with publication(selection) if publication else nullcontext():
-                os.replace(name, self.path)
-            directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        finally:
-            Path(name).unlink(missing_ok=True)
+        # Inspection, flock and staging precede the caller's short fence.
+        atomic_write_bytes(
+            self.path,
+            data,
+            mode=0o600,
+            publish=(lambda: publication(selection)) if publication else None,
+        )
 
     def _validated(self, publication=None) -> Selection:
         current = self._read()
@@ -245,15 +236,7 @@ class SettingsStore:
                 {"schema": 1, "revision": revision + 1, "template": template},
                 sort_keys=True,
             ).encode()
-            descriptor, name = tempfile.mkstemp(dir=self.root, prefix=".template-")
-            try:
-                with os.fdopen(descriptor, "wb") as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(name, self.template_path)
-            finally:
-                Path(name).unlink(missing_ok=True)
+            atomic_write_bytes(self.template_path, data, mode=0o600)
             return revision + 1
 
     @property
@@ -302,15 +285,7 @@ class SettingsStore:
                 {"schema": 1, "revision": revision + 1, "connection": connection},
                 sort_keys=True,
             ).encode()
-            descriptor, name = tempfile.mkstemp(dir=self.root, prefix=".connection-")
-            try:
-                with os.fdopen(descriptor, "wb") as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(name, self.connection_path)
-            finally:
-                Path(name).unlink(missing_ok=True)
+            atomic_write_bytes(self.connection_path, data, mode=0o600)
             return revision + 1
 
 

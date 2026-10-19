@@ -184,14 +184,16 @@ async def test_post_exit_cleanup_releases_marker_even_if_pipeline_raises(
     async with native_pipeline(with_runtime=True, recordings_dir=tmp_path) as owner:
         session = owner.session
         assert _stop(owner).ok
-        open_file = Path.open
+        from scarecrow.legacy_summary import native_pipeline as checkpoints
+
+        write_text = checkpoints.atomic_write_text
 
         def fail_checkpoint(path, *args, **kwargs):
-            if ".native-pipeline.json" in path.name and args and args[0] == "w":
+            if ".native-pipeline.json" in Path(path).name:
                 raise OSError("boom: synthetic checkpoint failure")
-            return open_file(path, *args, **kwargs)
+            return write_text(path, *args, **kwargs)
 
-        with patch.object(Path, "open", new=fail_checkpoint):
+        with patch.object(checkpoints, "atomic_write_text", new=fail_checkpoint):
             completed, events = await _pipeline(owner)
         assert not completed.payload["success"] and "boom" in completed.payload["error"]
         assert session.active_marker_path.exists() and owner.post_processing_pending

@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
-import os
 import re
-import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from scarecrow.atomic_io import atomic_write_text
 from scarecrow.live_summary_context import (
     strip_leading_speaker_prefix as _strip_leading_speaker_prefix,
 )
@@ -311,13 +309,4 @@ def append_reject_record(
 
 
 def _rewrite_atomically(path: Path, lines: list[str]) -> None:
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".live-summary-rejects-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.writelines(lines)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(name, path)
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(name)
+    atomic_write_text(path, "".join(lines), mode=0o600)

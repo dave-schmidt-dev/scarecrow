@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..atomic_io import commit_temp
 from .constants import APM_SAMPLE_RATE, log
 
 # Same bounded-queue rationale as _QUEUE_MAXSIZE, for the opt-in post-AEC
@@ -150,7 +151,7 @@ class CorpusWriterMixin:
             # here (WAV header sizes patched in) -- only now is it safe to
             # expose under the final name the Phase C glob matches.
             if clean_close:
-                tmp_path.replace(final_path)
+                commit_temp(tmp_path, final_path)
                 self._corpus_archive_closed = True
         except Exception as exc:
             self._corpus_errors.append(f"corpus close: {exc}")

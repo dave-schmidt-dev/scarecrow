@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from scarecrow.atomic_io import atomic_write_text
 from scarecrow.pipeline import (
     NativePipelineControlRequestedError,
     NativePipelineIncompleteError,
@@ -103,12 +103,10 @@ def run_native_post_session_pipeline(
             "sys_audio_enabled": sys_audio_enabled,
             "skip_summary": skip_summary,
         }
-        temp = checkpoint_path.with_name(f".{checkpoint_path.name}.{os.getpid()}.tmp")
-        with temp.open("w", encoding="utf-8") as handle:
-            json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, checkpoint_path)
+        atomic_write_text(
+            checkpoint_path,
+            json.dumps(payload, sort_keys=True, separators=(",", ":")),
+        )
 
     def mark_completed(step: str) -> None:
         completed.add(step)

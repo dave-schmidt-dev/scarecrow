@@ -244,7 +244,7 @@ def test_write_denied_keeps_original_and_revision(tmp_path, monkeypatch):
         store.update({"sys_gain": "high"}, 1)
     assert path.read_bytes() == original
     assert json.loads(original)["revision"] == 1
-    assert not list(tmp_path.glob(".capture-preferences-*"))
+    assert not list(tmp_path.glob(".*.tmp"))
 
 
 @pytest.mark.parametrize(
@@ -272,7 +272,7 @@ def test_lock_errors_preserve_original_and_revision(
         store.update({"sys_gain": "high"}, saved.revision)
     assert path.read_bytes() == original
     assert store.snapshot() == saved
-    assert not list(tmp_path.glob(".capture-preferences-*"))
+    assert not list(tmp_path.glob(".*.tmp"))
 
 
 def test_load_denied_is_failure(tmp_path, monkeypatch):
@@ -306,8 +306,8 @@ def test_encoded_selection_capacity_and_exact_reader_writer_boundary(
     original = store.snapshot()
     with monkeypatch.context() as patch:
         patch.setattr(
-            "scarecrow.capture_preferences.tempfile.mkstemp",
-            lambda **_kwargs: pytest.fail("oversized intent created temporary"),
+            "scarecrow.capture_preferences.atomic_write_bytes",
+            lambda *_args, **_kwargs: pytest.fail("oversized intent was written"),
         )
         with pytest.raises(ValueError, match="capacity"):
             store.update({"include_bundle_ids": ids}, 0)

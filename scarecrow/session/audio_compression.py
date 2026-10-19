@@ -6,8 +6,9 @@ main and system audio, whole-file and per-segment.
 from __future__ import annotations
 
 import contextlib
-import os
 from pathlib import Path
+
+from scarecrow.atomic_io import commit_temp
 
 from .audio_layout import log, segment_wav_is_incomplete
 
@@ -74,12 +75,7 @@ class AudioCompressionMixin:
                 compressed_info.channels,
             ):
                 raise ValueError("lossless conversion extent/format mismatch")
-            from .archive_spans import sync_directory
-
-            with tmp_path.open("rb") as handle:
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, flac_path)
-            sync_directory(flac_path.parent)
+            commit_temp(tmp_path, flac_path)
             with contextlib.suppress(OSError):
                 wav_path.unlink()
             log.info("Compressed %s → %s", wav_path.name, flac_path.name)

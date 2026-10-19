@@ -11,6 +11,7 @@ from pathlib import Path
 
 from scarecrow import config
 from scarecrow.annotations import project_annotations
+from scarecrow.atomic_io import atomic_write_text
 from scarecrow.summarizer.footer import _parse_footer_stats, log
 
 from .pipeline import (
@@ -196,7 +197,7 @@ def render_html_and_pdf_from_disk(
         summary_text += (
             "\n\n*Provenance: unknown legacy; source: original transcript.*\n"
         )
-        summary_path.write_text(summary_text, encoding="utf-8")
+        atomic_write_text(summary_path, summary_text)
 
         events: list[dict] = []
         if transcript_path.exists():
