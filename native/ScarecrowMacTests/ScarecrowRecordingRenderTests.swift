@@ -153,6 +153,20 @@ final class ScarecrowRecordingRenderTests: XCTestCase {
         func updateNSView(_ field: NSTextField, context: Context) {}
     }
 
+    func testLibraryRowsMountTrashControlAndFilteredCount() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("scarecrow-library-ax-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let library = ScarecrowMacRecordingsViewModel(recordingsDirectory: directory,
+            initialRows: [ScarecrowRecordingDetailTests.row(), ScarecrowRecordingDetailTests.row("interrupted", state: .interrupted),
+                          ScarecrowRecordingDetailTests.row("interrupted-2", state: .interruptedRecording)])
+        let client = ScarecrowRecordingDocumentClient(bridge: RenderDocumentBridge(), recordingsDirectory: directory)
+        library.filter = .interrupted
+        try render(ScarecrowRecordingLibraryView(library: library, client: client, autoRefresh: false), width: 380,
+                   to: directory.appendingPathComponent("library-interrupted.png"),
+                   expectedText: ["Interrupted: 2", "Move to Trash"], absentText: ["3 recordings"])
+    }
+
     func testMountedAccessibilityObserverReadsActualText() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("scarecrow-ax-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
