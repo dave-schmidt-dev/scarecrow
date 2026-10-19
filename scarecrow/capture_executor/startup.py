@@ -21,6 +21,9 @@ class StartupMixin:
             if self._recording:
                 raise RuntimeError("capture is already active")
             CaptureControlsMixin._reconcile_startup_gains(self)
+            # Start follows the system default; only switch_input pins a mic.
+            # Storing the opened default made rotation and topology refresh
+            # treat it as the owner's choice.
             self._mic_device_id = None
             self._discarded = False
             self._post_processing_pending = False
@@ -126,13 +129,6 @@ class StartupMixin:
             self._stamp_aec_started("cold_start", at=self._started_at)
             self._elapsed = 0
             self._segment = 1
-            opened_device_id = getattr(self._audio_recorder, "_opened_device_id", None)
-            self._mic_device_id = (
-                opened_device_id
-                if isinstance(opened_device_id, int)
-                and not isinstance(opened_device_id, bool)
-                else None
-            )
             self._sync_resource_projection(state=ResourceState.LIVE)
             cfg = self._default_cfg()
             self._aggregate_sample_rate = int(
