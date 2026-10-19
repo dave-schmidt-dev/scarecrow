@@ -6,6 +6,7 @@ Legacy adapters and revisions share this publication and selection service.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -19,6 +20,12 @@ from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.recording_document_projection import project_events
 from scarecrow.recording_document_snapshot import RecordingJobSnapshot
 
+from .attempt_lease import (
+    acquire_lease,
+    attempt_state,
+    existing_attempt_code,
+    read_attempt,
+)
 from .backends import (
     _REASONING_ONLY_PLACEHOLDER,
     SummaryJob,
@@ -370,17 +377,29 @@ def generate_summary_version(
             if select
             else GenerationOutcome(version, "unselected", "ok")
         )
-    if journal.path.exists():
-        records = journal.read()
-        if records:
-            if records[0].get("binding_digest") != admission.sha256:
-                raise ValueError("admission_collision")
-            return GenerationOutcome(None, "unknown", "incomplete_admission")
-    # The bundle's input.json is the admission; the journal binds it by digest
-    # only, so requests.json no longer carries a second full copy (audit C11).
-    journal.append(
-        {"kind": "admitted", "binding_digest": admission.sha256}, require_empty=True
-    )
+    records = read_attempt(journal)
+    if records != []:
+        if records and records[0].get("binding_digest") != admission.sha256:
+            raise ValueError("admission_collision")
+        state = attempt_state(journal, records)
+        return GenerationOutcome(
+            None, "unknown", existing_attempt_code(state, version_id)
+        )
+    # The lease is held until the terminal record is durable, so a crashed
+    # worker's journal is recognisably stale (see attempt_lease).
+    lease = acquire_lease(journal)
+    if lease is None:
+        return GenerationOutcome(None, "unknown", "generation_in_progress")
+    try:
+        # The bundle's input.json is the admission; the journal binds it by
+        # digest only, so requests.json carries no second full copy (audit C11).
+        journal.append(
+            {"kind": "admitted", "binding_digest": admission.sha256},
+            require_empty=True,
+        )
+    except BaseException:
+        os.close(lease)
+        raise
     backend = None
     version = None
     try:
@@ -516,6 +535,7 @@ def generate_summary_version(
         # unknown until a subsequent read reconciles it; never claim selection.
         return GenerationOutcome(version, "unknown", code)
     finally:
+        os.close(lease)
         if backend is not None:
             try:
                 backend.close()

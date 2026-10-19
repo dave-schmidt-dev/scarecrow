@@ -257,8 +257,18 @@ def test_original_source_reader_ignores_canonical_projection(legacy):
 
 def test_partial_qualified_intent_and_version_address_never_fall_back(legacy):
     session, backend = legacy
+    messages = []
     assert summarizer.summarize_session(session, owner=object()) is None
-    assert summarizer.summarize_session(session, select=True) is None
+    assert summarizer.last_unavailable_reason() == "admission_required"
+    assert (
+        summarizer.summarize_session(
+            session, select=True, progress_callback=messages.append
+        )
+        is None
+    )
+    assert messages == [
+        "Generation unavailable: a qualified summary admission is required"
+    ]
     assert (
         summarizer.render_html_and_pdf_from_disk(session, version_id="missing") is False
     )
@@ -297,8 +307,14 @@ def test_explicit_legacy_does_not_modify_qualified_namespace(legacy):
     marker = session / "summary_versions" / "qualified-original"
     marker.write_bytes(b"immutable qualified original")
     assert summarizer.summarize_session(session) is None
+    assert summarizer.last_unavailable_reason() == "admission_required"
+    (session / "transcript.jsonl").rename(session / "transcript.moved")
+    assert summarizer.summarize_session(session, legacy=True) is None
+    assert summarizer.last_unavailable_reason() == "transcript_required"
+    (session / "transcript.moved").rename(session / "transcript.jsonl")
     generated = summarizer.summarize_session(session, legacy=True)
     assert generated and generated.is_file()
+    assert summarizer.last_unavailable_reason("none") == "none"
     assert marker.read_bytes() == b"immutable qualified original"
 
 

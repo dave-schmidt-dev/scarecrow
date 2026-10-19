@@ -60,6 +60,13 @@ from .gguf_discovery import (
 from .gguf_discovery import (
     _resolve_configured_gguf as _resolve_configured_gguf,
 )
+from .incomplete_reasons import (
+    clear_unavailable,
+    note_unavailable,
+)
+from .incomplete_reasons import (
+    last_unavailable_reason as last_unavailable_reason,
+)
 from .prompts import (
     _build_prompt as _build_prompt,
 )
@@ -107,6 +114,7 @@ __all__ = [
     "_summarize_events",
     "_write_error_summary",
     "apply_targeted_edits",
+    "last_unavailable_reason",
     "render_html_and_pdf_from_disk",
     "summarize_session",
     "summarize_session_segments",
@@ -200,9 +208,11 @@ def summarize_session(
 
     Explicit qualified calls consume a frozen admission. Deliberate legacy
     callers use configured inference and contained, provenance-unknown derivatives.
+    A None result records its reason for ``last_unavailable_reason``.
     """
     from .backends import current_summary_binding
 
+    clear_unavailable()
     if (
         store is None
         and admission is None
@@ -218,33 +228,24 @@ def summarize_session(
         )
 
         if has_qualified_summary(session_dir) and not legacy:
-            if progress_callback:
-                progress_callback(
-                    "Generation unavailable: qualified admission required"
-                )
-            return None
+            return note_unavailable("admission_required", progress_callback)
         legacy_address(session_dir, output_name)
         if not (session_dir / "transcript.jsonl").is_file():
-            if progress_callback:
-                progress_callback(
-                    "Generation unavailable: original transcript required"
-                )
-            return None
-        return run_legacy(
-            legacy_summary.summarize_session,
-            session_dir,
-            obsidian_dir=obsidian_dir,
-            model=model,
-            output_name=output_name,
-            backend=backend,
-            progress_callback=progress_callback,
+            return note_unavailable("transcript_required", progress_callback)
+        return _legacy_result(
+            run_legacy(
+                legacy_summary.summarize_session,
+                session_dir,
+                obsidian_dir=obsidian_dir,
+                model=model,
+                output_name=output_name,
+                backend=backend,
+                progress_callback=progress_callback,
+            )
         )
 
     if store is None or admission is None:
-        if progress_callback:
-            progress_callback("Generation unavailable: qualified admission required")
-        log.warning("Summary generation unavailable: admission_required")
-        return None
+        return note_unavailable("admission_required", progress_callback)
     value = admission.to_dict()
     if store.validate_address(value["recording_id"]) != session_dir.resolve():
         raise ValueError("recording_address_mismatch")
@@ -254,9 +255,7 @@ def summarize_session(
         if job.to_payload() != value["job"]:
             raise ValueError("bound_job_mismatch")
     if owner is None:
-        if progress_callback:
-            progress_callback("Generation unavailable: existing owner required")
-        return None
+        return note_unavailable("owner_required", progress_callback)
     outcome = generate_summary_version(
         store,
         admission,
@@ -267,8 +266,15 @@ def summarize_session(
         progress=progress_callback or (lambda _: None),
     )
     if outcome.version is None or outcome.code != "ok":
-        return None
+        code = "selection_rejected" if outcome.code == "ok" else outcome.code
+        return note_unavailable(code, progress_callback)
     return session_dir / "summary_versions" / outcome.version.version_id / "summary.md"
+
+
+def _legacy_result(path: Path | None) -> Path | None:
+    if path is None:
+        note_unavailable("legacy_generation_failed")
+    return path
 
 
 def summarize_session_segments(
@@ -277,6 +283,7 @@ def summarize_session_segments(
     """Use every admitted segment; a stale caller count cannot truncate input."""
     from .backends import current_summary_binding
 
+    clear_unavailable()
     if n_segments <= 1:
         options = {
             "obsidian_dir": None,
@@ -303,22 +310,22 @@ def summarize_session_segments(
             return summarize_session(session_dir, **kwargs)
         legacy_address(session_dir, kwargs.get("output_name", "summary.md"))
         if not (session_dir / "transcript.jsonl").is_file():
-            if kwargs.get("progress_callback"):
-                kwargs["progress_callback"](
-                    "Generation unavailable: original transcript required"
-                )
-            return None
+            return note_unavailable(
+                "transcript_required", kwargs.get("progress_callback")
+            )
         options = {
             k: v
             for k, v in kwargs.items()
             if k
             in ("obsidian_dir", "model", "output_name", "backend", "progress_callback")
         }
-        return run_legacy(
-            lambda root, **opts: legacy_summary.summarize_session_segments(
-                root, n_segments, **opts
-            ),
-            session_dir,
-            **options,
+        return _legacy_result(
+            run_legacy(
+                lambda root, **opts: legacy_summary.summarize_session_segments(
+                    root, n_segments, **opts
+                ),
+                session_dir,
+                **options,
+            )
         )
     return summarize_session(session_dir, **kwargs)

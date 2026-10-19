@@ -232,6 +232,8 @@ class ServiceBackend:
             raise ServiceError("context_exceeded", "prompt filled the context")
         if produced > self._generation.output_budget:
             raise ServiceError("output_budget_exceeded", "service ignored the budget")
+        if data.get("done_reason") == "length":
+            raise ServiceError("truncated_output", "reply stopped at a length limit")
         return text, prompt, prompt + produced
 
     def _parse_lmstudio(self, data: dict) -> tuple[str, int, int]:
@@ -255,7 +257,12 @@ class ServiceBackend:
         stats = data.get("stats")
         stats = stats if isinstance(stats, dict) else {}
         prompt = _bounded_int(stats.get("input_tokens"))
-        return text, prompt, prompt + _bounded_int(stats.get("total_output_tokens"))
+        produced = _bounded_int(stats.get("total_output_tokens"))
+        # LM Studio reports no stop reason; a reply that used the whole
+        # ``max_output_tokens`` budget is treated as cut off.
+        if produced >= self._generation.output_budget:
+            raise ServiceError("truncated_output", "reply used the whole budget")
+        return text, prompt, prompt + produced
 
     def generate(self, system_prompt: str, user_content: str) -> tuple[str, int]:
         """Generate with one deterministic retry; return ``(text, total_tokens)``."""

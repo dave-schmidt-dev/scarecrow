@@ -107,7 +107,7 @@ def test_crash_at_publication_reconciles_without_extra_call(
     if when == "after":
         assert retry.selection == "selected"
     else:
-        assert retry.code == "incomplete_admission"
+        assert retry.code == "failed_admission"
         assert list_summary_versions(session) == ()
     assert not list(session.glob(".generation-*"))
 
@@ -151,7 +151,7 @@ def test_incomplete_tail_and_generation_failure_keep_originals(tmp_path, caplog)
     assert (session / "summary.md").read_bytes() == original
     assert list_summary_versions(session) == ()
     second = generate_summary_version(store, admission, owner=owner)
-    assert second.code == "incomplete_admission"
+    assert second.code == "failed_admission"
     assert len(owner.llm.calls) == 1
     journal = RequestJournal(session / "summary_requests/v1.jsonl")
     with journal.path.open("ab") as handle:

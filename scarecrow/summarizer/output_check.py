@@ -39,8 +39,9 @@ def missing_sections(
 def last_call_truncated(records: list[dict]) -> bool:
     """Whether the newest completed call since the last owner request hit its cap.
 
-    Only GGUF calls journal ``call_completed``; owners without exact call
-    records report no finish reason and are never treated as truncated.
+    Only GGUF calls journal ``call_completed``. Service backends raise
+    ``ServiceError("truncated_output")`` themselves (Ollama ``done_reason``,
+    LM Studio's output budget); other owners are never treated as truncated.
     """
     tail = records
     for index in range(len(records) - 1, -1, -1):

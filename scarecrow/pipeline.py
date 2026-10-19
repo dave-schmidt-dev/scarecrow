@@ -54,17 +54,31 @@ class NativePipelineIncompleteError(RuntimeError):
     """Native processing stopped with durable work still requiring attention."""
 
 
-class SummaryTimeoutError(NativePipelineIncompleteError):
+class SummaryIncompleteError(NativePipelineIncompleteError):
+    """Summary generation ended without a selected version, for a typed reason.
+
+    ``reason`` is a code from ``summarizer.incomplete_reasons.REASONS`` and
+    ``step_detail`` its fixed, content-free phrase, which the failed Process
+    step shows as its detail.
+    """
+
+    def __init__(self, reason: str) -> None:
+        from scarecrow.summarizer.incomplete_reasons import reason_code, reason_phrase
+
+        self.reason = reason_code(reason)
+        self.step_detail = reason_phrase(self.reason)
+        super().__init__(f"summary generation incomplete: {self.reason}")
+
+
+class SummaryTimeoutError(SummaryIncompleteError):
     """The bounded summary model call timed out; its child was stopped."""
 
 
-def incomplete_generation_error(code: str) -> NativePipelineIncompleteError:
-    """Name a summary model timeout in the failed step; other codes stay generic."""
+def incomplete_generation_error(code: str) -> SummaryIncompleteError:
+    """Return the typed error for a non-ok generation outcome *code*."""
     if code == "generation_timeout":
-        return SummaryTimeoutError("summary model call timed out")
-    return NativePipelineIncompleteError(
-        "summary generation or guarded selection incomplete"
-    )
+        return SummaryTimeoutError(code)
+    return SummaryIncompleteError("selection_rejected" if code == "ok" else code)
 
 
 class NativePipelineControlRequestedError(RuntimeError):
