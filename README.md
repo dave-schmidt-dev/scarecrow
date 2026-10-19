@@ -1049,6 +1049,15 @@ than this checkout. The installer rewrites that owner-only shim to exec the
 checkout's `scripts/native_bridge_launch.sh`, so after moving the checkout a
 reinstall is enough; no rebuild or re-signing.
 
+Debug builds sign with the team requirement in
+`native/ScarecrowMac-designated.req` (team `4CJ49V6QHW`, any Apple Development
+certificate), and macOS stores privacy grants against that requirement, so
+Documents and microphone access survive rebuilds and certificate renewal. The
+installer refuses a candidate that is not identity-signed (an ad-hoc cdhash
+requirement would lose every grant on the next build). The native gate's Mac
+test host shares the app's bundle ID and reads fixtures from the checkout, so it
+is team-signed too; the other test schemes stay unsigned.
+
 Versions are checked together by `scripts/check_versions.py`: `pyproject.toml`
 and `scarecrow.__version__` agree, both Mac configurations share one
 `MARKETING_VERSION`, the package version is released in CHANGELOG or prepared in

@@ -11,6 +11,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -82,3 +84,53 @@ def test_signed_plist_names_the_runtime_version_setting() -> None:
     assert "<key>ScarecrowRuntimeVersion</key>" in plist
     assert "$(SCARECROW_RUNTIME_VERSION)" in plist
     assert "<key>ScarecrowBridgeLauncher</key>" in plist
+
+
+def test_mac_debug_signing_uses_the_team_requirement() -> None:
+    """Grants are keyed to this requirement, so it must outlive a rebuild or a
+    certificate renewal: identity- and team-based, never a cdhash."""
+    requirement = (ROOT / "native/ScarecrowMac-designated.req").read_text(
+        encoding="utf-8"
+    )
+    assert requirement.startswith(
+        'designated => identifier "com.zerodelta.scarecrow.mac"'
+    )
+    assert "anchor apple generic" in requirement
+    assert 'certificate leaf[subject.OU] = "4CJ49V6QHW"' in requirement
+    assert "cdhash" not in requirement
+    project = (ROOT / "native/ScarecrowMVP.xcodeproj/project.pbxproj").read_text(
+        encoding="utf-8"
+    )
+    mac_debug = next(line for line in project.splitlines() if "/* Mac Debug */" in line)
+    assert "CODE_SIGNING_ALLOWED = YES;" in mac_debug
+    assert "DEVELOPMENT_TEAM = 4CJ49V6QHW;" in mac_debug
+    assert '--requirements=\\"$(SRCROOT)/ScarecrowMac-designated.req\\"' in mac_debug
+
+
+@pytest.mark.parametrize(
+    ("scheme", "unsigned"),
+    [
+        ("ScarecrowMacTests", False),
+        ("ScarecrowSharedTests", True),
+        ("ScarecrowiOSTests", True),
+    ],
+)
+def test_gate_signs_only_the_mac_test_host(
+    monkeypatch, tmp_path: Path, scheme: str, unsigned: bool
+) -> None:
+    """The Mac test host shares the app's bundle ID and reads ~/Documents, so an
+    ad-hoc host would re-ask for Documents access on every gate run."""
+    import native_mvp_gate
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        native_mvp_gate, "run", lambda command, **_: commands.append(command)
+    )
+    native_mvp_gate.run_tests(
+        scheme, "platform=macOS", derived_data=str(tmp_path), xcode_timeout=1
+    )
+
+    (command,) = commands
+    assert ("CODE_SIGNING_ALLOWED=NO" in command) is unsigned
+    assert ("CODE_SIGNING_REQUIRED=NO" in command) is unsigned
+    assert not any(argument.startswith("CODE_SIGN_IDENTITY=") for argument in command)

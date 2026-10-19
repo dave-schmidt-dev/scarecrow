@@ -18,6 +18,11 @@ ROOT = Path(__file__).resolve().parents[1]
 LIBRARY = ROOT / "scripts/lib/app_identity.sh"
 INSTALLER = ROOT / "scripts/install_mac_app.sh"
 BUNDLE_ID = "com.zerodelta.scarecrow.mac"
+# The project's team requirement (native/ScarecrowMac-designated.req).
+IDENTITY_REQUIREMENT = (
+    'designated => identifier "com.zerodelta.scarecrow.mac" and anchor apple generic'
+    ' and certificate leaf[subject.OU] = "4CJ49V6QHW"'
+)
 BUILD_STAMP_KEY = "ScarecrowBuildStamp"
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -120,7 +125,10 @@ esac
 def _write_tool_shims(bin_dir: Path) -> None:
     bin_dir.mkdir()
     (bin_dir / "codesign").write_text(
-        "#!/usr/bin/env bash\n[[ ${FAKE_CODESIGN_FAIL:-0} != 1 ]]\n", encoding="utf-8"
+        "#!/usr/bin/env bash\n[[ ${FAKE_CODESIGN_FAIL:-0} != 1 ]] || exit 1\n"
+        "[[ $1 == --display ]] || exit 0\n"
+        "printf '%s\\n' \"${FAKE_CODESIGN_REQUIREMENT:-$FAKE_IDENTITY_REQUIREMENT}\"\n",
+        encoding="utf-8",
     )
     (bin_dir / "ditto").write_text(
         '#!/usr/bin/env bash\nset -e\ncp -R "$1" "$2"\n', encoding="utf-8"
@@ -156,6 +164,7 @@ def _installer_env(
         "FAKE_LS_STATE": str(ls_state),
         "FAKE_LS_CALL_LOG": str(tmp_path / "ls-call-log"),
         "SCARECROW_INSTALL_PYTHON": sys.executable,
+        "FAKE_IDENTITY_REQUIREMENT": IDENTITY_REQUIREMENT,
         "SCARECROW_INSTALL_RECORDINGS_ROOTS": str(tmp_path / "recordings"),
         "SCARECROW_BRIDGE_SHIM_PATH": str(
             tmp_path / "Application Support/Scarecrow/Launcher/native-bridge-launch"

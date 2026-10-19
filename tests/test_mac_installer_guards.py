@@ -302,3 +302,24 @@ def test_active_recordings_exit_codes(tmp_path: Path) -> None:
         assert scan().returncode == 1  # unreadable root: cannot prove idle
     finally:
         root.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        'designated => cdhash H"0123456789abcdef0123456789abcdef01234567"',
+        "",
+    ],
+)
+def test_candidate_without_an_identity_requirement_is_refused(
+    tmp_path: Path, requirement: str
+) -> None:
+    """An ad-hoc build would lose its Documents and microphone grants on rebuild."""
+    candidate, target, env = _setup(tmp_path)
+    env["FAKE_CODESIGN_REQUIREMENT"] = requirement or " "
+
+    result = _install(candidate, env)
+
+    assert result.returncode == 1
+    assert "candidate is not identity-signed" in result.stderr
+    assert _installed_marker(target) == "old-target"
