@@ -190,45 +190,56 @@ def review_tasks_with_decision(
     card sends its typed text as the value). A correction that only says no
     tasks are wanted (:func:`~scarecrow.review_rows.is_no_tasks_correction`)
     clears the tasks. Any other correction needs a model, and none is called
-    here, so it keeps the candidates and reports through *warn* (default: the
-    module logger); the native pipeline routes *warn* to its progress line.
+    here, so it reports through *warn* (default: the module logger; the native
+    pipeline also routes it to the recorder status) and asks again under
+    ``task-review-<n>`` with ``notice: "correction_failed"``, the candidates
+    unchanged. A plain accept keeps them.
     """
     from scarecrow.review_rows import is_no_tasks_correction
+    from scarecrow.summary_review import CORRECTION_FAILED
 
     candidates = collect_task_candidates(session_dir, summary_path)
-    result = request_decision(
-        "task",
-        "Review action items",
-        request_id="task-review",
-        options=("accept", "replace"),
-        context={"tasks": [item["text"] for item in candidates]},
-    )
-    if result is None:
-        raise NativePipelineIncompleteError("task decision timed out")
-    if not result.accepted:
-        raise NativePipelineIncompleteError("task review was not accepted")
-    value = result.value
-    raw_tasks = (
-        value.get("tasks")
-        if isinstance(value, dict)
-        else value
-        if isinstance(value, list)
-        else None
-    )
-    if isinstance(raw_tasks, list):
-        tasks = [str(item).strip() for item in raw_tasks if str(item).strip()]
-    else:
-        tasks = [str(item["text"]) for item in candidates]
+    tasks = [str(item["text"]) for item in candidates]
+    round_no = 0
+    while True:
+        context: dict[str, Any] = {"tasks": list(tasks)}
+        if round_no:
+            context["notice"] = CORRECTION_FAILED
+        result = request_decision(
+            "task",
+            "Review action items",
+            request_id=f"task-review-{round_no}" if round_no else "task-review",
+            options=("accept", "replace"),
+            context=context,
+        )
+        if result is None:
+            raise NativePipelineIncompleteError("task decision timed out")
+        if not result.accepted:
+            raise NativePipelineIncompleteError("task review was not accepted")
+        value = result.value
+        raw_tasks = (
+            value.get("tasks")
+            if isinstance(value, dict)
+            else value
+            if isinstance(value, list)
+            else None
+        )
+        if isinstance(raw_tasks, list):
+            tasks = [str(item).strip() for item in raw_tasks if str(item).strip()]
+            break
         action = value.strip() if isinstance(value, str) else ""
         replace = action.casefold() == "replace"
         correction = (result.note or "") if replace else action
         if is_no_tasks_correction(correction):
             tasks = []
-        elif replace or action.casefold() not in {"", "accept"}:
-            (warn or log.warning)(
-                f"Task corrections were not applied; kept the original "
-                f"{len(tasks)} task(s)."
-            )
+            break
+        if not replace and action.casefold() in {"", "accept"}:
+            break
+        (warn or log.warning)(
+            f"Task corrections were not applied; kept the original "
+            f"{len(tasks)} task(s)."
+        )
+        round_no += 1
     write_reviewed_tasks(session_dir, summary_path, tasks)
     return True
 

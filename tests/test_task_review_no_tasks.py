@@ -78,9 +78,20 @@ def _summary(tmp_path: Path) -> Path:
     return summary
 
 
-def _answer(value: object, note: str | None = None):
-    def answer(_kind, _prompt, **_kwargs):
-        return DecisionResult("task-review", DecisionKind.TASK, value, note=note)
+def _answer(*values: object, note: str | None = None, asked: list | None = None):
+    """Answer each task decision with the next value; ``note`` rides the first."""
+    queue = list(values)
+
+    def answer(_kind, _prompt, **kwargs):
+        if asked is not None:
+            asked.append(kwargs)
+        first = len(queue) == len(values)
+        return DecisionResult(
+            kwargs["request_id"],
+            DecisionKind.TASK,
+            queue.pop(0),
+            note=note if first else None,
+        )
 
     return answer
 
@@ -99,7 +110,10 @@ def test_decision_no_tasks_correction_clears_tasks_without_a_model(
     warnings: list[str] = []
 
     assert review_tasks_with_decision(
-        tmp_path, summary, request_decision=_answer(value, note), warn=warnings.append
+        tmp_path,
+        summary,
+        request_decision=_answer(value, note=note),
+        warn=warnings.append,
     )
     assert load_reviewed_tasks(tmp_path) == []
     assert "Send synthetic recap" not in summary.read_text(encoding="utf-8")
@@ -121,25 +135,38 @@ def test_decision_plain_accept_keeps_tasks_silently(
     assert warnings == []
 
 
-def test_typed_correction_that_cannot_apply_keeps_tasks_and_warns(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize(
+    ("reask_answer", "expected"),
+    [("accept", ["Send synthetic recap"]), ("No tasks needed", [])],
+    ids=["then-accept", "then-no-tasks"],
+)
+def test_typed_correction_that_cannot_apply_reasks_with_a_visible_notice(
+    tmp_path: Path, monkeypatch, reask_answer: str, expected: list[str]
 ) -> None:
     """The generic card's typed text used to be dropped with no warning at all."""
     _forbid_models(monkeypatch)
     summary = _summary(tmp_path)
     warnings: list[str] = []
+    asked: list[dict] = []
 
     review_tasks_with_decision(
         tmp_path,
         summary,
-        request_decision=_answer("give the recap to Alderwood"),
+        request_decision=_answer(
+            "give the recap to Alderwood", reask_answer, asked=asked
+        ),
         warn=warnings.append,
     )
-    assert load_reviewed_tasks(tmp_path) == ["Send synthetic recap"]
+    assert [a["request_id"] for a in asked] == ["task-review", "task-review-1"]
+    assert asked[1]["context"] == {
+        "tasks": ["Send synthetic recap"],
+        "notice": "correction_failed",
+    }
+    assert load_reviewed_tasks(tmp_path) == expected
     assert warnings == [
         "Task corrections were not applied; kept the original 1 task(s)."
     ]
-    assert "Alderwood" not in warnings[0]
+    assert "Alderwood" not in json.dumps(asked) + warnings[0]
 
 
 def _legacy_session(tmp_path: Path) -> SimpleNamespace:
@@ -202,8 +229,13 @@ def test_legacy_pipeline_applies_no_tasks_and_shows_failure_on_progress(
     session = _legacy_session(tmp_path)
     progress: list[str] = []
 
-    def decide(kind, *_args, **_kwargs):
-        value = task_value if kind == "task" else "accept"
+    task_ids: list[str] = []
+
+    def decide(kind, *_args, **kwargs):
+        if kind == "task":
+            task_ids.append(kwargs["request_id"])
+        first_task = kind == "task" and len(task_ids) == 1
+        value = task_value if first_task else "accept"
         return SimpleNamespace(accepted=True, value=value, note=None)
 
     run_native_post_session_pipeline(
@@ -217,6 +249,7 @@ def test_legacy_pipeline_applies_no_tasks_and_shows_failure_on_progress(
     assert load_reviewed_tasks(session.session_dir) == expected
     notice = "Task corrections were not applied; kept the original 1 task(s)."
     assert (notice in progress) is warned
+    assert task_ids == (["task-review", "task-review-1"] if warned else ["task-review"])
 
 
 def test_unified_no_tasks_correction_clears_rows_without_regenerating(tmp_path):
