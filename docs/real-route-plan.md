@@ -66,31 +66,28 @@ silently becomes All.
 
 Residuals:
 
-- **M0b (recommended, about 0.5 day): server-side refusal of new filters while
-  unavailable.** In `CaptureControlsMixin.update_capture_preferences`, raise
-  `ValueError("app filtering unavailable")` when `app_routing_available()` is false and
-  the change sets `routing_mode` to `include`/`exclude` or writes a non-empty bundle
-  list. Rules:
-  - Accept gain-only changes and `routing_mode: all`, even while the stored mode is a
-    filter, so the reset path and gain edits keep working.
-  - Never rewrite an existing saved file.
-  - This closes the hole for older Mac builds without the flag, and for any other
-    bridge client.
-
-  Tension: the method's docstring promises "persist intent even when application
-  lacks routing capability receipts". That promise is for the gate-open case, where
-  intent may be ahead of readback. M0b refuses only when filtering can never apply on
-  this host. Update the docstring to match.
-
-  Tests:
-  - extend `tests/test_capture_routing_availability.py` so that, with the gate closed,
-    include/exclude writes are refused and the store revision is unchanged;
-  - gain-only writes on a stored `include` succeed;
-  - `routing_mode: all` succeeds;
-  - with the gate open and an injected provider, include is accepted;
-  - a Swift test in `ScarecrowCaptureRoutingDeadEndTests.swift` shows that a refused
-    update surfaces through the existing command-error path. It must not need a new
-    wire field.
+- **M0b: done (2026-10-19).** `CaptureControlsMixin.update_capture_preferences`
+  raises `ValueError("app filtering is unavailable; choose All")` when the change sets
+  `routing_mode` to `include`/`exclude` or writes a non-empty bundle list and the owner
+  has no app inventory provider. Production has no provider while the gate is closed
+  (the only installer, `_prepare_inventory`, needs the never-set same-tap
+  qualification), so this is the closed gate's refusal. Keying on the provider rather
+  than `app_routing_available()` keeps the guarded intent tests, which inject a
+  provider with the gate closed, reachable. **M3 must keep "provider only when the gate
+  is open"** or this refusal weakens.
+  - Gain-only changes, clearing a list, and `routing_mode: all` are accepted even while
+    the stored mode is a filter, so the reset path and gain edits keep working.
+  - An existing saved file is never rewritten.
+  - This closes the hole for older Mac builds without the availability flag and for any
+    other bridge client.
+  - Tests: `tests/test_capture_routing_availability.py` (refusal for each filter shape
+    with the store untouched; gain and list-clear edits on a saved include; open gate
+    with a provider accepts) and the updated
+    `tests/test_tap_routing_owner.py::test_production_default_does_not_load_framework_or_promote_fixture`.
+    Existing intent tests that save filters now inject `filterable_inventory()`
+    (`tests/_native_runtime_support.py`).
+  - No Swift change: the current Mac UI never sends a filter while the flag is false,
+    and older clients show the refusal through the generic command-error path.
 - **Owner action:** the owner's existing include file still needs one click on
   "Use all apps" (by design; we do not touch `.state/capture-preferences.json`).
 - **iOS:** has no routing controls (`native/ScarecrowiOS` has no routing fields).
@@ -324,7 +321,7 @@ it.
 
 | Milestone | Agent effort | Notes |
 |---|---|---|
-| M0b server refusal | 0.5 day | Independent; can ship now |
+| M0b server refusal | done | Shipped 2026-10-19 |
 | M1 host spike | 1 day + one short attended permission/audio OK | Go/no-go for the rest |
 | M2 qualification producer | 2 days | Biggest wiring risk: clearing across rebuild, rotation and recovery |
 | M3 startup inventory | 1–1.5 days | |
@@ -333,7 +330,7 @@ it.
 | M6 owner run | ~90 min attended + 1–2 days fix buffer | |
 | M7 gate flip | 0.5 day | Owner-authored |
 
-Total: about 8–11 agent-days plus two attended sessions (M1 permission/audio OK, M6
+Total remaining: about 7.5–10.5 agent-days plus two attended sessions (M1 permission/audio OK, M6
 run). The range depends mainly on M1:
 
 - If bundle routing on a live tap does not filter, or helpers do not match, M2–M5

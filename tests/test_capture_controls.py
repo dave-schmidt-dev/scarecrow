@@ -15,7 +15,7 @@ from scarecrow.config import Config
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.native_runtime.primitives import NullCaptureOwner
 from scarecrow.runtime_protocol import RuntimeState
-from tests._native_runtime_support import command
+from tests._native_runtime_support import command, filterable_owner
 from tests.test_routing_activation import production_owner as production_owner
 from tests.test_system_routing_boundary import staged_capture as staged_capture
 
@@ -42,9 +42,7 @@ def test_snapshots_are_lazy_for_headless_null_and_adapter(tmp_path):
 
 
 def test_desired_routing_persists_without_applied_receipt_and_reconnect(tmp_path):
-    owner = HeadlessCaptureExecutor(
-        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json")
-    )
+    owner = filterable_owner(tmp_path)
     runtime = RuntimeCoordinator(capture=owner)
     updated = runtime.dispatch(
         command(
@@ -287,9 +285,7 @@ def test_socket_reconnect_reads_same_authoritative_owner(tmp_path):
     from scarecrow.native_bridge import NativeBridgeServer, encode_frame
     from tests._native_bridge_support import recv_frame, recv_until
 
-    owner = NullCaptureOwner(
-        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json")
-    )
+    owner = filterable_owner(tmp_path, NullCaptureOwner)
     runtime = RuntimeCoordinator(capture=owner)
     assert runtime.dispatch(
         command(
@@ -505,9 +501,7 @@ def test_direct_preference_edit_queues_owner_work_without_synchronous_reconcile(
     tmp_path,
     monkeypatch,
 ):
-    owner = HeadlessCaptureExecutor(
-        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json")
-    )
+    owner = filterable_owner(tmp_path)
     runtime = RuntimeCoordinator(capture=owner)
     calls = []
     monkeypatch.setattr(
@@ -526,9 +520,7 @@ def test_direct_preference_edit_queues_owner_work_without_synchronous_reconcile(
 
 
 def test_owner_worker_publishes_only_fully_bound_lazy_boundary(tmp_path, monkeypatch):
-    owner = HeadlessCaptureExecutor(
-        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json")
-    )
+    owner = filterable_owner(tmp_path)
     runtime = RuntimeCoordinator(capture=owner)
     caller, installed = threading.get_ident(), []
     original = owner._tap_routing._install_boundary
@@ -691,9 +683,7 @@ def test_synthetic_include_recovery_then_verified_all_restore_with_closed_host_g
 def test_routing_details_negotiation_retains_legacy_and_never_promotes_intent(
     tmp_path, version
 ):
-    owner = HeadlessCaptureExecutor(
-        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json")
-    )
+    owner = filterable_owner(tmp_path)
     runtime = RuntimeCoordinator(capture=owner)
     option = {} if version is None else {"routing_details_version": version}
     try:

@@ -752,7 +752,9 @@ fixtures and decoded values cannot activate production routing.
 `ROUTING_HOST_GATE_OPEN` remains false. Fresh **All** capture retains the existing
 unfiltered/AEC path without requiring app inventory or filter qualification. A
 failed include/exclude operation fences system delivery instead of silently
-switching to All. Returning from an attempted filter to All requires admitted
+switching to All. While the gate is closed the recorder refuses to save a new
+Only/Except filter; gain edits and All remain accepted, and an existing saved
+filter is reported, never rewritten. Returning from an attempted filter to All requires admitted
 same-tap restoration/readback; failed restoration retains that fence. This is the
 rollback path, not permission to flip the global gate. Filtering changes the AEC
 reference: unselected/own playback can receive less echo cancellation, and direct

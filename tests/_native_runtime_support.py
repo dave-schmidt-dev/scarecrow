@@ -231,6 +231,24 @@ class _HeadlessTranscriber:
         pass
 
 
+def filterable_inventory():
+    """Inventory with an injected provider: Only/Except intent may be saved."""
+    from scarecrow.audio_app_inventory import AudioAppInventory
+
+    return AudioAppInventory(lambda: [])
+
+
+def filterable_owner(tmp_path, owner_type=None):
+    """Capture owner whose injected inventory admits saving app filters."""
+    from scarecrow.capture_executor import HeadlessCaptureExecutor
+    from scarecrow.capture_preferences import CapturePreferencesStore
+
+    return (owner_type or HeadlessCaptureExecutor)(
+        preferences_store=CapturePreferencesStore(tmp_path / "prefs.json"),
+        app_inventory=filterable_inventory(),
+    )
+
+
 def command(name: str, request_id: str = "r1", **payload: object) -> RuntimeCommand:
     return RuntimeCommand(CommandName(name), request_id, payload)
 

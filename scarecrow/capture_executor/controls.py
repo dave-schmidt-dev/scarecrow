@@ -15,6 +15,16 @@ from scarecrow.capture_preferences import (
 )
 
 
+def _adds_app_filter(changes: Mapping[str, object]) -> bool:
+    """Whether a change selects Only/Except or names apps to filter."""
+    if changes.get("routing_mode") in ("include", "exclude"):
+        return True
+    return any(
+        isinstance(changes.get(field), (list, tuple)) and len(changes[field]) > 0
+        for field in ("include_bundle_ids", "exclude_bundle_ids")
+    )
+
+
 class CaptureControlsMixin:
     """Expose desired/applied/unsupported state on the existing capture owner."""
 
@@ -82,9 +92,19 @@ class CaptureControlsMixin:
     def update_capture_preferences(
         self, changes: Mapping[str, object], expected_revision: int
     ) -> dict[str, object]:
-        """Persist intent even when application lacks routing capability receipts."""
+        """Persist intent ahead of routing receipts, but never an inapplicable filter.
+
+        Without an app inventory provider, a new Only/Except mode or a non-empty
+        app list is refused: it could only fence system audio. Production has no
+        provider while ``ROUTING_HOST_GATE_OPEN`` is false, so this is the closed
+        gate's refusal; injected providers keep guarded intent tests reachable.
+        Gain edits and a return to All remain accepted; saved state is never
+        rewritten.
+        """
         if not isinstance(changes, Mapping):
             raise ValueError("changes must be an object")
+        if _adds_app_filter(changes) and not self._app_inventory.has_provider:
+            raise ValueError("app filtering is unavailable; choose All")
         with self._controls_lock:
             identities = self._app_inventory.self_bundle_ids
             for field in ("include_bundle_ids", "exclude_bundle_ids"):

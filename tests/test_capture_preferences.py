@@ -21,7 +21,7 @@ from scarecrow.capture_preferences import CapturePreferencesStore
 from scarecrow.config import Config
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.runtime_protocol import RuntimeErrorCode
-from tests._native_runtime_support import command
+from tests._native_runtime_support import command, filterable_inventory
 
 
 @pytest.fixture
@@ -91,7 +91,9 @@ def test_external_lock_returns_busy_before_release_and_retry_succeeds(
     store = CapturePreferencesStore(path)
     saved = store.update({"sys_gain": "low"}, 0)
     original = path.read_bytes()
-    owner = HeadlessCaptureExecutor(preferences_store=store)
+    owner = HeadlessCaptureExecutor(
+        preferences_store=store, app_inventory=filterable_inventory()
+    )
     runtime = RuntimeCoordinator(capture=owner)
     worker = None
     try:
