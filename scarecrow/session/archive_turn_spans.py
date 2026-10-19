@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import threading
 import time
 from collections import deque
@@ -13,6 +15,8 @@ from scarecrow.source_sample_clock import ClockEnvelope, canonical_digest, ident
 from scarecrow.source_span_buffer import FrozenSpanMap
 
 from .archive_spans import ArchiveSpanError, ArchiveUnavailableError
+
+log = logging.getLogger(__name__)
 
 JOURNAL_NAME = "archive_turn_spans.jsonl"
 MARKER_NAME = JOURNAL_NAME + ".incomplete"
@@ -255,12 +259,22 @@ class ArchiveTurnJournal:
         if self.error or self.unavailable_reason:
             raise ArchiveUnavailableError(self.error or self.unavailable_reason)
         with self.session._mutation_lock:
-            marker = self.session.session_dir / MARKER_NAME
+            directory = self.session.session_dir
+            if not directory.is_dir():
+                # The recording was discarded or trashed under the journal; the
+                # worker has joined, so there is nothing left to commit. Never
+                # fail the caller (often the next Start) over a folder that is gone.
+                log.warning(
+                    "Archive turn journal closed after %s was removed", directory
+                )
+                return
+            marker = directory / MARKER_NAME
             try:
                 marker.unlink(missing_ok=True)
-                fsync_directory(self.session.session_dir)
+                fsync_directory(directory)
             except OSError as exc:
                 # Restore the unavailable fence if directory commit failed.
-                marker.write_text("journal directory commit failed\n")
+                with contextlib.suppress(OSError):
+                    marker.write_text("journal directory commit failed\n")
                 self.error = "journal directory commit failed"
                 raise ArchiveUnavailableError(self.error) from exc

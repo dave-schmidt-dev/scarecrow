@@ -108,6 +108,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Start after discarding a recording no longer fails with a missing `archive_turn_spans.jsonl.incomplete` file. Discard now closes the live transcript binding and its archive journal before moving the folder, and closing a journal whose folder is gone logs a warning instead of failing the next Start.
 - `scripts/cleanup.py` takes the app's recording fence and document lock before moving a recording, refuses Trash-quarantined, pending, live and already-discarded recordings, and protects action items in saved summary versions, human transcript edits and phone imports. Unreadable summary versions and phone imports stay protected even with `--force`, and `--no-summary` counts summary versions.
 - A rename that fails to move the folder keeps its pending name, a rename never replaces an existing recording folder, and a session rename is journaled even when the recording was not yet registered.
 - Each correction save keeps the previous valid `recording_document.json` generation. If the current file is damaged or missing, the recording opens that generation read-only with a visible notice instead of failing.
