@@ -60,6 +60,19 @@ extension ScarecrowMacContentView {
                         Button("Skip") { model.resolveDecision(accepted: false) }
                     }.buttonStyle(ScarecrowMacActionButtonStyle())
                 } else {
+                    if let notice = model.pendingDecisionNotice {
+                        HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(Color.scarecrowWarning)
+                            Text(notice)
+                                .foregroundStyle(Color.scarecrowTextPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .scarecrowFont(.callout)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(notice)
+                        .accessibilityIdentifier("scarecrow.decision.correction-failed")
+                    }
                     TextField("Decision", text: $model.decisionText).textFieldStyle(.roundedBorder)
                     HStack {
                         Button("Accept") { model.resolveDecision(accepted: true) }

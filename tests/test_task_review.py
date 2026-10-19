@@ -202,8 +202,14 @@ def test_typed_task_review_rejection_raises_pipeline_incomplete_error(
         )
 
 
-def _replace_decision(note: str):
-    def replace(_kind, _prompt, **_kwargs):
+def _replace_decision(note: str, asked: list[dict] | None = None):
+    """Answer ``replace`` with *note*, then accept the re-ask."""
+
+    def replace(_kind, _prompt, **kwargs):
+        if asked is not None:
+            asked.append(kwargs)
+        if asked is not None and len(asked) > 1:
+            return DecisionResult(kwargs["request_id"], DecisionKind.TASK, "accept")
         return DecisionResult("task-review", DecisionKind.TASK, "replace", note=note)
 
     return replace
@@ -234,13 +240,18 @@ def test_typed_task_review_replace_note_keeps_candidates_without_a_model(
     _forbid_refine(monkeypatch)
     summary = _draft_summary(tmp_path)
     warnings: list[str] = []
+    asked: list[dict] = []
 
     assert review_tasks_with_decision(
         tmp_path,
         summary,
-        request_decision=_replace_decision(note),
+        request_decision=_replace_decision(note, asked),
         warn=warnings.append,
     )
+    assert [a["request_id"] for a in asked] == ["task-review", "task-review-1"]
+    assert "notice" not in asked[0]["context"]
+    assert asked[1]["context"]["notice"] == "correction_failed"
+    assert asked[1]["context"]["tasks"] == ["Send recap", "Review contract"]
     assert load_reviewed_tasks(tmp_path) == ["Send recap", "Review contract"]
     assert warnings == [
         "Task corrections were not applied; kept the original 2 task(s)."

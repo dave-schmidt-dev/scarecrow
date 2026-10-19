@@ -17,6 +17,16 @@ extension ScarecrowLocalRecorderViewModel {
     /// Why Accept waits while Corrections holds text, so typed corrections are never dropped.
     public static let reviewUnsentCorrectionsCopy = "Apply the corrections, or clear them to accept."
     public static let reviewTimedOutCopy = "Review timed out. The generated summary and tasks were kept."
+    /// Shown on the task decision card when the previous task correction could not be applied.
+    public static let taskCorrectionFailedCopy =
+        "The last task correction could not be applied. The tasks are unchanged. "
+        + "Type \u{201C}No tasks needed\u{201D} to clear them, or leave this empty and accept to keep them."
+
+    /// The failure notice for a pending one-shot decision; the review page shows its own.
+    public var pendingDecisionNotice: String? {
+        guard let request = pendingDecision, !request.isReview, request.hasFailedCorrection else { return nil }
+        return Self.taskCorrectionFailedCopy
+    }
 
     /// The draft of the review on screen; nil when no review is pending.
     public var currentReviewDraft: ScarecrowReviewDraft? {
