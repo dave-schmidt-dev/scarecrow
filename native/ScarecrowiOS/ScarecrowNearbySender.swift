@@ -176,68 +176,29 @@ public final class ScarecrowNearbyPairingClient: ScarecrowNearbyPairing, @unchec
         }
     }
 
+    /// Every pairing operation is bounded by the absolute `expiresAt`.
+    private func framePolicy(expiresAt: Date) -> ScarecrowFramedPolicy {
+        ScarecrowFramedPolicy(
+            deadline: .init(
+                delay: { ScarecrowNearbyClientDeadline.interval(expiresAt: expiresAt) },
+                error: ScarecrowNearbyError.pairingExpired),
+            closedError: ScarecrowNearbyError.pairingDenied,
+            emptyReadError: ScarecrowNearbyError.invalidFrame("empty pairing receive"),
+            sendFailedError: ScarecrowNearbyError.pairingDenied)
+    }
+
     private func send(
         _ frame: ScarecrowNearbyFrame,
         on connection: NWConnection,
         expiresAt: Date
     ) async throws {
-        let data = try ScarecrowNearbyFrameCodec.encode(frame)
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            final class State: @unchecked Sendable { let lock = NSLock(); var done = false }
-            let state = State()
-            let deadline = DispatchWorkItem {
-                if state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) {
-                    connection.cancel()
-                    continuation.resume(throwing: ScarecrowNearbyError.pairingExpired)
-                }
-            }
-            connection.send(content: data, completion: .contentProcessed { error in
-                guard state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) else { return }
-                deadline.cancel()
-                error == nil ? continuation.resume() : continuation.resume(throwing: ScarecrowNearbyError.pairingDenied)
-            })
-            queue.asyncAfter(
-                deadline: .now() + ScarecrowNearbyClientDeadline.interval(expiresAt: expiresAt),
-                execute: deadline)
-        }
+        try await ScarecrowFramedConnection(connection: connection, queue: queue)
+            .send(frame, policy: framePolicy(expiresAt: expiresAt))
     }
 
     private func receive(on connection: NWConnection, expiresAt: Date) async throws -> ScarecrowNearbyFrame {
-        let prefix = try await receiveExact(4, on: connection, expiresAt: expiresAt)
-        let length = prefix.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        guard length <= UInt32(ScarecrowNearbyConstants.maximumFrameBytes) else {
-            throw ScarecrowNearbyError.frameTooLarge(Int(length))
-        }
-        return try ScarecrowNearbyFrameCodec.decode(
-            prefix + (try await receiveExact(Int(length), on: connection, expiresAt: expiresAt)))
-    }
-
-    private func receiveExact(_ count: Int, on connection: NWConnection, expiresAt: Date) async throws -> Data {
-        var result = Data()
-        while result.count < count {
-            let chunk: Data = try await withCheckedThrowingContinuation { continuation in
-                final class State: @unchecked Sendable { let lock = NSLock(); var done = false }
-                let state = State()
-                let deadline = DispatchWorkItem {
-                    if state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) {
-                        connection.cancel()
-                        continuation.resume(throwing: ScarecrowNearbyError.pairingExpired)
-                    }
-                }
-                connection.receive(minimumIncompleteLength: 1, maximumLength: count - result.count) { data, _, complete, error in
-                    guard state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) else { return }
-                    deadline.cancel()
-                    if let data, !data.isEmpty { continuation.resume(returning: data) }
-                    else if complete || error != nil { continuation.resume(throwing: ScarecrowNearbyError.pairingDenied) }
-                    else { continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("empty pairing receive")) }
-                }
-                queue.asyncAfter(
-                    deadline: .now() + ScarecrowNearbyClientDeadline.interval(expiresAt: expiresAt),
-                    execute: deadline)
-            }
-            result.append(chunk)
-        }
-        return result
+        try await ScarecrowFramedConnection(connection: connection, queue: queue)
+            .receive(policy: framePolicy(expiresAt: expiresAt))
     }
 
     func approve(
@@ -653,30 +614,26 @@ public final class ScarecrowNearbySender: ScarecrowNearbySending, @unchecked Sen
         guard offset == expectedBytes else { throw ScarecrowNearbyError.integrityMismatch }
     }
 
+    /// Each send or receive chunk is idle-bounded and capped by the overall `expiresAt`.
+    private func framePolicy(expiresAt: Date, phase: String) -> ScarecrowFramedPolicy {
+        let idle = transferIdleTimeout
+        return ScarecrowFramedPolicy(
+            deadline: .init(
+                delay: { ScarecrowNearbyClientDeadline.interval(expiresAt: expiresAt, idle: idle) },
+                error: ScarecrowNearbyError.timeout(phase)),
+            closedError: ScarecrowNearbyError.invalidFrame("connection closed"),
+            emptyReadError: ScarecrowNearbyError.invalidFrame("empty receive"),
+            sendFailedError: ScarecrowNearbyError.invalidFrame("send failed"))
+    }
+
     private func sendFrame(
         _ frame: ScarecrowNearbyFrame,
         on connection: NWConnection,
         expiresAt: Date,
         phase: String
     ) async throws {
-        let data = try ScarecrowNearbyFrameCodec.encode(frame)
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            final class State: @unchecked Sendable { let lock = NSLock(); var done = false }
-            let state = State()
-            let deadline = DispatchWorkItem {
-                if state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) {
-                    connection.cancel()
-                    continuation.resume(throwing: ScarecrowNearbyError.timeout(phase))
-                }
-            }
-            connection.send(content: data, completion: .contentProcessed { error in
-                guard state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) else { return }
-                deadline.cancel()
-                if error == nil { continuation.resume() }
-                else { continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("send failed")) }
-            })
-            queue.asyncAfter(deadline: .now() + operationTimeout(expiresAt: expiresAt), execute: deadline)
-        }
+        try await ScarecrowFramedConnection(connection: connection, queue: queue)
+            .send(frame, policy: framePolicy(expiresAt: expiresAt, phase: phase))
     }
 
     private func receiveFrame(
@@ -684,47 +641,8 @@ public final class ScarecrowNearbySender: ScarecrowNearbySending, @unchecked Sen
         expiresAt: Date,
         phase: String
     ) async throws -> ScarecrowNearbyFrame {
-        let prefix = try await receiveExact(4, on: connection, expiresAt: expiresAt, phase: phase)
-        let length = prefix.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        guard length <= UInt32(ScarecrowNearbyConstants.maximumFrameBytes) else {
-            throw ScarecrowNearbyError.frameTooLarge(Int(length))
-        }
-        let body = try await receiveExact(Int(length), on: connection, expiresAt: expiresAt, phase: phase)
-        return try ScarecrowNearbyFrameCodec.decode(prefix + body)
-    }
-
-    private func receiveExact(
-        _ count: Int,
-        on connection: NWConnection,
-        expiresAt: Date,
-        phase: String
-    ) async throws -> Data {
-        var result = Data()
-        while result.count < count {
-            let chunk: Data = try await withCheckedThrowingContinuation { continuation in
-                final class State: @unchecked Sendable { let lock = NSLock(); var done = false }
-                let state = State()
-                let deadline = DispatchWorkItem {
-                    if state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) {
-                        connection.cancel()
-                        continuation.resume(throwing: ScarecrowNearbyError.timeout(phase))
-                    }
-                }
-                connection.receive(
-                    minimumIncompleteLength: 1,
-                    maximumLength: count - result.count
-                ) { data, _, complete, error in
-                    guard state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) else { return }
-                    deadline.cancel()
-                    if let data, !data.isEmpty { continuation.resume(returning: data) }
-                    else if complete || error != nil { continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("connection closed")) }
-                    else { continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("empty receive")) }
-                }
-                queue.asyncAfter(deadline: .now() + operationTimeout(expiresAt: expiresAt), execute: deadline)
-            }
-            result.append(chunk)
-        }
-        return result
+        try await ScarecrowFramedConnection(connection: connection, queue: queue)
+            .receive(policy: framePolicy(expiresAt: expiresAt, phase: phase))
     }
 
     private func operationTimeout(expiresAt: Date) -> TimeInterval {

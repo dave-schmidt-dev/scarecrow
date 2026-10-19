@@ -254,37 +254,22 @@ public final class ScarecrowNearbyPairingServer: @unchecked Sendable {
         }
     }
 
+    /// Pairing frames have no per-operation timer: the slot lease timer
+    /// cancels the connection, which fails any pending send or receive.
+    private static let framePolicy = ScarecrowFramedPolicy(
+        deadline: nil,
+        closedError: ScarecrowNearbyError.pairingDenied,
+        emptyReadError: ScarecrowNearbyError.invalidFrame("empty pairing receive"),
+        sendFailedError: ScarecrowNearbyError.pairingDenied)
+
     private func send(_ frame: ScarecrowNearbyFrame, on connection: NWConnection) async throws {
-        let data = try ScarecrowNearbyFrameCodec.encode(frame)
-        try await withCheckedThrowingContinuation { continuation in
-            connection.send(content: data, completion: .contentProcessed { error in
-                error == nil ? continuation.resume() : continuation.resume(throwing: ScarecrowNearbyError.pairingDenied)
-            })
-        }
+        try await ScarecrowFramedConnection(connection: connection, queue: queue)
+            .send(frame, policy: Self.framePolicy)
     }
 
     private func receive(on connection: NWConnection) async throws -> ScarecrowNearbyFrame {
-        let prefix = try await receiveExact(4, on: connection)
-        let length = prefix.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        guard length <= UInt32(ScarecrowNearbyConstants.maximumFrameBytes) else {
-            throw ScarecrowNearbyError.frameTooLarge(Int(length))
-        }
-        return try ScarecrowNearbyFrameCodec.decode(prefix + (try await receiveExact(Int(length), on: connection)))
-    }
-
-    private func receiveExact(_ count: Int, on connection: NWConnection) async throws -> Data {
-        var result = Data()
-        while result.count < count {
-            let chunk: Data = try await withCheckedThrowingContinuation { continuation in
-                connection.receive(minimumIncompleteLength: 1, maximumLength: count - result.count) { data, _, complete, error in
-                    if let data, !data.isEmpty { continuation.resume(returning: data) }
-                    else if complete || error != nil { continuation.resume(throwing: ScarecrowNearbyError.pairingDenied) }
-                    else { continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("empty pairing receive")) }
-                }
-            }
-            result.append(chunk)
-        }
-        return result
+        try await ScarecrowFramedConnection(connection: connection, queue: queue)
+            .receive(policy: Self.framePolicy)
     }
 
     private func encode<T: Encodable>(_ value: T) throws -> Data {
