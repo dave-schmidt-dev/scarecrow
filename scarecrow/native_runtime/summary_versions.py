@@ -259,6 +259,7 @@ def _run_native_pipeline(
     from scarecrow.pipeline import (
         NativePipelineControlRequestedError,
         NativePipelineIncompleteError,
+        SummaryIncompleteError,
         incomplete_generation_error,
         review_version,
         run_post_session_pipeline,
@@ -380,9 +381,7 @@ def _run_native_pipeline(
             and read_summary_version(session_dir, selected).manifest.get("origin")
             == "human"
         ):
-            raise NativePipelineIncompleteError(
-                "owner edits require explicit guarded rebase"
-            )
+            raise SummaryIncompleteError("owner_edits_rebase")
         session.stamp_active_phase(PHASE_SUMMARIZE)
         outcome = generate_summary_version(
             document_store,
@@ -398,10 +397,12 @@ def _run_native_pipeline(
             or outcome.version is None
             or outcome.selection != "selected"
         ):
+            error = incomplete_generation_error(outcome.code)
             progress_callback(
-                "Summary generation incomplete; recording remains protected"
+                f"Summary generation incomplete ({error.step_detail}); "
+                "recording remains protected"
             )
-            raise incomplete_generation_error(outcome.code)
+            raise error
         checkpoint["summary_version"] = version_reference(
             session_dir, outcome.version.version_id
         )

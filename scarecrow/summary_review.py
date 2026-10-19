@@ -158,7 +158,7 @@ def _review_root(summary_path, store, recording_id):
         if recording_id is None:
             raise ValueError("recording_identity_required")
         root = store.validate_address(recording_id)
-        from scarecrow.summarizer.generation import freeze_parent
+        from scarecrow.summarizer.targeted_edits import freeze_parent
 
         freeze_parent(root, summary_path)
         return root
@@ -185,7 +185,7 @@ def _human_child(
     html_renderer,
     pdf_adapter,
 ):
-    from scarecrow.summarizer.generation import publish_human_revision
+    from scarecrow.summarizer.targeted_edits import publish_human_revision
 
     if store is None or admission_id is None or expected_revision is None:
         raise NativePipelineIncompleteError("human revision admission required")
@@ -218,7 +218,7 @@ def _human_child(
 def _freeze_review(summary_path, store, recording_id, expected_revision):
     if store is None:
         return None, None
-    from scarecrow.summarizer.generation import freeze_parent
+    from scarecrow.summarizer.targeted_edits import freeze_parent
 
     _, identity = freeze_parent(store.validate_address(recording_id), summary_path)
     snapshot = store.snapshot_for_job(recording_id, expected_revision)

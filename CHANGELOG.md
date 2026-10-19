@@ -59,6 +59,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ### Changed
 - The Mac app now receives live speaker updates as changes instead of the whole speaker snapshot each time, so the update size no longer grows with the recording. Each Mac connection opts in at hello (`live_speaker_deltas_v1`); older clients keep receiving full snapshots. A full snapshot is still sent first, on a session change and every 32nd update, and the Mac re-requests the snapshot if an update cannot be applied.
 - Long live recordings stay responsive: replaying the speaker journal is linear per fold, no longer quadratic, each speaker write reads only the journal lines appended since the last read, a voice's earlier lines are journaled in one write and fsync, and the Mac transcript pane rebuilds only when its transcript, annotations, session or follow state change.
+- Summaries of multi-segment or long recordings send the live notes draft once, to the final merge step, instead of with every segment. The model's context window is now capped by the model's own limit and the Mac's free memory, so a very long transcript is split and merged instead of overflowing. Saved summary inputs keep the transcript once, about a third smaller, so recordings of about 4,000 lines can be summarized (they previously failed the 8 MB input limit).
 - A llama-cpp-python upgrade now fails the test suite until the host grammar tests pass against the new version and `scripts/record_host_tested_version.py` records it (README, Dependency bumps). The live summary's grammar check reads private llama-cpp-python attributes, so an untested upgrade could silently skip it.
 - The installed Mac app no longer names the checkout it was built from: it runs the bridge through a per-user launcher shim that the installer points at the current checkout, so moving the checkout needs a reinstall, not a rebuild.
 - `speech-stack` is referenced through the gitignored repo-relative link `vendor/speech-stack`, created by `scripts/setup.py` (from `SCARECROW_SPEECH_STACK_ROOT` or the main checkout's sibling), instead of an absolute path in `pyproject.toml` and `uv.lock`.
@@ -97,6 +98,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
   or permissions change.
 
 ### Removed
+- The unsupported mlx-vlm summarizer backend and its `SCARECROW_SUMMARIZER_MLX_MODEL_ID` setting. A leftover `SCARECROW_SUMMARIZER_BACKEND=mlx` now means `gguf`.
 - Retired the legacy Mac CloudKit polling consumer and STT speech-daemon stack
   (`ScarecrowMacCoordinator.swift`, `ScarecrowSpeechStack.swift`,
   `ScarecrowMacViewModel.swift`, the legacy STT test suite
@@ -118,6 +120,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ### Fixed
 - Punctuated Capture lines keep their speaker's badge color instead of falling back to a name-based color.
 - Live speaker fallback names agree between the runtime and the Mac app for every source spelling the Mac app accepts (`microphone`, `system`, empty).
+- Starting a recording with a saved Only or Except app filter that this Mac cannot apply now warns that system audio is off and to choose All apps. Before, the system track recorded silence for the whole recording, and the only notice was a Start-page line that disappeared once recording began. The log also no longer reports these withheld frames as a missing system-audio sink.
+- A summary run whose worker crashed no longer reports "incomplete" forever. Each run holds a lease until it finishes, so Process retries a crashed run (at most three times) and never starts a second run while one is still going. Summaries cut off by Ollama or LM Studio now fail as truncated instead of being published.
+- A failed summary step now says why, for example "This step didn’t finish: the summary model timed out" or "an earlier attempt was interrupted; process again to retry", instead of a bare "This step didn’t finish".
 - The Mac recorder now warns when the microphone sends only digital silence for 12 seconds (hardware mute, revoked access, dead interface), when microphone or echo-cancellation audio is dropped (repeated at most once a minute with the running total, instead of once per recording), when a pinned microphone disappears and recording falls back to the default input, and when system audio or echo cancellation could not start, with the reason.
 - The iPhone recording card shows when audio stops recording, live transcription becomes unavailable, or audio buffers are dropped, and keeps Stop on screen so captured audio can still be saved. A failed Resume stays paused with a notice instead of hiding the recording.
 - A failed iPhone recording start releases the microphone and audio session, and resuming a recovered capture no longer deletes its recovery marker when the start fails.

@@ -44,10 +44,11 @@ def _parse_obsidian_vault_dir(value: str | None) -> Path | None:
 
 def _parse_summarizer_backend(value: str) -> str:
     normalized = value.strip().lower()
-    if normalized not in ("gguf", "mlx"):
-        raise ValueError(
-            f"SCARECROW_SUMMARIZER_BACKEND must be 'gguf' or 'mlx', got {value!r}"
-        )
+    # The mlx-vlm backend was removed; an old "mlx" setting means the default.
+    if normalized == "mlx":
+        return "gguf"
+    if normalized != "gguf":
+        raise ValueError(f"SCARECROW_SUMMARIZER_BACKEND must be 'gguf', got {value!r}")
     return normalized
 
 
@@ -354,17 +355,14 @@ class Config:
     # Summarizer (local LLM). GGUF via llama-cpp-python is the CANONICAL, supported
     # backend: same model (Gemma 4 26B-A4B MoE), migrated MLX → GGUF/llama.cpp in
     # the system-wide standardization on llama.cpp (a runtime/quant change, not a
-    # model swap; the model-study verdict kept Gemma for summarization).
-    # The "mlx" backend (mlx-vlm) is DEPRECATED and UNSUPPORTED: superseded by that
-    # migration, and mlx-vlm 0.6.4 cannot load the Gemma family at all (audio_tower
-    # weight-shape mismatch on the -it nano checkpoints; a gemma3n intermediate_size
-    # loader bug — verified 2026-07-16). Selecting it logs a warning and is not
-    # covered by tests. Use "gguf".
+    # model swap; the model-study verdict kept Gemma for summarization). The old
+    # mlx-vlm backend was removed (mlx-vlm 0.6.4 could not load the Gemma family);
+    # a leftover "mlx" setting reads as "gguf".
     SUMMARIZER_BACKEND: str = field(
         default_factory=lambda: _parse_summarizer_backend(
             os.environ.get("SCARECROW_SUMMARIZER_BACKEND", "gguf")
         )
-    )  # "gguf" (supported) | "mlx" (deprecated/unsupported)
+    )  # always "gguf"
     # Optional loopback service adapters ("ollama" | "lmstudio") are selected only
     # by an explicit _create_backend(adapter) call; these never change the default.
     SUMMARIZER_SERVICE_ENDPOINT: str | None = field(
@@ -406,21 +404,11 @@ class Config:
     # (e.g. benchmark builds). Matched case-INSENSITIVELY, so this uppercase
     # "-GGUF" still finds Google's lowercase "-gguf" repo directory.
     SUMMARIZER_MODEL_PATTERN: str = "*gemma-4-*-GGUF"  # GGUF fallback pattern
-    SUMMARIZER_OUTPUT_BUDGET: int = (
-        4096  # max tokens for summary output (both backends)
-    )
+    SUMMARIZER_OUTPUT_BUDGET: int = 4096  # max tokens for summary output
     SUMMARIZER_CHARS_PER_TOKEN: int = 4  # rough heuristic for token estimation
     # KV-cache sizing is driven by n_ctx (see summarizer._compute_ctx_size, which
-    # already budgets SUMMARIZER_OUTPUT_BUDGET) for both backends. The GGUF backend
-    # uses llama.cpp's default f16 KV cache — the faithful map of the MLX default
-    # (SUMMARIZER_MLX_KV_BITS = None, i.e. no TurboQuant KV quantization).
-    SUMMARIZER_MLX_MODEL_ID: str = field(
-        default_factory=lambda: os.environ.get(
-            "SCARECROW_SUMMARIZER_MLX_MODEL_ID",
-            "mlx-community/gemma-4-26b-a4b-it-4bit",
-        )
-    )
-    SUMMARIZER_MLX_KV_BITS: float | None = None  # MLX-only: TurboQuant KV cache bits
+    # already budgets SUMMARIZER_OUTPUT_BUDGET); llama.cpp keeps its default f16
+    # KV cache.
 
     # Diarization (pyannote-audio, optional)
     DIARIZATION_MODEL: str = "pyannote/speaker-diarization-3.1"

@@ -18,9 +18,9 @@ from scarecrow.runtime_protocol import DecisionKind, DecisionRequest, DecisionRe
 from scarecrow.summarizer.generation import (
     admit_generation,
     generate_summary_version,
-    publish_human_revision,
 )
 from scarecrow.summarizer.requests import digest
+from scarecrow.summarizer.targeted_edits import publish_human_revision
 from scarecrow.summarizer.versions import read_summary_version
 from scarecrow.summary_review import (
     _persist_edited_summary_body,

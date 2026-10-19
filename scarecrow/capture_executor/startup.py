@@ -174,7 +174,30 @@ class StartupMixin:
             warnings.append(
                 "Echo cancellation unavailable; transcribing the raw microphone"
             )
+        if self._sys_capture is not None and self._saved_filter_fences_system_audio():
+            warnings.append(
+                "System audio is off: the saved app filter can't be used on this "
+                "Mac. Choose All apps to record it."
+            )
         return warnings
+
+    def _saved_filter_fences_system_audio(self) -> bool:
+        """True when a saved Only/Except fence can never lift on this host.
+
+        The fence installed for saved non-All intent passes system frames only
+        after the filter is verified, which needs the closed host gate. Until
+        the owner chooses All, the system track records only silence (INV-6).
+        """
+        boundary = getattr(self, "_system_boundary", None)
+        if boundary is None or not getattr(boundary, "baseline_restorable", False):
+            return False
+        if self.app_routing_available():
+            return False
+        try:
+            mode = self._preferences_store.snapshot().routing_mode
+        except Exception:
+            return False
+        return mode != "all"
 
     def _cleanup_failed_start(self, error, handle, transferred) -> None:
         """Close independently safe resources once, preserving primary evidence."""

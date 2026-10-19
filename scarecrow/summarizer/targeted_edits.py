@@ -18,6 +18,7 @@ from .generation import (
 )
 from .prompts import _targeted_edit_prompt
 from .requests import canonical, digest, safe_id
+from .stored_snapshot import compact_snapshot
 from .versions import read_summary_version
 
 
@@ -273,7 +274,7 @@ def publish_nonmodel_revision(
         "admission_id": admission_id,
         "recording_id": recording_id,
         "expected_revision": expected_revision,
-        "snapshot": snapshot,
+        "snapshot": compact_snapshot(snapshot),
         "events": summary_events(raw, snapshot, session),
         "job": None,
         "origin": origin,
