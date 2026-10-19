@@ -1,5 +1,6 @@
 import AppKit
 import AVFAudio
+import Combine
 import CryptoKit
 import Darwin
 import Foundation
@@ -188,26 +189,11 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// The owner's unsent review answer, tied to its request id (see `ScarecrowReviewDraft`).
     @Published public var reviewDraft: ScarecrowReviewDraft?
 
-    @Published public var showsAudioControls = false
-    @Published public internal(set) var captureSnapshot: ScarecrowCaptureSnapshot?
-    @Published public internal(set) var captureIntent = ScarecrowCapturePreferenceEdit()
-    @Published public internal(set) var pendingInputID: Int?
-    @Published public internal(set) var pendingMicMute: Bool?
-    @Published public internal(set) var pendingSystemMute: Bool?
-    @Published public internal(set) var captureNotice: String?
-    @Published public internal(set) var isLoadingCapturePreferences = false
-    var captureBootstrap: CaptureBootstrap?
-    var captureEpoch = 0
-    var audioIntentRevision = 0
-    var audioIntentTokens: [String: Int] = [:]
-    var captureRequest: CaptureRequest?
-    var pendingCaptureRead = false
-    var queuedCaptureEdit: ScarecrowCapturePreferenceEdit?
-    var captureRefreshRequired = false
-    var captureSeenRequestIDs: [String] = []
-    var captureGenerationFloor: Int?
-    var capturePreferenceRevisionFloor: Int?
-    var captureInventoryRevisionFloor: Int?
+    /// The Capture screen's audio controls. Their members are forwarded in `+AudioControls`, and the
+    /// model's change notifications are relayed into this object's, so views observing only this
+    /// model redraw.
+    let captureControls = ScarecrowCaptureControlsModel()
+    private var captureControlsRelay: AnyCancellable?
 
     /// Ordered live projection mirrors by stable recording id (`recording_live` stream).
     @Published public internal(set) var liveMirrors: [String: ScarecrowLiveMirror] = [:] {
@@ -293,6 +279,8 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         _defaultMicSpeakers = Published(initialValue: recordingDefaultsStore.micSpeakers)
         _defaultMeetingType = Published(initialValue: recordingDefaultsStore.meetingType)
         microphonePermissionState = microphonePermission.recordingPermission
+        captureControls.host = self
+        captureControlsRelay = captureControls.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         bridge.onConnectionState = { [weak self] state in self?.apply(connection: state) }
         bridge.onEvent = { [weak self] event in self?.apply(event: event) }
     }
