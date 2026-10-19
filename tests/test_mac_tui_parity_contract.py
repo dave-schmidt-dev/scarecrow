@@ -1,6 +1,7 @@
 import ast
 from pathlib import Path
 
+from tests.helpers import suite_test_files
 from tests.mac_source import mac_source
 from tests.python_source import function_sources, module_text
 
@@ -206,9 +207,9 @@ def test_processing_controls_are_persistent_across_processing_and_review_ui() ->
 
 
 def test_canonical_runner_registers_both_new_python_files() -> None:
-    runner = (ROOT / "scripts/run_test_suite.sh").read_text(encoding="utf-8")
-    assert "tests/test_mac_tui_parity_contract.py" in runner
-    assert "tests/test_mac_tui_parity_receipt.py" in runner
+    gate = suite_test_files()
+    assert "tests/test_mac_tui_parity_contract.py" in gate
+    assert "tests/test_mac_tui_parity_receipt.py" in gate
 
 
 def test_receipt_checker_binds_the_candidate_executable_bytes() -> None:

@@ -6,12 +6,12 @@ import atexit
 import functools
 import shutil
 import socket
-import tempfile
 from pathlib import Path
 
 from scarecrow.native_bridge import (
     decode_frame,
 )
+from tests.helpers import short_socket_dir
 
 
 @functools.cache
@@ -19,9 +19,10 @@ def _private_socket_dir() -> Path:
     """One private directory per test process, short enough for AF_UNIX paths.
 
     The bridge refuses a socket directory it does not own, so tests cannot
-    bind directly in the shared ``/tmp``.
+    bind directly in the shared ``/tmp``. Socket names here carry a pid and a
+    nanosecond stamp, hence the wider name budget.
     """
-    directory = Path(tempfile.mkdtemp(prefix="scb-", dir="/tmp"))
+    directory = short_socket_dir(prefix="scb-", name_budget=56)
     atexit.register(shutil.rmtree, directory, ignore_errors=True)
     return directory
 

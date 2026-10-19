@@ -23,6 +23,7 @@ from benchmarks._pipeline_qualification.qualification_schedule import (
     plan_workload,
     reconcile_results,
 )
+from tests.helpers import suite_test_files
 
 
 def recording(index: int, partition: str = "held_out") -> dict:
@@ -502,9 +503,7 @@ def test_seed_hashes_and_unique_runner_registration():
     for name, expected in frozen.items():
         path = Path("benchmarks/_pipeline_qualification") / name
         assert hashlib.sha256(path.read_bytes()).hexdigest() == expected
-    runner = Path("scripts/run_test_suite.sh").read_text()
-    entries = runner.split("TEST_FILES=(", 1)[1].split("\n)", 1)[0].splitlines()
-    registered = [e.strip() for e in entries if e.strip()]
+    registered = list(suite_test_files())
     assert len(registered) == len(set(registered))
     for name in ("wire_smoke", "schedule"):
         assert registered.count(f"tests/test_pipeline_qualification_{name}.py") == 1

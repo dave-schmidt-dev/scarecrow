@@ -13,6 +13,7 @@ import pytest
 
 from scarecrow.sys_audio import SystemAudioCapture
 from scarecrow.system_audio_terminal import SystemAudioTerminalError
+from tests.helpers import wait_until
 
 
 class File:
@@ -64,10 +65,7 @@ def source(tmp_path, monkeypatch):
 
 
 def wait_for(predicate):
-    limit = time.monotonic() + 1.0
-    while not predicate():
-        assert time.monotonic() < limit
-        time.sleep(0.001)
+    wait_until(predicate, timeout=1.0, interval=0.001)
 
 
 def run_in_thread(callback):

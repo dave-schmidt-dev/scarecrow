@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.helpers import suite_test_files
+
 
 def test_runner_script_runs_isolated_processes_for_files() -> None:
     script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
@@ -22,13 +24,17 @@ def test_runner_script_runs_isolated_processes_for_files() -> None:
     assert "/opt/homebrew/lib" in script
     assert '"$(uname -s)" = "Darwin"' in script
     assert "run_pytest_file.py" in script
-    assert "tests/test_app.py" in script
-    assert "tests/test_native_runtime_liveness.py" in script
-    assert "tests/test_native_bridge_close_and_teardown.py" in script
-    assert "tests/test_app_recording_lifecycle.py" in script
-    assert "tests/test_setup.py" in script
-    assert "tests/test_transcriber.py" in script
-    assert "tests/test_suite_runner.py" in script
+    gate = suite_test_files()
+    for path in (
+        "tests/test_app.py",
+        "tests/test_native_runtime_liveness.py",
+        "tests/test_native_bridge_close_and_teardown.py",
+        "tests/test_app_recording_lifecycle.py",
+        "tests/test_setup.py",
+        "tests/test_transcriber.py",
+        "tests/test_suite_runner.py",
+    ):
+        assert path in gate
     # Parallel execution: files run as background jobs
     assert "PIDS" in script
     assert "wait" in script
@@ -43,13 +49,6 @@ def _suite_fixture(tmp_path: Path, worker_source: str) -> Path:
     (root / ".venv/bin").mkdir(parents=True)
     (root / "tests").mkdir()
     script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
-    script = re.sub(
-        r"^TEST_FILES=\(\n.*?^\)$",
-        "TEST_FILES=(\n  tests/test_synthetic.py\n)",
-        script,
-        count=1,
-        flags=re.DOTALL | re.MULTILINE,
-    )
     (root / "scripts/run_test_suite.sh").write_text(script, encoding="utf-8")
     (root / "scripts/run_pytest_file.py").write_text(worker_source, encoding="utf-8")
     (root / "tests/test_synthetic.py").write_text("", encoding="utf-8")
@@ -322,89 +321,6 @@ def test_pipeline_session_root_uses_scratch_only_without_recordings_dir(
     assert not any(scratch.iterdir())
 
 
-# Files deliberately kept out of the gate. Every entry needs a reason here,
-# because the drift guard below is otherwise the only thing standing between a
-# new test file and never being run.
-MANIFEST_ALLOWLIST = {
-    # preload_batch_model() is scarecrow's daemon readiness probe and raises
-    # RuntimeError when nothing is listening. Gating on this file would make a
-    # running speech daemon a prerequisite of the entire suite.
-    "tests/test_integration.py",
-}
-
-
-def _manifest_entries(script: str) -> set[str]:
-    """Return the test paths listed in the runner's TEST_FILES array.
-
-    Parsed from the array body rather than by substring search so that
-    reordering entries or annotating them with comments does not silently
-    disable the drift guard.
-    """
-    match = re.search(r"^TEST_FILES=\(\n(.*?)^\)$", script, re.DOTALL | re.MULTILINE)
-    assert match is not None, "TEST_FILES array not found in scripts/run_test_suite.sh"
-    entries = set()
-    for raw in match.group(1).splitlines():
-        entry = raw.split("#", 1)[0].strip()
-        if entry:
-            entries.add(entry)
-    return entries
-
-
-def _test_files_on_disk() -> set[str]:
-    """Every collectable test file under tests/, at any depth.
-
-    rglob, not glob: a non-recursive glob would skip ``tests/unit/test_x.py``
-    entirely, so the file would be absent from both sides of the comparison and
-    the guard would pass while the file never ran -- the exact gap this exists
-    to close. __pycache__ is excluded because pytest does not collect it.
-    """
-    return {
-        path.as_posix()
-        for path in Path("tests").rglob("test_*.py")
-        if "__pycache__" not in path.parts
-    }
-
-
-def test_manifest_lists_every_test_file_on_disk() -> None:
-    script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
-    manifest = _manifest_entries(script)
-    assert manifest, "parsed an empty TEST_FILES array"
-    unlisted = sorted(_test_files_on_disk() - manifest - MANIFEST_ALLOWLIST)
-    assert not unlisted, (
-        "test files are missing from the scripts/run_test_suite.sh manifest and "
-        "therefore never run in the gate: " + ", ".join(unlisted)
-    )
-
-
-def test_manifest_has_no_entries_for_deleted_files() -> None:
-    """A stale entry fails the runner with pytest's exit-4 usage error.
-
-    That surfaces as a confusing "file or directory not found" rather than as
-    the rename or deletion that caused it, so name it here instead.
-    """
-    script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
-    missing = sorted(e for e in _manifest_entries(script) if not Path(e).is_file())
-    assert not missing, (
-        "scripts/run_test_suite.sh lists test files that no longer exist: "
-        + ", ".join(missing)
-    )
-
-
-def test_manifest_allowlist_does_not_rot() -> None:
-    """An allowlisted file that no longer exists hides a real gap."""
-    script = Path("scripts/run_test_suite.sh").read_text(encoding="utf-8")
-    manifest = _manifest_entries(script)
-    for entry in sorted(MANIFEST_ALLOWLIST):
-        assert Path(entry).is_file(), f"allowlisted file no longer exists: {entry}"
-        # Allowlist is subtracted unconditionally, so an entry that is also in
-        # the manifest would sit there forever claiming to exclude something
-        # that in fact runs.
-        assert entry not in manifest, (
-            f"{entry} is allowlisted out of the gate but is listed in "
-            "scripts/run_test_suite.sh; drop it from one of the two"
-        )
-
-
 def test_pre_push_uses_shell_test_runner() -> None:
     config = Path(".pre-commit-config.yaml").read_text(encoding="utf-8")
     assert config.count("stages: [pre-push]") == 1
@@ -650,12 +566,6 @@ def test_conftest_registers_portaudio_cleanup() -> None:
 def test_suite_focused_files_selection_and_validation(tmp_path: Path) -> None:
     root = _suite_fixture(tmp_path, "print('done')\n")
     (root / "tests/test_synthetic_2.py").write_text("", encoding="utf-8")
-    script = (root / "scripts/run_test_suite.sh").read_text(encoding="utf-8")
-    script = script.replace(
-        "TEST_FILES=(\n  tests/test_synthetic.py\n)",
-        "TEST_FILES=(\n  tests/test_synthetic.py\n  tests/test_synthetic_2.py\n)",
-    )
-    (root / "scripts/run_test_suite.sh").write_text(script, encoding="utf-8")
 
     # Valid subset selection
     res = _run_suite_fixture(root, None, SCARECROW_TEST_FILES="tests/test_synthetic.py")

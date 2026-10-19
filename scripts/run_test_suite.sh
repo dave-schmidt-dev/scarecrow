@@ -16,14 +16,14 @@ cd "$ROOT"
 
 FAILED=0
 TMPDIR_LOGS="${TMPDIR:-/tmp}/scarecrow-test-$$"
-BATCH_PIDS=()
+JOB_PIDS=()
 
 terminate_test_groups() {
   local pid deadline
   local -a remaining=()
 
-  if [ "${#BATCH_PIDS[@]}" -gt 0 ]; then
-    for pid in "${BATCH_PIDS[@]:-}"; do
+  if [ "${#JOB_PIDS[@]}" -gt 0 ]; then
+    for pid in "${JOB_PIDS[@]:-}"; do
       if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" -ne "$$" ]; then
         if kill -0 -- "-$pid" 2>/dev/null; then
           kill -TERM -- "-$pid" 2>/dev/null || true
@@ -37,7 +37,7 @@ terminate_test_groups() {
   deadline=$((SECONDS + 5))
   while :; do
     remaining=()
-    for pid in "${BATCH_PIDS[@]:-}"; do
+    for pid in "${JOB_PIDS[@]:-}"; do
       if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" -ne "$$" ]; then
         if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then
           remaining+=("$pid")
@@ -61,8 +61,8 @@ terminate_test_groups() {
       fi
     done
   fi
-  if [ "${#BATCH_PIDS[@]}" -gt 0 ]; then
-    for pid in "${BATCH_PIDS[@]:-}"; do
+  if [ "${#JOB_PIDS[@]}" -gt 0 ]; then
+    for pid in "${JOB_PIDS[@]:-}"; do
       if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
         wait "$pid" 2>/dev/null || true
       fi
@@ -114,6 +114,10 @@ run_pytest() {
     # installs its own fake, lsregister resolves to a path that never exists.
     "SCARECROW_LSREGISTER=$TMPDIR_LOGS/lsregister-unavailable-in-tests"
   )
+  if [ -n "${SCARECROW_TEST_TIMEOUT_SCALE:-}" ]; then
+    # Scales tests.helpers.wait_until deadlines on a loaded or slow host.
+    runtime_env+=("SCARECROW_TEST_TIMEOUT_SCALE=$SCARECROW_TEST_TIMEOUT_SCALE")
+  fi
   if [ -n "${SCARECROW_HOST_TESTS:-}" ]; then
     runtime_env+=("SCARECROW_HOST_TESTS=$SCARECROW_HOST_TESTS")
     # Host-only tests find the summary GGUF through these; env -i would
@@ -144,413 +148,50 @@ run_pytest() {
     "$PYTEST_WRAPPER" "$@"
 }
 
-# --- Run all test files in parallel ---
-TEST_FILES=(
-  tests/test_recording_document_compatibility.py
-  tests/test_participant_metadata.py
-  tests/test_mac_design_hygiene.py
-  tests/test_summary_requests.py
-  tests/test_summary_versions.py
-  tests/test_summary_admission_retry.py
-  tests/test_summary_version_exports.py
-    tests/test_component_job_snapshots.py
-  tests/test_component_assets.py
-  tests/test_component_settings.py
-  tests/test_pipeline_qualification_metrics.py
-  tests/test_pipeline_qualification_identity_echo.py
-  tests/test_pipeline_qualification_replay.py
-  tests/test_gpu_observed_schema.py
-  tests/test_pipeline_qualification_overlap.py
-  tests/test_pipeline_qualification_wire_smoke.py
-  tests/test_pipeline_qualification_schedule.py
-  tests/test_librispeech_mix_corpus.py
-  tests/test_speaker_library_legacy_writer.py
-  tests/test_speaker_identity_migration.py
-  tests/test_capture_controls.py
-  tests/test_capture_poll_resilience.py
-  tests/test_capture_routing_availability.py
-  tests/test_capture_all_baseline_restore.py
-  tests/test_capture_test_readiness.py
-  tests/test_capture_routing_liveness.py
-  tests/test_capture_callback_controls.py
-  tests/test_archive_spans.py
-  tests/test_atomic_io.py
-  tests/test_capture_compatibility.py
-  tests/test_capture_preferences.py
-  tests/test_component_readiness.py
-  tests/test_native_runtime_components.py
-  tests/test_native_production_components.py
-  tests/test_mac_installer.py
-  tests/test_mac_installer_guards.py
-  tests/test_check_versions.py
-  tests/test_packaging_paths.py
-  tests/test_build_install_mac_app.py
-  tests/test_native_publication_gate_contract.py
-  tests/test_native_mac_ui_recordings_evidence.py
-  tests/test_native_mac_ui_release_remediation.py
-  tests/test_ui_gate_launchservices.py
-  tests/test_native_defaults_guard.py
-  tests/test_native_mvp_gate_cache.py
-  tests/test_native_mvp_contract_sharing_nearby_and_logging.py
-  tests/test_native_mvp_contract_assets.py
-  tests/test_native_mvp_contract_ios.py
-  tests/test_native_mvp_contract_mac_and_audio_tap.py
-  tests/test_native_mvp_contract_adaptive_shell.py
-  tests/test_native_simulator_selection.py
-  tests/test_native_simulator_cleanup.py
-  tests/test_native_temp_hygiene.py
-  tests/test_capture_lifecycle.py
-  tests/test_capture_lifecycle_contract.py
-  tests/test_shared_capture_rotation.py
-  tests/test_shared_capture_devices.py
-  tests/test_shared_capture_aec.py
-  tests/test_shared_capture_lifecycle.py
-  tests/test_shared_capture_shutdown.py
-  tests/test_native_terminal_retention.py
-  tests/test_native_system_terminal_retention.py
-  tests/test_native_hardware_open_admission.py
-  tests/test_native_partial_startup.py
-  tests/test_runtime_protocol.py
-  tests/test_decision_runtime.py
-  tests/test_runtime_module_boundaries.py
-  tests/test_capture_factories.py
-  tests/test_capture_slot_inventory.py
-  tests/test_decomposition_boundaries.py
-  tests/test_python_source.py
-  tests/test_invariant_coverage.py
-  tests/test_mac_capture_layout_contract.py
-  tests/test_mac_process_steps_panel_contract.py
-  tests/test_mac_annotation_contract.py
-  tests/test_participants_rows_contract.py
-  tests/test_recording_library_ui_contract.py
-  tests/test_mac_permission_settings_contract.py
-  tests/test_native_runtime_liveness.py
-  tests/test_native_runtime_raw_recovery.py
-  tests/test_hw_mic_recovery_reliability.py
-  tests/test_native_runtime_dead_aec.py
-  tests/test_native_runtime_rotation_pause_commit.py
-  tests/test_native_runtime_annotations.py
-  tests/test_native_runtime_lifecycle_decisions.py
-  tests/test_native_runtime_processing_control.py
-  tests/test_native_runtime_recovery.py
-  tests/test_wav_salvage.py
-  tests/test_native_runtime_mute_switch.py
-  tests/test_native_runtime_input_switch.py
-  tests/test_native_runtime_rotation_boundary.py
-  tests/test_native_runtime_stop_metrics.py
-  tests/test_native_runtime_postprocessing.py
-  tests/test_native_runtime_recall.py
-  tests/test_native_runtime_response_status.py
-  tests/test_native_runtime_terminal_latch.py
-  tests/test_native_bridge_close_and_teardown.py
-  tests/test_native_bridge_protocol_framing.py
-  tests/test_native_bridge_capability_contract.py
-  tests/test_native_bridge_golden_frames.py
-  tests/test_voice_clip_transport.py
-  tests/test_voice_excerpt_audio.py
-  tests/test_voice_inference_worker.py
-  tests/test_voice_inference_worker_protocol.py
-  tests/test_voice_inference_command_liveness.py
-  tests/test_voice_excerpt_embeddings.py
-  tests/test_voice_reference_store.py
-  tests/test_voice_management.py
-  tests/test_mac_voices_settings_sibling.py
-  tests/test_native_bridge_stop_ordering_heartbeat.py
-  tests/test_native_inv3_responsiveness.py
-  tests/test_native_bridge_meter_backlog_postprocessing.py
-  tests/test_native_bridge_processing_backlog.py
-  tests/test_native_bridge_relaunch_handshake.py
-  tests/test_native_bridge_transport_guards.py
-  tests/test_native_bridge_hygiene_and_logging.py
-  tests/test_native_bridge_live_speaker_op.py
-  tests/test_native_bridge_live_speaker_deltas.py
-  tests/test_native_bridge_live_speaker_source_deltas.py
-  tests/test_mac_tui_parity_contract.py
-  tests/test_mac_tui_parity_receipt.py
-  tests/test_hooks_headless_contract.py
-  tests/test_trash_tombstones.py
-  tests/test_recording_document.py
-  tests/test_ios_mac_saved_recording.py
-  tests/test_recording_voice_assignments.py
-  tests/test_recording_voice_deltas.py
-  tests/test_recording_effective_snapshot.py
-  tests/test_recording_trash_admission.py
-  tests/test_recording_trash_inv5.py
-  tests/test_recording_export.py
-  tests/test_recording_export_storage.py
-  tests/test_recording_export_subtitles.py
-  tests/test_report_templates.py
-  tests/test_report_jobs.py
-  tests/test_recording_autoname.py
-  tests/test_live_speaker_publication.py
-  tests/test_speaker_assignment_consumers.py
-  tests/test_legacy_speaker_membership.py
-  tests/test_recording_projection_parity.py
-  tests/test_recording_snapshot_api.py
-  tests/test_recording_document_rollback.py
-  tests/test_recording_document_regressions.py
-  tests/test_recording_revision_capacity.py
-  tests/test_recording_document_live.py
-  tests/test_transcript_projection.py
-  tests/test_live_projection_index.py
-  tests/test_live_source_entries.py
-  tests/test_live_correction_rename.py
-  tests/test_native_runtime_recording_documents.py
-  tests/test_native_runtime_live_publication.py
-  tests/test_app.py
-  tests/test_jsonl_schema.py
-  tests/test_meeting_types.py
-  tests/test_mic_speaker_defaults.py
-  tests/test_recorder_lifecycle.py
-  tests/test_recorder_silence_drain.py
-  tests/test_recorder_writer_resilience.py
-  tests/test_recorder_batch_buffer.py
-  tests/test_recorder_durable_close.py
-  tests/test_recorder_restart_stream.py
-  tests/test_repo_policy.py
-  tests/test_check_file_size.py
-  tests/test_no_stray_build_artifacts.py
-  tests/test_xcodebuild_derived_data_policy.py
-  tests/test_sensitive_content.py
-  tests/test_restart_phase_hook.py
-  tests/test_session_creation.py
-  tests/test_session_compression.py
-  tests/test_session_active_marker.py
-  tests/test_session_resolve_audio_path.py
-  tests/test_marker_liveness.py
-  tests/test_setup.py
-  tests/test_startup_imports_and_env.py
-  tests/test_third_party_telemetry.py
-  tests/test_tui_retirement.py
-  tests/test_startup_main_wiring.py
-  tests/test_startup_transcriber_review.py
-  tests/test_startup_logging_detection.py
-  tests/test_suite_runner.py
-  tests/test_summarizer_discovery.py
-  tests/test_summarizer_prompt.py
-  tests/test_summarizer_generation.py
-  tests/test_summary_output_check.py
-  tests/test_summary_prompt_precedence.py
-  tests/test_summary_version_stats.py
-  tests/test_summary_storage_dedupe.py
-  tests/test_summary_pdf_switch.py
-  tests/test_summarizer_backend.py
-  tests/test_summarizer_targeted_edit.py
-  tests/test_summarizer_segments.py
-  tests/test_summary_review.py
-  tests/test_legacy_summary_compatibility.py
-  tests/test_legacy_summary_producers.py
-  tests/test_task_review.py
-  tests/test_task_review_no_tasks.py
-  tests/test_followup_time.py
-  tests/test_entity_reconcile.py
-  tests/test_processing_steps.py
-  tests/test_diarization_failure_retry.py
-  tests/test_sys_audio.py
-  tests/test_system_audio_terminal_integrity.py
-  tests/test_system_routing_boundary.py
-  tests/test_audio_tap.py
-  tests/test_pipeline.py
-  tests/test_session_pipeline_sequencing.py
-  tests/test_session_pipeline_parity.py
-  tests/test_session_pipeline_segments.py
-  tests/test_segments.py
-  tests/test_transcriber.py
-  tests/test_transcript_words.py
-  tests/test_batching.py
-  tests/test_capture_submit_metric.py
-  tests/test_mic_drain_instrumentation.py
-  tests/test_batch_policy.py
-  tests/test_batch_jobs.py
-  tests/test_batch_terminal_integrity.py
-  tests/test_stt_gap_sidecar.py
-  tests/test_devices.py
-  tests/test_capture.py
-  tests/test_audio_plane.py
-  tests/test_stt_backend.py
-  tests/test_app_infobar.py
-  tests/test_app_notes_submission.py
-  tests/test_app_notes_counts_display.py
-  tests/test_app_notes_speakers_rename.py
-  tests/test_app_notes_label.py
-  tests/test_app_notes_bare_sp.py
-  tests/test_app_shutdown_dispatch.py
-  tests/test_app_shutdown_flush_finalize.py
-  tests/test_app_shutdown_circuit_flush.py
-  tests/test_app_shutdown_post_exit.py
-  tests/test_app_shutdown_discard_quit.py
-  tests/test_app_pending_batch_marker.py
-  tests/test_app_interrupted_sessions.py
-  tests/test_native_interrupted_session_recovery.py
-  tests/test_aec_warmup_analyzer.py
-  tests/test_analyze_capture_quality.py
-  tests/test_log_format.py
-  tests/test_logs_merge.py
-  tests/test_device_switch_analyzer.py
-  tests/test_shutdown_steps.py
-  tests/test_app_rotation_guard.py
-  tests/test_app_segment_rotation.py
-  tests/test_app_recording_lifecycle.py
-  tests/test_app_recording_ui_state.py
-  tests/test_app_recording_preflight.py
-  tests/test_app_recording_pause_resume.py
-  tests/test_app_recording_rotation.py
-  tests/test_app_pause_resume.py
-  tests/test_app_vad_events.py
-  tests/test_app_echo_ordering.py
-  tests/test_app_sys_audio.py
-  tests/test_app_mute_controls.py
-  tests/test_app_sys_vad.py
-  tests/test_app_context_menu.py
-  tests/test_diarizer_notes_and_paths.py
-  tests/test_diarizer_label_events.py
-  tests/test_diarizer_label_provenance.py
-  tests/test_diarizer_channel_cleanup.py
-  tests/test_diarizer_embeddings.py
-  tests/test_diarizer_load_pipeline.py
-  tests/test_diarizer_waveform_input.py
-  tests/test_speaker_bootstrap_rename_failure.py
-  tests/test_replay_test_segment.py
-  tests/test_report.py
-  tests/test_report_selected_summary.py
-  tests/test_config.py
-  tests/test_tap_routing.py
-  tests/test_tap_routing_owner.py
-  tests/test_tap_readback_diagnostics.py
-  tests/test_audio_app_inventory.py
-  tests/test_app_audio_qualification.py
-  tests/test_app_audio_recorder_host.py
-  tests/test_routing_activation.py
-  tests/test_inv9_single_tap.py
-  tests/test_aec_mic_selection.py
-  tests/test_capture_visibility.py
-  tests/test_capture_topology_poll.py
-  tests/test_audio_util.py
-  tests/test_chunk_buffer.py
-  tests/test_source_span_buffer.py
-  tests/test_turn_sample_clock.py
-  tests/test_batch_turn_clock.py
-  tests/test_live_producer_wiring.py
-  tests/test_live_diarization_ipc.py
-  tests/test_live_diarization_worker.py
-  tests/test_poststop_reconciliation.py
-  tests/test_source_clock_feed.py
-  tests/test_aec_capture_lifecycle.py
-  tests/test_aec_terminal_integrity.py
-  tests/test_aec_capture_stream.py
-  tests/test_aec_capture_corpus_hook.py
-  tests/test_aec_capture_engine.py
-  tests/test_mic_residual_echo_drain.py
-  tests/test_aec_far_tee.py
-  tests/test_sys_tee_rotation.py
-  tests/test_aec_recovery_policy.py
-  tests/test_app_aec_routing_stt_source.py
-  tests/test_app_aec_routing_teardown_rebuild.py
-  tests/test_app_aec_routing_identity_rotation.py
-  tests/test_app_aec_routing_recovery_tiers.py
-  tests/test_app_aec_routing_recovery_grace_periods.py
-  tests/test_app_aec_routing_recovery_logging.py
-  tests/test_app_aec_routing_fast_detect.py
-  tests/test_app_aec_start_stamp.py
-  tests/test_app_warmup_threshold.py
-  tests/test_app_rebuild_generation.py
-  tests/test_app_discard_teardown.py
-  tests/test_coreaudio_helpers.py
-  tests/test_html_report_core.py
-  tests/test_html_report_flags.py
-  tests/test_html_report_print_mode.py
-  tests/test_footer_marker.py
-  tests/test_speaker_review_prompt_basics.py
-  tests/test_speaker_review_library_prefill.py
-  tests/test_speaker_review_admit_provenance.py
-  tests/test_speaker_review_live_multi_segment.py
-  tests/test_speaker_review_decisions.py
-  tests/test_pdf_report.py
-  tests/test_speaker_library_persistence.py
-  tests/test_speaker_library_matching.py
-  tests/test_speaker_library_management.py
-  tests/test_speaker_library_validation.py
-  tests/test_speaker_library_concurrency.py
-  tests/test_speaker_bootstrap_discovery.py
-  tests/test_speaker_bootstrap_artifacts.py
-  tests/test_speaker_bootstrap_precompute_mocked.py
-  tests/test_speaker_bootstrap_precompute_basic.py
-  tests/test_speaker_bootstrap_label_loop.py
-  tests/test_speaker_bootstrap_calibration.py
-  tests/test_speaker_bootstrap_management.py
-  tests/test_speaker_recall.py
-  tests/test_cleanup.py
-  tests/test_tcc_spike_harness.py
-  tests/test_functional_transcription.py
-  tests/test_native_pipeline_harness.py
-  tests/test_speech_stack_smoke.py
-  tests/test_efficacy_corpus_schema.py
-  tests/test_corpus_replay_seam.py
-  tests/test_corpus_replay_sys_seam.py
-  tests/test_efficacy_vad_streak_variation.py
-  tests/test_efficacy_speech_preservation.py
-  tests/test_efficacy_knob_sweep.py
-  tests/test_efficacy_boundary_drain_driver.py
-  tests/test_efficacy_baseline_fixture.py
-  tests/test_a26_activation_candidate_smoke.py
-  tests/test_summary_pipeline_consumers.py
-  tests/test_summary_projection.py
-  tests/test_native_summary_versions.py
-  tests/test_archive_component_jobs.py
-  tests/test_archive_model_cancellation.py
-  tests/test_summary_child_timeout.py
-  tests/test_archive_job_path.py
-  tests/test_summary_templates.py
-  tests/test_summary_context_plan.py
-  tests/test_summary_live_draft.py
-  tests/test_summary_prompt_shape.py
-  tests/test_summary_live_speaker_names.py
-  tests/test_summary_roster.py
-  tests/test_roster_corrections.py
-  tests/test_summary_snapshot_paging.py
-  tests/test_release_blockers.py
-  tests/test_local_model_connections.py
-  tests/test_service_summarizer.py
-  tests/test_service_job_snapshots.py
-  tests/test_service_endpoint_peer_auth.py
-  tests/test_live_speaker_labels.py
-  tests/test_live_speaker_roster.py
-  tests/test_live_speaker_roster_runtime.py
-  tests/test_live_speaker_roster_detection.py
-  tests/test_live_speaker_roster_corrections.py
-  tests/test_live_speaker_reply_split.py
-  tests/test_live_speaker_roster_placeholders.py
-  tests/test_live_speaker_split.py
-  tests/test_live_speaker_detection.py
-  tests/test_live_speaker_resilience.py
-  tests/test_live_speaker_changes.py
-  tests/test_live_speaker_provisional.py
-  tests/test_live_speaker_authority.py
-  tests/test_live_speaker_naming.py
-  tests/test_live_speaker_fold_carry.py
-  tests/test_live_speaker_journal_reads.py
-  tests/test_live_speaker_journal_view.py
-  tests/test_live_speaker_backfill_batch.py
-  tests/test_live_summary.py
-  tests/test_live_summary_append.py
-  tests/test_live_summary_activity.py
-  tests/test_live_summary_stop_lock.py
-  tests/test_live_summary_child.py
-  tests/test_live_summary_grammar.py
-  tests/test_host_tested_versions.py
-  tests/test_live_summary_label_names.py
-  tests/test_live_summary_requests.py
-  tests/test_live_summary_pass_a_stale.py
-  tests/test_meeting_type_summary_policy.py
-  tests/test_live_summary_speaker_prefix.py
-  tests/test_live_summary_structural_scope.py
-  tests/test_live_summary_annotations.py
-  tests/test_live_transcript_projection.py
-  tests/test_live_transcript_format.py
-  tests/test_native_runtime_live_summary.py
-  tests/test_live_summary_transport.py
-  tests/test_native_runtime_live_speakers.py
-)
+# --- Discover test files ---
+# Every tests/**/test_*.py runs unless tests/suite_excludes.txt names it with a
+# reason. A new test file is in the gate the moment it exists.
+EXCLUDES_FILE="tests/suite_excludes.txt"
+EXCLUDED=()
+if [ -f "$EXCLUDES_FILE" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    entry="${line%%#*}"
+    entry="${entry#"${entry%%[![:space:]]*}"}"
+    entry="${entry%"${entry##*[![:space:]]}"}"
+    if [ -z "$entry" ]; then
+      continue
+    fi
+    if [ ! -f "$entry" ]; then
+      # A stale exclude would claim to remove something that no longer exists.
+      echo "Invalid $EXCLUDES_FILE: '$entry' does not exist" >&2
+      exit 2
+    fi
+    EXCLUDED+=("$entry")
+  done < "$EXCLUDES_FILE"
+fi
+
+is_excluded() {
+  local candidate="$1" entry
+  for entry in ${EXCLUDED[@]+"${EXCLUDED[@]}"}; do
+    if [ "$entry" = "$candidate" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+TEST_FILES=()
+while IFS= read -r f; do
+  if ! is_excluded "$f"; then
+    TEST_FILES+=("$f")
+  fi
+done < <(find tests -type f -name 'test_*.py' -not -path '*/__pycache__/*' 2>/dev/null | LC_ALL=C sort)
+
+if [ "${#TEST_FILES[@]}" -eq 0 ]; then
+  # Fail closed: an empty discovery must never read as a passing suite.
+  echo "No test files discovered under tests/" >&2
+  exit 2
+fi
 
 if [ -n "${SCARECROW_TEST_FILES+x}" ]; then
   if [ -z "$SCARECROW_TEST_FILES" ]; then
@@ -585,12 +226,18 @@ if [ -n "${SCARECROW_TEST_FILES+x}" ]; then
       fi
     done
     if [ "$found" -eq 0 ]; then
-      echo "Invalid SCARECROW_TEST_FILES: unregistered file '$f_trimmed'" >&2
+      echo "Invalid SCARECROW_TEST_FILES: unregistered file '$f_trimmed' (not under tests/ as test_*.py, or listed in $EXCLUDES_FILE)" >&2
       exit 2
     fi
     selected_files+=("$f_trimmed")
   done
   TEST_FILES=("${selected_files[@]}")
+fi
+
+if [ "${SCARECROW_TEST_LIST:-}" = "1" ]; then
+  # Print the files this invocation would run, one per line, and run nothing.
+  printf '%s\n' "${TEST_FILES[@]}"
+  exit 0
 fi
 
 if [ -n "${SCARECROW_PYTEST_REPORT:-}" ]; then
@@ -607,16 +254,21 @@ if [[ ! "$PER_TEST_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 MAX_PARALLEL=${SCARECROW_TEST_JOBS:-8}  # cap concurrent test processes
+if [[ ! "$MAX_PARALLEL" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Invalid SCARECROW_TEST_JOBS: expected a positive integer" >&2
+  exit 2
+fi
 
 PASSED=0
 FAIL_FILES=()
 
-# Arrays to track the current batch of running jobs
-BATCH_PIDS=()
-BATCH_FILES=()
-BATCH_LOGS=()
-BATCH_STARTS=()
-BATCH_UPDATES=()
+# Parallel arrays describing exactly the jobs still running. The signal trap
+# kills from JOB_PIDS, so a collected job is removed from every array at once.
+JOB_PIDS=()
+JOB_FILES=()
+JOB_LOGS=()
+JOB_STARTS=()
+JOB_UPDATES=()
 
 signal_job() {
   # Send a signal to the job's process group, or to the pid if no group is alive.
@@ -631,19 +283,19 @@ signal_job() {
 collect_job() {
   # Inspect one job; return 1 while it is still within its launch-time budget.
   local idx="$1"
-  local pid="${BATCH_PIDS[$idx]}"
-  local f="${BATCH_FILES[$idx]}"
-  local logfile="${BATCH_LOGS[$idx]}"
-  local started="${BATCH_STARTS[$idx]}"
+  local pid="${JOB_PIDS[$idx]}"
+  local f="${JOB_FILES[$idx]}"
+  local logfile="${JOB_LOGS[$idx]}"
+  local started="${JOB_STARTS[$idx]}"
 
   local elapsed rc=""
   elapsed=$((SECONDS - started))
   if ! kill -0 "$pid" 2>/dev/null; then
     wait "$pid" 2>/dev/null && rc=0 || rc=$?
   elif [ "$elapsed" -lt "$PER_TEST_TIMEOUT" ]; then
-    if [ $((elapsed - ${BATCH_UPDATES[$idx]})) -ge 15 ]; then
+    if [ $((elapsed - ${JOB_UPDATES[$idx]})) -ge 15 ]; then
       echo "WAIT: $f (${elapsed}s elapsed)"
-      BATCH_UPDATES[$idx]="$elapsed"
+      JOB_UPDATES[$idx]="$elapsed"
     fi
     return 1
   fi
@@ -670,47 +322,57 @@ collect_job() {
   return 0
 }
 
-collect_batch() {
-  local remaining="${#BATCH_PIDS[@]}" i
-  local -a collected=()
-  while [ "$remaining" -gt 0 ]; do
-    for i in "${!BATCH_PIDS[@]}"; do
-      if [ "${collected[$i]:-0}" -eq 0 ] && collect_job "$i"; then
-        collected[$i]=1
-        remaining=$((remaining - 1))
-      fi
-    done
-    if [ "$remaining" -gt 0 ]; then
-      sleep 1
+reap_jobs() {
+  # Collect every finished or timed-out job; REAPED counts how many freed a slot.
+  local i
+  local -a pids=() files=() logs=() starts=() updates=()
+  REAPED=0
+  for i in "${!JOB_PIDS[@]}"; do
+    if collect_job "$i"; then
+      REAPED=$((REAPED + 1))
+    else
+      pids+=("${JOB_PIDS[$i]}")
+      files+=("${JOB_FILES[$i]}")
+      logs+=("${JOB_LOGS[$i]}")
+      starts+=("${JOB_STARTS[$i]}")
+      updates+=("${JOB_UPDATES[$i]}")
     fi
   done
+  JOB_PIDS=(${pids[@]+"${pids[@]}"})
+  JOB_FILES=(${files[@]+"${files[@]}"})
+  JOB_LOGS=(${logs[@]+"${logs[@]}"})
+  JOB_STARTS=(${starts[@]+"${starts[@]}"})
+  JOB_UPDATES=(${updates[@]+"${updates[@]}"})
 }
 
-# Launch test files in batches of MAX_PARALLEL
-for f in "${TEST_FILES[@]}"; do
-  logfile="$TMPDIR_LOGS/$(basename "$f" .py).log"
+launch_job() {
+  local f="$1" logfile
+  shift
+  logfile="$TMPDIR_LOGS/${f//\//__}.log"
   run_pytest "$@" "$f" > "$logfile" 2>&1 &
-  BATCH_PIDS+=($!)
-  BATCH_FILES+=("$f")
-  BATCH_LOGS+=("$logfile")
-  BATCH_STARTS+=("$SECONDS")
-  BATCH_UPDATES+=(0)
+  JOB_PIDS+=($!)
+  JOB_FILES+=("$f")
+  JOB_LOGS+=("$logfile")
+  JOB_STARTS+=("$SECONDS")
+  JOB_UPDATES+=(0)
   echo "RUN: $f (timeout ${PER_TEST_TIMEOUT}s)"
+}
 
-  # When we hit the cap, wait for all current jobs before launching more
-  if [ "${#BATCH_PIDS[@]}" -ge "$MAX_PARALLEL" ]; then
-    collect_batch
-    BATCH_PIDS=()
-    BATCH_FILES=()
-    BATCH_LOGS=()
-    BATCH_STARTS=()
-    BATCH_UPDATES=()
+# Sliding window: start the next file as soon as any running file finishes,
+# keeping MAX_PARALLEL busy instead of waiting for the slowest of a batch.
+# Bash 3.2 has no `wait -n`, so finished jobs are found by polling.
+NEXT=0
+TOTAL=${#TEST_FILES[@]}
+while [ "$NEXT" -lt "$TOTAL" ] || [ "${#JOB_PIDS[@]}" -gt 0 ]; do
+  while [ "$NEXT" -lt "$TOTAL" ] && [ "${#JOB_PIDS[@]}" -lt "$MAX_PARALLEL" ]; do
+    launch_job "${TEST_FILES[$NEXT]}" "$@"
+    NEXT=$((NEXT + 1))
+  done
+  reap_jobs
+  if [ "$REAPED" -eq 0 ]; then
+    sleep 0.2
   fi
 done
-
-# Collect any remaining jobs from the final batch
-collect_batch
-BATCH_PIDS=()
 
 echo ""
 if [ "$FAILED" -ne 0 ]; then
