@@ -395,6 +395,7 @@ TEST_FILES=(
   tests/test_speaker_bootstrap_rename_failure.py
   tests/test_replay_test_segment.py
   tests/test_report.py
+  tests/test_report_selected_summary.py
   tests/test_config.py
   tests/test_tap_routing.py
   tests/test_tap_routing_owner.py
