@@ -22,6 +22,8 @@ class BatchJobLedger:
         self.queues: dict[str, list[Future]] = {"mic": [], "sys": []}
         self.spans: dict[Future, object] = {}
         self.job_tokens: dict[Future, object] = {}
+        # Detection PCM tail per job, so flush and terminal turns carry it too.
+        self.pcm: dict[Future, object] = {}
         self.published: dict[object, object] = {}
         self.lock = threading.RLock()
         self.shutdown_thread: threading.Thread | None = None
@@ -47,13 +49,21 @@ class BatchJobLedger:
             return self.executor
 
     def track(
-        self, future: Future, source: str, elapsed: int, spans=None, token=None
+        self,
+        future: Future,
+        source: str,
+        elapsed: int,
+        spans=None,
+        token=None,
+        *,
+        pcm=None,
     ) -> None:
         with self.lock:
             self._guard_mutation()
             self.futures.add(future)
             self.meta[future] = (source, elapsed)
             self.spans[future] = spans
+            self.pcm[future] = pcm
             if token is not None:
                 self.job_tokens[future] = token
 
@@ -66,6 +76,7 @@ class BatchJobLedger:
             self.futures.discard(future)
             self.meta.pop(future, None)
             self.spans.pop(future, None)
+            self.pcm.pop(future, None)
             token = self.job_tokens.pop(future, None)
             self.published.pop(token, None)
 
@@ -77,6 +88,7 @@ class BatchJobLedger:
             self.queues["mic"].clear()
             self.queues["sys"].clear()
             self.spans.clear()
+            self.pcm.clear()
             self.job_tokens.clear()
             self.published.clear()
 

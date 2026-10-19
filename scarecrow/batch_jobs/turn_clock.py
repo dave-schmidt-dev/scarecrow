@@ -26,8 +26,9 @@ DETECTION_PCM_SECONDS = 30  # PCM retained per job for live speaker detection
 class BatchTurn:
     """One transcription result paired with the span map frozen at submission.
 
-    ``pcm`` is the job's submitted audio tail (live speaker detection only); it
-    never takes part in equality and is absent on flush/terminal turns.
+    ``pcm`` is the job's submitted audio tail (live speaker detection only),
+    carried by worker, final-flush and terminal turns alike; it never takes
+    part in equality.
     """
 
     source: str

@@ -257,3 +257,40 @@ def test_new_recording_never_applies_prior_session_line_ids():
     binder.begin("rec-b", "b", FakeSession())
     result = binder(BatchTurn("mic", "hi", 3, span_map(0)))
     assert result["kind"] == "unpersisted"
+
+
+def _assert_detection_pcm(turns, audio):
+    assert turns, "no turn reached the live sink"
+    for turn in turns:
+        assert turn.pcm is not None, f"{turn.source} turn lost its detection PCM"
+        assert len(turn.pcm) == len(audio)
+
+
+def test_final_flush_turns_carry_detection_pcm():
+    from tests.test_batching import AUDIO, FakeRecorder
+
+    turns = []
+    core = coordinator(turns)
+    core._bindings.transcriber = FlushTranscriber()
+    tail = FakeRecorder(drain_buffer_result=AUDIO)
+    core._flush_final(tail, FakeRecorder(drain_buffer_result=AUDIO), include_ui=False)
+    core._jobs.close(wait=True)
+    assert [turn.source for turn in turns] == ["mic", "sys"]
+    _assert_detection_pcm(turns, AUDIO)
+
+
+def test_terminal_tail_and_staged_turns_carry_detection_pcm():
+    from tests.test_batch_terminal_integrity import coordinator as terminal
+    from tests.test_batch_terminal_integrity import terminate
+    from tests.test_batching import AUDIO, FakeRecorder
+
+    cap, _transcripts, turns = terminal()
+    core = cap._impl
+    core._bindings.transcriber.transcribe_batch = lambda *_a, **_k: "staged"
+    cap.submit("mic", AUDIO, 1)
+    core._mic_future.result(timeout=1)
+    assert not turns, "the worker published; nothing left for terminal staging"
+    outcome = terminate(cap, None, FakeRecorder(drain_buffer_result=AUDIO))
+    assert outcome.ok
+    assert [turn.source for turn in turns] == ["mic", "sys"]
+    _assert_detection_pcm(turns, AUDIO)

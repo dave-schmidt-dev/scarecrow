@@ -329,7 +329,14 @@ class _BatchCoordinatorCore(
                 self._sys_future = future
         # Keep in shared set for shutdown drain, with metadata for correct
         # attribution.
-        self._jobs.track(future, source, elapsed, frozen_spans, job_token)
+        self._jobs.track(
+            future,
+            source,
+            elapsed,
+            frozen_spans,
+            job_token,
+            pcm=detection_pcm(audio, self._sample_rate()),
+        )
         return True
 
     def _reap(self) -> None:
