@@ -179,12 +179,19 @@ public final class ScarecrowFileLogSink: ScarecrowLogSink, @unchecked Sendable {
         flushThreshold: Int = 8 << 10,
         flushLevel: ScarecrowLogLevel = .warning
     ) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try ScarecrowPrivateFiles.createDirectory(at: directory)
         self.fileURL = directory.appendingPathComponent(name, isDirectory: false)
         self.maximumBytes = max(4 << 10, maximumBytes)
         self.retainedFiles = max(0, retainedFiles)
         self.flushThreshold = max(1, flushThreshold)
         self.flushLevel = flushLevel
+        // The log directory is the app's own, so logs written before files were
+        // owner-only are tightened too, rotated generations included.
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: ScarecrowPrivateFiles.directoryPermissions], ofItemAtPath: directory.path)
+        for url in rotatedURLs.dropFirst() where FileManager.default.fileExists(atPath: url.path) {
+            try? ScarecrowPrivateFiles.restrictFile(at: url)
+        }
         io.sync { openOnQueue() }
     }
 
@@ -253,8 +260,11 @@ public final class ScarecrowFileLogSink: ScarecrowLogSink, @unchecked Sendable {
 
     private func openOnQueue() {
         let manager = FileManager.default
-        if !manager.fileExists(atPath: fileURL.path) {
-            manager.createFile(atPath: fileURL.path, contents: nil)
+        if manager.fileExists(atPath: fileURL.path) {
+            // A log written before files were owner-only keeps its old mode otherwise.
+            try? ScarecrowPrivateFiles.restrictFile(at: fileURL)
+        } else {
+            ScarecrowPrivateFiles.createFile(at: fileURL)
         }
         handle = try? FileHandle(forWritingTo: fileURL)
         bytesOnDisk = Int((try? handle?.seekToEnd()) ?? 0 ?? 0)

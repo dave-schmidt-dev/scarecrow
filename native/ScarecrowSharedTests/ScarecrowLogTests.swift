@@ -103,6 +103,48 @@ final class ScarecrowLogTests: XCTestCase {
         )
     }
 
+    func testTheLogDirectoryAndFileAreOwnerOnly() throws {
+        let sink = try ScarecrowFileLogSink(directory: directory)
+        sink.write(ScarecrowLogRecord(
+            timestamp: Date(), level: .warning, category: ScarecrowLogCategory.audio, message: "private"))
+
+        XCTAssertEqual(try mode(of: directory), 0o700)
+        XCTAssertEqual(try mode(of: sink.fileURL), 0o600)
+    }
+
+    func testAnExistingWorldReadableLogIsTightenedOnOpen() throws {
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        let file = directory.appendingPathComponent("scarecrow.log")
+        let rotated = directory.appendingPathComponent("scarecrow.log.1")
+        for url in [file, rotated] {
+            XCTAssertTrue(FileManager.default.createFile(
+                atPath: url.path, contents: Data("old\n".utf8), attributes: [.posixPermissions: 0o644]))
+        }
+
+        _ = try ScarecrowFileLogSink(directory: directory)
+
+        XCTAssertEqual(try mode(of: directory), 0o700)
+        XCTAssertEqual(try mode(of: file), 0o600)
+        XCTAssertEqual(try mode(of: rotated), 0o600)
+    }
+
+    func testPrivateFileHelpersApplyOwnerOnlyModes() throws {
+        let nested = directory.appendingPathComponent("a/b", isDirectory: true)
+        try ScarecrowPrivateFiles.createDirectory(at: nested)
+        let file = nested.appendingPathComponent("data.json")
+        try Data("{}".utf8).writeOwnerOnly(to: file)
+
+        XCTAssertEqual(try mode(of: directory), 0o700)
+        XCTAssertEqual(try mode(of: nested), 0o700)
+        XCTAssertEqual(try mode(of: file), 0o600)
+    }
+
+    private func mode(of url: URL) throws -> Int {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        return try XCTUnwrap(attributes[.posixPermissions] as? Int) & 0o777
+    }
+
     func testEveryRotatedURLIsEnumeratedForRetrieval() throws {
         let sink = try ScarecrowFileLogSink(directory: directory, retainedFiles: 3)
         XCTAssertEqual(
