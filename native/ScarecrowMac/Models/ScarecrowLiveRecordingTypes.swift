@@ -188,7 +188,9 @@ public struct ScarecrowLiveMirror: Equatable, Sendable {
     public private(set) var projectionDigest: String?
     public private(set) var state: ScarecrowLiveSyncState = .live
     public private(set) var entries: [String: ScarecrowLiveEntry] = [:]
-    public private(set) var order: [String] = []
+    /// Entries in arrival order, kept current per delta so readers never rebuild it.
+    public private(set) var orderedEntries: [ScarecrowLiveEntry] = []
+    private var positions: [String: Int] = [:]
     public private(set) var lastRejection: String?
     /// A document read that arrived before its `resync` event (separate wire queues).
     public private(set) var pendingDocument: PendingDocument?
@@ -203,7 +205,6 @@ public struct ScarecrowLiveMirror: Equatable, Sendable {
         self.address = address
     }
 
-    public var orderedEntries: [ScarecrowLiveEntry] { order.compactMap { entries[$0] } }
     public func isStale(address candidate: String) -> Bool { staleAddresses.contains(candidate) }
 
     /// A reconnect replays or drops events; the baseline can no longer be trusted.
@@ -282,10 +283,22 @@ public struct ScarecrowLiveMirror: Equatable, Sendable {
         return true
     }
 
+    /// A repeated id keeps its first position and its last value.
     private mutating func replaceEntries(_ document: [ScarecrowLiveEntry]) {
-        entries = Dictionary(document.map { ($0.entryID, $0) }, uniquingKeysWith: { $1 })
-        order = []
-        for entry in document where !order.contains(entry.entryID) { order.append(entry.entryID) }
+        entries = [:]
+        orderedEntries = []
+        positions = [:]
+        for entry in document { upsert(entry) }
+    }
+
+    private mutating func upsert(_ entry: ScarecrowLiveEntry) {
+        entries[entry.entryID] = entry
+        if let at = positions[entry.entryID] {
+            orderedEntries[at] = entry
+        } else {
+            positions[entry.entryID] = orderedEntries.count
+            orderedEntries.append(entry)
+        }
     }
 
     private mutating func applyDelta(_ update: ScarecrowLiveUpdate, seq: Int) -> ScarecrowLiveOutcome {
@@ -298,12 +311,12 @@ public struct ScarecrowLiveMirror: Equatable, Sendable {
         if !prefixMatches { return requireResync("prefix_mismatch") }
         if delta.truncated { return requireResync("truncated") }
         if delta.baseProjectionDigest != projectionDigest { return requireResync("projection_mismatch") }
-        for entry in delta.changed {
-            if entries[entry.entryID] == nil { order.append(entry.entryID) }
-            entries[entry.entryID] = entry
+        for entry in delta.changed { upsert(entry) }
+        let removed = delta.removed.filter { entries.removeValue(forKey: $0) != nil }
+        if !removed.isEmpty {
+            orderedEntries.removeAll { entries[$0.entryID] == nil }
+            positions = Dictionary(uniqueKeysWithValues: orderedEntries.enumerated().map { ($1.entryID, $0) })
         }
-        for id in delta.removed { entries[id] = nil }
-        order.removeAll { entries[$0] == nil }
         lastSeq = seq
         count = newCount
         prefixDigest = update.prefixDigest

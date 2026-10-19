@@ -335,10 +335,8 @@ def test_mac_transcript_preserves_time_and_original_entries_in_speaker_blocks() 
         "turns: model.captureSpeakerTurns ?? [], annotations: model.savedAnnotations,"
         in held
     )
-    assert "entries: model.captureLiveMirror?.orderedEntries ?? []" in held
-    assert (
-        "excluded: model.liveExcludedEntries, splits: model.liveSpeakerSplits" in held
-    )
+    # Run breaks come from the same memoized ordering pass as the turns.
+    assert "breaks: model.captureSpeakerBreaks))" in held
     assert "Text(ScarecrowSpeakerTurnRow.elapsedLabel(block.first.elapsed))" in mac
     assert "ForEach(block.turns) { turn in" in mac
     assert "ScarecrowSpeakerTurnRow(" in mac
