@@ -339,6 +339,7 @@ TEST_FILES=(
   tests/test_legacy_summary_compatibility.py
   tests/test_legacy_summary_producers.py
   tests/test_task_review.py
+  tests/test_task_review_no_tasks.py
   tests/test_followup_time.py
   tests/test_entity_reconcile.py
   tests/test_processing_steps.py

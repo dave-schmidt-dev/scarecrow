@@ -933,7 +933,9 @@ individual rows can be removed. **No tasks** clears every row; **Accept** saves
 the page's summary and remaining tasks. Row edits and removals save directly
 without asking the model to revise them. One **Corrections** box and **Apply
 Corrections** revise the summary and tasks together, then show another review
-round. Apply or clear typed corrections before Accept becomes available.
+round. A correction that only says no tasks are wanted ("No tasks needed",
+"remove all tasks") clears every row without asking the model. Apply or clear
+typed corrections before Accept becomes available.
 Task name spellings are reconciled with Participants, notes and the summary;
 the page lists spelling changes and leaves ambiguous or unknown names alone.
 A failed correction shows a warning above Corrections and keeps the prior

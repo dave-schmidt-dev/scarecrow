@@ -190,6 +190,7 @@ def run_native_post_session_pipeline(
             render_html_and_pdf_from_disk,
         )
         from scarecrow.summary_review import review_summary_version_with_decision
+        from scarecrow.task_review import log as task_log
         from scarecrow.task_review import review_tasks_with_decision
 
         session.stamp_active_phase(PHASE_REVIEW)
@@ -219,8 +220,16 @@ def run_native_post_session_pipeline(
         current = contained_parent(session_dir, outcome.summary_path)
         if not outcome.reviewed:
             raise NativePipelineIncompleteError("legacy summary review incomplete")
+
+        def warn(message: str) -> None:
+            task_log.warning(message)
+            progress_callback(message)
+
         tasks_rewritten = review_tasks_with_decision(
-            session_dir, current, request_decision=controlled_request_decision
+            session_dir,
+            current,
+            request_decision=controlled_request_decision,
+            warn=warn,
         )
         exported = render_html_and_pdf_from_disk(
             session_dir,

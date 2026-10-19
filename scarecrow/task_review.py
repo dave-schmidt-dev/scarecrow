@@ -185,39 +185,61 @@ def review_tasks_with_decision(
 
     The native post-session review asks one unified decision instead
     (:func:`scarecrow.summary_review.review_summary_and_tasks`). An explicit
-    ``tasks`` list replaces the candidates. A ``replace`` note is free text
-    that only a model could apply, and no model is called here, so it keeps
-    the candidates and reports through *warn* (default: the module logger).
+    ``tasks`` list replaces the candidates. A correction is the note of a
+    ``replace`` answer or any other free-text value (the generic decision
+    card sends its typed text as the value). A correction that only says no
+    tasks are wanted (:func:`~scarecrow.review_rows.is_no_tasks_correction`)
+    clears the tasks. Any other correction needs a model, and none is called
+    here, so it reports through *warn* (default: the module logger; the native
+    pipeline also routes it to the recorder status) and asks again under
+    ``task-review-<n>`` with ``notice: "correction_failed"``, the candidates
+    unchanged. A plain accept keeps them.
     """
+    from scarecrow.review_rows import is_no_tasks_correction
+    from scarecrow.summary_review import CORRECTION_FAILED
+
     candidates = collect_task_candidates(session_dir, summary_path)
-    result = request_decision(
-        "task",
-        "Review action items",
-        request_id="task-review",
-        options=("accept", "replace"),
-        context={"tasks": [item["text"] for item in candidates]},
-    )
-    if result is None:
-        raise NativePipelineIncompleteError("task decision timed out")
-    if not result.accepted:
-        raise NativePipelineIncompleteError("task review was not accepted")
-    value = result.value
-    raw_tasks = (
-        value.get("tasks")
-        if isinstance(value, dict)
-        else value
-        if isinstance(value, list)
-        else None
-    )
-    if isinstance(raw_tasks, list):
-        tasks = [str(item).strip() for item in raw_tasks if str(item).strip()]
-    else:
-        tasks = [str(item["text"]) for item in candidates]
-        if str(value).casefold() == "replace":
-            (warn or log.warning)(
-                f"Task corrections were not applied; kept the original "
-                f"{len(tasks)} task(s)."
-            )
+    tasks = [str(item["text"]) for item in candidates]
+    round_no = 0
+    while True:
+        context: dict[str, Any] = {"tasks": list(tasks)}
+        if round_no:
+            context["notice"] = CORRECTION_FAILED
+        result = request_decision(
+            "task",
+            "Review action items",
+            request_id=f"task-review-{round_no}" if round_no else "task-review",
+            options=("accept", "replace"),
+            context=context,
+        )
+        if result is None:
+            raise NativePipelineIncompleteError("task decision timed out")
+        if not result.accepted:
+            raise NativePipelineIncompleteError("task review was not accepted")
+        value = result.value
+        raw_tasks = (
+            value.get("tasks")
+            if isinstance(value, dict)
+            else value
+            if isinstance(value, list)
+            else None
+        )
+        if isinstance(raw_tasks, list):
+            tasks = [str(item).strip() for item in raw_tasks if str(item).strip()]
+            break
+        action = value.strip() if isinstance(value, str) else ""
+        replace = action.casefold() == "replace"
+        correction = (result.note or "") if replace else action
+        if is_no_tasks_correction(correction):
+            tasks = []
+            break
+        if not replace and action.casefold() in {"", "accept"}:
+            break
+        (warn or log.warning)(
+            f"Task corrections were not applied; kept the original "
+            f"{len(tasks)} task(s)."
+        )
+        round_no += 1
     write_reviewed_tasks(session_dir, summary_path, tasks)
     return True
 
@@ -320,7 +342,14 @@ def _refine_tasks_with_feedback(
     *,
     print_fn: Callable[..., None],
 ) -> list[dict[str, Any]]:
-    """Use the local LLM to revise the task list from freeform feedback."""
+    """Use the local LLM to revise the task list from freeform feedback.
+
+    Feedback that only says no tasks are wanted clears the list without a model.
+    """
+    from scarecrow.review_rows import is_no_tasks_correction
+
+    if is_no_tasks_correction(" ".join(feedback_lines)):
+        return []
     from scarecrow.summarizer import (
         _compute_ctx_size,
         _estimate_tokens,

@@ -351,6 +351,27 @@ final class ScarecrowReviewPageTests: XCTestCase {
         XCTAssertEqual(model.currentReviewDraft?.corrections, "Keep this.")
     }
 
+    /// TASK-REVIEW-NOT-SHOWN: the legacy task card re-asks with a notice after a typed
+    /// correction it cannot apply; the review page keeps showing its own notice.
+    func testTaskCardShowsAFailedTaskCorrectionOnTheReask() async throws {
+        let (bridge, model) = makeModel()
+        func task(_ id: String, notice: Any) -> [String: Any] {
+            ["request_id": id, "kind": "task", "prompt": "Review action items", "options": ["accept", "replace"],
+             "context": ["tasks": ["Send synthetic recap"], "notice": notice] as [String: Any]]
+        }
+        try bridge.ask(task("task-review", notice: NSNull()))
+        XCTAssertNil(model.pendingDecisionNotice)
+        try bridge.ask(ReviewWire.request("review-v2-t-1", notice: "correction_failed"))
+        XCTAssertNil(model.pendingDecisionNotice, "The review page shows its own notice")
+        try bridge.ask(task("task-review-1", notice: "correction_failed"))
+        XCTAssertEqual(model.pendingDecisionNotice, ScarecrowLocalRecorderViewModel.taskCorrectionFailedCopy)
+
+        let host = mount(model, capture: true)
+        let found = await accessibility(host, waitingFor: ["scarecrow.decision.correction-failed"])
+        XCTAssertEqual(found.first { $0.id == "scarecrow.decision.correction-failed" }?.label,
+                       ScarecrowLocalRecorderViewModel.taskCorrectionFailedCopy, "\(found.map(\.id).sorted())")
+    }
+
     func testFailedCorrectionCarriesTheDraftToTheReaskAndWarnsOnThePage() async throws {
         let (bridge, model) = makeModel()
         try bridge.ask(ReviewWire.request("review-v2-e-0"))

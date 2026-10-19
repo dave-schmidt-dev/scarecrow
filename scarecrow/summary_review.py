@@ -549,6 +549,8 @@ def review_summary_and_tasks(
     * no ``tasks`` keeps the current rows, ``tasks: []`` removes them all, and
       row edits apply with no model call; ``summary`` publishes a human body;
     * ``accept`` finishes with those rows (``feedback`` is ignored);
+    * ``edit`` whose whole ``feedback`` only says no tasks are wanted
+      ("No tasks needed") removes every row with no model call and re-asks;
     * ``edit`` with ``feedback`` calls ``regenerate_fn(rounds, attempt,
       parent)`` once, replaces the generated rows with the new summary's
       action items (TASK notes are not re-read, and a removed row never
@@ -565,6 +567,7 @@ def review_summary_and_tasks(
     :class:`NativePipelineIncompleteError`.
     """
     from scarecrow.review_rows import (
+        is_no_tasks_correction,
         parse_review_value,
         row_key,
         settle_rows,
@@ -620,6 +623,9 @@ def review_summary_and_tasks(
         if answer is None:
             continue
         edited = rows if answer.tasks is None else answer.tasks
+        no_tasks = answer.action == "edit" and is_no_tasks_correction(answer.feedback)
+        if no_tasks:
+            edited = []
         path = summary_path
         if answer.summary:
             parent, input_digest = _freeze_review(
@@ -638,7 +644,7 @@ def review_summary_and_tasks(
                 html_renderer=html_renderer,
                 pdf_adapter=pdf_adapter,
             )
-        corrected = answer.action == "edit" and bool(answer.feedback)
+        corrected = answer.action == "edit" and bool(answer.feedback) and not no_tasks
         candidates = edited
         if corrected:
             regenerated = _regenerate(
