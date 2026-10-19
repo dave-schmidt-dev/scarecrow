@@ -6,6 +6,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- Each Recordings row has a Move to Trash button beside its Transcript and Summary links. It uses the same confirmation as the context menu. When a recording is in progress, still processing, interrupted or unverified, the button is disabled and its tooltip says why.
+- The Recordings count names the active filter, for example "Interrupted: 7", and updates as the filter or search changes.
 - The Mac capture screen says why Start is unavailable, with one fix inline: Retry, Restart Recorder, Refresh or Open Microphone Settings. The empty transcript points at the same fix, and a pending Start reads Starting… on the ring and the status capsule.
 - A denied microphone shows a dismissible banner whose button opens Privacy & Security > Microphone directly. Returning to Scarecrow with access granted clears it.
 - A failed Process step reads "This step didn’t finish" and the panel offers Open in Recordings, which lands on that recording's recovery.
