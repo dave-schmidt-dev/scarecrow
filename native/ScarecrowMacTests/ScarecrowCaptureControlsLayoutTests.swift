@@ -121,6 +121,20 @@ final class ScarecrowCaptureControlsLayoutTests: XCTestCase {
         XCTAssertLessThanOrEqual(ringRect.maxY, mounted.host.bounds.maxY)
     }
 
+    /// CLEAR-MAC-6: the icon-only sidebar toggle keeps the shared 44-point hit area.
+    func testSidebarToggleKeepsTheSharedMinimumHitTarget() async throws {
+        enableAccessibility()
+        let mounted = try mount(windowWidth: 1280, summaryWidth: 420, collapsed: true)
+        await drain(mounted.host)
+
+        let toggleElement = await element(["scarecrow.header.sidebarToggle"], in: mounted.host)
+        let toggle = try XCTUnwrap(toggleElement, "The sidebar toggle must render")
+        let rect = try XCTUnwrap(frame(of: toggle, in: mounted.host))
+        let minimum = ScarecrowDesign.Metrics.minimumHitTarget
+        XCTAssertGreaterThanOrEqual(rect.width, minimum - 0.5, "Sidebar toggle \(rect)")
+        XCTAssertGreaterThanOrEqual(rect.height, minimum - 0.5, "Sidebar toggle \(rect)")
+    }
+
     // MARK: Harness
 
     private func mount(windowWidth: CGFloat, summaryWidth: Double, collapsed: Bool) throws -> Mounted {
