@@ -8,6 +8,7 @@ import json
 import os
 import uuid
 
+from scarecrow.atomic_io import full_fsync
 from scarecrow.recording_document import (
     DocumentConflictError,
     DocumentReadOnlyError,
@@ -181,12 +182,12 @@ class RootTrashLedger(RecordingFence):
                     with os.fdopen(fd, "w") as handle:
                         json.dump(token, handle, sort_keys=True, separators=(",", ":"))
                         handle.flush()
-                        os.fsync(handle.fileno())
+                        full_fsync(handle.fileno())
                     session_fd = os.open(
                         directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
                     )
                     try:
-                        os.fsync(session_fd)
+                        full_fsync(session_fd)
                     finally:
                         os.close(session_fd)
                     with self.transaction():

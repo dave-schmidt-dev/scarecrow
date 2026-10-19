@@ -8,6 +8,7 @@ import os
 import stat
 import uuid
 
+from scarecrow.atomic_io import full_fsync
 from scarecrow.recording_document import (
     DocumentCapacityError,
     DocumentConflictError,
@@ -84,7 +85,7 @@ def _write_file(fd, name, content):
             if count <= 0:
                 raise OSError("export write made no progress")
             remaining = remaining[count:]
-        os.fsync(handle)
+        full_fsync(handle)
     finally:
         os.close(handle)
 
@@ -155,7 +156,7 @@ def _publish(store, session, artifact, receipt):
     try:
         try:
             os.mkdir("exports", mode=0o700, dir_fd=session_fd)
-            os.fsync(session_fd)
+            full_fsync(session_fd)
         except FileExistsError:
             pass
         root_fd = os.open(
@@ -185,7 +186,7 @@ def _publish(store, session, artifact, receipt):
         )
         _write_file(stage_fd, name, artifact.content)
         _write_file(stage_fd, "manifest.json", manifest)
-        os.fsync(stage_fd)
+        full_fsync(stage_fd)
         with store._publish():
             # A cooperating publisher holds this same root lock; existing good
             # bundles are nonempty and never replaced by a directory rename.
@@ -193,7 +194,7 @@ def _publish(store, session, artifact, receipt):
                 return receipt
             os.rename(stage, artifact.export_id, src_dir_fd=root_fd, dst_dir_fd=root_fd)
             stage = None
-            os.fsync(root_fd)
+            full_fsync(root_fd)
         return receipt
     finally:
         if stage_fd is not None:

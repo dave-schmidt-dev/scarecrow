@@ -16,6 +16,8 @@ from pathlib import Path
 
 import psutil
 
+from scarecrow.atomic_io import atomic_write_bytes, fsync_directory, full_fsync
+
 from . import audio_layout
 from .audio_layout import log
 
@@ -79,12 +81,9 @@ def _atomic_active_marker(path: Path, data: dict) -> None:
 
 def _replace_active_marker(path: Path, data: dict) -> None:
     """Replace after root admission; callers retain their session mutation lock."""
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with temp.open("w", encoding="utf-8") as handle:
-        json.dump(data, handle, sort_keys=True, separators=(",", ":"))
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temp, path)
+    atomic_write_bytes(
+        path, json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    )
 
 
 def session_awaits_decision(session_dir: Path) -> bool:
@@ -334,11 +333,15 @@ class SessionMarkerMixin:
                                 separators=(",", ":"),
                             )
                             handle.flush()
-                            os.fsync(handle.fileno())
+                            full_fsync(handle.fileno())
                         # Revalidate under the stable cross-process claim.
                         if path.read_text(encoding="utf-8") != original_raw:
                             return False
                         os.replace(temp, path)
+                        # Adoption is already visible; a failed fence must not
+                        # report it as refused.
+                        with contextlib.suppress(OSError):
+                            fsync_directory(path.parent)
                     except (FileExistsError, OSError, TypeError, ValueError):
                         return False
                     finally:
@@ -466,7 +469,7 @@ class SessionMarkerMixin:
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(replacement)
                     handle.flush()
-                    os.fsync(handle.fileno())
+                    full_fsync(handle.fileno())
                 if read_regular(".active") != expected:
                     return False
                 if (
@@ -478,7 +481,7 @@ class SessionMarkerMixin:
                 os.replace(
                     temporary, ".active", src_dir_fd=directory, dst_dir_fd=directory
                 )
-                os.fsync(directory)
+                fsync_directory(dir_fd=directory)
                 if rollback and checkpoint is not None:
                     # Retire evidence only after the restored marker is durable.
                     if (
@@ -487,7 +490,7 @@ class SessionMarkerMixin:
                     ):
                         return False
                     os.unlink(".native-pipeline.json", dir_fd=directory)
-                    os.fsync(directory)
+                    fsync_directory(dir_fd=directory)
                 return True
             except (OSError, ValueError, TypeError):
                 return False

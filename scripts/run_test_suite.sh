@@ -151,6 +151,7 @@ TEST_FILES=(
   tests/test_mac_design_hygiene.py
   tests/test_summary_requests.py
   tests/test_summary_versions.py
+  tests/test_summary_admission_retry.py
   tests/test_summary_version_exports.py
     tests/test_component_job_snapshots.py
   tests/test_component_assets.py
@@ -319,6 +320,11 @@ TEST_FILES=(
   tests/test_summarizer_discovery.py
   tests/test_summarizer_prompt.py
   tests/test_summarizer_generation.py
+  tests/test_summary_output_check.py
+  tests/test_summary_prompt_precedence.py
+  tests/test_summary_version_stats.py
+  tests/test_summary_storage_dedupe.py
+  tests/test_summary_pdf_switch.py
   tests/test_summarizer_backend.py
   tests/test_summarizer_targeted_edit.py
   tests/test_summarizer_segments.py
@@ -396,6 +402,7 @@ TEST_FILES=(
   tests/test_speaker_bootstrap_rename_failure.py
   tests/test_replay_test_segment.py
   tests/test_report.py
+  tests/test_report_selected_summary.py
   tests/test_config.py
   tests/test_tap_routing.py
   tests/test_tap_routing_owner.py

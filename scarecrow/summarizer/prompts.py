@@ -294,10 +294,7 @@ def _build_prompt(
         if frozen_context
         else ""
     )
-    if task_guidance:
-        system_prompt += "\n\nTask guidance:\n" + task_guidance
-    if live_draft:
-        system_prompt += "\n\n" + live_draft
+    system_prompt += _guidance_blocks(task_guidance, live_draft)
 
     if context_items:
         context_block = "\n\nBackground context provided by the user:\n" + "\n".join(
@@ -308,6 +305,28 @@ def _build_prompt(
     system_prompt = _append_meeting_policy(system_prompt, meeting_type)
 
     return system_prompt, user_content, elapsed_seconds
+
+
+# Reviewed tasks are final. Without this, the base Action Items rules ("include
+# every [TASK] plus commitments") and the live-draft instruction ("add action
+# items the draft missed") contradict "use EXACTLY the items below".
+_TASK_PRECEDENCE = (
+    "\n\nAction item precedence: the validated action items in the task "
+    "guidance above are final. They override the Action Items instructions "
+    "earlier in this prompt and the live notes draft. Do not add, infer or copy "
+    "any other action item from the draft or the transcript."
+)
+
+
+def _guidance_blocks(task_guidance: str, live_draft: str) -> str:
+    """Return the task-guidance and live-draft prompt blocks, in fixed order.
+
+    Shared by the per-segment and synthesis prompts. With neither input the
+    result is empty, so those prompts stay byte-identical (INV-11 draft note).
+    """
+    text = "\n\nTask guidance:\n" + task_guidance if task_guidance else ""
+    text += "\n\n" + live_draft if live_draft else ""
+    return text + (_TASK_PRECEDENCE if task_guidance else "")
 
 
 def _strip_speaker_prefixes(text: str) -> str:
@@ -346,19 +365,33 @@ def _validated_task_guidance(session_dir: Path) -> str:
 
 
 def _targeted_edit_prompt(
-    current_body: str, rounds: list[str], *, meeting_type: str = "general"
+    current_body: str,
+    rounds: list[str],
+    *,
+    meeting_type: str = "general",
+    frozen_context: str | None = None,
 ) -> tuple[str, str]:
     """Return (system_prompt, user_content) for targeted-edit mode.
 
     Args:
         current_body: The existing summary text to be edited.
         rounds: User feedback rounds; blank/whitespace-only rounds are skipped.
+        meeting_type: Recording meeting type for the summary priorities.
+        frozen_context: Admitted permanent context. ``None`` (legacy callers
+            only) reads the live file; an admission passes its frozen copy so
+            the prompt never mixes a live read with the admitted context.
 
     Returns:
         A (system_prompt, user_content) tuple suitable for a single-turn edit call.
     """
     # --- System prompt ---
-    system = _permanent_context_block()
+    system = (
+        _permanent_context_block()
+        if frozen_context is None
+        else "\n\nPermanent context:\n" + frozen_context
+        if frozen_context
+        else ""
+    )
 
     system += (
         "\n\nSummary edit feedback from the user:\n"

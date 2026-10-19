@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
-import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from scarecrow.atomic_io import atomic_write_bytes
 from scarecrow.config import config
 
 from .primitives import (
@@ -298,24 +299,21 @@ class PersistenceMixin:
         if len(serialized.encode("utf-8")) > MAX_LIBRARY_BYTES:
             raise ValueError("library exceeds supported size")
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self._path.with_suffix(".tmp")
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            fh.write(serialized)
-            fh.flush()
-            os.fsync(fh.fileno())
-        # Restrict before the rename lands — voice-fingerprint data should
-        # never be group/world-readable, and this is the one write site
-        # every caller (admit/evict/prune/rebuild/calibrate) funnels through
-        # via commit(), so it applies regardless of caller.
-        os.chmod(tmp_path, 0o600)
-        try:
+
+        @contextlib.contextmanager
+        def recheck():
             # Recheck immediately before publication, including external replacements.
             target = self._validated_target()
             if target is not None and target["version"] != 1:
                 raise LibraryUnavailableError("v1 writer cannot replace schema 2")
-            tmp_path.replace(self._path)
-        finally:
-            tmp_path.unlink(missing_ok=True)
+            yield
+
+        # Voice-fingerprint data should never be group/world-readable, and this
+        # is the one write site every caller (admit/evict/prune/rebuild/calibrate)
+        # funnels through via commit(), so 0o600 applies regardless of caller.
+        atomic_write_bytes(
+            self._path, serialized.encode("utf-8"), mode=0o600, publish=recheck
+        )
         log.debug(
             "SpeakerLibrary: saved %d speaker(s) to %s", len(self._speakers), self._path
         )

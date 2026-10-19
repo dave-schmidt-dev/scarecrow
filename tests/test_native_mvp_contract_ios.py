@@ -135,6 +135,11 @@ def test_ios_recording_has_no_hidden_cap_and_compact_editors_are_informative() -
         )
     ]
     assert "recording.sessionID" not in selected_context
+    # CLEAR-1: the sheet closes only through a confirmed save, never right after Save.
+    assert "Task { await metadataEditor.save(using: model) }" in metadata_editor
+    assert ".interactiveDismissDisabled(metadataEditor.isSaving)" in metadata_editor
+    assert "metadataEditor.errorMessage" in metadata_editor
+    assert "renameTarget = nil" not in app
 
 
 def test_ios_idle_capture_guide_contract() -> None:
@@ -304,6 +309,15 @@ def test_ios_spoken_annotations_and_bounded_transcript_contract() -> None:
         'scrollTo("scarecrow.liveTranscript.bottom", anchor: .bottom)'
         in transcript_view
     )
+    # CLEAR-3: appends follow only at the live edge; a reader keeps their position.
+    assert (
+        "if liveTranscriptFollow.transcriptChanged(isEmpty: text.isEmpty)"
+        in transcript_view
+    )
+    assert ".onScrollPhaseChange" in transcript_view
+    assert ".onScrollGeometryChange(for: Bool.self)" in transcript_view
+    assert 'Label("Jump to latest", systemImage: "arrow.down")' in transcript_view
+    assert "liveTranscriptFollow.jumpToLatest()" in transcript_view
     assert "maxHeight: 240" not in transcript_view
     assert ".frame(maxWidth: .infinity, maxHeight: .infinity" in transcript_view
     assert ".layoutPriority(1)" in transcript_view

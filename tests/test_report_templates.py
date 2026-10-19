@@ -4,13 +4,12 @@ import json
 
 import pytest
 
-from scarecrow.recording_document import DocumentCorruptError
 from scarecrow.report_templates.jobs import SYSTEM, freeze_template, model_request
 from scarecrow.report_templates.render import grounded_sections, render_report
 from scarecrow.report_templates.schema import (
     builtins,
     load_templates,
-    validate_template,
+    validate_report_template,
 )
 
 
@@ -57,6 +56,14 @@ def snapshot():
         "effective_mapping": {},
         "human_draft": {"private": "not model input"},
     }
+
+
+CUSTOM = {
+    "schema_version": 1,
+    "id": "review",
+    "label": "Review",
+    "sections": [{"id": "notes", "title": "Notes"}],
+}
 
 
 def completion(*claims):
@@ -233,24 +240,54 @@ def test_declarative_custom_files_are_bounded_and_do_not_override_builtins(tmp_p
     assert load_templates(tmp_path)[-1] == custom
     custom["execute"] = "not executable"
     with pytest.raises(ValueError):
-        validate_template(custom)
+        validate_report_template(custom)
     (directory / "custom.json").write_text(json.dumps(builtins()[0]))
-    with pytest.raises(ValueError):
-        load_templates(tmp_path)
+    # A colliding id is skipped; the built-in it would override survives.
+    assert load_templates(tmp_path) == builtins()
 
 
-def test_custom_template_symlink_and_capacity_rejected(tmp_path):
+def test_custom_template_symlink_and_oversize_are_skipped(tmp_path, caplog):
     directory = tmp_path / ".report-templates"
     directory.mkdir()
     target = tmp_path / "outside.json"
-    target.write_text(json.dumps(builtins()[0]))
+    target.write_text(json.dumps({**CUSTOM, "id": "outside"}))
     (directory / "custom.json").symlink_to(target)
-    with pytest.raises(OSError):
-        load_templates(tmp_path)
+    assert load_templates(tmp_path) == builtins()
+    assert "Skipped custom report template 'custom.json'" in caplog.text
     (directory / "custom.json").unlink()
     (directory / "custom.json").write_bytes(b" " * 16385)
-    with pytest.raises(DocumentCorruptError):
+    assert load_templates(tmp_path) == builtins()
+
+
+def test_one_bad_custom_template_does_not_hide_the_others(tmp_path, caplog):
+    directory = tmp_path / ".report-templates"
+    directory.mkdir()
+    (directory / "a-broken.json").write_text("{not json")
+    (directory / "b-unknown-field.json").write_text(
+        json.dumps({**CUSTOM, "id": "other", "execute": "x"})
+    )
+    (directory / ".DS_Store").write_bytes(b"finder")
+    (directory / "c-good.json").write_text(json.dumps(CUSTOM))
+    assert load_templates(tmp_path) == [*builtins(), CUSTOM]
+    for name in ("a-broken.json", "b-unknown-field.json", ".DS_Store"):
+        assert f"Skipped custom report template {name!r}" in caplog.text
+
+
+def test_too_many_custom_files_still_fails_closed(tmp_path):
+    directory = tmp_path / ".report-templates"
+    directory.mkdir()
+    for index in range(17):
+        (directory / f"t{index}.json").write_text(json.dumps(CUSTOM))
+    with pytest.raises(ValueError, match="report_custom_template_capacity"):
         load_templates(tmp_path)
+
+
+def test_fenced_model_json_is_parsed():
+    text = "I will send the draft on Friday for 12 teams."
+    fenced = "```json\n" + completion(claim(text)) + "\n```\n"
+    result, warnings, refs = grounded_sections(snapshot(), builtins()[0], fenced)
+    assert result["open_items"][0]["text"] == text
+    assert refs == ["speech1"] and warnings == []
 
 
 def test_negation_stripped_fragment_is_not_a_grounded_statement():

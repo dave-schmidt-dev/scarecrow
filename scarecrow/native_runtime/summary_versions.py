@@ -48,6 +48,9 @@ from .summary_admission import (
     reference_path as reference_path,
 )
 from .summary_admission import (
+    resume_admission,
+)
+from .summary_admission import (
     select_path as select_path,
 )
 from .summary_admission import (
@@ -279,7 +282,7 @@ def _run_native_pipeline(
         if document_store is None:
             raise NativePipelineIncompleteError("immutable document admission required")
         if checkpoint.get("admission"):
-            summary_admission = load_admission(
+            summary_admission = resume_admission(
                 document_store, session_dir.name, checkpoint["admission"]
             )
         if summary_admission is None:

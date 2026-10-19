@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from scarecrow.atomic_io import atomic_write_text
 from scarecrow.pipeline import (
     NativePipelineControlRequestedError,
     NativePipelineIncompleteError,
@@ -92,21 +93,7 @@ def _save_summary_review(
     if feedback_rounds:
         payload["feedback_rounds"] = feedback_rounds
     path = summary_review_path(session_dir)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=session_dir,
-        prefix=".summary-review-",
-        delete=False,
-    ) as handle:
-        temp = Path(handle.name)
-        try:
-            handle.write(json.dumps(payload, indent=2) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
+    atomic_write_text(path, json.dumps(payload, indent=2) + "\n", mode=0o600)
     return path
 
 

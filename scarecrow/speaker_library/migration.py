@@ -6,6 +6,7 @@ No automatic cutover: old unaware writers are not coordinated by this flock.
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import hashlib
 import json
@@ -15,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..atomic_io import atomic_write_bytes, fsync_directory, full_fsync
 from .identities import (
     COMPATIBILITY_FIELDS,
     legacy_reference,
@@ -260,14 +262,6 @@ def validate_v2(data: dict) -> None:
         raise ValueError("invalid migration evidence") from exc
 
 
-def _sync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def atomic_publish(
     path: Path,
     raw: bytes,
@@ -288,26 +282,19 @@ def atomic_publish(
 
     if len(raw) > MAX_LIBRARY_BYTES:
         raise ValueError("library exceeds supported size")
-    fd, temporary = tempfile.mkstemp(
-        prefix=path.name + ".", suffix=".tmp", dir=path.parent
-    )
-    tmp_path = Path(temporary)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
+
+    @contextlib.contextmanager
+    def guard():
         read_library_data(path)
         if path.read_bytes() != expected:
             raise LibraryUnavailableError("library changed before publication")
         if publication_hook:
             publication_hook("before_publication")
-        os.replace(tmp_path, path)
-        _sync_directory(path.parent)
-        if publication_hook:
-            publication_hook("after_publication")
-    finally:
-        tmp_path.unlink(missing_ok=True)
+        yield
+
+    atomic_write_bytes(path, raw, mode=0o600, publish=guard)
+    if publication_hook:
+        publication_hook("after_publication")
 
 
 def retain_backup(path: Path, raw: bytes) -> Path:
@@ -319,13 +306,13 @@ def retain_backup(path: Path, raw: bytes) -> Path:
         with os.fdopen(fd, "wb") as stream:
             stream.write(raw)
             stream.flush()
-            os.fsync(stream.fileno())
+            full_fsync(stream.fileno())
         try:
             os.link(tmp_path, backup)
         except FileExistsError:
             if backup.read_bytes() != raw:
                 raise ValueError("backup collision or corruption") from None
-        _sync_directory(path.parent)
+        fsync_directory(path.parent)
     finally:
         tmp_path.unlink(missing_ok=True)
     return backup

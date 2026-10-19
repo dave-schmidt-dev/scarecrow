@@ -76,9 +76,13 @@ def render_session_report(
     stats = stats or {}
     sections = _split_sections(summary_md_text)
 
-    summary_block = sections.get("Summary", "")
-    key_points_block = sections.get("Key Points", "")
-    action_block = sections.get("Action Items", "")
+    folded = {
+        heading.casefold().rstrip(":").strip(): text
+        for heading, text in sections.items()
+    }
+    summary_block = folded.get("summary", "")
+    key_points_block = folded.get("key points", "")
+    action_block = folded.get("action items", "")
 
     subject = _extract_subject(events, fallback=session_dir.name)
     participants = _extract_participants(events)

@@ -13,7 +13,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from .requests import MAX_VALUE_BYTES, canonical, digest, safe_id, sync_directory
+from scarecrow.atomic_io import fsync_directory, full_fsync
+
+from .requests import MAX_VALUE_BYTES, canonical, digest, safe_id
 
 # Whole-bundle bound: 8 x the per-artifact limit, far below 64 x 8 MiB.
 MAX_BUNDLE_BYTES = 64 * 1024 * 1024
@@ -56,7 +58,7 @@ def _root(session: Path, *, create: bool = False) -> Path:
         raise ValueError("symlink_bundle_root")
     if create:
         root.mkdir(mode=0o700, exist_ok=True)
-        sync_directory(session)
+        fsync_directory(session)
     if root.exists() and (not root.is_dir() or root.resolve().parent != session):
         raise ValueError("invalid_bundle_root")
     return root
@@ -248,7 +250,7 @@ def _write_exclusive(path: Path, raw: bytes) -> None:
         os.chmod(path, 0o600)
         handle.write(raw)
         handle.flush()
-        os.fsync(handle.fileno())
+        full_fsync(handle.fileno())
 
 
 def _rename_exclusive(source: Path, target: Path) -> None:
@@ -337,7 +339,7 @@ def publish_summary_version(
         for name, raw in artifacts.items():
             _write_exclusive(staging / name, raw)
         _write_exclusive(staging / "manifest.json", manifest)
-        sync_directory(staging)
+        fsync_directory(staging)
         fd = os.open(
             root / ".publication.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
         )
@@ -350,7 +352,7 @@ def publish_summary_version(
                     raise ValueError("version_collision")
                 return existing
             _rename_exclusive(staging, target)
-            sync_directory(root)
+            fsync_directory(root)
         finally:
             os.close(fd)
     finally:

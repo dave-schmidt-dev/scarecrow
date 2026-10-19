@@ -138,4 +138,4 @@ def test_publisher_retains_full_disk_history_and_writes_bounded_post_stop_seed(
     persisted = json.loads((tmp_path / "live_summary.json").read_text())
     assert persisted["stored_state"] == original["sections"]
     assert len((tmp_path / "live_summary_seed.json").read_bytes()) < 16000
-    assert not list(tmp_path.glob(".live_seed-*.tmp"))
+    assert not list(tmp_path.glob(".*.tmp"))

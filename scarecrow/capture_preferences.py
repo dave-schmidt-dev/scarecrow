@@ -6,11 +6,12 @@ import errno
 import fcntl
 import json
 import os
-import tempfile
 import threading
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+
+from .atomic_io import atomic_write_bytes
 
 GAIN_PRESETS = {"low": 0.5, "normal": 1.0, "high": 2.0}
 SELF_BUNDLE_IDS = frozenset({"com.zerodelta.scarecrow.mac"})
@@ -138,7 +139,6 @@ class CapturePreferencesStore:
                 {**current.to_dict(), **changes}, self_bundle_ids=self.self_bundle_ids
             )
             self._encode_update(desired, current)
-            temporary = None
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 os.chmod(self.path.parent, 0o700)
@@ -165,30 +165,10 @@ class CapturePreferencesStore:
                     if desired == current:
                         return current
                     desired, data = self._encode_update(desired, current)
-                    fd, temporary = tempfile.mkstemp(
-                        dir=self.path.parent, prefix=".capture-preferences-"
-                    )
-                    with os.fdopen(fd, "wb") as stream:
-                        os.fchmod(stream.fileno(), 0o600)
-                        stream.write(data)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    os.replace(temporary, self.path)
-                    temporary = None
-                    # Replacement is visible even if this durability fence fails.
-                    directory_fd = os.open(
-                        self.path.parent, os.O_RDONLY | os.O_DIRECTORY
-                    )
-                    try:
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
+                    atomic_write_bytes(self.path, data, mode=0o600)
                     return desired
             except OSError as exc:
                 raise RuntimeError("capture preferences write unavailable") from exc
-            finally:
-                if temporary is not None:
-                    Path(temporary).unlink(missing_ok=True)
 
     @staticmethod
     def _encode_update(desired, current) -> tuple[CapturePreferences, bytes]:

@@ -7,6 +7,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from scarecrow import atomic_io
 from scarecrow.audio_util import ChunkBuffer
 from scarecrow.batch_jobs import BatchCoordinatorBindings, _BatchCoordinatorCore
 from scarecrow.batch_jobs.live_sink import LiveSessionBinder
@@ -555,6 +556,7 @@ def test_turn_admission_seals_before_drain_and_late_turns_never_touch_disk(
     with monkeypatch.context() as late:
         late.setattr(Path, "open", no_io)
         late.setattr(Path, "write_text", no_io)
+        late.setattr(atomic_io, "atomic_write_bytes", no_io)
         assert binder(turn)["kind"] == "sealed"
         assert (
             session.archive_turn_journal.submit(
