@@ -1038,7 +1038,10 @@ root (the app's environment override, its saved library folder and
 `~/recordings`) for a live `.active` marker. A live recording or post-processing
 run, or a scan that cannot prove the roots idle, makes the installer refuse
 without stopping or replacing anything; stop the recording and rerun. A session
-awaiting a decision does not block, because it survives relaunch.
+awaiting a decision does not block, because it survives relaunch. An app that
+does not quit within 5 seconds is usually asking to confirm, so the installer
+refuses rather than signalling it; `--force-stop` allows TERM and KILL for a hung
+app, still re-checking for a recording before each signal.
 
 The app's `ScarecrowBridgeLauncher` names a per-user shim,
 `~/Library/Application Support/Scarecrow/Launcher/native-bridge-launch`, rather

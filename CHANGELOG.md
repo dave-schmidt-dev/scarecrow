@@ -107,7 +107,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
-- The Mac installer no longer kills a recording in progress. It refuses to quit or replace the app while any recording or post-processing run is live, or when it cannot prove none is, and checks again before escalating to TERM or KILL. The quit request is bounded so a confirmation sheet cannot stall it.
+- The Mac installer no longer kills a recording in progress. It refuses to quit or replace the app while any recording or post-processing run is live, or when it cannot prove none is, An app that declines to quit is left running unless `--force-stop` is passed for a hung app, and even then recordings are re-checked before TERM and before KILL. The quit request is bounded so a confirmation sheet cannot stall it.
 - Leaving Recordings for Capture or Settings no longer discards the open recording: unsaved corrections, the loaded document and the chosen tab return with it, and a newer tab choice is not overwritten on return.
 - Share Audio progress, Cancel and errors now appear on the recording being shared. Repeat Share, opening another recording, search, filter and Refresh are unavailable until it finishes, while scrolling and playback stay usable.
 - Daily and weekly reports read the selected summary version, so newer recordings no longer lose their summary and tasks. A tampered version is skipped with a warning.

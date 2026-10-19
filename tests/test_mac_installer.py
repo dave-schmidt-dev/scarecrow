@@ -592,7 +592,7 @@ if [[ "$1" == -KILL ]]; then printf 'exited\n' > "$FAKE_PROCESS_STATE"; fi
     )
 
     result = subprocess.run(
-        [str(INSTALLER), "--candidate", str(candidate), "--replace"],
+        [str(INSTALLER), "--candidate", str(candidate), "--replace", "--force-stop"],
         env={**os.environ, **env},
         text=True,
         capture_output=True,

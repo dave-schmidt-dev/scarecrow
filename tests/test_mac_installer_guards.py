@@ -87,9 +87,11 @@ def _setup(tmp_path: Path, **candidate: str) -> tuple[Path, Path, dict[str, str]
     return source, target, _installer_env(tmp_path, applications, ls_state)
 
 
-def _install(candidate: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
+def _install(
+    candidate: Path, env: dict[str, str], *flags: str
+) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [str(INSTALLER), "--candidate", str(candidate), "--replace"],
+        [str(INSTALLER), "--candidate", str(candidate), "--replace", *flags],
         env={**os.environ, **env},
         text=True,
         capture_output=True,
@@ -165,11 +167,24 @@ def test_recording_started_after_quit_request_is_never_signalled(
         osascript=f"mkdir -p '{session}'\n{write}",
     )
 
-    result = _install(candidate, env)
+    result = _install(candidate, env, "--force-stop")
 
     assert result.returncode == 1
     assert "install.guard recordings stage=before-term" in result.stderr
     assert "install.error a recording is active" in result.stderr
+    assert signal_log.read_text(encoding="utf-8").splitlines() == ["quit"]
+    assert _installed_marker(target) == "old-target"
+
+
+def test_app_that_declines_to_quit_is_not_signalled(tmp_path: Path) -> None:
+    """A confirmation sheet may guard a state with no marker yet: refuse."""
+    candidate, target, env = _setup(tmp_path)
+    signal_log = _running_app(tmp_path, env)
+
+    result = _install(candidate, env)
+
+    assert result.returncode == 1
+    assert "the app did not quit" in result.stderr
     assert signal_log.read_text(encoding="utf-8").splitlines() == ["quit"]
     assert _installed_marker(target) == "old-target"
 

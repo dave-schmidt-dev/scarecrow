@@ -17,6 +17,7 @@ kill_command="${SCARECROW_KILL_COMMAND:-/bin/kill}"
 install_python="${SCARECROW_INSTALL_PYTHON:-$repo_root/.venv/bin/python}"
 candidate=''
 replace=0
+force_stop=0
 
 status() { printf '%s\n' "$*" >&2; }
 plist_value() {
@@ -44,7 +45,7 @@ recording_guard() {
   return 1
 }
 usage() {
-  status 'usage: scripts/install_mac_app.sh --candidate /path/to/ScarecrowMac.app [--replace]'
+  status 'usage: scripts/install_mac_app.sh --candidate /path/to/ScarecrowMac.app [--replace] [--force-stop]'
 }
 
 while (($# > 0)); do
@@ -56,6 +57,10 @@ while (($# > 0)); do
       ;;
     --replace)
       replace=1
+      shift
+      ;;
+    --force-stop)
+      force_stop=1
       shift
       ;;
     -h|--help)
@@ -159,7 +164,14 @@ if ((${#running[@]} > 0)); then
     -e "tell application id \"$bundle_id\" to quit" -e 'end timeout' >/dev/null 2>&1 || true
   status 'install.stop wait-for-exit seconds=5'
   if ! scarecrow_wait_for_bundle_exit "$bundle_id" 5; then
-    # A recording may have started since the first check; never signal it.
+    # An app that declines to quit is usually asking to confirm (recording,
+    # paused or processing, possibly before its marker exists). Signal it only
+    # when the owner says it is hung, and never while a recording is live.
+    ((force_stop == 1)) || {
+      status 'install.error the app did not quit (it may be asking to confirm); quit it and rerun, or pass --force-stop for a hung app'
+      status 'install.error nothing was stopped or replaced'
+      exit 1
+    }
     recording_guard before-term || exit 1
     status 'install.stop request-term'
     while IFS= read -r pid; do
