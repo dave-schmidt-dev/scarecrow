@@ -503,10 +503,16 @@ class RecordingDocumentStore(RecordingMutationsMixin):
         version_id: str,
         expected_revision: int,
         mutation_id: str,
+        expected_source_sha256: str | None = None,
     ) -> MutationReceipt:
         """Select contained verified immutable metadata without inference."""
         return select_summary_version(
-            self, recording_id, version_id, expected_revision, mutation_id
+            self,
+            recording_id,
+            version_id,
+            expected_revision,
+            mutation_id,
+            expected_source_sha256,
         )
 
     def search(

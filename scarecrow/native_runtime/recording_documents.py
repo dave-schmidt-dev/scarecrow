@@ -211,6 +211,7 @@ class RecordingDocumentsMixin:
                         payload.get("version_id"),
                         payload.get("expected_revision"),
                         payload.get("mutation_id"),
+                        payload.get("expected_source_sha256"),
                     ).to_dict()
                 else:
                     required = (

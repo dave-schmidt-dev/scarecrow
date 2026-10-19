@@ -9,7 +9,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     typealias Undo = (String, Int, String) async throws -> ScarecrowRecordingMutationReceipt
     typealias SummaryList = (String, Int, String) async throws -> ScarecrowSummaryVersionList
     typealias SummaryRead = (ScarecrowSummaryVersionList, String) async throws -> ScarecrowSummaryVersionPreview
-    typealias SummarySelect = (String, String, Int, String) async throws -> ScarecrowRecordingMutationReceipt
+    typealias SummarySelect = (String, String, Int, String, String) async throws -> ScarecrowRecordingMutationReceipt
     typealias SummaryRequests = (ScarecrowSummaryVersionList, String) async throws -> ScarecrowSummaryRequestInspection
     struct Draft {
         var texts: [String: String] = [:]
@@ -105,7 +105,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             expectedRevision: $1, expectedInputDigest: $2) }
         summaryReadOperation = { try await client.readSummaryVersion(from: $0, versionID: $1) }
         summarySelectOperation = { try await client.selectSummaryVersion(sessionID: $0,
-            versionID: $1, expectedRevision: $2, mutationID: $3) }
+            versionID: $1, expectedRevision: $2, expectedSourceSHA256: $3, mutationID: $4) }
         summaryRequestsOperation = { try await client.inspectSummaryRequests(from: $0, versionID: $1) }
         configureInline(client: client)
     }
@@ -191,7 +191,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             expectedRevision: $1, expectedInputDigest: $2) }
         summaryReadOperation = { try await client.readSummaryVersion(from: $0, versionID: $1) }
         summarySelectOperation = { try await client.selectSummaryVersion(sessionID: $0,
-            versionID: $1, expectedRevision: $2, mutationID: $3) }
+            versionID: $1, expectedRevision: $2, expectedSourceSHA256: $3, mutationID: $4) }
         summaryRequestsOperation = { try await client.inspectSummaryRequests(from: $0, versionID: $1) }
     }
 
@@ -465,7 +465,8 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             return
         }
         do {
-            let receipt = try await operation(address, version.versionID, before.revision, pending.mutationID)
+            let receipt = try await operation(address, version.versionID, before.revision,
+                                              before.sourceSHA256, pending.mutationID)
             try Task.checkCancellation()
             guard receipt.ok, receipt.mutationID == pending.mutationID, receipt.sessionID == address,
                   receipt.revision > before.revision, receipt.sourceSHA256 == before.sourceSHA256,
