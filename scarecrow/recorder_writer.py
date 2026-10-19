@@ -5,9 +5,10 @@ from __future__ import annotations
 import contextlib
 import logging
 import numbers
-import os
 import queue
 import time
+
+from scarecrow.atomic_io import full_fsync
 
 
 def measured_cursor(sink):
@@ -28,7 +29,8 @@ def measured_cursor(sink):
 def fsync_audio(path):
     """Sync a closed archive; failure must retain incomplete status."""
     with open(path, "rb") as handle:
-        os.fsync(handle.fileno())
+        # Once per archive at close; persistence proof needs the drive cache flushed.
+        full_fsync(handle.fileno())
 
 
 class RecorderWriterMixin:

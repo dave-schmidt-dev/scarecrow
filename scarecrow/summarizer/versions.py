@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import ctypes
 import fcntl
 import json
 import os
 import shutil
 import stat
-import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from scarecrow.atomic_io import fsync_directory, full_fsync
+from scarecrow.atomic_io import rename_noreplace as _rename_exclusive
 
 from .requests import MAX_VALUE_BYTES, canonical, digest, safe_id
 
@@ -251,30 +250,6 @@ def _write_exclusive(path: Path, raw: bytes) -> None:
         handle.write(raw)
         handle.flush()
         full_fsync(handle.fileno())
-
-
-def _rename_exclusive(source: Path, target: Path) -> None:
-    """Publish atomically with the OS no-replace flag, including empty targets."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    if sys.platform == "darwin":
-        rename = libc.renamex_np
-        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-        result = rename(os.fsencode(source), os.fsencode(target), 4)
-    elif sys.platform.startswith("linux"):
-        rename = libc.renameat2
-        rename.argtypes = [
-            ctypes.c_int,
-            ctypes.c_char_p,
-            ctypes.c_int,
-            ctypes.c_char_p,
-            ctypes.c_uint,
-        ]
-        result = rename(-100, os.fsencode(source), -100, os.fsencode(target), 1)
-    else:
-        raise RuntimeError("exclusive_publication_unsupported")
-    if result != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, "exclusive_publication_failed")
 
 
 def publish_summary_version(

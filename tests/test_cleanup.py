@@ -403,3 +403,154 @@ def test_unreadable_transcript_evidence_stays_protected_even_force(
             cleanup_script.cleanup_protection(session, force=force)
             == "unreadable archived notes"
         )
+
+
+# ---------------------------------------------------------------------------
+# AUDIT-20261018-DATA-SAFETY: summary versions, human edits, phone imports and
+# the fenced move.
+# ---------------------------------------------------------------------------
+
+_ACTION_SUMMARY = "## Summary\n\nShort.\n\n## Action Items\n\n- [ ] Send the deck\n"
+
+
+def _publish_version(session: Path, name: str, text: str) -> Path:
+    bundle = session / "summary_versions" / name
+    bundle.mkdir(parents=True)
+    (bundle / "summary.md").write_text(text, encoding="utf-8")
+    return bundle
+
+
+def test_action_items_only_in_summary_versions_are_protected(tmp_path: Path) -> None:
+    session = _make_session(tmp_path)
+    assert not cleanup_script.has_any_summary(session)
+    _publish_version(session, ".staging-1", _ACTION_SUMMARY)  # unpublished
+    assert cleanup_script.cleanup_protection(session, force=False) is None
+    assert not cleanup_script.has_any_summary(session)
+    _publish_version(session, "v1", "## Summary\n\nNothing to do.\n")
+    assert cleanup_script.has_any_summary(session)
+    assert cleanup_script.cleanup_protection(session, force=False) is None
+    _publish_version(session, "v2", _ACTION_SUMMARY)
+    assert cleanup_script.cleanup_protection(session, force=False) == "action items"
+    assert cleanup_script.cleanup_protection(session, force=True) is None
+
+
+def test_unreadable_summary_version_stays_protected_even_force(tmp_path: Path) -> None:
+    session = _make_session(tmp_path)
+    elsewhere = _publish_version(tmp_path / "other", "v1", _ACTION_SUMMARY)
+    (session / "summary_versions").mkdir()
+    (session / "summary_versions" / "v1").symlink_to(elsewhere)
+    for force in (False, True):
+        assert (
+            cleanup_script.cleanup_protection(session, force=force)
+            == "unreadable summary versions"
+        )
+
+
+def test_no_summary_mode_counts_summary_versions(tmp_path, monkeypatch) -> None:
+    from scarecrow import config as cfg
+
+    session = _make_session(tmp_path)
+    (session / "transcript.jsonl").write_text(
+        json.dumps({"type": "session_start", "timestamp": "2026-07-01T10:00:00"})
+        + "\n"
+        + json.dumps({"type": "session_metrics", "word_count": 400})
+        + "\n",
+        encoding="utf-8",
+    )
+    _publish_version(session, "v1", "## Summary\n\nDone.\n")
+    monkeypatch.setattr(cfg.config, "DEFAULT_RECORDINGS_DIR", tmp_path)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    monkeypatch.setattr(sys, "argv", ["cleanup.py", "--all", "--no-summary"])
+    assert cleanup_script.main() == 0
+    assert session.exists()
+
+
+def test_human_transcript_edit_is_protected_unless_forced(tmp_path: Path) -> None:
+    from scarecrow.recording_document_store import RecordingDocumentStore
+
+    session = _make_session(tmp_path)
+    store = RecordingDocumentStore(tmp_path)
+    doc = store.load_document(session.name)
+    store.apply_edits(
+        session.name,
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+        mutation_id="owner-note",
+        edits=[
+            {
+                "entry_id": "owner-note",
+                "entry_type": "note",
+                "text": "Context the owner typed",
+            }
+        ],
+    )
+    assert cleanup_script.cleanup_protection(session, force=False) == "human edits"
+    assert cleanup_script.cleanup_protection(session, force=True) is None
+
+
+def test_phone_import_is_protected_even_force(tmp_path: Path) -> None:
+    for name in ("phone_import.json", "iphone_events.jsonl"):
+        session = _make_session(tmp_path, f"2026-07-01_10-00-0{len(name) % 10}")
+        (session / name).write_text("{}\n", encoding="utf-8")
+        for force in (False, True):
+            assert cleanup_script.cleanup_protection(session, force=force) == (
+                "phone import (use Scarecrow's Trash)"
+            )
+
+
+def test_discard_respects_app_fence_document_lock_and_existing_target(
+    tmp_path: Path,
+) -> None:
+    import fcntl
+
+    from scarecrow.recording_document import RECORDING_DOCUMENT_LOCK_FILENAME
+    from scarecrow.session.rename_handoff import RecordingFence
+
+    session = _make_session(tmp_path)
+    (tmp_path / ".discarded").mkdir()
+
+    # An app reader permit blocks the exclusive drain.
+    permit = RecordingFence(tmp_path).acquire(session.name)
+    try:
+        reason = cleanup_script.discard_session(tmp_path, session, force=False)
+    finally:
+        permit.release()
+    assert reason is not None and "in use" in reason
+    assert session.is_dir()
+
+    # A held document-store lock blocks the move.
+    fd = os.open(session / RECORDING_DOCUMENT_LOCK_FILENAME, os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        assert cleanup_script.discard_session(tmp_path, session, force=False) == (
+            "recording is in use"
+        )
+    finally:
+        os.close(fd)
+    assert session.is_dir()
+
+    # An existing discarded copy is never nested into or replaced.
+    (tmp_path / ".discarded" / session.name).mkdir()
+    assert cleanup_script.discard_session(tmp_path, session, force=False) == (
+        "already present in .discarded/"
+    )
+    assert session.is_dir()
+    assert not (tmp_path / ".discarded" / session.name / session.name).exists()
+    (tmp_path / ".discarded" / session.name).rmdir()
+
+    assert cleanup_script.discard_session(tmp_path, session, force=False) is None
+    assert not session.exists()
+    assert (tmp_path / ".discarded" / session.name / "transcript.jsonl").exists()
+
+
+def test_discard_refuses_a_trash_quarantined_recording(tmp_path: Path) -> None:
+    from scarecrow.session.rename_handoff import RecordingFence
+
+    session = _make_session(tmp_path)
+    (tmp_path / ".discarded").mkdir()
+    fence = RecordingFence(tmp_path)
+    with fence.transaction():
+        fence.write({"schema": 1, "address": session.name, "state": "preparing"})
+    reason = cleanup_script.discard_session(tmp_path, session, force=True)
+    assert reason is not None and "quarantined" in reason
+    assert session.is_dir()

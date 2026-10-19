@@ -82,10 +82,12 @@ def archive(tmp_path, assets=("audio",)):
 
 def test_roundtrip_segments_compression_and_restart(tmp_path):
     session = archive(tmp_path, ("audio", "audio_sys", "audio_seg2", "audio_sys_seg2"))
-    session.compress_audio_segment(1)
-    session.compress_sys_audio_segment(1)
-    session.compress_audio_segment(2)
-    session.compress_sys_audio_segment(2)
+    # Older builds compressed archives in place; the resolver must still map them.
+    for stem in ("audio", "audio_sys", "audio_seg2", "audio_sys_seg2"):
+        wav = session.session_dir / f"{stem}.wav"
+        data, rate = sf.read(wav, dtype="int16")
+        sf.write(wav.with_suffix(".flac"), data, rate, format="FLAC", subtype="PCM_16")
+        wav.unlink()
     reopened = Session.open_existing(session.session_dir)
     registry = load_archive_spans(reopened.session_dir, "recording")
     assert len(registry["assets"]) == 4
@@ -440,55 +442,6 @@ def test_failed_preopen_is_incomplete_and_retry_never_overwrites_assets(
         resource.start()
     assert path.read_bytes() == before
     session.drain_archive_spans(time.monotonic() + 2)
-
-
-@pytest.mark.parametrize("subtype", ["PCM_32", "FLOAT"])
-def test_legacy_unrepresentable_subtype_rejects_before_derivative_creation(
-    tmp_path, monkeypatch, subtype
-):
-    from scarecrow.legacy_summary.pipeline import compress_legacy_audio
-
-    source = tmp_path / "audio.wav"
-    sf.write(source, np.zeros(480), 48000, subtype=subtype)
-    original = source.read_bytes()
-    actual = sf.SoundFile
-
-    def source_only(path, *args, **kwargs):
-        assert kwargs.get("mode", args[0] if args else "r") == "r", (
-            "unsupported source reached encoder"
-        )
-        return actual(path, *args, **kwargs)
-
-    monkeypatch.setattr(sf, "SoundFile", source_only)
-    messages = []
-    assert compress_legacy_audio(tmp_path, source, messages.append) is None
-    assert source.read_bytes() == original
-    assert not list(tmp_path.rglob("*.flac"))
-    assert any("unavailable" in message for message in messages)
-
-
-def test_legacy_derivative_failure_cleans_partial_and_preserves_source(
-    tmp_path, monkeypatch
-):
-    from scarecrow.legacy_summary.pipeline import compress_legacy_audio
-
-    source = tmp_path / "audio.wav"
-    sf.write(source, np.zeros(480), 48000, subtype="PCM_16")
-    original = source.read_bytes()
-    actual = sf.SoundFile
-    partials = []
-
-    def failed_encoder(path, *args, **kwargs):
-        if kwargs.get("mode", args[0] if args else "r") == "w":
-            path.write_bytes(b"synthetic-partial")
-            partials.append(path)
-            raise OSError("synthetic encoder failure")
-        return actual(path, *args, **kwargs)
-
-    monkeypatch.setattr(sf, "SoundFile", failed_encoder)
-    assert compress_legacy_audio(tmp_path, source, lambda message: None) is None
-    assert source.read_bytes() == original and len(partials) == 1
-    assert not partials[0].exists()
 
 
 @pytest.mark.parametrize("complete", [False, True])

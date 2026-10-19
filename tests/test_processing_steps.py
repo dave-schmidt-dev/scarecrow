@@ -407,7 +407,6 @@ def native_owner(tmp_path, monkeypatch):
     )
     for target, value in {
         f"{legacy}.deliberate_legacy_default": lambda *_a, **_k: False,
-        f"{legacy}.compress_legacy_audio": lambda *_a: directory / "audio.flac",
         f"{admit}.capture_summary_job": lambda *_a, **_k: job,
         f"{admit}.persist_summary_job_snapshot": lambda *_a: None,
         f"{admit}.qualify_summary_job": lambda j, *_a, **_k: j,
@@ -491,8 +490,9 @@ def test_native_run_emits_admission_then_compress_diarize_generate(
         *pending,
         ("admission", "running"),
         ("admission", "done"),
-        ("compress", "running"),
-        ("compress", "done"),
+        # The unread FLAC derivative step was removed (AUDIT-20261018-DATA-SAFETY);
+        # the wire step stays and reports skipped.
+        ("compress", "skipped"),
         ("diarize", "running"),
         ("diarize", "done"),
         ("speaker_review", "running"),
@@ -567,13 +567,11 @@ def test_summary_model_timeout_fails_generate_step_visibly(
 def test_owner_skip_request_ends_steps_skipped_before_completion(
     native_owner, monkeypatch
 ) -> None:
-    def compress_then_skip(*_args):
+    def diarize_then_skip(*_args, **_kwargs):
         native_owner.owner.control = "skip"
-        return native_owner.session.session_dir / "audio.flac"
+        return True
 
-    monkeypatch.setattr(
-        "scarecrow.legacy_summary.pipeline.compress_legacy_audio", compress_then_skip
-    )
+    monkeypatch.setattr("scarecrow.diarizer.diarize_session", diarize_then_skip)
     monkeypatch.setattr(
         type(native_owner.owner),
         "finish_processing_control",
@@ -583,7 +581,7 @@ def test_owner_skip_request_ends_steps_skipped_before_completion(
     assert (success, error) == (True, None) and flags["processing_skipped"]
     updates = native_owner.sink.updates
     assert all(u.state is not State.FAILED for u in updates)
-    tail = native_owner.sink.transitions()[-6:]
-    assert tail == [(step.value, "skipped") for step in PROCESSING_STEP_ORDER[1:]]
-    assert {u.detail for u in updates[-6:]} == {STOP_REQUESTED}
+    tail = native_owner.sink.transitions()[-5:]
+    assert tail == [(step.value, "skipped") for step in PROCESSING_STEP_ORDER[2:]]
+    assert {u.detail for u in updates[-5:]} == {STOP_REQUESTED}
     assert not heartbeat_threads()

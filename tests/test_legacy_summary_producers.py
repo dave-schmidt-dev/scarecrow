@@ -10,9 +10,6 @@ import pytest
 from scarecrow import summarizer
 from scarecrow.legacy_summary import native_pipeline, postprocess
 from scarecrow.legacy_summary.pipeline import (
-    compress_legacy_audio as preserving_compress,
-)
-from scarecrow.legacy_summary.pipeline import (
     deliberate_legacy_default,
 )
 from scarecrow.pipeline import (
@@ -88,10 +85,6 @@ def producer(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "scarecrow.speaker_review.review_speakers_with_decisions", lambda *_a, **k: None
     )
-    monkeypatch.setattr(
-        "scarecrow.legacy_summary.pipeline.compress_legacy_audio", lambda *_a: None
-    )
-    monkeypatch.setattr(native_pipeline, "compress_legacy_audio", lambda *_a: None)
     monkeypatch.setattr(postprocess, "_render_html_report", lambda *_a, **k: None)
     monkeypatch.setattr(postprocess, "_generate_pdf", lambda *_a, **k: True)
     monkeypatch.setattr(
@@ -374,10 +367,15 @@ def test_actual_capture_worker_default_stop_status_and_marker(
     assert backend.calls
 
 
-@pytest.mark.parametrize("subtype", ["PCM_16", "PCM_24", "FLOAT"])
-def test_preserving_compression_subtype_chunks_and_qualified_hook(
-    producer, monkeypatch, subtype
+@pytest.mark.parametrize("adapter", ["legacy", "qualified"])
+def test_processing_writes_no_flac_derivative_and_keeps_audio(
+    producer, monkeypatch, adapter
 ):
+    """AUDIT-20261018-DATA-SAFETY: the unread FLAC compress step is gone.
+
+    It wrote a fresh ``legacy_derivatives/legacy-*`` FLAC copy on every run and
+    its "already compressed" check could never match.
+    """
     import numpy as np
     import soundfile
 
@@ -385,68 +383,29 @@ def test_preserving_compression_subtype_chunks_and_qualified_hook(
 
     session, backend = producer
     source = session.audio_path_for_segment(1)
-    real_sound_file = soundfile.SoundFile
-    with real_sound_file(
-        source, "w", samplerate=16000, channels=1, subtype=subtype
+    with soundfile.SoundFile(
+        source, "w", samplerate=16000, channels=1, subtype="PCM_16"
     ) as audio:
-        audio.write(np.zeros((70000, 1), dtype="float32"))
-    raw = source.read_bytes()
-    writes, options, messages = [], [], []
-
-    class SoundFile:
-        """Observe bounded chunks while preserving real extent/format verification."""
-
-        def __init__(self, path, mode=None, **kwargs):
-            self.file = real_sound_file(path, mode=mode or "r", **kwargs)
-            if mode == "w":
-                options.append(kwargs)
-
-        def __getattr__(self, name):
-            return getattr(self.file, name)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            self.file.close()
-
-        def __len__(self):
-            return len(self.file)
-
-        def read(self, frames, **kwargs):
-            assert frames == 65536 and kwargs["dtype"] == "int32"
-            return self.file.read(frames, **kwargs)
-
-        def write(self, chunk):
-            writes.append(len(chunk))
-            self.file.write(chunk)
-
-    monkeypatch.setattr(soundfile, "SoundFile", SoundFile)
-    monkeypatch.setattr(
-        "scarecrow.legacy_summary.pipeline.compress_legacy_audio", preserving_compress
+        audio.write(np.zeros((16000, 1), dtype="float32"))
+    raw, messages = source.read_bytes(), []
+    run = (
+        native_pipeline.run_native_post_session_pipeline
+        if adapter == "legacy"
+        else run_native_pipeline
     )
-    path = preserving_compress(session.session_dir, source, messages.append)
-    assert source.read_bytes() == raw
-    if subtype == "FLOAT":
-        assert path is None and not writes
-        assert "unavailable" in messages[-1]
-    else:
-        assert path.is_file() and path.parent != session.session_dir
-        assert writes == [65536, 4464]
-        assert options[-1]["subtype"] == subtype
-        assert any("65536/70000" in msg for msg in messages)
-    # The qualified adapter's quick-stop branch reaches the exact amended hook,
-    # without an admission/backend or any real audio operation.
-    result = run_native_pipeline(
+    result = run(
         session,
         n_segments=1,
-        sys_audio_enabled=False,
+        sys_audio_enabled=True,
         cfg=SimpleNamespace(OBSIDIAN_VAULT_DIR=None),
-        request_decision=decision,
+        request_decision=lambda *_a, **_k: pytest.fail("no decision expected"),
         progress_callback=messages.append,
         skip_summary=True,
     )
     assert result.skipped and source.read_bytes() == raw and not backend.calls
+    assert not (session.session_dir / "legacy_derivatives").exists()
+    assert not list(session.session_dir.rglob("*.flac"))
+    assert not any("ompress" in message for message in messages)
 
 
 def test_real_qualified_admission_without_owner_never_discovers_legacy(
