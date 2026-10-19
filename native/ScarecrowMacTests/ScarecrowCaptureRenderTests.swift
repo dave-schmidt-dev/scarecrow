@@ -65,7 +65,8 @@ final class CaptureFakeBridge: ScarecrowBridgeServing {
     }
     static func snapshot(revision: Int = 0, generation: Int? = 41, gain: String = "normal",
                          applied: Double? = 1, device: Int = 7, inventoryRevision: Int = 1,
-                         routingMode: String = "all", emptyInventory: Bool = false) throws -> ScarecrowCaptureSnapshot {
+                         routingMode: String = "all", emptyInventory: Bool = false,
+                         micMuted: Bool = false) throws -> ScarecrowCaptureSnapshot {
         let payload: [String: Any] = [
             "preferences": ["schema_version": 1, "revision": revision, "routing_mode": routingMode,
                             "include_bundle_ids": ["test.synthetic.absent"], "exclude_bundle_ids": [],
@@ -76,7 +77,7 @@ final class CaptureFakeBridge: ScarecrowBridgeServing {
                               ["bundle_id": "test.synthetic.music", "running": true, "output_active": true, "selectable": true]]],
             "capture_generation": generation as Any? ?? NSNull(), "active_device_id": device,
             "gain": ["mic": ["state": "applied", "applied": applied as Any? ?? NSNull()]],
-            "mute": ["mic": ["applied": false], "sys": ["applied": false]],
+            "mute": ["mic": ["applied": micMuted], "sys": ["applied": false]],
             "routing": ["state": "unsupported", "applied": NSNull(), "timing": ["availability": "unavailable"]],
         ]
         return try JSONDecoder().decode(ScarecrowCaptureSnapshot.self, from: JSONSerialization.data(withJSONObject: payload))

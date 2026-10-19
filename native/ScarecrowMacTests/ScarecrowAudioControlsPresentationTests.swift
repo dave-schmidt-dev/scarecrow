@@ -182,7 +182,54 @@ final class ScarecrowAudioControlsPresentationTests: XCTestCase {
         }
     }
 
-    private func routingSnapshot(_ state: String, mutate: (inout [String: Any]) -> Void = { _ in }) throws -> ScarecrowCaptureSnapshot {
+    /// CLEAR-MAC-3: an applied mute reads as selected with its state beside it, there is one
+    /// microphone choice, and a lost recorder draws every control in the disabled palette.
+    func testAppliedMuteIsSelectedAndDisconnectedControlsLookDisabled() async throws {
+        let bridge = CaptureFakeBridge()
+        let model = CaptureFakeBridge.model(bridge)
+        try await bridge.hydrate(model)
+        model.captureSnapshot = try CaptureFakeBridge.snapshot(micMuted: true)
+        let host = NSHostingView(rootView: ScarecrowCaptureAudioPopover(model: model))
+        host.frame = NSRect(x: 0, y: 0, width: 380, height: 480)
+        host.appearance = NSAppearance(named: .darkAqua)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        await ScarecrowHostingAccessibility.drain(host)
+
+        var buttons = descendants(host).compactMap { $0 as? ScarecrowCaptureAction.Button }
+        let mute = try XCTUnwrap(buttons.first { $0.identifier?.rawValue == "scarecrow.audio.mic.mute" })
+        XCTAssertEqual(mute.accessibilityLabel(), "Unmute microphone")
+        XCTAssertEqual(mute.accessibilityValue() as? String, "Muted")
+        XCTAssertTrue(mute.isSelected)
+        assertColor(mute.layer?.backgroundColor, matches: Color.scarecrowAccent)
+        let systemMute = try XCTUnwrap(buttons.first { $0.identifier?.rawValue == "scarecrow.audio.sys.mute" })
+        XCTAssertEqual(systemMute.accessibilityValue() as? String, "On")
+        XCTAssertFalse(systemMute.isSelected)
+        let pickers = descendants(host).compactMap { $0 as? ScarecrowCaptureInputPicker.Picker }
+        XCTAssertEqual(pickers.count, 1, "Audio offers exactly one microphone choice")
+
+        model.connectionState = .disconnected
+        await ScarecrowHostingAccessibility.drain(host)
+        buttons = descendants(host).compactMap { $0 as? ScarecrowCaptureAction.Button }
+        let controls = buttons.filter { $0.identifier?.rawValue != "scarecrow.audio.dismiss" }
+        XCTAssertFalse(controls.isEmpty)
+        for button in controls {
+            let id = button.identifier?.rawValue ?? "audio action"
+            XCTAssertFalse(button.isEnabled, "\(id) must be disabled without a recorder")
+            assertColor(button.layer?.backgroundColor, matches: Color.scarecrowDisabledBackground)
+            assertColor(button.layer?.borderColor, matches: Color.scarecrowBorder)
+        }
+        let dismiss = try XCTUnwrap(buttons.first { $0.identifier?.rawValue == "scarecrow.audio.dismiss" })
+        XCTAssertTrue(dismiss.isEnabled, "Close stays available")
+        XCTAssertFalse(descendants(host).compactMap { $0 as? ScarecrowCaptureInputPicker.Picker }.contains(where: \.isEnabled))
+        let inputStatus = descendants(host).compactMap { $0 as? NSTextField }
+            .first { $0.identifier?.rawValue == "scarecrow.audio.input.status" }
+        XCTAssertEqual(inputStatus?.stringValue, "Microphone unavailable")
+    }
+
+    private func routingSnapshot(_ state: String,mutate: (inout [String: Any]) -> Void = { _ in }) throws -> ScarecrowCaptureSnapshot {
         let selection: [String: Any] = ["routing_mode": "include", "include_bundle_ids": ["test.synthetic.music", "test.absent"], "exclude_bundle_ids": []]
         var routing: [String: Any] = ["desired": selection, "state": state, "applied": NSNull(), "timing": ["availability": "unavailable"]]
         if state == "active" {
