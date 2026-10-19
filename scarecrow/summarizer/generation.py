@@ -376,9 +376,10 @@ def generate_summary_version(
             if records[0].get("binding_digest") != admission.sha256:
                 raise ValueError("admission_collision")
             return GenerationOutcome(None, "unknown", "incomplete_admission")
+    # The bundle's input.json is the admission; the journal binds it by digest
+    # only, so requests.json no longer carries a second full copy (audit C11).
     journal.append(
-        {"kind": "admitted", "binding_digest": admission.sha256, "admission": value},
-        require_empty=True,
+        {"kind": "admitted", "binding_digest": admission.sha256}, require_empty=True
     )
     backend = None
     version = None
