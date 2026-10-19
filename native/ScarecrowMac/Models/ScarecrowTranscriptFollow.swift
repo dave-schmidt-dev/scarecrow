@@ -35,7 +35,14 @@ struct ScarecrowHeldTranscriptTimeline {
     private(set) var queuedCount = 0
     private var session: String?
     private var initialized = false
-    private var latestElapsed = -Double.infinity
+    /// Latest elapsed among shown rows; nil until a held update needs it.
+    private var latestElapsed: Double?
+    /// While held: the rows of `items` and their IDs, kept for the append path.
+    private var heldRows: [ScarecrowHeldTranscriptRow]?
+    private var heldIDs: Set<String> = []
+    /// Tests turn the append path off to compare it with the full reconcile.
+    var appendFastPath = true
+    private(set) var fastAppends = 0
 
     func updating(_ incoming: [Item], session: String?, following: Bool) -> Self {
         var result = self
@@ -49,13 +56,18 @@ struct ScarecrowHeldTranscriptTimeline {
             queuedCount = 0
             self.session = session
             initialized = true
-            latestElapsed = incoming.flatMap(\.rows).map(\.elapsed).max() ?? -Double.infinity
+            latestElapsed = nil
+            heldRows = nil
+            heldIDs = []
             return
         }
         let rows = incoming.flatMap(\.rows)
+        let oldRows = heldRows ?? items.flatMap(\.rows)
+        if heldRows == nil { heldIDs = Set(oldRows.map(\.id)) }
+        let latestElapsed = self.latestElapsed ?? oldRows.map(\.elapsed).max() ?? -Double.infinity
+        if appendFastPath, appendOnly(rows, after: oldRows, incoming: incoming, latest: latestElapsed) { return }
         let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-        let oldRows = items.flatMap(\.rows)
-        let oldIDs = Set(oldRows.map(\.id))
+        let oldIDs = heldIDs
         var lastPart: [String: String] = [:]
         for case .turn(let turn) in oldRows {
             if let parent = turn.parentEntryID { lastPart[parent] = turn.id }
@@ -95,7 +107,38 @@ struct ScarecrowHeldTranscriptTimeline {
         let appendedIDs = Set(appended.map(\.id))
         // Preserve incoming divider/block boundaries among new tail rows too.
         items += incoming.flatMap { item in Self.group(item.rows.filter { appendedIDs.contains($0.id) }) }
-        latestElapsed = max(latestElapsed, appended.map(\.elapsed).max() ?? -Double.infinity)
+        self.latestElapsed = max(latestElapsed, appended.map(\.elapsed).max() ?? -Double.infinity)
+        heldRows = items.flatMap(\.rows)
+        heldIDs = Set(heldRows?.map(\.id) ?? [])
+    }
+
+    /// The full reconcile's result when the held rows are exactly the start of
+    /// `rows` and only new rows follow: every slot stays and the new rows are
+    /// past the boundary, so only the tail's items need grouping.
+    private mutating func appendOnly(
+        _ rows: [ScarecrowHeldTranscriptRow], after oldRows: [ScarecrowHeldTranscriptRow],
+        incoming: [Item], latest: Double
+    ) -> Bool {
+        guard !oldRows.isEmpty, rows.count >= oldRows.count,
+              rows[..<oldRows.count].elementsEqual(oldRows) else { return false }
+        let tail = rows[oldRows.count...]
+        var tailIDs = Set<String>()
+        guard tail.allSatisfy({ !heldIDs.contains($0.id) && tailIDs.insert($0.id).inserted }) else { return false }
+        var need = tail.count, start = incoming.endIndex
+        while need > 0 {
+            start -= 1
+            need -= incoming[start].rows.count
+        }
+        for (index, item) in incoming[start...].enumerated() {
+            let itemRows = item.rows
+            items += Self.group(index == 0 ? Array(itemRows.suffix(itemRows.count + need)) : itemRows)
+        }
+        queuedCount = 0
+        latestElapsed = max(latest, tail.map(\.elapsed).max() ?? -Double.infinity)
+        heldRows = rows
+        heldIDs.formUnion(tailIDs)
+        fastAppends += 1
+        return true
     }
 
     private static func group(_ rows: [ScarecrowHeldTranscriptRow]) -> [Item] {
@@ -110,7 +153,7 @@ struct ScarecrowHeldTranscriptTimeline {
     }
 }
 
-fileprivate enum ScarecrowHeldTranscriptRow {
+fileprivate enum ScarecrowHeldTranscriptRow: Equatable {
     case turn(ScarecrowSpeakerTurn)
     case annotation(ScarecrowMacSavedAnnotation)
     var id: String {
