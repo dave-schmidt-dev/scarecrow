@@ -259,3 +259,70 @@ def test_address_book_rejects_addresses_outside_the_recordings_root(tmp_path, ba
         book.register(bad, "2026-01-01_00-00-00")
     assert book.resolve(bad).status == "stale"
     assert book.write_sidecar(bad, "x.json", b"{}").status == "stale"
+
+
+# AUDIT-20261018-DATA-SAFETY: rename ordering, collisions and the journaled path.
+
+
+def _stopped_session_with_name(tmp_path, name="Team Sync"):
+    session = Session(base_dir=tmp_path)
+    session.append_event(
+        {"type": "transcript", "text": "hi", "source": "mic", "elapsed": 0.0}
+    )
+    session.set_pending_name(name)
+    session.finalize()
+    session.release_active_marker()
+    return session
+
+
+def test_failed_rename_move_keeps_the_pending_name(tmp_path, monkeypatch):
+    import scarecrow.session.rename as rename_module
+
+    session = _stopped_session_with_name(tmp_path)
+    original = session.session_dir
+
+    def refuse(_source, _target):
+        raise OSError("synthetic move failure")
+
+    monkeypatch.setattr(rename_module, "rename_noreplace", refuse)
+    with pytest.raises(OSError):
+        session.finalize_rename()
+    assert session.session_dir == original and original.is_dir()
+    assert session.pending_rename_target() == f"{original.name[:19]}_team-sync"
+    monkeypatch.undo()
+    session.finalize_rename()
+    assert session.session_dir.name == f"{original.name[:19]}_team-sync"
+
+
+def test_rename_never_replaces_an_existing_recording(tmp_path):
+    session = _stopped_session_with_name(tmp_path)
+    original = session.session_dir
+    taken = tmp_path / f"{original.name[:19]}_team-sync"
+    taken.mkdir()  # empty: plain rename(2) would silently replace it
+    (tmp_path / f"{taken.name}-2").mkdir()
+    (tmp_path / f"{taken.name}-2" / "keep").write_text("other recording")
+    target = session.pending_rename_target()
+    assert target == f"{taken.name}-3"
+    session.finalize_rename()
+    assert session.session_dir.name == target
+    assert taken.is_dir() and not any(taken.iterdir())
+    assert (tmp_path / f"{taken.name}-2" / "keep").read_text() == "other recording"
+    assert b"session_renamed" in (session.session_dir / "transcript.jsonl").read_bytes()
+
+
+def test_unregistered_session_rename_is_journaled(tmp_path):
+    from types import SimpleNamespace
+
+    from scarecrow.capture_executor.teardown import TeardownMixin
+
+    session = _stopped_session_with_name(tmp_path)
+    old = session.session_dir.name
+    book = AddressBook(tmp_path)
+    assert book.resolve(old).recording_id is None
+    owner = SimpleNamespace(_address_book=book)
+    TeardownMixin._finalize_session_rename(owner, session)
+    new = session.session_dir.name
+    assert new == f"{old[:19]}_team-sync"
+    reopened = AddressBook(tmp_path)  # durable journal, not memory
+    assert reopened.resolve(old).status == "redirect"
+    assert reopened.resolve(old).address == new
