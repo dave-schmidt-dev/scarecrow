@@ -48,7 +48,7 @@
 		B00000000000000000000006 /* ScarecrowMacUIFixture.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ScarecrowMacUIFixture.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B00000000000000000000007 /* ScarecrowMacUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ScarecrowMacUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		C00000000000000000000001 /* Design source fixture */ = {isa = PBXFileReference; explicitFileType = text; path = ScarecrowShared/ScarecrowDesign.swift; sourceTree = SOURCE_ROOT; };
-		C00000000000000000000003 /* iOS source fixture */ = {isa = PBXFileReference; explicitFileType = text; path = ScarecrowiOS/ScarecrowiOS.swift; sourceTree = SOURCE_ROOT; };
+		C00000000000000000000003 /* iOS source fixture */ = {isa = PBXFileReference; explicitFileType = text; path = ScarecrowiOS/ScarecrowiOSContentView.swift; sourceTree = SOURCE_ROOT; };
 		C00000000000000000000005 /* unified_review_decision.json */ = {isa = PBXFileReference; explicitFileType = text.json; path = ../tests/fixtures/unified_review_decision.json; sourceTree = SOURCE_ROOT; };
 		C00000000000000000000007 /* ios_mac_saved_recording.json */ = {isa = PBXFileReference; explicitFileType = text.json; path = ../tests/fixtures/ios_mac_saved_recording.json; sourceTree = SOURCE_ROOT; };
 		C0000000000000000000000B /* Saved recording contract tests */ = {isa = PBXFileReference; explicitFileType = sourcecode.swift; path = ScarecrowSharedTests/ScarecrowSavedRecordingContractTests.swift; sourceTree = SOURCE_ROOT; };

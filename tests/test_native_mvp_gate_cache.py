@@ -534,7 +534,8 @@ def test_ios_source_is_staged_as_test_resource() -> None:
     reference = re.search(
         r"([A-F0-9]{24}) /\* iOS source fixture \*/ = \{"
         r"isa = PBXFileReference; explicitFileType = text; "
-        r"path = ScarecrowiOS/ScarecrowiOS.swift; sourceTree = SOURCE_ROOT; \};",
+        r"path = ScarecrowiOS/ScarecrowiOSContentView.swift; "
+        r"sourceTree = SOURCE_ROOT; \};",
         project,
     )
     assert reference is not None
@@ -562,7 +563,7 @@ def test_ios_source_is_staged_as_test_resource() -> None:
         "func testIdleCaptureGuideUsesViewportFillingResponsiveLargeType() throws {", 1
     )[1].split("\n    }", 1)[0]
     assert (
-        'Bundle(for: Self.self).url(forResource: "ScarecrowiOS", '
+        'Bundle(for: Self.self).url(forResource: "ScarecrowiOSContentView", '
         'withExtension: "swift")' in case
     )
     assert "XCTUnwrap(" in case and "#filePath" not in case
