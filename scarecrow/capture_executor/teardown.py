@@ -12,6 +12,7 @@ from scarecrow.aec_capture.components import AECTerminalError
 from scarecrow.batch_jobs.dropped_intervals import write_sidecar
 from scarecrow.batching import BatchCoordinator
 from scarecrow.recorder import AudioRecorder
+from scarecrow.recording_document import DocumentValidationError
 from scarecrow.sys_audio import SystemAudioCapture
 from scarecrow.system_audio_terminal import SystemAudioTerminalError
 
@@ -267,6 +268,20 @@ class TeardownMixin:
         book = getattr(self, "_address_book", None)
         target = session.pending_rename_target()
         rid = book.resolve(session.session_dir.name).recording_id if book else None
+        if (
+            book is not None
+            and rid is None
+            and target is not None
+            and session.session_dir.parent.resolve() == book.root.resolve()
+        ):
+            # Journal the move even when the session was never registered,
+            # but only in the book's own root; elsewhere rename inline.
+            address = session.session_dir.name
+            try:
+                book.register(address, address)
+                rid = book.resolve(address).recording_id
+            except DocumentValidationError:
+                log.warning("Session outside the address book root; rename inline")
         if rid is None or target is None:
             session.finalize_rename()
             return

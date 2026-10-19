@@ -35,9 +35,6 @@ class Session:
     def audio_path_for_segment(self, segment):
         return self.session_dir / "audio.wav"
 
-    def compress_audio_segment(self, segment):
-        return None
-
 
 def run(store, session, job, owner, admission, **kwargs):
     return run_native_post_session_pipeline(

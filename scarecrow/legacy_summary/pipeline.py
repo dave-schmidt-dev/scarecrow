@@ -14,7 +14,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from scarecrow.annotations import project_annotations
-from scarecrow.atomic_io import atomic_write_text, fsync_directory
+from scarecrow.atomic_io import atomic_write_text
 from scarecrow.diarizer.session_run import _diarization_path
 from scarecrow.summarizer.footer import log
 
@@ -508,67 +508,6 @@ def deliberate_legacy_default(
         except (OSError, ValueError):
             return False
     return True
-
-
-def compress_legacy_audio(session_dir, source, progress):
-    """Create a contained lossless derivative; never unlink the source WAV."""
-    if not source.is_file() or source.is_symlink():
-        return None
-    import soundfile as sf
-
-    destination = None
-    try:
-        with sf.SoundFile(source) as src:
-            # Reject unrepresentable formats before creating any derivative.
-            if src.subtype not in {"PCM_16", "PCM_24"}:
-                progress("Lossless FLAC unavailable for source subtype " + src.subtype)
-                return None
-            destination = (
-                derivative_directory(session_dir) / source.with_suffix(".flac").name
-            )
-            with sf.SoundFile(
-                destination,
-                "w",
-                samplerate=src.samplerate,
-                channels=src.channels,
-                format="FLAC",
-                subtype=src.subtype,
-            ) as dst:
-                written = 0
-                total = len(src)
-                while len(
-                    chunk := src.read(frames=65536, dtype="int32", always_2d=True)
-                ):
-                    dst.write(chunk)
-                    written += len(chunk)
-                    progress(
-                        f"Compressing derivative {source.name}: "
-                        f"{written}/{total} frames"
-                    )
-        source_info, derivative_info = sf.info(source), sf.info(destination)
-        if (
-            source_info.frames,
-            source_info.samplerate,
-            source_info.channels,
-            source_info.subtype,
-        ) != (
-            derivative_info.frames,
-            derivative_info.samplerate,
-            derivative_info.channels,
-            derivative_info.subtype,
-        ):
-            raise ValueError("derivative extent/format mismatch")
-        from scarecrow.recorder_writer import fsync_audio
-
-        fsync_audio(destination)
-        fsync_directory(destination.parent)
-        progress(f"Compressed derivative written to {destination}")
-        return destination
-    except Exception:
-        if destination is not None:
-            destination.unlink(missing_ok=True)
-        log.warning("Legacy compression unavailable; original audio preserved")
-        return None
 
 
 @contextmanager

@@ -346,6 +346,10 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
 
     /// Advertises only while the caller considers the foreground Mac eligible.
     public func start() throws {
+        // Reclaim stages a crash stranded. This may run after a new transfer
+        // creates its stage; the one-hour change gate keeps that stage.
+        let committer = self.committer
+        Task { await committer.sweepStaleNearbyStaging() }
         let parameters = try ScarecrowNearbyTLSProfile.parameters(
             psk: pair.psk,
             opaqueIdentity: pair.pskIdentity,

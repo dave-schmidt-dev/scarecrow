@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
+
+from scarecrow.atomic_io import fsync_directory, full_fsync, rename_noreplace
 
 from . import audio_layout
 from .audio_layout import log
@@ -34,17 +37,10 @@ class RenameMixin:
             self._transcript_file.close()
             self._transcript_file = None
 
-        # Rename directory — always build from the timestamp prefix so
-        # repeated /mn commands replace the slug instead of appending.
-        dir_name = self._session_dir.name
-        # Timestamp prefix is always YYYY-MM-DD_HH-MM-SS (19 chars)
-        timestamp_prefix = dir_name[:19]
-        new_name = f"{timestamp_prefix}_{slug}"
-        new_dir = self._session_dir.parent / new_name
+        new_dir = self._rename_target(slug)
         if new_dir == self._session_dir:
             return
-        self._session_dir.rename(new_dir)
-        self._session_dir = new_dir
+        self._move_session_dir(new_dir)
 
         # Write rename event (lazy open will reopen transcript at new path)
         self.append_event(
@@ -56,6 +52,30 @@ class RenameMixin:
                 "session_dir": str(self._session_dir),
             }
         )
+
+    def _rename_target(self, slug: str) -> Path:
+        """First free ``<timestamp>_<slug>[-N]`` sibling, or the current directory.
+
+        Always built from the timestamp prefix (``YYYY-MM-DD_HH-MM-SS``, 19
+        chars) so repeated renames replace the slug instead of appending. A
+        name taken by another recording gets a ``-2``..``-99`` suffix rather
+        than colliding with it.
+        """
+        base = f"{self._session_dir.name[:19]}_{slug}"
+        parent = self._session_dir.parent
+        for attempt in range(1, 100):
+            candidate = parent / (base if attempt == 1 else f"{base}-{attempt}")
+            if candidate == self._session_dir:
+                return candidate
+            if not candidate.exists() and not candidate.is_symlink():
+                return candidate
+        raise FileExistsError(f"no free rename target for {base}")
+
+    def _move_session_dir(self, new_dir: Path) -> None:
+        """Move without ever replacing a target, then commit the parent entry."""
+        rename_noreplace(self._session_dir, new_dir)
+        self._session_dir = new_dir
+        fsync_directory(new_dir.parent)
 
     @staticmethod
     def _slugify(name: str) -> str:
@@ -107,7 +127,7 @@ class RenameMixin:
         with self._mutation_lock:
             if self._pending_slug is None:
                 return None
-            return f"{self._session_dir.name[:19]}_{self._pending_slug}"
+            return self._rename_target(self._pending_slug).name
 
     def _finalize_rename_locked(self) -> None:
         if self._pending_slug is None:
@@ -118,10 +138,10 @@ class RenameMixin:
             self._pending_slug = None
             self._pending_name = None
             return
+        # The pending name is cleared only after the move succeeds, so a
+        # failed move keeps the owner's name for a retry or recovery.
         slug = self._pending_slug
         name = self._pending_name
-        self._pending_slug = None
-        self._pending_name = None
 
         # Close the transcript handle before the move, if a caller still
         # has it open — mirrors rename()'s behavior for the still-live
@@ -133,15 +153,14 @@ class RenameMixin:
             self._transcript_file.close()
             self._transcript_file = None
 
-        dir_name = self._session_dir.name
-        # Timestamp prefix is always YYYY-MM-DD_HH-MM-SS (19 chars)
-        timestamp_prefix = dir_name[:19]
-        new_name = f"{timestamp_prefix}_{slug}"
-        new_dir = self._session_dir.parent / new_name
-        if new_dir == self._session_dir:
+        new_dir = self._rename_target(slug)
+        unchanged = new_dir == self._session_dir
+        if not unchanged:
+            self._move_session_dir(new_dir)
+        self._pending_slug = None
+        self._pending_name = None
+        if unchanged:
             return
-        self._session_dir.rename(new_dir)
-        self._session_dir = new_dir
 
         event = {
             "type": "session_renamed",
@@ -163,6 +182,8 @@ class RenameMixin:
             try:
                 with self.transcript_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(event) + "\n")
+                    f.flush()
+                    full_fsync(f.fileno())
             except OSError:
                 log.exception(
                     "Failed to write session_renamed event to transcript file"

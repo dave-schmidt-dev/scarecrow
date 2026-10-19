@@ -18,8 +18,10 @@ directory scanners that skip in-progress files keep ignoring them.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import os
 import stat
+import sys
 import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -50,6 +52,9 @@ def fsync_directory(path: StrPath | None = None, *, dir_fd: int | None = None) -
         return
     if path is None:
         raise TypeError("fsync_directory needs a path or dir_fd")
+    # No O_NOFOLLOW: syncing writes nothing, and a symlinked parent resolves to
+    # the same directory the entry was created in. Refusing it would only break
+    # symlinked recording roots (ATOMIC-IO-JOURNALS decision).
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         full_fsync(fd)
@@ -155,3 +160,30 @@ def commit_temp(temporary: StrPath, path: StrPath) -> None:
         os.close(fd)
     os.replace(temporary, path)
     fsync_directory(Path(path).parent)
+
+
+def rename_noreplace(source: StrPath, target: StrPath) -> None:
+    """Rename atomically, failing if ``target`` exists (even an empty directory).
+
+    Plain ``os.rename`` silently replaces an empty target directory on macOS.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        rename = libc.renamex_np
+        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        result = rename(os.fsencode(source), os.fsencode(target), 4)
+    elif sys.platform.startswith("linux"):
+        rename = libc.renameat2
+        rename.argtypes = [
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        result = rename(-100, os.fsencode(source), -100, os.fsencode(target), 1)
+    else:
+        raise RuntimeError("exclusive_publication_unsupported")
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, "exclusive_publication_failed")

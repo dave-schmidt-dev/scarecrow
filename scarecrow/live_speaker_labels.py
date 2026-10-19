@@ -11,13 +11,14 @@ import contextlib
 import fcntl
 import json
 import math
-import os
 import re
 import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from scarecrow.atomic_io import full_fsync
 
 from .live_source_entries import current_source_entries as current_source_entries
 from .live_speaker_metadata_ops import OP_KEYS as METADATA_OP_KEYS
@@ -286,7 +287,8 @@ def _write_ops(transaction, operations):
         )
     )
     transaction.flush()
-    os.fsync(transaction.fileno())
+    # Human ops and per-turn detections are rare enough for a drive-cache flush.
+    full_fsync(transaction.fileno())
 
 
 def append_op(

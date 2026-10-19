@@ -272,7 +272,9 @@ def _run_ops(tmp_path: Path, ops: list[dict[str, object]]) -> FakeChild:
             )
         wait_for(lambda: scheduler._seen_ops == initial_ops + len(ops))
         append_event(directory, line(words(75), 40.0, source="sys"))
-        wait_for(lambda: len(events) >= 2 and len(child.prompts) >= 2)
+        # A label op may add an attribution prompt first; wait for the new
+        # line's own pass A, not just any second prompt.
+        wait_for(lambda: len(events) >= 2 and len(pass_a_prompts(child)) >= 2)
         time.sleep(0.1)
     finally:
         scheduler.end()

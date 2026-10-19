@@ -2,10 +2,13 @@
 set -Eeuo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/lib/app_identity.sh
+source "$repo_root/scripts/lib/app_identity.sh"
 xcodebuild_command="${SCARECROW_XCODEBUILD:-xcodebuild}"
 installer="${SCARECROW_MAC_INSTALLER:-$repo_root/scripts/install_mac_app.sh}"
 open_command="${SCARECROW_OPEN:-open}"
 python_command="${SCARECROW_PYTHON:-python3}"
+runtime_python="${SCARECROW_INSTALL_PYTHON:-$repo_root/.venv/bin/python}"
 temp_parent="${SCARECROW_MAC_TEMP_PARENT:-${TMPDIR:-/tmp}}"
 temp_parent="${temp_parent%/}"
 
@@ -16,7 +19,7 @@ if (($# > 0)); then
   exit 2
 fi
 
-for dependency in "$xcodebuild_command" "$installer" "$open_command" "$python_command"; do
+for dependency in "$xcodebuild_command" "$installer" "$open_command" "$python_command" "$runtime_python"; do
   if [[ "$dependency" == */* ]]; then
     [[ -x "$dependency" ]] || {
       status "error dependency is not executable: $dependency"
@@ -34,6 +37,33 @@ done
   status "error temporary parent is unavailable: $temp_parent"
   exit 1
 }
+
+# Fail before a multi-minute build rather than at install time. The installer
+# repeats both checks, because it can also run on its own.
+versions="$("$python_command" "$repo_root/scripts/check_versions.py" --repo-root "$repo_root")" || {
+  status 'error version metadata disagrees (see versions.error above)'
+  exit 1
+}
+package_version="${versions#package=}"
+package_version="${package_version%% *}"
+status "versions $versions"
+active_rc=0
+active="$("$runtime_python" "$repo_root/scripts/active_recordings.py")" || active_rc=$?
+if ((active_rc != 0)); then
+  if ((active_rc == 3)); then
+    status 'error a recording is active; stop it in Scarecrow, then rerun'
+    while IFS=$'\t' read -r session state; do
+      [[ -z "$session" ]] || printf 'mac-deploy.error active=%s state=%s\n' "$session" "$state" >&2
+    done <<<"$active"
+  else
+    status "error cannot confirm that no recording is active (status $active_rc)"
+  fi
+  exit 1
+fi
+# The app names a per-user shim, not this checkout, so moving the checkout
+# needs only a reinstall (which rewrites the shim), not a rebuild.
+bridge_shim="$(scarecrow_bridge_shim_path)"
+status "bridge launcher=$bridge_shim"
 
 candidate_root=''
 cleanup() {
@@ -84,6 +114,8 @@ status 'build start'
   -derivedDataPath "$repo_root/.build/native-ui-derived-data" \
   "CONFIGURATION_BUILD_DIR=$candidate_root" \
   "SCARECROW_BUILD_STAMP=$build_stamp" \
+  "SCARECROW_BRIDGE_LAUNCHER=$bridge_shim" \
+  "SCARECROW_RUNTIME_VERSION=$package_version" \
   "CURRENT_PROJECT_VERSION=$build_number"
 [[ -d "$candidate" ]] || {
   status 'error build completed without ScarecrowMac.app'

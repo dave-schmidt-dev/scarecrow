@@ -15,9 +15,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
-import shutil
 import stat
 import sys
 from datetime import date, datetime, timedelta
@@ -29,6 +30,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 from report import (  # noqa: E402
     _NOTABLE_WORD_THRESHOLD,
     _week_range,
+    action_item_details_from_text,
     extract_action_items,
     extract_transcript_preview,
     find_sessions,
@@ -37,9 +39,15 @@ from report import (  # noqa: E402
     session_is_live,
 )
 
+# Owner work --force may discard (recoverably); every other reason always protects.
+FORCEABLE_PROTECTIONS = frozenset({"archived Tasks", "human edits", "action items"})
+UNREADABLE_SUMMARY_VERSIONS = "unreadable summary versions"
+_MAX_SUMMARY_VERSIONS = 256
+_MAX_SUMMARY_BYTES = 8 * 1024 * 1024
+
 
 def archived_task_protection(session_dir: Path) -> str | None:
-    """Protect archive Tasks, treating unreadable correction evidence conservatively."""
+    """Protect archive Tasks and human edits; unreadable evidence protects too."""
     from scarecrow.recording_document import (
         MAX_DOCUMENT_BYTES,
         parse_sidecar_data,
@@ -66,10 +74,9 @@ def archived_task_protection(session_dir: Path) -> str | None:
         except Exception:
             # Canonical parser validation errors must not allow data loss.
             return "unreadable correction sidecar"
-    if any(
+    sidecar_tasks = any(
         c.get("tag") == "TASK" and not c.get("is_deleted") for c in corrections.values()
-    ):
-        return "archived Tasks"
+    )
     transcript = session_dir / "transcript.jsonl"
     try:
         fd = os.open(transcript, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -99,16 +106,160 @@ def archived_task_protection(session_dir: Path) -> str | None:
         return "unreadable archived notes"
     except (OSError, ValueError):
         return "unreadable archived notes"
+    if sidecar_tasks:
+        return "archived Tasks"
+    if _has_human_edits(corrections):
+        return "human edits"
     return None
+
+
+def _has_human_edits(corrections: dict) -> bool:
+    """Transcript line corrections and saved summary/task drafts are owner work.
+
+    Sidecar history is not: generation selects its summary automatically.
+    """
+    from scarecrow.recording_document_metadata import HUMAN_DRAFTS_KEY
+
+    return any(
+        key == HUMAN_DRAFTS_KEY or not key.startswith("__") for key in corrections
+    )
+
+
+def _summary_version_names(session_dir: Path) -> list[str] | None:
+    """Published bundle names under ``summary_versions/``; None when unreadable."""
+    root = session_dir / "summary_versions"
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return None
+    # Hidden names are in-progress staging, never a published version.
+    return [name for name in names if not name.startswith(".")]
+
+
+def summary_versions_protection(session_dir: Path) -> str | None:
+    """Protect action items that live only in a published summary version."""
+    names = _summary_version_names(session_dir)
+    if names is None or len(names) > _MAX_SUMMARY_VERSIONS:
+        return UNREADABLE_SUMMARY_VERSIONS
+    root = session_dir / "summary_versions"
+    for name in names:
+        try:
+            bundle = os.open(root / name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fd = os.open(
+                    "summary.md",
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=bundle,
+                )
+            finally:
+                os.close(bundle)
+            with os.fdopen(fd, "rb") as source:
+                info = os.fstat(source.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_SUMMARY_BYTES:
+                    return UNREADABLE_SUMMARY_VERSIONS
+                text = source.read(_MAX_SUMMARY_BYTES + 1).decode("utf-8")
+        except (OSError, ValueError):
+            return UNREADABLE_SUMMARY_VERSIONS
+        if action_item_details_from_text(text):
+            return "action items"
+    return None
+
+
+def has_any_summary(session_dir: Path) -> bool:
+    """A root ``summary.md`` or any published summary version counts."""
+    if (session_dir / "summary.md").exists():
+        return True
+    return _summary_version_names(session_dir) != []
+
+
+def _is_phone_import(session_dir: Path) -> bool:
+    return any(
+        (session_dir / name).exists() or (session_dir / name).is_symlink()
+        for name in ("phone_import.json", "iphone_events.jsonl")
+    )
 
 
 def cleanup_protection(session_dir: Path, *, force: bool) -> str | None:
     """Re-evaluate archive protection at proposal and immediately before move."""
-    archive = archived_task_protection(session_dir)
-    if archive and (archive != "archived Tasks" or not force):
-        return archive
-    if not force and extract_action_items(session_dir / "summary.md"):
-        return "action items"
+    if _is_phone_import(session_dir):
+        # Only the app's Trash writes the tombstone that stops a phone re-import.
+        return "phone import (use Scarecrow's Trash)"
+    for reason in (
+        archived_task_protection(session_dir),
+        summary_versions_protection(session_dir),
+        "action items" if extract_action_items(session_dir / "summary.md") else None,
+    ):
+        if reason and (reason not in FORCEABLE_PROTECTIONS or not force):
+            return reason
+    return None
+
+
+@contextlib.contextmanager
+def _document_lock(session_dir: Path):
+    """Hold the store's per-recording flock without waiting; raise if it is busy."""
+    from scarecrow.recording_document import RECORDING_DOCUMENT_LOCK_FILENAME
+
+    fd = os.open(
+        session_dir / RECORDING_DOCUMENT_LOCK_FILENAME,
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("document lock is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def discard_session(recordings_dir: Path, src: Path, *, force: bool) -> str | None:
+    """Move one session to ``.discarded/`` under the app's fence and lock.
+
+    Lock order mirrors the app's Trash: exclusive fence lease (drains readers),
+    fence quarantine check, then the per-recording document lock. Protection is
+    re-evaluated while both are held. Returns None on success, else the reason
+    the session was left in place.
+    """
+    from scarecrow.atomic_io import fsync_directory
+    from scarecrow.recording_document import RecordingDocumentError
+    from scarecrow.session.rename_handoff import RecordingFence
+
+    dest = recordings_dir / ".discarded" / src.name
+    fence = RecordingFence(recordings_dir)
+    try:
+        with fence.lease(src.name, exclusive=True, timeout=1.0):
+            fence.check(src.name)
+            token = src / ".scarecrow-trash-action.json"
+            if token.exists() or token.is_symlink():
+                return "Trash recovery pending"
+            if session_awaits_decision(src):
+                return "a decision is pending"
+            if session_is_live(src):
+                return "recording is still active"
+            with _document_lock(src):
+                protection = cleanup_protection(src, force=force)
+                if protection:
+                    return f"{protection} (protected)"
+                if dest.exists() or dest.is_symlink():
+                    return "already present in .discarded/"
+                os.rename(src, dest)
+        fsync_directory(recordings_dir)
+        fsync_directory(dest.parent)
+    except BlockingIOError:
+        return "recording is in use"
+    except RecordingDocumentError as exc:
+        return f"recording is in use or quarantined ({exc})"
+    except OSError as exc:
+        return f"move failed: {exc}"
     return None
 
 
@@ -200,7 +351,7 @@ def main() -> int:
         if meta is None:
             continue
 
-        has_summary = (sess_dir / "summary.md").exists()
+        has_summary = has_any_summary(sess_dir)
         below_threshold = meta["word_count"] < args.threshold
 
         # Match if below word threshold OR if --no-summary and no summary.md
@@ -294,25 +445,11 @@ def main() -> int:
     moved = 0
     for meta in candidates:
         src = meta["dir"]
-        dest = discarded_dir / src.name
-        awaiting_decision = session_awaits_decision(src)
-        if awaiting_decision or session_is_live(src):
-            reason = (
-                "a decision is pending"
-                if awaiting_decision
-                else "recording is still active"
-            )
-            print(f"  Skipping {src.name}: {reason}", file=sys.stderr)
+        skipped = discard_session(recordings_dir, src, force=args.force)
+        if skipped:
+            print(f"  Skipping {src.name}: {skipped}", file=sys.stderr)
             continue
-        protection = cleanup_protection(src, force=args.force)
-        if protection:
-            print(f"  Skipping {src.name}: {protection} (protected)", file=sys.stderr)
-            continue
-        try:
-            shutil.move(str(src), str(dest))
-            moved += 1
-        except OSError as e:
-            print(f"  Failed to move {src.name}: {e}", file=sys.stderr)
+        moved += 1
 
     print(f"Moved {moved} session(s) to .discarded/")
     return 0
