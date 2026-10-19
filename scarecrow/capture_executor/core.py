@@ -23,6 +23,7 @@ from scarecrow.runtime_protocol import (
 
 from .aec_recovery import AecRecoveryMixin
 from .base import CaptureExecutor
+from .capture_signals import CaptureSignalsMixin
 from .controls import CaptureControlsMixin
 from .devices import DeviceControlMixin
 from .live_summary import LiveSummaryCaptureMixin
@@ -48,6 +49,7 @@ class HeadlessCaptureExecutor(
     StartupMixin,
     DeviceControlMixin,
     MonitoringMixin,
+    CaptureSignalsMixin,
     LiveSummaryCaptureMixin,
     RotationMixin,
     TopologyMixin,
@@ -198,6 +200,9 @@ class HeadlessCaptureExecutor(
         # or every rejected duplicate would look like fresh state.
         self._annotation_revision: int = 0
         self._liveness_alerts: set[str] = set()
+        # source -> (resource, reported drop total, reported at)
+        self._drop_reports: dict[str, tuple[object, int, float]] = {}
+        self._tap_failure_reason: str | None = None
         self._liveness_source_ids: dict[str, int] = {}
         self._liveness_rearm: dict[str, float] = {}
         self._aec_liveness_started_at = 0.0

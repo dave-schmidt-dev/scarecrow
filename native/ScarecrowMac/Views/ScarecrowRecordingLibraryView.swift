@@ -112,7 +112,7 @@ struct ScarecrowRecordingLibraryView: View {
                     Text(searchText.isEmpty ? "No recordings in this filter." : (library.searchIncomplete ? "No matches in the readable results." : "No matching recordings."))
                         .accessibilityIdentifier("scarecrow.recordings.empty")
                 }
-                Text("\(library.matchingCount) recording\(library.matchingCount == 1 ? "" : "s")")
+                Text(library.matchingCountLabel)
                     .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
                     .accessibilityIdentifier("scarecrow.recordings.count")
                 if let error = library.readingStateError { Text(error).foregroundStyle(Color.scarecrowError) }
@@ -229,6 +229,8 @@ struct ScarecrowRecordingLibraryView: View {
                         .disabled(exportPending)
                         .accessibilityIdentifier(ScarecrowMacContentView.artifactButtonIdentifier(sessionID: row.id, kind: .summary))
                         .accessibilityLabel(ScarecrowMacContentView.artifactButtonAccessibilityLabel(sessionID: row.id, kind: .summary))
+                    Spacer()
+                    trashButton(row)
                 }
                 ForEach(row.artifacts.filter { $0.kind == .html || $0.kind == .pdf }) { artifact in
                     Link("\(artifact.kind.rawValue.uppercased()) · original-source snapshot", destination: artifact.url)
@@ -252,6 +254,24 @@ struct ScarecrowRecordingLibraryView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.recording.\(row.id)")
+    }
+
+    /// Move to Trash beside the row it affects; the shared dialog confirms it.
+    private func trashButton(_ row: ScarecrowMacRecordingRow) -> some View {
+        let reason = ScarecrowMacRecordingsViewModel.trashUnavailableReason(row)
+        let enabled = reason == nil && trash.pendingAddress == nil && !exportPending
+        return Button { confirmsTrash = row } label: {
+            Image(systemName: "trash")
+                .foregroundStyle(enabled ? Color.scarecrowError : Color.scarecrowDisabledForeground)
+                .frame(width: ScarecrowDesign.Metrics.minimumHitTarget, height: ScarecrowDesign.Metrics.minimumHitTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .help(reason ?? "Move to Trash…")
+        .accessibilityLabel("Move to Trash")
+        .accessibilityHint(reason ?? "Asks for confirmation. The recording can be recovered from Trash.")
+        .accessibilityIdentifier("scarecrow.recordings.trash.\(row.canonicalDirectoryName)")
     }
 
     private func locate(_ pending: ScarecrowRecordingTrash.Pending) {

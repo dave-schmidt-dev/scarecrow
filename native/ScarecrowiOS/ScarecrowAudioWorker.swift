@@ -50,6 +50,11 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
     private let peakHold = ScarecrowPeakHold()
     private let onPeak: @Sendable (Double) -> Void
     private let onFailure: @Sendable (String) -> Void
+    /// Running total of tap buffers that held audio but were rejected. Called
+    /// from `queue` only when the total grows, at the ~5 s report cadence.
+    private let onDroppedBuffers: @Sendable (Int) -> Void
+    /// Touched only on `queue`.
+    private var reportedDroppedBuffers = 0
 
     /// Counters the realtime tap writes and this queue reports. Shared with the
     /// tap block the engine installs, which is why it is injected rather than
@@ -80,6 +85,7 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         counters: ScarecrowTapCounters,
         onPeak: @escaping @Sendable (Double) -> Void,
         onFailure: @escaping @Sendable (String) -> Void,
+        onDroppedBuffers: @escaping @Sendable (Int) -> Void = { _ in },
         closeWriter: @escaping @Sendable (ScarecrowWAVWriter) throws -> Void = { try $0.closeDurably() },
         logger: ScarecrowLog = .shared
     ) {
@@ -87,6 +93,7 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         self.counters = counters
         self.onPeak = onPeak
         self.onFailure = onFailure
+        self.onDroppedBuffers = onDroppedBuffers
         self.closeWriter = closeWriter
         self.logger = logger
     }
@@ -102,6 +109,7 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
             self.drainTicks = 0
             self.terminalFailure = nil
             self.finishOutcome = nil
+            self.reportedDroppedBuffers = 0
         }
         counters.reset()
         ScarecrowLog.shared.info(ScarecrowLogCategory.audio, "worker started, drain timer at 10ms")
@@ -213,7 +221,10 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
         // ~5s at the 10ms timer. Cheap enough to leave on permanently, and it
         // is what turns "the recording was silent" into a specific reason
         // while the session is still running.
-        if drainTicks % 500 == 0 { counters.report("in flight") }
+        if drainTicks % 500 == 0 {
+            counters.report("in flight")
+            reportDroppedBuffers()
+        }
         while let frame = handoff.dequeue() {
             defer { handoff.release(frame) }
             do {
@@ -234,6 +245,22 @@ final class ScarecrowAudioWorker: @unchecked Sendable {
                 return
             }
         }
+    }
+
+    /// Surfaces rejected tap buffers beyond the log. Empty buffers are left
+    /// out: they are normal at stream start and carry no audio.
+    func reportDroppedBuffers() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let stats = counters.snapshot()
+        let dropped = stats.rejected - stats.rejections[.emptyBuffer, default: 0]
+        guard dropped > reportedDroppedBuffers else { return }
+        reportedDroppedBuffers = dropped
+        onDroppedBuffers(dropped)
+    }
+
+    /// Test seam: run one report on the worker's queue.
+    func reportDroppedBuffersNow() {
+        queue.sync { reportDroppedBuffers() }
     }
 
     private func convertAndFanOut(_ frame: ScarecrowPCMBufferHandoff.Frame) throws {

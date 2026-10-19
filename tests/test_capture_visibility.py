@@ -1,0 +1,433 @@
+"""Degraded capture reaches the owner's warning path (audit round 2, B3-B7, B10, B14).
+
+Each test pins one way capture used to lose audio silently: the aggregate
+failing with no reason, a mic delivering pure digital silence, counted drops
+that never left a log line, a pinned mic replaced by the default, and a
+CoreFoundation string leaked on every topology poll.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import queue
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from scarecrow import _coreaudio, devices
+from scarecrow.aec_capture import EchoCancelledCapture
+from scarecrow.config import Config
+from scarecrow.native_runtime import (
+    EventName,
+    RuntimeCoordinator,
+    ScarecrowHeadlessCaptureOwner,
+)
+from scarecrow.recorder import AudioRecorder
+from tests import native_pipeline_harness as native
+from tests._aec_capture_support import TOTAL_CHANNELS, _get_callback
+from tests._aec_capture_support import aec_env as aec_env
+from tests._native_runtime_support import _HeadlessResource
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _SignalResource(_HeadlessResource):
+    """A raw mic whose frames and writes are healthy; only its signal varies."""
+
+    def __init__(self, clock: _FakeClock) -> None:
+        super().__init__()
+        self._clock = clock
+        self.drop_counts = {"input_overflow": 0}
+        self.capture_progress = {
+            "started_at": clock(),
+            "first_frame_at": clock(),
+            "last_frame_at": clock(),
+            "frame_count": 1,
+            "last_write_at": clock(),
+            "write_count": 1,
+            "write_failed": False,
+            "last_signal_at": 0.0,
+        }
+
+    def tick(self, *, signal: bool) -> None:
+        now = self._clock()
+        self.capture_progress.update(
+            last_frame_at=now,
+            frame_count=self.capture_progress["frame_count"] + 1,
+            last_write_at=now,
+            write_count=self.capture_progress["write_count"] + 1,
+        )
+        if signal:
+            self.capture_progress["last_signal_at"] = now
+
+
+@pytest.fixture()
+def monitored():
+    clock = _FakeClock()
+    events: list = []
+    owner = ScarecrowHeadlessCaptureOwner(monotonic_clock=clock, sys_audio=False)
+    RuntimeCoordinator(capture=owner, event_sink=events.append)
+    owner._recording = True
+    owner._started_at = clock()
+    owner._aec_liveness_started_at = clock()
+    owner._audio_recorder = _SignalResource(clock)
+    return clock, owner, events
+
+
+def _warnings(events: list) -> list[str]:
+    return [
+        str(event.payload["message"])
+        for event in events
+        if event.name in {EventName.WARNING, EventName.ERROR}
+    ]
+
+
+def _run(clock: _FakeClock, owner, *, seconds: float, signal: bool) -> None:
+    """Poll the monitor at its production cadence for ``seconds``."""
+    for _ in range(int(seconds * 4)):
+        clock.advance(0.25)
+        owner._audio_recorder.tick(signal=signal)
+        owner._monitor_capture_liveness()
+
+
+# --- B4: silence / flatline -------------------------------------------------
+
+
+def test_mic_flatline_warns_once_and_rearms_after_signal(monitored) -> None:
+    clock, owner, events = monitored
+    _run(clock, owner, seconds=11.5, signal=False)
+    assert _warnings(events) == []
+
+    _run(clock, owner, seconds=1.0, signal=False)
+    silence = [m for m in _warnings(events) if "only silence" in m]
+    assert len(silence) == 1
+    assert "muted" in silence[0] and "microphone access" in silence[0]
+
+    _run(clock, owner, seconds=20.0, signal=False)
+    assert len([m for m in _warnings(events) if "only silence" in m]) == 1
+
+    # Any real sample clears the incident; a second flatline is a new one.
+    _run(clock, owner, seconds=1.0, signal=True)
+    _run(clock, owner, seconds=13.0, signal=False)
+    assert len([m for m in _warnings(events) if "only silence" in m]) == 2
+
+
+def test_mic_with_noise_floor_never_warns(monitored) -> None:
+    clock, owner, events = monitored
+    _run(clock, owner, seconds=60.0, signal=True)
+    assert _warnings(events) == []
+
+
+def test_muted_mic_is_not_reported_as_silent(monitored) -> None:
+    clock, owner, events = monitored
+    owner._mic_muted = True
+    _run(clock, owner, seconds=30.0, signal=False)
+    assert _warnings(events) == []
+    # Unmuting rearms the window rather than reporting the muted stretch.
+    owner._mic_muted = False
+    _run(clock, owner, seconds=11.0, signal=False)
+    assert _warnings(events) == []
+
+
+def test_long_pause_is_not_reported_as_silent(monitored) -> None:
+    """The paused raw stream stays open writing silence; that is not a flatline."""
+    clock, owner, events = monitored
+    _run(clock, owner, seconds=5.0, signal=True)
+    owner._paused = True
+    _run(clock, owner, seconds=60.0, signal=False)
+    assert _warnings(events) == []
+    # Resume restarts the window: no instant warning, the normal 12 s after.
+    owner._paused = False
+    _run(clock, owner, seconds=11.0, signal=False)
+    assert _warnings(events) == []
+    _run(clock, owner, seconds=1.5, signal=False)
+    assert len(_warnings(events)) == 1
+
+
+def test_recorder_stamps_last_signal_only_for_nonzero_samples(tmp_path) -> None:
+    recorder = AudioRecorder(tmp_path / "mic.flac", sample_rate=48000, channels=1)
+    recorder._recording = True
+    recorder._callback(np.zeros((480, 1), np.int16), 480, None, None)
+    assert recorder.capture_progress["last_signal_at"] == 0.0
+    noise = np.zeros((480, 1), np.int16)
+    noise[7, 0] = 1  # one LSB of noise floor is still a live microphone
+    recorder._callback(noise, 480, None, None)
+    assert recorder.capture_progress["last_signal_at"] > 0.0
+
+
+# --- B5 + B10: counted drops ------------------------------------------------
+
+
+def test_recorder_counts_every_overflow(tmp_path) -> None:
+    recorder = AudioRecorder(tmp_path / "mic.flac", sample_rate=48000, channels=1)
+    recorder._recording = True
+    pcm = np.ones((480, 1), np.int16)
+    for _ in range(3):
+        recorder._callback(pcm, 480, None, "input overflow")
+    assert recorder.drop_counts == {"input_overflow": 3}
+    # Overflows no longer use the one-shot warning slot.
+    assert recorder._last_warning is None
+
+
+def test_drop_warnings_repeat_with_running_total(monitored) -> None:
+    clock, owner, events = monitored
+    mic = owner._audio_recorder
+    _run(clock, owner, seconds=1.0, signal=True)
+    assert _warnings(events) == []
+
+    mic.drop_counts["input_overflow"] = 2
+    _run(clock, owner, seconds=1.0, signal=True)
+    assert _warnings(events) == [
+        "Microphone audio dropped 2 times (input overflow 2). The recording "
+        "may have short gaps."
+    ]
+
+    # Within the window, new drops are held for the next report.
+    mic.drop_counts["input_overflow"] = 9
+    _run(clock, owner, seconds=30.0, signal=True)
+    assert len(_warnings(events)) == 1
+    _run(clock, owner, seconds=30.0, signal=True)
+    assert _warnings(events)[-1].startswith("Microphone audio dropped 9 times")
+
+    # No new drops, no new warning.
+    _run(clock, owner, seconds=120.0, signal=True)
+    assert len(_warnings(events)) == 2
+
+
+def test_aec_drops_warn_and_rebuilt_source_counts_from_zero(monitored) -> None:
+    clock, owner, events = monitored
+
+    class _Aec:
+        has_received_callback = True
+        seconds_since_last_callback = 0.0
+        started_at = 0.0
+
+        def __init__(self, drops: int) -> None:
+            self.drop_counts = {"queue_full": drops, "input_overflow": 1}
+
+    owner._aec_capture = _Aec(drops=4)
+    _run(clock, owner, seconds=1.0, signal=True)
+    assert _warnings(events) == [
+        "Echo-cancelled audio dropped 5 blocks (input overflow 1, processing "
+        "queue full 4). The live transcript may have gaps; the raw recording "
+        "is unaffected."
+    ]
+    clock.advance(61.0)
+    owner._aec_capture = _Aec(drops=1)
+    _run(clock, owner, seconds=1.0, signal=True)
+    assert _warnings(events)[-1].startswith("Echo-cancelled audio dropped 2 blocks")
+
+
+def test_aec_callback_counts_queue_drops_and_overflows(aec_env) -> None:
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+    callback = _get_callback(aec_env["fake_sd"])
+    live_queue = cap._queue
+    full: queue.Queue = queue.Queue(maxsize=1)
+    full.put_nowait(None)
+    cap._queue = full
+    try:
+        block = np.full((480, TOTAL_CHANNELS), 0.1, dtype=np.float32)
+        callback(block, 480, None, None)
+        callback(block, 480, None, "input overflow")
+    finally:
+        cap._queue = live_queue
+    assert cap.drop_counts == {"input_overflow": 1, "queue_full": 2}
+    cap.stop()
+
+
+# --- B14: AEC pause keeps the aggregate but moves no audio --------------------
+
+
+def test_paused_aec_enqueues_and_tees_nothing(aec_env) -> None:
+    """Pause keeps the stream open by design (cheap resume, raw timeline
+    silence), so the mic indicator stays lit; no audio may move while paused."""
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    cap.start()
+    callback = _get_callback(aec_env["fake_sd"])
+    teed: list = []
+    cap._tee_far_frames = teed.append
+    live_queue = cap._queue
+    probe: queue.Queue = queue.Queue()
+    cap._queue = probe
+    try:
+        cap.pause()
+        block = np.full((480, TOTAL_CHANNELS), 0.1, dtype=np.float32)
+        callback(block, 480, None, None)
+        assert probe.empty() and teed == []
+        assert cap.drop_counts["queue_full"] == 0
+    finally:
+        cap._queue = live_queue
+    cap.stop()
+
+
+# --- B3: aggregate failure carries its reason --------------------------------
+
+
+def test_prepare_tap_logs_and_keeps_reason(caplog) -> None:
+    owner = ScarecrowHeadlessCaptureOwner(sys_audio=True)
+
+    def broken(**_kwargs):
+        raise OSError("tap permission denied")
+
+    owner._aggregate_factory = broken
+    with caplog.at_level(logging.WARNING):
+        assert owner._prepare_tap("mic-uid") is None
+    assert owner._tap_failure_reason == "OSError"
+    assert any(
+        "aggregate creation failed" in record.getMessage() and record.exc_info
+        for record in caplog.records
+    )
+
+    owner._aggregate_factory = lambda **_kwargs: None
+    assert owner._prepare_tap("mic-uid") is None
+    assert owner._tap_failure_reason == "not created"
+
+
+def test_startup_warnings_name_reason_and_missing_aec() -> None:
+    owner = ScarecrowHeadlessCaptureOwner(sys_audio=True)
+    owner._tap_failure_reason = "OSError"
+    aec = object.__new__(EchoCancelledCapture)
+    aec._stream = None
+    owner._aec_capture = aec
+    # No system tap means no echo reference: one line explains both.
+    assert owner._startup_degradation_warnings() == [
+        "System audio unavailable (OSError; INV-6); recording the microphone only",
+    ]
+
+    owner._sys_capture = object()
+    assert owner._startup_degradation_warnings() == [
+        "Echo cancellation unavailable; transcribing the raw microphone",
+    ]
+
+    aec._stream = object()
+    assert owner._startup_degradation_warnings() == []
+
+
+async def test_failed_aggregate_reason_reaches_runtime_warning() -> None:
+    async with native.native_pipeline(
+        sys_audio=True, with_runtime=True, prepare_aggregate=False
+    ) as owner:
+        messages = [
+            str(event.payload.get("message", ""))
+            for event in owner._runtime.drain_events()
+            if event.name is EventName.WARNING
+        ]
+    assert (
+        "System audio unavailable (not created; INV-6); recording the microphone only"
+        in messages
+    )
+
+
+# --- B7: pinned mic falls back to the default --------------------------------
+
+
+async def test_pinned_mic_fallback_is_announced_after_commit() -> None:
+    two = [
+        {"default_samplerate": 48000, "max_input_channels": 2, "name": "Synthetic PCM"},
+        {"default_samplerate": 48000, "max_input_channels": 2, "name": "USB Mic"},
+    ]
+    tables = {"current": two}
+
+    def query_devices(*args, **kwargs):
+        table = tables["current"]
+        if not args and not kwargs:
+            return table
+        device = kwargs.get("device", args[0] if args else None)
+        # PortAudio answers index lookups from its cached table until re-init,
+        # which is why the refresh captures the pinned name before rebuilding.
+        if isinstance(device, int) and 0 <= device < len(two):
+            return two[device]
+        return table[0]
+
+    async with native.native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        with patch("sounddevice.query_devices", side_effect=query_devices):
+            owner.switch_input(1)
+            assert owner._mic_device_id == 1
+            owner._runtime.drain_events()
+
+            tables["current"] = two[:1]  # the USB mic is unplugged
+            owner._ca_baseline_session = owner.session
+            owner._ca_device_count, owner._ca_device_uids = 4, None
+            topology = devices.DeviceTopology(count=3, uids=frozenset({"x"}))
+            with patch(
+                "scarecrow.devices.snapshot_device_topology", return_value=topology
+            ):
+                assert owner.sync_audio_devices_if_stale()
+                native._bounded_wait(
+                    lambda: owner._runtime.lifecycle.active is None,
+                    "topology refresh",
+                )
+            assert owner._mic_device_id is None
+            messages = [
+                str(event.payload.get("message", ""))
+                for event in owner._runtime.drain_events()
+                if event.name is EventName.WARNING
+            ]
+    assert (
+        "Selected microphone 'USB Mic' is not available; recording from the "
+        "default input. Select it again when it is reconnected."
+    ) in messages
+
+
+# --- B6: CFString release on every property read ------------------------------
+
+
+class _FakeCA:
+    def AudioObjectGetPropertyDataSize(self, *_args):  # noqa: N802
+        return 0
+
+    def AudioObjectGetPropertyData(self, _device, _prop, _q, _d, _size, out):  # noqa: N802
+        out._obj.value = 0xC0FFEE
+        return 0
+
+
+class _FakeCF:
+    def __init__(self, *, convert: bool) -> None:
+        self.convert = convert
+        self.released: list[int] = []
+
+    def CFStringGetCString(self, _value, buf, _size, _encoding):  # noqa: N802
+        if self.convert:
+            ctypes.memmove(buf, b"Synthetic", 9)
+        return self.convert
+
+    def CFRelease(self, value):  # noqa: N802
+        self.released.append(value.value if hasattr(value, "value") else value)
+
+
+@pytest.mark.parametrize("convert", [True, False])
+def test_get_string_property_releases_the_copied_string(monkeypatch, convert) -> None:
+    fake_cf = _FakeCF(convert=convert)
+    monkeypatch.setattr(_coreaudio, "_ca", _FakeCA())
+    monkeypatch.setattr(_coreaudio, "_cf", fake_cf)
+    result = _coreaudio.get_string_property(7, _coreaudio.PROP_DEVICE_UID)
+    assert result == ("Synthetic" if convert else None)
+    assert fake_cf.released == [0xC0FFEE]
+
+
+def test_ios_render_handoff_lock_cannot_invert_priority() -> None:
+    """B12: the tap's handoff lock is taken on AVFAudio's realtime thread.
+
+    ``NSLock`` there lets the audio thread wait behind a lower-priority holder
+    (the drain queue); an unfair lock donates priority instead.
+    """
+    from tests._native_mvp_contract_support import IOS_SPEECH_ENGINE
+
+    source = IOS_SPEECH_ENGINE.read_text()
+    start = source.index("final class ScarecrowPCMBufferHandoff")
+    body = source[start : source.index("\n}\n", start)]
+
+    assert "OSAllocatedUnfairLock()" in body
+    assert "NSLock()" not in body

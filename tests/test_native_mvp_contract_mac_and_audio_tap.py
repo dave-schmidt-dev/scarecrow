@@ -419,7 +419,7 @@ def test_inv10_retirement_and_nearby_documentation() -> None:
     content_view = MAC_CONTENT_VIEW.read_text()
     nearby_view_model = MAC_NEARBY_VIEW_MODEL.read_text()
     receiver = MAC_NEARBY_RECEIVER.read_text()
-    assert "ScarecrowMacContentView(model: recorder)" in app
+    assert "ScarecrowMacContentView(model: recorder, loadsLibraryAtLaunch: true)" in app
     assert "ScarecrowMacNearbyViewModel(" in content_view
     assert "recordingsDirectory: directory," in content_view
     assert "onRecordingCommitted" in content_view

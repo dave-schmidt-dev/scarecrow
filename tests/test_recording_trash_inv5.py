@@ -1,0 +1,90 @@
+"""INV-5 refusals for library Move to Trash: live, stale and bridged owners."""
+
+import hashlib
+import json
+import os
+import uuid
+
+import pytest
+
+from scarecrow.native_runtime.recording_trash import TOKEN_FILE
+from scarecrow.recording_document import DocumentReadOnlyError
+from scarecrow.runtime_protocol import RuntimeCommand
+from tests.test_recording_trash_admission import prepare, seed, setup
+
+
+def _owner_marker(pid, create_time):
+    return json.dumps(
+        {"pid": pid, "create_time": create_time, "start": "2026-10-19T12:00:00"}
+    ).encode()
+
+
+def test_live_owner_marker_refuses_library_trash(tmp_path):
+    """INV-5: the running owner (PID plus start time) keeps the recording."""
+    import psutil
+
+    from scarecrow.session.active_marker import session_is_live
+
+    ledger, _, directory = setup(tmp_path)
+    marker = _owner_marker(os.getpid(), psutil.Process().create_time())
+    (directory / ".active").write_bytes(marker)
+    assert session_is_live(directory)
+    with pytest.raises(DocumentReadOnlyError):
+        prepare(ledger, directory)
+    assert not (directory / TOKEN_FILE).exists()
+    assert (directory / ".active").read_bytes() == marker
+    assert (directory / "audio.opus").read_bytes() == b"synthetic audio bytes"
+
+
+def test_stale_owner_marker_still_refuses_until_recovery_clears_it(tmp_path):
+    """A dead owner's marker stays protected; Trash never adopts recovery."""
+    from scarecrow.session.active_marker import session_is_live
+
+    ledger, _, directory = setup(tmp_path)
+    (directory / ".active").write_bytes(_owner_marker(2**22 + 7, 1.0))
+    assert not session_is_live(directory)
+    with pytest.raises(DocumentReadOnlyError):
+        prepare(ledger, directory)
+    assert not (directory / TOKEN_FILE).exists()
+
+
+def test_bridge_trash_prepare_refuses_live_owner_through_swift_envelope(tmp_path):
+    """The Mac library's real frame reaches the refusal, not a payload error."""
+    import psutil
+
+    from scarecrow.native_bridge import BRIDGE_PROTOCOL, BRIDGE_VERSION
+    from scarecrow.native_runtime import RuntimeCoordinator
+    from scarecrow.runtime_protocol import RuntimeErrorCode
+
+    directory = seed(tmp_path)
+    marker = _owner_marker(os.getpid(), psutil.Process().create_time())
+    (directory / ".active").write_bytes(marker)
+    info = directory.stat()
+    frame = {
+        "protocol": BRIDGE_PROTOCOL,
+        "version": BRIDGE_VERSION,
+        "type": "command",
+        "command": "recording_trash_prepare",
+        "request_id": "library-trash-1",
+        "recording_document_epoch": "epoch-1",
+        "payload": {
+            "address": directory.name,
+            "intent_id": str(uuid.uuid4()),
+            "native_handles_drained": True,
+            "bookmark": "c3ludGhldGlj",
+            "resource_identity": f"{info.st_dev}:{info.st_ino}",
+            "expected_source_sha256": hashlib.sha256(
+                (directory / "transcript.jsonl").read_bytes()
+            ).hexdigest(),
+        },
+    }
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    try:
+        response = runtime.dispatch(RuntimeCommand.from_message(frame))
+    finally:
+        runtime.shutdown()
+    assert response.ok is False
+    assert response.error_code is RuntimeErrorCode.INVALID_STATE
+    assert "protect" in (response.error or "")
+    assert not (directory / TOKEN_FILE).exists()
+    assert (directory / ".active").read_bytes() == marker

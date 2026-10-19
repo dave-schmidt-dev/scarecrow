@@ -143,6 +143,9 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
         self._callback_errors: deque[str] = deque(maxlen=16)
         self._dsp_errors: deque[str] = deque(maxlen=16)
         self._corpus_errors = []
+        # Audio lost before AEC, surfaced by the owner's monitor (drop_counts).
+        self._queue_drops = 0
+        self._input_overflows = 0
         self._processing_stop = threading.Event()
         self._corpus_stop = threading.Event()
         self._corpus_worker_queue = None

@@ -6,6 +6,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- Each Recordings row has a Move to Trash button beside its Transcript and Summary links. It uses the same confirmation as the context menu. When a recording is in progress, still processing, interrupted or unverified, the button is disabled and its tooltip says why.
+- The Recordings count names the active filter, for example "Interrupted: 7", and updates as the filter or search changes.
 - The Mac capture screen says why Start is unavailable, with one fix inline: Retry, Restart Recorder, Refresh or Open Microphone Settings. The empty transcript points at the same fix, and a pending Start reads Starting… on the ring and the status capsule.
 - A denied microphone shows a dismissible banner whose button opens Privacy & Security > Microphone directly. Returning to Scarecrow with access granted clears it.
 - A failed Process step reads "This step didn’t finish" and the panel offers Open in Recordings, which lands on that recording's recovery.
@@ -56,6 +58,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Changed
 - Long live recordings stay responsive: replaying the speaker journal is linear per fold, no longer quadratic, each speaker write reads only the journal lines appended since the last read, a voice's earlier lines are journaled in one write and fsync, and the Mac transcript pane rebuilds only when its transcript, annotations, session or follow state change.
+- A llama-cpp-python upgrade now fails the test suite until the host grammar tests pass against the new version and `scripts/record_host_tested_version.py` records it (README, Dependency bumps). The live summary's grammar check reads private llama-cpp-python attributes, so an untested upgrade could silently skip it.
 - The installed Mac app no longer names the checkout it was built from: it runs the bridge through a per-user launcher shim that the installer points at the current checkout, so moving the checkout needs a reinstall, not a rebuild.
 - `speech-stack` is referenced through the gitignored repo-relative link `vendor/speech-stack`, created by `scripts/setup.py` (from `SCARECROW_SPEECH_STACK_ROOT` or the main checkout's sibling), instead of an absolute path in `pyproject.toml` and `uv.lock`.
 - Package, runtime, Mac and CHANGELOG versions are checked together by `scripts/check_versions.py` before every Mac build and install. The app records the runtime version it was built against, and the installer refuses a candidate built for a different one.
@@ -114,6 +117,13 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ### Fixed
 - Punctuated Capture lines keep their speaker's badge color instead of falling back to a name-based color.
 - Live speaker fallback names agree between the runtime and the Mac app for every source spelling the Mac app accepts (`microphone`, `system`, empty).
+- The Mac recorder now warns when the microphone sends only digital silence for 12 seconds (hardware mute, revoked access, dead interface), when microphone or echo-cancellation audio is dropped (repeated at most once a minute with the running total, instead of once per recording), when a pinned microphone disappears and recording falls back to the default input, and when system audio or echo cancellation could not start, with the reason.
+- The iPhone recording card shows when audio stops recording, live transcription becomes unavailable, or audio buffers are dropped, and keeps Stop on screen so captured audio can still be saved. A failed Resume stays paused with a notice instead of hiding the recording.
+- A failed iPhone recording start releases the microphone and audio session, and resuming a recovered capture no longer deletes its recovery marker when the start fails.
+- The iPhone audio tap no longer takes a blocking lock on the realtime audio thread, and the Mac no longer leaks a CoreFoundation string on every device poll.
+- A task correction that only says no tasks are wanted ("No tasks needed", "remove all tasks") now clears the tasks without asking the model, on the review page and on the older task decision card. A typed task correction the older card cannot apply is no longer dropped silently: the tasks stay unchanged and the card asks again with a warning that says so.
+- A recording cut off by a crash or a killed recorder is no longer stranded. Launch shows a banner pointing to Recordings, the Needs recovery filter lists it, and Recover repairs WAV headers the recorder never closed (only the size fields; the original bytes are kept in `.wav-salvage.json` and restored if the repaired audio still fails its check) before processing it.
+- A context rebase the model cannot run no longer stops the whole live summary. The rebase alone is turned off for the rest of the recording, the panel says earlier notes couldn't be updated, and new summary and note updates keep running on the same model.
 - Start after discarding a recording no longer fails with a missing `archive_turn_spans.jsonl.incomplete` file. Discard now closes the live transcript binding and its archive journal before moving the folder, and closing a journal whose folder is gone logs a warning instead of failing the next Start.
 - `scripts/cleanup.py` takes the app's recording fence and document lock before moving a recording, refuses Trash-quarantined, pending, live and already-discarded recordings, and protects action items in saved summary versions, human transcript edits and phone imports. Unreadable summary versions and phone imports stay protected even with `--force`, and `--no-summary` counts summary versions.
 - A rename that fails to move the folder keeps its pending name, a rename never replaces an existing recording folder, and a session rename is journaled even when the recording was not yet registered.

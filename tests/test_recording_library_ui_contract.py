@@ -96,6 +96,7 @@ def test_legacy_recovery_notice_routes_to_filter_and_requires_new_run_confirmati
     library = (MAC / "Views/ScarecrowRecordingLibraryView.swift").read_text()
     root = (MAC / "Views/ScarecrowMacContentView.swift").read_text()
     recordings = (MAC / "ViewModels/ScarecrowMacRecordingsViewModel.swift").read_text()
+    row_types = (MAC / "Models/ScarecrowMacRecordingTypes.swift").read_text()
     controls = (
         MAC / "ViewModels/ScarecrowLocalRecorderViewModel+Controls.swift"
     ).read_text()
@@ -107,9 +108,40 @@ def test_legacy_recovery_notice_routes_to_filter_and_requires_new_run_confirmati
     assert '"action": "reprocess_legacy"' in controls
     assert "model.recoverProcessing(sessionID: row.canonicalDirectoryName)" in screens
     assert 'case recovery = "Needs recovery"' in recordings
-    assert "case .legacyReprocess, .legacyUnavailable" in recordings
+    assert "case .recovery: matchesFilter = row.needsRecovery" in recordings
+    assert "case .legacyReprocess, .legacyUnavailable: true" in row_types
     assert 'Button("Reprocess as a new run")' in detail
     assert "does not resume that old decision" in detail
     assert 'Button("Review recovery options")' in library
     assert "model.pipelineFinishedRevision" in root
     assert "recordings.isRefreshing" in root
+
+
+def test_row_trash_control_reuses_the_one_confirmation_and_names_the_filter_count():
+    library = (MAC / "Views/ScarecrowRecordingLibraryView.swift").read_text()
+    controls = (
+        MAC / "ViewModels/ScarecrowMacRecordingsViewModel+LibraryControls.swift"
+    ).read_text()
+    native_tests = (
+        ROOT / "native/ScarecrowMacTests/ScarecrowMacLibraryStateTests.swift"
+    ).read_text()
+
+    # Move to Trash sits beside the row and opens the single shared dialog.
+    assert "trashButton(row)" in library
+    assert "Button { confirmsTrash = row }" in library
+    assert library.count('.confirmationDialog("Move recording to Trash?"') == 1
+    assert "await trash.trash(row, confirmed: true)" in library
+    assert '"scarecrow.recordings.trash.\\(row.canonicalDirectoryName)"' in library
+    # A disabled control always explains itself; the backend still refuses INV-5.
+    assert "ScarecrowMacRecordingsViewModel.trashUnavailableReason(row)" in library
+    assert ".help(reason ??" in library
+    assert "trash.pendingAddress == nil && !exportPending" in library
+    assert "row.processingState == .complete" in controls
+    # The count names the active filter ("Interrupted: 7").
+    assert "Text(library.matchingCountLabel)" in library
+    assert '"\\(filter.rawValue): \\(count)"' in controls
+    assert "testTrashDrainStopsTheRowPlayingWithoutWaitingOnItsOwnLease" in native_tests
+    render = (
+        ROOT / "native/ScarecrowMacTests/ScarecrowRecordingRenderTests.swift"
+    ).read_text()
+    assert "library-interrupted-\\(width).png" in render
