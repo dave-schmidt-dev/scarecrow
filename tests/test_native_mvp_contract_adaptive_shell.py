@@ -360,41 +360,37 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     ]
     assert 'Button("Retry") { model.retryConnection() }' in recovery
 
-    annotations = (
+    connection_source = (
         ROOT
         / "native"
         / "ScarecrowMac"
         / "ViewModels"
-        / "ScarecrowLocalRecorderViewModel+Annotations.swift"
+        / "ScarecrowLocalRecorderViewModel+Connection.swift"
     ).read_text()
-    connection_recovery = annotations[
-        annotations.index("func apply(connection:") : annotations.index(
-            "/// Runtime states in which a capture session"
+    notices = (native / "Models/ScarecrowRecorderNotices.swift").read_text()
+    connection_recovery = connection_source[
+        connection_source.index("func apply(connection:") : connection_source.index(
+            "\n    }\n", connection_source.index("func apply(connection:")
         )
     ]
+    annotations = (
+        native / "ViewModels/ScarecrowLocalRecorderViewModel+Annotations.swift"
+    ).read_text()
     terminal_recovery = annotations[
         annotations.index("func applyRuntimeState") : annotations.index(
             "/// Replaces the local annotation list"
         )
     ]
-    # The card names an allowlisted failure kind in one plain sentence, or
-    # falls back to the generic copy; the raw diagnostic never reaches it.
-    expected_degraded_copy = (
-        "degradedFailureKind?.plainSentence ?? "
-        f'"Recorder isn{chr(0x2019)}t available.") Select Retry to reconnect."'
-    )
-    assert expected_degraded_copy in annotations
-    assert (
-        "ScarecrowBridgeDiagnostic.failureKind(inPresentation: reason)"
-        in connection_recovery
-    )
-    assert ": connectionDegradedCopy" in connection_recovery
+    # The card uses the typed allowlist for copy, while diagnostics stay bounded.
+    assert "diagnostic.errorKind.plainSentence" in notices
+    assert "return .connectionDegraded(diagnostic)" in connection_source
+    assert "failureKind(inPresentation:" not in connection_source
     assert "errorMessage = reason" not in connection_recovery
     assert (
-        "ScarecrowLog.shared.warning(ScarecrowLogCategory.bridge, reason)"
-        in connection_recovery
+        "ScarecrowLog.shared.warning("
+        "ScarecrowLogCategory.bridge, diagnostic.presentation)" in connection_recovery
     )
-    assert "errorMessage = connectionDegradedCopy" in terminal_recovery
+    assert "setRecorderNotice(connectionDegradedNotice)" in terminal_recovery
     assert "errorMessage = reason" not in terminal_recovery
 
     summary = content_view[

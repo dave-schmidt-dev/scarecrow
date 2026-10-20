@@ -4,101 +4,6 @@ import XCTest
 @testable import ScarecrowMac
 
 @MainActor
-final class CaptureFakePermission: ScarecrowMacMicrophonePermissionProviding {
-    var recordingPermission: ScarecrowMacMicrophonePermissionState = .allowed
-    func requestRecordingPermission() async -> Bool { true }
-}
-
-/// Every send is acknowledged explicitly; barriers observe dispatch, never elapsed time.
-@MainActor
-final class CaptureFakeBridge: ScarecrowBridgeServing {
-    var onEvent: ((ScarecrowBridgeEvent) -> Void)?
-    var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
-    struct Call {
-        let name: String
-        let payload: [String: String]
-        let continuation: CheckedContinuation<Void, Error>
-    }
-    var calls: [Call] = []
-    var barriers: [(Int, CheckedContinuation<Void, Never>)] = []
-    var completedCalls: Set<Int> = []
-    var completionBarriers: [(Int, CheckedContinuation<Void, Never>)] = []
-    func connect() async {}
-    func disconnect() { onConnectionState?(.disconnected) }
-    func reconfigure(recordingsDirectory: URL) async {}
-    func sendDecision(_ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?) async throws {}
-    func send(command: String, payload: [String: String]) async throws {
-        let index = calls.count
-        defer {
-            completedCalls.insert(index)
-            let ready = completionBarriers.filter { $0.0 == index }
-            completionBarriers.removeAll { $0.0 == index }
-            for (_, barrier) in ready { barrier.resume() }
-        }
-        try await withCheckedThrowingContinuation { continuation in
-            calls.append(.init(name: command, payload: payload, continuation: continuation))
-            let ready = barriers.filter { calls.count > $0.0 }
-            barriers.removeAll { calls.count > $0.0 }
-            for (_, barrier) in ready { barrier.resume() }
-        }
-    }
-    func dispatched(_ index: Int) async {
-        if calls.count > index { return }
-        await withCheckedContinuation { barriers.append((index, $0)) }
-    }
-    func completed(_ index: Int) async {
-        if completedCalls.contains(index) { return }
-        await withCheckedContinuation { completionBarriers.append((index, $0)) }
-    }
-    func finish(_ index: Int, error: Error? = nil) {
-        if let error { calls[index].continuation.resume(throwing: error) }
-        else { calls[index].continuation.resume() }
-    }
-    static func model(_ bridge: CaptureFakeBridge) -> ScarecrowLocalRecorderViewModel {
-        let model = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: CaptureFakePermission())
-        model.connectionState = .connected
-        model.runtimeState = .recording
-        model.capabilities = ["capture_snapshot", "capture_preferences_update", "mute", "gain", "input_devices", "switch_input"]
-        model.inputDevices = [.init(id: 7, name: "Synthetic microphone"), .init(id: 8, name: "Synthetic alternate")]
-        model.hasLoadedInputDevices = true
-        return model
-    }
-    static func snapshot(revision: Int = 0, generation: Int? = 41, gain: String = "normal",
-                         applied: Double? = 1, device: Int = 7, inventoryRevision: Int = 1,
-                         routingMode: String = "all", emptyInventory: Bool = false,
-                         micMuted: Bool = false) throws -> ScarecrowCaptureSnapshot {
-        let payload: [String: Any] = [
-            "preferences": ["schema_version": 1, "revision": revision, "routing_mode": routingMode,
-                            "include_bundle_ids": ["test.synthetic.absent"], "exclude_bundle_ids": [],
-                            "mic_gain": gain, "sys_gain": "normal"],
-            "inventory": ["availability": "available", "revision": inventoryRevision, "generation": 1,
-                          "apps": emptyInventory ? [] : [
-                              ["bundle_id": "com.zerodelta.scarecrow.mac", "selectable": false],
-                              ["bundle_id": "test.synthetic.music", "running": true, "output_active": true, "selectable": true]]],
-            "capture_generation": generation as Any? ?? NSNull(), "active_device_id": device,
-            "gain": ["mic": ["state": "applied", "applied": applied as Any? ?? NSNull()]],
-            "mute": ["mic": ["applied": micMuted], "sys": ["applied": false]],
-            "routing": ["state": "unsupported", "applied": NSNull(), "timing": ["availability": "unavailable"]],
-        ]
-        return try JSONDecoder().decode(ScarecrowCaptureSnapshot.self, from: JSONSerialization.data(withJSONObject: payload))
-    }
-    func reply(_ snapshot: ScarecrowCaptureSnapshot?, command: String, id: String = UUID().uuidString,
-               ok: Bool = true, state: ScarecrowBridgeRuntimeState = .recording) {
-        onEvent?(.init(name: "command_response", state: state, text: nil, source: nil,
-                       micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
-                       activeInputID: snapshot?.activeDeviceID, success: ok, requestID: id,
-                       responseCommand: command, captureSnapshot: snapshot))
-    }
-    func hydrate(_ model: ScarecrowLocalRecorderViewModel) async throws {
-        model.requestCaptureSnapshot()
-        await dispatched(0)
-        reply(try Self.snapshot(), command: "capture_snapshot")
-        finish(0)
-        await model.automaticMetadataRefreshTask?.value
-    }
-}
-
-@MainActor
 private struct CaptureSummaryFocusFixture: View {
     @ObservedObject var model: ScarecrowLocalRecorderViewModel
     let turn: ScarecrowSpeakerTurn
@@ -231,7 +136,7 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
             XCTAssertEqual(normal.accessibilityValue() as? String, "Selected")
             XCTAssertFalse(high.isSelected)
             XCTAssertTrue(high.accessibilityPerformPress())
-            await bridge.dispatched(1)
+            guard await bridge.dispatched(1) else { return }
             XCTAssertEqual(bridge.calls[1].name, "capture_preferences_update")
             XCTAssertTrue(bridge.calls[1].payload["changes"]?.contains("high") == true)
             bridge.reply(try CaptureFakeBridge.snapshot(revision: 1, gain: "high", applied: 2), command: "capture_preferences_update")
@@ -295,13 +200,13 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
             let space = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                 windowNumber: 0, context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
             button.keyDown(with: space)
-            await bridge.dispatched(1)
+            guard await bridge.dispatched(1) else { return }
             let isMute = choice.hasSuffix("mute")
             XCTAssertEqual(bridge.calls[1].name, isMute ? "mute" : "capture_preferences_update")
             if isMute {
                 XCTAssertEqual(bridge.calls[1].payload["muted"], "true")
                 bridge.finish(1)
-                await bridge.dispatched(2)
+                guard await bridge.dispatched(2) else { return }
                 XCTAssertEqual(bridge.calls[2].name, "capture_snapshot")
                 bridge.reply(try CaptureFakeBridge.snapshot(), command: "capture_snapshot")
                 bridge.finish(2)
@@ -335,11 +240,11 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
         let down = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
             windowNumber: 0, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125))
         picker.keyDown(with: down)
-        await bridge.dispatched(1)
+        guard await bridge.dispatched(1) else { return }
         XCTAssertEqual(bridge.calls[1].name, "switch_input")
         XCTAssertEqual(bridge.calls[1].payload["device_id"], "8")
         XCTAssertEqual(model.selectedInputID, 7); XCTAssertEqual(model.pendingInputID, 8)
-        bridge.finish(1); await bridge.dispatched(2)
+        bridge.finish(1); guard await bridge.dispatched(2) else { return }
         bridge.reply(try CaptureFakeBridge.snapshot(device: 8), command: "capture_snapshot")
         bridge.finish(2); await model.automaticMetadataRefreshTask?.value
         XCTAssertEqual(model.selectedInputID, 8)

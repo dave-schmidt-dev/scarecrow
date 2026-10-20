@@ -84,9 +84,20 @@ struct ScarecrowRecordingDetailView: View {
                 }
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Recording view")
+                if let inputDigest = document.inputDigest, let row = detail.row {
+                    let origin = detail.summaryVersions.first(where: { $0.selected })?.origin
+                    ScarecrowSummaryRegenerationStatus(coordinator: detail.summaryRegeneration,
+                        namespace: detail.namespace, address: row.canonicalDirectoryName,
+                        revision: document.revision, inputDigest: inputDigest,
+                        offersRegenerate: ["human", "export", "unknown"].contains(origin ?? "")
+                            || detail.summaryVersionList?.legacyProvenanceUnknown == true
+                            || (document.selectedSummaryVersionID == nil && !(document.summaryText ?? "").isEmpty),
+                        regenerate: { detail.regenerateSummaryExplicitly() },
+                        cancel: { detail.cancelSummaryRegeneration() })
+                }
                 if detail.selectedTab == "Summary" {
-                    if document.selectedSummaryVersionID != nil || !(document.summaryText ?? "").isEmpty {
-                        Text(document.selectedSummaryVersionID != nil ? (document.selectedSummaryStale ? "Selected verified summary · out of date after transcript changes" : "Selected verified summary · current input") : "Legacy original-source snapshot · unknown provenance")
+                    if let provenance = detail.selectedSummaryProvenance {
+                        Text(provenance)
                             .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                     }
                     if let summary = document.summaryText, !summary.isEmpty {
@@ -364,6 +375,7 @@ struct ScarecrowRecordingDetailView: View {
                     }
                 }.id(entry.id)
             }
+            ScarecrowRecoveredIntervalsView(intervals: detail.document?.recoveredIntervals ?? [])
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 Text("Notes & Tasks").scarecrowFont(.headline)
                 ForEach(detail.notes) { note in

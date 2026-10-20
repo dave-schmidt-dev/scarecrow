@@ -286,6 +286,8 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
     public let participantMetadata: ScarecrowParticipantMetadataEnvelope?
     public let featureMetadataData: Data
     public let humanDraft: ScarecrowRecordingHumanDraft?
+    public let recoveredIntervals: [ScarecrowRecoveredInterval]
+    public let recoveredIntervalsIdentity: ScarecrowRecoveredIntervalsIdentity
 
     public var correctionStateAvailable: Bool {
         !(conflictReason ?? "").hasPrefix("correction-state-unavailable:")
@@ -319,7 +321,9 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
         selectedSummaryVersionID: String? = nil, selectedSummaryInputDigest: String? = nil,
         selectedSummaryStale: Bool = false,
         documentVersion: Int = 2, participantMetadata: ScarecrowParticipantMetadataEnvelope? = nil, featureMetadataData: Data = Data(),
-        humanDraft: ScarecrowRecordingHumanDraft? = nil
+        humanDraft: ScarecrowRecordingHumanDraft? = nil,
+        recoveredIntervals: [ScarecrowRecoveredInterval] = [],
+        recoveredIntervalsIdentity: ScarecrowRecoveredIntervalsIdentity = .legacyUnavailable
     ) {
         self.sessionID = sessionID
         self.sourceSHA256 = sourceSHA256
@@ -345,6 +349,8 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
         self.participantMetadata = participantMetadata
         self.featureMetadataData = featureMetadataData
         self.humanDraft = humanDraft
+        self.recoveredIntervals = recoveredIntervals
+        self.recoveredIntervalsIdentity = recoveredIntervalsIdentity
     }
 
     public static func fromPayload(_ payload: [String: Any]) -> ScarecrowRecordingDocument? {
@@ -362,6 +368,7 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
               let rawRetained = payload["retained_corrections"] as? [[String: Any]],
               payload["summary_chunks"] is [String],
               recordingWireBoolean(payload["summary_available"]) != nil else { return nil }
+        guard let recovered = ScarecrowRecoveredIntervalsPage.decode(payload) else { return nil }
         if payload["selected_summary_stale"] != nil && recordingWireBoolean(payload["selected_summary_stale"]) == nil { return nil }
         for field in ["projection_digest", "mapping_digest", "input_digest", "selected_summary_input_digest"] {
             if let value = payload[field], !(value is NSNull) {
@@ -456,7 +463,9 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
             selectedSummaryStale: recordingWireBoolean(payload["selected_summary_stale"]) ?? false,
             documentVersion: featureVersion, participantMetadata: unknownHistory ? nil : participantMetadata,
             featureMetadataData: unknownHistory ? Data() : featureData,
-            humanDraft: unknownHistory ? nil : humanDraft
+            humanDraft: unknownHistory ? nil : humanDraft,
+            recoveredIntervals: recovered.intervals,
+            recoveredIntervalsIdentity: recovered.identity
         )
     }
 }

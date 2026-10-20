@@ -21,7 +21,8 @@ Public API (what callers outside this package use):
   the frozen admission (empty when no link is usable, so the request is
   byte-identical).
 - :func:`.block.build_block` / :data:`.block.LIVE_MAX_CHARS`: the fenced,
-  sanitized block used by the live scheduler (``scarecrow.live_summary_prior``).
+  sanitized block used by the live scheduler; the configured default is 2,400
+  characters within the 12 KiB ceiling (``scarecrow.live_summary_prior``).
 
 The runtime command that drives these from the Mac app is specified in
 ``docs/prior-context-command.md``.

@@ -257,6 +257,11 @@ def create_export(
         "sha256": sha256(artifact.content),
         "warnings": list(artifact.warnings),
     }
+    if artifact.gap_fill_state is not None:
+        receipt["gap_fill_sidecar"] = {
+            "state": artifact.gap_fill_state,
+            "sha256": artifact.gap_fill_sha256,
+        }
     try:
         with store._lock_session(session):
             current = _snapshot(

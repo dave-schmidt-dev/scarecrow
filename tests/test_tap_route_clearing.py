@@ -8,13 +8,16 @@ checks hold with the host gate closed. The producer itself is covered by
 
 from __future__ import annotations
 
+from functools import partial
 from unittest.mock import patch
 
 import pytest
 
 from scarecrow import tap_route_qualification
 from scarecrow.audio_tap import MicTapHandle
+from scarecrow.config import Config
 from scarecrow.tap_route_qualification import candidate_id
+from tests import native_pipeline_harness as harness
 from tests._app_aec_routing_support import (
     _native_aec_observation,
     _native_aec_open_failures,
@@ -100,6 +103,9 @@ async def test_gate_closed_start_makes_no_hal_read_and_stays_unqualified(monkeyp
     monkeypatch.setattr(tap_route_qualification, "_declared_native_api", boom)
     monkeypatch.setattr(
         "scarecrow.tap_routing_binding.read_existing_description_pointer", boom
+    )
+    monkeypatch.setattr(
+        harness, "Config", partial(Config, ROUTING_HOST_GATE_OPEN=False)
     )
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
         _cleared(owner)

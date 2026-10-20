@@ -185,6 +185,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
     /// latency before the repository Python process binds. Keep this budget
     /// long enough for that cold path while retaining a deterministic
     /// never-bind failure.
+    public static let defaultMaximumRestarts = 3
     public static let defaultSocketConnectTimeout: TimeInterval = 5
     /// Allows local transcription work to delay a pong without mistaking a
     /// busy bridge for a dead one. Heartbeats still go out every ten seconds.
@@ -228,7 +229,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         socketPath: String,
         bridgeCommand: [String] = ScarecrowBridgeConfiguration.launcherCommand(),
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        maximumRestarts: Int = 3,
+        maximumRestarts: Int = ScarecrowBridgeClient.defaultMaximumRestarts,
         heartbeatInterval: TimeInterval = 10,
         heartbeatTimeout: TimeInterval = ScarecrowBridgeClient.defaultHeartbeatTimeout,
         socketConnectTimeout: TimeInterval = ScarecrowBridgeClient.defaultSocketConnectTimeout,
@@ -392,8 +393,8 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         for attempt in 0...maximumRestarts {
             guard generation == expectedGeneration, !Task.isCancelled else { return }
             let startedAt = dependencies.now()
-            onConnectionState?(attempt == 0 ? .connecting : .restarting(attempt: attempt))
-            componentTransport.publish(attempt == 0 ? .connecting : .restarting(attempt: attempt))
+            onConnectionState?(attempt == 0 ? .connecting : .restarting(attempt: attempt, maximum: maximumRestarts))
+            componentTransport.publish(attempt == 0 ? .connecting : .restarting(attempt: attempt, maximum: maximumRestarts))
             do {
                 let child = try launchChild(startedAt: startedAt)
                 process = child
@@ -438,8 +439,8 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
                 if attempt == maximumRestarts {
                     let terminal = maximumRestarts == 0 ? diagnostic : lifecycleDiagnostic(
                         .restartExhausted, diagnostic.errorKind, exitStatus: diagnostic.exitStatus, startedAt: startedAt)
-                    onConnectionState?(.degraded(terminal.presentation))
-                    componentTransport.publish(.degraded(terminal.presentation))
+                    onConnectionState?(.degraded(terminal))
+                    componentTransport.publish(.degraded(terminal))
                     return
                 }
                 await dependencies.sleep(0.2 * Double(attempt + 1))

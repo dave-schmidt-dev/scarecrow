@@ -176,9 +176,9 @@
             "exchanges": [
               {
                 "reply": {
-                  "decoded_sha256": "02caa13941c486e22240ec1c15831c2aacf6333c8a02cc0f1f2c378d7d7f692e",
-                  "encoded_bytes": 622,
-                  "encoded_sha256": "66613cbbce6b9dfba2eb48b59886abda62eaf316a86e9a1115d0786d7bec8f28"
+                  "decoded_sha256": "19d8c0062ead425f784495bf5a403475108f7e0e302a4845f65108daaef10e16",
+                  "encoded_bytes": 641,
+                  "encoded_sha256": "e8632eff4520e010211728753d894deaabd913c9669e5ec78a21e9344fe5c461"
                 },
                 "request": {
                   "decoded_sha256": "ba98d615bc28fb4374c83b1e810cd518e5268d6bba72b54ddb6197d8cc28f5d3",
@@ -226,9 +226,9 @@
             "exchanges": [
               {
                 "reply": {
-                  "decoded_sha256": "8da6e9a35564765babcb534afbb5f34393abb0d32acb0f675a89dd83d95eb326",
-                  "encoded_bytes": 2817,
-                  "encoded_sha256": "59a4480467feb75c1344addf827bf9f281ed8fde3a6ab6695cec2aa088d4307d"
+                  "decoded_sha256": "e72a5aadf370466eeba5f25b9276504de8e0251a594be279b49481b1ea18d04f",
+                  "encoded_bytes": 2906,
+                  "encoded_sha256": "bb2f1954bc811e44a48b77f5097a58796ff52015bd5bc24bf34805256c0cd013"
                 },
                 "request": {
                   "decoded_sha256": "3e56b4ef50b26e6453a475a08c26d1044603ae964d4c3cb7edfe3c90349fc0dc",
@@ -293,9 +293,9 @@
               },
               {
                 "reply": {
-                  "decoded_sha256": "6bf3fbf30c0237d4ea47859f43abdbc76a6f681db8fb145042f4665459b93b83",
-                  "encoded_bytes": 4659,
-                  "encoded_sha256": "675b3ae59a80ac856252ec6fb81cf5ee7aa079cc4162d3d2bca9f81a3464e7ae"
+                  "decoded_sha256": "6b964a936024fb670ab7c121b0bdc25f171c52744f7e9298339a0fd4359a0e6a",
+                  "encoded_bytes": 4748,
+                  "encoded_sha256": "8c2c06882f8a23219d01ce70c95272ffd9673f7645857f3f7d7adb73627f7e22"
                 },
                 "request": {
                   "decoded_sha256": "fad90644492d86c7396cafef86de13ab5bce093a18d25387e71e46e9d9b834b5",
@@ -374,9 +374,9 @@
               },
               {
                 "reply": {
-                  "decoded_sha256": "445c1914d74edfbf00fb7aaeb31db01daf5a887c3850a5a8e87cabe420986309",
-                  "encoded_bytes": 3576,
-                  "encoded_sha256": "e36c991fd24dd18fa7dc2fe95e71927254a58dcb7c22074967f95d61ac089de0"
+                  "decoded_sha256": "28bf2b7b2e7fc004ed7e1301172663349de895949f63ee0220eafe95efad2e45",
+                  "encoded_bytes": 3665,
+                  "encoded_sha256": "cb424b9f5a8cd4738a4eb3f6cb724509cefcd33f4533733fea09f1b2cdd0a402"
                 },
                 "request": {
                   "decoded_sha256": "b45e6104c4a7c7155fea2dd771606459c8e4c6122c888a3cdb2bce9d074e6dae",
@@ -398,6 +398,7 @@
             "archive_job_cancel",
             "archive_job_start",
             "archive_job_status",
+            "prior_context",
             "recording_document",
             "recording_edit",
             "recording_export",
@@ -411,6 +412,7 @@
             "recording_summary_admit",
             "recording_summary_list",
             "recording_summary_read",
+            "recording_summary_regenerate",
             "recording_summary_select",
             "recording_trash_move",
             "recording_trash_prepare",
@@ -637,6 +639,10 @@
               "pause"
             ],
             [
+              "PRIOR_CONTEXT",
+              "prior_context"
+            ],
+            [
               "RECORDING_DOCUMENT",
               "recording_document"
             ],
@@ -687,6 +693,10 @@
             [
               "RECORDING_SUMMARY_READ",
               "recording_summary_read"
+            ],
+            [
+              "RECORDING_SUMMARY_REGENERATE",
+              "recording_summary_regenerate"
             ],
             [
               "RECORDING_SUMMARY_SELECT",
@@ -980,6 +990,10 @@
             [
               "INVALID_STATE",
               "invalid_state"
+            ],
+            [
+              "NONUNDOABLE_ACKNOWLEDGEMENT_REQUIRED",
+              "nonundoable_acknowledgement_required"
             ],
             [
               "SHUTTING_DOWN",

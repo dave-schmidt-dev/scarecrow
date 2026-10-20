@@ -1,5 +1,6 @@
 import AVFAudio
 import CryptoKit
+import Darwin
 import Foundation
 
 public struct ScarecrowRecordingAudioSegment: Equatable, Sendable {
@@ -84,8 +85,14 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
         }
         guard files.count <= 10_000 else { return .init(unavailableReason: "Audio inventory exceeds its safety limit.") }
         let names = Set(files.map(\.lastPathComponent))
+        guard let supportTemps = typedSupportTempNames(files: files, session: session) else {
+            return .init(unavailableReason: "Recording audio inventory is unavailable.")
+        }
         guard names.isDisjoint(with: [".active", ".incomplete", ".resume", ".discarded"]),
-              !names.contains(where: { $0.hasSuffix(".incomplete") || $0.hasSuffix(".partial") || $0.hasSuffix(".tmp") }) else {
+              !names.contains(where: {
+                  $0.hasSuffix(".incomplete") || $0.hasSuffix(".partial")
+                      || ($0.hasSuffix(".tmp") && !supportTemps.contains($0))
+              }) else {
             return .init(unavailableReason: "Recording audio is incomplete or still owned by processing.")
         }
         if names.contains("phone_import.json") || session.lastPathComponent.hasSuffix("_phone") {
@@ -127,6 +134,137 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
         let duration = durationReader(url)
         return .init(number: number, url: url, duration: duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
                      byteCount: (attrs?[.size] as? NSNumber)?.int64Value ?? -1, modifiedAt: attrs?[.modificationDate] as? Date)
+    }
+    private static func typedSupportTempNames(files: [URL], session: URL) -> Set<String>? {
+        let expression = try! NSRegularExpression(
+            pattern: "^(aec_near_input(?:_seg([2-9]|[1-9][0-9]+))?)(?:\\.(?:wav|flac)|\\.provenance\\.jsonl)$")
+        let tempExpression = try! NSRegularExpression(
+            pattern: "^\\.(aec_near_input(?:_seg([2-9]|[1-9][0-9]+))?)\\.(wav|provenance\\.jsonl)\\.([0-9a-f]{32})\\.tmp$")
+        var fileIDs: [String: [URL]] = [:]
+        var tempIDs: [String: [(url: URL, kind: String, nonce: String)]] = [:]
+        for file in files {
+            let name = file.lastPathComponent
+            if let match = expression.firstMatch(
+                in: name, range: NSRange(name.startIndex..., in: name)),
+               let idRange = Range(match.range(at: 1), in: name) {
+                fileIDs[String(name[idRange]), default: []].append(file)
+            } else if let match = tempExpression.firstMatch(
+                in: name, range: NSRange(name.startIndex..., in: name)),
+                      let idRange = Range(match.range(at: 1), in: name),
+                      let kindRange = Range(match.range(at: 3), in: name),
+                      let nonceRange = Range(match.range(at: 4), in: name) {
+                let rawKind = String(name[kindRange])
+                tempIDs[String(name[idRange]), default: []].append(
+                    (file, rawKind == "wav" ? "audio" : "provenance", String(name[nonceRange])))
+            }
+        }
+        let registryURL = session.appendingPathComponent("archive_spans.json")
+        guard FileManager.default.fileExists(atPath: registryURL.path) else {
+            return fileIDs.isEmpty && tempIDs.isEmpty ? [] : nil
+        }
+        guard let registry = json(registryURL, limit: 1_048_576),
+              registry["schema_version"] as? Int == 1,
+              let recordingID = registry["recording_id"] as? String,
+              let assets = registry["assets"] as? [[String: Any]] else { return nil }
+        let supportRows = assets.filter { $0["asset_role"] as? String == "aec_near_support" }
+        guard !supportRows.isEmpty || (fileIDs.isEmpty && tempIDs.isEmpty) else { return nil }
+        let allRowsByID = Dictionary(grouping: assets) {
+            $0["audio_asset_id"] as? String ?? ""
+        }
+        let rowsByID = Dictionary(grouping: supportRows) {
+            $0["audio_asset_id"] as? String ?? ""
+        }
+        var allowedTemps = Set<String>()
+        for row in supportRows {
+            guard let id = row["audio_asset_id"] as? String,
+                  id == "aec_near_input" || id.range(
+                    of: #"^aec_near_input_seg([2-9]|[1-9][0-9]+)$"#,
+                    options: .regularExpression) != nil,
+                  rowsByID[id]?.count == 1,
+                  allRowsByID[id]?.count == 1,
+                  row["source"] as? String == "mic",
+                  let segment = row["segment_id"] as? String,
+                  segment == (id == "aec_near_input" ? "1" : String(id.dropFirst("aec_near_input_seg".count))),
+                  row["sample_rate"] as? Int == 16_000,
+                  row["channel_layout"] as? [String] == ["ch0"],
+                  let writtenFrames = row["written_frames"] as? Int, writtenFrames >= 0,
+                  let status = row["terminal_status"] as? String,
+                  let contexts = row["contexts"] as? [[String: Any]], !contexts.isEmpty,
+                  contexts.allSatisfy({ context in
+                      context["recording_id"] as? String == recordingID
+                          && context["source"] as? String == "mic"
+                          && context["segment_id"] as? String == segment
+                          && context["audio_asset_id"] as? String == id
+                          && context["sample_rate"] as? Int == 16_000
+                          && context["channel_layout"] as? [String] == ["ch0"]
+                          && (context["capture_generation"] as? Int ?? -1) >= 0
+                          && (context["clock_epoch_id"] as? String)?.isEmpty == false
+                          && (context["config_digest"] as? String)?.range(
+                              of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil
+                          && context["routing_revision"] as? NSNull != nil
+                          && context["aec_revision"] as? String == "webrtc-aec3-near-input-v1"
+                  }),
+                  let unknown = row["unknown_reason"],
+                  let digestValue = row["provenance_sha256"],
+                  row["provenance_file"] as? String == id + ".provenance.jsonl" else { return nil }
+            let matchedFiles = fileIDs[id] ?? []
+            let matchedTemps = tempIDs[id] ?? []
+            let finalKinds = matchedFiles.map { $0.pathExtension == "jsonl" ? "provenance" : "audio" }
+            let tempKinds = matchedTemps.map { $0.kind }
+            guard matchedFiles.count <= 2, matchedFiles.allSatisfy(regular),
+                  Set(finalKinds).count == finalKinds.count,
+                  matchedTemps.count <= 2, matchedTemps.allSatisfy({ regular($0.url) }),
+                  Set(tempKinds).count == matchedTemps.count,
+                  Set(finalKinds).isDisjoint(with: tempKinds),
+                  Set(matchedTemps.map { $0.nonce }).count <= 1 else { return nil }
+            if status == "complete" {
+                guard unknown is NSNull, matchedTemps.isEmpty, matchedFiles.count == 2,
+                      matchedFiles.contains(where: { ["wav", "flac"].contains($0.pathExtension) }),
+                      matchedFiles.contains(where: { $0.lastPathComponent == id + ".provenance.jsonl" }),
+                      let expected = digestValue as? String,
+                      expected.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil,
+                      supportDigest(session.appendingPathComponent(id + ".provenance.jsonl")) == expected else { return nil }
+            } else if status == "writing" || status == "incomplete" {
+                guard !(unknown is NSNull), (unknown as? String)?.isEmpty == false,
+                      digestValue is NSNull else { return nil }
+                for temp in matchedTemps { allowedTemps.insert(temp.url.lastPathComponent) }
+            } else {
+                return nil
+            }
+        }
+        let observedIDs = Array(fileIDs.keys) + Array(tempIDs.keys)
+        guard observedIDs.allSatisfy({ rowsByID[$0]?.count == 1 }) else { return nil }
+        return allowedTemps
+    }
+    private static func supportDigest(_ url: URL) -> String? {
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var before = stat()
+        guard Darwin.fstat(descriptor, &before) == 0,
+              (before.st_mode & S_IFMT) == S_IFREG,
+              before.st_size > 0, before.st_size <= 128 * 1024 * 1024 else { return nil }
+        var hasher = SHA256()
+        var remaining = Int64(before.st_size)
+        do {
+            while remaining > 0 {
+                guard let data = try handle.read(upToCount: Int(min(1_048_576, remaining))),
+                      !data.isEmpty else { return nil }
+                hasher.update(data: data)
+                remaining -= Int64(data.count)
+            }
+            guard (try handle.read(upToCount: 1) ?? Data()).isEmpty else { return nil }
+            var after = stat()
+            guard Darwin.fstat(descriptor, &after) == 0,
+                  before.st_dev == after.st_dev, before.st_ino == after.st_ino,
+                  before.st_size == after.st_size,
+                  before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
+                  before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+                  before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec,
+                  before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { return nil }
+        } catch { return nil }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
     public static func audioDuration(_ url: URL) -> Double? {
         guard let file = try? AVAudioFile(forReading: url), file.processingFormat.sampleRate > 0 else { return nil }

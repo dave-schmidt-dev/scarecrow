@@ -13,8 +13,8 @@ final class ScarecrowVisibilityTests: XCTestCase {
 
     func testStartIsEitherEnabledOrExplainedInEveryIdleState() {
         let connections: [ScarecrowBridgeConnectionState] = [
-            .disconnected, .connecting, .restarting(attempt: 1),
-            .degraded("phase=restart-exhausted error=heartbeat-timeout"), .connected,
+            .disconnected, .connecting, .restarting(attempt: 1, maximum: 3),
+            .degraded(.init(phase: .restartExhausted, errorKind: .heartbeatTimeout, elapsedMilliseconds: 0)), .connected,
         ]
         for connection in connections {
             for runtime in [ScarecrowBridgeRuntimeState.idle, .stopped, .discarded, .error] {
@@ -38,7 +38,8 @@ final class ScarecrowVisibilityTests: XCTestCase {
         XCTAssertEqual(model.startBlockedReason, .init("The recorder isn’t connected.", remedy: .retryRecorder))
         XCTAssertEqual(model.startHint, "Select Retry, then press Start.")
 
-        model.apply(connection: .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=9"))
+        model.apply(connection: .degraded(.init(
+            phase: .heartbeat, errorKind: .heartbeatTimeout, elapsedMilliseconds: 9)))
         XCTAssertEqual(model.startBlockedReason, .init("The recorder stopped responding.", remedy: .retryRecorder))
 
         model.apply(connection: .connecting)
@@ -86,7 +87,8 @@ final class ScarecrowVisibilityTests: XCTestCase {
 
     func testCaptionDefersToTheSurfaceThatAlreadySaysIt() {
         let model = Self.model(permission: .denied)
-        model.apply(connection: .degraded("phase=x error=socket-refused"))
+        model.apply(connection: .degraded(.init(
+            phase: .disconnect, errorKind: .socketRefused, elapsedMilliseconds: 0)))
         XCTAssertNotNil(model.startBlockedReason)
         XCTAssertNil(model.startCaptionReason, "The recovery banner already explains a degraded recorder")
 
@@ -136,10 +138,33 @@ final class ScarecrowVisibilityTests: XCTestCase {
         let granted = FakeMicrophonePermission(granted: true)
         let regranted = ScarecrowLocalRecorderViewModel(bridge: VisibilityBridge(), microphonePermission: granted)
         regranted.showsMicrophoneDeniedNotice = true
-        regranted.errorMessage = ScarecrowLocalRecorderViewModel.microphoneDeniedCopy
+        regranted.setRecorderNotice(.microphoneDenied)
         regranted.refreshMicrophonePermission()
         XCTAssertFalse(regranted.showsMicrophoneDeniedNotice, "Returning with access granted retires the banner")
         XCTAssertNil(regranted.errorMessage)
+    }
+
+    func testMicrophoneRetirementPreservesLaterIndependentErrorWithIdenticalCopy() async throws {
+        for grantAccess in [false, true] {
+            let permission = MutableVisibilityPermission()
+            let model = ScarecrowLocalRecorderViewModel(bridge: VisibilityBridge(), microphonePermission: permission)
+            model.apply(connection: .connected)
+            model.applyRuntimeState(.idle)
+            model.start()
+            try await waitUntil { !model.isRequestingMicrophonePermission }
+            XCTAssertEqual(model.recorderNotice?.kind, .microphonePermissionDenied)
+            let independentError = ScarecrowLocalRecorderViewModel.microphoneDeniedCopy
+            model.errorMessage = independentError
+            if grantAccess {
+                permission.recordingPermission = .allowed
+                model.refreshMicrophonePermission()
+            } else {
+                model.dismissMicrophoneDeniedNotice()
+            }
+            XCTAssertFalse(model.showsMicrophoneDeniedNotice)
+            XCTAssertEqual(model.errorMessage, independentError)
+            XCTAssertNil(model.recorderNotice)
+        }
     }
 
     func testMicrophoneSettingsOpensThePrivacyPane() {
@@ -172,7 +197,7 @@ final class ScarecrowVisibilityTests: XCTestCase {
 
     // MARK: - Recorder failure copy
 
-    func testEveryFailureKindHasOnePlainSentenceAndRoundTrips() {
+    func testEveryFailureKindHasOneTypedPlainSentence() {
         let kinds: [ScarecrowBridgeFailureKind] = [
             .launcherUnavailable, .childLaunchFailed, .childExitedBeforeBind,
             .childExitedBeforeAcknowledgement, .socketRefused, .staleEndpoint,
@@ -180,14 +205,15 @@ final class ScarecrowVisibilityTests: XCTestCase {
             .acknowledgementInvalid, .peerDisconnected, .heartbeatTimeout, .restartExhausted,
         ]
         for kind in kinds {
-            let presentation = ScarecrowBridgeDiagnostic(
-                phase: .childLaunch, errorKind: kind, exitStatus: 1, elapsedMilliseconds: 5).presentation
-            XCTAssertEqual(ScarecrowBridgeDiagnostic.failureKind(inPresentation: presentation), kind)
+            let diagnostic = ScarecrowBridgeDiagnostic(
+                phase: .childLaunch, errorKind: kind, exitStatus: 1, elapsedMilliseconds: 5)
+            let notice = ScarecrowRecorderNotice.connectionDegraded(diagnostic)
+            XCTAssertEqual(diagnostic.errorKind, kind)
+            XCTAssertTrue(notice.message.hasPrefix(kind.plainSentence))
+            XCTAssertFalse(notice.message.contains(diagnostic.presentation))
             XCTAssertTrue(kind.plainSentence.hasSuffix("."))
             XCTAssertFalse(kind.plainSentence.contains("="))
         }
-        XCTAssertNil(ScarecrowBridgeDiagnostic.failureKind(inPresentation: "phase=x error=/Users/owner/secret"))
-        XCTAssertNil(ScarecrowBridgeDiagnostic.failureKind(inPresentation: "phase=x"))
     }
 
     // MARK: - Failed Process step
@@ -296,8 +322,9 @@ final class ScarecrowVisibilityTests: XCTestCase {
 
     func testCopyDiagnosticsCarriesOnlyAllowlistedFields() {
         let model = Self.model(permission: .denied)
-        let raw = "phase=restart-exhausted error=heartbeat-timeout /Users/secret-owner/private token=abc"
-        model.apply(connection: .degraded(raw))
+        let diagnostic = ScarecrowBridgeDiagnostic(
+            phase: .heartbeat, errorKind: .heartbeatTimeout, elapsedMilliseconds: 9)
+        model.apply(connection: .degraded(diagnostic))
         model.errorMessage = "Failed at /Users/secret-owner/private/session token=abc"
 
         let report = ScarecrowMacDiagnostics.report(ScarecrowMacDiagnostics.snapshot(
@@ -413,4 +440,13 @@ private final class VisibilityBridge: ScarecrowBridgeServing {
     func sendDecision(
         _ request: ScarecrowBridgeDecisionRequest, value: String, accepted: Bool, note: String?
     ) async throws {}
+}
+
+@MainActor
+private final class MutableVisibilityPermission: ScarecrowMacMicrophonePermissionProviding {
+    var recordingPermission: ScarecrowMacMicrophonePermissionState = .notRequested
+    func requestRecordingPermission() async -> Bool {
+        recordingPermission = .denied
+        return false
+    }
 }

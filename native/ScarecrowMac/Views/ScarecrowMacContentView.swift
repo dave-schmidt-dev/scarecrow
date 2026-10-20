@@ -414,17 +414,18 @@ public struct ScarecrowMacContentView: View {
 
     private func reconcileLegacyRecoveryNotice() {
         guard let notice = ScarecrowLegacyRecoveryNotice.catalogNotice(for: recordings.rows) else {
-            if let previous = model.legacyRecoveryNotice,
-               model.errorMessage == previous.message {
-                model.errorMessage = nil
+            if let previous = model.legacyRecoveryNotice {
+                model.clearRecorderNotice(matching: .legacyRecovery(previous))
             }
             model.legacyRecoveryNotice = nil
             return
         }
         guard model.legacyRecoveryNotice != notice else { return }
-        if let previous = model.legacyRecoveryNotice,
-           model.errorMessage == previous.message {
-            model.errorMessage = notice.message
+        if let previous = model.legacyRecoveryNotice {
+            let previousNotice = ScarecrowRecorderNotice.legacyRecovery(previous)
+            if model.recorderNotice == previousNotice {
+                model.setRecorderNotice(.legacyRecovery(notice))
+            }
         }
         model.legacyRecoveryNotice = notice
     }

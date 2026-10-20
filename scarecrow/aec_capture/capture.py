@@ -10,8 +10,10 @@ import contextlib
 import queue
 import threading
 import time
+import uuid
 from collections import deque
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -39,6 +41,7 @@ from .corpus import (
 )
 from .processing import ProcessingMixin
 from .query import QueryMixin
+from .support_archive import SupportArchive, exact_input_ratio
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -52,8 +55,9 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
     """Mic+tap aggregate capture with continuous AEC3 cleaning (Stage C).
 
     Duck-typed to the ``mic`` slot ``BatchCoordinator`` uses — see module
-    docstring. Not a drop-in for the raw archive/meter path: this writes no
-    file and exposes no ``peak_level`` (``AudioRecorder`` keeps those, WR-1).
+    docstring. It may write a separately typed near-input replay asset when
+    bound to a session registry; the raw archive/meter path remains distinct.
+    It exposes no ``peak_level`` (``AudioRecorder`` keeps that, WR-1).
     """
 
     def __init__(
@@ -99,9 +103,7 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
         self._apm = None  # rtc.AudioProcessingModule, set on successful start()
         self._rtc = None  # the livekit.rtc module, bound lazily in start()
 
-        self._queue: queue.Queue[tuple[np.ndarray, np.ndarray, bool] | None] | None = (
-            None
-        )
+        self._queue: queue.Queue[tuple] | None = None
         self._processing_thread: threading.Thread | None = None
 
         # Opt-in post-AEC corpus capture (Config.AEC_CAPTURE_CORPUS, task
@@ -119,6 +121,7 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
         self._far_resampler = _StreamResampler(APM_SAMPLE_RATE, APM_SAMPLE_RATE)
         self._near_carry = np.zeros(0, dtype=np.float32)
         self._far_carry = np.zeros(0, dtype=np.float32)
+        self._near_provenance_carry: list[tuple[str, int]] = []
 
         self._mic_channels = 0
         self._lock = threading.Lock()
@@ -153,6 +156,10 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
         self._terminal_outcome = None
         self._terminal_lock = threading.Lock()
         self._terminal_thread = None
+        self._support_binding = None
+        self._support_archive: SupportArchive | None = None
+        self._support_archive_closed: bool | None = None
+        self._support_context = None
 
     # -- lifecycle --------------------------------------------------------
 
@@ -220,6 +227,8 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
                 self._corpus_stop.clear()
                 self._near_carry = np.zeros(0, dtype=np.float32)
                 self._far_carry = np.zeros(0, dtype=np.float32)
+                self._near_provenance_carry = []
+                self._processed_policy_epoch = None
                 self._first_callback_received = False
                 self._last_callback_time = 0.0
                 self._apm = rtc.AudioProcessingModule(echo_cancellation=True)
@@ -229,6 +238,10 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
                 self._far_resampler = _StreamResampler(
                     handle.sample_rate, APM_SAMPLE_RATE
                 )
+                self._support_archive = None
+                self._support_archive_closed = None
+                self._support_context = None
+                self._start_support_archive(handle.sample_rate)
                 self._queue = queue.Queue(maxsize=_QUEUE_MAXSIZE)
                 self._processing_thread = threading.Thread(
                     target=self._processing_loop, name="aec-processing", daemon=True
@@ -306,6 +319,25 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
                 return cached, None
             outcome = self._stop_processing_thread(deadline)
             errors = list(outcome.errors)
+            support = self._support_archive
+            if support is not None and self._support_archive_closed is None:
+                residuals = {
+                    "near_carry_samples": outcome.near_residual_samples,
+                    "far_carry_samples": outcome.far_residual_samples,
+                    "near_resampler_tail": self._near_resampler._carry_sample
+                    is not None,
+                    "far_resampler_tail": self._far_resampler._carry_sample is not None,
+                    "near_carry_callback_extents": [
+                        list(row) for row in self._near_provenance_carry
+                    ],
+                }
+                self._support_archive_closed = support.finish(
+                    dsp_exited=bool(
+                        outcome.callbacks_terminated and outcome.dsp_terminated
+                    ),
+                    residuals=residuals,
+                    deadline=deadline,
+                )
             stream_closed = self._stream is None and outcome.opens_terminated
             handle = self._handle
             if handle is None:
@@ -370,6 +402,65 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
         _, handle = self._terminate_source(deadline=deadline, transfer=True)
         return handle
 
+    def bind_support_archive(
+        self, session_dir: Path, recording_id: str, registry, capture_generation: int
+    ) -> None:
+        """Bind optional support identity before start; no rate is guessed here."""
+        if self._stream is not None:
+            raise RuntimeError("cannot bind AEC support archive after stream start")
+        self._support_binding = (
+            Path(session_dir),
+            recording_id,
+            registry,
+            capture_generation,
+        )
+
+    def _start_support_archive(self, input_rate: object) -> None:
+        """Start support capture only when the real input rate maps by integers."""
+        if self._support_binding is None or exact_input_ratio(input_rate) is None:
+            return
+        from scarecrow.source_sample_clock import ClockContext, canonical_digest
+
+        input_rate = int(input_rate)
+        session_dir, recording_id, registry, generation = self._support_binding
+        try:
+            segment = registry.next_support_segment()
+            asset_id = (
+                "aec_near_input" if segment == 1 else f"aec_near_input_seg{segment}"
+            )
+            context = ClockContext(
+                recording_id=recording_id,
+                capture_generation=generation,
+                source="mic",
+                segment_id=str(segment),
+                audio_asset_id=asset_id,
+                clock_epoch_id=uuid.uuid4().hex,
+                sample_rate=APM_SAMPLE_RATE,
+                channel_layout=("ch0",),
+                config_digest=canonical_digest(
+                    {
+                        "asset_role": "aec_near_support",
+                        "input_rate": input_rate,
+                        "apm_rate": APM_SAMPLE_RATE,
+                    }
+                ),
+                routing_revision=None,
+                aec_revision="webrtc-aec3-near-input-v1",
+                resource_incarnation=f"aec-{uuid.uuid4().hex}",
+            )
+            self._support_context = context
+            self._support_archive = SupportArchive(
+                session_dir, registry, context, input_rate
+            )
+            self._support_archive_closed = None
+        except Exception as exc:
+            log.warning(
+                "AEC near support archive not started (%s); transcription continues",
+                type(exc).__name__,
+            )
+            self._support_archive = None
+            self._support_context = None
+
     def stop(self, *, deadline: float | None = None) -> AECTerminalOutcome:
         """Prove terminal quiescence or raise with retained typed evidence.
 
@@ -426,6 +517,8 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
                     on_phase(name)
 
         _phase("pre_close")
+        if self._support_archive is not None:
+            self._support_archive.record_event("stream_restart", phase="pre_close")
         deadline = time.monotonic() + 4.0
         if not self._fence_callbacks(deadline, terminal=False):
             outcome = AECTerminalOutcome(False, False, False, deadline_exceeded=True)
@@ -481,6 +574,8 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
                 raise
             _phase("started")
             self._last_callback_time = time.monotonic()
+            if self._support_archive is not None:
+                self._support_archive.record_event("stream_restart", phase="started")
 
     def pause(self, *, mic: bool = True, far: bool = True) -> None:
         """Pause selected paths while keeping the aggregate/stream alive.
@@ -492,6 +587,11 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
                 self._mic_paused = True
             if far:
                 self._far_paused = True
+            mic_muted, far_muted = self._mic_paused, self._far_paused
+        if self._support_archive is not None:
+            self._support_archive.record_event(
+                "mute_state", mic_muted=mic_muted, far_muted=far_muted
+            )
 
     def resume(self, *, mic: bool = True, far: bool = True) -> None:
         """Resume selected paths without reopening the aggregate/stream."""
@@ -500,3 +600,8 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
                 self._mic_paused = False
             if far:
                 self._far_paused = False
+            mic_muted, far_muted = self._mic_paused, self._far_paused
+        if self._support_archive is not None:
+            self._support_archive.record_event(
+                "mute_state", mic_muted=mic_muted, far_muted=far_muted
+            )

@@ -73,6 +73,8 @@ class RenderedExport:
     export_id: str
     options_digest: str
     warnings: tuple[str, ...]
+    gap_fill_state: str | None = None
+    gap_fill_sha256: str | None = None
 
 
 def _text(value: object) -> str:
@@ -271,12 +273,6 @@ def _lines(public: dict, *, markdown: bool) -> str:
     return "\n".join(output).rstrip() + "\n"
 
 
-def _fills(session_dir) -> list[dict]:
-    from scarecrow.gap_fills import read_gap_fills
-
-    return read_gap_fills(session_dir) if session_dir is not None else []
-
-
 def render_export(
     snapshot: RecordingJobSnapshot, options: ExportOptions, *, session_dir=None
 ) -> RenderedExport:
@@ -286,6 +282,8 @@ def render_export(
     ):
         raise DocumentValidationError("immutable snapshot and typed options required")
     value = snapshot.to_dict()
+    gap_fill_state = None
+    gap_fill_sha256 = None
     if options.format in {"srt", "vtt"}:
         from .subtitles import (
             SubtitleUnavailableError,
@@ -307,7 +305,14 @@ def render_export(
         )
         content = render_subtitles(public, options.format)
     else:
-        public = public_projection(value, options, _fills(session_dir))
+        from scarecrow.recording_recovered_intervals import (
+            read_recording_recovered_intervals,
+        )
+
+        recovered = read_recording_recovered_intervals(session_dir)
+        gap_fill_state = recovered.sidecar_state
+        gap_fill_sha256 = recovered.sidecar_sha256
+        public = public_projection(value, options, recovered.export_rows())
         content = (
             (
                 json.dumps(public, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
@@ -326,10 +331,17 @@ def render_export(
         "options_digest": options.digest,
         "public_digest": sha256(canonical(public)),
     }
+    if gap_fill_state is not None:
+        identity["gap_fill_sidecar"] = {
+            "state": gap_fill_state,
+            "sha256": gap_fill_sha256,
+        }
     return RenderedExport(
         content,
         options.format,
         sha256(canonical(identity)),
         options.digest,
         tuple(public["warnings"]),
+        gap_fill_state,
+        gap_fill_sha256,
     )

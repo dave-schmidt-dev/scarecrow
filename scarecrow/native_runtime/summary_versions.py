@@ -57,10 +57,12 @@ from .summary_admission import (
     version_reference as version_reference,
 )
 from .summary_pages import summary_list_page, summary_request_page
+from .summary_regeneration import dispatch_summary_regeneration
 
 SUMMARY_COMMANDS = frozenset(
     {
         CommandName.RECORDING_SUMMARY_ADMIT,
+        CommandName.RECORDING_SUMMARY_REGENERATE,
         CommandName.RECORDING_SUMMARY_LIST,
         CommandName.RECORDING_SUMMARY_READ,
     }
@@ -83,6 +85,8 @@ class SummaryVersionsMixin:
                 command=command.name.value,
             )
         try:
+            if command.name is CommandName.RECORDING_SUMMARY_REGENERATE:
+                return dispatch_summary_regeneration(self, command)
             payload = command.payload
             validate_fields(
                 payload,

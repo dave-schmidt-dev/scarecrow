@@ -96,8 +96,10 @@ class CommandName(StrEnum):
     RECORDING_REPORT_CANCEL = "recording_report_cancel"
     RECORDING_SUMMARY_SELECT = "recording_summary_select"
     RECORDING_SUMMARY_ADMIT = "recording_summary_admit"
+    RECORDING_SUMMARY_REGENERATE = "recording_summary_regenerate"
     RECORDING_SUMMARY_LIST = "recording_summary_list"
     RECORDING_SUMMARY_READ = "recording_summary_read"
+    PRIOR_CONTEXT = "prior_context"
     ARCHIVE_JOB_ADMIT = "archive_job_admit"
     ARCHIVE_JOB_START = "archive_job_start"
     ARCHIVE_JOB_STATUS = "archive_job_status"
@@ -160,8 +162,10 @@ ARCHIVE_COMMANDS = frozenset(
         CommandName.RECORDING_REPORT_CANCEL,
         CommandName.RECORDING_SUMMARY_SELECT,
         CommandName.RECORDING_SUMMARY_ADMIT,
+        CommandName.RECORDING_SUMMARY_REGENERATE,
         CommandName.RECORDING_SUMMARY_LIST,
         CommandName.RECORDING_SUMMARY_READ,
+        CommandName.PRIOR_CONTEXT,
     }
 )
 
@@ -249,6 +253,7 @@ class RuntimeErrorCode(StrEnum):
     INVALID_STATE = "invalid_state"
     DOCUMENT_VALIDATION = "document_validation"
     DOCUMENT_CAPACITY = "document_capacity"
+    NONUNDOABLE_ACKNOWLEDGEMENT_REQUIRED = "nonundoable_acknowledgement_required"
     BUSY = "busy"
     CAPTURE_FAILURE = "capture_failure"
     TIMEOUT = "timeout"
@@ -606,6 +611,8 @@ def budget_document_response_payload(
     request_id: str,
     command_name: str,
     state_str: str,
+    recovered_intervals: list[dict] | None = None,
+    recovered_intervals_identity: dict | None = None,
 ) -> dict[str, object]:
     """Page all sections using the actual encoded bridge response size."""
     from .native_bridge.framing import BRIDGE_PROTOCOL, encode_frame
@@ -627,6 +634,74 @@ def budget_document_response_payload(
     units += [
         ("summary_chunks", summary[i : i + 8192]) for i in range(0, len(summary), 8192)
     ]
+    if recovered_intervals is not None:
+        if not isinstance(recovered_intervals_identity, dict) or set(
+            recovered_intervals_identity
+        ) != {"state", "sha256"}:
+            raise DocumentValidationError("invalid recovered interval identity")
+        sidecar_state = recovered_intervals_identity["state"]
+        sidecar_sha = recovered_intervals_identity["sha256"]
+        valid_sha = (
+            isinstance(sidecar_sha, str)
+            and len(sidecar_sha) == 64
+            and all(character in "0123456789abcdef" for character in sidecar_sha)
+        )
+        if (
+            not isinstance(sidecar_state, str)
+            or sidecar_state
+            not in {
+                "absent",
+                "present",
+                "unavailable",
+            }
+            or (sidecar_state == "present" and not valid_sha)
+            or (sidecar_state != "present" and sidecar_sha is not None)
+        ):
+            raise DocumentValidationError("invalid recovered interval identity")
+        if not isinstance(recovered_intervals, list) or len(recovered_intervals) > 512:
+            raise DocumentCapacityError("recovered interval capacity exceeded")
+        seen_ids = set()
+        previous_start = -math.inf
+
+        def finite_number(value):
+            try:
+                return type(value) in (int, float) and math.isfinite(value)
+            except OverflowError:
+                return False
+
+        for row in recovered_intervals:
+            if not isinstance(row, dict) or set(row) != {
+                "interval_id",
+                "start_s",
+                "duration_s",
+                "text",
+            }:
+                raise DocumentValidationError("invalid recovered interval row")
+            interval_id, start, duration, text = (
+                row["interval_id"],
+                row["start_s"],
+                row["duration_s"],
+                row["text"],
+            )
+            if (
+                not isinstance(interval_id, str)
+                or not interval_id
+                or len(interval_id.encode("utf-8")) > 128
+                or interval_id in seen_ids
+                or not finite_number(start)
+                or start < previous_start
+                or not finite_number(duration)
+                or duration < 0
+                or not isinstance(text, str)
+                or len(text.encode("utf-8")) > 32_000
+                or "\x00" in text
+            ):
+                raise DocumentValidationError("invalid recovered interval row")
+            seen_ids.add(interval_id)
+            previous_start = start
+        if recovered_intervals and sidecar_state != "present":
+            raise DocumentValidationError("recovered rows require a present sidecar")
+        units += [("recovered_intervals", row) for row in recovered_intervals]
     if type(cursor) is not int or cursor < 0 or cursor > len(units):
         raise DocumentValidationError("invalid document cursor")
     if type(byte_budget) is not int or byte_budget <= 0:
@@ -654,6 +729,9 @@ def budget_document_response_payload(
         "next_cursor": None,
         "has_more": False,
     }
+    if recovered_intervals is not None:
+        payload["recovered_intervals"] = []
+        payload["recovered_intervals_identity"] = recovered_intervals_identity
 
     def size() -> int:
         response = RuntimeResponse(

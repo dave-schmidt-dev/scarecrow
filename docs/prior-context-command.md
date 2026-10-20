@@ -1,8 +1,8 @@
 # `prior_context` command (FEAT-PRIOR-CONTEXT P4, frozen schema)
 
-Status: schema frozen; runtime wiring waits on owner approval of the wire
-change (one new `CommandName`, one `ARCHIVE_COMMANDS` entry, capability
-`prior_context_v1`, regenerated `wire_surface.json`). No new event.
+Status: frozen command schema is wired on the archive lane with capability
+`prior_context_v1` and regenerated `wire_surface.json`. No new event. Mac UI
+wiring follows in push10.
 
 The Mac shows the feature only when the hello acknowledgement lists
 `prior_context_v1`. Without it, nothing is rendered and nothing is sent.
@@ -54,9 +54,9 @@ unfinished recording; such a link is kept but contributes nothing to prompts.
 | action | request fields | response |
 |---|---|---|
 | `suggest` | `address?`, `limit?` (1-3, default 3) | `{recording_key, suggestions: [Candidate], complete}` |
-| `decide` | `address?`, `target_key`, `state` (`confirmed` or `denied`), `score?`, `families?` | `{recording_key, link: LinkRow}` |
+| `decide` | `address?`, `expected_recording_key` (required without address, optional with address), `target_key`, `state` (`confirmed` or `denied`), `score?`, `families?` | `{recording_key, link: LinkRow}` |
 | `list` | `address?` | `{recording_key, links: [LinkRow]}` |
-| `remove` | `address?`, `target_key` | `{recording_key, link: LinkRow}` (state `removed`) |
+| `remove` | `address?`, `expected_recording_key` (required without address, optional with address), `target_key` | `{recording_key, link: LinkRow}` (state `removed`) |
 
 Rules:
 
@@ -72,6 +72,11 @@ Rules:
    candidates as pending rows (owner decision 6).
 4. `list` returns confirmed links first, then denied and removed, each in
    decision order.
+5. A client echoes the `recording_key` from the matching `suggest` response
+   as `expected_recording_key` for a live `decide` or `remove`. The runtime
+   compares it with the resolved target before reading or writing links. An
+   explicit-address mutation may omit the key; when provided, it is checked
+   against that recording too.
 
 ## Errors
 
@@ -81,8 +86,8 @@ text starts with the store reason shown in brackets.
 
 | `error_code` | when |
 |---|---|
-| `invalid_command` | unknown `action`, bad `state` or `limit`, malformed key, `[self_link]`, `remove` of a key with no link |
-| `invalid_state` | no `address` and no capture in progress; `[no_recording_identity]` (no `session_start` line yet) |
+| `invalid_command` | unknown `action`, bad `state` or `limit`, malformed key, missing live `expected_recording_key`, `[self_link]`, `remove` of a key with no link |
+| `invalid_state` | no `address` and no capture in progress; `[no_recording_identity]` (no `session_start` line yet); `[recording_changed]` when the expected identity differs from the resolved target |
 | `unavailable` | `address` is missing, trashed or moving |
 | `document_validation` | `[unknown_schema]`: `prior_context.json` has a newer schema, so writes are refused |
 | `document_capacity` | `[capacity]`: 200 links or 64 KiB reached |
@@ -93,9 +98,13 @@ Reads never fail on a corrupt or oversized sidecar: they report no links.
 ## Effects on prompts
 
 - Post-stop: confirmed, available links enter the frozen admission `context`
-  at admission time (2,400 chars or 10% of the window, whole links dropped
-  from the end). A link change after admission affects only the next
-  admission; recovery reuses the frozen text.
+  at admission time (8,000 chars or 10% of the window, whole links dropped
+  from the end). `SCARECROW_PRIOR_CONTEXT_POSTSTOP_MAX_CHARS` can lower the
+  character cap. Evidence stores the configured budget and actual rendered
+  characters. A link change after admission affects only the next admission;
+  recovery reuses the frozen text.
 - Live: the scheduler rereads `prior_context.json` when it changes and
-  appends a 1,200-char block (decisions and open tasks, no excerpts) to every
-  live system prompt; a change triggers one context rebase.
+  appends a 2,400-char default block (decisions and open tasks, no excerpts;
+  hard ceiling 12 KiB) to every live system prompt. The bounded
+  `SCARECROW_PRIOR_CONTEXT_LIVE_MAX_CHARS` setting can tune the limit; a
+  change triggers one context rebase.

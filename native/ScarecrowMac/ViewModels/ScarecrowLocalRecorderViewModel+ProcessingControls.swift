@@ -56,16 +56,13 @@ extension ScarecrowLocalRecorderViewModel {
         action == "discard" ? "discard_processing" : "skip_processing"
     }
 
-    private func processingControlRefusalCopy(_ action: String) -> String {
-        action == "discard"
-            ? "This recording can’t be discarded right now. Try again after the current step finishes."
-            : "This step can’t be skipped right now. Try again after the current step finishes."
+    private func processingControlRefusalNotice(_ action: String) -> ScarecrowRecorderNotice {
+        .processingControlRefused(action == "discard" ? .discard : .skip)
     }
 
     private func isInvalidStateFailure(_ error: Error) -> Bool {
-        guard let typed = error as? ScarecrowBridgeClientError,
-              case .commandFailed(_, let code) = typed else { return false }
-        return code == "invalid_state"
+        guard let typed = error as? ScarecrowBridgeClientError else { return false }
+        return typed.recorderErrorCode == .invalidState
     }
 
     private func processingControlRequestIsCurrent(
@@ -87,7 +84,7 @@ extension ScarecrowLocalRecorderViewModel {
     func consumeProcessingControlRefusal(_ event: ScarecrowBridgeEvent) -> Bool {
         guard let command = event.responseCommand,
               command == "skip_processing" || command == "discard_processing",
-              event.errorCode == "invalid_state" else { return false }
+              ScarecrowRecorderErrorCode(rawValue: event.errorCode ?? "") == .invalidState else { return false }
         guard runtimeState == .processing else { return true }
         let action = command == "discard_processing" ? "discard" : "skip"
         // A late refusal from a superseded control cannot overwrite the newer
@@ -96,7 +93,7 @@ extension ScarecrowLocalRecorderViewModel {
         if pendingProcessingControl == nil, errorMessage != nil { return true }
         pendingProcessingControl = nil
         processingProgress = nil
-        errorMessage = processingControlRefusalCopy(action)
+        setRecorderNotice(processingControlRefusalNotice(action))
         return true
     }
 
@@ -111,7 +108,7 @@ extension ScarecrowLocalRecorderViewModel {
         pendingProcessingControl = nil
         if isInvalidStateFailure(error) {
             processingProgress = nil
-            errorMessage = processingControlRefusalCopy(action)
+            setRecorderNotice(processingControlRefusalNotice(action))
             return
         }
         record(error)

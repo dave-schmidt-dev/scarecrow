@@ -19,7 +19,7 @@ final class ScarecrowRecoveryNoticeTests: XCTestCase {
         model.connectionState = .connected
         model.runtimeState = .idle
         model.legacyRecoveryNotice = .init(count: 2, message: "Review interrupted recordings")
-        model.errorMessage = model.legacyRecoveryNotice?.message
+        model.setRecorderNotice(.legacyRecovery(model.legacyRecoveryNotice!))
         XCTAssertTrue(model.canStart)
         XCTAssertTrue(model.canChangeRecordingsDirectory)
         var publication: [Bool] = []
@@ -64,6 +64,40 @@ final class ScarecrowRecoveryNoticeTests: XCTestCase {
         XCTAssertEqual(model.runtimeState, .processing)
         XCTAssertFalse(model.canStart)
         XCTAssertFalse(model.canChangeRecordingsDirectory)
+    }
+
+    func testRecoveryAcknowledgementUsesAdmittedOwnerAfterProjectionChanges() async {
+        for laterIndependentError in [false, true] {
+            let bridge = RecoveryNoticeBridge()
+            bridge.holdRecovery = true
+            let dispatched = expectation(description: "Recovery request admitted")
+            bridge.onRecoveryDispatched = { dispatched.fulfill() }
+            let model = ScarecrowLocalRecorderViewModel(
+                bridge: bridge, microphonePermission: RecoveryNoticePermission())
+            model.connectionState = .connected
+            model.runtimeState = .idle
+            let admitted = ScarecrowLegacyRecoveryNotice(count: 2, message: "Review interrupted recordings")
+            model.legacyRecoveryNotice = admitted
+            model.setRecorderNotice(.legacyRecovery(admitted))
+            model.reprocessLegacyRecording(sessionID: "2026-10-08_12-00-00",
+                markerDigest: String(repeating: "a", count: 64))
+            await fulfillment(of: [dispatched], timeout: 2)
+            model.legacyRecoveryNotice = .init(count: 1, message: "One recording remains")
+            if laterIndependentError {
+                // Identical copy is deliberately not the same semantic owner.
+                model.errorMessage = admitted.message
+            }
+            let completed = expectation(description: "Recovery acknowledgement settled")
+            let publication = model.$isCheckingLegacyRecording.dropFirst().sink {
+                if !$0 { completed.fulfill() }
+            }
+            bridge.finishRecovery()
+            await fulfillment(of: [completed], timeout: 2)
+            publication.cancel()
+            XCTAssertNil(model.legacyRecoveryNotice)
+            XCTAssertEqual(model.errorMessage, laterIndependentError ? admitted.message : nil)
+            XCTAssertNil(model.recorderNotice)
+        }
     }
 
     func testPendingLegacyAdmissionFailureClearsPendingAndKeepsRecoveryNotice() async {
@@ -160,6 +194,8 @@ final class ScarecrowRecoveryNoticeTests: XCTestCase {
         XCTAssertEqual(
             model.legacyRecoveryNotice,
             .init(count: 2, message: "Two interrupted recordings need review."))
+        XCTAssertEqual(model.recorderNotice, .legacyRecovery(
+            .init(count: 2, message: "Two interrupted recordings need review.")))
     }
 
     func testMalformedAndUnrelatedWarningsDoNotCreateRecoveryNotice() throws {

@@ -479,7 +479,9 @@ async def test_filter_failure_fences_system_audio_and_never_applies_all(env, cas
 
 
 async def test_gate_closed_fences_without_any_hal_call(env):
-    env.monkeypatch.setattr(harness, "Config", Config)  # the shipped closed gate
+    env.monkeypatch.setattr(
+        harness, "Config", partial(Config, ROUTING_HOST_GATE_OPEN=False)
+    )  # explicit closed-gate control
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
         assert owner._default_cfg().ROUTING_HOST_GATE_OPEN is False
         assert owner._qualified_app_audio_route is None
@@ -514,10 +516,12 @@ async def test_restoration_failure_stays_fenced_and_never_applies_all(env, failu
 
 
 async def test_gate_closed_input_switch_adds_no_routing_work(env, tmp_path):
-    """A saved Only with the shipped closed gate: a switch stays inert and fenced."""
+    """A saved Only with an explicitly closed gate stays inert and fenced."""
     from scarecrow.capture_preferences import CapturePreferencesStore
 
-    env.monkeypatch.setattr(harness, "Config", Config)  # closed gate
+    env.monkeypatch.setattr(
+        harness, "Config", partial(Config, ROUTING_HOST_GATE_OPEN=False)
+    )  # explicit closed-gate control
     store = CapturePreferencesStore(tmp_path / "prefs.json")
     store.update({"routing_mode": "include", "include_bundle_ids": [APP]}, 0)
     async with native_pipeline(
@@ -533,10 +537,12 @@ async def test_gate_closed_input_switch_adds_no_routing_work(env, tmp_path):
 
 
 async def test_gate_closed_topology_refresh_adds_no_routing_work(env, tmp_path):
-    """A saved Only with the shipped closed gate: a refresh stays inert and fenced."""
+    """A saved Only with an explicitly closed gate stays inert and fenced."""
     from scarecrow.capture_preferences import CapturePreferencesStore
 
-    env.monkeypatch.setattr(harness, "Config", Config)  # closed gate
+    env.monkeypatch.setattr(
+        harness, "Config", partial(Config, ROUTING_HOST_GATE_OPEN=False)
+    )  # explicit closed-gate control
     store = CapturePreferencesStore(tmp_path / "prefs.json")
     store.update({"routing_mode": "include", "include_bundle_ids": [APP]}, 0)
     async with native_pipeline(

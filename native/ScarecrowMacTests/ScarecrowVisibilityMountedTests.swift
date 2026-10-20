@@ -14,7 +14,7 @@ final class ScarecrowVisibilityMountedTests: XCTestCase {
         ScarecrowHostingAccessibility.enable(for: self)
         let mounted = try mount()
         mounted.model.microphonePermissionState = .denied
-        mounted.model.errorMessage = ScarecrowLocalRecorderViewModel.microphoneDeniedCopy
+        mounted.model.setRecorderNotice(.microphoneDenied)
         mounted.model.showsMicrophoneDeniedNotice = true
         await ScarecrowHostingAccessibility.drain(mounted.host)
 
@@ -37,7 +37,7 @@ final class ScarecrowVisibilityMountedTests: XCTestCase {
         ScarecrowHostingAccessibility.enable(for: self)
         let mounted = try mount()
         mounted.model.microphonePermissionState = .denied
-        mounted.model.errorMessage = ScarecrowLocalRecorderViewModel.microphoneDeniedCopy
+        mounted.model.setRecorderNotice(.microphoneDenied)
         mounted.model.showsMicrophoneDeniedNotice = true
         await ScarecrowHostingAccessibility.drain(mounted.host)
         XCTAssertNil(element("scarecrow.recorder.action-error", in: mounted.host))
@@ -51,6 +51,12 @@ final class ScarecrowVisibilityMountedTests: XCTestCase {
                       "The banner keeps the microphone copy")
         XCTAssertNotNil(element("scarecrow.recorder.action-error", in: mounted.host),
                         "An unrelated error shows on its own, not under the microphone fix")
+        let dismiss = try XCTUnwrap(element("scarecrow.microphone-denied.dismiss", in: mounted.host))
+        XCTAssertTrue(try press(dismiss))
+        await ScarecrowHostingAccessibility.drain(mounted.host)
+        XCTAssertNil(element("scarecrow.microphone-denied", in: mounted.host))
+        XCTAssertEqual(mounted.model.errorMessage, unrelated)
+        XCTAssertNotNil(element("scarecrow.recorder.action-error", in: mounted.host))
     }
 
     func testDisconnectedCaptionOffersRetryAndDegradedLeavesItToTheRecoveryBanner() async throws {
@@ -61,7 +67,8 @@ final class ScarecrowVisibilityMountedTests: XCTestCase {
         XCTAssertNotNil(element("scarecrow.capture.start-remedy", in: mounted.host))
         XCTAssertTrue(ScarecrowHostingAccessibility.text(in: mounted.host).contains("Select Retry, then press Start."))
 
-        mounted.model.apply(connection: .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=4"))
+        mounted.model.apply(connection: .degraded(.init(
+            phase: .heartbeat, errorKind: .heartbeatTimeout, elapsedMilliseconds: 4)))
         await ScarecrowHostingAccessibility.drain(mounted.host)
         XCTAssertNil(element("scarecrow.capture.start-remedy", in: mounted.host))
         XCTAssertNotNil(element("scarecrow.recorder.recovery", in: mounted.host))

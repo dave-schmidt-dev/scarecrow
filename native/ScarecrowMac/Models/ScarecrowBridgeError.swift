@@ -1,33 +1,59 @@
 import Foundation
 
-/// Transient metadata admission failures retain the runtime's typed code.
+/// Transient bridge errors are identified by stable code, never localized copy.
 extension ScarecrowBridgeClientError {
-    var isRecorderBusy: Bool {
-        guard case .commandFailed(let message, let code) = self else { return false }
-        return code == "busy" || (code == nil && message == "command operation is active")
+    var isRecorderBusy: Bool { recorderErrorCode == .busy }
+
+    var isRecorderTimeout: Bool {
+        self == .responseTimeout || recorderErrorCode == .timeout
     }
-    var isRecorderTimeout: Bool { self == .responseTimeout }
+
+    func transientRecorderNotice(command: String?) -> ScarecrowRecorderNotice? {
+        switch self {
+        case .responseTimeout:
+            return .transientTimeout(command: command, message: errorDescription ?? "Recorder response timed out.")
+        case .commandFailed(let message, _):
+            switch recorderErrorCode {
+            case .busy:
+                return .transientBusy(command: command, message: message)
+            case .timeout:
+                return .transientTimeout(command: command, message: message)
+            default:
+                return nil
+            }
+        default:
+            return nil
+        }
+    }
 }
 
 /// Command provenance prevents a successful read from hiding an unrelated failure.
 struct ScarecrowRecorderCommandFailure: Equatable {
     let command: String?
     let error: ScarecrowBridgeClientError
-    let message: String
-    var isTransient: Bool { error.isRecorderBusy || error.isRecorderTimeout }
+    let notice: ScarecrowRecorderNotice?
+    var isTransient: Bool { notice != nil }
 }
 
 extension ScarecrowLocalRecorderViewModel {
     func recordCommandFailure(_ error: Error, command: String?) {
-        errorMessage = error.localizedDescription
         guard let typed = error as? ScarecrowBridgeClientError else {
             recorderCommandFailure = nil
+            setRecorderNotice(nil)
+            errorMessage = error.localizedDescription
             return
         }
+        let notice = typed.transientRecorderNotice(command: command)
+        if let notice {
+            setRecorderNotice(notice)
+        } else {
+            setRecorderNotice(nil)
+            errorMessage = error.localizedDescription
+        }
         if let command {
-            recorderCommandFailure = .init(command: command, error: typed, message: error.localizedDescription)
-        } else if typed.isRecorderBusy {
-            recorderCommandFailure = .init(command: nil, error: typed, message: error.localizedDescription)
+            recorderCommandFailure = .init(command: command, error: typed, notice: notice)
+        } else if notice?.kind == .transientRecorderBusy(command: nil) {
+            recorderCommandFailure = .init(command: nil, error: typed, notice: notice)
         } else {
             recorderCommandFailure = nil
         }
@@ -36,9 +62,9 @@ extension ScarecrowLocalRecorderViewModel {
     func clearTransientRecorderFailure(command: String?) {
         guard let command, let failure = recorderCommandFailure,
               failure.command == command || (failure.command == nil && failure.error.isRecorderBusy),
-              failure.isTransient,
-              errorMessage == failure.message else { return }
-        errorMessage = nil
+              failure.isTransient, let notice = failure.notice,
+              recorderNotice == notice else { return }
+        setRecorderNotice(nil)
         recorderCommandFailure = nil
     }
 

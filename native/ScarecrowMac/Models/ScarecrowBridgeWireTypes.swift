@@ -7,8 +7,8 @@ public enum ScarecrowBridgeConnectionState: Equatable, Sendable {
     case disconnected
     case connecting
     case connected
-    case restarting(attempt: Int)
-    case degraded(String)
+    case restarting(attempt: Int, maximum: Int)
+    case degraded(ScarecrowBridgeDiagnostic)
 }
 
 public enum ScarecrowBridgeStartupPhase: String, Equatable, Sendable {
@@ -36,6 +36,8 @@ public enum ScarecrowBridgeFailureKind: String, Equatable, Sendable {
     case peerDisconnected = "peer-disconnected"
     case heartbeatTimeout = "heartbeat-timeout"
     case restartExhausted = "restart-exhausted"
+    /// The failure is not classified; keep the safe generic retry guidance.
+    case unknown
 }
 
 /// The complete allowlist for bridge lifecycle evidence. No child output,
@@ -194,6 +196,7 @@ public enum ScarecrowBridgeFrameParser {
         "recording_search",
      "recording_voice_read", "recording_voice_assign",
         "recording_snapshot", "recording_summary_select",
+        "recording_summary_admit", "recording_summary_regenerate",
         "recording_summary_list", "recording_summary_read",
         "voice_clip_open", "voice_clip_page", "voice_clip_cancel",
         "voice_inference_submit", "voice_inference_status", "voice_inference_cancel",

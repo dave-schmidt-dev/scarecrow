@@ -53,13 +53,33 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public internal(set) var errorMessage: String? {
         didSet {
             recorderCommandFailure = nil
+            if !isSettingRecorderNotice { recorderNotice = nil }
             if errorMessage != oldValue, let text = ScarecrowRecordingAnnouncement.error(errorMessage) {
                 announce(text)
             }
         }
     }
+    @Published public internal(set) var recorderNotice: ScarecrowRecorderNotice?
+    var isSettingRecorderNotice = false
     var recorderCommandFailure: ScarecrowRecorderCommandFailure?
     @Published public internal(set) var legacyRecoveryNotice: ScarecrowLegacyRecoveryNotice?
+
+    func setRecorderNotice(_ notice: ScarecrowRecorderNotice?) {
+        recorderNotice = notice
+        isSettingRecorderNotice = true
+        errorMessage = notice?.message
+        isSettingRecorderNotice = false
+    }
+
+    func clearRecorderNotice(matching notice: ScarecrowRecorderNotice) {
+        guard recorderNotice == notice else { return }
+        setRecorderNotice(nil)
+    }
+
+    func clearRecorderNotice(kind: ScarecrowRecorderNotice.Kind) {
+        guard recorderNotice?.kind == kind else { return }
+        setRecorderNotice(nil)
+    }
     /// Admission is pending before the runtime can publish Processing.
     @Published public internal(set) var isCheckingLegacyRecording = false
     @Published public internal(set) var pipelineFinishedRevision = 0

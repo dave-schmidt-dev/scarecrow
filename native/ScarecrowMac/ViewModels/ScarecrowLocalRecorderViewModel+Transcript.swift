@@ -407,6 +407,7 @@ extension ScarecrowLocalRecorderViewModel {
            let count = event.recoveryCount, count > 0, let message = event.text {
             let notice = ScarecrowLegacyRecoveryNotice(count: count, message: message)
             if legacyRecoveryNotice != notice { legacyRecoveryNotice = notice }
+            setRecorderNotice(.legacyRecovery(notice))
         }
     }
 

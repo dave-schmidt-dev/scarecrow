@@ -65,7 +65,7 @@ public enum ScarecrowMacDiagnostics {
         case .disconnected: "disconnected"
         case .connecting: "connecting"
         case .connected: "connected"
-        case .restarting(let attempt): "restarting (attempt \(attempt))"
+        case .restarting(let attempt, let maximum): "restarting (attempt \(attempt) of \(maximum))"
         // The reason string is diagnostic text; only the parsed kind is reported.
         case .degraded: "unavailable"
         }

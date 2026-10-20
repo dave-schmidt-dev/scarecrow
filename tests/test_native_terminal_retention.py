@@ -500,23 +500,44 @@ async def test_actual_batch_terminal_failure_retains_executor_and_fences_late_te
             assert release.wait(2.0)
             return rpc(*args, **kwargs)
 
-        with patch.object(client, "stt_pcm", side_effect=neural):
+        terminate = batch.terminate
+
+        def fail_batch_after_source_close(mic, system, *, deadline, **kwargs):
+            # Exercise the batch failure after real source closure, without
+            # racing source fsync against an unrelated 150 ms Stop deadline.
+            assert source._terminal_outcome.ok and system.terminal_outcome.ok
+            assert raw.is_durably_closed and time.monotonic() < deadline
+            if failure_kind == "blocked":
+                deadline = time.monotonic()
+            return terminate(mic, system, deadline=deadline, **kwargs)
+
+        with (
+            patch.object(client, "stt_pcm", side_effect=neural),
+            patch.object(batch, "terminate", side_effect=fail_batch_after_source_close),
+        ):
             assert batch.submit("mic", np.full(16000, 0.2, np.float32), 7)
             assert entered.wait(1.0)
             future = batch.snapshot.pending_futures[0]
             executor = batch._impl._jobs.executor
+            if failure_kind == "future-error":
+                with pytest.raises(KeyboardInterrupt) as failed:
+                    future.result(timeout=1.0)
+                assert failed.value is primary
             first = owner._runtime.dispatch_capture_operation(
                 OperationKind.STOP,
                 lambda _token: owner.stop(),
                 operation_id=f"batch-{failure_kind}",
-                deadline=0.15,
             )
             try:
-                assert not first.wait(1.0).ok
                 from tests.native_pipeline_harness import _bounded_wait
 
+                _bounded_wait(first.future.done, "batch failure response")
+                assert not first.wait(0).ok
                 _bounded_wait(
-                    lambda: owner.resource_snapshot.state.value == "quarantined",
+                    lambda: (
+                        owner._terminal_done
+                        and owner.resource_snapshot.state.value == "quarantined"
+                    ),
                     "terminal worker retention before observing its proof",
                 )
                 error = owner._terminal_error
@@ -531,6 +552,7 @@ async def test_actual_batch_terminal_failure_retains_executor_and_fences_late_te
                 assert owner.resource_snapshot.state.value == "quarantined"
                 if failure_kind == "blocked":
                     assert not future.done() and not error.outcome.executor_terminated
+                    assert error.outcome.deadline_exceeded
                 else:
                     assert primary in error.outcome.errors and future.done()
                 for operation in (owner.stop, owner.discard):

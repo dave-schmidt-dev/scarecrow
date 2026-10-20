@@ -7,8 +7,10 @@ from dataclasses import replace
 import pytest
 
 from scarecrow import recording_document_io as document_io
+from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.recording_document import (
     MAX_DOCUMENT_BYTES,
+    MAX_ENTRY_TEXT_BYTES,
     MAX_HISTORY_BYTES,
     DocumentCapacityError,
     DocumentCorruptError,
@@ -25,7 +27,12 @@ from scarecrow.recording_document_history import (
     make_delta,
 )
 from scarecrow.recording_document_store import RecordingDocumentStore
-from scarecrow.runtime_protocol import budget_document_response_payload
+from scarecrow.runtime_protocol import (
+    CommandName,
+    RuntimeCommand,
+    RuntimeErrorCode,
+    budget_document_response_payload,
+)
 
 
 def session(tmp_path, budget=MAX_HISTORY_BYTES):
@@ -41,6 +48,132 @@ def guards(doc):
         "expected_revision": doc.revision,
         "expected_source_sha256": doc.source_sha256,
     }
+
+
+def test_nonundoable_acknowledgement_has_distinct_runtime_code(tmp_path):
+    directory, _ = session(tmp_path, budget=1024)
+    session_id = directory.name
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    try:
+        runtime.document_store.history_byte_budget = 1024
+        document = runtime.dispatch(
+            RuntimeCommand(
+                name=CommandName.RECORDING_DOCUMENT,
+                request_id="req_nonundoable_document",
+                payload={"session_id": session_id},
+            )
+        )
+        entry = document.payload["entries"][0]
+        mutation_id = "mut_nonundoable_same_identity"
+        edit_payload = {
+            "session_id": session_id,
+            "mutation_id": mutation_id,
+            "expected_revision": document.payload["revision"],
+            "expected_source_sha256": document.payload["source_sha256"],
+            "edits": [
+                {
+                    "entry_id": entry["entry_id"],
+                    "expected_digest": entry["source_digest"],
+                    "text": "a" * (48 * 1024),
+                }
+            ],
+        }
+        refusal = runtime.dispatch(
+            RuntimeCommand(
+                name=CommandName.RECORDING_EDIT,
+                request_id="req_nonundoable_refusal",
+                payload=edit_payload,
+            )
+        )
+        assert not refusal.ok
+        assert (
+            refusal.error_code == RuntimeErrorCode.NONUNDOABLE_ACKNOWLEDGEMENT_REQUIRED
+        )
+        assert "cannot be undone" in refusal.error
+        assert not (directory / "recording_document.json").exists()
+        unchanged = runtime.document_store.load_document(session_id)
+        assert unchanged.entries[0].text == "original"
+        assert unchanged.revision == 0 and unchanged.history == []
+
+        generic_capacity = runtime.dispatch(
+            RuntimeCommand(
+                name=CommandName.RECORDING_DOCUMENT,
+                request_id="req_generic_document_capacity",
+                payload={"session_id": session_id, "byte_budget": 1},
+            )
+        )
+        assert generic_capacity.error_code == RuntimeErrorCode.DOCUMENT_CAPACITY
+
+        acknowledged = runtime.dispatch(
+            RuntimeCommand(
+                name=CommandName.RECORDING_EDIT,
+                request_id="req_nonundoable_acknowledged",
+                payload={**edit_payload, "acknowledge_nonundoable": True},
+            )
+        )
+        assert acknowledged.ok
+        assert acknowledged.payload["mutation_id"] == mutation_id
+        assert acknowledged.payload["revision"] == 1
+        persisted = runtime.document_store.load_document(session_id)
+        assert persisted.entries[0].text == edit_payload["edits"][0]["text"]
+        assert persisted.base_revision == persisted.revision == 1
+        assert persisted.history == []
+        assert persisted.history_metadata()["horizon_shortened"]
+    finally:
+        runtime.shutdown()
+
+
+def test_archive_oversized_single_entry_rejected(tmp_path):
+    session_id = "session_oversized_01"
+    sdir = tmp_path / session_id
+    sdir.mkdir(parents=True, exist_ok=True)
+    giant_text = "A" * (MAX_ENTRY_TEXT_BYTES + 1024)
+    lines = [
+        {"type": "transcript", "id": "e0", "text": giant_text, "speaker": "SPEAKER_00"}
+    ]
+    (sdir / "transcript.jsonl").write_text(
+        "".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8"
+    )
+
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    try:
+        response = runtime.dispatch(
+            RuntimeCommand(
+                name=CommandName.RECORDING_DOCUMENT,
+                request_id="giant_req_1",
+                payload={"session_id": session_id},
+            )
+        )
+        assert response.ok is False
+        assert "exceeds complete frame budget" in (response.error or "")
+    finally:
+        runtime.shutdown()
+
+
+def test_document_validation_capacity_and_missing_guards_have_permanent_codes(tmp_path):
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    try:
+        validation = runtime.dispatch(
+            RuntimeCommand(
+                CommandName.RECORDING_EDIT, "missing-guards", {"session_id": "anything"}
+            )
+        )
+        assert validation.error_code == RuntimeErrorCode.DOCUMENT_VALIDATION
+        assert validation.command == "recording_edit"
+
+        def exhausted(_address):
+            raise DocumentCapacityError("permanent archive capacity exhausted")
+
+        runtime.document_store.load_document = exhausted
+        capacity = runtime.dispatch(
+            RuntimeCommand(
+                CommandName.RECORDING_DOCUMENT, "capacity", {"session_id": "anything"}
+            )
+        )
+        assert capacity.error_code == RuntimeErrorCode.DOCUMENT_CAPACITY
+        assert capacity.error_code != RuntimeErrorCode.BUSY
+    finally:
+        runtime.shutdown()
 
 
 def edit(store, directory, number, text=None, **kwargs):

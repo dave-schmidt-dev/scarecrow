@@ -194,7 +194,7 @@ final class ScarecrowProcessStepsTests: XCTestCase {
         for reduceMotion in [false, true] {
             for state in StepState.allCases {
                 let host = mount(ScarecrowProcessStepsView(
-                    steps: [StepWire.model(.generate, state, elapsed: 8.0)], reduceMotion: reduceMotion))
+                    steps: [StepWire.model(.diarize, state, elapsed: 8.0)], reduceMotion: reduceMotion))
                 await drain(host)
                 let pixels = try StepPixels(host)
                 try pixels.retain(as: "\(state.rawValue)-\(reduceMotion ? "still" : "motion")")
@@ -204,28 +204,32 @@ final class ScarecrowProcessStepsTests: XCTestCase {
                                state == .running)
             }
         }
-        var steps = Step.allCases.map { StepWire.model($0, .pending) }
-        steps[0] = StepWire.model(.admission, .done, elapsed: 0.4)
-        steps[1] = StepWire.model(.compress, .done, elapsed: 3.0)
-        steps[2] = StepWire.model(.diarize, .running, elapsed: 15.0)
-        let host = mount(ScarecrowProcessStepsView(steps: steps, reduceMotion: false))
-        await drain(host)
-        let run = try StepPixels(host)
-        try run.retain(as: "run-in-progress")
-        let mark = try XCTUnwrap(run.bounds(of: StepWire.strawInk))
+
+        XCTAssertEqual(ScarecrowMotif.forProcessingStep(.diarize), .waitSearch)
+        let running = mount(ScarecrowProcessStepsView(
+            steps: [StepWire.model(.diarize, .running, elapsed: 15.0)], reduceMotion: true))
+        await drain(running)
+        let activePixels = try StepPixels(running)
+        XCTAssertNotNil(activePixels.bounds(of: StepPixels.ink(.scarecrowAccent)),
+                        "The running diarize step mounts its search motif")
+        let mark = try XCTUnwrap(activePixels.bounds(of: StepWire.strawInk))
         XCTAssertLessThanOrEqual(mark.height, ScarecrowProcessMark.size + 6, "Exactly one scarecrow is drawn")
-        let spinner = try XCTUnwrap(spinnerFrames(in: host).first, "The running row carries the spinner")
-        XCTAssertEqual(mark.midY, spinner.midY, accuracy: 6, "The scarecrow sits on the running step's row")
-        XCTAssertGreaterThan(mark.minX, spinner.maxX)
+
+        let done = mount(ScarecrowProcessStepsView(
+            steps: [StepWire.model(.diarize, .done, elapsed: 15.0)], reduceMotion: true))
+        await drain(done)
+        let donePixels = try StepPixels(done)
+        XCTAssertNil(donePixels.bounds(of: StepPixels.ink(.scarecrowAccent)),
+                     "The terminal done row has no running motif")
     }
 
     func testReduceMotionKeepsTheRunningStepAndMarkStill() async throws {
-        // With motion: the running step spins and sways, and a waiting step pulses.
+        // The generic state helper remains available for steps without an approved motif.
         XCTAssertEqual(ScarecrowProcessStepRow.indicator(for: .running, reduceMotion: false), .spinner)
         XCTAssertEqual(ScarecrowProcessStepRow.mark(for: .running, reduceMotion: false), .sway)
         XCTAssertEqual(ScarecrowProcessStepRow.indicator(for: .waiting, reduceMotion: false),
                        .symbol("hand.raised.fill", pulses: true))
-        // With Reduce Motion: no spinner, no pulse, and a still scarecrow.
+        // With Reduce Motion: fallback spinners and pulses stop, and the scarecrow is still.
         for state in StepState.allCases {
             let indicator = ScarecrowProcessStepRow.indicator(for: state, reduceMotion: true)
             XCTAssertNotEqual(indicator, .spinner, "\(state)")
@@ -233,15 +237,15 @@ final class ScarecrowProcessStepsTests: XCTestCase {
         }
         XCTAssertEqual(ScarecrowProcessStepRow.mark(for: .running, reduceMotion: true), .still)
 
-        let running = [StepWire.model(.generate, .running, elapsed: 8.0)]
+        let running = [StepWire.model(.diarize, .running, elapsed: 8.0)]
         let moving = mount(ScarecrowProcessStepsView(steps: running, reduceMotion: false))
         await drain(moving)
-        XCTAssertEqual(spinnerFrames(in: moving).count, 1, "The running step shows the native spinner")
+        XCTAssertNotNil(try StepPixels(moving).bounds(of: StepPixels.ink(.scarecrowAccent)),
+                        "The running step shows its approved motif")
         let still = mount(ScarecrowProcessStepsView(steps: running, reduceMotion: true))
         await drain(still)
-        XCTAssertEqual(spinnerFrames(in: still).count, 0, "Reduce Motion replaces the spinner")
         let pixels = try StepPixels(still)
-        XCTAssertNotNil(pixels.bounds(of: StepPixels.ink(.scarecrowAccent)), "The still running symbol is drawn")
+        XCTAssertNotNil(pixels.bounds(of: StepPixels.ink(.scarecrowAccent)), "The still running motif is drawn")
         XCTAssertNotNil(pixels.bounds(of: StepWire.strawInk), "The scarecrow stays, as a still frame")
     }
 
@@ -301,16 +305,6 @@ final class ScarecrowProcessStepsTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         host.window?.displayIfNeeded()
         _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
-    }
-
-    /// Native spinners in the mounted tree, as top-left-origin frames in host points.
-    private func spinnerFrames(in host: NSView) -> [CGRect] {
-        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-        return descendants(host).compactMap { $0 as? NSProgressIndicator }.map { spinner in
-            let frame = spinner.convert(spinner.bounds, to: host)
-            return host.isFlipped ? frame
-                : CGRect(x: frame.minX, y: host.bounds.height - frame.maxY, width: frame.width, height: frame.height)
-        }
     }
 
     /// Accessibility labels by identifier, from the mounted tree.

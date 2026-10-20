@@ -584,7 +584,11 @@ class MonitoringMixin:
         }
         if isinstance(uid, str) and uid:
             kwargs["mic_uid"] = uid
-        return self._aec_factory(**kwargs)
+        capture = self._aec_factory(**kwargs)
+        from .source_clocks import bind_aec_support_clock
+
+        bind_aec_support_clock(self, capture, self._session)
+        return capture
 
     def _on_batch_transcript(
         self,

@@ -161,12 +161,11 @@ extension ScarecrowLocalRecorderViewModel {
         }
     }
 
-    static let microphoneDeniedCopy =
-        "Microphone access is required to record. Allow Scarecrow in System Settings, then try again."
+    static let microphoneDeniedCopy = ScarecrowRecorderNotice.microphoneDenied.message
 
     /// Hides the microphone banner and the error it explains.
     public func dismissMicrophoneDeniedNotice() {
         showsMicrophoneDeniedNotice = false
-        if errorMessage == Self.microphoneDeniedCopy { errorMessage = nil }
+        clearRecorderNotice(kind: .microphonePermissionDenied)
     }
 }

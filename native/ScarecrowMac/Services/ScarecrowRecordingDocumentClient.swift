@@ -23,6 +23,7 @@ public final class ScarecrowRecordingDocumentClient {
         var allEntries: [ScarecrowRecordingEntry] = []
         var allHistory: [ScarecrowRecordingHistoryEntry] = []
         var allReceipts: [ScarecrowRecordingMutationReceipt] = []
+        var allRecoveredIntervals: [ScarecrowRecoveredInterval] = []
         var retained: [[String: Any]] = []
         var summaryChunks: [String] = []
         var totalBytes = 0
@@ -96,9 +97,15 @@ public final class ScarecrowRecordingDocumentClient {
                       doc.selectedSummaryStale == first.selectedSummaryStale,
                       doc.documentVersion == first.documentVersion,
                       doc.participantMetadata == first.participantMetadata,
-                      doc.featureMetadataData == first.featureMetadataData, doc.humanDraft == first.humanDraft else { throw ScarecrowBridgeClientError.invalidFrame }
+                      doc.featureMetadataData == first.featureMetadataData, doc.humanDraft == first.humanDraft,
+                      doc.recoveredIntervalsIdentity == first.recoveredIntervalsIdentity else { throw ScarecrowBridgeClientError.invalidFrame }
             }
             allEntries.append(contentsOf: doc.entries)
+            allRecoveredIntervals.append(contentsOf: doc.recoveredIntervals)
+            guard allRecoveredIntervals.count <= 512,
+                  Set(allRecoveredIntervals.map(\.intervalID)).count == allRecoveredIntervals.count else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
             allHistory.append(contentsOf: doc.history)
             allReceipts.append(contentsOf: doc.receipts)
             retained.append(contentsOf: dict["retained_corrections"] as? [[String: Any]] ?? [])
@@ -148,7 +155,10 @@ public final class ScarecrowRecordingDocumentClient {
             inputDigest: base.inputDigest, selectedSummaryVersionID: base.selectedSummaryVersionID,
             selectedSummaryInputDigest: base.selectedSummaryInputDigest,
             selectedSummaryStale: base.selectedSummaryStale,
-            documentVersion: base.documentVersion, participantMetadata: base.participantMetadata, featureMetadataData: base.featureMetadataData, humanDraft: base.humanDraft
+            documentVersion: base.documentVersion, participantMetadata: base.participantMetadata,
+            featureMetadataData: base.featureMetadataData, humanDraft: base.humanDraft,
+            recoveredIntervals: allRecoveredIntervals,
+            recoveredIntervalsIdentity: base.recoveredIntervalsIdentity
         )
     }
 

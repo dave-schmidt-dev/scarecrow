@@ -108,6 +108,8 @@ class ProcessingMixin:
             with self._callback_condition:
                 if len(self._callback_errors) < self._callback_errors.maxlen:
                     self._callback_errors.append(f"callback: {exc}")
+            if self._support_archive is not None:
+                self._support_archive.invalidate("callback processing exception")
             log.exception("Unexpected error in AEC audio callback")
         finally:
             with self._callback_condition:
@@ -125,6 +127,21 @@ class ProcessingMixin:
         with self._lock:
             mic_paused = self._mic_paused
             far_paused = self._far_paused
+        holder = self._far_sink_holder
+        boundary = getattr(holder, "boundary", None)
+        epoch = boundary.epoch if boundary is not None else None
+        overflow = bool(status and "input overflow" in str(status).lower())
+        support = self._support_archive
+        callback_id = None
+        if support is not None:
+            callback_id = support.callback_extent(
+                len(indata),
+                epoch=epoch,
+                mic_muted=mic_paused,
+                far_muted=far_paused,
+                overflow=overflow,
+                skipped="both_muted" if mic_paused and far_paused else None,
+            )
         if mic_paused and far_paused:
             return
 
@@ -132,9 +149,6 @@ class ProcessingMixin:
         far_block = np.ascontiguousarray(
             indata[:, mic_channels:].mean(axis=1), dtype=np.float32
         )
-        holder = self._far_sink_holder
-        boundary = getattr(holder, "boundary", None)
-        epoch = boundary.epoch if boundary is not None else None
         if not far_paused:
             self._tee_far_frames(far_block)
         if boundary is not None and not boundary.reference_ready:
@@ -156,9 +170,19 @@ class ProcessingMixin:
                 # Carry the pause bit through the queue: the processing thread
                 # may observe a later resume before this callback's block is
                 # processed, but muted output must never enter the STT buffer.
-                self._queue.put_nowait((mic_block, far_block, mic_paused, epoch))
+                self._queue.put_nowait(
+                    (mic_block, far_block, mic_paused, epoch, callback_id)
+                )
             except queue.Full:
                 self._queue_drops += 1
+                if support is not None:
+                    support.record_event(
+                        "dsp_queue_drop",
+                        callback_id=callback_id,
+                        callback_frames=len(indata),
+                        resampled_output_frames=None,
+                        reason="bounded DSP queue full",
+                    )
 
     @property
     def drop_counts(self) -> dict[str, int]:
@@ -220,6 +244,14 @@ class ProcessingMixin:
                 with self._callback_condition:
                     if len(self._dsp_errors) < self._dsp_errors.maxlen:
                         self._dsp_errors.append(f"DSP: {exc}")
+                if self._support_archive is not None:
+                    self._support_archive.record_event(
+                        "dsp_exception",
+                        callback_id=item[4]
+                        if item is not None and len(item) > 4
+                        else None,
+                        exception=type(exc).__name__,
+                    )
                 log.exception("AEC processing loop error")
             finally:
                 q.task_done()
@@ -230,28 +262,65 @@ class ProcessingMixin:
         far_block: np.ndarray,
         mic_paused: bool = False,
         policy_epoch: int | None = None,
+        callback_id: str | None = None,
     ) -> None:
         boundary = getattr(self._far_sink_holder, "boundary", None)
         if boundary is not None:
             with boundary.processing(policy_epoch) as allowed:
                 if getattr(self, "_processed_policy_epoch", None) != boundary.epoch:
+                    if self._support_archive is not None:
+                        self._support_archive.record_event(
+                            "policy_epoch_boundary",
+                            previous_epoch=getattr(
+                                self, "_processed_policy_epoch", None
+                            ),
+                            epoch=boundary.epoch,
+                            callback_id=callback_id,
+                            near_carry_samples=len(self._near_carry),
+                            far_carry_samples=len(self._far_carry),
+                            near_resampler_tail=self._near_resampler._carry_sample
+                            is not None,
+                            far_resampler_tail=self._far_resampler._carry_sample
+                            is not None,
+                            near_carry_callback_extents=[
+                                list(row) for row in self._near_provenance_carry
+                            ],
+                            padded=False,
+                        )
                     self._near_resampler.reset()
                     self._far_resampler.reset()
                     self._near_carry = self._far_carry = np.zeros(0, dtype=np.float32)
+                    self._near_provenance_carry.clear()
                     self._processed_policy_epoch = boundary.epoch
                 if not allowed:
                     far_block = np.zeros_like(far_block)
-                self._process_pair_current(mic_block, far_block, mic_paused)
+                self._process_pair_current(
+                    mic_block, far_block, mic_paused, callback_id, boundary.epoch
+                )
             return
-        self._process_pair_current(mic_block, far_block, mic_paused)
+        self._process_pair_current(
+            mic_block, far_block, mic_paused, callback_id, policy_epoch
+        )
 
-    def _process_pair_current(self, mic_block, far_block, mic_paused):
+    def _process_pair_current(
+        self, mic_block, far_block, mic_paused, callback_id=None, policy_epoch=None
+    ):
         near_16k = self._near_resampler.push(mic_block)
         far_16k = self._far_resampler.push(far_block)
+        if self._support_archive is not None and len(near_16k):
+            self._append_near_provenance(callback_id, len(near_16k))
+            self._support_archive.record_event(
+                "resampled_extent",
+                callback_id=callback_id,
+                input_frames=len(mic_block),
+                output_frames=len(near_16k),
+                epoch=policy_epoch,
+            )
         self._near_carry = np.concatenate([self._near_carry, near_16k])
         self._far_carry = np.concatenate([self._far_carry, far_16k])
 
         n_frames = min(len(self._near_carry), len(self._far_carry)) // FRAME_SAMPLES
+        frame_error = None
         for i in range(n_frames):
             s = i * FRAME_SAMPLES
             e = s + FRAME_SAMPLES
@@ -267,11 +336,70 @@ class ProcessingMixin:
                     f"far={len(far_chunk)}, expected {FRAME_SAMPLES} samples "
                     "each -- refusing to risk an APM SIGABRT"
                 )
-            self._process_frame(near_chunk, far_chunk, retain_output=not mic_paused)
+            callback_extents = self._take_near_provenance(FRAME_SAMPLES)
+            try:
+                self._process_frame(
+                    near_chunk,
+                    far_chunk,
+                    retain_output=not mic_paused,
+                    callback_extents=callback_extents,
+                    policy_epoch=policy_epoch,
+                )
+            except Exception as exc:
+                frame_error = frame_error or exc
+                if self._support_archive is not None:
+                    self._support_archive.record_event(
+                        "dsp_frame_failure",
+                        callback_extents=[list(row) for row in callback_extents],
+                        exception=type(exc).__name__,
+                        output_frames=None,
+                        padded=False,
+                    )
 
         used = n_frames * FRAME_SAMPLES
         self._near_carry = self._near_carry[used:]
         self._far_carry = self._far_carry[used:]
+        if frame_error is not None:
+            raise frame_error
+
+    def _append_near_provenance(self, callback_id, samples: int) -> None:
+        """Keep bounded run-length callback ownership alongside the near carry."""
+        if callback_id is None:
+            self._support_archive.invalidate("callback provenance identity missing")
+            self._support_archive.record_event(
+                "callback_provenance_missing", samples=samples
+            )
+            return
+        if (
+            self._near_provenance_carry
+            and self._near_provenance_carry[-1][0] == callback_id
+        ):
+            previous, count = self._near_provenance_carry[-1]
+            self._near_provenance_carry[-1] = (previous, count + samples)
+        else:
+            self._near_provenance_carry.append((callback_id, samples))
+
+    def _take_near_provenance(self, samples: int):
+        """Consume exact resampled extents for one APM frame, without padding."""
+        remaining = samples
+        result = []
+        while remaining and self._near_provenance_carry:
+            callback_id, count = self._near_provenance_carry[0]
+            used = min(remaining, count)
+            result.append((callback_id, used))
+            remaining -= used
+            if used == count:
+                self._near_provenance_carry.pop(0)
+            else:
+                self._near_provenance_carry[0] = (callback_id, count - used)
+        if remaining and self._support_archive is not None:
+            self._support_archive.invalidate("resampled callback provenance gap")
+            self._support_archive.record_event(
+                "resampled_provenance_gap",
+                missing_output_frames=remaining,
+                padded=False,
+            )
+        return tuple(result)
 
     def _process_frame(
         self,
@@ -279,20 +407,32 @@ class ProcessingMixin:
         far_f32: np.ndarray,
         *,
         retain_output: bool = True,
+        callback_extents=(),
+        policy_epoch=None,
     ) -> None:
         near_i16 = np.clip(near_f32 * 32767.0, -32768, 32767).astype(np.int16)
+        near_input_pcm = near_i16.tobytes()
         far_i16 = np.clip(far_f32 * 32767.0, -32768, 32767).astype(np.int16)
 
         far_frame = self._rtc.AudioFrame(
             far_i16.tobytes(), APM_SAMPLE_RATE, 1, FRAME_SAMPLES
         )
         near_frame = self._rtc.AudioFrame(
-            near_i16.tobytes(), APM_SAMPLE_RATE, 1, FRAME_SAMPLES
+            near_input_pcm, APM_SAMPLE_RATE, 1, FRAME_SAMPLES
         )
         # far (reverse/reference stream) BEFORE near -- proven order in
         # benchmarks/aec_spike/aec3_ceiling.py's _run_apm.
         self._apm.process_reverse_stream(far_frame)
         self._apm.process_stream(near_frame)
+
+        support_span = None
+        if self._support_archive is not None:
+            support_span = self._support_archive.submit_frame(
+                near_input_pcm,
+                callback_extents=tuple(callback_extents),
+                epoch=policy_epoch,
+                muted=not retain_output,
+            )
 
         # The muted near frames above are still consumed by AEC so its
         # reference stream remains aligned, but they are never admitted to
@@ -331,4 +471,7 @@ class ProcessingMixin:
             except queue.Full:
                 self._handle_corpus_queue_full(gained)
 
-        self._buffer.append(gained, rms)
+        if support_span is None:
+            self._buffer.append(gained, rms)
+        else:
+            self._buffer.append_with_spans(gained, rms, support_span)

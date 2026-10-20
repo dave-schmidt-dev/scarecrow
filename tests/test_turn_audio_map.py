@@ -165,12 +165,20 @@ async def test_rotation_drop_and_mic_limit_on_the_real_pipeline(tmp_path):
     assert np.array_equal(audio_map.read_range(gr)[:, 0], refused)
     assert json.loads((session / SIDECAR_NAME).read_text())["schema"].endswith("v2")
 
-    # Default AEC path: the cleaned mic turn has no proven archive alignment.
+    # AEC mic turns replay the exact pre-APM near input by writer ticket.
     (mic_turn,) = [t for t in audio_map.turns if t["source"] == "mic"]
-    assert mic_turn["status"] == "unlocated" and mic_turn["ranges"] == []
-    assert {u["loss"] for u in mic_turn["unlocated"]} == {"unmapped"}
+    assert mic_turn["status"] in {"exact", "partial"}, mic_turn
+    assert mic_turn["ranges"]
+    assert {r["asset_role"] for r in mic_turn["ranges"]} == {"aec_near_support"}
+    assert {r["sample_rate"] for r in mic_turn["ranges"]} == {16000}
+    if mic_turn["status"] == "partial":
+        assert {u["evidence_kind"] for u in mic_turn["unlocated"]} == {
+            "archive_reservation"
+        }
     summary = audio_map.summary()["sources"]
-    assert summary["sys"]["exact"] == 2 and summary["mic"]["unlocated"] == 1
+    assert summary["sys"]["exact"] == 2
+    assert summary["mic"]["exact"] + summary["mic"]["partial"] == 1
+    assert summary["mic"]["support_seconds"] > 0
     assert audio_map.journal_complete
 
     # An interrupted recording: marker still present, a torn final row, and one

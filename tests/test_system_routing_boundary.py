@@ -117,7 +117,8 @@ def callback(value, *, count=160, near=0.25, far=0.75):
 def test_unknown_unproven_far_never_archive_stt_or_reference(capture):
     boundary, holder, events = bound(capture)
     value = aec(holder)
-    mic, far, muted, epoch = callback(value)
+    mic, far, muted, epoch, callback_id = callback(value)
+    assert callback_id is None
     assert np.all(mic == 0.25) and not np.any(far) and not muted
     assert epoch == boundary.epoch and boundary.close_requested
     assert capture.drain_buffer() is None
@@ -138,7 +139,8 @@ def test_proven_unknown_counts_archive_only_exact_zero_span(capture, monkeypatch
     )
     value = aec(holder)
     for count in (161, 319, 7):
-        mic, far, _muted, _epoch = callback(value, count=count)
+        mic, far, _muted, _epoch, callback_id = callback(value, count=count)
+        assert callback_id is None
         assert np.all(mic == 0.25) and not np.any(far)
     capture.stop()
     samples, rate = sf.read(capture._output_path, dtype="int16")
@@ -187,7 +189,9 @@ def test_policy_fence_discards_queued_far_and_old_resampler_carry(capture):
         (near.copy(), far.copy())
     )
     value._near_carry = value._far_carry = np.full(11, 0.99, np.float32)
+    value._near_provenance_carry.append(("old-callback", 11))
     value._process_pair(*queued)
+    assert value._near_provenance_carry == []
     assert observed and np.all(observed[0][0] == 0.25)
     assert not np.any(observed[0][1])
     capture.stop()
@@ -557,11 +561,13 @@ def test_selected_aec_reference_is_kept_during_ack_staging(staged_capture):
     holder = FarFrameSinkHolder(required=True)
     holder.target = capture.ingest_frames
     holder.boundary = boundary
-    mic, far, muted, epoch = callback(aec(holder))
+    mic, far, muted, epoch, callback_id = callback(aec(holder))
+    assert callback_id is None
     assert np.all(mic == 0.25) and np.all(far == 0.75) and not muted
     assert epoch == boundary.epoch
     boundary.quiesce("synthetic route change")
-    mic, far, _muted, _epoch = callback(aec(holder))
+    mic, far, _muted, _epoch, callback_id = callback(aec(holder))
+    assert callback_id is None
     assert np.all(mic == 0.25) and not np.any(far)
 
 

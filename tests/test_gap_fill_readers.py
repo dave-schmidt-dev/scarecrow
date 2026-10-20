@@ -7,6 +7,7 @@ today's export bytes exactly, and subtitles never change.
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 import pytest
@@ -66,8 +67,15 @@ def test_text_exports_place_recovered_text_in_clock_order(tmp_path, format):
         session,
         [_fill(session), _fill(session, start_s=30.0, status=store.FAILED)],
     )
-    text = _artifact(session, export(documents, format)).decode()
+    receipt = export(documents, format)
+    text = _artifact(session, receipt).decode()
     assert text != baseline.decode()
+    assert receipt["gap_fill_sidecar"] == {
+        "state": "present",
+        "sha256": hashlib.sha256(
+            (session / store.SIDECAR_NAME).read_bytes()
+        ).hexdigest(),
+    }
     body = text[text.index("Before") :]
     assert body.index("Before") < body.index("Recovered words") < body.index("After")
     assert "[00:00:08.000] [recovered] Recovered words" in body
@@ -88,6 +96,38 @@ def test_json_export_marks_recovered_rows_without_a_speaker(tmp_path):
     assert not any(
         row.get("recovered") for i, row in enumerate(public["transcript"]) if i != 1
     )
+
+
+def test_snapshot_digest_and_projection_share_readable_bytes(tmp_path):
+    _, session = _seed(tmp_path)
+    rows = [_fill(session)]
+    store.write_rows(session, rows)
+    raw = (session / store.SIDECAR_NAME).read_bytes()
+    snapshot = store.read_gap_fill_snapshot(session)
+    assert snapshot.state == store.PRESENT
+    assert snapshot.sha256 == hashlib.sha256(raw).hexdigest()
+    assert list(snapshot.fills) == rows
+
+    path = session / store.SIDECAR_NAME
+    path.write_bytes(b"{malformed}\n")
+    malformed = path.read_bytes()
+    snapshot = store.read_gap_fill_snapshot(session)
+    assert snapshot.state == store.PRESENT
+    assert snapshot.sha256 == hashlib.sha256(malformed).hexdigest()
+    assert snapshot.fills == ()
+
+
+def test_malformed_unbounded_integer_binds_digest_without_projection(tmp_path):
+    _, session = _seed(tmp_path)
+    row = _fill(session)
+    row["start_s"] = 10**4000
+    path = session / store.SIDECAR_NAME
+    path.write_text(json.dumps(row) + "\n")
+    raw = path.read_bytes()
+    snapshot = store.read_gap_fill_snapshot(session)
+    assert snapshot.state == store.PRESENT
+    assert snapshot.sha256 == hashlib.sha256(raw).hexdigest()
+    assert snapshot.fills == ()
 
 
 def _corrupt(session):
@@ -133,7 +173,21 @@ def test_unusable_sidecar_reproduces_todays_export_bytes(tmp_path, spoil, format
     spoil(session)
     assert store.read_gap_fills(session) == []
     again = export(documents, format)
-    assert again == baseline
+    assert again["sha256"] == baseline["sha256"]
+    sidecar = session / store.SIDECAR_NAME
+    if sidecar.is_symlink():
+        expected = {"state": "unavailable", "sha256": None}
+    elif sidecar.exists():
+        expected = {
+            "state": "present",
+            "sha256": hashlib.sha256(sidecar.read_bytes()).hexdigest(),
+        }
+    else:
+        expected = {"state": "absent", "sha256": None}
+    assert again["gap_fill_sidecar"] == expected
+    assert (again["export_id"] == baseline["export_id"]) == (
+        expected["state"] == "absent"
+    )
     assert _artifact(session, again) == baseline_bytes
 
 

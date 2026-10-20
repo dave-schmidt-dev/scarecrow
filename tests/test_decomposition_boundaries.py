@@ -119,11 +119,13 @@ def test_structural_budgets_fail_closed() -> None:
         "voices",
         "summary_versions",
         "summary_admission",
+        "summary_regeneration",
         "summary_pages",
         "components_templates",
         "components_connections",
         "archive_operations",
         "archive_component_jobs",
+        "archive_component_job_runner",
         "archive_requests",
         "report_jobs",
         "recording_autoname",
@@ -137,6 +139,29 @@ def test_structural_budgets_fail_closed() -> None:
         lines = python_source.code_line_count(f"scarecrow/native_runtime/{module}")
         assert lines <= 500, module
         independent_lines += lines
+    prior_context_lines = sum(
+        python_source.code_line_count(f"scarecrow/native_runtime/{module}")
+        for module in ("prior_context", "prior_context_validation")
+    )
+    assert prior_context_lines <= 500, "prior-context command capability group"
+    independent_lines += prior_context_lines
+    router = python_source.module_tree("scarecrow/native_runtime/command_router")
+    command_router = next(
+        node
+        for node in router.body
+        if isinstance(node, ast.ClassDef) and node.name == "CommandRouterMixin"
+    )
+    prior_context_hook = next(
+        node
+        for node in command_router.body
+        if isinstance(node, ast.FunctionDef) and node.name == "dispatch_archive_command"
+    )
+    router_lines = python_source.module_text(
+        "scarecrow/native_runtime/command_router"
+    ).splitlines()
+    hook_lines = prior_context_hook.end_lineno - prior_context_hook.lineno + 1
+    # The line budget counts its seven AST lines plus the blank method separator.
+    assert hook_lines == 7 and not router_lines[prior_context_hook.end_lineno].strip()
     assert (
         python_source.code_line_count("scarecrow/native_runtime") - independent_lines
         # 1800 plus the live_speaker_op import and dispatch branch in command_router,
@@ -145,8 +170,9 @@ def test_structural_budgets_fail_closed() -> None:
         # plus the recording_address parameter and field on pipeline_finished,
         # plus the review_timed_out parameter and field on the same finish event,
         # plus 14 planned archive component-job hooks in core; its independent
-        # implementation is bounded to 500 lines above like archive_operations.
-        <= 1832
+        # implementation is bounded to 500 lines above like archive_operations;
+        # plus the approved, exactly eight-line prior-context dispatch hook.
+        <= 1840
     )
     assert (
         len((ROOT / "scarecrow/batching.py").read_text(encoding="utf-8").splitlines())
