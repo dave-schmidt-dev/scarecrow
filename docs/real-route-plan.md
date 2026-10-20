@@ -405,6 +405,42 @@ Original spec:
 - **INV-6 gate test:** add one gate test to the INV-6 `gate_test` list if it proves the
   "filter failure fences, never All" rule end to end.
 
+### Open owner decision (a): rotation and AEC tier 1 with a filter applied
+
+**Status (2026-10-20): awaiting the owner; fail-closed behaviour stays.**
+
+- **Today.** Segment rotation (every `SEGMENT_DURATION_SECONDS`, 60 min by default)
+  and an AEC tier-1 restart keep the same tap and aggregate, but
+  `requalify_in_place` clears qualification and re-runs `qualify_same_tap`, whose
+  last check wants the untouched global baseline. A tap that is filtered no longer
+  reads that way, so it stays unqualified, the old receipt's candidate id no longer
+  matches, and system audio stays fenced (picker: failed) until Stop. The user
+  cannot recover mid-recording: switching back to All also needs a qualified tap.
+  Only an input switch or topology rebuild (a new tap) re-qualifies. Pinned by
+  `tests/test_real_route_rotation.py::test_a_filtered_recording_fails_closed_at_its_first_rotation`.
+- **Fixed regardless (2026-10-20).** A rotation on a tap that is back at the
+  baseline (Only, then All) used to leave the new segment's writer fenced for the
+  rest of the recording, because nothing requested the re-admitting reconcile.
+  A committed rotation now calls `_request_routing_refresh_if_qualified`, as
+  topology refresh and input switch do. Gate closed: no request, no HAL call.
+- **Option 1 (recommended): keep qualification for the same tap.** In
+  `requalify_in_place`, accept a tap whose `tdsc` reads back exactly the
+  description this process last verified (`_expected_binding`: same tap UUID,
+  bundle set and exclusive flag), with the aggregate composition re-checked (mic
+  plus this tap only) and every other `qualify_same_tap` check unchanged. The
+  candidate id is unchanged by construction (generation only moves at start), so
+  the old receipt must not be trusted on its own: the change also clears the
+  receipt and requests a refresh, so a new reconcile re-verifies the readback and
+  re-admits through the new segment writer's acknowledgement. System audio is
+  fenced only from the rotation until that reconcile (one poll). Tests: a filtered
+  recording crosses a rotation and is re-applied, fenced in the gap, never All; a
+  `tdsc` that differs from the last verified one stays unqualified; a different
+  tap UUID stays unqualified; tier 1 behaves the same; gate closed makes zero HAL
+  reads. About half a day.
+- **Option 2: keep fail-closed.** No code change. M6 step 14 then passes only if
+  the UI names the failure at the rotation, and long filtered recordings lose
+  system audio after the first hour. README and the picker would need to say so.
+
 ### M5: Picker identities and UX (Mac, CLEAR)
 
 **Status (2026-10-20): implemented; the gate stays closed. Browser and conferencing
@@ -477,6 +513,9 @@ helpers are not yet observed on hardware (M6 verifies Chrome, Zoom, Meet).**
   - No XCUITest.
 
 ### M6: Owner hardware run (justifies opening the gate)
+
+Owner runbook with exact commands and three added steps (rotation, late helper):
+`docs/real-route-m6-runbook.md`.
 
 - **Setup:**
   - an installed **candidate build** whose only difference from `main` is
