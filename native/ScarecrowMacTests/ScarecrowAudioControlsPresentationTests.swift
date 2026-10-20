@@ -128,7 +128,7 @@ final class ScarecrowAudioControlsPresentationTests: XCTestCase {
             XCTAssertNil(model.captureApps.first?.bundleID)
             XCTAssertFalse(try XCTUnwrap(model.captureApps.first { $0.bundleID == "com.zerodelta.scarecrow.mac" }).isSelectable)
             XCTAssertEqual(model.captureSnapshot?.routing?.applied != nil, state == "active")
-            XCTAssertEqual(model.captureRoutingLabel.contains("active"), state == "active")
+            XCTAssertEqual(model.captureRoutingLabel.contains("applied"), state == "active")
             if state == "pending" { XCTAssertEqual(model.captureRoutingLabel, "Updating app selection…") }
             if state == "failed" { XCTAssertTrue(model.captureRoutingLabel.contains("failed")) }
         }

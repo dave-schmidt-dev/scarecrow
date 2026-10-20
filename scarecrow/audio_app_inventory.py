@@ -20,6 +20,29 @@ from scarecrow.capture_preferences import SELF_BUNDLE_IDS
 MAX_APP_OBSERVATIONS = 512
 
 
+def _clean_identity(value: object) -> str | None:
+    """Return a bundle identifier only if it passes the strict identity rules."""
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 255
+        or value.strip() != value
+        or any(char.isspace() or ord(char) < 32 for char in value)
+    ):
+        return None
+    return value
+
+
+def _clean_name(value: object) -> str | None:
+    """Return a bounded, printable display name, or ``None``."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > 255 or any(ord(char) < 32 for char in text):
+        return None
+    return text
+
+
 class InventoryAvailability(StrEnum):
     AVAILABLE = "available"
     UNAVAILABLE = "unavailable"
@@ -28,13 +51,20 @@ class InventoryAvailability(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class AppObservation:
-    """One provider-resolved process identity, not a persistent selection."""
+    """One provider-resolved process identity, not a persistent selection.
+
+    ``app_bundle_id`` and ``app_name`` describe the top-level ``.app`` bundle that
+    contains the process, when the provider could resolve it from the executable
+    path. A helper reports its own ``bundle_id`` and its parent's ``app_bundle_id``.
+    """
 
     bundle_id: str | None
     pid: int
     running: bool = True
     output_active: bool | None = None
     diagnostic_reason: str | None = None
+    app_bundle_id: str | None = None
+    app_name: str | None = None
 
     @classmethod
     def parse(cls, value: object) -> AppObservation:
@@ -67,7 +97,15 @@ class AppObservation:
             reason = None
         elif reason not in (None, "unsupported audio process bundle identity"):
             raise ValueError("invalid diagnostic reason")
-        return cls(identity, pid, running, active, reason)
+        return cls(
+            identity,
+            pid,
+            running,
+            active,
+            reason,
+            _clean_identity(value.get("app_bundle_id")),
+            _clean_name(value.get("app_name")),
+        )
 
 
 class AudioAppInventory:
@@ -145,11 +183,30 @@ class AudioAppInventory:
                     self._observed_self_pids | (observed_pids & self._self_pids)
                 ) - disappeared
                 self._rows = tuple(rows)
-                self._self_ids = self._self_ids | {
-                    row.bundle_id
+                # A process inside our own app bundle is ours too, so its
+                # helpers can never be routed or selected as another app.
+                self_apps = {
+                    row.app_bundle_id
                     for row in rows
-                    if row.pid in self._self_pids and row.bundle_id is not None
+                    if row.app_bundle_id is not None
+                    and (
+                        row.pid in self._self_pids
+                        or row.bundle_id in self._self_ids
+                        or row.app_bundle_id in self._self_ids
+                    )
                 }
+                self._self_ids = (
+                    self._self_ids
+                    | self_apps
+                    | {
+                        row.bundle_id
+                        for row in rows
+                        if row.bundle_id is not None
+                        and (
+                            row.pid in self._self_pids or row.app_bundle_id in self_apps
+                        )
+                    }
+                )
             self._revision += 1
             self._availability = (
                 InventoryAvailability.UNAVAILABLE
@@ -215,6 +272,54 @@ class AudioAppInventory:
         with self._lock:
             return self._self_ids
 
+    def _routing_groups(self) -> dict[str, frozenset[str]]:
+        """Map each top-level app identity to every bundle id that routes it.
+
+        A group is the app's own bundle id plus every observed helper bundle id
+        inside its bundle. Callers hold the lock.
+        """
+        groups: dict[str, set[str]] = {}
+        for row in self._rows:
+            if row.bundle_id is None or not row.running:
+                continue
+            key = row.app_bundle_id or row.bundle_id
+            groups.setdefault(key, {key}).add(row.bundle_id)
+        return {key: frozenset(ids) for key, ids in groups.items()}
+
+    def routing_bundle_ids(
+        self, selected: Iterable[str], *, expected_revision: int | None = None
+    ) -> tuple[str, ...]:
+        """Expand selected picker identities into the full tap bundle-id set.
+
+        Unknown (for example remembered but not running) identities pass through
+        unchanged. Raises ``ValueError`` if the inventory moved past
+        ``expected_revision``, so a stale expansion is never applied.
+        """
+        with self._lock:
+            if expected_revision is not None and expected_revision != self._revision:
+                raise ValueError("stale app inventory revision")
+            groups = self._routing_groups()
+            expanded: set[str] = set()
+            for identity in selected:
+                expanded.add(identity)
+                expanded |= groups.get(identity, frozenset())
+            return tuple(sorted(expanded))
+
+    def selection_from_routing(self, bundle_ids: Iterable[str]) -> list[str]:
+        """Collapse an applied tap bundle-id set back to picker identities.
+
+        An identity is reported only when its whole group was applied. A partial
+        group stays as the raw ids, so a short readback is never shown as applied.
+        """
+        applied = set(bundle_ids)
+        with self._lock:
+            groups = self._routing_groups()
+        collapsed = set(applied)
+        for key, members in groups.items():
+            if len(members) > 1 and members <= applied:
+                collapsed -= members - {key}
+        return sorted(collapsed)
+
     def snapshot(self, *, expected_revision: int | None = None) -> dict[str, object]:
         """Return cache only, distinguishing failure, stale, running and activity."""
         with self._lock:
@@ -239,18 +344,29 @@ class AudioAppInventory:
                         }
                     )
                     continue
-                is_self = row.bundle_id in self._self_ids or row.pid in self._self_pids
+                # One picker row per top-level app; helpers fold into their parent.
+                key = row.app_bundle_id or row.bundle_id
+                is_self = (
+                    row.bundle_id in self._self_ids
+                    or key in self._self_ids
+                    or row.pid in self._self_pids
+                )
                 app = grouped.setdefault(
-                    row.bundle_id,
+                    key,
                     {
-                        "bundle_id": row.bundle_id,
+                        "bundle_id": key,
                         "pids": [],
                         "running": False,
                         "output_active": None,
                         "selectable": not is_self,
+                        "helper_bundle_ids": set(),
                     },
                 )
                 app["selectable"] = app["selectable"] and not is_self
+                if row.bundle_id != key:
+                    app["helper_bundle_ids"].add(row.bundle_id)
+                if row.app_name and "name" not in app:
+                    app["name"] = row.app_name
                 if row.running:
                     app["pids"].append(row.pid)
                     app["running"] = True
@@ -259,10 +375,13 @@ class AudioAppInventory:
                 elif row.output_active is False and app["output_active"] is None:
                     app["output_active"] = False
             for identity, app in grouped.items():
+                app["helper_bundle_ids"] = sorted(app["helper_bundle_ids"])
                 activities = [
                     row.output_active
                     for row in self._rows
-                    if row.bundle_id == identity and row.running
+                    if row.bundle_id is not None
+                    and (row.app_bundle_id or row.bundle_id) == identity
+                    and row.running
                 ]
                 if not activities:  # nothing running: unknown unless seen idle
                     app["output_active"] = (

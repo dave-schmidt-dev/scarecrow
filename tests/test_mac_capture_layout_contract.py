@@ -664,7 +664,7 @@ def test_native_audio_popover_uses_one_entry_and_authoritative_owner() -> None:
     assert "[ScarecrowCaptureGainPreset.low, .normal, .high]" in audio
     assert 'channel("Microphone", source: "mic", includesInputPicker: true)' in audio
     assert 'channel("System audio", source: "sys")' in audio
-    assert "model.captureRoutingLabel" in audio
+    assert "model.captureRoutingStatus" in audio
     assert "activeInputLabel" not in audio
     assert "model.selectRoutingMode" in audio
     assert "model.selectCaptureApp" in audio

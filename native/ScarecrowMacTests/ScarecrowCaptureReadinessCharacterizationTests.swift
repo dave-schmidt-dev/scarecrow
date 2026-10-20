@@ -185,7 +185,7 @@ final class ScarecrowCaptureReadinessCharacterizationTests: XCTestCase {
                 try check("\(mode) \(state)", { $0.captureSnapshot = try Self.snapshot(mode: mode, routingState: state) }, .init(
                     canStart: true, gate: nil, blocked: nil, caption: nil,
                     hint: "Press Start to capture this Mac.", badge: "MIC ONLY",
-                    detail: state == "unsupported" ? saved : "App selection failed; system audio unavailable",
+                    detail: state == "unsupported" ? saved : "App selection failed: system audio off",
                     ring: .start))
             }
             let pending = "Updating app selection before recording…"

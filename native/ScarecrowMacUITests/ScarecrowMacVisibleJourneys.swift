@@ -62,8 +62,8 @@ extension ScarecrowMacRootFlowUITests {
         let pending = appElement(label: "Updating app selection…")
         waitFor(pending, exists: true)
         revealRoutingControl(pending, downward: true)
-        for (operation, state, label) in [("routing-active", "active", "App selection active"),
-                                           ("routing-failed", "failed", "App selection failed; system audio unavailable")] {
+        for (operation, state, label) in [("routing-active", "active", "App selection applied"),
+                                           ("routing-failed", "failed", "App selection failed: system audio off")] {
             let request = try writeFixtureControl(scenario: "capture-follow", operation: operation)
             waitForAudit {
                 let route = $0["capture_routing"] as? [String: Any]

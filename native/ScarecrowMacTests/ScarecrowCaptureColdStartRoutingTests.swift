@@ -250,6 +250,31 @@ final class ScarecrowCaptureColdStartRoutingTests: XCTestCase {
         XCTAssertTrue(fixture.model.canStart)
     }
 
+    /// REAL-ROUTE M5: the tap carries parent plus helper ids, but the wire publishes the pick.
+    func testHelperGroupedActiveReplyPublishesTheTopLevelPickAndRejectsAnUncollapsedReadback() throws {
+        let parent = RoutingPickerPayload.parent, helper = RoutingPickerPayload.helper
+        let applied = try RoutingPickerPayload.snapshot(state: "active")
+        XCTAssertEqual(applied.routing?.applied?.includeBundleIDs, [parent])
+        XCTAssertEqual(applied.routing?.applied?.includeBundleIDs, applied.preferences?.includeBundleIDs)
+        XCTAssertEqual(applied.inventory?.apps?.first?.helperBundleIDs, [helper])
+        XCTAssertEqual(applied.inventory?.apps?.first?.name, "Slack")
+        // A readback that still lists the helper is not the saved selection: refuse the frame.
+        XCTAssertThrowsError(try RoutingPickerPayload.snapshot(state: "active", applied: [parent, helper]))
+        XCTAssertNotNil(try RoutingPickerPayload.snapshot(mode: "exclude", state: "active"))
+        var tooMany = RoutingPickerPayload.slackRow
+        tooMany["helper_bundle_ids"] = (0...256).map { "com.example.helper\($0)" }
+        XCTAssertThrowsError(try RoutingPickerPayload.snapshot(state: "pending", apps: [tooMany]))
+        tooMany["helper_bundle_ids"] = [String(repeating: "h", count: 256)]
+        XCTAssertThrowsError(try RoutingPickerPayload.snapshot(state: "pending", apps: [tooMany]))
+        tooMany["helper_bundle_ids"] = [helper]
+        tooMany["name"] = String(repeating: "n", count: 256)
+        XCTAssertThrowsError(try RoutingPickerPayload.snapshot(state: "pending", apps: [tooMany]))
+        // An older recorder's rows (no name, no helpers) still decode and read as before.
+        let legacy = try RoutingPickerPayload.snapshot(state: "pending", apps: [["bundle_id": "com.old", "running": true, "selectable": true]])
+        XCTAssertNil(legacy.inventory?.apps?.first?.helperBundleIDs)
+        XCTAssertEqual(legacy.inventory?.apps?.first?.displayName, "com.old")
+    }
+
     private enum ReplyMode { case valid, inline, held, heldOnce, busyOnce, busyAlways, permanentFailure, malformed, missingPreferences, revisionless }
 
     @MainActor
