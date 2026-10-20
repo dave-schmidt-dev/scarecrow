@@ -126,20 +126,43 @@ def test_many_sequential_edits_do_not_drift():
     anchored = original[start:end]
     text = original
     left_growth = 0  # characters added left of the span
+    interior_edits = 0
     result = map_to_effective(original, text, start, end)
     for step in range(300):
         piece = "".join(rng.choice("0123456789") for _ in range(rng.randint(1, 4)))
-        if rng.random() < 0.5:
+        roll = rng.random()
+        if roll < 0.35:
             text = piece + text
             left_growth += len(piece)
-        else:
+        elif roll < 0.7:
             text = text + piece
+        else:
+            # Both sides at once, so the diff middle spans the anchored text.
+            text = piece + text + piece
+            left_growth += len(piece)
+            interior_edits += 1
         result = map_to_effective(original, text, start, end)
         assert result.status in {"exact", "shifted"}, step
         assert result.start == start + left_growth
         assert text[result.start : result.end] == anchored
+    assert interior_edits > 50
     # Original to current only: asking again cannot differ, history is irrelevant.
     assert map_to_effective(original, text, start, end) == result
+
+
+def test_edits_around_and_within_a_real_diff_keep_untouched_text_mapped():
+    original = "abcdefghij klmnopqrst uvwxyz"
+    start = original.index("klmnopqrst")
+    end = start + len("klmnopqrst")
+    # Digits are outside the alphabet, so alignment is unambiguous.
+    effective = (
+        "01" + original[:5] + "2" + original[5:start] + "k" + original[start + 1 :]
+    )
+    effective = effective.replace("uvwxyz", "uvw34xyz9")
+    result = map_to_effective(original, effective, start, end)
+    assert result.status == "shifted"
+    assert effective[result.start : result.end] == "klmnopqrst"
+    assert result.start == effective.index("klmnopqrst")
 
 
 def test_edit_then_restore_returns_to_exact():
@@ -181,11 +204,25 @@ def test_diff_work_is_bounded_for_long_rewrites():
 
 
 def test_bound_falls_back_to_one_replaced_region(monkeypatch):
+    original, effective = "aXcYb", "aZcWb"
+    assert map_to_effective(original, effective, 2, 3).status == "exact"
     monkeypatch.setattr(transcript_spans, "MAX_DIFF_CELLS", 0)
-    original, effective = "aa XYZ bb", "aa xyz bb"
-    assert map_to_effective(original, effective, 0, 2).status == "exact"
-    assert map_to_effective(original, effective, 3, 4).status == "degraded"
-    assert map_to_effective(original, effective, 7, 9).status == "exact"
+    assert map_to_effective(original, effective, 2, 3).status == "degraded"
+    assert map_to_effective(original, effective, 0, 1).status == "exact"
+    assert map_to_effective(original, effective, 4, 5).status == "exact"
+
+
+def test_over_bound_inputs_never_run_the_diff(monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise AssertionError("diff must not run past the bound")
+
+    monkeypatch.setattr(transcript_spans.difflib, "SequenceMatcher", fail)
+    original = "start " + "x" * 2000 + " end"
+    effective = "start " + "y" * 2000 + " end"
+    assert transcript_spans.MAX_DIFF_CELLS < 2000 * 2000
+    assert map_to_effective(original, effective, 0, 5).status == "exact"
+    assert map_to_effective(original, effective, 100, 110).status == "degraded"
+    assert map_to_effective(original, effective, 2007, 2010).status == "exact"
 
 
 def _store(root):

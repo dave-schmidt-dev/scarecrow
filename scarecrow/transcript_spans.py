@@ -32,9 +32,12 @@ runs :class:`difflib.SequenceMatcher` on the differing middle only when
 ``len(middle_original) * len(middle_effective) <= MAX_DIFF_CELLS``. Past that
 bound it does no diff and treats the whole middle as one replaced region, so
 ranges outside the middle still map exactly or shifted while ranges touching it
-are ``degraded``. The cost is therefore linear in the text length plus at most
-``MAX_DIFF_CELLS`` cells of quadratic work (a 64 KiB entry with a small edit
-stays cheap, and a worst-case rewrite cannot stall the caller).
+are ``degraded``. The cost is therefore linear in the text length plus a
+quadratic-capped diff (``SequenceMatcher`` recurses into sub-blocks, so the cap
+on the cell product is the bound, not an exact operation count). The measured
+worst case at the cap (random 1000-character strings over a two-letter
+alphabet) is about 0.4 s, and a 64 KiB entry with a small edit costs only the
+linear scan.
 
 Alignment is a minimal-edit heuristic, not an oracle: when an insertion repeats
 text next to a span the diff may place the insertion on either side. Combining
