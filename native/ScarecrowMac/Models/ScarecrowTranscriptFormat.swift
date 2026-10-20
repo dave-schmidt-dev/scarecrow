@@ -81,8 +81,8 @@ public struct ScarecrowTranscriptFormat: Equatable, Sendable {
     /// A window is all-or-nothing, including every adjacent original member.
     static func display(_ turns: [ScarecrowSpeakerTurn], cache: [String: Window]) -> [ScarecrowSpeakerTurn] {
         guard !cache.isEmpty else { return turns } // Nothing formatted: skip the position pass.
-        let positions = Dictionary(turns.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
-        var textByID: [String: String] = [:]
+        let positions = firstPositions(of: Set(cache.values.compactMap(\.members.first?.entryID)), in: turns)
+        var textByPosition: [Int: String] = [:]
         for window in cache.values {
             guard let first = window.members.first, let start = positions[first.entryID], start + window.members.count <= turns.count else { continue }
             let valid = window.members.enumerated().allSatisfy { index, member in
@@ -91,13 +91,31 @@ public struct ScarecrowTranscriptFormat: Equatable, Sendable {
                     (turn.source ?? "mic") == member.source && (turn.speakerID ?? "ls:\(turn.source ?? "mic")") == member.speakerID &&
                     turn.text == member.raw && validates(raw: turn.text, formatted: window.texts[index])
             }
-            if valid { for (index, member) in window.members.enumerated() { textByID[member.entryID] = window.texts[index] } }
+            if valid { for index in window.members.indices { textByPosition[start + index] = window.texts[index] } }
         }
-        return turns.map { turn in
-            ScarecrowSpeakerTurn(id: turn.id, elapsed: turn.elapsed, source: turn.source, text: turn.text,
+        // Only formatted rows (and any arriving with stale formatting) are rebuilt.
+        var shown = turns
+        func show(_ offset: Int) {
+            let turn = turns[offset]
+            shown[offset] = ScarecrowSpeakerTurn(id: turn.id, elapsed: turn.elapsed, source: turn.source, text: turn.text,
                 speakerID: turn.speakerID, speakerName: turn.speakerName, isHumanLabel: turn.isHumanLabel,
-                parentEntryID: turn.parentEntryID, formattedText: textByID[turn.id], colorIndex: turn.colorIndex)
+                parentEntryID: turn.parentEntryID, formattedText: textByPosition[offset], colorIndex: turn.colorIndex)
         }
+        for offset in turns.indices where turns[offset].formattedText != nil && textByPosition[offset] == nil { show(offset) }
+        for offset in textByPosition.keys { show(offset) }
+        return shown
+    }
+
+    /// The position of each wanted ID, scanning back from the newest turn only
+    /// until every one is found (windows cover recent text). Turn IDs are
+    /// unique: they are entry and split-part IDs.
+    private static func firstPositions(of wanted: Set<String>, in turns: [ScarecrowSpeakerTurn]) -> [String: Int] {
+        var positions: [String: Int] = [:]
+        for offset in turns.indices.reversed() where wanted.contains(turns[offset].id) {
+            positions[turns[offset].id] = offset
+            if positions.count == wanted.count { break }
+        }
+        return positions
     }
 }
 

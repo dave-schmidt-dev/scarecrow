@@ -44,7 +44,6 @@ from .extraction import _extract_session_window as _extract_session_window
 from .extraction import _extract_subject as _extract_subject
 from .extraction import _format_clock as _format_clock
 from .extraction import _format_duration_long as _format_duration_long
-from .extraction import _leftover_task_notes as _leftover_task_notes
 from .extraction import _normalize as _normalize
 from .markdown import _BOLD_RE as _BOLD_RE
 from .markdown import _BULLET_RE as _BULLET_RE
@@ -84,7 +83,6 @@ __all__ = [
     "_flatten_minute_blocks",
     "_format_clock",
     "_format_duration_long",
-    "_leftover_task_notes",
     "_normalize",
     "_render_bullets",
     "_render_inline",

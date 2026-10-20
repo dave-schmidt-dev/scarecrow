@@ -510,6 +510,7 @@ uv run vulture scarecrow/ vulture_whitelist.py --min-confidence=80 --ignore-name
 `uv sync` installs `scarecrow` in editable mode — source edits take effect immediately, no reinstall or rebuild step needed.
 
 **Do not run `pytest` directly** — always use `bash scripts/run_test_suite.sh`. The suite runner isolates each test file in its own subprocess to handle PortAudio teardown cleanly and mirrors the macOS Homebrew GLib loader fallback used at application startup.
+The runner discovers every `tests/**/test_*.py`; a new test file needs no registration. `tests/suite_excludes.txt` lists the files kept out, each with a reason. It keeps `SCARECROW_TEST_JOBS` files (default 8) running in a sliding window and never retries a failure. `SCARECROW_TEST_LIST=1` prints the selected files without running them. Poll with `tests.helpers.wait_until` (scaled by `SCARECROW_TEST_TIMEOUT_SCALE`) and bind Unix sockets under the `short_socket_dir` fixture; see `TESTING.md`.
 Some MLX-backed dependencies can abort the interpreter during Metal device initialization on misconfigured hosts; setup smoke tests avoid importing those modules in-process and verify package discoverability instead.
 
 Native INV-3 is qualified by `tests/test_native_inv3_responsiveness.py`: actual capture teardown is held at a synthetic source-close boundary while the real bridge answers heartbeats and correlated busy responses, then exposes and retains a failed close without retry. `ScarecrowCaptureControlsTests.testINV3HeldRealStopResponseLeavesMainActorResponsiveAndFailureVisible` uses the actual Swift client and recorder view model with a held synthetic transport response, proving MainActor progress and visible failure. Existing bridge Stop-ordering and endpoint-teardown suites remain complementary checks; this does not qualify physical hardware. The Textual application is retired.
@@ -1287,10 +1288,11 @@ scripts/
 examples/
   scarecrow-iterm-profile.json  # iTerm2 dynamic profile template
 tests/
-  One test file per module or feature area; shared mock factories in tests/helpers.py.
-  Run via scripts/run_test_suite.sh (never raw pytest) — each file runs in its own subprocess
-  for clean PortAudio teardown. Integration tests (@pytest.mark.integration) are opt-in and
-  not included in the default suite.
+  One test file per module or feature area; shared mock factories, wait_until and
+  short_socket_dir in tests/helpers.py. Run via scripts/run_test_suite.sh (never raw
+  pytest), which discovers every test_*.py and runs each in its own subprocess for clean
+  PortAudio teardown. suite_excludes.txt lists files kept out of the default suite, such
+  as the opt-in daemon integration test.
 ```
 
 ### Revisioned recording library candidate

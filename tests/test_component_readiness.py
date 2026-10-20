@@ -15,6 +15,7 @@ from scarecrow.components import (
     ReadinessService,
     ReadinessState,
 )
+from tests.helpers import suite_test_files
 
 ROLE = ComponentRole.TRANSCRIPTION
 NOW = 100.0
@@ -264,6 +265,5 @@ def test_candidate_source_and_canonical_manifest_registration():
 
     root = Path(__file__).resolve().parents[1]
     assert Path(scarecrow.components.__file__).resolve().is_relative_to(root)
-    runner = (root / "scripts/run_test_suite.sh").read_text()
-    manifest = runner.split("TEST_FILES=(", 1)[1].split(")", 1)[0].split()
+    manifest = suite_test_files()
     assert manifest.count("tests/test_component_readiness.py") == 1

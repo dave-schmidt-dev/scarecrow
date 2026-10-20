@@ -13,7 +13,7 @@ from scarecrow.source_span_buffer import SourceDrain
 from scarecrow.transcript_words import split_transcription
 
 from .state import log
-from .turn_clock import BatchTurn, freeze_job_spans
+from .turn_clock import BatchTurn, detection_pcm, freeze_job_spans
 
 if TYPE_CHECKING:
     pass
@@ -66,7 +66,13 @@ class _ShutdownMixin:
         with self._jobs.lock:
             self._jobs._guard_mutation()
             future = executor.submit(self._run_final_tail, fn, source, audio, elapsed)
-            self._jobs.track(future, source, elapsed, spans)
+            self._jobs.track(
+                future,
+                source,
+                elapsed,
+                spans,
+                pcm=detection_pcm(audio, self._sample_rate()),
+            )
         return future, source, elapsed, spans
 
     def _run_final_tail(self, fn, source: str, audio, elapsed: int):
@@ -97,6 +103,7 @@ class _ShutdownMixin:
             turn.elapsed,
             turn.span_map,
             strict=strict,
+            pcm=turn.pcm,
             words=turn.words,
         )
 
@@ -120,7 +127,14 @@ class _ShutdownMixin:
                 continue
             if text:
                 self._emit_final_turn(
-                    BatchTurn(source, text, elapsed, spans, words=words),
+                    BatchTurn(
+                        source,
+                        text,
+                        elapsed,
+                        spans,
+                        self._jobs.pcm.get(future),
+                        words=words,
+                    ),
                     include_ui=include_ui,
                 )
 

@@ -15,6 +15,7 @@ from scarecrow.atomic_io import fsync_directory, full_fsync
 from scarecrow.atomic_io import rename_noreplace as _rename_exclusive
 
 from .requests import MAX_VALUE_BYTES, canonical, digest, safe_id
+from .stored_snapshot import EVENT_KEYS, admission_events
 
 # Whole-bundle bound: 8 x the per-artifact limit, far below 64 x 8 MiB.
 MAX_BUNDLE_BYTES = 64 * 1024 * 1024
@@ -141,7 +142,7 @@ def read_summary_version(session: Path, version_id: str) -> SummaryVersion:
             "version_id": version_id,
             "input_digest": manifest["input_digest"],
             "summary_digest": digest(contents["summary.md"]),
-            "events_digest": digest(canonical(admission["events"])),
+            "events_digest": digest(canonical(admission_events(admission), limit=None)),
             "settings_digest": digest(canonical(admission["job"])),
             "request_digest": admission.get("source_provenance", {}).get(
                 "request_digest"
@@ -192,8 +193,8 @@ def read_summary_version(session: Path, version_id: str) -> SummaryVersion:
                     admission.get("source_provenance") != parent_manifest["provenance"]
                     or digest(parent_input) != admission["export_input_digest"]
                     or any(
-                        admission[k] != json.loads(parent_input)[k]
-                        for k in ("snapshot", "events", "job")
+                        admission.get(k) != json.loads(parent_input).get(k)
+                        for k in ("snapshot", *EVENT_KEYS, "job")
                     )
                 ):
                     raise ValueError("export_input_drift")

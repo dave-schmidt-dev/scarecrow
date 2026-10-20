@@ -18,6 +18,7 @@ from scarecrow.live_speaker_roster import journal_excluded_ids, roster_op_from_n
 from scarecrow.live_transcript_projection import project_document
 from scarecrow.recording_voice_assignments import live_entry_names
 from scarecrow.summarizer.generation import admit_generation, generate_summary_version
+from scarecrow.summarizer.stored_snapshot import admission_events, admission_prompts
 from tests.test_live_summary import (
     FakeChild,
     append_event,
@@ -238,7 +239,7 @@ def _admit(store, job, revision=0, admission_id="roster"):
 
 
 def _events(admission) -> list[dict]:
-    return admission.to_dict()["events"]
+    return admission_events(admission.to_dict())
 
 
 ROSTER_OPS = [
@@ -255,7 +256,7 @@ def test_attendees_line_names_every_member_including_silent_ones(tmp_path):
     note = _events(admission)[0]
     assert (note["type"], note["tag"]) == ("note", "CONTEXT")
     assert note["text"] == "Attendees: A, B, C"  # C never spoke
-    assert "Attendees: A, B, C" in admission.to_dict()["prompts"][0]["system"]
+    assert "Attendees: A, B, C" in admission_prompts(admission.to_dict())[0]["system"]
 
 
 def test_attendees_note_opens_every_segment_prompt(tmp_path):
@@ -264,7 +265,7 @@ def test_attendees_note_opens_every_segment_prompt(tmp_path):
     admission = _admit(store, job)
     notes = [e for e in _events(admission) if e.get("tag") == "CONTEXT"]
     assert [n["text"] for n in notes] == ["Attendees: A, B, C"] * 2
-    systems = [p["system"] for p in admission.to_dict()["prompts"]]
+    systems = [p["system"] for p in admission_prompts(admission.to_dict())]
     assert len(systems) == 2 and all("Attendees: A, B, C" in x for x in systems)
 
 
@@ -311,7 +312,9 @@ def test_excluded_line_reaches_neither_summary_nor_tasks_and_undo_restores(tmp_p
     store, session, job = _seed(tmp_path, ops)
     admission = _admit(store, job, admission_id="removed")
     assert GONE not in json.dumps(_events(admission))
-    assert GONE not in "".join(p["user"] for p in admission.to_dict()["prompts"])
+    assert GONE not in "".join(
+        p["user"] for p in admission_prompts(admission.to_dict())
+    )
     owner = ExistingOwner(FakeCompletion())
     outcome = generate_summary_version(
         store, admission, owner=owner, select=True, pdf_adapter=fake_pdf
@@ -324,11 +327,12 @@ def test_excluded_line_reaches_neither_summary_nor_tasks_and_undo_restores(tmp_p
     for path in reports:  # every rendered report and the summary text
         assert GONE.encode() not in path.read_bytes(), path.name
     frozen = json.loads((version / "input.json").read_bytes())
-    assert GONE not in json.dumps(frozen["events"])  # the snapshot keeps the entry
+    # The snapshot keeps the entry; the frozen events drop it.
+    assert GONE not in json.dumps(admission_events(frozen))
     _journal(session, [*ops, undo("x1")])
     revision = store.load_document("synthetic").revision
     again = _admit(store, job, revision, "restored")
-    assert GONE in "".join(p["user"] for p in again.to_dict()["prompts"])
+    assert GONE in "".join(p["user"] for p in admission_prompts(again.to_dict()))
 
 
 def test_open_set_exclude_without_names_still_drops_the_line(tmp_path):

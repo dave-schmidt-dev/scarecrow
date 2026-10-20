@@ -18,6 +18,7 @@ from benchmarks._pipeline_qualification.echo import (
 )
 from benchmarks._pipeline_qualification.identity import score_identity
 from benchmarks._pipeline_qualification.manifest import SCHEMA_HASH, digest
+from tests.helpers import suite_test_files
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = runpy.run_path(str(ROOT / "tests/test_pipeline_qualification_metrics.py"))
@@ -402,14 +403,11 @@ def test_cli_harness_exits_separately_from_runtime_and_runner_registration(tmp_p
         SCHEMA_HASH
         == "62afa42c937398cfe97cfa929bbc7cc2c57819f5a5ba4d97ce2789c7b61bf85e"
     )
-    runner = (ROOT / "scripts/run_test_suite.sh").read_text()
-    files = runner.split("TEST_FILES=(\n", 1)[1].split("\n)", 1)[0].splitlines()
-    registrations = [line.strip() for line in files if line.strip()]
+    registrations = list(suite_test_files())
     assert len(registrations) == len(set(registrations))
     assert (
         registrations.count("tests/test_pipeline_qualification_identity_echo.py") == 1
     )
-    assert runner.count("  tests/test_pipeline_qualification_identity_echo.py\n") == 1
     for command, value, code in (
         ("identity", identity_spec(), 0),
         ("echo", echo_spec(), 0),

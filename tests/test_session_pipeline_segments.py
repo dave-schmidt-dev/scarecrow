@@ -250,7 +250,7 @@ def test_reprocess_model_override_multisegment_consistent_output_name(
 
     call_count = 0
 
-    def mock_generate(gguf, _sp, _uc, _ctx, *, llm=None):
+    def mock_generate(gguf, _sp, _uc, _ctx, **_kwargs):
         nonlocal call_count
         call_count += 1
         if call_count <= 2:

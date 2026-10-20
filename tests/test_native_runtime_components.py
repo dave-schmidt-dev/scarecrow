@@ -23,6 +23,7 @@ from scarecrow.components import (
 )
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.runtime_protocol import RuntimeErrorCode
+from tests.helpers import suite_test_files
 
 
 class Probe:
@@ -207,13 +208,7 @@ def test_manifest_delta_and_candidate_import():
 
     root = Path(__file__).resolve().parents[1]
     assert Path(components.__file__).resolve().is_relative_to(root)
-    manifest = (
-        (root / "scripts/run_test_suite.sh")
-        .read_text()
-        .split("TEST_FILES=(", 1)[1]
-        .split(")", 1)[0]
-        .split()
-    )
+    manifest = suite_test_files()
     assert manifest.count("tests/test_native_runtime_components.py") == 1
     assert manifest.count("tests/test_component_readiness.py") == 1
     assert len(manifest) == len(set(manifest))
