@@ -47,7 +47,11 @@ def test_stop_without_summary_lifecycle_and_pipeline(tmp_path) -> None:
 
     from unittest.mock import patch
 
-    with patch("scarecrow.pipeline.run_post_session_pipeline") as mock_pipeline:
+    # Patch the import site: ``native_pipeline`` binds the name at import time,
+    # so patching ``scarecrow.pipeline`` only works if this test imports it first.
+    with patch(
+        "scarecrow.legacy_summary.native_pipeline.run_post_session_pipeline"
+    ) as mock_pipeline:
         from scarecrow.pipeline import PostSessionResult
 
         def fake_post_pipeline(*args, progress_callback, skip_summary=False, **kwargs):
@@ -172,8 +176,12 @@ def test_word_count_and_session_metrics(tmp_path) -> None:
     owner._on_batch_transcript("one two three four", 2, include_ui=False, source="sys")
     assert owner.word_count == 6
 
-    runtime.emit_meter(0.5, 0.25, elapsed=3.0, word_count=owner.word_count)
-    meter_event = next(e for e in runtime_events if e.name is EventName.METER)
+    # Use the event this call published: the owner may emit its own meter
+    # events earlier, with an earlier word count.
+    meter_event = runtime.emit_meter(
+        0.5, 0.25, elapsed=3.0, word_count=owner.word_count
+    )
+    assert meter_event in runtime_events
     assert meter_event.payload["word_count"] == 6
 
     runtime.dispatch(command("stop", "stop-1"))

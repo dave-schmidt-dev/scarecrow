@@ -15,12 +15,17 @@ from tests._native_runtime_support import (
     _SYS_TEXT,
     _fake_stt,
 )
-from tests.helpers import _read_jsonl
+from tests.helpers import _read_jsonl, timeout_scale
 from tests.native_pipeline_harness import (
     inject_mic_burst,
     inject_sys_burst,
     native_pipeline,
 )
+
+# Stop legitimately spends >= 1 s joining the live-speaker worker (its embedder
+# child is still loading), so a 2 s bound is a load-dependent race on the test
+# host, not a property under test. The bound only has to be finite.
+_DEADLINE = 20.0 * timeout_scale()
 
 
 def _command(owner, name):
@@ -45,19 +50,19 @@ async def test_in_flight_sys_result_keeps_source_and_elapsed(tmp_path: Path) -> 
 
         def rpc(audio, **kwargs):
             entered.set()
-            assert release.wait(3)
+            assert release.wait(_DEADLINE)
             assert _fake_stt(audio, **kwargs)["text"] == _SYS_TEXT
             return {"text": "sys in-flight text"}
 
         with patch("scarecrow.transcriber.client.stt_pcm", side_effect=rpc):
             try:
                 assert owner._batch.submit("sys", drain.audio, 42, drain.span_map)
-                assert entered.wait(1)
+                assert entered.wait(_DEADLINE)
                 handle = owner._runtime.dispatch_operation(
-                    RuntimeCommand(CommandName.STOP), deadline=2
+                    RuntimeCommand(CommandName.STOP), deadline=_DEADLINE
                 )
                 release.set()
-                assert (await asyncio.to_thread(handle.wait, 2)).ok
+                assert (await asyncio.to_thread(handle.wait, _DEADLINE)).ok
             finally:
                 release.set()
         matching = [

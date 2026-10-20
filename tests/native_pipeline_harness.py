@@ -23,7 +23,7 @@ from scarecrow.audio_tap import MicTapHandle
 from scarecrow.capture_executor import HeadlessCaptureExecutor
 from scarecrow.config import Config
 from tests._native_runtime_support import _fake_stt
-from tests.helpers import _read_jsonl
+from tests.helpers import _read_jsonl, timeout_scale
 
 
 class SyntheticInputStream:
@@ -80,8 +80,13 @@ class SyntheticAPM:
         pass
 
 
-def _bounded_wait(predicate, description, timeout=2.0):
-    deadline = time.monotonic() + timeout
+def _bounded_wait(predicate, description, timeout=10.0):
+    """Poll ``predicate`` until true; the deadline scales with the test host.
+
+    The wait returns the moment the predicate holds, so a generous bound only
+    matters on a loaded host, where it stops a slow thread from failing a test.
+    """
+    deadline = time.monotonic() + timeout * timeout_scale()
     while not predicate():
         if time.monotonic() >= deadline:
             raise AssertionError(f"Timed out waiting for {description}")
