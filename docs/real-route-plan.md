@@ -103,6 +103,58 @@ capture.
 
 ### M1: Host routing spike (answers "does it work at all?")
 
+**Status (2026-10-19): the probe is built and its headless tests pass; the attended
+hardware run has not happened.** Run it once, with the owner present:
+
+```
+uv run python scripts/hw_app_routing_probe.py --i-understand
+```
+
+Run it from the repo root with Scarecrow not recording. The invoking terminal needs
+System Audio Recording permission, and the run is audible for about a minute (much of that
+is compiling two disposable tone apps). Optional: start a browser tab or a call playing
+audio first, so the receipt records which bundle IDs they report. `--player afplay`
+uses `afplay` on a generated WAV instead of the tone apps (a bare CLI, so it probably
+reports no bundle ID, itself a finding). The receipt lands in `.logs/real-route/` and
+the run ends with a PASS or FAIL line per exit criterion.
+
+How the probe maps to the spec below:
+
+- **Players:** two disposable background apps (`player` at 719 Hz, `other` at 1237 Hz)
+  with their own bundle IDs, built with `xcrun swiftc` in the scratch dir. The IDs are
+  not assumed: each is read back from `strict_process_observations` by the child's PID.
+  If a player reports no HAL bundle ID, the include/exclude steps are skipped and the
+  identity criterion fails.
+- **Grading is per tone band, not broadband RMS.** Other system audio would pollute RMS,
+  so each step checks the FFT amplitude at each player's frequency (present at least
+  0.015, absent at most 0.002, the same thresholds as the owner qualifier). RMS is still
+  recorded. Because both tones play at once, `include(other)` expects the other tone
+  present and the player tone absent, a stricter check than "noise floor".
+- **Per step:** set via `CATapRoutingBinding.verify_production` (the production
+  copy/set/readback path), then an independent read of `tdsc`; 3 s of tap audio;
+  settle time (first 0.1 s window after which every tone stays in its expected state);
+  mic callback gaps (over `max(0.1 s, 5 callback periods)`) and PortAudio status flags.
+  A 1 s stream-startup wait (recorded as `startup_mic`, not graded) and then a 3 s
+  baseline with no tone playing run first. `processes` must read back empty only in
+  All mode (what production checks); on include/exclude it is recorded as data.
+- **Also recorded:** every HAL process row (PID, bundle ID, output active) before
+  playback and during each step, dotted-prefix app/helper relations among them, the
+  `processRestoreEnabled` / mute readback, and SDK evidence (macOS and SDK versions,
+  `CATapDescription.h` hash and which properties it declares, pyobjc version, repo
+  commit).
+- **Safety:** refuses without `--i-understand`; refuses if a live recording exists or
+  liveness cannot be proven (`scripts/active_recordings.py` logic); the original tap
+  description is restored and the aggregate destroyed in a `finally` that also covers
+  Ctrl-C and SIGTERM; the scratch dir is removed on every exit path.
+- **Files:** `scripts/hw_app_routing_probe.py` (flow and CLI),
+  `scripts/app_routing_probe_host.py` (real CoreAudio, players, capture),
+  `scripts/app_routing_probe_eval.py` (tone analysis and criteria),
+  `tests/test_hw_app_routing_probe.py`.
+- **Exit status:** 0 all PASS, 1 a criterion failed, 2 refused (no `--i-understand`),
+  3 refused (recording live), 130 interrupted.
+
+Original spec:
+
 - **New file:** `scripts/hw_app_routing_probe.py`, an opt-in diagnostic in the style of
   `scripts/hw_mic_recovery_reliability.py`. It is not a gate.
 - **What it does:**

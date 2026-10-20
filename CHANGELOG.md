@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- `scripts/hw_app_routing_probe.py`, an opt-in Mac diagnostic for per-app system-audio filtering. It plays generated tones and checks that choosing Only or Except actually changes what the tap hears, that the setting reads back as written, and that the microphone stream does not drop out. It writes a receipt under `.logs/real-route/`, refuses to run while a recording is live, and cleans up after itself. It does not turn app filtering on.
 - The Mac app has a Recording menu with keyboard shortcuts: Start Recording (Command-R), Pause or Resume Recording (Shift-Command-P) and Stop and Process (Shift-Command-S). Items enable exactly when the capture screen's buttons do.
 - VoiceOver announces recording started, paused, resumed, stopped, processing finished and discarded, and each new recorder error.
 - VoiceOver reads each Capture meter's level as Silent, Normal, Loud, Clipping or Muted, using the same bands as the meter colors. Section titles in Settings, the review page and the Audio popover are headings. The Mic and System gain gauges widen in step with Extra Large text.

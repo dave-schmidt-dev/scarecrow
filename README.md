@@ -527,6 +527,8 @@ SystemAudioCapture composes ingestion, terminal and writer methods from dedicate
 
 Separately, opt-in hardware-touching diagnostics live under `scripts/repro_*.py` (e.g. `repro_portaudio_reinit_kills_streams.py`, `repro_25_raw_mic_dies_on_aec_tier2_reinit.py`) — human-run, never asserting/failing, and not part of the pytest gate.
 
+`scripts/hw_app_routing_probe.py` is the opt-in REAL-ROUTE M1 host spike (`docs/real-route-plan.md`). It answers one question: does setting `tdsc` with bundle IDs on a live, mic-clocked tap actually filter audio on this Mac? It is audible, opens the microphone and needs System Audio Recording permission for the invoking terminal, so it refuses without `--i-understand` and refuses while any recording is live (INV-9). Run it from the repo root with `uv run python scripts/hw_app_routing_probe.py --i-understand`. It creates its own aggregate, plays generated tones from disposable player apps, steps All / include(player) / include(other) / exclude(player) / restore-All, and writes a JSON receipt to `.logs/real-route/` with a PASS/FAIL line per exit criterion. Scratch audio is deleted on exit; nothing touches the recordings library or saved preferences. Unlike the `repro_*` scripts it grades itself. It does not open `ROUTING_HOST_GATE_OPEN`.
+
 ### Dependency bumps
 
 The live summary's grammar precheck reads private llama-cpp-python attributes, so a
