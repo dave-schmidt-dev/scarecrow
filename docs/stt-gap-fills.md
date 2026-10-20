@@ -24,7 +24,8 @@ native post-session worker (`capture_executor/postprocessing.py`), after the
 pipeline succeeds and before the publish step. By then the archive journal is
 drained and the recording folder has its final name. It never raises: any error
 is logged and the pipeline continues. Skip or discard requests stop it between
-daemon calls; the worker then applies that request instead of publishing.
+daemon calls. One requested (or escalated) during the gap fill is then applied
+instead of publishing; one already pending before it keeps its earlier handling.
 
 ## What is transcribed
 
