@@ -234,7 +234,13 @@ class _Run:
 
     def _transcribe_gap(self, audio_map, gap: dict, gaps_sha: str) -> dict:
         """Transcribe one eligible window into a row; failures stay in the row."""
-        pieces = _pcm_pieces(audio_map, gap)
+        try:
+            pieces = _pcm_pieces(audio_map, gap)
+        except Exception as exc:
+            # A short, missing or damaged WAV is this window's failure only;
+            # ``failed`` lets a later run retry it without a daemon call first.
+            log.warning("Gap fill audio unreadable: %s", type(exc).__name__)
+            return _row(gap, gaps_sha, store.FAILED, reason="audio_unreadable")
         total = sum(len(p) for p in pieces) / STT_RATE
         if not pieces:
             return _row(gap, gaps_sha, store.SKIPPED, reason="audio_unreadable")
@@ -323,13 +329,15 @@ class _Run:
                             f"({attempts} of {min(len(todo), self.max_intervals)})"
                         )
                     row = self._transcribe_gap(audio_map, gap, gaps_sha)
-            except (KeyError, TypeError, ValueError):
-                log.warning("Gap fill skipped a malformed window", exc_info=True)
+            except Exception as exc:
+                # Content-free: the class name, never the message.
+                log.warning("Gap fill window failed: %s", type(exc).__name__)
+                malformed = isinstance(exc, (KeyError, TypeError, ValueError))
                 row = _row(
                     {**gap, "ranges": [], "unlocated": []},
                     gaps_sha,
                     store.FAILED,
-                    reason="malformed",
+                    reason="malformed" if malformed else type(exc).__name__,
                     interval_id=key,
                 )
             rows[key] = row

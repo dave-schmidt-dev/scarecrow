@@ -385,3 +385,60 @@ async def test_unreadable_control_stops_the_job(recording):
     assert fake.calls == []
     (row,) = store.load_rows(recording)
     assert (row["status"], row["reason"]) == ("not_attempted", "cancelled")
+
+
+async def test_unreadable_audio_fails_only_its_window(recording):
+    from scarecrow.session.archive_spans import ArchiveSpanError
+    from scarecrow.turn_audio_map import TurnAudioMap
+
+    _add_cross_boundary_interval(recording)
+    real = TurnAudioMap.read_range
+
+    def read_range(self, item, **kwargs):
+        if item["audio_asset_id"] == "audio_sys" and item["start_frame"] > 0:
+            raise ArchiveSpanError("short audio read")
+        return real(self, item, **kwargs)
+
+    with patch.object(TurnAudioMap, "read_range", read_range):
+        outcome = run_gap_fill(recording, _Fake())
+    assert outcome.counts == {"failed": 1, "filled": 1}
+    cross = _rows(recording)[(1.5, "timeout_drops")]
+    assert (cross["status"], cross["reason"]) == ("failed", "audio_unreadable")
+    retry = _Fake()
+    assert run_gap_fill(recording, retry).counts == {"filled": 2}
+    assert len(retry.calls) == 1
+
+
+def _daemon_error(name):
+    from speech_stack import client
+
+    return getattr(client, name)("synthetic")
+
+
+@pytest.mark.parametrize(
+    ("error", "bucket"),
+    [
+        ("Busy", "busy_skips"),
+        ("DaemonUnavailable", "unavailable_drops"),
+        ("Timeout", "timeout_drops"),
+    ],
+)
+def test_production_transcriber_maps_each_loss_without_retry(error, bucket):
+    from scarecrow.gap_fill_job import daemon_transcriber
+
+    transcribe = daemon_transcriber()
+    audio = np.zeros(16000, np.float32)
+    with (
+        patch(
+            "scarecrow.transcriber.client.stt_pcm", side_effect=_daemon_error(error)
+        ) as stt,
+        pytest.raises(GapSttError) as raised,
+    ):
+        transcribe(audio, "sys", 3)
+    assert raised.value.bucket == bucket
+    assert stt.call_count == 1
+    with patch(
+        "scarecrow.transcriber.client.stt_pcm", return_value={"text": "back again"}
+    ) as stt:
+        assert transcribe(audio, "sys", 3) == "back again"
+    assert stt.call_count == 1
