@@ -134,8 +134,9 @@ extension ScarecrowLocalRecorderViewModel {
             // that already owns its one command slot; queued metadata stays
             // held by the lease and cannot turn this into an unbounded wait.
             await waitForInFlightAutomaticMetadataCommand()
-            guard connectionState == .connected,
-                  [.idle, .stopped, .discarded].contains(runtimeState) else {
+            // Readiness may have changed while the prompt was up (a routing edit, a legacy
+            // check), so the whole Start gate is re-read, not only connection and runtime.
+            guard startGateReason == nil else {
                 isStarting = false
                 finishStartLifecycleLease()
                 return

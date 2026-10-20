@@ -436,13 +436,13 @@ extension ScarecrowMacContentView {
     private var captureRingAction: ScarecrowMacCaptureRingAction? {
         ScarecrowMacCaptureRingAction.resolve(
             canPause: model.canPause, canResume: model.canResume, canStart: model.canStart,
-            isStartPending: model.isStarting, isPausePending: model.isPausing)
+            isPausePending: model.isPausing)
     }
 
     private func recordingControl(accessibilityIdentifier: String) -> some View {
         let action = captureRingAction
         let isEnabled = action != nil && !model.isStarting && !model.isPausing
-        let isIdleStart = action == .start
+        let isIdleStart = action == .start || (action == nil && model.isStarting)
         let isLive = model.canStop
         let isPausePending = model.isPausing
         let isStartPresentation = isIdleStart

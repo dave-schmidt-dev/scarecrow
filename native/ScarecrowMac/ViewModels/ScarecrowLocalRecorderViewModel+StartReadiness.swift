@@ -11,19 +11,19 @@ extension ScarecrowLocalRecorderViewModel {
     ///
     /// Nil while Start can run, while a Start is already under way (the ring and
     /// status capsule say Starting…), and while a recording or its processing owns
-    /// the screen. Denied microphone access is reported here but leaves Start
-    /// pressable: pressing it re-reads the permission, so a fix made in System
-    /// Settings is never locked out by a stale state.
+    /// the screen.
     public var startBlockedReason: ScarecrowStartBlockedReason? {
         guard !isStarting, !Self.activeRuntimeStates.contains(runtimeState) else { return nil }
-        if let reason = startGateReason { return reason }
-        if microphonePermissionState == .denied {
-            return .init("Microphone access is off.", remedy: .openMicrophoneSettings)
-        }
-        return nil
+        return startGateReason
     }
 
-    /// The conditions that disable Start, first match wins.
+    /// The conditions that disable Start, first match wins. `recorderAccess` checks the
+    /// same conditions in the same order, so the badge never reads READY while Start is off.
+    ///
+    /// Denied microphone access disables Start too: returning to Scarecrow re-reads the
+    /// permission (`refreshMicrophonePermission`), so a fix made in System Settings
+    /// re-enables it. Free error text does not disable Start on its own; every condition
+    /// that blocks recording is one of the cases below.
     var startGateReason: ScarecrowStartBlockedReason? {
         switch connectionState {
         case .connected: break
@@ -47,7 +47,22 @@ extension ScarecrowLocalRecorderViewModel {
                 && capabilities.contains("capture_snapshot")
             return .init(notice, remedy: canRefresh ? .refreshAudioState : nil)
         }
+        if isCaptureRoutingPending {
+            // Snapshots are read on request, never pushed, so a stale "pending" keeps Refresh.
+            return .init(Self.routingPendingNotice,
+                         remedy: capabilities.contains("capture_snapshot") ? .refreshAudioState : nil)
+        }
+        if microphonePermissionState == .denied {
+            return .init("Microphone access is off.", remedy: .openMicrophoneSettings)
+        }
         return nil
+    }
+
+    static let routingPendingNotice = "Updating app selection before recording…"
+
+    /// The recorder is still applying an Only or Except selection.
+    var isCaptureRoutingPending: Bool {
+        desiredRoutingMode != .all && captureSnapshot?.routing?.state == "pending"
     }
 
     /// The reason as the capture caption shows it: nil wherever another surface
@@ -66,14 +81,16 @@ extension ScarecrowLocalRecorderViewModel {
 
     /// The Capture header's readiness badge, derived here beside the Start gate.
     ///
-    /// It is a separate derivation from `canStart` and `startGateReason`, so the badge and Start
-    /// can differ; `ScarecrowCaptureReadinessCharacterizationTests` pins each such case.
-    /// Precedence, first match wins: connection state, then any error text, then runtime state,
-    /// then Start or the microphone prompt in flight, then the routing notice, then the routing mode.
+    /// It follows `startGateReason`: READY, MIC ONLY and CONNECTED appear only while Start can
+    /// run, and every gate condition has its own label. Error text shows here only while
+    /// something also blocks Start; otherwise it stays in its own capsule. Precedence, first match
+    /// wins: connection state, blocking error text, runtime state, Start or the microphone prompt
+    /// in flight, then the gate's own order, then the routing mode.
+    /// `ScarecrowCaptureReadinessCharacterizationTests` pins each case.
     public var recorderAccess: ScarecrowRecorderAccess {
         switch connectionState {
         case .connected:
-            if let error = errorMessage, !error.isEmpty {
+            if let error = errorMessage, !error.isEmpty, startGateReason != nil {
                 return .init("NEEDS ACTION", error, "exclamationmark.triangle")
             }
             switch runtimeState {
@@ -86,9 +103,19 @@ extension ScarecrowLocalRecorderViewModel {
             if isStarting || isRequestingMicrophonePermission {
                 return .init("PREPARING", status, "hourglass")
             }
+            if isCheckingLegacyRecording {
+                return .init("CHECKING", "Checking a recording before reprocessing…", "hourglass")
+            }
             if let notice = captureRoutingStartNotice {
                 return .init("CHECK AUDIO", notice, "slider.horizontal.3")
             }
+            if isCaptureRoutingPending {
+                return .init("CHECK AUDIO", Self.routingPendingNotice, "slider.horizontal.3")
+            }
+            if microphonePermissionState == .denied {
+                return .init("NEEDS ACTION", "Microphone access is off.", "mic.slash")
+            }
+            // A recorder without capture preferences can never report routing, so Start stays on.
             if !supportsCapturePreferences {
                 return .init("CONNECTED", "Capture readiness unverified", "link")
             }
@@ -98,8 +125,9 @@ extension ScarecrowLocalRecorderViewModel {
             if desiredRoutingMode == .include, selectedCaptureApps(mode: .include).isEmpty {
                 return .init("MIC ONLY", "System audio off: no apps selected", "mic")
             }
+            // An Only or Except filter the recorder has not confirmed: the microphone still records.
             if desiredRoutingMode != .all, captureSnapshot?.routing?.state != "active" {
-                return .init("CHECK AUDIO", captureRoutingScopeNotice ?? captureRoutingLabel, "slider.horizontal.3")
+                return .init("MIC ONLY", captureRoutingScopeNotice ?? captureRoutingLabel, "mic")
             }
             return .init("READY", status, "checkmark.circle")
         case .connecting, .restarting:

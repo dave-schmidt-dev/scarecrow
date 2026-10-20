@@ -59,13 +59,18 @@ final class ScarecrowVisibilityTests: XCTestCase {
         XCTAssertNil(model.startBlockedReason, "A live recording owns the screen; nothing is blocked")
     }
 
-    func testDeniedMicrophoneIsExplainedButLeavesStartPressable() {
+    func testDeniedMicrophoneDisablesStartUntilAccessIsBack() {
         let model = Self.model(permission: .denied)
         model.apply(connection: .connected)
         model.applyRuntimeState(.idle)
-        XCTAssertTrue(model.canStart, "Pressing Start re-reads a permission fixed in System Settings")
+        XCTAssertFalse(model.canStart, "Start would fail without the microphone")
         XCTAssertEqual(model.startBlockedReason?.remedy, .openMicrophoneSettings)
         XCTAssertEqual(model.startHint, "Select Open Microphone Settings, then press Start.")
+        model.start()
+        XCTAssertFalse(model.isStarting)
+        // Returning to Scarecrow re-reads the permission; granted access re-enables Start.
+        model.microphonePermissionState = .allowed
+        XCTAssertTrue(model.canStart)
     }
 
     func testPendingStartIsNotReportedAsBlocked() {
@@ -125,8 +130,9 @@ final class ScarecrowVisibilityTests: XCTestCase {
         XCTAssertNil(model.errorMessage)
 
         model.start()
-        try await waitUntil { !model.isRequestingMicrophonePermission }
-        XCTAssertTrue(model.showsMicrophoneDeniedNotice)
+        XCTAssertFalse(model.isStarting, "Denied access disables Start; the caption carries the fix")
+        XCTAssertFalse(model.showsMicrophoneDeniedNotice)
+        XCTAssertEqual(model.startCaptionReason?.remedy, .openMicrophoneSettings)
         let granted = FakeMicrophonePermission(granted: true)
         let regranted = ScarecrowLocalRecorderViewModel(bridge: VisibilityBridge(), microphonePermission: granted)
         regranted.showsMicrophoneDeniedNotice = true
@@ -160,8 +166,8 @@ final class ScarecrowVisibilityTests: XCTestCase {
         XCTAssertEqual(Ring.title(for: .start, isStartPending: false, isPausePending: false), "Start")
         XCTAssertEqual(Ring.title(for: .pause, isStartPending: false, isPausePending: true), "Pausing…")
         XCTAssertEqual(Ring.title(for: .resume, isStartPending: false, isPausePending: false), "Resume")
-        XCTAssertEqual(
-            Ring.resolve(canPause: false, canResume: false, canStart: false, isStartPending: true), .start)
+        XCTAssertNil(Ring.resolve(canPause: false, canResume: false, canStart: false))
+        XCTAssertEqual(Ring.title(for: nil, isStartPending: true, isPausePending: false), "Starting…")
     }
 
     // MARK: - Recorder failure copy
