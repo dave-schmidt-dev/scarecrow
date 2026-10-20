@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 
-/// Teardown for throwaway `UserDefaults` suites created by Mac unit tests.
+/// Teardown for throwaway `UserDefaults` suites created by native unit tests.
 ///
 /// `removePersistentDomain(forName:)` empties a suite but leaves its (empty)
 /// plist in `~/Library/Preferences`, so every run adds one file per suite.

@@ -20,6 +20,7 @@
 		C0000000000000000000000A /* Saved recording in Mac Tests Resources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000007; };
 		C0000000000000000000000C /* Saved recording contract in iOS Tests Sources */ = {isa = PBXBuildFile; fileRef = C0000000000000000000000B; };
 		C0000000000000000000000D /* Saved recording contract in Mac Tests Sources */ = {isa = PBXBuildFile; fileRef = C0000000000000000000000B; };
+		C0000000000000000000000E /* Test suite cleanup in Shared Tests Sources */ = {isa = PBXBuildFile; fileRef = C0000000000000000000000F; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -52,6 +53,7 @@
 		C00000000000000000000005 /* unified_review_decision.json */ = {isa = PBXFileReference; explicitFileType = text.json; path = ../tests/fixtures/unified_review_decision.json; sourceTree = SOURCE_ROOT; };
 		C00000000000000000000007 /* ios_mac_saved_recording.json */ = {isa = PBXFileReference; explicitFileType = text.json; path = ../tests/fixtures/ios_mac_saved_recording.json; sourceTree = SOURCE_ROOT; };
 		C0000000000000000000000B /* Saved recording contract tests */ = {isa = PBXFileReference; explicitFileType = sourcecode.swift; path = ScarecrowSharedTests/ScarecrowSavedRecordingContractTests.swift; sourceTree = SOURCE_ROOT; };
+		C0000000000000000000000F /* Test suite cleanup */ = {isa = PBXFileReference; explicitFileType = sourcecode.swift; path = ScarecrowMacTests/ScarecrowTestSuite.swift; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -81,7 +83,7 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
-		A00000000000000000000050 = {isa = PBXGroup; children = (A00000000000000000000020, A00000000000000000000021, A00000000000000000000022, A00000000000000000000027, A00000000000000000000023, A00000000000000000000028, B00000000000000000000009, B0000000000000000000000B, A00000000000000000000051,); sourceTree = "<group>"; };
+		A00000000000000000000050 = {isa = PBXGroup; children = (A00000000000000000000020, A00000000000000000000021, A00000000000000000000022, A00000000000000000000027, A00000000000000000000023, A00000000000000000000028, B00000000000000000000009, B0000000000000000000000B, C0000000000000000000000F, A00000000000000000000051,); sourceTree = "<group>"; };
 		A00000000000000000000051 /* Products */ = {isa = PBXGroup; children = (A00000000000000000000010, A00000000000000000000011, A00000000000000000000012, A00000000000000000000013, A00000000000000000000014, A00000000000000000000015, B00000000000000000000006, B00000000000000000000007,); name = Products; sourceTree = "<group>"; };
 /* End PBXGroup section */
 
@@ -119,7 +121,7 @@
 		A00000000000000000000070 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000071 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000072 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-		A00000000000000000000073 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000073 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (C0000000000000000000000E,); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000078 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (C0000000000000000000000C,); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000079 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (C0000000000000000000000D,); runOnlyForDeploymentPostprocessing = 0; };
 		B0000000000000000000000E = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };

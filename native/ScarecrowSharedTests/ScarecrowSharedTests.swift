@@ -505,7 +505,7 @@ final class ScarecrowSharedTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suiteName)!
         let pairID = "pair-contact-test"
         let timestamp = Date(timeIntervalSince1970: 1_753_800_000)
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suiteName) }
 
         XCTAssertNil(ScarecrowNearbyContactStore.lastSeen(pairID: pairID, defaults: defaults))
         ScarecrowNearbyContactStore.markSeen(pairID: pairID, at: timestamp, defaults: defaults)
