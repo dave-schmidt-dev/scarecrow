@@ -93,6 +93,20 @@ final class ScarecrowMeterAndHeaderAccessibilityTests: XCTestCase {
         }
     }
 
+    /// The widened gauges must not push Start or a meter out of a narrow window.
+    func testExtraLargeGaugesKeepRingAndMetersInsideANarrowHost() async throws {
+        AX.enable(for: self)
+        let mounted = try mount(.capture, textSize: .extraLarge, width: 760, summaryCollapsed: true)
+        await AX.drain(mounted.host)
+        for identifier in ["scarecrow.captureRing", "meter-mic-level", "meter-system-level"] {
+            let found = await AX.element(identifier, in: mounted.host)
+            let element = try XCTUnwrap(found, "\(identifier) must render")
+            let rect = try XCTUnwrap(AX.frame(of: element, in: mounted.host))
+            XCTAssertTrue(mounted.host.bounds.insetBy(dx: -0.5, dy: -0.5).contains(rect),
+                          "\(identifier) \(rect) leaves \(mounted.host.bounds)")
+        }
+    }
+
     func testSettingsSectionTitlesAreHeadings() async throws {
         AX.enable(for: self)
         let mounted = try mount(.settings, textSize: .defaultChoice, width: 1280)
@@ -120,10 +134,11 @@ final class ScarecrowMeterAndHeaderAccessibilityTests: XCTestCase {
     }
 
     private func mount(_ destination: ScarecrowDesign.Destination, textSize: ScarecrowMacTextSize,
-                       width: CGFloat) throws -> Mounted {
+                       width: CGFloat, summaryCollapsed: Bool = false) throws -> Mounted {
         let suite = "ScarecrowMeterHeader.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.set(textSize.rawValue, forKey: ScarecrowMacTextSize.userDefaultsKey)
+        defaults.set(summaryCollapsed, forKey: "ScarecrowMacLiveSummaryCollapsed")
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(suite, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
