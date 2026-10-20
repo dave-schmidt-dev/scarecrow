@@ -370,11 +370,12 @@ class SystemAudioCapture(
     def bind_source_clock(self, context, registry=None):
         """Bind owner-held raw archive identity before admitting PCM."""
         from scarecrow.source_clock_feed import PassiveSourceClock
+        from scarecrow.source_clock_stamp import SYS_STAMP_METHOD
 
         if self._recording:
             raise RuntimeError("cannot rebind an active source clock")
         self._clock_context = context
-        self._clock = PassiveSourceClock(context)
+        self._clock = PassiveSourceClock(context, stamp_method=SYS_STAMP_METHOD)
         self._archive_registry = registry
 
     @property

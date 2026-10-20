@@ -89,6 +89,13 @@ epochs, cleaned AEC and text edits without word alignment remain unavailable;
 splits require exact retained word boundaries. Backend qualification remains
 authoritative even when native prechecks pass.
 
+Mixed library playback is no longer deferred outright: it is offered only when
+`mixed_alignment.json` qualifies one Mic and one System asset on the shared host
+clock (one segment each, no gap, Mic and System within 20 ms of each other; see the README
+Recordings section). Every other recording, including all recorded before
+host-clock stamping, says why Mixed is unavailable. Mixed subtitles remain
+unavailable as above, and live-device timing accuracy awaits owner qualification.
+
 Reconciliation refuses legacy unbound diarization sidecars, missing/failed/pending
 journals, foreign or changed source/input/context, unresolved identities and
 unproved cluster membership. Generated PCM/fake inference qualifies the mechanism,

@@ -227,8 +227,38 @@ def coalesce_unknown_envelopes(
     return tuple(merged)
 
 
+def withhold_cross_epoch_authority(
+    envelopes: tuple[ClockEnvelope, ...],
+) -> tuple[ClockEnvelope, ...]:
+    """Demote ``available`` spans to ``partial`` when a map spans clock epochs.
+
+    ``FrozenSpanMap`` grants verified offset authority within one context only.
+    A buffer that crosses a routing epoch keeps every position and bound, but
+    loses the cross-epoch ``available`` claim instead of failing the map.
+    """
+    if not envelopes or not any(env.availability == "available" for env in envelopes):
+        return envelopes
+    first = envelopes[0].context
+    if all(env.context is first or env.context == first for env in envelopes):
+        return envelopes
+    return tuple(
+        replace(
+            env,
+            availability="partial",
+            unknown_reason="span map crosses a clock epoch",
+        )
+        if env.availability == "available"
+        else env
+        for env in envelopes
+    )
+
+
 def normalize_legacy(envelopes: tuple[ClockEnvelope, ...]) -> tuple[ClockEnvelope, ...]:
-    """Bind unknown PCM to a supplied batch identity while keeping positions null."""
+    """Bind unknown PCM to a supplied batch identity while keeping positions null.
+
+    Cross-epoch ``available`` claims are withheld (see
+    ``withhold_cross_epoch_authority``) so every buffered map stays valid.
+    """
     known_context = next(
         (e.context for e in envelopes if e.evidence_kind != "legacy_unknown"), None
     )
@@ -239,7 +269,7 @@ def normalize_legacy(envelopes: tuple[ClockEnvelope, ...]) -> tuple[ClockEnvelop
             else e
             for e in envelopes
         )
-    return coalesce_unknown_envelopes(envelopes)
+    return withhold_cross_epoch_authority(coalesce_unknown_envelopes(envelopes))
 
 
 def source_drain(

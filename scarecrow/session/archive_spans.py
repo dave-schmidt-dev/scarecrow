@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import re
 from pathlib import Path
 
@@ -246,6 +247,7 @@ class ArchiveRegistry:
         self._retryable_preopen = set()
         self._failed_context_assets = set()
         self._terminal_assets = set()
+        self._alignment = {}
 
     def _publish(self):
         atomic_json(
@@ -401,7 +403,9 @@ class ArchiveRegistry:
         with self.session._mutation_lock:
             return context.audio_asset_id in self._failed_context_assets
 
-    def terminal(self, context, frames, complete):
+    def terminal(self, context, frames, complete, *, alignment=None):
+        """Publish an asset's terminal state; a complete one also records its
+        host-clock ``alignment`` (``ArchiveAlignment``) in the sidecar."""
         with self.session._mutation_lock:
             integer(frames, "written_frames")
             asset = self.assets[context.audio_asset_id]
@@ -425,3 +429,42 @@ class ArchiveRegistry:
                     unknown_reason="registry commit failed",
                 )
                 raise
+            if complete and alignment is not None:
+                self._publish_alignment(asset, alignment)
+            self._publish_mixed()
+
+    def _publish_mixed(self):
+        """Best effort: rederive the Mixed playback verdict from every asset
+        finished so far; a failed write removes any earlier verdict."""
+        from .mixed_alignment import publish_mixed_alignment
+
+        try:
+            publish_mixed_alignment(
+                self.session.session_dir,
+                self.recording_id,
+                list(self.assets.values()),
+                self._alignment,
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Mixed alignment verdict not written", exc_info=True
+            )
+
+    def _publish_alignment(self, asset, alignment):
+        """Best effort: a failed sidecar leaves this asset unaligned, never
+        the registry or audio unavailable."""
+        from .archive_alignment import publish_archive_alignment
+
+        stem = asset["audio_asset_id"]
+        try:
+            self._alignment[stem] = alignment.snapshot(asset)
+            publish_archive_alignment(
+                self.session.session_dir,
+                self.recording_id,
+                self._alignment.values(),
+            )
+        except Exception:
+            self._alignment.pop(stem, None)
+            logging.getLogger(__name__).warning(
+                "Archive alignment sidecar not written for %s", stem, exc_info=True
+            )

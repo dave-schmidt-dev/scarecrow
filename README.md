@@ -836,7 +836,10 @@ actual writer-acknowledged archived frames in their recorded rate/layout and
 clock context, never elapsed-time estimates or cleaned-AEC coordinates. Policy
 changes start a fresh context in the same system asset without sys-only segment
 rotation. A partial archive acknowledgement may retain usable frame positions
-without wall time; missing positions remain unknown. Stale contexts, write/close
+without wall time; missing positions remain unknown. Newer recordings stamp each
+raw mic and system callback on the shared `time.monotonic_ns()` clock and record
+each completed asset's frame-to-host-time anchors in `archive_alignment.json`
+(see `docs/turn-audio-map.md`, Host-clock alignment). Stale contexts, write/close
 failures and incomplete assets remain unavailable; placeholders do not invent
 usable audio. B must resolve the registry and exact source map before extraction;
 legacy assets without producer metadata remain unknown. Conversion cannot turn
@@ -1375,8 +1378,18 @@ Recordings supports title/corrected-transcript search, lifecycle filters, a coun
 matching the query, retained selection and reading position, and Transcript/Summary
 detail. Playback and Share Audio consume every ordered segment of the selected
 Mic or System channel. Seeking uses measured audio durations; unknown duration
-or unavailable inventory does not invent a global clock or mixed channel.
-Active, incomplete, processing and recovery rows remain guarded.
+or unavailable inventory does not invent a global clock. A recording with both
+sources also shows Mixed: one Mic file and one System file on one timeline with
+the same scrubber, the later source shifted by the offset in
+`mixed_alignment.json` (schema `scarecrow.mixed_alignment.v1`,
+`scarecrow/session/mixed_alignment.py`). That verdict is derived from
+`archive_alignment.json` each time an asset finishes and is qualified only for
+exactly one complete Mic and one System asset that stay within 20 ms of each
+other on the host clock throughout, with no segment rotation and no single jump
+over 100 ms (a pause, dropped write or lost system audio). The app also refuses a verdict whose files changed.
+Otherwise Mixed is disabled and its tooltip says why; recordings made before the
+verdict existed stay unavailable. Active, incomplete, processing and recovery rows
+remain guarded.
 
 #### Effective snapshot, edits and receipts
 

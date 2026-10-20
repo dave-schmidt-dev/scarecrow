@@ -6,6 +6,7 @@ import threading
 from collections import deque
 from dataclasses import dataclass, replace
 
+from scarecrow.source_clock_stamp import ArchiveAlignment, HostClockChain
 from scarecrow.source_sample_clock import (
     ArchiveReservation,
     ArchiveWriteAck,
@@ -13,7 +14,11 @@ from scarecrow.source_sample_clock import (
     ClockContext,
     SourceClockLedger,
 )
-from scarecrow.source_span_buffer import FrozenSpanMap, SourceSpan
+from scarecrow.source_span_buffer import (
+    FrozenSpanMap,
+    SourceSpan,
+    withhold_cross_epoch_authority,
+)
 
 PROVISIONAL = "archive_reservation"
 
@@ -29,10 +34,37 @@ class WriteTicket:
 
 
 class PassiveSourceClock:
-    """One resource epoch; queued writes cannot acknowledge another clock."""
+    """One resource epoch; queued writes cannot acknowledge another clock.
 
-    def __init__(self, context: ClockContext):
+    With a ``stamp_method`` (see ``scarecrow.source_clock_stamp``) each
+    prepared callback carries chained host-clock bounds from the stamp its
+    caller observed, so writer acknowledgements become ``available``, and
+    ``alignment`` collects the asset's archive-frame anchors. Without one the
+    clock behaves exactly as before: no bounds, acknowledgements ``partial``.
+    """
+
+    def __init__(
+        self,
+        context: ClockContext,
+        *,
+        stamp_method: str | None = None,
+        alignment: ArchiveAlignment | None = None,
+    ):
         self._ledger = SourceClockLedger(context)
+        self.stamp_method = stamp_method
+        self._chain = None
+        if stamp_method is not None:
+            self._chain = HostClockChain(context.sample_rate)
+            if alignment is None:
+                alignment = ArchiveAlignment(stamp_method, context.sample_rate)
+            elif (alignment.method, alignment.sample_rate) != (
+                stamp_method,
+                context.sample_rate,
+            ):
+                raise ValueError("alignment method/rate mismatch")
+        elif alignment is not None:
+            raise ValueError("alignment requires a stamp method")
+        self.alignment = alignment
         self._lock = threading.Lock()
         self._seq = self._next_start = 0
         self._discontinuity = self._write_gap = False
@@ -40,6 +72,12 @@ class PassiveSourceClock:
         self._tickets = {}
         self._final = {}
         self._latest_ack = None
+
+    def successor(self, context: ClockContext) -> PassiveSourceClock:
+        """A new epoch clock for the same asset, keeping its stamp alignment."""
+        return PassiveSourceClock(
+            context, stamp_method=self.stamp_method, alignment=self.alignment
+        )
 
     @property
     def ledger(self):
@@ -52,13 +90,28 @@ class PassiveSourceClock:
         with self._lock:
             return self._latest_ack
 
-    def prepare(self, frames, *, audible):
-        """Reserve before queue handoff; no file or hardware calls occur here."""
+    def prepare(self, frames, *, audible, observed_end_ns=None):
+        """Reserve before queue handoff; no file or hardware calls occur here.
+
+        ``observed_end_ns`` is the caller's ``time.monotonic_ns()`` receipt
+        stamp for this callback; it is used only with a stamp method.
+        """
         if frames < 1:
             raise ValueError("invalid frames")
         with self._lock:
             self._seq += 1
-            extent = CallbackExtent(self._ledger.context, f"cb-{self._seq}", frames)
+            bounds = (
+                self._chain.stamp(frames, observed_end_ns)
+                if self._chain is not None
+                else None
+            )
+            extent = CallbackExtent(
+                self._ledger.context,
+                f"cb-{self._seq}",
+                frames,
+                monotonic_start_ns=bounds[0] if bounds else None,
+                monotonic_end_ns=bounds[1] if bounds else None,
+            )
             env = self._ledger.receive(extent)
             start = self._next_start
             self._next_start += frames
@@ -73,8 +126,12 @@ class PassiveSourceClock:
             span = None
             if audible:
                 if self._discontinuity:
+                    # Time ran on through the gap: no bounds, so neighbours
+                    # in a span map never show an implicit time gap.
                     env = replace(
                         env,
+                        monotonic_start_ns=None,
+                        monotonic_end_ns=None,
                         unknown_reason="archive gap precedes this chunk",
                         evidence_kind="archive_discontinuity",
                     )
@@ -132,6 +189,8 @@ class PassiveSourceClock:
                 )
             )
             self._latest_ack = final if self._ledger.minted(final) else None
+            if self.alignment is not None:
+                self.alignment.observe(final, self._chain.max_residual_ns)
             if final.archive_sample_start is None:
                 self._write_gap = True
             elif ticket.audible and self._write_gap:
@@ -139,6 +198,8 @@ class PassiveSourceClock:
                 final = replace(
                     final,
                     archive_sample_start=None,
+                    monotonic_start_ns=None,
+                    monotonic_end_ns=None,
                     availability="unavailable",
                     unknown_reason="archive gap precedes this chunk",
                     evidence_kind="archive_discontinuity",
@@ -182,4 +243,5 @@ class PassiveSourceClock:
                         )
                     )
                 spans.append(env)
-        return replace(drain, span_map=FrozenSpanMap(tuple(spans)))
+        spans = withhold_cross_epoch_authority(tuple(spans))
+        return replace(drain, span_map=FrozenSpanMap(spans))

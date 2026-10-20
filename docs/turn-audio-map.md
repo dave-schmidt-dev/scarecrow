@@ -84,15 +84,57 @@ gaps:                [{source, bucket, start_s, duration_s, bounds, located,
    buffer carries no span map, and its alignment to the raw mic file is
    unproven, so the map does not guess one. Mic turns are located when AEC is
    not in the path (raw-only capture). System-audio turns are located.
-2. Production acknowledgements carry no native monotonic bounds, so located
-   spans are `partial` availability in the registry sense. The map still
-   places their frames; the stricter post-stop reconciliation gate
-   (`qualified_archive_turns`, requires `available`) is unchanged.
+2. Recordings made before host-clock stamping carry no monotonic bounds, so
+   their located spans are `partial` availability in the registry sense; the
+   map still places their frames. Newer recordings stamp every raw callback
+   (see "Host-clock alignment" below), so their writer acknowledgements are
+   `available` and can pass the stricter post-stop reconciliation gate
+   (`qualified_archive_turns`). Exceptions stay `partial`: a callback that
+   re-anchors the clock, and any span map that crosses a routing clock epoch
+   (offset authority is single-epoch). An audible chunk after a gap (pause,
+   dropped or failed write) keeps no bounds, as it keeps no archive position.
 3. Frames the writer had not acknowledged when a turn was drained appear as
    `unlocated` (`evidence_kind: archive_reservation`), making a turn
    `partial` rather than `exact`.
 4. A dropped interval's frames can already be absent from the file
    (`archive_write_gap`) in which case there is nothing to cut.
+
+## Host-clock alignment
+
+`archive_alignment.json` (schema `scarecrow.archive_alignment.v1`, written
+atomically when each raw asset completes, `scarecrow/session/archive_alignment.py`)
+places every completed mic and system asset on one host clock,
+`time.monotonic_ns()`, so the two files of a recording can be lined up. Per
+asset it holds the first frame's `monotonic_start_ns`, a short list of
+`[archive_frame, monotonic_ns]` anchors (a new one only where frames and time
+stop running together: a dropped or failed write, a source pause or loss, a
+clock re-anchor), `mapped_end_frame`, and how the time was taken:
+
+| `method` | Source | Stamp |
+| --- | --- | --- |
+| `callback_entry_minus_duration` | mic | `monotonic_ns` at PortAudio callback entry, minus frames / rate |
+| `python_receipt_minus_duration` | system | `monotonic_ns` where the aggregate callback hands frames to Python (inside that callback), minus frames / rate |
+
+PortAudio's `inputBufferAdcTime` is not used: its mapping to
+`time.monotonic_ns()` is unproven on this host. Stamps are chained on the
+sample clock and re-anchored only when, over about one second, the earliest
+stamp disagrees by more than `reanchor_tolerance_ns` (10 ms), or at once when
+a stamp is over 100 ms late (frames missing at the source).
+`max_residual_ns` records the largest stamp-to-chain disagreement seen outside
+those source gaps, the measured jitter bound (it includes drift up to the
+tolerance). A stall over 100 ms that loses no frames re-anchors late; up to
+about one second of audio can then be off by the stall until the window
+corrects it. `frame_to_monotonic_ns(entry, frame)` maps a frame.
+
+The library's Mixed playback reads `mixed_alignment.json`, a verdict rederived
+from this file each time an asset finishes (`scarecrow/session/mixed_alignment.py`):
+one constant Mic/System offset, qualified only for one unsegmented asset per
+source, no anchor jump over 100 ms, and Mic and System within 20 ms of each
+other at every anchor (both may drift from the host clock together).
+
+A recording without the file (all older ones) reads exactly as before; a
+malformed or mismatched file is refused (`ArchiveSpanError`), never guessed
+around. Live-device accuracy is not yet qualified on hardware.
 
 ## Roster replay gate
 

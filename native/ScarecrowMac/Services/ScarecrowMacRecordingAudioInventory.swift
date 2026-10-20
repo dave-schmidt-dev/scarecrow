@@ -52,12 +52,15 @@ public struct ScarecrowRecordingAudioChannel: Equatable, Sendable {
     }
 }
 
-/// Inventory has no mixed channel until an aligned mix is separately qualified.
+/// Verified per-source channels; Mixed is offered separately, only for a qualified Mic/System pair.
 public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
     public let channels: [ScarecrowRecordingAudioChannel]
     public let unavailableReason: String?
-    public init(channels: [ScarecrowRecordingAudioChannel] = [], unavailableReason: String? = nil) {
-        self.channels = channels; self.unavailableReason = unavailableReason
+    /// Nil unless the recording has both a Mic and a System channel.
+    public let mixed: ScarecrowRecordingMixedAvailability?
+    public init(channels: [ScarecrowRecordingAudioChannel] = [], unavailableReason: String? = nil,
+                mixed: ScarecrowRecordingMixedAvailability? = nil) {
+        self.channels = channels; self.unavailableReason = unavailableReason; self.mixed = mixed
     }
     static func regular(_ url: URL) -> Bool {
         guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
@@ -70,7 +73,8 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
             && url.standardizedFileURL.path == url.resolvingSymlinksInPath().standardizedFileURL.path
     }
     public static func scan(session: URL, libraryRoot: URL,
-                            durationReader: @Sendable (URL) -> Double? = audioDuration) -> Self {
+                            durationReader: @Sendable (URL) -> Double? = audioDuration,
+                            frameReader: ScarecrowRecordingMixedAlignment.FrameReader = ScarecrowRecordingMixedAlignment.audioFrames) -> Self {
         let root = libraryRoot.standardizedFileURL; let session = session.standardizedFileURL
         guard directory(root), directory(session), session.deletingLastPathComponent() == root else {
             return .init(unavailableReason: "Audio is outside this library.")
@@ -113,7 +117,10 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
             }
             channels.append(.init(name: channel, segments: keys.map { segment(buckets[$0]![0], number: $0, durationReader: durationReader) }))
         }
-        return .init(channels: channels, unavailableReason: channels.isEmpty ? "No verified playable audio." : nil)
+        let mixed = ScarecrowRecordingMixedAlignment.availability(
+            session: session, mic: channels.first { $0.name == "mic" }, system: channels.first { $0.name == "sys" },
+            frameReader: frameReader)
+        return .init(channels: channels, unavailableReason: channels.isEmpty ? "No verified playable audio." : nil, mixed: mixed)
     }
     private static func segment(_ url: URL, number: Int, durationReader: (URL) -> Double?) -> ScarecrowRecordingAudioSegment {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
@@ -125,7 +132,7 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
         guard let file = try? AVAudioFile(forReading: url), file.processingFormat.sampleRate > 0 else { return nil }
         return Double(file.length) / file.processingFormat.sampleRate
     }
-    private static func json(_ url: URL, limit: Int = 4 * 1024 * 1024) -> [String: Any]? {
+    static func json(_ url: URL, limit: Int = 4 * 1024 * 1024) -> [String: Any]? {
         guard regular(url), let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= limit,
               let data = try? Data(contentsOf: url), data.count <= limit else { return nil }
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
