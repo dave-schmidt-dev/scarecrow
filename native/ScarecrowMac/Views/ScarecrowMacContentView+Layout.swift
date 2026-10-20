@@ -7,23 +7,10 @@ import SwiftUI
 import ScarecrowShared
 
 extension ScarecrowMacContentView {
-    var captureAccess: (label: String, detail: String, symbolName: String) {
-        guard model.connectionState == .connected else {
-            return ("UNAVAILABLE", "Recorder runtime becomes available when the local recorder connects.", "bolt.slash")
-        }
-        switch model.runtimeState {
-        case .recording:
-            return ("ACTIVE", "Recorder runtime is capturing audio.", "waveform.circle.fill")
-        case .paused:
-            return ("PAUSED", "Recorder runtime is paused.", "pause.circle")
-        case .processing:
-            return ("PROCESSING", "Recorder runtime is finishing the current recording.", "arrow.triangle.2.circlepath")
-        case .error:
-            return ("NEEDS ACTION", model.errorMessage ?? "Recorder runtime needs attention.", "exclamationmark.triangle")
-        case .idle, .stopped, .discarded:
-            return ("READY", "Recorder runtime is ready to start.", "checkmark.circle")
-        }
-    }
+    /// The Settings Access card's recorder row. It is the Capture header's badge, not a second
+    /// derivation: `recorderAccess` follows the Start gate, so this row can never read READY
+    /// (or MIC ONLY or CONNECTED) while Start is off.
+    var captureAccess: ScarecrowRecorderAccess { recorderAccess }
 
     func openSystemSettings() {
         ScarecrowMacSystemSettings.openSettingsApp()

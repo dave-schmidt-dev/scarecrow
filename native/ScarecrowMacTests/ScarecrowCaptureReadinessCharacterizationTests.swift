@@ -239,7 +239,16 @@ final class ScarecrowCaptureReadinessCharacterizationTests: XCTestCase {
         model.status = Self.status
         model.captureSnapshot = try Self.snapshot(mode: "all")
         try setup(model)
-        let access = try root(model).recorderAccess
+        let view = try root(model)
+        let access = view.recorderAccess
+        // The Settings Access card must show the Capture badge verbatim, and never a
+        // start-ready label while Start is off.
+        XCTAssertEqual(view.captureAccess, access, "Settings card, row '\(name)'", file: file, line: line)
+        if !model.canStart {
+            XCTAssertFalse(["READY", "MIC ONLY", "CONNECTED"].contains(view.captureAccess.label),
+                           "Settings card reads \(view.captureAccess.label) while Start is off, row '\(name)'",
+                           file: file, line: line)
+        }
         let actual = Outcome(
             canStart: model.canStart, gate: Self.describe(model.startGateReason),
             blocked: Self.describe(model.startBlockedReason), caption: Self.describe(model.startCaptionReason),
