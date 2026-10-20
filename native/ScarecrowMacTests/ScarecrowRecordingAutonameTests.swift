@@ -17,6 +17,7 @@ private final class TitleBridge: ScarecrowBridgeServing {
     var hold = false
     var release = false
     var staleProjection = false
+    var failStart = false
     var beforeFinalSnapshot: (() -> Void)?
     private var snapshots = 0
     private var intent = ""
@@ -56,13 +57,17 @@ private final class TitleBridge: ScarecrowBridgeServing {
             value = status("admitted")
         case "archive_job_start", "archive_job_status":
             if name == "archive_job_start" { starts += 1 }
+            if failStart {
+                return .init(requestID: requestID, command: name, ok: false, state: "stopped",
+                             errorCode: "archive_model_load_failed", error: "The local model could not load.")
+            }
             if hold && !release { value = status("running") }
             else {
                 let directory = root.appendingPathComponent(address + "/archive_jobs/" + intent)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 let result: [String: Any] = ["intent_digest": String(repeating: "b", count: 64), "kind": "title", "source_revision": 0,
                     "source_digest": source, "projection_digest": String(repeating: "a", count: 64),
-                    "title": ["schema_version": 1, "title": "Local Project Planning", "date": date, "display_title": "Local Project Planning · " + date]]
+                    "title": ["schema_version": 1, "title": "Local Project Planning", "date": date, "display_title": date + " Local Project Planning"]]
                 try JSONSerialization.data(withJSONObject: result).write(to: directory.appendingPathComponent("result.json"))
                 value = status("completed"); value["result_path"] = directory.appendingPathComponent("result.json").path
             }
@@ -128,7 +133,7 @@ final class ScarecrowRecordingAutonameTests: XCTestCase {
         library.automaticTitle(afterCompletion: address, bridge: bridge, preferences: prefs); try await wait(library)
         let undo = try XCTUnwrap(library.automaticTitleUndo)
         let store = ScarecrowMacRecordingMetadataStore(recordingsDirectory: root)
-        XCTAssertEqual(try store.load()[address]?.displayTitle, "Local Project Planning · 2026-10-15")
+        XCTAssertEqual(try store.load()[address]?.displayTitle, "2026-10-15 Local Project Planning")
         XCTAssertEqual(try store.load()[address]?.titleReceipt?.intentID, undo.receipt.intentID)
         library.automaticTitle(afterCompletion: address, bridge: bridge, preferences: prefs); try await wait(library)
         XCTAssertEqual(bridge.starts, 1)
@@ -152,6 +157,29 @@ final class ScarecrowRecordingAutonameTests: XCTestCase {
             XCTAssertEqual(try store.load()[address]?.details, manual ? "Owner details" : nil)
         }
     }
+    func testModelFailureKeepsDefaultNameWithoutBannerOrWrites() async throws {
+        let (root, defaults, library, bridge) = try fixture(); bridge.failStart = true
+        library.automaticTitle(afterCompletion: address, bridge: bridge, preferences: .init(defaults: defaults))
+        try await wait(library)
+        XCTAssertEqual(bridge.starts, 1)
+        XCTAssertNil(library.automaticTitleStatus, "A model failure must not leave a visible banner")
+        XCTAssertNil(library.automaticTitleUndo); XCTAssertNil(library.errorMessage)
+        XCTAssertTrue(bridge.requests.contains("archive_job_cancel"))
+        XCTAssertTrue(try ScarecrowMacRecordingMetadataStore(recordingsDirectory: root).load().isEmpty)
+    }
+    func testOwnerRenameAfterGeneratedTitleWinsAndSecondRunIsNoOp() async throws {
+        let (root, defaults, library, bridge) = try fixture()
+        let prefs = ScarecrowRecordingDefaults(defaults: defaults)
+        library.automaticTitle(afterCompletion: address, bridge: bridge, preferences: prefs); try await wait(library)
+        let store = ScarecrowMacRecordingMetadataStore(recordingsDirectory: root)
+        XCTAssertEqual(try store.load()[address]?.titleOrigin, "generated")
+        let saved = await library.saveMetadata(sessionID: address, displayTitle: "Owner typed name", details: nil)
+        XCTAssertTrue(saved)
+        library.automaticTitle(afterCompletion: address, bridge: bridge, preferences: prefs); try await wait(library)
+        XCTAssertEqual(bridge.starts, 1)
+        XCTAssertEqual(try store.load()[address]?.displayTitle, "Owner typed name")
+        XCTAssertEqual(try store.load()[address]?.titleOrigin, "manual")
+    }
     func testCancellationKeepsOwnerMetadataAndCancelsExistingIntent() async throws {
         let (root, defaults, library, bridge) = try fixture(); bridge.hold = true
         library.automaticTitle(afterCompletion: address, bridge: bridge, preferences: .init(defaults: defaults))
@@ -171,7 +199,7 @@ final class ScarecrowRecordingAutonameTests: XCTestCase {
         library.reconfigure(recordingsDirectory: other)
         await library.undoAutomaticTitle(undo)
         XCTAssertEqual(try ScarecrowMacRecordingMetadataStore(recordingsDirectory: other).load()[address]?.displayTitle,
-                       "Local Project Planning · 2026-10-15")
+                       "2026-10-15 Local Project Planning")
         XCTAssertNotNil(library.errorMessage)
     }
     func testCancellationWhileGeneratedWriterWaitsForLockCannotPublish() async throws {

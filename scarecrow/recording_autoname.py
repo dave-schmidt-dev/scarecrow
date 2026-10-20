@@ -53,5 +53,5 @@ def title_result(raw, template):
         "schema_version": 1,
         "title": title,
         "date": template["date"],
-        "display_title": title + " · " + template["date"],
+        "display_title": template["date"] + " " + title,
     }

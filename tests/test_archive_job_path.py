@@ -208,7 +208,7 @@ def test_recording_sized_title_is_parsed_through_child(tmp_path, model):
         assert status["state"] == "completed", status["error"]
         result = json.loads(Path(status["result_path"]).read_text())
         assert result["title"]["display_title"] == (
-            "Quarterly Budget Review Plan · 2026-10-18"
+            "2026-10-18 Quarterly Budget Review Plan"
         )
         (call,) = model["llm"].calls
         assert call["response_format"]["schema"]["required"] == ["title"]

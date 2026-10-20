@@ -23,18 +23,18 @@ final class ScarecrowRecordingMetadataConcurrencyTests: XCTestCase {
         let rightGuard = try store.captureTitleGuard(sessionID: right)
         let left = left; let right = right
         async let first = Task.detached {
-            try store.applyGenerated(sessionID: left, title: "Left Project Discussion · 2026-10-15", intentID: UUID().uuidString,
+            try store.applyGenerated(sessionID: left, title: "2026-10-15 Left Project Discussion", intentID: UUID().uuidString,
                                      projectionDigest: String(repeating: "a", count: 64), guard: leftGuard)
         }.value
         async let second = Task.detached {
-            try store.applyGenerated(sessionID: right, title: "Right Project Discussion · 2026-10-15", intentID: UUID().uuidString,
+            try store.applyGenerated(sessionID: right, title: "2026-10-15 Right Project Discussion", intentID: UUID().uuidString,
                                      projectionDigest: String(repeating: "b", count: 64), guard: rightGuard)
         }.value
         _ = try await (first, second)
         let entries = try store.load()
         XCTAssertEqual(entries[left]?.details, "Left details"); XCTAssertEqual(entries[right]?.details, "Right details")
-        XCTAssertEqual(entries[left]?.displayTitle, "Left Project Discussion · 2026-10-15")
-        XCTAssertEqual(entries[right]?.displayTitle, "Right Project Discussion · 2026-10-15")
+        XCTAssertEqual(entries[left]?.displayTitle, "2026-10-15 Left Project Discussion")
+        XCTAssertEqual(entries[right]?.displayTitle, "2026-10-15 Right Project Discussion")
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(left).path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(right).path))
     }

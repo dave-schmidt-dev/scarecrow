@@ -18,7 +18,7 @@ DATE = {"title_contract": 1, "date": "2026-10-15"}
 def test_bounded_title_and_frozen_date(title):
     assert (
         title_result(json.dumps({"title": title}), DATE)["display_title"]
-        == title + " · 2026-10-15"
+        == "2026-10-15 " + title
     )
 
 
@@ -31,6 +31,8 @@ def test_bounded_title_and_frozen_date(title):
         "one two\u200bthree",
         "one two\x1bthree",
         "one two\u202ethree",
+        "one two/three",
+        "one two\\three",
     ],
 )
 def test_invalid_model_title_is_rejected(title):
@@ -141,8 +143,7 @@ def test_real_archive_generic_child_receives_only_public_effective_projection(
         )
         if kind == "title":
             assert (
-                result["title"]["display_title"]
-                == "Local Project Planning · 2026-10-15"
+                result["title"]["display_title"] == "2026-10-15 Local Project Planning"
             )
     finally:
         runtime.shutdown()

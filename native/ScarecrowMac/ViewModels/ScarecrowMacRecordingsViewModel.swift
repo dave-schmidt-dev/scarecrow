@@ -478,7 +478,9 @@ extension ScarecrowMacRecordingsViewModel {
             automaticTitleStatus = nil; refresh()
         } catch {
             if admitted { _ = try? await titleCommand("archive_job_cancel", payload: ["intent_id": intent], bridge: bridge) }
-            if generation == libraryGeneration { automaticTitleStatus = error is CancellationError ? nil : "Automatic title was not saved. Your existing title is kept." }
+            // A failed or unavailable title keeps the default name quietly: no banner, only a content-free log line.
+            if !(error is CancellationError) { ScarecrowLog.shared.warning(ScarecrowLogCategory.ui, "Automatic title skipped (\(type(of: error)))") }
+            if generation == libraryGeneration { automaticTitleStatus = nil }
         }
     }
     public func undoAutomaticTitle(_ value: AutomaticTitleUndo) async {
