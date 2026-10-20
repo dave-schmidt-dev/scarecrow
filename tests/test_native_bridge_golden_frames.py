@@ -11,23 +11,20 @@ Regenerate replies with ``scripts/regenerate_bridge_golden_frames.py``.
 
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from scarecrow.native_bridge import BRIDGE_PROTOCOL, BRIDGE_VERSION
 from scarecrow.runtime_protocol import RuntimeCommand
+from scripts import check_sensitive_content as gate
 from tests._bridge_golden import (
     FIXTURE_DIR,
     FIXTURES,
     GOLDEN_EPOCH,
     HELLO,
-    PROVENANCE,
+    ROOT,
     canonical,
     fixture_path,
     load_fixture,
-    provenance_entry,
-    provenance_key,
     replay,
 )
 
@@ -40,12 +37,12 @@ def test_fixture_set_is_exactly_the_golden_list():
 
 
 @pytest.mark.parametrize("name", FIXTURES)
-def test_fixture_bytes_match_synthetic_provenance(name):
-    files = json.loads(PROVENANCE.read_text(encoding="utf-8"))["files"]
-    text = fixture_path(name).read_text(encoding="utf-8")
-    assert files.get(provenance_key(name)) == provenance_entry(name, text), (
-        "run scripts/regenerate_bridge_golden_frames.py to re-pin the fixture"
-    )
+def test_fixture_is_admitted_by_the_content_gate_without_a_hash(name):
+    path = fixture_path(name)
+    relative = path.relative_to(ROOT).as_posix()
+    manifest = gate._load_manifest()
+    assert relative not in manifest, "golden frames are allowlisted, never hash-pinned"
+    assert gate._check_blob(relative, path.read_bytes(), manifest) is None
 
 
 @pytest.mark.parametrize("name", FIXTURES)

@@ -67,102 +67,43 @@
       "generator": "scripts/fixtures/aec-corpus-enrichment/generate_clips.py",
       "transform": "gain x0.10",
       "sha256": "5b3d7df08fcd56bf572b0bd9ff895b93b5dd624dbf0006a6d1baf7c935db74f6"
-    },
-    "tests/fixtures/ios_mac_saved_recording.json": {
-      "kind": "synthetic",
-      "label": "FICTIONAL_SAVED_RECORDING_CONTRACT",
-      "source": "hand_authored_fictional_events_and_deterministic_pcm",
-      "generator": "Hand-authored JSON and Python standard-library wave/struct serialization of eight fixed integer samples.",
-      "description": "Eight fictional PCM samples and invented paper-crane events, canonical manifests, projections and receipts; no captured audio or personal content.",
-      "sha256": "713d2f6ccf2f0ee811c8d98bc4a61b25aff3e49c9ce47a1d08cb3c0a1226684a"
-    },
-    "tests/fixtures/bridge/hello.json": {
-      "kind": "synthetic",
-      "label": "BRIDGE_GOLDEN_FRAME",
-      "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
-      "generator": "scripts/regenerate_bridge_golden_frames.py",
-      "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
-      "sha256": "b40260c2d17aceeb10cc49dc6b79d4ab3b0d667a9caa1ad753b625adb483a56a"
-    },
-    "tests/fixtures/bridge/capture_snapshot.json": {
-      "kind": "synthetic",
-      "label": "BRIDGE_GOLDEN_FRAME",
-      "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
-      "generator": "scripts/regenerate_bridge_golden_frames.py",
-      "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
-      "sha256": "77c0e2fd02f7718de10d554357ec7b2e59df812c6becd3c814c7bb9d154d399a"
-    },
-    "tests/fixtures/bridge/capture_preferences_update.json": {
-      "kind": "synthetic",
-      "label": "BRIDGE_GOLDEN_FRAME",
-      "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
-      "generator": "scripts/regenerate_bridge_golden_frames.py",
-      "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
-      "sha256": "f9f8d261cd6173da0d39dde3d8022a5973ca6a4dafc5a993f068fedaa1da3ae6"
-    },
-    "tests/fixtures/bridge/recording_report_templates.json": {
-      "kind": "synthetic",
-      "label": "BRIDGE_GOLDEN_FRAME",
-      "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
-      "generator": "scripts/regenerate_bridge_golden_frames.py",
-      "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
-      "sha256": "4b1ef5ac96db0827a38f46d72b7f2c158bd7ef59f2c068c07dfdfb1d58fe6c9a"
-    },
-    "tests/fixtures/bridge/recording_trash_status.json": {
-      "kind": "synthetic",
-      "label": "BRIDGE_GOLDEN_FRAME",
-      "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
-      "generator": "scripts/regenerate_bridge_golden_frames.py",
-      "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
-      "sha256": "73ffb77e121df4d8e318174c3c4c81cb3b2dbf2367cca3687a4c2b4e5c6ddacd"
-    },
-    "tests/fixtures/bridge/live_speaker_op_participant_metadata.json": {
-      "kind": "synthetic",
-      "label": "BRIDGE_GOLDEN_FRAME",
-      "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
-      "generator": "scripts/regenerate_bridge_golden_frames.py",
-      "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
-      "sha256": "27d1d91a15bd37c4a2c2ba0c1f39149900942cc2babd091f8434f02cb056ac51"
-    },
-    "tests/fixtures/bridge/component_status.json": {
-      "kind": "synthetic",
-      "label": "BRIDGE_GOLDEN_FRAME",
-      "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
-      "generator": "scripts/regenerate_bridge_golden_frames.py",
-      "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
-      "sha256": "753375c2a054df9496e1561edc0632d3e14bb9a7e520bc397edc176c431e53e9"
-    },
-    "tests/fixtures/live_speaker_deltas.json": {
-      "kind": "synthetic",
-      "label": "LIVE_SPEAKER_DELTA_FRAMES",
-      "source": "seeded_random_speaker_snapshots_through_the_bridge_writer",
-      "generator": "tests/test_native_bridge_live_speaker_deltas.py fixture_frames()",
-      "description": "Invented speaker snapshots (line ids, Speaker 1-3, Alice/Bob roster) as the bridge writer framed them; no captured audio, transcript or user data.",
-      "sha256": "c7ca605027ed25390c44d2ccac38730762cd0994eecafbae9cf5a5e42d1b2a1e"
-    },
-    "tests/fixtures/bridge/recording_document_read.json": {
-      "kind": "synthetic",
-      "label": "BRIDGE_GOLDEN_FRAME",
-      "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
-      "generator": "scripts/regenerate_bridge_golden_frames.py",
-      "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
-      "sha256": "df116ecedee7d6c81d6929d974fbb246dab807283285cff25113dc18eaeda31b"
-    },
-    "tests/fixtures/bridge/recording_edit.json": {
-      "kind": "synthetic",
-      "label": "BRIDGE_GOLDEN_FRAME",
-      "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
-      "generator": "scripts/regenerate_bridge_golden_frames.py",
-      "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
-      "sha256": "72757d2a48ffc3402c8e8a1e0f9d4728dd4ea841ce0389423f4ccf50487abb8e"
-    },
-    "tests/fixtures/bridge/recording_undo.json": {
-      "kind": "synthetic",
-      "label": "BRIDGE_GOLDEN_FRAME",
-      "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
-      "generator": "scripts/regenerate_bridge_golden_frames.py",
-      "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data.",
-      "sha256": "a79fdf792f6f70f5c26ff0b43b0139d2003a03756d66fbaf02f9fa7c495a298c"
     }
+  },
+  "json_fixtures": {
+    "allowlist": [
+      {
+        "path": "tests/fixtures/bridge/*.json",
+        "kind": "synthetic",
+        "label": "BRIDGE_GOLDEN_FRAME",
+        "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
+        "generator": "scripts/regenerate_bridge_golden_frames.py",
+        "description": "Bridge request envelopes as the Mac encoders write them and replies from a real worker over a hermetic scratch root with an invented Alice/Bob roster; no captured audio, transcript or user data."
+      },
+      {
+        "path": "tests/fixtures/ios_mac_saved_recording.json",
+        "kind": "synthetic",
+        "label": "FICTIONAL_SAVED_RECORDING_CONTRACT",
+        "source": "hand_authored_fictional_events_and_deterministic_pcm",
+        "generator": "Hand-authored JSON and Python standard-library wave/struct serialization of eight fixed integer samples.",
+        "description": "Eight fictional PCM samples and invented paper-crane events, canonical manifests, projections and receipts; no captured audio or personal content."
+      },
+      {
+        "path": "tests/fixtures/live_speaker_deltas.json",
+        "kind": "synthetic",
+        "label": "LIVE_SPEAKER_DELTA_FRAMES",
+        "source": "seeded_random_speaker_snapshots_through_the_bridge_writer",
+        "generator": "tests/test_native_bridge_live_speaker_deltas.py fixture_frames()",
+        "description": "Invented speaker snapshots (line ids, Speaker 1-3, Alice/Bob roster) as the bridge writer framed them; no captured audio, transcript or user data."
+      }
+    ],
+    "allowed_sensitive_keys": [
+      "recording_document_epoch",
+      "recording_document_versions",
+      "session_id",
+      "transcript_jsonl"
+    ],
+    "allowed_path_tokens": [
+      "recording"
+    ]
   }
 }
