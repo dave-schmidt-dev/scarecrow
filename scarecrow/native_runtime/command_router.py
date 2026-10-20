@@ -39,6 +39,14 @@ from .primitives import _SOURCE_LABELS, ScarecrowHeadlessCaptureOwner
 class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin):
     """Validated command execution and capture-operation dispatch classification."""
 
+    def dispatch_archive_command(self, command):
+        """Route prior-context work through the existing archive executor."""
+        if command.name is CommandName.PRIOR_CONTEXT:
+            from .prior_context import dispatch_prior_context_command
+
+            return dispatch_prior_context_command(self, command)
+        return super().dispatch_archive_command(command)
+
     def dispatch_capture_operation(
         self,
         kind: OperationKind | str,

@@ -4,6 +4,19 @@ import ScarecrowShared
 @testable import ScarecrowMac
 
 final class ScarecrowBridgeClientTests: XCTestCase {
+    private func degraded(
+        _ phase: ScarecrowBridgeStartupPhase,
+        _ errorKind: ScarecrowBridgeFailureKind,
+        exitStatus: Int32? = nil,
+        elapsedMilliseconds: Int
+    ) -> ScarecrowBridgeConnectionState {
+        .degraded(.init(
+            phase: phase,
+            errorKind: errorKind,
+            exitStatus: exitStatus,
+            elapsedMilliseconds: elapsedMilliseconds))
+    }
+
     func testHelloUsesExactVersionedProtocol() throws {
         let object = try XCTUnwrap(
             JSONSerialization.jsonObject(with: ScarecrowBridgeFrameParser.hello()) as? [String: Any])
@@ -181,7 +194,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertLessThan(elapsed, ScarecrowBridgeClient.defaultSocketConnectTimeout)
         XCTAssertFalse(states.contains {
             if case .degraded(let diagnostic) = $0 {
-                return diagnostic.contains("error=socket-readiness-timeout")
+                return diagnostic.errorKind == .socketReadinessTimeout
             }
             return false
         })
@@ -195,8 +208,8 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         let states = await terminalStates(from: client)
         let elapsed = rig.clock.value.timeIntervalSince1970 - 1_000
 
-        XCTAssertEqual(states.last, .degraded(
-            "phase=socket-readiness error=socket-readiness-timeout elapsed_ms=5000"))
+        XCTAssertEqual(states.last, degraded(
+            .socketReadiness, .socketReadinessTimeout, elapsedMilliseconds: 5000))
         XCTAssertEqual(elapsed, ScarecrowBridgeClient.defaultSocketConnectTimeout, accuracy: 0.001)
         XCTAssertFalse(states.contains(.connected))
     }
@@ -301,7 +314,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
         let states = await terminalStates(from: client)
 
-        XCTAssertEqual(states, [.connecting, .degraded("phase=launcher-validation error=launcher-unavailable elapsed_ms=0")])
+        XCTAssertEqual(states, [.connecting, degraded(.launcherValidation, .launcherUnavailable, elapsedMilliseconds: 0)])
         XCTAssertEqual(rig.launchCount, 0)
     }
 
@@ -313,7 +326,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
         let states = await terminalStates(from: client)
 
-        XCTAssertEqual(states.last, .degraded("phase=socket-readiness error=child-exited-before-bind exit=17 elapsed_ms=0"))
+        XCTAssertEqual(states.last, degraded(.socketReadiness, .childExitedBeforeBind, exitStatus: 17, elapsedMilliseconds: 0))
         XCTAssertFalse(states.contains(.connected))
     }
 
@@ -325,7 +338,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
         let states = await terminalStates(from: client)
 
-        XCTAssertEqual(states.last, .degraded("phase=socket-readiness error=socket-refused elapsed_ms=50"))
+        XCTAssertEqual(states.last, degraded(.socketReadiness, .socketRefused, elapsedMilliseconds: 50))
         XCTAssertFalse(states.contains(.connected))
         XCTAssertEqual(rig.children.single?.terminateCount, 1)
     }
@@ -337,7 +350,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
         let states = await terminalStates(from: client)
 
-        XCTAssertEqual(states.last, .degraded("phase=socket-readiness error=socket-readiness-timeout elapsed_ms=50"))
+        XCTAssertEqual(states.last, degraded(.socketReadiness, .socketReadinessTimeout, elapsedMilliseconds: 50))
         XCTAssertFalse(states.contains(.connected))
     }
 
@@ -349,7 +362,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
         let states = await terminalStates(from: client)
 
-        XCTAssertEqual(states.last, .degraded("phase=acknowledgement error=acknowledgement-timeout elapsed_ms=70"))
+        XCTAssertEqual(states.last, degraded(.acknowledgement, .acknowledgementTimeout, elapsedMilliseconds: 70))
         XCTAssertFalse(states.contains(.connected))
         XCTAssertEqual(rig.transports.single?.writeCount, 1, "hello is written before acknowledgement wait")
     }
@@ -362,7 +375,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
         let states = await terminalStates(from: client)
 
-        XCTAssertEqual(states.last, .degraded("phase=acknowledgement error=acknowledgement-invalid elapsed_ms=0"))
+        XCTAssertEqual(states.last, degraded(.acknowledgement, .acknowledgementInvalid, elapsedMilliseconds: 0))
         XCTAssertFalse(states.contains(.connected))
     }
 
@@ -380,7 +393,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertEqual(states.prefix(2), [.connecting, .connected])
         XCTAssertEqual(rig.transports[0].writeCount, 1)
         XCTAssertTrue(rig.transports[0].isClosed)
-        XCTAssertEqual(states.last, .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=71"))
+        XCTAssertEqual(states.last, degraded(.heartbeat, .heartbeatTimeout, elapsedMilliseconds: 71))
     }
 
     @MainActor
@@ -391,7 +404,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
         let states = await terminalStates(from: client)
 
-        XCTAssertEqual(states.last, .degraded("phase=acknowledgement error=acknowledgement-missing elapsed_ms=0"))
+        XCTAssertEqual(states.last, degraded(.acknowledgement, .acknowledgementMissing, elapsedMilliseconds: 0))
         XCTAssertFalse(states.contains(.connected))
     }
 
@@ -404,7 +417,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         let states = await terminalStates(from: client)
 
         XCTAssertEqual(states.prefix(2), [.connecting, .connected])
-        XCTAssertEqual(states.last, .degraded("phase=heartbeat error=heartbeat-timeout elapsed_ms=61"))
+        XCTAssertEqual(states.last, degraded(.heartbeat, .heartbeatTimeout, elapsedMilliseconds: 61))
         XCTAssertEqual(rig.transports.single?.writeCount, 4, "hello and three cadence heartbeats are written")
     }
 
@@ -431,7 +444,8 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         guard case .degraded(let diagnostic) = states.last else {
             return XCTFail("connection should eventually fail after the unacknowledged second heartbeat")
         }
-        XCTAssertTrue(diagnostic.contains("phase=heartbeat error=heartbeat-timeout"))
+        XCTAssertEqual(diagnostic.phase, .heartbeat)
+        XCTAssertEqual(diagnostic.errorKind, .heartbeatTimeout)
     }
 
     @MainActor
@@ -451,8 +465,8 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         guard case .degraded(let diagnostic) = states.last else {
             return XCTFail("connection must eventually fail after the later unacknowledged heartbeat")
         }
-        XCTAssertFalse(
-            diagnostic.contains("elapsed_ms=40"),
+        XCTAssertNotEqual(
+            diagnostic.elapsedMilliseconds, 40,
             "a pong delayed beyond one send interval is still within the liveness budget")
         XCTAssertGreaterThanOrEqual(
             transport.writeCount, 3,
@@ -489,7 +503,8 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         guard case .degraded(let diagnostic) = states.last else {
             return XCTFail("finite silence after the transcript stream must eventually time out")
         }
-        XCTAssertTrue(diagnostic.contains("phase=heartbeat error=heartbeat-timeout"))
+        XCTAssertEqual(diagnostic.phase, .heartbeat)
+        XCTAssertEqual(diagnostic.errorKind, .heartbeatTimeout)
     }
 
     @MainActor
@@ -507,7 +522,8 @@ final class ScarecrowBridgeClientTests: XCTestCase {
         XCTAssertEqual(rig.children.map(\.terminateCount), [1, 1])
         XCTAssertTrue(rig.children.allSatisfy { !$0.isRunning })
         XCTAssertFalse(states.contains(.connected))
-        XCTAssertEqual(states.last, .degraded("phase=restart-exhausted error=child-exited-before-bind exit=23 elapsed_ms=0"))
+        XCTAssertTrue(states.contains(.restarting(attempt: 1, maximum: 1)))
+        XCTAssertEqual(states.last, degraded(.restartExhausted, .childExitedBeforeBind, exitStatus: 23, elapsedMilliseconds: 0))
     }
 
     @MainActor
@@ -520,7 +536,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
         XCTAssertEqual(rig.launchCount, 0)
         XCTAssertFalse(states.contains(.connected))
-        XCTAssertEqual(states.last, .degraded("phase=restart-exhausted error=launcher-unavailable elapsed_ms=0"))
+        XCTAssertEqual(states.last, degraded(.restartExhausted, .launcherUnavailable, elapsedMilliseconds: 0))
     }
 
     @MainActor
@@ -537,7 +553,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
         XCTAssertEqual(rig.launchCount, 2)
         XCTAssertFalse(states.contains(.connected))
-        XCTAssertEqual(states.last, .degraded("phase=restart-exhausted error=acknowledgement-invalid elapsed_ms=0"))
+        XCTAssertEqual(states.last, degraded(.restartExhausted, .acknowledgementInvalid, elapsedMilliseconds: 0))
     }
 
     @MainActor
@@ -554,7 +570,7 @@ final class ScarecrowBridgeClientTests: XCTestCase {
 
         XCTAssertEqual(rig.launchCount, 2)
         XCTAssertEqual(states.filter { $0 == .connected }.count, 2)
-        XCTAssertEqual(states.last, .degraded("phase=restart-exhausted error=heartbeat-timeout elapsed_ms=61"))
+        XCTAssertEqual(states.last, degraded(.restartExhausted, .heartbeatTimeout, elapsedMilliseconds: 61))
     }
 
     @MainActor

@@ -2,7 +2,112 @@ import CryptoKit
 import Foundation
 import ScarecrowShared
 
+struct ScarecrowSummaryRegenerationJobStatus: Equatable, Sendable {
+    let intentID: String
+    let intentDigest: String
+    let kind: String
+    let state: String
+    let error: String?
+}
+
 public extension ScarecrowRecordingDocumentClient {
+    /// Starts summary regeneration through the archive command and its shared owner slot.
+    internal func regenerateSummary(
+        sessionID: String,
+        expectedRevision: Int,
+        expectedInputDigest: String,
+        intentID: String,
+        trigger: String
+    ) async throws -> ScarecrowSummaryRegenerationJobStatus {
+        guard isSafeRecordingDocumentAddress(sessionID), expectedRevision >= 0,
+              ScarecrowHex.isLowercaseSHA256(expectedInputDigest),
+              isSafeSummaryVersionID(intentID),
+              ["sealed_transcript", "explicit"].contains(trigger) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        let response = try await sendSummaryCommand("recording_summary_regenerate", payload: [
+            "recording_id": sessionID,
+            "expected_revision": expectedRevision,
+            "expected_input_digest": expectedInputDigest,
+            "intent_id": intentID,
+            "trigger": trigger,
+        ])
+        return try decodeSummaryRegenerationStatus(response.payloadDictionary)
+    }
+
+    /// Starts an admitted or deferred operation without creating a second job lifecycle.
+    internal func startSummaryRegeneration(
+        intentID: String,
+        expectedIntentDigest: String
+    ) async throws -> ScarecrowSummaryRegenerationJobStatus {
+        try await summaryRegenerationJobCommand(
+            "archive_job_start", intentID: intentID, expectedIntentDigest: expectedIntentDigest
+        )
+    }
+
+    /// Reads the shared archive owner status for one stable regeneration intent.
+    internal func summaryRegenerationStatus(
+        intentID: String,
+        expectedIntentDigest: String
+    ) async throws -> ScarecrowSummaryRegenerationJobStatus {
+        try await summaryRegenerationJobCommand(
+            "archive_job_status", intentID: intentID, expectedIntentDigest: expectedIntentDigest
+        )
+    }
+
+    /// Cancels through the archive owner so its model child is drained and reaped.
+    internal func cancelSummaryRegeneration(
+        intentID: String,
+        expectedIntentDigest: String?
+    ) async throws -> ScarecrowSummaryRegenerationJobStatus {
+        guard isSafeSummaryVersionID(intentID) else { throw ScarecrowBridgeClientError.invalidFrame }
+        let response = try await sendSummaryCommand("archive_job_cancel", payload: ["intent_id": intentID])
+        let status = try decodeSummaryRegenerationStatus(response.payloadDictionary)
+        guard status.intentID == intentID,
+              expectedIntentDigest == nil || status.intentDigest == expectedIntentDigest else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        return status
+    }
+
+    private func summaryRegenerationJobCommand(
+        _ command: String,
+        intentID: String,
+        expectedIntentDigest: String
+    ) async throws -> ScarecrowSummaryRegenerationJobStatus {
+        guard isSafeSummaryVersionID(intentID), ScarecrowHex.isLowercaseSHA256(expectedIntentDigest) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        let response = try await sendSummaryCommand(command, payload: [
+            "intent_id": intentID,
+        ])
+        let status = try decodeSummaryRegenerationStatus(response.payloadDictionary)
+        guard status.intentID == intentID, status.intentDigest == expectedIntentDigest else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        return status
+    }
+
+    private func decodeSummaryRegenerationStatus(
+        _ payload: [String: Any]
+    ) throws -> ScarecrowSummaryRegenerationJobStatus {
+        guard let intentID = payload["intent_id"] as? String,
+              isSafeSummaryVersionID(intentID),
+              let intentDigest = payload["intent_digest"] as? String,
+              ScarecrowHex.isLowercaseSHA256(intentDigest),
+              payload["kind"] as? String == "summary_regeneration",
+              let state = payload["state"] as? String,
+              ["admitted", "deferred", "running", "completed", "failed", "cancelled", "preserved"].contains(state) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        let error = payload["error"] as? String
+        guard error == nil || (error!.count <= 128 && error!.unicodeScalars.allSatisfy { $0.isASCII }) else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        return .init(intentID: intentID, intentDigest: intentDigest, kind: "summary_regeneration",
+                     state: state, error: error)
+    }
+
     /// Loads the complete, revision-bound list before returning any rows.
     func listSummaryVersions(
         sessionID: String,

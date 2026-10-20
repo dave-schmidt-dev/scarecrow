@@ -1,10 +1,7 @@
 import Foundation
 
-// FEAT-PRIOR-CONTEXT P5/P6: connected earlier recordings.
-// Wire shapes follow docs/prior-context-command.md (frozen). The bridge-backed
-// service lands with the runtime command (P4); until then the model runs
-// against an injected service and stays hidden unless the caller reports the
-// capability.
+// FEAT-PRIOR-CONTEXT P5/P6: connected earlier recordings. Wire shapes follow
+// docs/prior-context-command.md; every response retains its recording identity.
 
 /// An earlier recording the runtime suggests connecting.
 public struct ScarecrowPriorContextCandidate: Codable, Equatable, Identifiable, Sendable {
@@ -43,33 +40,75 @@ public struct ScarecrowPriorContextLink: Codable, Equatable, Identifiable, Senda
     public let date: String
     public let address: String
     public let available: Bool
+    public let decidedAt: String
 
     public var id: String { targetKey }
 
     public init(targetKey: String, state: State, title: String, date: String,
-                address: String, available: Bool = true) {
+                address: String, available: Bool = true, decidedAt: String = "") {
         self.targetKey = targetKey
         self.state = state
         self.title = title
         self.date = date
         self.address = address
         self.available = available
+        self.decidedAt = decidedAt
     }
 
     enum CodingKeys: String, CodingKey {
         case state, title, date, address, available
         case targetKey = "target_key"
+        case decidedAt = "decided_at"
     }
 }
 
-/// The four `prior_context` actions. `address == nil` means the recording being captured.
+/// The identity and bounded suggestion set returned by one `suggest` request.
+public struct ScarecrowPriorContextSuggestions: Equatable, Sendable {
+    public let recordingKey: String
+    public let suggestions: [ScarecrowPriorContextCandidate]
+    public let complete: Bool
+
+    public init(recordingKey: String, suggestions: [ScarecrowPriorContextCandidate], complete: Bool) {
+        self.recordingKey = recordingKey
+        self.suggestions = suggestions
+        self.complete = complete
+    }
+}
+
+/// The identity and bounded link set returned by one `list` request.
+public struct ScarecrowPriorContextLinks: Equatable, Sendable {
+    public let recordingKey: String
+    public let links: [ScarecrowPriorContextLink]
+
+    public init(recordingKey: String, links: [ScarecrowPriorContextLink]) {
+        self.recordingKey = recordingKey
+        self.links = links
+    }
+}
+
+/// The identity and link returned by one `decide` or `remove` request.
+public struct ScarecrowPriorContextMutation: Equatable, Sendable {
+    public let recordingKey: String
+    public let link: ScarecrowPriorContextLink
+
+    public init(recordingKey: String, link: ScarecrowPriorContextLink) {
+        self.recordingKey = recordingKey
+        self.link = link
+    }
+}
+
+/// The four `prior_context` actions. Mutations always bind to the identity that
+/// produced the candidate or link, including when an explicit address is used.
 @MainActor
 public protocol ScarecrowPriorContextService: AnyObject {
-    func suggest(address: String?, limit: Int) async throws -> [ScarecrowPriorContextCandidate]
-    func decide(address: String?, candidate: ScarecrowPriorContextCandidate,
-                state: ScarecrowPriorContextLink.State) async throws -> ScarecrowPriorContextLink
-    func list(address: String?) async throws -> [ScarecrowPriorContextLink]
-    func remove(address: String?, targetKey: String) async throws -> ScarecrowPriorContextLink
+    var isSupported: Bool { get set }
+    func suggest(address: String?, limit: Int) async throws -> ScarecrowPriorContextSuggestions
+    func decide(address: String?, expectedRecordingKey: String,
+                candidate: ScarecrowPriorContextCandidate,
+                state: ScarecrowPriorContextLink.State) async throws -> ScarecrowPriorContextMutation
+    func list(address: String?) async throws -> ScarecrowPriorContextLinks
+    func remove(address: String?, expectedRecordingKey: String,
+                targetKey: String) async throws -> ScarecrowPriorContextMutation
 }
 
 /// The "Suggest connected recordings" preference (default on).
@@ -82,9 +121,6 @@ public enum ScarecrowPriorContextPreference {
 }
 
 /// Drives the passive capture suggestion: one candidate at a time, never modal.
-///
-/// Closing decides nothing and only hides that candidate for this capture;
-/// Not related persists a denial; Connect persists a confirmed link.
 @MainActor
 public final class ScarecrowPriorContextModel: ObservableObject {
     /// Wait after a Name, Context or Participants save before asking.
@@ -95,8 +131,14 @@ public final class ScarecrowPriorContextModel: ObservableObject {
     @Published public private(set) var suggestion: ScarecrowPriorContextCandidate?
     @Published public private(set) var isDeciding = false
     @Published public private(set) var errorMessage: String?
+    @Published public private(set) var recordingKey: String?
 
-    public var isSupported: Bool { didSet { if !isSupported { reset() } } }
+    public var isSupported: Bool {
+        didSet {
+            service.isSupported = isSupported
+            if oldValue != isSupported { invalidateContext() }
+        }
+    }
     private let service: ScarecrowPriorContextService
     private let defaults: UserDefaults
     private let now: () -> Date
@@ -112,20 +154,32 @@ public final class ScarecrowPriorContextModel: ObservableObject {
         self.isSupported = isSupported
         self.defaults = defaults
         self.now = now
+        service.isSupported = isSupported
     }
 
     var isEnabled: Bool { isSupported && ScarecrowPriorContextPreference.isEnabled(defaults) }
 
-    /// A capture started: earlier closes no longer apply.
+    /// A confirmed fresh capture began; earlier candidates no longer apply.
     public func captureStarted() {
-        reset()
+        invalidateContext()
         active = true
     }
 
-    /// The capture ended: the overlay goes away; undecided candidates surface on the recording.
-    public func captureEnded() { reset() }
+    /// A capture ended or the connection/capability context turned over.
+    public func captureEnded() { invalidateContext() }
 
-    /// Name, Context or Participants was saved: ask again after the debounce.
+    /// Rebind after a bridge connection or namespace change. The caller may
+    /// keep a still-active capture eligible, but no prior identity survives.
+    public func contextChanged(isSupported: Bool, captureIsActive: Bool) {
+        if self.isSupported == isSupported {
+            invalidateContext()
+        } else {
+            self.isSupported = isSupported
+        }
+        active = isSupported && captureIsActive
+    }
+
+    /// Name, Context or Participants was successfully saved: debounce a poll.
     public func metadataSaved() {
         guard active, isEnabled else { return }
         debounce?.cancel()
@@ -153,44 +207,57 @@ public final class ScarecrowPriorContextModel: ObservableObject {
     }
 
     public func connect() async { await decide(.confirmed) }
-
     public func notRelated() async { await decide(.denied) }
 
     func refresh(token: Int) async {
         guard active, isEnabled, suggestion == nil, !isDeciding, token == generation else { return }
-        let found: [ScarecrowPriorContextCandidate]
+        let response: ScarecrowPriorContextSuggestions
         do {
-            found = try await service.suggest(address: nil, limit: 3)
+            response = try await service.suggest(address: nil, limit: 3)
         } catch {
             return  // a missed poll is retried on the next save or growth tick
         }
         guard active, token == generation, suggestion == nil else { return }
-        suggestion = found.first { !hiddenKeys.contains($0.targetKey) }
+        guard adoptIdentity(response.recordingKey, token: token) else { return }
+        suggestion = response.suggestions.first { !hiddenKeys.contains($0.targetKey) }
     }
 
     private func decide(_ state: ScarecrowPriorContextLink.State) async {
-        guard let current = suggestion, !isDeciding else { return }
+        guard let current = suggestion, let key = recordingKey, !isDeciding else { return }
         isDeciding = true
         errorMessage = nil
         let token = generation
         defer { if token == generation { isDeciding = false } }
         do {
-            _ = try await service.decide(address: nil, candidate: current, state: state)
-            guard token == generation else { return }
+            let response = try await service.decide(
+                address: nil, expectedRecordingKey: key, candidate: current, state: state)
+            guard token == generation, recordingKey == key, response.recordingKey == key else { return }
             hiddenKeys.insert(current.targetKey)
             suggestion = nil
         } catch {
-            guard token == generation else { return }
+            guard token == generation, recordingKey == key else { return }
             errorMessage = "Couldn't save. Try again."
         }
     }
 
-    private func reset() {
+    private func adoptIdentity(_ key: String, token: Int) -> Bool {
+        guard token == generation else { return false }
+        if let current = recordingKey, current != key {
+            invalidateContext()
+            active = true
+            return false
+        }
+        recordingKey = key
+        return true
+    }
+
+    private func invalidateContext() {
         generation += 1
         debounce?.cancel()
         debounce = nil
         active = false
         hiddenKeys = []
+        recordingKey = nil
         lastGrowthPoll = nil
         suggestion = nil
         isDeciding = false
@@ -209,12 +276,20 @@ public final class ScarecrowRecordingLinksModel: ObservableObject {
     @Published public private(set) var undoable: ScarecrowPriorContextLink?
     @Published public private(set) var busyKeys: Set<String> = []
     @Published public private(set) var errorMessage: String?
+    @Published public private(set) var recordingKey: String?
 
     public let address: String
-    public var isSupported: Bool
+    public var isSupported: Bool {
+        didSet {
+            service.isSupported = isSupported
+            if oldValue != isSupported { invalidateContext() }
+        }
+    }
     private let service: ScarecrowPriorContextService
     private let defaults: UserDefaults
     private var undoTask: Task<Void, Never>?
+    private var generation = 0
+    private var undoableRecordingKey: String?
 
     public init(address: String, service: ScarecrowPriorContextService, isSupported: Bool,
                 defaults: UserDefaults = .standard) {
@@ -222,46 +297,79 @@ public final class ScarecrowRecordingLinksModel: ObservableObject {
         self.service = service
         self.isSupported = isSupported
         self.defaults = defaults
+        service.isSupported = isSupported
     }
 
     public var confirmed: [ScarecrowPriorContextLink] { links.filter { $0.state == .confirmed } }
 
+    public func contextChanged(isSupported: Bool) {
+        if self.isSupported == isSupported {
+            invalidateContext()
+        } else {
+            self.isSupported = isSupported
+        }
+    }
+
     public func load() async {
         guard isSupported else { return }
+        generation += 1
+        let token = generation
+        errorMessage = nil
         do {
-            links = try await service.list(address: address)
-            pending = ScarecrowPriorContextPreference.isEnabled(defaults)
-                ? try await service.suggest(address: address, limit: 3) : []
-            errorMessage = nil
+            let listed = try await service.list(address: address)
+            guard token == generation, isSupported else { return }
+            let suggestions = ScarecrowPriorContextPreference.isEnabled(defaults)
+                ? try await service.suggest(address: address, limit: 3)
+                : ScarecrowPriorContextSuggestions(recordingKey: listed.recordingKey, suggestions: [], complete: true)
+            guard token == generation, isSupported else { return }
+            guard listed.recordingKey == suggestions.recordingKey else {
+                invalidateContext()
+                return
+            }
+            guard acceptIdentity(listed.recordingKey) else { return }
+            links = listed.links
+            pending = suggestions.suggestions
         } catch {
+            guard token == generation, isSupported else { return }
             errorMessage = "Couldn't load connected recordings."
         }
     }
 
     /// Remove a link (a denial for this pair) and offer Undo for `undoWindow`.
     public func remove(_ link: ScarecrowPriorContextLink) async {
-        guard begin(link.targetKey) else { return }
-        defer { busyKeys.remove(link.targetKey) }
+        guard let key = recordingKey, begin(link.targetKey) else { return }
+        let token = generation
+        defer { if token == generation { busyKeys.remove(link.targetKey) } }
         do {
-            let removed = try await service.remove(address: address, targetKey: link.targetKey)
-            replace(removed)
-            offerUndo(link)
+            let response = try await service.remove(
+                address: address, expectedRecordingKey: key, targetKey: link.targetKey)
+            guard token == generation, recordingKey == key, response.recordingKey == key else { return }
+            replace(response.link)
+            offerUndo(link, recordingKey: key)
         } catch {
+            guard token == generation, recordingKey == key else { return }
             errorMessage = "Couldn't remove the link."
         }
     }
 
-    /// Undo a removal by confirming the pair again.
+    /// Undo a removal by confirming the pair again under its original identity.
     public func undoRemove() async {
-        guard let link = undoable, begin(link.targetKey) else { return }
+        guard let link = undoable, let key = undoableRecordingKey,
+              recordingKey == key, begin(link.targetKey) else { return }
+        let token = generation
         undoTask?.cancel()
         undoable = nil
-        defer { busyKeys.remove(link.targetKey) }
+        undoableRecordingKey = nil
+        defer { if token == generation { busyKeys.remove(link.targetKey) } }
         do {
             let candidate = ScarecrowPriorContextCandidate(
                 targetKey: link.targetKey, title: link.title, date: link.date, address: link.address)
-            replace(try await service.decide(address: address, candidate: candidate, state: .confirmed))
+            let response = try await service.decide(
+                address: address, expectedRecordingKey: key, candidate: candidate, state: .confirmed)
+            guard token == generation, recordingKey == key, response.recordingKey == key else { return }
+            replace(response.link)
         } catch {
+            guard token == generation, recordingKey == key else { return }
             errorMessage = "Couldn't restore the link."
         }
     }
@@ -276,12 +384,17 @@ public final class ScarecrowRecordingLinksModel: ObservableObject {
 
     private func decidePending(_ candidate: ScarecrowPriorContextCandidate,
                                _ state: ScarecrowPriorContextLink.State) async {
-        guard begin(candidate.targetKey) else { return }
-        defer { busyKeys.remove(candidate.targetKey) }
+        guard let key = recordingKey, begin(candidate.targetKey) else { return }
+        let token = generation
+        defer { if token == generation { busyKeys.remove(candidate.targetKey) } }
         do {
-            replace(try await service.decide(address: address, candidate: candidate, state: state))
+            let response = try await service.decide(
+                address: address, expectedRecordingKey: key, candidate: candidate, state: state)
+            guard token == generation, recordingKey == key, response.recordingKey == key else { return }
+            replace(response.link)
             pending.removeAll { $0.targetKey == candidate.targetKey }
         } catch {
+            guard token == generation, recordingKey == key else { return }
             errorMessage = "Couldn't save. Try again."
         }
     }
@@ -293,6 +406,15 @@ public final class ScarecrowRecordingLinksModel: ObservableObject {
         return true
     }
 
+    private func acceptIdentity(_ key: String) -> Bool {
+        if let current = recordingKey, current != key {
+            invalidateContext()
+            return false
+        }
+        recordingKey = key
+        return true
+    }
+
     private func replace(_ link: ScarecrowPriorContextLink) {
         if let index = links.firstIndex(where: { $0.targetKey == link.targetKey }) {
             links[index] = link
@@ -301,13 +423,28 @@ public final class ScarecrowRecordingLinksModel: ObservableObject {
         }
     }
 
-    private func offerUndo(_ link: ScarecrowPriorContextLink) {
+    private func offerUndo(_ link: ScarecrowPriorContextLink, recordingKey: String) {
         undoTask?.cancel()
         undoable = link
+        undoableRecordingKey = recordingKey
         undoTask = Task { [weak self] in
             try? await Task.sleep(for: Self.undoWindow)
             guard !Task.isCancelled else { return }
             self?.undoable = nil
+            self?.undoableRecordingKey = nil
         }
+    }
+
+    private func invalidateContext() {
+        generation += 1
+        undoTask?.cancel()
+        undoTask = nil
+        undoable = nil
+        undoableRecordingKey = nil
+        busyKeys = []
+        errorMessage = nil
+        recordingKey = nil
+        links = []
+        pending = []
     }
 }

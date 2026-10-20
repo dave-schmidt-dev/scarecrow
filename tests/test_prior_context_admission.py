@@ -120,6 +120,40 @@ def test_confirmed_link_appends_fenced_block_and_evidence(library):
     assert FENCE_OPEN in value["synthesis_prompt"]
 
 
+def test_configured_poststop_budget_and_actual_chars_are_frozen(library, monkeypatch):
+    from scarecrow.config import config
+
+    store, session, job, earlier = library
+    monkeypatch.setattr(config, "PRIOR_CONTEXT_POSTSTOP_MAX_CHARS", 500)
+    record_decision(
+        session, Link(recording_key(earlier), CONFIRMED, address=earlier.name)
+    )
+    value = _admit(store, session, job, context_budget=8192).to_dict()
+    evidence = value["prior_context"]
+    rendered = value["context"].split("Permanent hint\n\n", 1)[1]
+    assert evidence["budget_chars"] == 500
+    assert evidence["chars"] == len(rendered) <= 500
+
+
+def test_budget_dropped_links_record_zero_actual_chars(library, monkeypatch):
+    from scarecrow.config import config
+
+    store, session, job, earlier = library
+    key = recording_key(earlier)
+    monkeypatch.setattr(config, "PRIOR_CONTEXT_POSTSTOP_MAX_CHARS", 0)
+    record_decision(session, Link(key, CONFIRMED, address=earlier.name))
+    value = _admit(store, session, job, context_budget=8192).to_dict()
+    assert value["context"] == "Permanent hint"
+    assert value["prior_context"] == {
+        "schema": 1,
+        "used_link_keys": [],
+        "dropped_link_keys": [key],
+        "chars": 0,
+        "unavailable_link_keys": [],
+        "budget_chars": 0,
+    }
+
+
 def test_link_survives_rename_of_the_earlier_recording(library):
     store, session, job, earlier = library
     record_decision(

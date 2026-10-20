@@ -18,6 +18,9 @@ import hashlib
 import json
 import logging
 import math
+import os
+import stat
+from dataclasses import dataclass
 from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_bytes
@@ -41,6 +44,33 @@ FILLED, EMPTY, SKIPPED, FAILED, NOT_ATTEMPTED = (
 STATUSES = (FILLED, EMPTY, SKIPPED, FAILED, NOT_ATTEMPTED)
 # A rerun leaves these alone; ``failed`` and ``not_attempted`` are retried.
 TERMINAL = frozenset({FILLED, EMPTY, SKIPPED})
+ABSENT = "absent"
+PRESENT = "present"
+UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class GapFillSnapshot:
+    """One bounded byte snapshot and the recovered rows projected from it."""
+
+    state: str
+    sha256: str | None
+    fills: tuple[dict, ...] = ()
+
+
+def _decode_rows(data: bytes) -> list[dict] | None:
+    """Parse and validate one already-read sidecar byte string."""
+    if len(data) > MAX_BYTES:
+        return None
+    try:
+        rows = [json.loads(line) for line in data.splitlines() if line.strip()]
+    except (ValueError, RecursionError, OverflowError):
+        return None
+    if len(rows) > MAX_ROWS or not all(_valid_row(row) for row in rows):
+        return None
+    if len({row["interval_id"] for row in rows}) != len(rows):
+        return None
+    return rows
 
 
 def gaps_digest(session_dir: Path | str) -> str | None:
@@ -76,7 +106,10 @@ def interval_id(gap: dict) -> str:
 
 def valid_seconds(value: object) -> bool:
     """Whether ``value`` is a finite, non-negative int or float (not a bool)."""
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+    try:
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
 
 
 def _valid_row(row: object) -> bool:
@@ -108,15 +141,10 @@ def load_rows(session_dir: Path | str) -> list[dict] | None:
             data = handle.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
             return None
-        rows = [json.loads(line) for line in data.splitlines() if line.strip()]
-    except (OSError, ValueError, RecursionError):
+    except OSError:
         log.debug("gap fill sidecar unreadable", exc_info=True)
         return None
-    if len(rows) > MAX_ROWS or not all(_valid_row(row) for row in rows):
-        return None
-    if len({row["interval_id"] for row in rows}) != len(rows):
-        return None
-    return rows
+    return _decode_rows(data)
 
 
 def write_rows(session_dir: Path | str, rows: list[dict]) -> None:
@@ -136,21 +164,74 @@ def write_rows(session_dir: Path | str, rows: list[dict]) -> None:
     atomic_write_bytes(Path(session_dir) / SIDECAR_NAME, data)
 
 
-def read_gap_fills(session_dir: Path | str) -> list[dict]:
-    """Recovered windows to overlay on a transcript, in session-clock order.
+def read_gap_fill_snapshot(session_dir: Path | str) -> GapFillSnapshot:
+    """Read sidecar bytes once, then hash and project from that same snapshot.
 
-    Returns the ``filled`` rows only, and only while ``stt_gaps.json`` still
-    hashes to the digest the rows answered. Never raises.
+    Missing is distinct from a present empty file. Readable malformed or stale
+    bytes retain their digest but produce no fills. Unsafe, oversized, or
+    unstable files are unavailable and produce no digest or fills. Never raises.
     """
+    path = Path(session_dir) / SIDECAR_NAME
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
     try:
-        rows = load_rows(session_dir)
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return GapFillSnapshot(ABSENT, None)
+    except OSError:
+        log.debug("gap fill sidecar unavailable", exc_info=True)
+        return GapFillSnapshot(UNAVAILABLE, None)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_BYTES:
+            return GapFillSnapshot(UNAVAILABLE, None)
+        data = bytearray()
+        while len(data) <= MAX_BYTES:
+            chunk = os.read(fd, min(65536, MAX_BYTES + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+        after = os.fstat(fd)
+        identity_before = (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        )
+        identity_after = (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        )
+        if (
+            len(data) > MAX_BYTES
+            or identity_before != identity_after
+            or len(data) != after.st_size
+        ):
+            return GapFillSnapshot(UNAVAILABLE, None)
+        raw = bytes(data)
+        sidecar_digest = hashlib.sha256(raw).hexdigest()
+        rows = _decode_rows(raw)
+        if rows is None:
+            return GapFillSnapshot(PRESENT, sidecar_digest)
         if not rows:
-            return []
+            return GapFillSnapshot(PRESENT, sidecar_digest)
         digest = gaps_digest(session_dir)
         if digest is None or any(row["gaps_sha256"] != digest for row in rows):
-            return []
+            return GapFillSnapshot(PRESENT, sidecar_digest)
         fills = [r for r in rows if r["status"] == FILLED and r["text"].strip()]
-        return sorted(fills, key=lambda r: r["start_s"])
-    except Exception:
+        return GapFillSnapshot(
+            PRESENT, sidecar_digest, tuple(sorted(fills, key=lambda r: r["start_s"]))
+        )
+    except (OSError, ValueError, RecursionError):
         log.debug("gap fills unavailable", exc_info=True)
-        return []
+        return GapFillSnapshot(UNAVAILABLE, None)
+    finally:
+        os.close(fd)
+
+
+def read_gap_fills(session_dir: Path | str) -> list[dict]:
+    """Recovered windows to overlay on a transcript, in session-clock order."""
+    return list(read_gap_fill_snapshot(session_dir).fills)

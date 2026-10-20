@@ -25,6 +25,8 @@ _OVERRIDE_ENV_VARS = (
     "SCARECROW_VAD_MIC_ABS_ENERGY_FLOOR",
     "SCARECROW_LIVE_SUMMARY",
     "SCARECROW_LIVE_SUMMARY_GGUF",
+    "SCARECROW_PRIOR_CONTEXT_POSTSTOP_MAX_CHARS",
+    "SCARECROW_PRIOR_CONTEXT_LIVE_MAX_CHARS",
     "LOCAL_MODELS_DIR",
 )
 
@@ -467,3 +469,34 @@ def test_service_settings_default_off_and_loopback_validated(
         monkeypatch.setenv("SCARECROW_SUMMARIZER_SERVICE_ENDPOINT", bad)
         with pytest.raises(ValueError, match="SERVICE_ENDPOINT"):
             Config()
+
+
+def test_prior_context_character_budget_defaults_and_env_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = Config()
+    assert cfg.PRIOR_CONTEXT_POSTSTOP_MAX_CHARS == 8000
+    assert cfg.PRIOR_CONTEXT_LIVE_MAX_CHARS == 2400
+
+    monkeypatch.setenv("SCARECROW_PRIOR_CONTEXT_POSTSTOP_MAX_CHARS", "6400")
+    monkeypatch.setenv("SCARECROW_PRIOR_CONTEXT_LIVE_MAX_CHARS", "1800")
+    cfg = Config()
+    assert cfg.PRIOR_CONTEXT_POSTSTOP_MAX_CHARS == 6400
+    assert cfg.PRIOR_CONTEXT_LIVE_MAX_CHARS == 1800
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "ceiling"),
+    [
+        ("SCARECROW_PRIOR_CONTEXT_POSTSTOP_MAX_CHARS", "8001", "8000"),
+        ("SCARECROW_PRIOR_CONTEXT_POSTSTOP_MAX_CHARS", "nope", "integer"),
+        ("SCARECROW_PRIOR_CONTEXT_LIVE_MAX_CHARS", "12289", "12288"),
+        ("SCARECROW_PRIOR_CONTEXT_LIVE_MAX_CHARS", "-1", "between 0"),
+    ],
+)
+def test_prior_context_character_budgets_reject_out_of_range_values(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str, ceiling: str
+) -> None:
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=ceiling):
+        Config()

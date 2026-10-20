@@ -89,7 +89,7 @@ extension ScarecrowMacContentView {
 
     var recorderConnectionStatus: some View {
         HStack(spacing: ScarecrowDesign.Spacing.s) {
-            ProgressView().controlSize(.small)
+            ScarecrowMotifView(motif: .loadingWheatGrowth, size: 20, isDecorative: true)
             Text(recorderProgressLine)
                 .scarecrowFont(.caption)
                 .foregroundStyle(Color.scarecrowTextSecondary)

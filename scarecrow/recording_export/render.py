@@ -39,6 +39,7 @@ class ExportOptions:
     notes: bool
     tasks: bool
     participants: bool
+    references: bool = False
 
     def __post_init__(self):
         if self.format not in {"md", "txt", "json", "srt", "vtt"} or any(
@@ -51,8 +52,13 @@ class ExportOptions:
     @classmethod
     def from_dict(cls, value: object) -> ExportOptions:
         """Reject unknown, missing and coercible option fields."""
-        if not isinstance(value, dict) or set(value) != set(cls.__dataclass_fields__):
-            raise DocumentValidationError("export options require exactly seven fields")
+        if not isinstance(value, dict) or set(value) not in (
+            set(cls.__dataclass_fields__),
+            set(cls.__dataclass_fields__) - {"references"},
+        ):
+            raise DocumentValidationError(
+                "export options require seven or eight fields"
+            )
         try:
             return cls(**value)
         except (TypeError, ValueError) as exc:
@@ -61,7 +67,15 @@ class ExportOptions:
     @property
     def digest(self) -> str:
         """Bind the format and all six inclusion switches."""
-        return sha256(canonical(asdict(self)))
+        value = asdict(self)
+        if not self.uses_references:
+            value.pop("references")
+        return sha256(canonical(value))
+
+    @property
+    def uses_references(self) -> bool:
+        """References are explicit and apply only to local document formats."""
+        return self.references and self.format in {"md", "txt", "json"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +87,9 @@ class RenderedExport:
     export_id: str
     options_digest: str
     warnings: tuple[str, ...]
+    gap_fill_state: str | None = None
+    gap_fill_sha256: str | None = None
+    references_identity_json: bytes | None = None
 
 
 def _text(value: object) -> str:
@@ -268,17 +285,29 @@ def _lines(public: dict, *, markdown: bool) -> str:
         prefix += (escape(row["speaker"]) + ": ") if row.get("speaker") else ""
         transcript.append(prefix + escape(row["text"]))
     section("Transcript", transcript)
+    if public.get("references"):
+        # A literal JSON block preserves complete owner metadata and prevents
+        # catalog text/URLs from becoming Markdown instructions or embedded HTML.
+        text = json.dumps(
+            public["references"], ensure_ascii=False, sort_keys=True, indent=2
+        )
+        if markdown:
+            fence = "`" * (
+                max((len(run) for run in re.findall(r"`+", text)), default=0) + 3
+            )
+            section("References", [fence + "json", text, fence])
+        else:
+            section("References", [text])
     return "\n".join(output).rstrip() + "\n"
 
 
-def _fills(session_dir) -> list[dict]:
-    from scarecrow.gap_fills import read_gap_fills
-
-    return read_gap_fills(session_dir) if session_dir is not None else []
-
-
 def render_export(
-    snapshot: RecordingJobSnapshot, options: ExportOptions, *, session_dir=None
+    snapshot: RecordingJobSnapshot,
+    options: ExportOptions,
+    *,
+    session_dir=None,
+    references=None,
+    recovered=None,
 ) -> RenderedExport:
     """Render a snapshot; subtitles additionally qualify trusted raw archive I/O."""
     if not isinstance(snapshot, RecordingJobSnapshot) or not isinstance(
@@ -286,6 +315,8 @@ def render_export(
     ):
         raise DocumentValidationError("immutable snapshot and typed options required")
     value = snapshot.to_dict()
+    gap_fill_state = None
+    gap_fill_sha256 = None
     if options.format in {"srt", "vtt"}:
         from .subtitles import (
             SubtitleUnavailableError,
@@ -307,7 +338,23 @@ def render_export(
         )
         content = render_subtitles(public, options.format)
     else:
-        public = public_projection(value, options, _fills(session_dir))
+        from scarecrow.recording_recovered_intervals import (
+            read_recording_recovered_intervals,
+        )
+
+        if recovered is None:
+            recovered = read_recording_recovered_intervals(session_dir)
+        gap_fill_state = recovered.sidecar_state
+        gap_fill_sha256 = recovered.sidecar_sha256
+        public = public_projection(value, options, recovered.export_rows())
+        if options.uses_references:
+            from scarecrow.enrichment.export_snapshot import ExportReferences
+
+            if not isinstance(references, ExportReferences):
+                raise DocumentValidationError("frozen reference evidence required")
+            public["references"] = references.rows
+            if references.identity["state"] in {"stale", "unavailable"}:
+                public["warnings"].append("references_unavailable")
         content = (
             (
                 json.dumps(public, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
@@ -326,10 +373,21 @@ def render_export(
         "options_digest": options.digest,
         "public_digest": sha256(canonical(public)),
     }
+    if gap_fill_state is not None:
+        identity["gap_fill_sidecar"] = {
+            "state": gap_fill_state,
+            "sha256": gap_fill_sha256,
+        }
+    references_identity = references.identity_json if options.uses_references else None
+    if references_identity is not None:
+        identity["enrichment"] = json.loads(references_identity)
     return RenderedExport(
         content,
         options.format,
         sha256(canonical(identity)),
         options.digest,
         tuple(public["warnings"]),
+        gap_fill_state,
+        gap_fill_sha256,
+        references_identity,
     )

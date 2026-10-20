@@ -81,7 +81,9 @@ struct ScarecrowRecordingLibraryView: View {
                 }, recover: recover, runtimeState: runtimeState,
                    readingAnchor: Binding(get: { library.readingState.detailAnchors[selectedID ?? ""] },
                                           set: { if let anchor = $0, !detail.isLoading { library.setDetailAnchor(anchor, address: selectedID ?? "") } }),
-                   participantBridge: client.bridge, voiceReview: { label in
+                   participantBridge: client.bridge,
+                   priorContextCapabilities: capabilities,
+                   voiceReview: { label in
                     voiceCache.viewModel(capabilities: capabilities, bridge: client.bridge,
                                          recordingID: selectedID ?? "", label: label)
                 })
@@ -89,9 +91,7 @@ struct ScarecrowRecordingLibraryView: View {
                 HStack {
                     Text("Library").scarecrowFont(.title2)
                     Spacer()
-                    Button("Refresh", systemImage: "arrow.clockwise") { library.refresh() }
-                        .buttonStyle(ScarecrowMacActionButtonStyle()).disabled(library.isRefreshing || exportPending)
-                        .accessibilityIdentifier("scarecrow.recordings.refresh")
+                    refreshButton
                 }
                 TextField("Search title or transcript", text: Binding(get: { library.query }, set: { value in library.search(value) }))
                     .textFieldStyle(.roundedBorder)
@@ -104,7 +104,7 @@ struct ScarecrowRecordingLibraryView: View {
                 .disabled(exportPending)
                 .accessibilityIdentifier("scarecrow.recordings.filter")
                 if library.isRefreshing { ProgressView("Refreshing recordings…") }
-                if library.isSearching { ProgressView("Searching corrected transcripts…") }
+                searchProgress
                 if let error = library.errorMessage { Text(error).foregroundStyle(Color.scarecrowError) }
                 if let error = library.searchError { Text(error).foregroundStyle(Color.scarecrowError) }
                 if library.searchIncomplete { Text("Results are incomplete; some recording text could not be searched.").foregroundStyle(Color.scarecrowError) }
@@ -280,6 +280,28 @@ struct ScarecrowRecordingLibraryView: View {
         panel.begin { result in
             guard result == .OK, let url = panel.url else { return }
             Task { await trash.locate(pending, selected: url); library.refresh() }
+        }
+    }
+
+    private var refreshButton: some View {
+        Button { library.refresh() } label: {
+            HStack(spacing: ScarecrowDesign.Spacing.xs) {
+                ScarecrowMotifView(motif: .refreshArrow, size: 20, isDecorative: true)
+                Text("Refresh")
+            }
+        }
+        .buttonStyle(ScarecrowMacActionButtonStyle())
+        .disabled(library.isRefreshing || exportPending)
+        .accessibilityIdentifier("scarecrow.recordings.refresh")
+    }
+
+    @ViewBuilder
+    private var searchProgress: some View {
+        if library.isSearching {
+            HStack(spacing: ScarecrowDesign.Spacing.xs) {
+                ScarecrowMotifView(motif: .waitSearch, size: 20, isDecorative: true)
+                Text("Searching corrected transcripts…")
+            }
         }
     }
 

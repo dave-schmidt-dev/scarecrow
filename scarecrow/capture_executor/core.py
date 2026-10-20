@@ -251,7 +251,11 @@ class HeadlessCaptureExecutor(
 
             cfg = self._default_cfg()
             detector = det(runtime, cfg)
-            self.live_turn_sink = LiveSessionBinder(publisher, detector=detector)
+            self.live_turn_sink = LiveSessionBinder(
+                publisher,
+                detector=detector,
+                enrichment=getattr(runtime, "enrichment", None),
+            )
             if getattr(cfg, "LIVE_SUMMARY", False):
                 self.live_summary_scheduler = LiveSummaryScheduler(
                     gguf_path=cfg.LIVE_SUMMARY_GGUF,

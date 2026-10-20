@@ -171,6 +171,31 @@ def test_guarded_revalidation_rejects_changes_during_off_lock_render(
     assert not (session / "exports").exists()
 
 
+def test_gap_fill_sidecar_change_after_off_lock_render_blocks_publication(
+    tmp_path, monkeypatch
+):
+    store, session = seed(tmp_path)
+    sidecar = session / "stt_gap_fills.jsonl"
+    sidecar.write_bytes(b"{malformed but readable}\n")
+    render = storage.render_export
+    calls = 0
+
+    def alter(snapshot, chosen, **kwargs):
+        nonlocal calls
+        result = render(snapshot, chosen, **kwargs)
+        calls += 1
+        if calls == 1:
+            sidecar.write_bytes(b"{different malformed bytes}\n")
+        return result
+
+    monkeypatch.setattr(storage, "render_export", alter)
+    with pytest.raises(DocumentConflictError, match="recovered text changed"):
+        export(store)
+    # Rendering stays off lock; revalidation checks the frozen byte identity.
+    assert calls == 1
+    assert not (session / "exports").exists()
+
+
 def test_traversal_stale_guards_and_live_owner_refuse_before_writes(tmp_path):
     store, session = seed(tmp_path)
     with pytest.raises(DocumentValidationError):

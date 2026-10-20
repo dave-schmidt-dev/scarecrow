@@ -48,11 +48,18 @@ struct ScarecrowRecordingDefaultsSettingsCard: View {
                     .foregroundStyle(Color.scarecrowTextSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
+                ScarecrowEnrichmentSettingsSection(model: model.enrichmentConfiguration)
+                Divider().overlay(Color.scarecrowBorder)
+
                 Toggle("Automatically title completed recordings", isOn: $automaticTitles)
                     .accessibilityIdentifier("scarecrow.settings.recordingDefaults.automaticTitles")
                     .onChange(of: automaticTitles) { _, enabled in model.recordingDefaultsStore.saveAutomaticTitles(enabled) }
                 Text("Uses the selected local model. Manual titles are always kept.")
                     .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                if model.supportsPriorContext {
+                    Divider().overlay(Color.scarecrowBorder)
+                    ScarecrowPriorContextSettingsToggle()
+                }
                 Divider().overlay(Color.scarecrowBorder)
 
                 VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {

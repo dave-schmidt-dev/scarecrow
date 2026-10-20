@@ -64,7 +64,20 @@ def test_process_step_list_replaces_the_single_caption() -> None:
     assert (
         "ScarecrowProcessStepsView(steps: steps, reduceMotion: reduceMotion)" in panel
     )
-    assert 'Label(progress, systemImage: "arrow.triangle.2.circlepath")' in panel
+    # The approved decorative loading motif leaves the actual progress text
+    # exposed to accessibility instead of substituting an icon-only caption.
+    progress = panel.split("if let progress {", 1)[1].split("if showsFailureAction", 1)[
+        0
+    ]
+    assert "ScarecrowMotifView(motif: .loadingWheatGrowth," in progress
+    assert "isDecorative: true" in progress
+    assert "Text(progress)" in progress
+    assert ".accessibilityHidden(true)" not in progress
+    motif = (
+        Path(__file__).resolve().parents[1]
+        / "native/ScarecrowMac/Views/ScarecrowMotifView.swift"
+    ).read_text()
+    assert ".accessibilityHidden(isDecorative)" in motif
     assert 'accessibilityIdentifier("scarecrow.processing.progress")' in panel
     assert 'accessibilityIdentifier("scarecrow.processing.panel")' in panel
     assert 'accessibilityIdentifier("scarecrow.processing.panel.close")' in panel

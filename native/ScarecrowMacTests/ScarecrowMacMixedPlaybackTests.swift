@@ -44,6 +44,34 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
     private func write(_ value: [String: Any], to session: URL) throws {
         try JSONSerialization.data(withJSONObject: value).write(to: session.appendingPathComponent("mixed_alignment.json"))
     }
+    private func writeSupportRegistry(
+        _ session: URL,
+        role: String = "aec_near_support",
+        status: String = "writing",
+        contexts: [[String: Any]]? = nil
+    ) throws {
+        let context: [String: Any] = [
+            "recording_id": "recording", "capture_generation": 1,
+            "source": "mic", "segment_id": "1", "audio_asset_id": "aec_near_input",
+            "clock_epoch_id": "epoch", "sample_rate": rate, "channel_layout": ["ch0"],
+            "config_digest": String(repeating: "a", count: 64),
+            "routing_revision": NSNull(), "aec_revision": "webrtc-aec3-near-input-v1"
+        ]
+        let asset: [String: Any] = [
+            "audio_asset_id": "aec_near_input", "source": "mic", "segment_id": "1",
+            "sample_rate": rate, "channel_layout": ["ch0"], "written_frames": 0,
+            "terminal_status": status,
+            "unknown_reason": status == "complete" ? NSNull() : "support writer active",
+            "contexts": contexts ?? [context], "asset_role": role,
+            "provenance_file": "aec_near_input.provenance.jsonl",
+            "provenance_sha256": status == "complete" ? String(repeating: "a", count: 64) : NSNull()
+        ]
+        let registry: [String: Any] = [
+            "schema_version": 1, "recording_id": "recording", "assets": [asset]
+        ]
+        try JSONSerialization.data(withJSONObject: registry)
+            .write(to: session.appendingPathComponent("archive_spans.json"))
+    }
     private func scan(_ session: URL, frames: [String: Int] = ["audio": 8_000, "audio_sys": 4_000]) -> ScarecrowMacRecordingAudioInventory {
         let rate = rate
         return ScarecrowMacRecordingAudioInventory.scan(
@@ -109,6 +137,115 @@ final class ScarecrowMacMixedPlaybackTests: XCTestCase {
         let other = try scratch()
         let segmented = try session(other, files: ["audio.wav", "audio_seg2.wav", "audio_sys.wav"]); try write(verdict(), to: segmented)
         XCTAssertEqual(scan(segmented).mixed?.unavailableReason, "Audio changed after its timing was recorded.")
+    }
+
+    func testTypedAecSupportAssetDoesNotBecomeAPlaybackChannel() throws {
+        let session = try session(scratch()); try write(verdict(), to: session)
+        try Data([0]).write(to: session.appendingPathComponent("aec_near_input.wav"))
+        try writeSupportRegistry(session)
+        let inventory = scan(session)
+        XCTAssertEqual(inventory.channels.map(\.name), ["mic", "sys"])
+        XCTAssertNotNil(inventory.mixed?.mix)
+    }
+
+    func testUnexplainedSupportNamespaceInvalidatesInventory() throws {
+        let session = try session(scratch()); try write(verdict(), to: session)
+        try Data([0]).write(to: session.appendingPathComponent("aec_near_input.wav"))
+        XCTAssertEqual(
+            scan(session).unavailableReason,
+            "Recording audio inventory is unavailable."
+        )
+        try writeSupportRegistry(session, role: "raw_audio")
+        XCTAssertEqual(
+            scan(session).unavailableReason,
+            "Recording audio inventory is unavailable."
+        )
+    }
+
+    func testTypedIncompleteSupportTempAllowsRawMixedWithoutBecomingAChannel() throws {
+        let session = try session(scratch()); try write(verdict(), to: session)
+        try writeSupportRegistry(session, status: "incomplete")
+        let nonce = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        for name in [
+            ".aec_near_input.wav.\(nonce).tmp",
+            ".aec_near_input.provenance.jsonl.\(nonce).tmp"
+        ] {
+            try Data([0]).write(to: session.appendingPathComponent(name))
+        }
+        let inventory = scan(session)
+        XCTAssertEqual(inventory.channels.map(\.name), ["mic", "sys"])
+        XCTAssertNotNil(inventory.mixed?.mix)
+    }
+
+    func testSupportTempsRequireAnExactRegistryExplanation() throws {
+        let cases: [(name: String, registry: Bool, role: String, status: String, suffix: String)] = [
+            ("orphan", false, "aec_near_support", "incomplete", "wav.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp"),
+            ("wrong-role", true, "raw_audio", "incomplete", "wav.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp"),
+            ("wrong-state", true, "aec_near_support", "complete", "wav.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp"),
+            ("malformed", true, "aec_near_support", "incomplete", "wav.not-a-nonce.tmp"),
+            ("unrelated", true, "aec_near_support", "incomplete", "")
+        ]
+        for item in cases {
+            let session = try session(scratch()); try write(verdict(), to: session)
+            if item.registry { try writeSupportRegistry(session, role: item.role, status: item.status) }
+            if item.name == "unrelated" {
+                try Data([0]).write(to: session.appendingPathComponent("unrelated.tmp"))
+            } else {
+                try Data([0]).write(to: session.appendingPathComponent(".aec_near_input." + item.suffix))
+            }
+            XCTAssertEqual(
+                scan(session).unavailableReason,
+                item.name == "orphan" || item.name == "wrong-role" || item.name == "wrong-state"
+                    ? "Recording audio inventory is unavailable."
+                    : "Recording audio is incomplete or still owned by processing.",
+                item.name)
+        }
+    }
+
+    func testSupportTempKindsRejectDuplicatesAndUnproducedFlacTemps() throws {
+        let duplicate = try session(scratch()); try write(verdict(), to: duplicate)
+        try writeSupportRegistry(duplicate, status: "incomplete")
+        for nonce in ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"] {
+            try Data([0]).write(to: duplicate.appendingPathComponent(
+                ".aec_near_input.wav.\(nonce).tmp"))
+        }
+        XCTAssertEqual(
+            scan(duplicate).unavailableReason,
+            "Recording audio inventory is unavailable.",
+            "Two WAV writer temps are duplicate audio evidence")
+
+        let collision = try session(scratch()); try write(verdict(), to: collision)
+        try writeSupportRegistry(collision, status: "incomplete")
+        try Data([0]).write(to: collision.appendingPathComponent("aec_near_input.wav"))
+        try Data([0]).write(to: collision.appendingPathComponent(
+            ".aec_near_input.wav.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp"))
+        XCTAssertEqual(
+            scan(collision).unavailableReason,
+            "Recording audio inventory is unavailable.",
+            "A final WAV and active WAV temp cannot share one registry row")
+
+        let flac = try session(scratch()); try write(verdict(), to: flac)
+        try writeSupportRegistry(flac, status: "incomplete")
+        try Data([0]).write(to: flac.appendingPathComponent(
+            ".aec_near_input.flac.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp"))
+        XCTAssertEqual(
+            scan(flac).unavailableReason,
+            "Recording audio is incomplete or still owned by processing.",
+            "The support writer never produces FLAC temps")
+    }
+
+    func testSupportTempSymlinkIsRejected() throws {
+        let session = try session(scratch()); try write(verdict(), to: session)
+        try writeSupportRegistry(session, status: "incomplete")
+        let target = session.appendingPathComponent("target")
+        try Data([0]).write(to: target)
+        try FileManager.default.createSymbolicLink(
+            at: session.appendingPathComponent(
+                ".aec_near_input.wav.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp"),
+            withDestinationURL: target)
+        XCTAssertEqual(
+            scan(session).unavailableReason,
+            "Recording audio inventory is unavailable.")
     }
 
     func testCompositionPlacesTheLaterSourceAtItsOffset() async throws {

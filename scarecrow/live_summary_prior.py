@@ -2,9 +2,9 @@
 
 The scheduler polls the recording's ``prior_context.json`` sidecar (a stat
 per poll; it reparses only when the file changes) and keeps a fenced block of
-at most 1,200 chars. The block is appended to every live system prompt, and
-its digest joins the context signature, so a link change, and only a link
-change, triggers a context rebase.
+at most the configured 2,400 chars (within a 12 KiB rebase ceiling). It is
+appended to every live system prompt, and its digest joins the context
+signature, so a link change, and only a link change, triggers a context rebase.
 
 The live block carries decisions and open tasks only, never excerpts:
 excerpt choice depends on the growing transcript, which would change the
@@ -19,6 +19,8 @@ import hashlib
 import logging
 from pathlib import Path
 
+from scarecrow.config import config
+from scarecrow.live_summary_context import CONTEXT_REBASE_INPUT_BYTES
 from scarecrow.prior_context.block import LIVE_MAX_CHARS, build_block
 from scarecrow.prior_context.library import is_available, resolve
 from scarecrow.prior_context.signature import read_cached
@@ -27,7 +29,7 @@ from scarecrow.prior_context.store import FILENAME, read_links
 log = logging.getLogger(__name__)
 
 
-def live_prior_block(session_dir: Path) -> str:
+def live_prior_block(session_dir: Path, max_chars: int | None = None) -> str:
     """Return the live block for *session_dir* (``""`` without usable links)."""
     session_dir = Path(session_dir)
     links = read_links(session_dir).confirmed()
@@ -41,7 +43,11 @@ def live_prior_block(session_dir: Path) -> str:
         signature = read_cached(path)
         if signature is not None and signature.recording_key == link.target_key:
             sources.append(signature.source())
-    return build_block(sources, terms=(), max_chars=LIVE_MAX_CHARS).text
+    budget = config.PRIOR_CONTEXT_LIVE_MAX_CHARS if max_chars is None else max_chars
+    budget = max(0, min(LIVE_MAX_CHARS, int(budget)))
+    return build_block(
+        sources, terms=(), max_chars=budget, max_bytes=CONTEXT_REBASE_INPUT_BYTES
+    ).text
 
 
 def prior_digest(block: str) -> str:

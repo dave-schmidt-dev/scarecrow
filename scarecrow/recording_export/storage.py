@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import json
 import os
 import stat
 import uuid
@@ -145,7 +146,7 @@ def _existing(root_fd, export_id, name, content, manifest):
         os.close(fd)
 
 
-def _publish(store, session, artifact, receipt):
+def _publish(store, session, artifact, receipt, *, revalidate=lambda: None):
     root_fd = lock_fd = stage_fd = None
     stage = None
     name = f"recording.{artifact.format}"
@@ -177,6 +178,7 @@ def _publish(store, session, artifact, receipt):
                 "export publication busy; retry unchanged intent"
             ) from exc
         if _existing(root_fd, artifact.export_id, name, artifact.content, manifest):
+            revalidate()
             return receipt
         _budget(root_fd, len(artifact.content) + len(manifest))
         stage = ".stage-" + uuid.uuid4().hex
@@ -188,6 +190,7 @@ def _publish(store, session, artifact, receipt):
         _write_file(stage_fd, "manifest.json", manifest)
         full_fsync(stage_fd)
         with store._publish():
+            revalidate()
             # A cooperating publisher holds this same root lock; existing good
             # bundles are nonempty and never replaced by a directory rename.
             if _existing(root_fd, artifact.export_id, name, artifact.content, manifest):
@@ -208,6 +211,22 @@ def _publish(store, session, artifact, receipt):
         for fd in (lock_fd, root_fd, session_fd):
             if fd is not None:
                 os.close(fd)
+
+
+def _evidence(store, session, snapshot, options):
+    """Freeze exact optional evidence without rendering or creating enrichment state."""
+    references = recovered = None
+    if options.format not in {"srt", "vtt"}:
+        from scarecrow.recording_recovered_intervals import (
+            read_recording_recovered_intervals,
+        )
+
+        recovered = read_recording_recovered_intervals(session)
+        if options.uses_references:
+            from scarecrow.enrichment.export_snapshot import freeze_export_references
+
+            references = freeze_export_references(store, session, snapshot)
+    return references, recovered
 
 
 def create_export(
@@ -240,7 +259,14 @@ def create_export(
             expected_source_sha256,
             expected_projection_digest,
         )
-    artifact = render_export(snapshot, options, session_dir=session)
+        references, recovered = _evidence(store, session, snapshot, options)
+    artifact = render_export(
+        snapshot,
+        options,
+        session_dir=session,
+        references=references,
+        recovered=recovered,
+    )
     value = snapshot.to_dict()
     receipt = {
         "schema_version": SCHEMA_VERSION,
@@ -257,24 +283,40 @@ def create_export(
         "sha256": sha256(artifact.content),
         "warnings": list(artifact.warnings),
     }
+    if artifact.gap_fill_state is not None:
+        receipt["gap_fill_sidecar"] = {
+            "state": artifact.gap_fill_state,
+            "sha256": artifact.gap_fill_sha256,
+        }
+    if artifact.references_identity_json is not None:
+        receipt["enrichment"] = json.loads(artifact.references_identity_json)
+
+    def revalidate():
+        current = _snapshot(
+            store,
+            recording_id,
+            expected_revision,
+            expected_source_sha256,
+            expected_projection_digest,
+        )
+        if current.canonical_json != snapshot.canonical_json:
+            raise DocumentConflictError(
+                "effective export snapshot changed during rendering"
+            )
+        if _evidence(store, session, current, options) != (references, recovered):
+            raise DocumentConflictError(
+                "reference or recovered text changed during rendering"
+            )
+        if (
+            options.format in {"srt", "vtt"}
+            and render_export(current, options, session_dir=session) != artifact
+        ):
+            raise DocumentConflictError("archive proof changed during rendering")
+
     try:
         with store._lock_session(session):
-            current = _snapshot(
-                store,
-                recording_id,
-                expected_revision,
-                expected_source_sha256,
-                expected_projection_digest,
-            )
-            if current.canonical_json != snapshot.canonical_json:
-                raise DocumentConflictError(
-                    "effective export snapshot changed during rendering"
-                )
-            if render_export(current, options, session_dir=session) != artifact:
-                raise DocumentConflictError(
-                    "archive proof or recovered text changed during rendering"
-                )
-            return _publish(store, session, artifact, receipt)
+            revalidate()
+            return _publish(store, session, artifact, receipt, revalidate=revalidate)
     except OSError as exc:
         raise DocumentValidationError(
             "export publication failed; prior output retained"

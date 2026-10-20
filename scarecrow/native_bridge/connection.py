@@ -141,6 +141,8 @@ class ConnectionMixin:
                     "recording_documents",
                     "recording_voices_v1",
                     "recording_snapshot_v1",
+                    "prior_context_v1",
+                    "recording_enrichment_v1",
                     "voice_clip_transport_v1",
                     "voice_inference_v1",
                     "recording_search",

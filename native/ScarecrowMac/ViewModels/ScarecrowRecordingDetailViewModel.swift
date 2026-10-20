@@ -43,6 +43,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             }
         }
     }
+    let references = ScarecrowEnrichmentModel()
     @Published private(set) var exportModel: ScarecrowRecordingExportViewModel?
     @Published private(set) var reportModel: ScarecrowRecordingReportViewModel?
     @Published private(set) var sourceSummary: String?
@@ -53,6 +54,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     @Published private(set) var summaryVersionList: ScarecrowSummaryVersionList?
     @Published private(set) var summaryPreview: ScarecrowSummaryVersionPreview?
     @Published private(set) var summaryRequestInspection: ScarecrowSummaryRequestInspection?
+    let summaryRegeneration = ScarecrowSummaryRegenerationCoordinator()
     @Published private(set) var isLoadingSummaryRequests = false
     @Published private(set) var isLoadingSummaryVersions = false
     @Published private(set) var isLoadingSummaryPreview = false
@@ -69,7 +71,12 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     var pendingInlineTarget: (kind: String, text: String, entry: ScarecrowRecordingEntry?, entryID: String?)?
     private var pendingSummarySelections: [String: PendingSummarySelection] = [:]
     static let definiteRejectionCodes: Set<String> = [
-        "stale", "invalid_state", "document_validation", "document_capacity", "invalid_command"
+        ScarecrowRecorderErrorCode.stale.rawValue,
+        ScarecrowRecorderErrorCode.invalidState.rawValue,
+        ScarecrowRecorderErrorCode.documentValidation.rawValue,
+        ScarecrowRecorderErrorCode.documentCapacity.rawValue,
+        ScarecrowRecorderErrorCode.invalidCommand.rawValue,
+        ScarecrowRecorderErrorCode.nonundoableAcknowledgementRequired.rawValue,
     ]
     var generation = 0
     private var summaryActionGeneration = 0
@@ -108,6 +115,8 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             versionID: $1, expectedRevision: $2, expectedSourceSHA256: $3, mutationID: $4) }
         summaryRequestsOperation = { try await client.inspectSummaryRequests(from: $0, versionID: $1) }
         configureInline(client: client)
+        configureEnrichment(client: client)
+        summaryRegeneration.configure(client: client, namespace: namespace)
     }
 
     init(load: @escaping Load, edit: @escaping Edit, undo: @escaping Undo,
@@ -167,15 +176,18 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         generation += 1
         nonundoableExplanation = nil; acknowledgesNonundoable = false
         row = nil; document = nil; sourceSummary = nil; draft = Draft(); errorMessage = nil; isLoading = false; isSaving = false
+        references.select(address: nil)
         summaryVersionList = nil; summaryPreview = nil; summaryVersionError = nil
         summaryRequestInspection = nil; isLoadingSummaryRequests = false
         summarySelectionNeedsReload = false
         configureInline(client: client)
+        configureEnrichment(client: client)
         exportModel?.navigationChanged()
         exportModel = ScarecrowRecordingExportViewModel(client: client)
         reportModel?.navigationChanged()
         reportModel = ScarecrowRecordingReportViewModel(client: client)
         namespace = client.recordingsDirectory.standardizedFileURL.path
+        summaryRegeneration.configure(client: client, namespace: namespace)
         let loader = ScarecrowMacArtifactLoader(recordingsDirectory: client.recordingsDirectory)
         summaryLoader = { row in
             guard let artifact = row.artifacts.first(where: { $0.kind == .summary }) else { return nil }
@@ -210,6 +222,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         let token = generation
         inlineDraft = row.flatMap { inlineDrafts[draftKey($0.canonicalDirectoryName)] }; inlineStatus = nil
         self.row = row; document = nil; sourceSummary = nil; errorMessage = nil; isSaving = false
+        references.select(address: row?.canonicalDirectoryName)
         summaryVersionList = nil; summaryPreview = nil; summaryVersionError = nil
         summaryRequestInspection = nil; isLoadingSummaryRequests = false
         summarySelectionNeedsReload = false

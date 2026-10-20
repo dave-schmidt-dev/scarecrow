@@ -19,6 +19,7 @@ final class ScarecrowRecordingInlineEditingTests: XCTestCase {
         var requests: [[String: Any]] = []
         var holdNext = false
         var capacity = false
+        var capacityErrorCode = ScarecrowRecorderErrorCode.nonundoableAcknowledgementRequired.rawValue
         var held: CheckedContinuation<Void, Never>?
         var archivedNotes: [ScarecrowRecordingEntry] = []
         var transcript = "Original words"
@@ -114,7 +115,7 @@ final class ScarecrowRecordingInlineEditingTests: XCTestCase {
                         "binding_digest": current.bindingDigest, "payload_digest": current.payloadDigest,
                         "request_digest": current.requestDigest, "target_entry_ids": current.targetEntryIDs,
                         "capacity_explanation": message])
-                    throw ScarecrowBridgeClientError.commandFailed(message, code: "document_capacity")
+                    throw ScarecrowBridgeClientError.commandFailed(message, code: capacityErrorCode)
                 }
                 let receipt = ScarecrowRecordingMutationReceipt(mutationID: intent, revision: revision + 1,
                     sourceSHA256: source, timestamp: Date(), action: "human_" + (descriptor?.kind ?? "transcript"),
@@ -350,6 +351,8 @@ final class ScarecrowRecordingInlineEditingTests: XCTestCase {
         let intent = model.inlineDraft?.intentID
         XCTAssertNotNil(model.inlineDraft?.explanation)
         XCTAssertNotEqual(model.inlineStatus, "Saved")
+        XCTAssertEqual(store.transcript, "Original words")
+        XCTAssertTrue(store.receipts.isEmpty)
         for index in 0..<150 { model.setInlineText("Draft \(index)") }
         await model.flushInline(seal: true)
         XCTAssertEqual(model.inlineDraft?.intentID, intent)
@@ -361,9 +364,28 @@ final class ScarecrowRecordingInlineEditingTests: XCTestCase {
         XCTAssertNotEqual(reopened.inlineStatus, "Saved")
         await reopened.flushInline(seal: true)
         await reopened.retryInline(acknowledge: true)
+        XCTAssertTrue(store.requests.dropLast().allSatisfy { $0["acknowledge_nonundoable"] as? Bool == false })
+        XCTAssertEqual(store.requests.last?["acknowledge_nonundoable"] as? Bool, true)
+        let retries = store.requests.compactMap { ($0["human_draft"] as? [String: Any])?["intent_id"] as? String }
+        XCTAssertEqual(retries, Array(repeating: try XCTUnwrap(intent), count: retries.count))
         XCTAssertEqual(store.receipts.count, 1)
         XCTAssertEqual(store.receipts.first?.mutationID, intent)
         XCTAssertNil(reopened.inlineDraft)
+    }
+
+    func testGenericCapacityCopyCannotRequestNonundoableAcknowledgement() async {
+        let store = Store(), model = store.model()
+        store.capacity = true
+        store.capacityErrorCode = ScarecrowRecorderErrorCode.documentCapacity.rawValue
+        await model.select(store.row)
+        model.beginInline(kind: "transcript", text: "Original words", entry: model.entries[0])
+        model.setInlineText("Draft")
+
+        await model.flushInline(seal: true)
+
+        XCTAssertNil(model.inlineDraft?.explanation)
+        XCTAssertTrue(store.requests.allSatisfy { $0["acknowledge_nonundoable"] as? Bool == false })
+        XCTAssertTrue(model.inlineStatus?.contains("Acknowledge this explanation") == true)
     }
 
     func testArchivedNoteAndTaskCreateEditAndReopenUseOneCanonicalTransaction() async throws {

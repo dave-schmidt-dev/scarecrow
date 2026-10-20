@@ -1,0 +1,387 @@
+"""Runtime command contract for prior-context links and suggestions."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+import psutil
+
+from scarecrow.native_runtime import RuntimeCoordinator
+from scarecrow.prior_context.identity import recording_key
+from scarecrow.prior_context.store import (
+    CONFIRMED,
+    DENIED,
+    REMOVED,
+    Link,
+    record_decision,
+)
+from scarecrow.runtime_protocol import (
+    CommandName,
+    RuntimeCommand,
+    RuntimeErrorCode,
+    RuntimeState,
+)
+from tests._prior_context_support import make_recording
+
+
+class _Capture:
+    def __init__(self, session: Path):
+        self.session_id = str(session)
+
+    def annotation_snapshot(self):
+        events = [
+            json.loads(line)
+            for line in (Path(self.session_id) / "transcript.jsonl")
+            .read_text()
+            .splitlines()
+        ]
+        notes = [
+            {
+                "tag": event["tag"],
+                "text": event["text"],
+                "command": {
+                    "NAME": "name",
+                    "CONTEXT": "context",
+                    "SPEAKERS": "speaker",
+                }.get(event["tag"], "note"),
+            }
+            for event in events
+            if event.get("type") == "note"
+        ]
+        return {"session_id": self.session_id, "annotations": notes, "revision": 1}
+
+
+def _live_recording(
+    root: Path, name: str = "2026-10-20_10-00-00_launch-budget"
+) -> Path:
+    session = make_recording(
+        root,
+        name,
+        title="Launch budget review",
+        context="Vendor quote for the launch budget",
+        lines=[("Ana Ruiz", "The launch budget needs a vendor quote before Friday.")],
+        finished=False,
+    )
+    (session / ".active").write_text(
+        json.dumps({"pid": os.getpid(), "create_time": psutil.Process().create_time()})
+    )
+    return session
+
+
+def _command(action: str, **payload) -> RuntimeCommand:
+    return RuntimeCommand(
+        CommandName.PRIOR_CONTEXT,
+        request_id="prior-context-test",
+        payload={"action": action, **payload},
+    )
+
+
+def test_prior_context_is_archive_command_without_new_event():
+    from scarecrow.runtime_protocol import ARCHIVE_COMMANDS, EventName
+
+    assert CommandName.PRIOR_CONTEXT.value == "prior_context"
+    assert CommandName.PRIOR_CONTEXT in ARCHIVE_COMMANDS
+    assert not hasattr(EventName, "PRIOR_CONTEXT")
+
+
+def test_live_suggest_uses_annotation_snapshot_and_returns_candidates(tmp_path):
+    current = _live_recording(tmp_path)
+    earlier = make_recording(
+        tmp_path,
+        "2026-10-10_09-00-00_launch-budget",
+        title="Launch budget review",
+        context="Vendor quote for the launch budget",
+        lines=[("Ana Ruiz", "The launch budget needs a vendor quote before Friday.")],
+    )
+    runtime = RuntimeCoordinator(capture=_Capture(current), recordings_root=tmp_path)
+    runtime._state = RuntimeState.RECORDING
+    try:
+        response = runtime.dispatch(_command("suggest", limit=1))
+        assert response.ok
+        assert response.payload["recording_key"] == recording_key(current)
+        assert response.payload["complete"] is True
+        assert response.payload["suggestions"] == [
+            {
+                "target_key": recording_key(earlier),
+                "title": "Launch budget review",
+                "date": "2026-10-10",
+                "address": earlier.name,
+                "score": 1.0,
+                "families": ["participants", "title", "context", "transcript"],
+            }
+        ]
+    finally:
+        runtime.shutdown()
+
+
+def test_live_decision_does_not_read_recording_document(tmp_path, monkeypatch):
+    current = _live_recording(tmp_path)
+    earlier = make_recording(
+        tmp_path,
+        "2026-10-10_09-00-00_launch-budget",
+        title="Launch budget review",
+        context="Vendor quote for the launch budget",
+        lines=[("Ana Ruiz", "The launch budget needs a vendor quote before Friday.")],
+    )
+    runtime = RuntimeCoordinator(capture=_Capture(current), recordings_root=tmp_path)
+    runtime._state = RuntimeState.PAUSED
+    monkeypatch.setattr(
+        runtime.document_store,
+        "load_document",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("document read")
+        ),
+    )
+    try:
+        response = runtime.dispatch(
+            _command(
+                "decide",
+                expected_recording_key=recording_key(current),
+                target_key=recording_key(earlier),
+                state=CONFIRMED,
+                score=0.9,
+                families=["participants", "title"],
+            )
+        )
+        assert response.ok
+        assert response.payload["link"]["state"] == CONFIRMED
+        assert response.payload["link"]["available"] is True
+        assert (
+            json.loads((current / "prior_context.json").read_text())["links"][0][
+                "state"
+            ]
+            == CONFIRMED
+        )
+    finally:
+        runtime.shutdown()
+
+
+def test_explicit_completed_recording_supports_list_and_remove(tmp_path):
+    current = make_recording(
+        tmp_path,
+        "2026-10-20_10-00-00_launch-budget",
+        title="Current launch budget",
+        context="Vendor quote",
+    )
+    earlier = make_recording(
+        tmp_path,
+        "2026-10-10_09-00-00_launch-budget",
+        title="Launch budget review",
+        context="Vendor quote for the launch budget",
+        lines=[("Ana Ruiz", "The launch budget needs a vendor quote before Friday.")],
+    )
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    try:
+        saved = runtime.dispatch(
+            _command(
+                "decide",
+                address=current.name,
+                target_key=recording_key(earlier),
+                state=DENIED,
+            )
+        )
+        assert saved.ok and saved.payload["link"]["state"] == DENIED
+        listed = runtime.dispatch(_command("list", address=current.name))
+        assert listed.ok
+        assert listed.payload["links"][0]["state"] == DENIED
+        assert listed.payload["links"][0]["title"] == "Launch budget review"
+        removed = runtime.dispatch(
+            _command(
+                "remove",
+                address=current.name,
+                expected_recording_key=recording_key(current),
+                target_key=recording_key(earlier),
+            )
+        )
+        assert removed.ok and removed.payload["link"]["state"] == REMOVED
+    finally:
+        runtime.shutdown()
+
+
+def test_invalid_action_state_key_and_missing_remove_fail_closed(tmp_path):
+    current = _live_recording(tmp_path)
+    runtime = RuntimeCoordinator(capture=_Capture(current), recordings_root=tmp_path)
+    runtime._state = RuntimeState.RECORDING
+    try:
+        for payload in (
+            {"action": "unknown"},
+            {"action": "suggest", "limit": True},
+            {"action": "decide", "target_key": "bad", "state": CONFIRMED},
+            {"action": "decide", "target_key": "rk:" + "0" * 64, "state": "removed"},
+            {"action": "remove", "target_key": "rk:" + "0" * 64},
+            {
+                "action": "decide",
+                "target_key": "rk:" + "0" * 64,
+                "state": CONFIRMED,
+                "expected_recording_key": "bad",
+            },
+            {
+                "action": "decide",
+                "target_key": "rk:" + "0" * 64,
+                "state": CONFIRMED,
+            },
+            {
+                "action": "decide",
+                "target_key": 42,
+                "state": CONFIRMED,
+                "expected_recording_key": "rk:" + "a" * 64,
+            },
+            {
+                "action": "decide",
+                "target_key": "rk:" + "0" * 64,
+                "state": 42,
+                "expected_recording_key": "rk:" + "a" * 64,
+            },
+            {
+                "action": "decide",
+                "address": current.name,
+                "target_key": "rk:" + "0" * 64,
+                "state": CONFIRMED,
+                "expected_recording_key": None,
+            },
+            {"action": "list", "target_key": "rk:" + "0" * 64},
+        ):
+            response = runtime.dispatch(
+                RuntimeCommand(CommandName.PRIOR_CONTEXT, payload=payload)
+            )
+            assert not response.ok
+            assert response.error_code is RuntimeErrorCode.INVALID_COMMAND
+        assert not (current / "prior_context.json").exists()
+    finally:
+        runtime.shutdown()
+
+
+def test_live_decide_and_remove_refuse_a_stale_recording_key(tmp_path):
+    earlier = make_recording(
+        tmp_path,
+        "2026-10-01_08-00-00_launch-budget",
+        title="Launch budget review",
+        context="Vendor quote for the launch budget",
+    )
+    first = _live_recording(tmp_path, "2026-10-20_09-00-00_first-capture")
+    current = _live_recording(tmp_path, "2026-10-20_10-00-00_second-capture")
+    target_key = recording_key(earlier)
+    record_decision(first, Link(target_key, CONFIRMED, address=earlier.name))
+    record_decision(current, Link(target_key, CONFIRMED, address=earlier.name))
+    before = {
+        first: (first / "prior_context.json").read_bytes(),
+        current: (current / "prior_context.json").read_bytes(),
+    }
+    runtime = RuntimeCoordinator(capture=_Capture(current), recordings_root=tmp_path)
+    runtime._state = RuntimeState.RECORDING
+    try:
+        for action, fields in (
+            ("decide", {"state": DENIED}),
+            ("remove", {}),
+        ):
+            response = runtime.dispatch(
+                _command(
+                    action,
+                    expected_recording_key=recording_key(first),
+                    target_key=target_key,
+                    **fields,
+                )
+            )
+            assert not response.ok
+            assert response.error_code is RuntimeErrorCode.INVALID_STATE
+            assert response.error.startswith("[recording_changed]")
+            assert (first / "prior_context.json").read_bytes() == before[first]
+            assert (current / "prior_context.json").read_bytes() == before[current]
+    finally:
+        runtime.shutdown()
+
+
+def test_explicit_address_checks_expected_key_when_supplied(tmp_path):
+    current = make_recording(
+        tmp_path,
+        "2026-10-20_10-00-00_launch-budget",
+        title="Current launch budget",
+        context="Vendor quote",
+    )
+    earlier = make_recording(
+        tmp_path,
+        "2026-10-10_09-00-00_launch-budget",
+        title="Launch budget review",
+        context="Vendor quote for the launch budget",
+    )
+    key = recording_key(earlier)
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    try:
+        saved = runtime.dispatch(
+            _command("decide", address=current.name, target_key=key, state=CONFIRMED)
+        )
+        assert saved.ok
+        before = (current / "prior_context.json").read_bytes()
+        stale = runtime.dispatch(
+            _command(
+                "remove",
+                address=current.name,
+                expected_recording_key=recording_key(earlier),
+                target_key=key,
+            )
+        )
+        assert not stale.ok
+        assert stale.error_code is RuntimeErrorCode.INVALID_STATE
+        assert stale.error.startswith("[recording_changed]")
+        assert (current / "prior_context.json").read_bytes() == before
+        removed = runtime.dispatch(
+            _command(
+                "remove",
+                address=current.name,
+                expected_recording_key=recording_key(current),
+                target_key=key,
+            )
+        )
+        assert removed.ok
+        assert removed.payload["link"]["state"] == REMOVED
+    finally:
+        runtime.shutdown()
+
+
+def test_live_command_without_capture_and_completed_address_errors(tmp_path):
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    try:
+        no_target = runtime.dispatch(_command("list"))
+        assert not no_target.ok
+        assert no_target.error_code is RuntimeErrorCode.INVALID_STATE
+        missing = runtime.dispatch(_command("list", address="missing"))
+        assert not missing.ok
+        assert missing.error_code is RuntimeErrorCode.UNAVAILABLE
+    finally:
+        runtime.shutdown()
+
+
+def test_slow_prior_scan_does_not_block_heartbeat(tmp_path, monkeypatch):
+    current = make_recording(
+        tmp_path,
+        "2026-10-20_10-00-00_launch-budget",
+        title="Current launch budget",
+        context="Vendor quote",
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_suggest(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(timeout=3)
+        return type("Scan", (), {"suggestions": (), "complete": False})()
+
+    from scarecrow.native_runtime import prior_context
+
+    monkeypatch.setattr(prior_context.library, "suggest", slow_suggest)
+    runtime = RuntimeCoordinator(recordings_root=tmp_path, archive_workers=1)
+    operation = runtime.dispatch_operation(_command("suggest", address=current.name))
+    try:
+        assert entered.wait(timeout=1)
+        started = time.monotonic()
+        heartbeat = runtime.dispatch(RuntimeCommand(CommandName.HEARTBEAT, payload={}))
+        assert heartbeat.ok
+        assert time.monotonic() - started < 0.5
+    finally:
+        release.set()
+        operation.future.result(timeout=2)
+        runtime.shutdown()

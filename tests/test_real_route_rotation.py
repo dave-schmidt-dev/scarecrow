@@ -10,6 +10,8 @@ M4 chain rig (fake CoreAudio properties only).
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 
 from scarecrow.capture_preferences import CapturePreferencesStore
@@ -132,8 +134,10 @@ async def test_rotation_after_restoring_all_re_admits_system_audio(env):
 
 
 async def test_a_gate_closed_rotation_adds_no_routing_work(env, tmp_path):
-    """A saved Only with the shipped closed gate: rotation stays inert and fenced."""
-    env.monkeypatch.setattr(harness, "Config", Config)  # closed gate
+    """A saved Only with an explicitly closed gate stays inert and fenced."""
+    env.monkeypatch.setattr(
+        harness, "Config", partial(Config, ROUTING_HOST_GATE_OPEN=False)
+    )  # explicit closed-gate control
     store = CapturePreferencesStore(tmp_path / "prefs.json")
     store.update({"routing_mode": "include", "include_bundle_ids": [APP]}, 0)
     async with native_pipeline(

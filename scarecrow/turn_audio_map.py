@@ -18,8 +18,9 @@ and a loss class:
   failed write, discontinuity). Nothing exists to cut; the file is shorter
   than the clock by exactly this.
 - ``unmapped``: audio the archive may hold but no acknowledgement placed
-  (for example AEC-cleaned microphone audio, whose alignment to the raw mic
-  file is unproven and is never guessed).
+  (for example an AEC extent without its writer ticket). When the AEC source
+  has a complete typed support asset, mic turns map to the exact pre-APM,
+  resampled near input, never to cleaned output or guessed raw-mic offsets.
 
 A recording without the registry or journal (older, imported or interrupted)
 yields an ``available == False`` map with the reason; every pre-existing reader
@@ -139,7 +140,18 @@ class TurnAudioMap:
                 },
                 "archive_seconds": round(
                     sum(
-                        s["duration_s"] for s in self.segments if s["source"] == source
+                        s["duration_s"]
+                        for s in self.segments
+                        if s["source"] == source and s.get("asset_role") is None
+                    ),
+                    3,
+                ),
+                "support_seconds": round(
+                    sum(
+                        s["duration_s"]
+                        for s in self.segments
+                        if s["source"] == source
+                        and s.get("asset_role") == "aec_near_support"
                     ),
                     3,
                 ),
@@ -194,17 +206,18 @@ def _segment_table(registry: dict) -> list[dict]:
     table = []
     for asset in registry["assets"]:
         rate = asset["sample_rate"]
-        table.append(
-            {
-                "source": asset["source"],
-                "segment_id": asset["segment_id"],
-                "audio_asset_id": asset["audio_asset_id"],
-                "sample_rate": rate,
-                "channels": len(asset["channel_layout"]),
-                "frames": asset["written_frames"],
-                "duration_s": round(asset["written_frames"] / rate, 3),
-            }
-        )
+        row = {
+            "source": asset["source"],
+            "segment_id": asset["segment_id"],
+            "audio_asset_id": asset["audio_asset_id"],
+            "sample_rate": rate,
+            "channels": len(asset["channel_layout"]),
+            "frames": asset["written_frames"],
+            "duration_s": round(asset["written_frames"] / rate, 3),
+        }
+        if asset.get("asset_role") is not None:
+            row["asset_role"] = asset["asset_role"]
+        table.append(row)
     table.sort(key=lambda s: (s["source"], int(s["segment_id"])))
     return table
 
@@ -214,6 +227,11 @@ def _validated(item: dict, source: str, registry_assets: dict) -> str | None:
     asset = registry_assets.get(item["audio_asset_id"])
     if asset is None or item["source"] != source or asset["source"] != source:
         return "archive_context_mismatch"
+    if (
+        asset.get("asset_role") == "aec_near_support"
+        and asset["terminal_status"] != "complete"
+    ):
+        return "archive_asset_unavailable"
     if not 0 <= item["start_frame"] < item["end_frame"] <= asset["written_frames"]:
         return "archive_extent_unavailable"
     if item["sample_rate"] != asset["sample_rate"]:
@@ -233,6 +251,11 @@ def _member_or_unlocated(envelope: ClockEnvelope, members: dict) -> ClockEnvelop
     asset = members.get(wire["audio_asset_id"])
     if asset is None or wire not in asset["contexts"]:
         return envelope.unavailable_mapping("archive_context_mismatch")
+    if (
+        asset.get("asset_role") == "aec_near_support"
+        and asset["terminal_status"] != "complete"
+    ):
+        return envelope.unavailable_mapping("archive_asset_unavailable")
     return envelope
 
 
@@ -250,6 +273,9 @@ def _classify_turn(row: dict, ref: dict, registry: dict) -> dict:
         item["audio_asset_id"] = canonical_asset_id(item["audio_asset_id"])
         bad = _validated(item, ref["source"], members)
         if bad is None:
+            role = members[item["audio_asset_id"]].get("asset_role")
+            if role is not None:
+                item["asset_role"] = role
             kept.append(item)
         else:
             unlocated.append(

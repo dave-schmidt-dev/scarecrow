@@ -105,6 +105,11 @@
           "next_cursor": null,
           "projection_digest": "76960412a31f863438ca167d475781f527d4baba65a3a4b3aa7ff3f867447fce",
           "receipts": [],
+          "recovered_intervals": [],
+          "recovered_intervals_identity": {
+            "sha256": null,
+            "state": "absent"
+          },
           "retained_corrections": [],
           "revision": 0,
           "selected_summary_input_digest": null,

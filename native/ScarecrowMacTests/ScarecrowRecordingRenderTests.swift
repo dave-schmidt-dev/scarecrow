@@ -75,6 +75,48 @@ final class ScarecrowRecordingRenderTests: XCTestCase {
                    width: 380, to: directory.appendingPathComponent("retained-draft-editing-380.png"))
     }
 
+    func testSelectedGeneratedAndHumanSummaryIdentityIncludesFreshness() async throws {
+        let supplied = ProcessInfo.processInfo.environment["SCARECROW_RECORDINGS_RENDER_DIR"]
+        let directory = supplied.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("scarecrow-origin-render-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { if supplied == nil { try? FileManager.default.removeItem(at: directory) } }
+        let row = ScarecrowRecordingDetailTests.row()
+        let input = String(repeating: "b", count: 64)
+        for (origin, title) in [("model", "Selected generated summary"), ("human", "Selected human summary")] {
+            for stale in [false, true] {
+                let body = "Synthetic \(origin) body \(stale ? "stale" : "current")"
+                let selectedInput = stale ? String(repeating: "c", count: 64) : input
+                let document = ScarecrowRecordingDocument(sessionID: row.canonicalDirectoryName,
+                    sourceSHA256: String(repeating: "a", count: 64), revision: 1, entries: [],
+                    summaryText: body, inputDigest: input, selectedSummaryVersionID: "selected",
+                    selectedSummaryInputDigest: selectedInput, selectedSummaryStale: stale)
+                let detail = ScarecrowRecordingDetailViewModel(load: { _ in document },
+                    edit: { _, _, _, _, _ in throw ScarecrowBridgeClientError.invalidFrame },
+                    undo: { _, _, _ in throw ScarecrowBridgeClientError.invalidFrame },
+                    summaryList: { address, revision, digest in
+                        .init(recordingID: address, revision: revision, inputDigest: digest,
+                            selectedVersionID: "selected", listDigest: String(repeating: "d", count: 64),
+                            versions: [.init(versionID: "selected", manifestDigest: String(repeating: "e", count: 64),
+                                summaryDigest: String(repeating: "f", count: 64), inputDigest: selectedInput,
+                                origin: origin, parent: nil, selected: true, stale: stale, derivatives: [],
+                                qualification: .init(synthetic: true, loaded: true))], legacyProvenanceUnknown: false)
+                    })
+                await detail.select(row)
+                await detail.reloadSummaryVersions()
+                detail.selectedTab = "Summary"
+                let freshness = stale ? "out of date after transcript changes" : "current input"
+                let otherFreshness = stale ? "current input" : "out of date after transcript changes"
+                for width in [380, 900] {
+                    try render(ScarecrowRecordingDetailView(detail: detail, back: {}, recover: { _ in }),
+                        width: width, to: directory.appendingPathComponent("summary-\(origin)-\(stale)-\(width).png"),
+                        expectedText: ["\(title) · \(freshness)", body],
+                        absentText: ["\(title) · \(otherFreshness)"])
+                }
+            }
+        }
+    }
+
     func testSummaryProvenanceAndBodyIdentityAtNormalAndNarrowWidths() async throws {
         let supplied = ProcessInfo.processInfo.environment["SCARECROW_RECORDINGS_RENDER_DIR"]
         let directory = supplied.map { URL(fileURLWithPath: $0, isDirectory: true) }

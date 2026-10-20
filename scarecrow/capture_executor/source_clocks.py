@@ -9,7 +9,7 @@ from scarecrow.source_sample_clock import ClockContext, canonical_digest
 
 
 def bind_source_clock(owner, resource, session, source, *, segment=1):
-    """Bind a fresh epoch before resource start; cleaned AEC is never mapped."""
+    """Bind a raw-source epoch; cleaned AEC output is never mapped."""
     binder = getattr(owner, "live_turn_sink", None)
     recording_id = binder.live_recording_id if binder is not None else None
     bind = getattr(resource, "bind_source_clock", None)
@@ -41,6 +41,27 @@ def bind_source_clock(owner, resource, session, source, *, segment=1):
         resource_incarnation=f"{source}-{uuid.uuid4().hex}",
     )
     bind(context, registry=getattr(session, "archive_registry", None))
+
+
+def bind_aec_support_clock(owner, resource, session):
+    """Supply typed support ownership; AEC qualifies its actual rate after open."""
+    binder = getattr(owner, "live_turn_sink", None)
+    recording_id = binder.live_recording_id if binder is not None else None
+    registry = getattr(session, "archive_registry", None)
+    bind = getattr(resource, "bind_support_archive", None)
+    if (
+        recording_id is None
+        or registry is None
+        or session is None
+        or not callable(bind)
+    ):
+        return
+    bind(
+        session.session_dir,
+        recording_id,
+        registry,
+        owner._capture_generation + (0 if owner._recording else 1),
+    )
 
 
 def bind_source_factories(owner, session):

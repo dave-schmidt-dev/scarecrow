@@ -6,12 +6,14 @@ import hashlib
 import json
 from copy import deepcopy
 
+import pytest
+
 from scarecrow import live_summary_prior
 from scarecrow.live_summary import PASS_A_SYSTEM
-from scarecrow.live_summary_context import context_signature
+from scarecrow.live_summary_context import CONTEXT_REBASE_INPUT_BYTES, context_signature
 from scarecrow.live_summary_prior import live_prior_block
 from scarecrow.live_summary_sections import CONTEXT_REBASE_SYSTEM, _Line
-from scarecrow.prior_context.block import FENCE_OPEN, LIVE_MAX_CHARS
+from scarecrow.prior_context.block import FENCE_OPEN, LIVE_MAX_CHARS, build_block
 from scarecrow.prior_context.identity import recording_key
 from scarecrow.prior_context.signature import signature_for
 from scarecrow.prior_context.store import CONFIRMED, DENIED, REMOVED, Link
@@ -70,6 +72,61 @@ def test_live_block_quotes_decisions_and_tasks_but_no_excerpts(tmp_path):
     assert "- Freeze the vendor list" in block
     assert "- (Ana) Get the vendor quote" in block
     assert "We reviewed the launch budget" not in block
+
+
+@pytest.mark.parametrize("budget", [0, 300])
+def test_live_block_uses_configured_budget_within_rebase_ceiling(
+    tmp_path, monkeypatch, budget
+):
+    from scarecrow.config import config
+
+    current, earlier = _library(tmp_path)
+    _confirm(current, earlier)
+    monkeypatch.setattr(config, "PRIOR_CONTEXT_LIVE_MAX_CHARS", budget)
+    block = live_prior_block(current)
+    assert (FENCE_OPEN in block) if budget else block == ""
+    assert len(block) <= budget < LIVE_MAX_CHARS
+
+
+@pytest.mark.parametrize("symbol", ["x", "界", "🦉"])
+def test_tuned_live_budget_keeps_whole_links_within_utf8_ceiling(
+    tmp_path, monkeypatch, symbol
+):
+    from scarecrow.config import Config, config
+
+    monkeypatch.setenv("SCARECROW_PRIOR_CONTEXT_LIVE_MAX_CHARS", "12288")
+    budget = Config().PRIOR_CONTEXT_LIVE_MAX_CHARS
+    monkeypatch.setattr(config, "PRIOR_CONTEXT_LIVE_MAX_CHARS", budget)
+    current = make_recording(tmp_path, "2026-10-20_10-00-00_current")
+    sources = []
+    for index in range(7):
+        earlier = make_recording(
+            tmp_path,
+            f"2026-10-{index + 1:02}_09-00-00_earlier",
+            title=symbol * 120,
+            points=tuple(symbol * 299 + str(n) for n in range(3)),
+            tasks=tuple((symbol * 299 + str(n), False) for n in range(3, 6)),
+        )
+        signature = signature_for(store_for(tmp_path), earlier)
+        assert signature is not None
+        sources.append(signature.source())
+        _confirm(current, earlier)
+
+    unbounded = build_block(sources, terms=(), max_chars=100_000).text
+    assert len(unbounded.encode("utf-8")) > CONTEXT_REBASE_INPUT_BYTES
+    expected = ""
+    for count in range(1, len(sources) + 1):
+        candidate = build_block(sources[:count], terms=(), max_chars=100_000).text
+        if (
+            len(candidate) > budget
+            or len(candidate.encode("utf-8")) > CONTEXT_REBASE_INPUT_BYTES
+        ):
+            break
+        expected = candidate
+    actual = live_prior_block(current)
+    assert actual == expected
+    assert actual and len(actual) <= budget
+    assert len(actual.encode("utf-8")) <= CONTEXT_REBASE_INPUT_BYTES
 
 
 def test_live_block_skips_a_recording_without_a_current_signature(tmp_path):

@@ -79,6 +79,25 @@ def synthetic_aec(**kwargs):
     return capture
 
 
+def test_constructor_processes_unbound_frames_without_start_reset():
+    """Unbound DSP admission works before the hardware-start reset seam."""
+    capture = EchoCancelledCapture(cfg=Config())
+    observed = []
+    capture._process_frame = lambda near, far, **kw: observed.append(
+        (near.copy(), far.copy(), kw["callback_extents"])
+    )
+    for count in (64, 96):
+        capture._process_pair(
+            np.full(count, 0.25, np.float32),
+            np.full(count, 0.75, np.float32),
+        )
+    assert len(observed) == 1
+    near, far, provenance = observed[0]
+    assert len(near) == len(far) == 160
+    assert np.all(near == 0.25) and np.all(far == 0.75)
+    assert provenance == () and capture._support_archive is None
+
+
 def emit(aec, far=0.75):
     rows = np.column_stack((np.full(160, 0.25), np.full(160, far))).astype(np.float32)
     aec._callback(rows, 999999, None, None)

@@ -4,7 +4,7 @@ import ScarecrowShared
 @testable import ScarecrowMac
 
 @MainActor
-private final class MockDocumentBridge: ScarecrowBridgeServing {
+final class MockDocumentBridge: ScarecrowBridgeServing {
     var onEvent: ((ScarecrowBridgeEvent) -> Void)?
     var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
     var commandResponses: [String: ScarecrowRecordingDocumentResponse] = [:]
@@ -634,53 +634,6 @@ final class ScarecrowRecordingDocumentTests: XCTestCase {
         XCTAssertEqual(doc.entries.count, 1)
         XCTAssertEqual(bridge.sentCommands.count, 1)
         XCTAssertEqual(bridge.sentCommands[0].name, "recording_document")
-    }
-
-    @MainActor
-    func testMultiPageAggregation() async throws {
-        let bridge = MockDocumentBridge()
-        let page1 = ScarecrowRecordingDocumentResponse(
-            requestID: "p1",
-            command: "recording_document",
-            ok: true,
-            state: "idle",
-            payload: [
-                "session_id": "sess_multi",
-                "revision": 1,
-                "source_sha256": "sha_multi",
-                "entries": [
-                    ["entry_id": "e0", "line_index": 0, "source_digest": "d0", "text": "Sentence 0."],
-                ],
-                "has_more": true,
-                "next_cursor": 1,
-            ]
-        )
-        let page2 = ScarecrowRecordingDocumentResponse(
-            requestID: "p2",
-            command: "recording_document",
-            ok: true,
-            state: "idle",
-            payload: [
-                "session_id": "sess_multi",
-                "revision": 1,
-                "source_sha256": "sha_multi",
-                "entries": [
-                    ["entry_id": "e1", "line_index": 1, "source_digest": "d1", "text": "Sentence 1."],
-                ],
-                "has_more": false,
-                "next_cursor": NSNull(),
-            ]
-        )
-        bridge.multiResponses["recording_document"] = [page1, page2]
-
-        let client = ScarecrowRecordingDocumentClient(bridge: bridge, recordingsDirectory: URL(fileURLWithPath: "/tmp"))
-        let doc = try await client.loadDocument(sessionID: "sess_multi")
-
-        XCTAssertEqual(doc.sessionID, "sess_multi")
-        XCTAssertEqual(doc.entries.count, 2)
-        XCTAssertEqual(doc.entries[0].text, "Sentence 0.")
-        XCTAssertEqual(doc.entries[1].text, "Sentence 1.")
-        XCTAssertEqual(bridge.sentCommands.count, 2)
     }
 
     @MainActor

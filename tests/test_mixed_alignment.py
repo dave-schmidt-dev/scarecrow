@@ -181,6 +181,21 @@ def test_source_layout_decides_before_timing(assets, reason):
     assert not verdict["qualified"] and verdict["reason"] == reason
 
 
+def test_typed_aec_near_support_does_not_count_as_a_mixed_source():
+    support = {
+        **asset("aec_near_input", frames=160),
+        "sample_rate": 16000,
+        "asset_role": "aec_near_support",
+    }
+    verdict = derive(assets=[asset("audio"), asset("audio_sys"), support])
+    assert verdict["qualified"] and [
+        a["audio_asset_id"] for a in verdict["assets"]
+    ] == [
+        "audio",
+        "audio_sys",
+    ]
+
+
 @pytest.mark.parametrize(
     "change",
     [

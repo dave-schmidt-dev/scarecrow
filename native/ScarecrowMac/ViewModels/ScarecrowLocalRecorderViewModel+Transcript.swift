@@ -187,6 +187,7 @@ extension ScarecrowLocalRecorderViewModel {
         if consumeCaptureReply(event) { return }
         recordRefusedCommandReply(event)
         if event.name == "capabilities" {
+            priorContextCapabilitiesChanged(event.capabilities)
             if capabilities != event.capabilities {
                 resetCaptureControls()
                 capabilities = event.capabilities
@@ -296,6 +297,7 @@ extension ScarecrowLocalRecorderViewModel {
                         lane: lane,
                         text: text,
                         elapsed: event.elapsed ?? self.elapsed))
+                Task { await priorContextModel.transcriptGrew() }
             }
             let durationMs = max(0, Int((Date().timeIntervalSince(applyStart) * 1_000).rounded()))
             ScarecrowLog.shared.info(
@@ -407,6 +409,7 @@ extension ScarecrowLocalRecorderViewModel {
            let count = event.recoveryCount, count > 0, let message = event.text {
             let notice = ScarecrowLegacyRecoveryNotice(count: count, message: message)
             if legacyRecoveryNotice != notice { legacyRecoveryNotice = notice }
+            setRecorderNotice(.legacyRecovery(notice))
         }
     }
 

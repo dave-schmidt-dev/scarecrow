@@ -145,10 +145,14 @@ extension ScarecrowMacContentView {
                 } label: {
                     Group {
                         if showsSidebarLabels {
-                            Label(destination.title, systemImage: destination.symbolName)
+                            Label {
+                                Text(destination.title)
+                            } icon: {
+                                destinationSidebarIcon(for: destination)
+                            }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         } else {
-                            Image(systemName: destination.symbolName)
+                            destinationSidebarIcon(for: destination)
                                 .frame(maxWidth: .infinity, alignment: .center)
                         }
                     }
@@ -251,8 +255,12 @@ extension ScarecrowMacContentView {
                 } else {
                     if model.showsMicrophoneDeniedNotice { microphoneDeniedBanner }
                     // The banner carries the mic copy; any other error keeps its own capsule.
-                    if let error = model.errorMessage, error != model.legacyRecoveryNotice?.message,
-                       !(model.showsMicrophoneDeniedNotice && error == ScarecrowLocalRecorderViewModel.microphoneDeniedCopy) {
+                    let isLegacyRecoveryNotice = model.legacyRecoveryNotice.map {
+                        model.recorderNotice?.kind == .legacyRecovery($0)
+                    } ?? false
+                    let isMicrophoneDeniedNotice = model.recorderNotice?.kind == .microphonePermissionDenied
+                    if let error = model.errorMessage, !isLegacyRecoveryNotice,
+                       !(model.showsMicrophoneDeniedNotice && isMicrophoneDeniedNotice) {
                         recorderActionError(error)
                     }
                 }
@@ -290,6 +298,14 @@ extension ScarecrowMacContentView {
                     reduceMotion: reduceMotion,
                     isHidden: $isProcessingStepsPanelHidden,
                     onOpenRecording: openFailedRecording)
+            }
+            .overlay(alignment: .topLeading) {
+                if model.supportsPriorContext {
+                    ScarecrowPriorContextBanner(model: model.priorContextModel)
+                        .frame(maxWidth: 620, alignment: .leading)
+                        .padding(.leading, ScarecrowDesign.Spacing.m)
+                        .offset(y: ScarecrowDesign.Spacing.m)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

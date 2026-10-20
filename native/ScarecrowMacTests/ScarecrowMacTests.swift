@@ -915,7 +915,7 @@ final class ScarecrowMacTests: XCTestCase {
         let bridge = FakeBridge()
         let model = modelWithLiveSession(bridge)
 
-        bridge.emitConnection(.restarting(attempt: 1))
+        bridge.emitConnection(.restarting(attempt: 1, maximum: 3))
         XCTAssertEqual(model.status, "Recorder interrupted — restart 1 of 3")
         XCTAssertEqual(
             model.errorMessage,
@@ -988,19 +988,22 @@ final class ScarecrowMacTests: XCTestCase {
     func testTerminalTransitionPreservesConnectionDegradedError() {
         let bridge = FakeBridge()
         let model = modelWithLiveSession(bridge)
-        bridge.emitConnection(.degraded("venv missing"))
+        bridge.emitConnection(.degraded(.init(
+            phase: .launcherValidation, errorKind: .launcherUnavailable, elapsedMilliseconds: 0)))
 
         bridge.emit(.init(
             name: "state", state: .stopped, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
 
-        XCTAssertEqual(model.errorMessage, "Recorder isn’t available. Select Retry to reconnect.")
+        XCTAssertEqual(model.errorMessage,
+                       "Scarecrow couldn’t find its recorder. Reinstall the app. Select Retry to reconnect.")
     }
 
     func testTerminalTransitionRestoresConnectionDegradedReasonAfterSessionWarning() {
         let bridge = FakeBridge()
         let model = modelWithLiveSession(bridge)
-        bridge.emitConnection(.degraded("venv missing"))
+        bridge.emitConnection(.degraded(.init(
+            phase: .launcherValidation, errorKind: .launcherUnavailable, elapsedMilliseconds: 0)))
         bridge.emit(.init(
             name: "warning", state: .recording, text: "AEC degraded",
             source: nil, micLevel: nil, systemLevel: nil, elapsed: nil,
@@ -1010,7 +1013,8 @@ final class ScarecrowMacTests: XCTestCase {
             name: "state", state: .stopped, text: nil, source: nil,
             micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
 
-        XCTAssertEqual(model.errorMessage, "Recorder isn’t available. Select Retry to reconnect.")
+        XCTAssertEqual(model.errorMessage,
+                       "Scarecrow couldn’t find its recorder. Reinstall the app. Select Retry to reconnect.")
     }
 
     /// A new session never inherits telemetry, even when no terminal event arrived.
@@ -2408,9 +2412,10 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertNil(model.pendingDecision)
         XCTAssertNil(model.reviewDraft)
 
-        bridge.emitConnection(.restarting(attempt: 2))
-        XCTAssertTrue(model.status.contains("restart 2"))
-        bridge.emitConnection(.degraded("venv missing"))
+        bridge.emitConnection(.restarting(attempt: 2, maximum: 5))
+        XCTAssertEqual(model.status, "Recorder interrupted — restart 2 of 5")
+        bridge.emitConnection(.degraded(.init(
+            phase: .launcherValidation, errorKind: .launcherUnavailable, elapsedMilliseconds: 0)))
         XCTAssertEqual(
             model.errorMessage,
             "Recorder session interrupted — recover it from Recordings.")

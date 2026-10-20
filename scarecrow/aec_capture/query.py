@@ -38,7 +38,9 @@ class QueryMixin:
 
     def drain_buffer_with_spans(self):
         """Flush-all drain paired atomically with its frozen source span map."""
-        return self._buffer.drain_buffer_with_spans()
+        drain = self._buffer.drain_buffer_with_spans()
+        support = self._support_archive
+        return drain if support is None else support.resolve(drain)
 
     def drain_to_silence_with_spans(
         self,
@@ -53,9 +55,11 @@ class QueryMixin:
             min_silence_ms = self._cfg.VAD_MIN_SILENCE_MS
         if max_buffer_seconds is None:
             max_buffer_seconds = self._cfg.VAD_MAX_BUFFER_SECONDS
-        return self._buffer.drain_to_silence_with_spans(
+        drain = self._buffer.drain_to_silence_with_spans(
             silence_threshold, min_silence_ms, max_buffer_seconds
         )
+        support = self._support_archive
+        return drain if support is None else support.resolve(drain)
 
     def drain_to_silence(
         self,

@@ -73,7 +73,7 @@ extension ScarecrowLocalRecorderViewModel {
         // Access granted in System Settings retires the banner and the error it explained.
         if microphonePermissionState == .allowed {
             showsMicrophoneDeniedNotice = false
-            if errorMessage == Self.microphoneDeniedCopy { errorMessage = nil }
+            clearRecorderNotice(kind: .microphonePermissionDenied)
         }
     }
 
@@ -119,7 +119,7 @@ extension ScarecrowLocalRecorderViewModel {
                 isStarting = false
                 finishStartLifecycleLease()
                 status = "Microphone access required"
-                errorMessage = Self.microphoneDeniedCopy
+                setRecorderNotice(.microphoneDenied)
                 return
             }
             status = "Microphone access allowed"
@@ -378,6 +378,9 @@ extension ScarecrowLocalRecorderViewModel {
         else {
             return
         }
+        // The response can refresh the catalog projection before this callback.
+        // Retire only the semantic notice owned when this request was admitted.
+        let admittedNotice = recorderNotice
         isCheckingLegacyRecording = true
         command("recover", payload: [
             "session_dir": sessionID,
@@ -387,9 +390,8 @@ extension ScarecrowLocalRecorderViewModel {
             self?.isCheckingLegacyRecording = false
         }, onSuccess: { [weak self] in
             self?.isCheckingLegacyRecording = false
-            if let notice = self?.legacyRecoveryNotice,
-               self?.errorMessage == notice.message {
-                self?.errorMessage = nil
+            if let admittedNotice, case .legacyRecovery = admittedNotice.kind {
+                self?.clearRecorderNotice(matching: admittedNotice)
             }
             self?.legacyRecoveryNotice = nil
             self?.processingProgress = "Reprocessing started with a new decision flow"

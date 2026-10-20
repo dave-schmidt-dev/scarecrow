@@ -20,7 +20,7 @@ struct ScarecrowVoiceReviewView: View {
                     .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
                     .disabled(!model.canConfirm)
                     .accessibilityIdentifier("scarecrow.voice.confirm")
-                if model.phase == .working { ProgressView().controlSize(.small) }
+                if model.phase == .working { ScarecrowMotifView(motif: .waitCompact, size: 16, isDecorative: true) }
             }
             if let text = model.statusText {
                 Text(text)

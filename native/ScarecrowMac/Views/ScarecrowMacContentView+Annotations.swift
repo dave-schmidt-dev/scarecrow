@@ -178,7 +178,7 @@ extension ScarecrowMacContentView {
                 }
                 if let label = model.annotationMutationLabel {
                     HStack(spacing: ScarecrowDesign.Spacing.s) {
-                        ProgressView().controlSize(.small)
+                        ScarecrowMotifView(motif: .waitCompact, size: 16, isDecorative: true)
                         Text(label)
                             .scarecrowFont(.callout)
                             .foregroundStyle(Color.scarecrowTextSecondary)

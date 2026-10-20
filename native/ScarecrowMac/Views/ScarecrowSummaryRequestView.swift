@@ -16,7 +16,11 @@ struct ScarecrowSummaryRequestView: View {
         DisclosureGroup(isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                 if detail.isLoadingSummaryRequests {
-                    ProgressView("Verifying stored requests…")
+                    Label {
+                        Text("Verifying stored requests…")
+                    } icon: {
+                        ScarecrowMotifView(motif: .waitVerify, size: 20, isDecorative: true)
+                    }
                 } else if let inspection {
                     if inspection.entries.isEmpty {
                         Text("No model requests were recorded for this version.")

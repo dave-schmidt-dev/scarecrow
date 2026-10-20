@@ -108,9 +108,11 @@ struct ScarecrowProcessStepsPanel: View {
                 ScarecrowProcessStepsView(steps: steps, reduceMotion: reduceMotion)
             }
             if let progress {
-                Label(progress, systemImage: "arrow.triangle.2.circlepath")
-                    .scarecrowFont(.caption)
-                    .accessibilityIdentifier("scarecrow.processing.progress")
+                HStack(spacing: ScarecrowDesign.Spacing.xs) {
+                    ScarecrowMotifView(motif: .loadingWheatGrowth, size: 20, isDecorative: true)
+                    Text(progress).scarecrowFont(.caption)
+                }
+                .accessibilityIdentifier("scarecrow.processing.progress")
             }
             if showsFailureAction, let onOpenRecording {
                 Text("Processing stopped early. Your recording is kept and can be finished from Recordings.")

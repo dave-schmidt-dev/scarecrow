@@ -107,6 +107,8 @@ def derive_mixed_alignment(
     """
     by_source = {"mic": [], "sys": []}
     for asset in assets:
+        if asset.get("asset_role") == "aec_near_support":
+            continue
         by_source.setdefault(asset["source"], []).append(asset)
     verdict = {
         "schema": MIXED_SCHEMA,

@@ -135,6 +135,17 @@ def _parse_segment_duration_seconds(value: str) -> int:
     return seconds
 
 
+def _parse_prior_context_chars(value: str, env_name: str, ceiling: int) -> int:
+    """Parse a bounded prior-context character budget, allowing zero to disable."""
+    try:
+        chars = int(value)
+    except ValueError as exc:
+        raise ValueError(f"{env_name} must be an integer, got {value!r}") from exc
+    if not 0 <= chars <= ceiling:
+        raise ValueError(f"{env_name} must be between 0 and {ceiling}, got {value!r}")
+    return chars
+
+
 def _parse_vad_low_floor_streak(value: str) -> int:
     try:
         streak = int(value)
@@ -451,6 +462,24 @@ class Config:
     LIVE_SUMMARY_GGUF: Path = field(
         default_factory=lambda: _parse_live_summary_gguf(
             os.environ.get("SCARECROW_LIVE_SUMMARY_GGUF")
+        )
+    )
+
+    # Confirmed earlier recordings are bounded again at rendering time; these
+    # environment settings tune the normal limits without exceeding the
+    # frozen 8,000-char post-stop or 12 KiB live-rebase ceilings.
+    PRIOR_CONTEXT_POSTSTOP_MAX_CHARS: int = field(
+        default_factory=lambda: _parse_prior_context_chars(
+            os.environ.get("SCARECROW_PRIOR_CONTEXT_POSTSTOP_MAX_CHARS", "8000"),
+            "SCARECROW_PRIOR_CONTEXT_POSTSTOP_MAX_CHARS",
+            8000,
+        )
+    )
+    PRIOR_CONTEXT_LIVE_MAX_CHARS: int = field(
+        default_factory=lambda: _parse_prior_context_chars(
+            os.environ.get("SCARECROW_PRIOR_CONTEXT_LIVE_MAX_CHARS", "2400"),
+            "SCARECROW_PRIOR_CONTEXT_LIVE_MAX_CHARS",
+            12 * 1024,
         )
     )
 

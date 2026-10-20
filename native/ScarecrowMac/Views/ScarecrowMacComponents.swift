@@ -234,7 +234,11 @@ struct ScarecrowMacArtifactViewer: View {
             Group {
                 switch loadState {
                 case .loading:
-                    ProgressView("Loading \(selection.artifact.kind.rawValue)…")
+                    Label {
+                        Text("Loading \(selection.artifact.kind.rawValue)…")
+                    } icon: {
+                        ScarecrowMotifView(motif: .loadingWheatGrowth, size: 64, isDecorative: true)
+                    }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 case .loaded(let document):
                     ScrollView {

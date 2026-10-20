@@ -47,6 +47,8 @@ def _summary_source_pin_status(marker) -> tuple[bool, bool]:
 class PostprocessingMixin:
     """Post-processing handoff, decision recovery, and processing-control file I/O."""
 
+    _settled_processing_session: Session | None = None
+
     def complete_postprocessing(self) -> None:
         """Release a proven session marker, retaining ownership on failure."""
         self._check_terminal_commit()
@@ -69,6 +71,9 @@ class PostprocessingMixin:
         with self._lock:
             self._post_processing_pending = False
         if released:
+            enrichment = getattr(getattr(self, "_runtime", None), "enrichment", None)
+            if enrichment is not None:
+                enrichment.after_release(session.session_dir.name, session=session)
             # Recovery and legacy reprocess also complete here; publication is
             # best effort and never retains a terminal error.
             from scarecrow.recording_voice_assignments import (
@@ -99,6 +104,7 @@ class PostprocessingMixin:
             runtime = self._runtime
             if session is None or runtime is None:
                 return False
+            self._settled_processing_session = None
             from types import SimpleNamespace
 
             source_cfg = self._default_cfg()
@@ -276,24 +282,27 @@ class PostprocessingMixin:
                     review_timed_out = bool(getattr(result, "review_timed_out", False))
                     from scarecrow.gap_fill_job import run_after_stop_hook
 
-                    control_before = self.processing_control()
                     run_after_stop_hook(
                         session.session_dir,
                         progress=runtime.emit_status,
                         cancelled=lambda: self.processing_control() is not None,
                     )
-                    # A skip or discard requested during the gap fill is applied
-                    # by the control branch below, never published past.
+                    # The pipeline raises for every control it observes. Any
+                    # remaining intent is unhandled, even if requested before
+                    # gap fill starts; apply it before publishing.
                     late_control = self.processing_control()
-                    if late_control not in (None, control_before):
+                    if late_control is not None:
                         raise NativePipelineControlRequestedError(late_control)
                     steps.start(Step.PUBLISH)
                     self.complete_postprocessing()
                     # Release hooks also run user-visible work. A control
                     # requested during either hook must reach the same
                     # handler as one requested during gap fill.
-                    released_control = self.processing_control()
-                    if released_control not in (None, late_control):
+                    with self._lock:
+                        released_control = self.processing_control()
+                        if released_control is None:
+                            self._settled_processing_session = session
+                    if released_control is not None:
                         raise NativePipelineControlRequestedError(released_control)
                     steps.done(Step.PUBLISH)
                     success = True
@@ -306,8 +315,8 @@ class PostprocessingMixin:
                     try:
                         self.finish_processing_control(control.action)
                         success = True
-                        processing_skipped = control.action == "skip"
-                        discarded = control.action == "discard"
+                        discarded = control.action == "discard" or self._discarded
+                        processing_skipped = not discarded
                     except Exception as exc:
                         error = str(exc)
                         log.exception("native processing control failed")
@@ -324,8 +333,8 @@ class PostprocessingMixin:
                         try:
                             self.finish_processing_control(control)
                             success = True
-                            processing_skipped = control == "skip"
-                            discarded = control == "discard"
+                            discarded = control == "discard" or self._discarded
+                            processing_skipped = not discarded
                         except Exception as control_exc:
                             error = str(control_exc)
                             log.exception("native processing control failed")
@@ -708,6 +717,8 @@ class PostprocessingMixin:
             session = self._session
             if session is None:
                 raise RuntimeError("processing session is unavailable")
+            if self._settled_processing_session is session:
+                raise RuntimeError("processing controls are settled")
             path = session.session_dir / PROCESSING_CONTROL_FILENAME
             existing = self.processing_control()
             effective = "discard" if "discard" in {existing, action} else "skip"
@@ -753,9 +764,17 @@ class PostprocessingMixin:
         control_path = source / PROCESSING_CONTROL_FILENAME
         if action == "skip":
             self.complete_postprocessing()
-            control_path.unlink(missing_ok=True)
-            self._runtime_status("Remaining processing skipped")
-            return str(source)
+            # Request admission and final consumption share this short lock;
+            # release callbacks above may still upgrade Skip to Discard.
+            with self._lock:
+                if self.processing_control() == "discard":
+                    action = "discard"
+                else:
+                    control_path.unlink(missing_ok=True)
+                    self._settled_processing_session = session
+            if action == "skip":
+                self._runtime_status("Remaining processing skipped")
+                return str(source)
         if action != "discard":
             raise ValueError("processing control must be skip or discard")
         target = source.parent / ".discarded" / source.name

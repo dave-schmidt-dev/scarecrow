@@ -155,16 +155,19 @@ final class ScarecrowBridgeStartupDiagnosticsTests: XCTestCase {
     func testDegradedRecorderShowsRetryGuidanceAndClearsAfterReconnect() {
         let bridge = RecoveryPresentationBridge()
         let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
-        let diagnostic = "phase=restart-exhausted error=socket-readiness-timeout /private/secret"
+        let diagnostic = ScarecrowBridgeDiagnostic(
+            phase: .restartExhausted,
+            errorKind: .socketReadinessTimeout,
+            elapsedMilliseconds: 42)
 
         bridge.emitConnection(.degraded(diagnostic))
 
         XCTAssertEqual(model.status, "Recorder unavailable")
-        // The known kind becomes one plain sentence; the raw diagnostic never shows.
+        // Copy follows the typed, allowlisted failure kind.
         XCTAssertEqual(model.errorMessage, "The recorder took too long to start. Select Retry to reconnect.")
         XCTAssertEqual(model.degradedFailureKind, .socketReadinessTimeout)
-        XCTAssertFalse(model.errorMessage?.contains(diagnostic) ?? true)
-        XCTAssertFalse(model.errorMessage?.contains("/private") ?? true)
+        XCTAssertEqual(model.recorderNotice?.kind, .connectionDegraded(diagnostic))
+        XCTAssertNotEqual(model.errorMessage, diagnostic.presentation)
 
         model.retryConnection()
         bridge.emitConnection(.connecting)
@@ -175,12 +178,36 @@ final class ScarecrowBridgeStartupDiagnosticsTests: XCTestCase {
     }
 
     @MainActor
+    func testRestartStatusUsesConfiguredMaximum() {
+        let bridge = RecoveryPresentationBridge()
+        let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
+
+        model.apply(connection: .restarting(attempt: 2, maximum: 5))
+
+        XCTAssertEqual(model.status, "Recorder interrupted — restart 2 of 5")
+    }
+
+    @MainActor
+    func testUnknownCommandCodeKeepsCopyPresentationOnly() {
+        let model = ScarecrowLocalRecorderViewModel(bridge: RecoveryPresentationBridge())
+        let copy = "Acknowledge this explanation only if the recorder says so."
+        let error = ScarecrowBridgeClientError.commandFailed(copy, code: "future_capacity_code")
+
+        model.recordCommandFailure(error, command: "recording_edit")
+
+        XCTAssertNil(error.recorderErrorCode)
+        XCTAssertNil(model.recorderNotice)
+        XCTAssertEqual(model.errorMessage, copy)
+    }
+
+    @MainActor
     func testDegradedRecorderPreservesInterruptedSessionRecoveryInstruction() {
         let bridge = RecoveryPresentationBridge()
         let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
         model.recorderSessionInterrupted = true
 
-        bridge.emitConnection(.degraded("phase=restart-exhausted error=secret"))
+        bridge.emitConnection(.degraded(.init(
+            phase: .restartExhausted, errorKind: .restartExhausted, elapsedMilliseconds: 0)))
 
         XCTAssertEqual(model.status, "Recorder session interrupted — recovery required")
         XCTAssertEqual(model.errorMessage, "Recorder session interrupted — recover it from Recordings.")
@@ -190,11 +217,14 @@ final class ScarecrowBridgeStartupDiagnosticsTests: XCTestCase {
     func testTerminalResetUsesHumanGuidanceWhenConnectionRemainsDegraded() {
         let bridge = RecoveryPresentationBridge()
         let model = ScarecrowLocalRecorderViewModel(bridge: bridge)
-        bridge.emitConnection(.degraded("phase=restart-exhausted error=secret"))
+        let diagnostic = ScarecrowBridgeDiagnostic(
+            phase: .restartExhausted, errorKind: .unknown, elapsedMilliseconds: 0)
+        bridge.emitConnection(.degraded(diagnostic))
         model.applyRuntimeState(.recording)
         model.applyRuntimeState(.idle)
 
         XCTAssertEqual(model.errorMessage, "Recorder isn’t available. Select Retry to reconnect.")
+        XCTAssertEqual(model.recorderNotice?.kind, .connectionDegraded(diagnostic))
     }
 }
 

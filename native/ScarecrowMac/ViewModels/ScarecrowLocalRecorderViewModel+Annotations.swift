@@ -7,12 +7,6 @@ import SwiftUI
 import ScarecrowShared
 
 extension ScarecrowLocalRecorderViewModel {
-    /// The degraded card's copy: the failure in one plain sentence when the
-    /// diagnostic names a known kind, never the diagnostic itself.
-    var connectionDegradedCopy: String {
-        "\(degradedFailureKind?.plainSentence ?? "Recorder isn’t available.") Select Retry to reconnect."
-    }
-
     func submitAnnotation(_ kind: ScarecrowMacAnnotationCategory) {
         let draft: String
         switch kind {
@@ -82,6 +76,7 @@ extension ScarecrowLocalRecorderViewModel {
                         return
                     }
                     savedAnnotations.append(annotation)
+                    priorContextMetadataSaved(command: category.command)
                     if category == .speakers { participantsNoteConfirmed() }
                     if category == .name {
                         sessionName = payloadValue
@@ -162,6 +157,7 @@ extension ScarecrowLocalRecorderViewModel {
                     return
                 }
                 savedAnnotations[index] = updated
+                priorContextMetadataSaved(command: annotation.command)
                 if annotation.command == "speaker" { participantsNoteConfirmed() }
                 if annotation.command == "name" {
                     sessionName = value
@@ -197,6 +193,7 @@ extension ScarecrowLocalRecorderViewModel {
                     "source": annotation.source,
                 ])
                 savedAnnotations.removeAll { $0.id == annotation.id }
+                priorContextMetadataSaved(command: annotation.command)
                 if annotation.command == "name" {
                     sessionName = ""
                 }
@@ -270,90 +267,6 @@ extension ScarecrowLocalRecorderViewModel {
         }
     }
 
-    func apply(connection: ScarecrowBridgeConnectionState) {
-        resetCaptureControls()
-        let losesConnectedRecorder: Bool
-        switch connection {
-        case .disconnected, .restarting, .degraded:
-            losesConnectedRecorder = true
-        case .connecting, .connected:
-            losesConnectedRecorder = false
-        }
-        if losesConnectedRecorder,
-           Self.activeRuntimeStates.contains(runtimeState),
-           !recorderSessionInterrupted {
-            recorderSessionInterrupted = true
-            // Deliberately bounded: no transcript, session path, or child
-            // diagnostic reaches the native lifecycle log.
-            ScarecrowLog.shared.warning(
-                ScarecrowLogCategory.bridge,
-                "lifecycle=connected_session_interrupted state=\(runtimeState.rawValue)")
-        }
-        if losesConnectedRecorder { resetLiveSummaryTransport() }
-        connectionState = connection
-        if connection == .connected {
-            requestCaptureSnapshot()
-            liveRecordingsReconnected()
-        }
-        // A device ID is meaningful only for the bridge connection that
-        // supplied it. Do not keep old microphone options visible across a
-        // loss or a newly established connection.
-        hasLoadedInputDevices = false
-        inputDevices = []
-        selectedInputID = nil
-        if losesConnectedRecorder {
-            isPausing = false
-            isStarting = false
-            startLifecycleLeaseActive = false
-            pendingAutomaticAnnotationEpoch = nil
-            pendingAutomaticInputEpoch = nil
-            requestedAutomaticAnnotationEpoch = nil
-            requestedAutomaticInputEpoch = nil
-        }
-        if case .degraded(let reason) = connection {
-            degradedFailureKind = ScarecrowBridgeDiagnostic.failureKind(inPresentation: reason)
-        } else {
-            degradedFailureKind = nil
-        }
-        switch connection {
-        case .disconnected:
-            if recorderSessionInterrupted {
-                status = "Recorder session interrupted — reconnecting…"
-                errorMessage = "Recorder session interrupted — recover it from Recordings."
-            } else {
-                if !isRetrying { status = "Local recorder disconnected" }
-                errorMessage = nil
-            }
-        case .connecting:
-            status = recorderSessionInterrupted
-                ? "Recorder session interrupted — reconnecting…"
-                : "Starting local recorder…"
-            isRetrying = true
-            if !recorderSessionInterrupted { errorMessage = nil }
-        case .connected:
-            status = recorderSessionInterrupted
-                ? "Recorder session interrupted — checking recovery…"
-                : "Local recorder ready"
-            isRetrying = false
-            if !recorderSessionInterrupted { errorMessage = nil }
-        case .restarting(let attempt):
-            status = "Recorder interrupted — restart \(attempt) of 3"
-            isRetrying = true
-            errorMessage = recorderSessionInterrupted
-                ? "Recorder session interrupted — recover it from Recordings."
-                : nil
-        case .degraded(let reason):
-            status = recorderSessionInterrupted
-                ? "Recorder session interrupted — recovery required"
-                : "Recorder unavailable"
-            isRetrying = false
-            errorMessage = recorderSessionInterrupted
-                ? "Recorder session interrupted — recover it from Recordings."
-                : connectionDegradedCopy
-            ScarecrowLog.shared.warning(ScarecrowLogCategory.bridge, reason)
-        }
-    }
-
     /// Runtime states in which a capture session owns the on-screen telemetry.
     static let activeRuntimeStates: Set<ScarecrowBridgeRuntimeState> = [
         .recording, .paused, .processing,
@@ -407,6 +320,8 @@ extension ScarecrowLocalRecorderViewModel {
     func applyRuntimeState(_ state: ScarecrowBridgeRuntimeState) {
         guard runtimeState != state else { return }
         let previous = runtimeState
+        let wasCapturing = previous == .recording || previous == .paused
+        let isCapturing = state == .recording || state == .paused
         runtimeState = state
         if state != .recording { isPausing = false }
         if state == .paused { clearTransientRecorderTimeout(command: "pause") }
@@ -420,6 +335,11 @@ extension ScarecrowLocalRecorderViewModel {
             isStarting = false
         }
         let wasActive = Self.activeRuntimeStates.contains(previous)
+        if isCapturing && !wasCapturing {
+            priorContextCaptureStarted()
+        } else if wasCapturing && !isCapturing {
+            priorContextCaptureEnded()
+        }
         if state == .recording && !wasActive {
             // Defensive: a fresh session never inherits stale telemetry, even if the
             // previous session ended without a terminal event reaching us.
@@ -441,7 +361,7 @@ extension ScarecrowLocalRecorderViewModel {
         // its transcript and drafts.
         if wasActive && state == .idle && recorderSessionInterrupted {
             status = "Recorder session interrupted — transcript and drafts are preserved. Recover it from Recordings."
-            errorMessage = "Recorder session interrupted — recover it from Recordings."
+            setRecorderNotice(.interruptedSession)
             return
         }
         if wasActive && Self.terminalRuntimeStates.contains(state) {
@@ -454,7 +374,7 @@ extension ScarecrowLocalRecorderViewModel {
             // is independent state and remains visible until the bridge
             // reports recovery.
             if case .degraded = connectionState {
-                errorMessage = connectionDegradedCopy
+                setRecorderNotice(connectionDegradedNotice)
                 return
             }
             errorMessage = nil

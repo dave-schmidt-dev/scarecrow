@@ -57,17 +57,99 @@ extension ScarecrowBridgeFailureKind {
         case .peerDisconnected: "The recorder stopped unexpectedly."
         case .heartbeatTimeout: "The recorder stopped responding."
         case .restartExhausted: "The recorder kept stopping, so Scarecrow stopped restarting it."
+        case .unknown: "Recorder isn’t available."
         }
     }
 }
 
-extension ScarecrowBridgeDiagnostic {
-    /// The failure kind named by a `presentation` string's `error=` field, or
-    /// nil for anything that is not an allowlisted kind.
-    public static func failureKind(inPresentation presentation: String) -> ScarecrowBridgeFailureKind? {
-        for field in presentation.split(separator: " ") where field.hasPrefix("error=") {
-            return ScarecrowBridgeFailureKind(rawValue: String(field.dropFirst("error=".count)))
-        }
-        return nil
+/// Stable recorder error codes used for behavior; unknown values stay presentation-only.
+public enum ScarecrowRecorderErrorCode: String, Equatable, Sendable {
+    case busy
+    case captureFailure = "capture_failure"
+    case documentCapacity = "document_capacity"
+    case documentValidation = "document_validation"
+    case invalidCommand = "invalid_command"
+    case invalidState = "invalid_state"
+    case nonundoableAcknowledgementRequired = "nonundoable_acknowledgement_required"
+    case shuttingDown = "shutting_down"
+    case stale
+    case timeout
+    case unavailable
+}
+
+public enum ScarecrowProcessingControlAction: String, Equatable, Sendable {
+    case skip
+    case discard
+}
+
+/// Semantic identity paired with the copy currently shown to the owner.
+public struct ScarecrowRecorderNotice: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case microphonePermissionDenied
+        case connectionUnavailable
+        case connectionDegraded(ScarecrowBridgeDiagnostic)
+        case interruptedSession
+        case legacyRecovery(ScarecrowLegacyRecoveryNotice)
+        case transientRecorderBusy(command: String?)
+        case transientRecorderTimeout(command: String?)
+        case processingControlRefused(ScarecrowProcessingControlAction)
+    }
+
+    public let kind: Kind
+    public let message: String
+
+    public init(kind: Kind, message: String) {
+        self.kind = kind
+        self.message = message
+    }
+
+    public static let microphoneDenied = Self(
+        kind: .microphonePermissionDenied,
+        message: "Microphone access is required to record. Allow Scarecrow in System Settings, then try again.")
+
+    public static let interruptedSession = Self(
+        kind: .interruptedSession,
+        message: "Recorder session interrupted — recover it from Recordings.")
+
+    public static let connectionUnavailable = Self(
+        kind: .connectionUnavailable,
+        message: "Recorder isn’t available. Select Retry to reconnect.")
+
+    public static func connectionDegraded(_ diagnostic: ScarecrowBridgeDiagnostic) -> Self {
+        Self(kind: .connectionDegraded(diagnostic),
+             message: "\(diagnostic.errorKind.plainSentence) Select Retry to reconnect.")
+    }
+
+    public static func legacyRecovery(_ notice: ScarecrowLegacyRecoveryNotice) -> Self {
+        Self(kind: .legacyRecovery(notice), message: notice.message)
+    }
+
+    public static func transientBusy(command: String?, message: String) -> Self {
+        Self(kind: .transientRecorderBusy(command: command), message: message)
+    }
+
+    public static func transientTimeout(command: String?, message: String) -> Self {
+        Self(kind: .transientRecorderTimeout(command: command), message: message)
+    }
+
+    public static func processingControlRefused(_ action: ScarecrowProcessingControlAction) -> Self {
+        let message = action == .discard
+            ? "This recording can’t be discarded right now. Try again after the current step finishes."
+            : "This step can’t be skipped right now. Try again after the current step finishes."
+        return Self(kind: .processingControlRefused(action), message: message)
+    }
+
+    public static func restartingStatus(attempt: Int, maximum: Int) -> String {
+        "Recorder interrupted — restart \(attempt) of \(maximum)"
+    }
+}
+
+public extension ScarecrowBridgeClientError {
+    /// Explicit codes take precedence; only the exact uncoded legacy busy reply
+    /// is normalized here so every behavior consumer uses the same typed identity.
+    var recorderErrorCode: ScarecrowRecorderErrorCode? {
+        guard case .commandFailed(let message, let code) = self else { return nil }
+        if let code { return ScarecrowRecorderErrorCode(rawValue: code) }
+        return message == "command operation is active" ? .busy : nil
     }
 }

@@ -18,6 +18,9 @@ from scarecrow.recording_document import (
     DocumentValidationError,
     validate_fields,
 )
+from scarecrow.recording_document_history import (
+    NonUndoableAcknowledgementRequiredError,
+)
 from scarecrow.recording_document_store import RecordingDocumentStore
 from scarecrow.runtime_protocol import (
     CommandName,
@@ -214,6 +217,13 @@ class RecordingDocumentsMixin:
                 effective = effective_snapshot_for_document(
                     doc, self.document_store.validate_address(session_id)
                 )
+                from scarecrow.recording_recovered_intervals import (
+                    read_recording_recovered_intervals,
+                )
+
+                recovered = read_recording_recovered_intervals(
+                    self.document_store.validate_address(session_id)
+                )
                 doc, human_draft = overlay_document(
                     doc, self.document_store.validate_address(session_id)
                 )
@@ -233,6 +243,8 @@ class RecordingDocumentsMixin:
                     request_id=command.request_id,
                     command_name=name.value,
                     state=self.state,
+                    recovered_intervals=recovered.page_rows(),
+                    recovered_intervals_identity=recovered.identity,
                 )
                 if payload.get("participant_metadata_context") is True:
                     if (
@@ -257,13 +269,36 @@ class RecordingDocumentsMixin:
                     }
                     response_payload["participant_roster"] = members
                     response_payload["participant_metadata"] = doc.participant_metadata
-                return RuntimeResponse(
+                response = RuntimeResponse(
                     request_id=command.request_id,
                     ok=True,
                     state=self.state,
                     payload=response_payload,
                     command=name.value,
                 )
+                from scarecrow.native_bridge.framing import (
+                    BRIDGE_PROTOCOL,
+                    encode_frame,
+                )
+                from scarecrow.recording_document import (
+                    MAX_DOCUMENT_BYTES,
+                    MAX_FRAME_BYTES,
+                )
+
+                try:
+                    encoded = encode_frame(
+                        {"protocol": BRIDGE_PROTOCOL, **response.to_message()},
+                        max_bytes=MAX_DOCUMENT_BYTES * 2,
+                    )
+                except ValueError as exc:
+                    raise DocumentCapacityError(
+                        "document response exceeds frame capacity"
+                    ) from exc
+                if len(encoded) > min(byte_budget, MAX_FRAME_BYTES):
+                    raise DocumentCapacityError(
+                        "document response exceeds requested byte budget"
+                    )
+                return response
 
             if name in {CommandName.RECORDING_EDIT, CommandName.RECORDING_UNDO}:
                 if (
@@ -453,6 +488,15 @@ class RecordingDocumentsMixin:
                 ok=False,
                 state=self.state,
                 error_code=RuntimeErrorCode.DOCUMENT_VALIDATION,
+                error=str(exc),
+                command=name.value,
+            )
+        except NonUndoableAcknowledgementRequiredError as exc:
+            return RuntimeResponse(
+                request_id=command.request_id,
+                ok=False,
+                state=self.state,
+                error_code=RuntimeErrorCode.NONUNDOABLE_ACKNOWLEDGEMENT_REQUIRED,
                 error=str(exc),
                 command=name.value,
             )

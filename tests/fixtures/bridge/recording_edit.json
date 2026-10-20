@@ -365,6 +365,11 @@
               "timestamp": 1700000000.0
             }
           ],
+          "recovered_intervals": [],
+          "recovered_intervals_identity": {
+            "sha256": null,
+            "state": "absent"
+          },
           "retained_corrections": [],
           "revision": 4,
           "selected_summary_input_digest": null,

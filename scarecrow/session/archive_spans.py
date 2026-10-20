@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
+import os
 import re
+import stat
 from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_bytes
@@ -21,6 +24,11 @@ MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_ASSETS = 512
 MAX_CONTEXTS = 4096
 ASSET_RE = re.compile(r"(audio(?:_sys)?)(?:_seg([2-9]|[1-9][0-9]+))?\Z")
+SUPPORT_ASSET_RE = re.compile(r"(aec_near_input)(?:_seg([2-9]|[1-9][0-9]+))?\Z")
+SUPPORT_ROLE = "aec_near_support"
+SUPPORT_PROVENANCE_SUFFIX = ".provenance.jsonl"
+SUPPORT_PROVENANCE_SCHEMA = "scarecrow.aec_near_support.v1"
+MAX_SUPPORT_PROVENANCE_BYTES = 128 * 1024 * 1024
 
 
 class ArchiveSpanError(ValueError):
@@ -42,7 +50,7 @@ def canonical_asset_id(value):
         if value.endswith(".flac")
         else value
     )
-    if not ASSET_RE.fullmatch(stem):
+    if not (ASSET_RE.fullmatch(stem) or SUPPORT_ASSET_RE.fullmatch(stem)):
         raise ArchiveSpanError("invalid asset identity")
     return stem
 
@@ -109,6 +117,89 @@ def _asset_path(directory, asset):
     return existing[-1]  # verified lossless FLAC, when present
 
 
+def _validate_support_provenance(directory, asset, recording_id):
+    """Bind the recognized support WAV to its bounded, typed sidecar digest."""
+    path = directory / asset["provenance_file"]
+    directory_fd = fd = None
+    try:
+        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        if not stat.S_ISDIR(os.fstat(directory_fd).st_mode):
+            raise ArchiveUnavailableError("support provenance sidecar unavailable")
+        fd = os.open(
+            path.name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=directory_fd,
+        )
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ArchiveUnavailableError("support provenance sidecar unavailable")
+        size = before.st_size
+        if size <= 0 or size > MAX_SUPPORT_PROVENANCE_BYTES:
+            raise ArchiveSpanError("support provenance capacity exceeded")
+        digest = hashlib.sha256()
+        header = bytearray()
+        total_bytes = 0
+        with os.fdopen(fd, "rb") as handle:
+            fd = None
+            first = handle.readline(64 * 1024 + 1)
+            if len(first) > 64 * 1024 or not first.endswith(b"\n"):
+                raise ArchiveSpanError("invalid support provenance header")
+            header.extend(first)
+            digest.update(first)
+            total_bytes = len(first)
+            while block := handle.read(1024 * 1024):
+                total_bytes += len(block)
+                if total_bytes > MAX_SUPPORT_PROVENANCE_BYTES:
+                    raise ArchiveSpanError("support provenance capacity exceeded")
+                digest.update(block)
+            if total_bytes != size or handle.read(1):
+                raise ArchiveSpanError("support provenance changed during read")
+            after = os.fstat(handle.fileno())
+            if (
+                before.st_dev,
+                before.st_ino,
+                before.st_size,
+                before.st_mtime_ns,
+                before.st_ctime_ns,
+            ) != (
+                after.st_dev,
+                after.st_ino,
+                after.st_size,
+                after.st_mtime_ns,
+                after.st_ctime_ns,
+            ):
+                raise ArchiveSpanError("support provenance changed during read")
+        value = json.loads(header)
+        input_rate = value.get("input_rate") if isinstance(value, dict) else None
+        integer_ratio = value.get("integer_ratio") if isinstance(value, dict) else None
+        if (
+            not isinstance(value, dict)
+            or value.get("type") != "header"
+            or value.get("schema") != SUPPORT_PROVENANCE_SCHEMA
+            or value.get("asset_role") != SUPPORT_ROLE
+            or value.get("recording_id") != recording_id
+            or value.get("audio_asset_id") != asset["audio_asset_id"]
+            or type(input_rate) is not int
+            or input_rate < 16000
+            or input_rate % 16000
+            or value.get("apm_rate") != 16000
+            or type(integer_ratio) is not int
+            or integer_ratio < 1
+            or integer_ratio != input_rate // 16000
+            or digest.hexdigest() != asset["provenance_sha256"]
+        ):
+            raise ArchiveSpanError("support provenance binding mismatch")
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
+        if isinstance(exc, ArchiveSpanError):
+            raise
+        raise ArchiveSpanError("invalid support provenance sidecar") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
 def load_archive_spans(session_dir, recording_id):
     """Return detached, bounded, validated v1 registry, or a typed error.
 
@@ -134,7 +225,7 @@ def load_archive_spans(session_dir, recording_id):
             raise ArchiveSpanError("asset capacity exceeded")
         seen, contexts = set(), set()
         for asset in assets:
-            if not isinstance(asset, dict) or set(asset) != {
+            raw_fields = {
                 "audio_asset_id",
                 "source",
                 "segment_id",
@@ -144,23 +235,62 @@ def load_archive_spans(session_dir, recording_id):
                 "terminal_status",
                 "unknown_reason",
                 "contexts",
-            }:
+            }
+            support_fields = raw_fields | {
+                "asset_role",
+                "provenance_file",
+                "provenance_sha256",
+            }
+            if not isinstance(asset, dict) or set(asset) not in (
+                raw_fields,
+                support_fields,
+            ):
                 raise ArchiveSpanError("invalid asset schema")
             stem = canonical_asset_id(asset["audio_asset_id"])
             if stem != asset["audio_asset_id"] or stem in seen:
                 raise ArchiveSpanError("duplicate/noncanonical asset")
             seen.add(stem)
+            support_match = SUPPORT_ASSET_RE.fullmatch(stem)
             match = ASSET_RE.fullmatch(stem)
-            if asset["source"] != ("sys" if "_sys" in stem else "mic") or asset[
-                "segment_id"
-            ] != (match.group(2) or "1"):
+            is_support = support_match is not None
+            if is_support:
+                if (
+                    set(asset) != support_fields
+                    or asset["asset_role"] != SUPPORT_ROLE
+                    or asset["source"] != "mic"
+                    or asset["segment_id"] != (support_match.group(2) or "1")
+                    or asset["sample_rate"] != 16000
+                    or asset["channel_layout"] != ["ch0"]
+                    or asset["provenance_file"] != f"{stem}{SUPPORT_PROVENANCE_SUFFIX}"
+                ):
+                    raise ArchiveSpanError("support asset role/identity mismatch")
+                provenance_digest = asset["provenance_sha256"]
+                if provenance_digest is not None and (
+                    not isinstance(provenance_digest, str)
+                    or len(provenance_digest) != 64
+                    or any(c not in "0123456789abcdef" for c in provenance_digest)
+                ):
+                    raise ArchiveSpanError("invalid support provenance digest")
+            elif (
+                set(asset) != raw_fields
+                or match is None
+                or asset["source"] != ("sys" if "_sys" in stem else "mic")
+                or asset["segment_id"] != (match.group(2) or "1")
+            ):
                 raise ArchiveSpanError("asset source/segment mismatch")
             integer(asset["sample_rate"], "sample_rate", 1)
             integer(asset["written_frames"], "written_frames")
-            if (
-                asset["terminal_status"] != "complete"
-                or asset["unknown_reason"] is not None
-            ):
+            terminal = asset["terminal_status"]
+            if terminal == "complete":
+                if asset["unknown_reason"] is not None:
+                    raise ArchiveSpanError("complete asset has unknown reason")
+            elif is_support and terminal in ("writing", "incomplete"):
+                if (
+                    asset["unknown_reason"] is None
+                    or asset["provenance_sha256"] is not None
+                ):
+                    raise ArchiveSpanError("invalid incomplete support asset")
+            else:
                 raise ArchiveUnavailableError("asset terminal incomplete")
             if not isinstance(asset["contexts"], list) or not asset["contexts"]:
                 raise ArchiveSpanError("missing asset contexts")
@@ -186,7 +316,12 @@ def load_archive_spans(session_dir, recording_id):
                 contexts.add(digest)
                 if len(contexts) > MAX_CONTEXTS:
                     raise ArchiveSpanError("context capacity exceeded")
-            _asset_path(directory, asset)
+            if terminal == "complete":
+                _asset_path(directory, asset)
+                if is_support:
+                    if not asset["provenance_sha256"]:
+                        raise ArchiveSpanError("support provenance digest missing")
+                    _validate_support_provenance(directory, asset, recording_id)
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         if isinstance(exc, ArchiveSpanError):
             raise
@@ -203,6 +338,8 @@ def resolve_archive_asset(session_dir, registry, audio_asset_id):
     asset = next((a for a in checked["assets"] if a["audio_asset_id"] == stem), None)
     if asset is None:
         raise ArchiveUnavailableError("unregistered asset")
+    if asset["terminal_status"] != "complete":
+        raise ArchiveUnavailableError("asset terminal incomplete")
     return _asset_path(Path(session_dir), asset)
 
 
@@ -339,6 +476,81 @@ class ArchiveRegistry:
             )
             self._publish()
 
+    def next_support_segment(self):
+        """Return the next never-reused segment number for an AEC support asset."""
+        with self.session._mutation_lock:
+            segments = [
+                int(match.group(2) or "1")
+                for stem in self.assets
+                if (match := SUPPORT_ASSET_RE.fullmatch(stem)) is not None
+            ]
+            return max(segments, default=0) + 1
+
+    def register_support(self, context):
+        """Register only the explicit AEC near-input namespace and typed role."""
+        with self.session._mutation_lock:
+            stem = canonical_asset_id(context.audio_asset_id)
+            match = SUPPORT_ASSET_RE.fullmatch(stem)
+            if (
+                match is None
+                or stem != context.audio_asset_id
+                or context.recording_id != self.recording_id
+                or context.source != "mic"
+                or context.segment_id != (match.group(2) or "1")
+                or context.sample_rate != 16000
+                or context.channel_layout != ("ch0",)
+            ):
+                raise ArchiveSpanError("AEC support producer identity mismatch")
+            if stem in self.assets or any(
+                (self.session.session_dir / (stem + suffix)).exists()
+                or (self.session.session_dir / (stem + suffix)).is_symlink()
+                for suffix in (".wav", ".flac", ".provenance.jsonl")
+            ):
+                raise ArchiveSpanError("AEC support asset identity reuse")
+            if len(self.assets) >= MAX_ASSETS:
+                raise ArchiveSpanError("asset capacity exceeded")
+            self.assets[stem] = dict(
+                audio_asset_id=stem,
+                source="mic",
+                segment_id=context.segment_id,
+                sample_rate=16000,
+                channel_layout=["ch0"],
+                written_frames=0,
+                terminal_status="writing",
+                unknown_reason="support writer active",
+                contexts=[context.wire_identity()],
+                asset_role=SUPPORT_ROLE,
+                provenance_file=f"{stem}{SUPPORT_PROVENANCE_SUFFIX}",
+                provenance_sha256=None,
+            )
+            self._publish()
+
+    def terminal_support(self, context, frames, complete, *, provenance_sha256=None):
+        """Commit support completeness only after its media and sidecar are durable."""
+        with self.session._mutation_lock:
+            asset = self.assets.get(context.audio_asset_id)
+            if (
+                asset is None
+                or asset.get("asset_role") != SUPPORT_ROLE
+                or context.wire_identity() not in asset["contexts"]
+                or (
+                    complete
+                    and (
+                        not isinstance(provenance_sha256, str)
+                        or len(provenance_sha256) != 64
+                        or any(c not in "0123456789abcdef" for c in provenance_sha256)
+                    )
+                )
+                or (not complete and provenance_sha256 is not None)
+            ):
+                raise ArchiveSpanError("invalid AEC support terminal proof")
+            asset["provenance_sha256"] = provenance_sha256
+            try:
+                self.terminal(context, frames, complete)
+            except Exception:
+                asset["provenance_sha256"] = None
+                raise
+
     def append_context(self, previous, context, frames, *, current):
         """Append a same-resource epoch at the writer's measured drained cursor.
 
@@ -442,7 +654,11 @@ class ArchiveRegistry:
             publish_mixed_alignment(
                 self.session.session_dir,
                 self.recording_id,
-                list(self.assets.values()),
+                [
+                    asset
+                    for asset in self.assets.values()
+                    if asset.get("asset_role") != SUPPORT_ROLE
+                ],
                 self._alignment,
             )
         except Exception:

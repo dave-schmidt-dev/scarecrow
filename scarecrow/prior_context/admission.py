@@ -51,8 +51,8 @@ class AdmissionBlock:
         return self.block.text
 
     def evidence(self) -> dict | None:
-        """Evidence for the admission, or ``None`` when no block is used."""
-        if not self.block.text:
+        """Evidence for used or budget-dropped links, else ``None``."""
+        if not self.block.text and not self.block.dropped_keys:
             return None
         return {
             "schema": 1,
@@ -103,6 +103,7 @@ def admission_block(
     *,
     deadline_s: float = ADMISSION_DEADLINE,
     clock: Callable[[], float] = time.monotonic,
+    max_chars: int | None = None,
 ) -> AdmissionBlock:
     """Build the prior-context block for one post-stop admission.
 
@@ -113,6 +114,7 @@ def admission_block(
         context_budget: The requested window, or ``None`` when derived later.
         deadline_s: Overall budget for reading linked recordings.
         clock: Monotonic clock (tests inject one).
+        max_chars: Optional configured budget override, within the hard ceiling.
 
     Returns:
         The block and evidence; an empty block when nothing is linked.
@@ -124,7 +126,11 @@ def admission_block(
         cpt = job.generation.chars_per_token
     except AttributeError:
         cpt = 4
-    budget = poststop_budget(window_tokens(job, context_budget), cpt)
+    if max_chars is None:
+        from scarecrow.config import config
+
+        max_chars = config.PRIOR_CONTEXT_POSTSTOP_MAX_CHARS
+    budget = poststop_budget(window_tokens(job, context_budget), cpt, max_chars)
     deadline = clock() + deadline_s
     sources = []
     unavailable = []

@@ -22,10 +22,10 @@ HEADER = (
 FENCE_OPEN = "=== BEGIN EARLIER RECORDINGS ==="
 FENCE_CLOSE = "=== END EARLIER RECORDINGS ==="
 
-#: Post-stop cap in characters.
-POSTSTOP_MAX_CHARS = 2400
-#: Live summary cap in characters.
-LIVE_MAX_CHARS = 1200
+#: Hard post-stop ceiling in characters; the default configured budget is equal.
+POSTSTOP_MAX_CHARS = 8000
+#: Hard live-summary/rebase ceiling in characters.
+LIVE_MAX_CHARS = 12 * 1024
 #: Post-stop share of the admitted window the block may take.
 WINDOW_SHARE = 0.10
 
@@ -77,18 +77,24 @@ class PriorBlock:
 EMPTY = PriorBlock("", (), ())
 
 
-def poststop_budget(context_budget_tokens: int | None, chars_per_token: float) -> int:
-    """Return the post-stop char budget: 2,400 and at most 10% of the window.
+def poststop_budget(
+    context_budget_tokens: int | None,
+    chars_per_token: float,
+    max_chars: int = POSTSTOP_MAX_CHARS,
+) -> int:
+    """Return the configured post-stop budget, capped by 8,000 and 10%.
 
     Args:
         context_budget_tokens: The admitted context window, or ``None`` when
             the window is derived later (then only the fixed cap applies).
         chars_per_token: The admitted job's chars-per-token heuristic.
+        max_chars: Configured character budget, clamped to the hard ceiling.
     """
+    cap = max(0, min(POSTSTOP_MAX_CHARS, int(max_chars)))
     if not context_budget_tokens:
-        return POSTSTOP_MAX_CHARS
+        return cap
     window_chars = int(context_budget_tokens * chars_per_token * WINDOW_SHARE)
-    return max(0, min(POSTSTOP_MAX_CHARS, window_chars))
+    return max(0, min(cap, window_chars))
 
 
 def _bounded(items: Iterable[str], limit: int) -> list[str]:
@@ -140,9 +146,13 @@ def render_link(source: PriorSource, index: int, terms: Iterable[str]) -> str:
 
 
 def build_block(
-    sources: Sequence[PriorSource], *, terms: Iterable[str], max_chars: int
+    sources: Sequence[PriorSource],
+    *,
+    terms: Iterable[str],
+    max_chars: int,
+    max_bytes: int | None = None,
 ) -> PriorBlock:
-    """Render confirmed links into one fenced block within *max_chars*.
+    """Render confirmed links within character and optional UTF-8 byte budgets.
 
     Links are kept in the given order while they fit; the first link that
     does not fit and every later one are dropped whole.
@@ -151,6 +161,7 @@ def build_block(
         sources: Confirmed earlier recordings in link order.
         terms: Content words of the current recording, for excerpt choice.
         max_chars: Total budget, header and fences included.
+        max_bytes: Optional UTF-8 budget, also including header and fences.
 
     Returns:
         The block (empty text when no link fits) and its evidence.
@@ -158,23 +169,28 @@ def build_block(
     if not sources:
         return EMPTY
     terms = tuple(dict.fromkeys(terms))
-    frame = len(HEADER) + len(FENCE_OPEN) + len(FENCE_CLOSE) + 3
+    frame = "\n".join([HEADER, FENCE_OPEN, "", FENCE_CLOSE])
     sections: list[str] = []
     used: list[str] = []
     dropped: list[str] = []
-    total = frame
+    total = len(frame)
+    total_bytes = len(frame.encode("utf-8"))
     for source in sources:
         if dropped:
             dropped.append(source.key)
             continue
         section = render_link(source, len(sections) + 1, terms)
         cost = len(section) + (1 if sections else 0)
-        if total + cost > max_chars:
+        byte_cost = len(section.encode("utf-8")) + (1 if sections else 0)
+        if total + cost > max_chars or (
+            max_bytes is not None and total_bytes + byte_cost > max_bytes
+        ):
             dropped.append(source.key)
             continue
         sections.append(section)
         used.append(source.key)
         total += cost
+        total_bytes += byte_cost
     if not sections:
         return PriorBlock("", (), tuple(dropped))
     text = "\n".join([HEADER, FENCE_OPEN, "\n".join(sections), FENCE_CLOSE])

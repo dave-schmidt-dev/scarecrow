@@ -5,6 +5,7 @@ Verifies async dispatch, finite shutdown, queue isolation, and overload.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
 import threading
@@ -14,9 +15,6 @@ from pathlib import Path
 from scarecrow.native_bridge.connection import ConnectionMixin
 from scarecrow.native_bridge.writer import _SocketWriter
 from scarecrow.native_runtime import RuntimeCoordinator
-from scarecrow.recording_document import (
-    MAX_ENTRY_TEXT_BYTES,
-)
 from scarecrow.runtime_protocol import (
     CommandName,
     RuntimeCommand,
@@ -71,6 +69,11 @@ def test_native_runtime_archive_document_and_read(tmp_path: Path) -> None:
         assert resp.payload["session_id"] == session_id
         assert resp.payload["revision"] == 0
         assert len(resp.payload["entries"]) == 4
+        assert resp.payload["recovered_intervals"] == []
+        assert resp.payload["recovered_intervals_identity"] == {
+            "state": "absent",
+            "sha256": None,
+        }
 
         cmd_read = RuntimeCommand(
             name=CommandName.RECORDING_READ,
@@ -81,6 +84,95 @@ def test_native_runtime_archive_document_and_read(tmp_path: Path) -> None:
         assert resp_read.ok is True
         assert resp_read.command == CommandName.RECORDING_READ.value
         assert resp_read.payload["session_id"] == session_id
+    finally:
+        runtime.shutdown()
+
+
+def test_recovered_intervals_page_separately_with_repeated_sidecar_identity(
+    tmp_path: Path,
+) -> None:
+    from scarecrow import gap_fills
+    from scarecrow.batch_jobs.dropped_intervals import SIDECAR_NAME
+
+    session_id = "session_recovered_pages"
+    session = _seed_session(tmp_path, session_id, entries_count=0)
+    (session / SIDECAR_NAME).write_text('{"schema":"scarecrow.stt_gaps.v2"}')
+    gaps_sha = gap_fills.gaps_digest(session)
+    assert gaps_sha is not None
+    gap_fills.write_rows(
+        session,
+        [
+            {
+                "schema": gap_fills.SCHEMA,
+                "interval_id": f"gap-{index}",
+                "gaps_sha256": gaps_sha,
+                "source": "sys",
+                "start_s": float(index * 10 + 1),
+                "duration_s": 2.0,
+                "status": gap_fills.FILLED,
+                "text": "Recovered " + str(index) + " " + "word " * 1500,
+                "ranges": [],
+                "provenance": {"kind": "after_stop_stt"},
+            }
+            for index in range(3)
+        ],
+    )
+    expected_sha = hashlib.sha256(
+        (session / gap_fills.SIDECAR_NAME).read_bytes()
+    ).hexdigest()
+
+    from scarecrow.native_bridge import BRIDGE_PROTOCOL, encode_frame
+
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    pages = []
+    frame_sizes = []
+    cursor = 0
+    try:
+        while True:
+            payload = {
+                "session_id": session_id,
+                "cursor": cursor,
+                "byte_budget": 14_000,
+            }
+            if pages:
+                payload["expected_revision"] = pages[0]["revision"]
+                payload["expected_source_sha256"] = pages[0]["source_sha256"]
+            response = runtime.dispatch(
+                RuntimeCommand(
+                    name=CommandName.RECORDING_DOCUMENT,
+                    request_id=f"req_recovered_{cursor}",
+                    payload=payload,
+                )
+            )
+            assert response.ok, response.error
+            frame_sizes.append(
+                len(
+                    encode_frame(
+                        {"protocol": BRIDGE_PROTOCOL, **response.to_message()},
+                        max_bytes=256 * 1024,
+                    )
+                )
+            )
+            pages.append(response.payload)
+            if not response.payload["has_more"]:
+                break
+            cursor = response.payload["next_cursor"]
+        assert len(pages) > 1
+        assert all(
+            page["recovered_intervals_identity"]
+            == {"state": "present", "sha256": expected_sha}
+            for page in pages
+        )
+        recovered = [row for page in pages for row in page["recovered_intervals"]]
+        assert [row["interval_id"] for row in recovered] == [
+            "gap-0",
+            "gap-1",
+            "gap-2",
+        ]
+        assert all(len(page["recovered_intervals"]) <= 1 for page in pages)
+        assert all(len(json.dumps(page).encode()) <= 14_000 for page in pages)
+        assert all(size <= 14_000 for size in frame_sizes)
+        assert all(page["entries"] == [] for page in pages)
     finally:
         runtime.shutdown()
 
@@ -223,32 +315,6 @@ def test_async_archive_dispatch_operation_token_and_timestamps(tmp_path: Path) -
         assert outcome.admitted_at >= start_mono
         assert outcome.completed_at >= outcome.admitted_at
         assert len(completed_events) == 1
-    finally:
-        runtime.shutdown()
-
-
-def test_archive_oversized_single_entry_rejected(tmp_path: Path) -> None:
-    session_id = "session_oversized_01"
-    sdir = tmp_path / session_id
-    sdir.mkdir(parents=True, exist_ok=True)
-    giant_text = "A" * (MAX_ENTRY_TEXT_BYTES + 1024)
-    lines = [
-        {"type": "transcript", "id": "e0", "text": giant_text, "speaker": "SPEAKER_00"}
-    ]
-    (sdir / "transcript.jsonl").write_text(
-        "".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8"
-    )
-
-    runtime = RuntimeCoordinator(recordings_root=tmp_path)
-    try:
-        cmd = RuntimeCommand(
-            name=CommandName.RECORDING_DOCUMENT,
-            request_id="giant_req_1",
-            payload={"session_id": session_id},
-        )
-        resp = runtime.dispatch(cmd)
-        assert resp.ok is False
-        assert "exceeds complete frame budget" in (resp.error or "")
     finally:
         runtime.shutdown()
 
@@ -570,34 +636,6 @@ def test_shutdown_durable_closes_capture_before_blocked_archive_drain(tmp_path):
         release_worker.set()
         shutdown.join(timeout=2)
         assert not shutdown.is_alive()
-
-
-def test_document_validation_capacity_and_missing_guards_have_permanent_codes(tmp_path):
-    from scarecrow.recording_document import DocumentCapacityError
-
-    runtime = RuntimeCoordinator(recordings_root=tmp_path)
-    try:
-        validation = runtime.dispatch(
-            RuntimeCommand(
-                CommandName.RECORDING_EDIT, "missing-guards", {"session_id": "anything"}
-            )
-        )
-        assert validation.error_code == RuntimeErrorCode.DOCUMENT_VALIDATION
-        assert validation.command == "recording_edit"
-
-        def exhausted(_address):
-            raise DocumentCapacityError("permanent archive capacity exhausted")
-
-        runtime.document_store.load_document = exhausted
-        capacity = runtime.dispatch(
-            RuntimeCommand(
-                CommandName.RECORDING_DOCUMENT, "capacity", {"session_id": "anything"}
-            )
-        )
-        assert capacity.error_code == RuntimeErrorCode.DOCUMENT_CAPACITY
-        assert capacity.error_code != RuntimeErrorCode.BUSY
-    finally:
-        runtime.shutdown()
 
 
 def test_bounded_archive_worker_saturation_rejects_and_capture_heartbeat_continues(

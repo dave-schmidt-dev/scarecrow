@@ -28,7 +28,7 @@ struct ScarecrowVoicesView: View {
                     .foregroundStyle(Color.scarecrowAccent).accessibilityHidden(true)
                 Text(ScarecrowMacSettingsSibling.voices.title)
                     .scarecrowFont(ScarecrowFont.section).foregroundStyle(Color.scarecrowTextPrimary)
-                if model.isBusy { ProgressView().controlSize(.small) }
+                if model.isBusy { ScarecrowMotifView(motif: .waitCompact, size: 16, isDecorative: true) }
             }
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)

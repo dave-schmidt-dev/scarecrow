@@ -142,10 +142,54 @@ def test_canonical_voice_and_snapshot_commands_are_archive_operations():
         "recording_voice_assign",
         "recording_snapshot",
         "recording_summary_select",
+        "prior_context",
+        "recording_summary_regenerate",
     ):
         command = RuntimeCommand.from_message({"command": name, "payload": {}})
         assert command.name in ARCHIVE_COMMANDS
         assert command.to_message()["command"] == name
+
+
+def test_prior_context_wire_command_has_no_event_or_special_envelope():
+    from scarecrow.runtime_protocol import ARCHIVE_COMMANDS
+
+    command = RuntimeCommand.from_message(
+        {
+            "command": "prior_context",
+            "request_id": "prior-1",
+            "payload": {
+                "action": "decide",
+                "expected_recording_key": "rk:" + "a" * 64,
+                "target_key": "rk:" + "b" * 64,
+                "state": "confirmed",
+            },
+        }
+    )
+    assert command.name is CommandName.PRIOR_CONTEXT
+    assert command.name in ARCHIVE_COMMANDS
+    assert command.to_message() == {
+        "version": 1,
+        "type": "command",
+        "command": "prior_context",
+        "request_id": "prior-1",
+        "payload": {
+            "action": "decide",
+            "expected_recording_key": "rk:" + "a" * 64,
+            "target_key": "rk:" + "b" * 64,
+            "state": "confirmed",
+        },
+    }
+    assert "prior_context" not in {event.value for event in EventName}
+
+
+def test_summary_regeneration_command_is_in_the_swift_document_allowlist():
+    from pathlib import Path
+
+    wire_types = (
+        Path(__file__).parents[1]
+        / "native/ScarecrowMac/Models/ScarecrowBridgeWireTypes.swift"
+    ).read_text()
+    assert '"recording_summary_regenerate"' in wire_types
 
 
 def test_recording_live_event_wire_shape() -> None:

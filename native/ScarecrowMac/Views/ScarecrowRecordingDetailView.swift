@@ -11,6 +11,7 @@ struct ScarecrowRecordingDetailView: View {
     var voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)?
     var readingAnchor: Binding<String?>?
     var participantBridge: (any ScarecrowBridgeServing)?
+    var priorContextCapabilities: Set<String> = []
     @State private var participantRows = ScarecrowParticipantRows()
     @State private var participantError: String?
     @State private var savingParticipants = false
@@ -25,9 +26,11 @@ struct ScarecrowRecordingDetailView: View {
     init(detail: ScarecrowRecordingDetailViewModel, back: @escaping () -> Void,
          recover: @escaping (ScarecrowMacRecordingRow) -> Void, editing: Bool = false, runtimeState: ScarecrowBridgeRuntimeState = .idle,
          readingAnchor: Binding<String?>? = nil, participantBridge: (any ScarecrowBridgeServing)? = nil,
+         priorContextCapabilities: Set<String> = [],
          voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)? = nil) {
         self.readingAnchor = readingAnchor
         self.participantBridge = participantBridge
+        self.priorContextCapabilities = priorContextCapabilities
         self.voiceReview = voiceReview
         self.detail = detail; self.back = back; self.recover = recover; self.runtimeState = runtimeState
         _editing = State(initialValue: editing)
@@ -45,6 +48,12 @@ struct ScarecrowRecordingDetailView: View {
                 Text(row.processingState.libraryLabel).foregroundStyle(Color.scarecrowTextSecondary)
                 if let details = row.details { Text(details).foregroundStyle(Color.scarecrowTextSecondary) }
                 if let phase = row.processingPhase { Text("Phase: \(phase)").scarecrowFont(.caption) }
+                if priorContextCapabilities.contains(ScarecrowBridgePriorContextService.capability),
+                   let bridge = participantBridge as? ScarecrowBridgeClient {
+                    ScarecrowRecordingLinksContainer(
+                        address: row.canonicalDirectoryName, bridge: bridge, isSupported: true)
+                        .id(row.canonicalDirectoryName)
+                }
                 if row.processingState != .complete {
                     Text(Self.recoveryContext(for: row))
                     if row.enabledActions.contains(.recover) {
@@ -84,9 +93,24 @@ struct ScarecrowRecordingDetailView: View {
                 }
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Recording view")
+                if let inputDigest = document.inputDigest, let row = detail.row {
+                    let origin = detail.summaryVersions.first(where: { $0.selected })?.origin
+                    ScarecrowSummaryRegenerationStatus(coordinator: detail.summaryRegeneration,
+                        namespace: detail.namespace, address: row.canonicalDirectoryName,
+                        revision: document.revision, inputDigest: inputDigest,
+                        offersRegenerate: ["human", "export", "unknown"].contains(origin ?? "")
+                            || detail.summaryVersionList?.legacyProvenanceUnknown == true
+                            || (document.selectedSummaryVersionID == nil && !(document.summaryText ?? "").isEmpty),
+                        regenerate: { detail.regenerateSummaryExplicitly() },
+                        cancel: { detail.cancelSummaryRegeneration() })
+                }
+                ScarecrowReferencesSection(model: detail.references) { item in
+                    detail.selectedTab = "Transcript"
+                    readingAnchor?.wrappedValue = item.sourceID
+                }
                 if detail.selectedTab == "Summary" {
-                    if document.selectedSummaryVersionID != nil || !(document.summaryText ?? "").isEmpty {
-                        Text(document.selectedSummaryVersionID != nil ? (document.selectedSummaryStale ? "Selected verified summary · out of date after transcript changes" : "Selected verified summary · current input") : "Legacy original-source snapshot · unknown provenance")
+                    if let provenance = detail.selectedSummaryProvenance {
+                        Text(provenance)
                             .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                     }
                     if let summary = document.summaryText, !summary.isEmpty {
@@ -95,7 +119,7 @@ struct ScarecrowRecordingDetailView: View {
                     summaryVersionsBrowser
                 } else {
                     ScrollView {
-                        transcript.scrollTargetLayout()
+                        ScarecrowRecordingTranscriptSection(detail: detail).scrollTargetLayout()
                     }.frame(minHeight: 240, maxHeight: 600)
                      .scrollPosition(id: readingAnchor ?? .constant(nil), anchor: .top)
                     archivedParticipants
@@ -342,53 +366,6 @@ struct ScarecrowRecordingDetailView: View {
             ScarecrowRecordingInlineUndoControl(detail: detail)
         }.buttonStyle(ScarecrowMacActionButtonStyle())
     }
-    private var transcript: some View {
-        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-            if detail.entries.isEmpty { Text("No transcript entries.") }
-            ForEach(detail.entries) { entry in
-                ScarecrowSessionCard(padding: ScarecrowDesign.Spacing.m) {
-                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                        HStack {
-                            Text(Self.elapsed(entry.elapsed)).scarecrowFont(.caption.monospaced())
-                            if let speaker = entry.speaker {
-                                Text(speaker).scarecrowFont(.caption.weight(.medium))
-                                    .foregroundStyle(Color.scarecrowSpeakerColor(forName: speaker))
-                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(Color.scarecrowSpeakerColor(forName: speaker).opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                            }
-                            Text(Self.sourceLabel(entry.source)).scarecrowFont(.caption.monospaced())
-                                .foregroundStyle(Self.sourceColor(entry.source))
-                            if entry.isModified { Text("Corrected").scarecrowFont(.caption) }
-                        }
-                        ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: entry.text, entry: entry)
-                    }
-                }.id(entry.id)
-            }
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                Text("Notes & Tasks").scarecrowFont(.headline)
-                ForEach(detail.notes) { note in
-                    HStack(alignment: .top) {
-                        Text(detail.document?.correctionStateAvailable == false ? "Annotation" : note.tag == "TASK" ? "Task" : "Note").scarecrowFont(.caption.monospaced()).foregroundStyle(Color.scarecrowAccent)
-                        ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: note.text, entry: note)
-                    }
-                }
-                if let pending = detail.inlineDraft?.entry, pending.entryType == "note",
-                   !detail.notes.contains(where: { $0.id == pending.id }) {
-                    ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: "", entry: pending)
-                }
-                HStack {
-                    Button("Add note", systemImage: "plus") { detail.beginInlineNote() }
-                    Menu("Annotation type") {
-                        Button("Add note") { detail.beginInlineNote() }
-                        Button("Add archived task") { detail.beginInlineNote(tag: "TASK") }
-                    }.labelsHidden()
-                }.buttonStyle(ScarecrowMacActionButtonStyle()).disabled(!detail.canEdit)
-                ScarecrowRecordingTaskRowsEditor(detail: detail)
-            }
-            Text("Legacy HTML, PDF and reports remain original-source snapshots. Selected summary freshness follows its verified input digest.")
-                .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
-        }
-    }
     @ViewBuilder
     private var archivedParticipants: some View {
         if let bridge = participantBridge {
@@ -442,24 +419,6 @@ struct ScarecrowRecordingDetailView: View {
     static func recoveryLabel(for row: ScarecrowMacRecordingRow) -> String {
         if case .legacyReprocess = row.recoveryDisposition { return "Reprocess…" }
         return recoveryLabel(row.processingState)
-    }
-    private static func sourceLabel(_ source: String) -> String {
-        switch ScarecrowTranscriptLane(source: source) {
-        case .microphone: "MIC"
-        case .system: "SYS"
-        case .event: source.uppercased()
-        }
-    }
-    private static func sourceColor(_ source: String) -> Color {
-        switch ScarecrowTranscriptLane(source: source) {
-        case .microphone: Color(red: 0.48, green: 0.65, blue: 0.79)
-        case .system: Color.scarecrowAccent.opacity(0.7)
-        case .event: Color.scarecrowTextMuted
-        }
-    }
-    private static func elapsed(_ value: Double) -> String {
-        let seconds = max(0, Int(value))
-        return String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
 }
 

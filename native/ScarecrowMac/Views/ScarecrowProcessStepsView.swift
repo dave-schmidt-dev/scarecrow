@@ -2,10 +2,10 @@ import SwiftUI
 import ScarecrowShared
 
 /// The Process run as an ordered list: each step's state, its place in the run,
-/// elapsed time, and a plain error when it failed. Only the active step moves: a
-/// running step shows the native spinner with a small swaying scarecrow beside it,
-/// and a step waiting on a decision pulses its symbol. Under Reduce Motion every
-/// row is static, the scarecrow included.
+/// elapsed time, and a plain error when it failed. An approved motif marks the
+/// running work while the scarecrow accompanies it; unassigned running work keeps
+/// the native spinner. A step waiting on a decision pulses its symbol. Reduce
+/// Motion keeps every mark still.
 struct ScarecrowProcessStepsView: View {
     let steps: [ScarecrowProcessingStep]
     let reduceMotion: Bool
@@ -34,13 +34,18 @@ struct ScarecrowProcessStepRow: View {
     let step: ScarecrowProcessingStep
     let reduceMotion: Bool
 
-    static let indicatorSize: CGFloat = 16
+    static let indicatorSize: CGFloat = 20
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: ScarecrowDesign.Spacing.s) {
-                indicator
-                    .frame(width: Self.indicatorSize, height: Self.indicatorSize)
+                if step.state == .running, let motif = ScarecrowMotif.forProcessingStep(step.step) {
+                    ScarecrowMotifView(motif: motif, size: Self.indicatorSize,
+                                       isDecorative: true, reduceMotionOverride: reduceMotion)
+                } else {
+                    indicator
+                        .frame(width: Self.indicatorSize, height: Self.indicatorSize)
+                }
                 Text(step.step.title)
                     .scarecrowFont(Self.isActive(step.state) ? ScarecrowFont.callout.weight(.semibold) : .callout)
                     .foregroundStyle(Self.isQuiet(step.state) ? Color.scarecrowTextSecondary : Color.scarecrowTextPrimary)
@@ -82,7 +87,7 @@ struct ScarecrowProcessStepRow: View {
         }
     }
 
-    /// Running spins and waiting pulses; with Reduce Motion both are still symbols.
+    /// Fallback for steps without an approved motif: running spins and waiting pulses.
     static func indicator(for state: ScarecrowProcessingStep.State, reduceMotion: Bool) -> ScarecrowProcessStepIndicator {
         switch state {
         case .pending: return .symbol("circle", pulses: false)

@@ -46,19 +46,24 @@ final class ScarecrowCaptureReadinessCharacterizationTests: XCTestCase {
             canStart: false, gate: "The recorder isn’t connected.|Retry", blocked: "The recorder isn’t connected.|Retry",
             caption: "The recorder isn’t connected.|Retry", hint: "Select Retry, then press Start.",
             badge: "NEEDS ACTION", detail: Self.status, ring: nil))
-        for state in [ScarecrowBridgeConnectionState.connecting, .restarting(attempt: 2)] {
+        for state in [ScarecrowBridgeConnectionState.connecting, .restarting(attempt: 2, maximum: 3)] {
             try check("\(state)", { $0.connectionState = state }, .init(
                 canStart: false, gate: "Connecting to the recorder…", blocked: "Connecting to the recorder…",
                 caption: nil, hint: "Start will be available shortly.",
                 badge: "CONNECTING", detail: Self.status, ring: nil))
         }
-        try check("degraded unknown kind", { $0.connectionState = .degraded("x") }, .init(
-            canStart: false, gate: "The recorder isn’t available.|Retry", blocked: "The recorder isn’t available.|Retry",
+        try check("degraded peer disconnect", {
+            $0.connectionState = .degraded(.init(
+                phase: .disconnect, errorKind: .peerDisconnected, elapsedMilliseconds: 0))
+            $0.degradedFailureKind = .peerDisconnected
+        }, .init(
+            canStart: false, gate: "The recorder stopped unexpectedly.|Retry", blocked: "The recorder stopped unexpectedly.|Retry",
             caption: nil, hint: "Select Retry, then press Start.",
             badge: "NEEDS ACTION", detail: Self.status, ring: nil))
         let sentence = ScarecrowBridgeFailureKind.socketRefused.plainSentence
         try check("degraded with kind and error", {
-            $0.connectionState = .degraded("x")
+            $0.connectionState = .degraded(.init(
+                phase: .disconnect, errorKind: .socketRefused, elapsedMilliseconds: 0))
             $0.degradedFailureKind = .socketRefused
             $0.errorMessage = "boom"
         }, .init(
