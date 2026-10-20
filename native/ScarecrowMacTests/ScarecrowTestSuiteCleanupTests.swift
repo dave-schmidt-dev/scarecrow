@@ -3,8 +3,8 @@ import XCTest
 /// Pins the shared suite teardown: it must delete the plist a suite created,
 /// not just empty it (A3-SUITE-PLIST-RESIDUE).
 final class ScarecrowTestSuiteCleanupTests: XCTestCase {
-    private func waitForPlist(_ url: URL, exists: Bool) -> Bool {
-        let deadline = Date().addingTimeInterval(5)
+    private func waitForPlist(_ url: URL, exists: Bool, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if FileManager.default.fileExists(atPath: url.path) == exists { return true }
             Thread.sleep(forTimeInterval: 0.05)
@@ -19,12 +19,25 @@ final class ScarecrowTestSuiteCleanupTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.set("value", forKey: "key")
         defaults.synchronize()
-        XCTAssertTrue(waitForPlist(url, exists: true), "Suite never wrote a plist; the test would prove nothing")
+        XCTAssertTrue(waitForPlist(url, exists: true, timeout: 5),
+                      "Suite never wrote a plist; the test would prove nothing")
 
         ScarecrowTestSuite.remove(defaults, suite: suite)
 
-        XCTAssertTrue(waitForPlist(url, exists: false), "Teardown left \(url.lastPathComponent) behind")
+        XCTAssertTrue(waitForPlist(url, exists: false, timeout: 5), "Teardown left \(url.lastPathComponent) behind")
+        // cfprefsd writes asynchronously; a plist rewritten after the delete
+        // would bring the residue back, so check it stays gone.
+        XCTAssertFalse(waitForPlist(url, exists: true, timeout: 1),
+                       "\(url.lastPathComponent) reappeared after teardown")
         XCTAssertNil(defaults.object(forKey: "key"))
+    }
+
+    func testOnlyUUIDSuffixedSuitesAreDeletedFromDisk() {
+        XCTAssertTrue(ScarecrowTestSuite.isThrowaway("scarecrow-mac-pair-\(UUID().uuidString)"))
+        XCTAssertTrue(ScarecrowTestSuite.isThrowaway("ScarecrowRecoveryNotice.\(UUID().uuidString)"))
+        XCTAssertFalse(ScarecrowTestSuite.isThrowaway("com.zerodelta.scarecrow"))
+        XCTAssertFalse(ScarecrowTestSuite.isThrowaway(UUID().uuidString), "A bare UUID has no test prefix")
+        XCTAssertFalse(ScarecrowTestSuite.isThrowaway("ScarecrowMacSidebarWidth"))
     }
 
     func testPlainRemovePersistentDomainLeavesThePlistBehind() throws {
@@ -33,12 +46,13 @@ final class ScarecrowTestSuiteCleanupTests: XCTestCase {
         let suite = "ScarecrowTestSuiteCleanup.\(UUID().uuidString)"
         let url = ScarecrowTestSuite.plistURL(for: suite)
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { try? FileManager.default.removeItem(at: url) }
         defaults.set("value", forKey: "key")
         defaults.synchronize()
-        XCTAssertTrue(waitForPlist(url, exists: true))
+        XCTAssertTrue(waitForPlist(url, exists: true, timeout: 5))
         defaults.removePersistentDomain(forName: suite)
         defaults.synchronize()
-        defer { try? FileManager.default.removeItem(at: url) }
-        XCTAssertFalse(waitForPlist(url, exists: false), "removePersistentDomain now deletes the plist; drop ScarecrowTestSuite")
+        XCTAssertFalse(waitForPlist(url, exists: false, timeout: 1),
+                       "removePersistentDomain now deletes the plist; drop ScarecrowTestSuite")
     }
 }

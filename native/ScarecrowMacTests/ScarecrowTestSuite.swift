@@ -14,7 +14,18 @@ enum ScarecrowTestSuite {
             .appendingPathComponent("\(suite).plist")
     }
 
+    /// Whether `suite` is a throwaway test suite: its name ends in a UUID.
+    ///
+    /// Only such names are deleted from disk, so a mistyped call can never
+    /// remove the app's real preference domain or another app's plist.
+    static func isThrowaway(_ suite: String) -> Bool {
+        suite.count > 36 && UUID(uuidString: String(suite.suffix(36))) != nil
+    }
+
     /// Remove every key in `suite`, flush it to disk, then delete its plist.
+    ///
+    /// The plist is deleted only for throwaway (UUID-suffixed) suites; any
+    /// other name is emptied exactly as `removePersistentDomain` would.
     ///
     /// - Parameters:
     ///   - defaults: The defaults object the test opened for the suite.
@@ -22,6 +33,7 @@ enum ScarecrowTestSuite {
     static func remove(_ defaults: UserDefaults, suite: String) {
         defaults.removePersistentDomain(forName: suite)
         defaults.synchronize()
+        guard isThrowaway(suite) else { return }
         try? FileManager.default.removeItem(at: plistURL(for: suite))
     }
 }
