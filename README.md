@@ -1403,8 +1403,13 @@ the effective snapshot, template, model and settings, omit unsupported source/ow
 claims with a warning, and publish under `reports/`. Regeneration is explicit.
 Archive model work uses the existing processing owner with status/cancellation and
 capture priority; a missing qualified local owner is unavailable, not a fallback
-model load. Automatic titles are proposals with manual-name precedence; unknown
-existing names are treated conservatively as manual. Structured participant rows
+model load. When Process finishes, the Mac app names the recording from its content
+with the local model only: three to five words behind the recording date, for example
+`2026-10-12 Vendor pricing review`. It is on by default; Settings > Recording defaults >
+"Automatically title completed recordings" turns it off. A name the owner typed always
+wins (unknown existing names count as typed), a generated name can be undone from the
+Edit menu, and a model or archive failure keeps the default name with no on-screen
+error (the reason is logged without recording content). Structured participant rows
 and reusable recording defaults remain distinct from per-recording metadata.
 
 Move to Trash requires confirmation and fences archive readers/jobs before moving

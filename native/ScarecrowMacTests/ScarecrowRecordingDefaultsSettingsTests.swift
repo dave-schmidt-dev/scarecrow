@@ -105,6 +105,27 @@ final class ScarecrowRecordingDefaultsSettingsTests: XCTestCase {
         XCTAssertEqual(ScarecrowHostingAccessibility.value(clearedField, "accessibilityValue") as? String, "")
     }
 
+    func testAutomaticTitlesToggleDefaultsOnPersistsAndReflectsStoredOff() async throws {
+        ScarecrowHostingAccessibility.enable(for: self)
+        let id = "scarecrow.settings.recordingDefaults.automaticTitles"
+        let (model, defaults) = try modelWithDefaults()
+        XCTAssertNil(defaults.object(forKey: ScarecrowRecordingDefaults.automaticTitlesKey))
+        var host = mount(model, width: 380)
+        await ScarecrowHostingAccessibility.drain(host)
+        var toggle = try await element(id, in: host)
+        XCTAssertEqual(axText(toggle), "1")
+        XCTAssertTrue(ScarecrowHostingAccessibility.text(in: host).contains("Manual titles are always kept."))
+
+        try await press(id, in: host)
+        await ScarecrowHostingAccessibility.drain(host)
+        XCTAssertFalse(ScarecrowRecordingDefaults(defaults: defaults).automaticTitles)
+
+        host = mount(model, width: 380)
+        await ScarecrowHostingAccessibility.drain(host)
+        toggle = try await element(id, in: host)
+        XCTAssertEqual(axText(toggle), "0")
+    }
+
     func testMicSaveFailureKeepsDraftAndShowsError() async throws {
         ScarecrowHostingAccessibility.enable(for: self)
         let bridge = CaptureFakeBridge()
@@ -264,6 +285,10 @@ final class ScarecrowRecordingDefaultsSettingsTests: XCTestCase {
                       "Mounted editor does not expose its native AppKit text control: \(identifier)")
         await ScarecrowHostingAccessibility.drain(host)
         XCTAssertEqual(ScarecrowHostingAccessibility.value(field, "accessibilityValue") as? String, value)
+    }
+
+    private func axText(_ control: NSObject) -> String {
+        ScarecrowHostingAccessibility.value(control, "accessibilityValue").map { "\($0)" } ?? ""
     }
 
     private func isEnabled(_ identifier: String, in host: NSView) async throws -> Bool {

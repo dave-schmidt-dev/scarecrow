@@ -405,7 +405,7 @@ public struct ScarecrowMacRecordingMetadataStore: Sendable {
               proposal["date"] as? String == date, let title = proposal["title"] as? String,
               (3...5).contains(title.split(whereSeparator: \.isWhitespace).count), title.count <= 120,
               title.unicodeScalars.allSatisfy({ ![.control, .format, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) }),
-              let display = proposal["display_title"] as? String, display == title + " · " + date else { throw CocoaError(.fileReadCorruptFile) }
+              let display = proposal["display_title"] as? String, display == date + " " + title else { throw CocoaError(.fileReadCorruptFile) }
         return display
     }
 }
