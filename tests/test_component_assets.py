@@ -325,7 +325,9 @@ print("Synthetic Swift selection regressions executed")
         ],
         capture_output=True,
         text=True,
-        timeout=60,
+        # A cold module cache on a loaded host (parallel lanes, the Mac gate)
+        # has taken over 60 s; the file's 240 s budget still bounds it.
+        timeout=180,
     )
     assert built.returncode == 0, built.stderr
     executed = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
