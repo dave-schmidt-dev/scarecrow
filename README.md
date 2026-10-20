@@ -790,10 +790,11 @@ compares the whole set. The wire publishes the pick, not the expansion
 (`selection_from_routing`), and shows a partial readback as raw ids rather than as
 the app applied. A process that does not resolve (no path, no `.app`, unreadable
 plist) stays its own exact-identifier row. Any process in Scarecrow's own bundle
-makes the whole row unselectable. The inventory refreshes only on process and
-workspace events (at idle, or when a filter changes while recording), so the Audio
-popover words activity as "at last check" and says the list updates when an app
-starts or quits; it never claims live activity. The status line reads applied,
+makes the whole row unselectable. Each snapshot read (the Audio popover's Refresh
+button, a control change, a reconnect) re-checks the inventory, idle or recording in
+any mode, at most once every two seconds; an activity-only change never re-applies
+routing. The popover words activity as "at last check" and says it updates when you
+press Refresh; it never claims live activity. The status line reads applied,
 updating, or failed (system audio off), and one line notes that playback left out of
 system audio may echo into the microphone. The M6 owner run verifies grouping on
 real Chrome, Zoom and Meet; until then browser and conferencing helpers are

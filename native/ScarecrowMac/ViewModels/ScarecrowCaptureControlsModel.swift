@@ -101,8 +101,8 @@ final class ScarecrowCaptureControlsModel: ObservableObject {
     /// Shown once under the filter controls: filtering changes the echo canceller's reference, so
     /// playback left out of system audio is cancelled less and can reach the microphone.
     static let routingEchoDisclosure = "Playback left out of system audio may echo into the microphone."
-    /// The inventory refreshes when apps start or quit, so activity is never a live meter.
-    static let inventoryFreshnessNote = "Activity updates when an app starts or quits."
+    /// Activity is re-checked only when a snapshot is read, so it is never a live meter.
+    static let inventoryFreshnessNote = "Activity updates when you press Refresh."
     /// The recorder reported that Only/Except can never filter system audio here.
     var isAppRoutingUnavailable: Bool { captureSnapshot?.appRoutingAvailable == false }
     var offeredCaptureRoutingModes: [ScarecrowCaptureRoutingMode] {

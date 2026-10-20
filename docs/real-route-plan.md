@@ -444,9 +444,10 @@ helpers are not yet observed on hardware (M6 verifies Chrome, Zoom, Meet).**
   is one line replacing the old one: "Playback left out of system audio may echo
   into the microphone." Rows show the app name, with the bundle id only when no name
   is known, and "includes N helpers". Missing selections, unknown activity and
-  unavailable rows still show. Activity is worded "at last check", with one line
-  that it updates when an app starts or quits, because the cache refreshes only on
-  process and workspace events and not at all while recording in All mode.
+  unavailable rows still show. Activity is worded "at last check". (Gap c, later:
+  every snapshot read now re-checks activity, idle or recording, and the line reads
+  "Activity updates when you press Refresh.", since the Mac re-reads only on
+  Refresh, a control change or a reconnect.)
 - **Tests.** `tests/test_audio_app_grouping.py`, `tests/test_app_bundle_resolver.py`
   and a helper case in `tests/test_real_route_chain.py` (include and exclude);
   Swift: `ScarecrowCaptureRoutingPickerTests`, a mounted-popover test in
