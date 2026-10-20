@@ -20,7 +20,6 @@ Swift decoders must accept.
 from __future__ import annotations
 
 import argparse
-import json
 import shutil
 import sys
 import tempfile
@@ -32,23 +31,11 @@ if str(ROOT) not in sys.path:
 
 from tests._bridge_golden import (  # noqa: E402
     FIXTURES,
-    PROVENANCE,
     dump_fixture,
     fixture_path,
     load_fixture,
-    provenance_entry,
-    provenance_key,
     replay,
 )
-
-
-def _record_provenance(names: list[str]) -> None:
-    """Pin each fixture's exact bytes in the sensitive-content manifest."""
-    manifest = json.loads(PROVENANCE.read_text(encoding="utf-8"))
-    for name in names:
-        text = fixture_path(name).read_text(encoding="utf-8")
-        manifest["files"][provenance_key(name)] = provenance_entry(name, text)
-    PROVENANCE.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -82,8 +69,6 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 path.write_text(text, encoding="utf-8")
                 print(f"[{index}/{len(names)}] {name}: rewritten", flush=True)
-        if not args.check:
-            _record_provenance(names)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     if args.check and drifted:

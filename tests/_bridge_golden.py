@@ -29,7 +29,6 @@ Normalization is limited to values the worker generates per run:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -51,9 +50,9 @@ from tests._native_bridge_support import bridge_socket_path, recv_frame, recv_un
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_DIR = ROOT / "tests" / "fixtures" / "bridge"
-# scripts/check_sensitive_content.py admits a tests/fixtures JSON file only
-# with an exact-byte synthetic provenance entry.
-PROVENANCE = ROOT / "scripts" / "fixtures" / "audio-provenance.json"
+# scripts/check_sensitive_content.py admits these files by path pattern
+# (``json_fixtures`` in scripts/fixtures/audio-provenance.json), not by hash,
+# so regenerating a reply needs no manifest edit.
 HELLO = "hello"
 GOLDEN_EPOCH = "0123456789abcdef0123456789abcdef"
 SESSION_DIR = "<session_dir>"
@@ -108,26 +107,6 @@ def load_fixture(name: str) -> dict:
 def dump_fixture(fixture: dict) -> str:
     """The one on-disk form, so regeneration diffs stay reviewable."""
     return json.dumps(fixture, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-
-
-def provenance_key(name: str) -> str:
-    return fixture_path(name).relative_to(ROOT).as_posix()
-
-
-def provenance_entry(name: str, text: str) -> dict[str, str]:
-    """The synthetic provenance entry for a golden fixture's exact bytes."""
-    return {
-        "kind": "synthetic",
-        "label": "BRIDGE_GOLDEN_FRAME",
-        "source": "swift_encoder_envelopes_and_synthetic_worker_replies",
-        "generator": "scripts/regenerate_bridge_golden_frames.py",
-        "description": (
-            "Bridge request envelopes as the Mac encoders write them and replies "
-            "from a real worker over a hermetic scratch root with an invented "
-            "Alice/Bob roster; no captured audio, transcript or user data."
-        ),
-        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-    }
 
 
 def canonical(value: object) -> str:

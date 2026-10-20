@@ -69,6 +69,15 @@ The `sensitive-content` pre-commit and pre-push hooks enforce the repository
 content boundary. They reject recording/transcript/session/log fixture paths
 and all unlisted audio/video. Synthetic fixture media must have an exact
 SHA-256 and generator record in `scripts/fixtures/audio-provenance.json`.
+JSON fixtures under `tests/fixtures` are listed there by path pattern
+(`json_fixtures`, for example `tests/fixtures/bridge/*.json`) with their
+synthetic origin instead of a hash, so regenerating golden frames needs no
+manifest edit. An allowlisted file must still be a JSON object or array, must
+not use a sensitive file-name word, and must not contain a sensitive-shaped key
+(`session`, `recording`, `transcript`, `call`) other than the protocol
+identifiers the manifest names in `allowed_sensitive_keys`. Adding a pattern, a
+key or a file-name word is a deliberate manifest edit. A JSON file with an exact
+`files` hash entry is still checked against that hash.
 This is a path/provenance gate, not semantic speech or PII analysis; use a
 dedicated secret scanner and human review for text content.
 

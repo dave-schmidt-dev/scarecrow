@@ -5,10 +5,16 @@ This is a provenance gate, not a semantic PII detector.  It never decodes
 audio or attempts to infer whether speech contains a person's words.  Audio
 and video are denied by default; a checked-in fixture is permitted only when
 its exact SHA-256 and synthetic origin are recorded in the strict provenance
-manifest. Structured JSON fixtures under tests/fixtures use the same exact-byte
-provenance contract. Text/session-path checks protect common raw-export shapes, but
-credential and source-text scanning remains the responsibility of a dedicated
-secret scanner and human review.
+manifest. Structured JSON fixtures under tests/fixtures are different: golden
+frames are regenerated routinely, so the manifest lists them by path pattern
+(``json_fixtures``) with their synthetic origin instead of by hash. An
+allowlisted JSON file must still be valid JSON, must not have a sensitive
+path token, and must not carry a sensitive-shaped key beyond the protocol
+identifiers the manifest names. A JSON file with an exact ``files`` entry (the
+older form, still read from historical manifests) keeps its exact-hash check.
+Text/session-path checks protect common raw-export shapes, but credential and
+source-text scanning remains the responsibility of a dedicated secret scanner
+and human review.
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ import json
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -94,10 +101,54 @@ ALLOWED_ENTRY_KEYS = frozenset(
     }
 )
 REQUIRED_ENTRY_KEYS = frozenset({"kind", "label", "source", "generator", "sha256"})
+# An allowlisted JSON fixture records origin like a media entry but no digest.
+ALLOWLIST_ENTRY_KEYS = ALLOWED_ENTRY_KEYS - {"sha256"} | {"path"}
+ALLOWLIST_REQUIRED_KEYS = REQUIRED_ENTRY_KEYS - {"sha256"} | {"path"}
+JSON_FIXTURE_ROOT = "tests/fixtures/"
+SENSITIVE_KEY_TOKENS = frozenset(
+    {
+        "call",
+        "calls",
+        "recording",
+        "recordings",
+        "session",
+        "sessions",
+        "transcript",
+        "transcripts",
+    }
+)
 
 
 class GateError(Exception):
     """A repository content policy violation."""
+
+
+@dataclass(frozen=True)
+class JsonAllowlist:
+    """Path patterns of JSON fixtures admitted without an exact hash.
+
+    ``sensitive_keys`` and ``path_tokens`` are the protocol identifiers (for
+    example ``session_id``) and file-name words (``recording``) the golden
+    frames legitimately carry; anything else sensitive-shaped still fails.
+    """
+
+    patterns: tuple[str, ...] = ()
+    sensitive_keys: frozenset[str] = frozenset()
+    path_tokens: frozenset[str] = frozenset()
+
+    def matches(self, path: str) -> bool:
+        return any(_glob_regex(pattern).fullmatch(path) for pattern in self.patterns)
+
+
+class Manifest(dict):
+    """The ``files`` entries keyed by path, plus the JSON fixture allowlist."""
+
+    json_allowlist: JsonAllowlist = JsonAllowlist()
+
+
+def _glob_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a path pattern where ``*`` stays inside one path segment."""
+    return re.compile("[^/]*".join(re.escape(part) for part in pattern.split("*")))
 
 
 def _git(*args: str, input_text: str | None = None) -> str:
@@ -120,16 +171,17 @@ def _path_is_fixture(path: str) -> bool:
     return bool(parts & FIXTURE_PARTS)
 
 
-def _is_sensitive_text_path(path: str) -> bool:
+def _is_sensitive_text_path(
+    path: str, waived_tokens: frozenset[str] = frozenset()
+) -> bool:
     pure = PurePosixPath(path)
+    sensitive_tokens = set(SENSITIVE_FIXTURE_TOKENS) - waived_tokens
     if pure.suffix.lower() not in TEXT_FIXTURE_SUFFIXES:
         return False
     normalized = re.sub(r"[^a-z0-9]+", "_", path.lower()).strip("_")
     tokens = set(normalized.split("_"))
     if _path_is_fixture(path):
-        return "live_bridge" in normalized or bool(
-            tokens & set(SENSITIVE_FIXTURE_TOKENS)
-        )
+        return "live_bridge" in normalized or bool(tokens & sensitive_tokens)
 
     # Outside fixtures, only the filename is considered for JSON.  This keeps
     # an ordinary config/state JSON under a ``sessions/`` directory from being
@@ -137,39 +189,37 @@ def _is_sensitive_text_path(path: str) -> bool:
     # formats are unambiguous enough to use the complete path.
     if pure.suffix.lower() == ".json":
         filename = re.sub(r"[^a-z0-9]+", "_", pure.stem.lower()).strip("_")
-        return bool(set(filename.split("_")) & set(SENSITIVE_FIXTURE_TOKENS))
-    return bool(tokens & set(SENSITIVE_FIXTURE_TOKENS))
+        return bool(set(filename.split("_")) & sensitive_tokens)
+    return bool(tokens & sensitive_tokens)
 
 
-def _json_has_sensitive_keys(content: bytes) -> bool:
-    """Detect export-shaped JSON without scanning arbitrary JSON values."""
+def _sensitive_json_keys(content: bytes) -> set[str]:
+    """Export-shaped keys in JSON, without scanning arbitrary JSON values."""
     try:
         value = json.loads(content.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return False
+        return set()
+    found: set[str] = set()
 
-    def walk(node: Any) -> bool:
+    def walk(node: Any) -> None:
         if isinstance(node, dict):
             for key, child in node.items():
                 normalized = re.sub(r"[^a-z0-9]+", "_", str(key).lower()).strip("_")
-                if set(normalized.split("_")) & {
-                    "call",
-                    "calls",
-                    "recording",
-                    "recordings",
-                    "session",
-                    "sessions",
-                    "transcript",
-                    "transcripts",
-                } and isinstance(child, (str, list, dict)):
-                    return True
-                if walk(child):
-                    return True
+                if set(normalized.split("_")) & SENSITIVE_KEY_TOKENS and isinstance(
+                    child, (str, list, dict)
+                ):
+                    found.add(str(key))
+                walk(child)
         elif isinstance(node, list):
-            return any(walk(child) for child in node)
-        return False
+            for child in node:
+                walk(child)
 
-    return walk(value)
+    walk(value)
+    return found
+
+
+def _json_has_sensitive_keys(content: bytes) -> bool:
+    return bool(_sensitive_json_keys(content))
 
 
 def _is_media_path(path: str) -> bool:
@@ -202,7 +252,89 @@ def _cat_blob(object_id: str) -> bytes:
     ).stdout
 
 
-def _load_manifest(blob: bytes | None = None) -> dict[str, dict[str, Any]]:
+def _validate_entry(
+    path: str, entry: Any, required: frozenset[str], allowed: frozenset[str]
+) -> None:
+    """Strict provenance-record checks shared by media and allowlist entries."""
+    if not isinstance(entry, dict) or not set(entry) >= required:
+        raise GateError(f"{PROVENANCE_PATH}: incomplete provenance for {path}")
+    if set(entry) - allowed:
+        raise GateError(f"{PROVENANCE_PATH}: unknown provenance field for {path}")
+    if entry["kind"] != "synthetic" or not isinstance(entry["label"], str):
+        raise GateError(f"{PROVENANCE_PATH}: {path} is not marked synthetic")
+    if (
+        not isinstance(entry["source"], str)
+        or not entry["source"].strip()
+        or not isinstance(entry["generator"], str)
+        or not entry["generator"].strip()
+    ):
+        raise GateError(f"{PROVENANCE_PATH}: {path} needs source and generator text")
+    if any(
+        key in entry and not isinstance(entry[key], str)
+        for key in ("description", "transform")
+    ):
+        raise GateError(
+            f"{PROVENANCE_PATH}: optional provenance text is invalid for {path}"
+        )
+    if "sha256" in required:
+        digest = entry["sha256"]
+        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+            raise GateError(f"{PROVENANCE_PATH}: invalid SHA-256 for {path}")
+    provenance_text = " ".join(str(value).lower() for value in entry.values())
+    if any(marker in provenance_text for marker in PRIVATE_ORIGIN_MARKERS):
+        raise GateError(f"{PROVENANCE_PATH}: private origin marker for {path}")
+
+
+def _validate_normalized_path(path: Any, what: str) -> None:
+    if not isinstance(path, str) or not path or Path(path).is_absolute():
+        raise GateError(f"{PROVENANCE_PATH}: invalid {what} path entry")
+    if PurePosixPath(path).as_posix() != path or ".." in PurePosixPath(path).parts:
+        raise GateError(f"{PROVENANCE_PATH}: {what} paths must be normalized: {path}")
+
+
+def _load_json_allowlist(raw: Any) -> JsonAllowlist:
+    if not isinstance(raw, dict) or set(raw) != {
+        "allowlist",
+        "allowed_sensitive_keys",
+        "allowed_path_tokens",
+    }:
+        raise GateError(
+            f"{PROVENANCE_PATH}: json_fixtures needs allowlist, "
+            "allowed_sensitive_keys and allowed_path_tokens"
+        )
+    names: dict[str, frozenset[str]] = {}
+    for field in ("allowed_sensitive_keys", "allowed_path_tokens"):
+        values = raw[field]
+        if not isinstance(values, list) or not all(
+            isinstance(v, str) and v for v in values
+        ):
+            raise GateError(f"{PROVENANCE_PATH}: {field} must be a list of names")
+        names[field] = frozenset(values)
+    entries = raw["allowlist"]
+    if not isinstance(entries, list):
+        raise GateError(f"{PROVENANCE_PATH}: json_fixtures.allowlist must be a list")
+    patterns = []
+    for entry in entries:
+        pattern = entry.get("path") if isinstance(entry, dict) else None
+        _validate_normalized_path(pattern, "json fixture")
+        if (
+            not pattern.startswith(JSON_FIXTURE_ROOT)
+            or not pattern.endswith(".json")
+            or re.search(r"[?\[\]{}]|\*\*", pattern)
+        ):
+            raise GateError(
+                f"{PROVENANCE_PATH}: unsupported json fixture pattern: {pattern}"
+            )
+        _validate_entry(pattern, entry, ALLOWLIST_REQUIRED_KEYS, ALLOWLIST_ENTRY_KEYS)
+        patterns.append(pattern)
+    return JsonAllowlist(
+        tuple(patterns),
+        names["allowed_sensitive_keys"],
+        names["allowed_path_tokens"],
+    )
+
+
+def _load_manifest(blob: bytes | None = None) -> Manifest:
     try:
         raw = (
             json.loads(blob.decode("utf-8"))
@@ -212,12 +344,12 @@ def _load_manifest(blob: bytes | None = None) -> dict[str, dict[str, Any]]:
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise GateError(f"{PROVENANCE_PATH}: invalid JSON manifest ({exc})") from exc
 
-    if not isinstance(raw, dict) or set(raw) != {
-        "schema_version",
-        "status",
-        "purpose",
-        "files",
-    }:
+    required = {"schema_version", "status", "purpose", "files"}
+    if (
+        not isinstance(raw, dict)
+        or not required <= set(raw)
+        or set(raw) - required - {"json_fixtures"}
+    ):
         raise GateError(
             f"{PROVENANCE_PATH}: expected schema_version, status, purpose, and files"
         )
@@ -231,47 +363,34 @@ def _load_manifest(blob: bytes | None = None) -> dict[str, dict[str, Any]]:
             f"{PROVENANCE_PATH}: files must be an object keyed by repository path"
         )
 
-    validated: dict[str, dict[str, Any]] = {}
+    validated = Manifest()
     for path, entry in files.items():
-        if not isinstance(path, str) or not path or Path(path).is_absolute():
-            raise GateError(f"{PROVENANCE_PATH}: invalid media path entry")
-        normalized = PurePosixPath(path).as_posix()
-        if normalized != path or ".." in PurePosixPath(path).parts:
-            raise GateError(
-                f"{PROVENANCE_PATH}: media paths must be normalized: {path}"
-            )
-        if not isinstance(entry, dict) or not set(entry) >= REQUIRED_ENTRY_KEYS:
-            raise GateError(f"{PROVENANCE_PATH}: incomplete provenance for {path}")
-        if set(entry) - ALLOWED_ENTRY_KEYS:
-            raise GateError(f"{PROVENANCE_PATH}: unknown provenance field for {path}")
-        if entry["kind"] != "synthetic" or not isinstance(entry["label"], str):
-            raise GateError(f"{PROVENANCE_PATH}: {path} is not marked synthetic")
-        if (
-            not isinstance(entry["source"], str)
-            or not entry["source"].strip()
-            or not isinstance(entry["generator"], str)
-            or not entry["generator"].strip()
-        ):
-            raise GateError(
-                f"{PROVENANCE_PATH}: {path} needs source and generator text"
-            )
-        if any(
-            key in entry and not isinstance(entry[key], str)
-            for key in ("description", "transform")
-        ):
-            raise GateError(
-                f"{PROVENANCE_PATH}: optional provenance text is invalid for {path}"
-            )
-        digest = entry["sha256"]
-        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
-            raise GateError(f"{PROVENANCE_PATH}: invalid SHA-256 for {path}")
-        provenance_text = " ".join(str(value).lower() for value in entry.values())
-        if any(marker in provenance_text for marker in PRIVATE_ORIGIN_MARKERS):
-            raise GateError(f"{PROVENANCE_PATH}: private origin marker for {path}")
+        _validate_normalized_path(path, "media")
+        _validate_entry(path, entry, REQUIRED_ENTRY_KEYS, ALLOWED_ENTRY_KEYS)
         if not (_is_media_path(path) or _is_structured_fixture_path(path)):
             raise GateError(f"{PROVENANCE_PATH}: unsupported fixture path: {path}")
         validated[path] = entry
+    if "json_fixtures" in raw:
+        validated.json_allowlist = _load_json_allowlist(raw["json_fixtures"])
     return validated
+
+
+def _check_allowlisted_json(
+    path: str, content: bytes, allowlist: JsonAllowlist
+) -> str | None:
+    """Content checks for a JSON fixture admitted by path, not by hash."""
+    if _is_sensitive_text_path(path, allowlist.path_tokens):
+        return f"sensitive fixture path is not permitted: {path}"
+    try:
+        value = json.loads(content.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return f"structured fixture is not valid JSON: {path}"
+    if not isinstance(value, (dict, list)):
+        return f"structured fixture must be an object or array: {path}"
+    extra = _sensitive_json_keys(content) - allowlist.sensitive_keys
+    if extra:
+        return f"sensitive key {sorted(extra)[0]!r} in allowlisted fixture: {path}"
+    return None
 
 
 def _check_blob(
@@ -283,6 +402,9 @@ def _check_blob(
         _load_manifest(content)
         return None
     entry = manifest.get(path)
+    allowlist = getattr(manifest, "json_allowlist", JsonAllowlist())
+    if entry is None and _is_structured_fixture_path(path) and allowlist.matches(path):
+        return _check_allowlisted_json(path, content, allowlist)
     structured = _is_structured_fixture_path(path) and entry is not None
     if not structured and (
         _is_sensitive_text_path(path)

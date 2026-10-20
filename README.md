@@ -569,7 +569,9 @@ sockets, so run it outside a sandbox), review the diff, and rerun the Swift test
 .venv/bin/python scripts/regenerate_bridge_golden_frames.py
 ```
 
-`--check` reports drift without writing. Per-run values are normalized: the negotiated
+`--check` reports drift without writing. The fixtures are admitted to the repository by path
+(`json_fixtures` in `scripts/fixtures/audio-provenance.json`), not by hash, so regenerating
+replies needs no manifest edit. Per-run values are normalized: the negotiated
 document epoch, the live session directory, a journal-allocated `op_id`, and the wall-clock
 `timestamp` of recording document receipts and history rows (plus the retained history byte
 count, which varies with those timestamps), which become fixed numbers. The recording document
