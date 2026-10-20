@@ -53,6 +53,8 @@ class ChainHAL:
 
     def register(self, handle):
         """Model a freshly created tap with the global, empty-exclude baseline."""
+        if handle.tap_id in self.handles:  # a re-bind never resets a filtered tap
+            return
         description = Description()
         description.fields["UUID"] = handle.tap_uuid
         self.handles[handle.tap_id] = handle
@@ -148,7 +150,7 @@ def _prepare(owner):
     """Give the owner an inventory provider so Only/Except is offered."""
     if not owner._app_inventory.has_provider:
         owner._app_inventory = AudioAppInventory(lambda: [AppObservation(APP, 111)])
-        owner._app_inventory.refresh()
+    owner._app_inventory.refresh()
 
 
 def _update(owner, mode, revision, bundles=(APP,)):
@@ -394,3 +396,22 @@ async def test_restoration_failure_stays_fenced_and_never_applies_all(env, failu
         routing = owner._tap_routing
         assert routing._filter_attempted and not routing._baseline_restored
         assert owner._system_boundary is not None  # fence kept, not relinquished
+
+
+async def test_gate_closed_input_switch_adds_no_routing_work(env, tmp_path):
+    """A saved Only with the shipped closed gate: a switch stays inert and fenced."""
+    from scarecrow.capture_preferences import CapturePreferencesStore
+
+    env.monkeypatch.setattr(harness, "Config", Config)  # closed gate
+    store = CapturePreferencesStore(tmp_path / "prefs.json")
+    store.update({"routing_mode": "include", "include_bundle_ids": [APP]}, 0)
+    async with native_pipeline(
+        sys_audio=True, with_runtime=True, preferences_store=store
+    ) as owner:
+        routing = owner._tap_routing
+        requested = routing._requested
+        owner.switch_input(0)
+        assert routing._requested == requested  # no refresh queued
+        assert owner._qualified_app_audio_route is None
+        assert env.hal.calls == []
+        _assert_fenced(owner)

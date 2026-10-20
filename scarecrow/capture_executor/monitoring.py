@@ -557,7 +557,12 @@ class MonitoringMixin:
         """
         handle = getattr(aec, "_handle", None)
         self._bind_and_qualify_tap(handle)
-        if handle is not None and getattr(self, "_system_boundary", None) is not None:
+        # Only a qualified tap (never true while the host gate is closed) has
+        # anything to re-apply, so a closed gate does no extra work here.
+        if (
+            getattr(self, "_qualified_app_audio_route", None) == "same-tap"
+            and getattr(self, "_system_boundary", None) is not None
+        ):
             self._tap_routing.request_refresh()
 
     def _make_aec(self, handle, mic_uid: str | None = None):
