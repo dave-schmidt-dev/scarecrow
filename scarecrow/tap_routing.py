@@ -1,7 +1,10 @@
 """Synthetic bundle routing on an existing tap, without runtime activation.
 
 All HAL operations are explicit injections. Fixture readback is not production
-routing evidence; the actual clock producer and owner activation remain absent.
+routing evidence. The real pieces live elsewhere: ``sys_audio.bind_source_clock``
+produces the system-source clock, ``tap_route_qualification.qualify_same_tap``
+qualifies the owner's tap, and ``tap_routing_binding`` mints the native receipt.
+This module stays the synthetic model; the host gate still decides activation.
 """
 
 from __future__ import annotations

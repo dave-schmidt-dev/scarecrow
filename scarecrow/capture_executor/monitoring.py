@@ -530,13 +530,38 @@ class MonitoringMixin:
         capture._gain = self._default_cfg().SYS_GAIN
         return capture
 
+    def _bind_and_qualify_tap(self, handle) -> None:
+        """Clear any carried candidate, then bind and qualify ``handle`` if given.
+
+        The clear always comes first so a stale route or candidate id can never
+        qualify a different tap. The ``resource_current`` predicate reads
+        ``_aec_capture`` lazily, so the binding is current only once the AEC
+        holding ``handle`` is the executor's live one.
+        """
+        self._tap_routing.clear_qualification()
+        if handle is None:
+            return
+        self._tap_routing.bind_existing(
+            handle, lambda: getattr(self._aec_capture, "_handle", None) is handle
+        )
+        self._tap_routing.qualify(handle)
+
+    def _requalify_allocated_tap(self, aec) -> None:
+        """Bind and qualify the aggregate an AEC allocated for itself.
+
+        An input-switch replacement (or a restored old AEC) builds its own tap
+        when it starts, so no handle exists at ``_make_aec`` time. The system
+        fence is kept and a refresh is requested so the next poll re-applies the
+        saved Only/Except filter to the new tap; reconcile itself needs a COMMAND
+        lease and never runs inline here.
+        """
+        handle = getattr(aec, "_handle", None)
+        self._bind_and_qualify_tap(handle)
+        if handle is not None and getattr(self, "_system_boundary", None) is not None:
+            self._tap_routing.request_refresh()
+
     def _make_aec(self, handle, mic_uid: str | None = None):
-        self._tap_routing.clear_qualification()  # never carry a candidate to a new bind
-        if handle is not None:
-            self._tap_routing.bind_existing(
-                handle, lambda: getattr(self._aec_capture, "_handle", None) is handle
-            )
-            self._tap_routing.qualify(handle)
+        self._bind_and_qualify_tap(handle)
         uid = mic_uid or getattr(handle, "mic_uid", None)
         kwargs = {
             "cfg": self._default_cfg(),

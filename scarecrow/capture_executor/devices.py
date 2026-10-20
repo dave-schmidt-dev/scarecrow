@@ -250,6 +250,12 @@ class DeviceControlMixin:
                         **self._event_provenance("native"),
                     }
                 )
+            if (
+                isinstance(result, _PreparedInputSwitch)
+                and result.aec_capture is not None
+            ):
+                # The fresh AEC allocated its own aggregate while starting.
+                self._requalify_allocated_tap(result.aec_capture)
             return {
                 "device_id": device_id,
                 "generation": token.generation,
@@ -282,6 +288,8 @@ class DeviceControlMixin:
             with self._lock:
                 self._stamp_aec_started("switch_rollback")
                 self._reset_liveness("aec")
+            # Stop dropped the old aggregate; the restart allocated a new one.
+            self._requalify_allocated_tap(old_aec)
             return
         self._runtime_status(
             "AEC unavailable: echo cancellation could not be restored after a "

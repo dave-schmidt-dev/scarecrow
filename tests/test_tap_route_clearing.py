@@ -289,18 +289,48 @@ async def test_recovery_with_no_aec_to_replace_leaves_the_route_cleared(qualifie
         _cleared(owner)
 
 
-async def test_input_switch_rebuild_drops_the_old_candidate(qualifier):
-    """The replacement AEC allocates its own aggregate, so no handle exists to bind.
-
-    The old tap's candidate is gone and nothing qualifies the new tap here.
-    """
+async def test_input_switch_clears_then_qualifies_the_replacement_tap(qualifier):
+    """The replacement AEC allocates its own aggregate, bound once it is live."""
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
         old_handle = owner._aec_capture._handle
         _arm(owner, qualifier)
         owner.switch_input(0)
-        assert owner._aec_capture._handle is not old_handle
-        assert qualifier.calls == []
+        new_handle = owner._aec_capture._handle
+        assert new_handle is not old_handle
+        assert qualifier.seen_route == [(None, "")]
+        assert [call[0] for call in qualifier.calls] == [new_handle]
+        assert _route(owner)[0] == "same-tap" and _route(owner)[1] != STALE
+        # The new binding is current only because the new AEC is the live one.
+        assert owner._tap_routing._binding.resource is new_handle
+        assert owner._tap_routing._resource_current()
+
+
+async def test_input_switch_without_qualification_stays_cleared(qualifier):
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        _arm(owner, qualifier)
+        qualifier.qualify = False
+        owner.switch_input(0)
+        assert len(qualifier.calls) == 1
         _cleared(owner)
+
+
+async def test_failed_input_switch_requalifies_the_restored_aec(qualifier):
+    """A failed switch restarts the old AEC, which allocates a new aggregate."""
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        old_aec = owner._aec_capture
+        _arm(owner, qualifier)
+        with (
+            patch(
+                "scarecrow.devices.start_input_device",
+                side_effect=OSError("synthetic input open failure"),
+            ),
+            pytest.raises(RuntimeError),
+        ):
+            owner.switch_input(0)
+        assert owner._aec_capture is old_aec
+        assert qualifier.seen_route[0] == (None, "")
+        assert qualifier.calls[-1][0] is old_aec._handle
+        assert _route(owner)[1] not in ("", STALE)
 
 
 async def test_topology_refresh_rebuild_qualifies_the_new_tap(qualifier):

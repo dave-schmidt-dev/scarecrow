@@ -219,8 +219,7 @@ Original spec:
   re-qualify it, but a tap whose `tdsc` is already filtered no longer reads as the
   global baseline and stays unqualified for the rest of that recording. An
   input-switch rebuild lets the new AEC allocate its own aggregate, so no handle
-  exists at `_make_aec` time; the routing binding is not re-bound there today (M4
-  decides).
+  exists at `_make_aec` time. M4 closed that half: see the M4 status block.
 - Tests: `tests/test_tap_route_qualification.py` (producer, strict fakes) and
   `tests/test_tap_route_clearing.py` (executor rigs).
 
@@ -290,6 +289,50 @@ Original spec:
   - Close unsubscribes, and retained callbacks are fenced.
 
 ### M4: End-to-end headless chain at the executor level
+
+**Status (2026-10-20): implemented; the gate stays closed.**
+
+- **Coverage audit (before writing).** `tests/test_tap_routing_owner.py` drives the
+  owner with a fixture adapter or a hand-built `SimpleNamespace` owner.
+  `tests/test_routing_activation.py` checks provenance, capability decisions and a
+  synthetic writer epoch on a fake owner. `tests/test_capture_controls.py` runs the
+  Only, recovery and verified-All chain, but forges the receipt by patching
+  `binding_reason`, so it never reaches `catap-readback`. None runs a real
+  `CaptureExecutor` with the real `SystemAudioWriter` acknowledgement and a native
+  receipt, so no test could show `applied` end to end. Several single links already
+  had unit coverage (readback mismatch, substituted API, stale context, inactive
+  writer barrier); M4 adds only the executor-level versions.
+- **New test:** `tests/test_real_route_chain.py` on the native pipeline harness with
+  `Config(ROUTING_HOST_GATE_OPEN=True)` (the module default is asserted untouched).
+  It covers the Only(app) chain through the writer acknowledgement to `applied`
+  include, Only then All restore, every negative below, and the input switch.
+- **Test-only provenance seam** (in that module only): the five
+  `LazyCoreAudioTapAPI` methods are replaced by an in-memory fake HAL and re-frozen
+  into `_DECLARED_API_METHODS`; the harness's stand-in allocator is matched by
+  setting `audio_tap._active_mic_tap_handle` when the owner binds a handle.
+  `_declared_native_api`, `qualify_same_tap` and `verify_production` run unmodified,
+  and the substituted-API case proves a further override still loses provenance.
+- **Negative cases:** no qualification, gate closed, substituted API, inventory
+  revision bump, preferences revision bump, capture generation bump, writer thread
+  dead, readback mismatch, and restoration failure (readback mismatch and a failing
+  setter). Each leaves the strict boundary fencing system audio, `applied` and
+  `receipt` empty, and a visible error.
+- **Input-switch fix (M2 follow-up).** The switch commit now clears, binds and
+  qualifies the replacement AEC's own aggregate, and the rollback path does the same
+  for the restarted old AEC (stopping an AEC destroys its aggregate, so its restart
+  allocates a new one). With a strict boundary present it also requests a refresh so
+  the next poll re-applies the saved Only/Except filter to the new, fresh tap;
+  without that request the new tap would stay global while the fence stayed up.
+  Rotation and tier 1 are unchanged (still clear then re-qualify, pending owner
+  decision). Topology refresh qualifies the new tap but requests no refresh, so a
+  saved filter is not re-applied there; this is left for a decision.
+- **Docs and gate:** stale docstrings in `tap_routing.py` and
+  `OwnerTapRouting.reconcile` now name the M2 producer. The chain test
+  `test_filter_failure_fences_system_audio_and_never_applies_all` is in the INV-6
+  `gate_test` list.
+- **Merge note:** re-run this test after M3 lands. It installs a provider only when
+  the executor has none, and it patches the process and workspace observers, so it
+  should work with the bind-time inventory.
 
 - **Executor test:** one test drives a fake-HAL `CaptureExecutor` with an injected
   `Config(ROUTING_HOST_GATE_OPEN=True)` instance (never the module default) through:

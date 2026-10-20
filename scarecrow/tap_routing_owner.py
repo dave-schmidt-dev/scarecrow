@@ -220,8 +220,10 @@ class OwnerTapRouting:
         try:
             if not self.adapter.fixture_only:
                 # No real query until an admitted owner explicitly holds a live
-                # qualification and requests a filtered transition. Phase 2 does
-                # not set this capability; default all mode stays independent.
+                # qualification and requests a filtered transition. Only
+                # ``qualify`` (the M2 producer, ``qualify_same_tap``) sets that
+                # capability, and only with the host gate open; it is cleared on
+                # every tap teardown. Default All mode stays independent.
                 if (
                     getattr(self.owner, "_qualified_app_audio_route", None)
                     != "same-tap"
