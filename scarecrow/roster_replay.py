@@ -33,7 +33,11 @@ from scarecrow.live_speaker_labels import (
     read_ops,
 )
 from scarecrow.recording_document import RecordingDocumentError
-from scarecrow.turn_audio_map import TurnAudioMap, build_turn_audio_map
+from scarecrow.turn_audio_map import (
+    TurnAudioMap,
+    build_turn_audio_map,
+    transcript_turn_pairs,
+)
 
 GATE = "participants-mode install gate 3b: roster attribution replay"
 STT_RATE = 16000
@@ -119,6 +123,17 @@ def cut_turn_pcm(audio_map: TurnAudioMap, turn: dict) -> np.ndarray | None:
     return np.concatenate(chunks) if chunks else None
 
 
+def _truth_counts(truth: Mapping[str, str], sources: Mapping[str, str]) -> dict:
+    """Counts-only shape of the truth: lines, lines per voice, mic lines."""
+    return {
+        "human_labeled_lines": len(truth),
+        "per_voice_lines": sorted(Counter(truth.values()).values(), reverse=True),
+        "mic_lines_with_human_truth": sum(
+            1 for entry in truth if sources.get(entry) == "mic"
+        ),
+    }
+
+
 def _seed_scratch(session: Path, scratch: Path, ops) -> None:
     """Copy the transcript and journal the roster setup ops, nothing else."""
     shutil.copyfile(session / "transcript.jsonl", scratch / "transcript.jsonl")
@@ -173,6 +188,18 @@ def replay_roster(
     report: dict = {"gate": GATE, "data_rule": "counts only", "status": "BLOCKED"}
     if not audio_map.available:
         report["reason"] = audio_map.reason
+        # Truth needs only the transcript and journal, so an older recording
+        # still answers how many lines a person vouched for, per voice.
+        pairs = transcript_turn_pairs(session)
+        try:
+            truth = human_truth(read_ops(session)[0], pairs) if pairs else {}
+        except (OSError, ValueError, RecordingDocumentError) as exc:
+            report["ground_truth"] = {"unavailable": type(exc).__name__}
+            return report
+        report["ground_truth"] = {
+            "method": "journal fold, human-provenance lines only",
+            **_truth_counts(truth, dict(pairs)),
+        }
         return report
     pairs = [(t["entry_id"], t["source"]) for t in audio_map.turns]
     ops, _ = read_ops(session)
@@ -185,6 +212,7 @@ def replay_roster(
     report["ground_truth"] = {
         "method": "journal fold, human-provenance lines only",
         **coverage,
+        "per_voice_lines": _truth_counts(truth, dict(pairs))["per_voice_lines"],
     }
     by_entry = {t["entry_id"]: t for t in audio_map.turns}
     candidates = [

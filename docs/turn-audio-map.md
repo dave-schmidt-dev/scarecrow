@@ -116,3 +116,9 @@ human vouched for.
   roster members bind in first-unbound order: it scores clustering, not
   matching against enrolled voices.
 - It needs the speech-stack embedder; the logic is tested with synthetic voices.
+- A recording whose archive cannot be located (older than the span registry,
+  such as the 2026-10-12 retest) is `BLOCKED` with `archive_spans_unavailable`,
+  but the report still gives its `ground_truth` counts (`human_labeled_lines`,
+  `per_voice_lines`, `mic_lines_with_human_truth`) from the transcript and
+  journal alone, so the truth rule can be compared with earlier figures without
+  any audio.

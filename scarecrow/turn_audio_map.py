@@ -322,6 +322,26 @@ def _load_gaps(session: Path, registry: dict) -> list[dict]:
     return gaps
 
 
+def transcript_turn_pairs(session_dir: Path | str) -> list[tuple[str, str]]:
+    """``(entry_id, source)`` of every capture turn, from the transcript alone.
+
+    Uses the same line numbering as the map's turns, so it also serves
+    recordings whose archive cannot be located (older or imported ones).
+    Returns an empty list when the transcript is missing, a symlink, too large
+    or unreadable; never raises.
+    """
+    transcript = Path(session_dir) / "transcript.jsonl"
+    try:
+        if transcript.is_symlink() or not transcript.is_file():
+            return []
+        if transcript.stat().st_size > MAX_TRANSCRIPT_BYTES:
+            return []
+        turns, _boundaries, _clock = _scan_transcript(transcript.read_bytes())
+    except (OSError, ValueError, TypeError):
+        return []
+    return [(f"line_{ref['index']}", ref["source"]) for ref in turns]
+
+
 def build_turn_audio_map(session_dir: Path | str, recording_id: str | None = None):
     """Build the map for one stopped recording; never raises on bad archives.
 
