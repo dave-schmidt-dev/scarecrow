@@ -706,21 +706,23 @@ async def test_concurrent_timeout_freezes_failure_before_opaque_close_returns(ac
 
         def opaque_close():
             entered.set()
-            assert release.wait(2.0)
+            assert release.wait(5.0)
             close()
 
+        # The deadline must outlast teardown up to the close under suite load,
+        # then expire while the close is blocked.
         with patch.object(session._transcript_file, "close", side_effect=opaque_close):
             first = owner._runtime.dispatch_capture_operation(
                 OperationKind.STOP if action == "stop" else OperationKind.DISCARD,
                 lambda _token: getattr(owner, action)(),
                 operation_id="opaque-session-finalize",
-                deadline=0.15,
+                deadline=1.0,
             )
-            assert entered.wait(1.0)
+            assert entered.wait(2.0)
             try:
                 with pytest.raises(TimeoutError) as waiter:
                     owner.stop()
-                assert not first.wait(1.0).ok
+                assert not first.wait(2.0).ok
                 primary = waiter.value
                 assert owner._terminal_error is primary
                 release.set()

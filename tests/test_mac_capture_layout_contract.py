@@ -430,9 +430,13 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
         ".scarecrowFont(.system(.body, design: .default, weight: .semibold))" in gauge
     )
     assert "Image(systemName: muted ? mutedSymbol : symbol)" in gauge
-    assert ".frame(width: 184, alignment: .leading)" in gauge
+    # The gauge width grows with larger text so the gain label never truncates.
+    assert "public static let gaugeWidth: CGFloat = 184" in source
+    assert "gaugeScale(textScale: textScale)" in gauge
+    assert ".frame(width: width, alignment: .leading)" in gauge
     assert '.accessibilityLabel("\\(label) gain")' in gauge
-    assert ".frame(minWidth: 184" in gauge
+    assert "minWidth: width," in gauge
+    assert ": 184" not in gauge
     assert "minWidth: ScarecrowDesign.Metrics.minimumHitTarget" in gauge
     assert 'identifier: "meter-mic", muted:' in utility
     assert 'identifier: "meter-system", muted:' in utility

@@ -63,6 +63,7 @@ struct ScarecrowReviewPage: View {
             ScarecrowReviewInlineText(markdown: request.prompt)
                 .scarecrowFont(ScarecrowFont.section)
                 .foregroundStyle(Color.scarecrowTextPrimary)
+                .accessibilityAddTraits(.isHeader)
             Spacer()
             // The summary is markdown, so it is rendered by default and edited on
             // request: raw syntax is the wrong default on the page where prose matters.
@@ -101,6 +102,7 @@ struct ScarecrowReviewPage: View {
                 Text("Tasks")
                     .scarecrowFont(ScarecrowFont.section)
                     .foregroundStyle(Color.scarecrowTextPrimary)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if draft.wrappedValue.hasRowChanges(for: request) {
                     Button("Restore") { model.restoreReviewTasks() }

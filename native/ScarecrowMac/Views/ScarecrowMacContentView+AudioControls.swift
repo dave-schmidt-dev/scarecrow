@@ -27,6 +27,7 @@ struct ScarecrowCaptureAudioPopover: View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             HStack {
                 Text("Audio").scarecrowFont(ScarecrowFont.section)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
                 action("", id: "refresh", symbolName: "arrow.clockwise",
                        accessibilityLabel: "Refresh audio state",

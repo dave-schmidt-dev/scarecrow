@@ -339,6 +339,18 @@ public enum ScarecrowMacCaptureRingAction: Equatable, Sendable {
 /// Pure presentation rules for the fixed-width microphone ladder.
 public enum ScarecrowMacLevelMeterBehavior {
     public static let segmentCount = 12
+    /// Segment fractions above these switch the ladder into caution and clip.
+    public static let cautionFraction = 0.7
+    public static let clipFraction = 0.85
+    /// The gain label and ladder width, and the row's cap, at the default text size.
+    public static let gaugeWidth: CGFloat = 184
+    public static let gaugeMaxWidth: CGFloat = 280
+
+    /// Larger text widens the gauge in step so its label never truncates;
+    /// smaller text keeps the default ladder rather than shrinking it.
+    public static func gaugeScale(textScale: CGFloat) -> CGFloat {
+        max(1, textScale / ScarecrowMacTextSize.defaultChoice.scaleFactor)
+    }
 
     /// A square-root curve makes ordinary speech levels visible without
     /// over-emphasizing the top of the meter.
@@ -358,5 +370,17 @@ public enum ScarecrowMacLevelMeterBehavior {
         let scaled = scaledLevel(level, muted: muted)
         guard scaled > 0 else { return nil }
         return min(segmentCount - 1, Int((scaled * Double(segmentCount)).rounded(.up)) - 1)
+    }
+
+    /// The spoken reading names the band the top lit segment shows, so
+    /// VoiceOver and the ladder's colors always agree.
+    public static func accessibilityValue(_ level: Double, muted: Bool = false) -> String {
+        guard !muted else { return "Muted" }
+        let lit = litSegments(level)
+        guard lit > 0 else { return "Silent" }
+        let top = Double(lit) / Double(segmentCount)
+        if top > clipFraction { return "Clipping" }
+        if top > cautionFraction { return "Loud" }
+        return "Normal"
     }
 }

@@ -197,6 +197,7 @@ extension ScarecrowMacContentView {
                     Text("Appearance")
                         .scarecrowFont(ScarecrowFont.section)
                         .foregroundStyle(Color.scarecrowTextPrimary)
+                        .accessibilityAddTraits(.isHeader)
                 }
                 Text("Text size applies throughout Scarecrow.")
                     .scarecrowFont(ScarecrowFont.body)
