@@ -144,7 +144,7 @@ final class ScarecrowCaptureRoutingPickerTests: XCTestCase {
     func testActivityIsNeverWordedAsLiveAndTheFreshnessNoteNeedsAnAvailableList() throws {
         let live = makeModel(try RoutingPickerPayload.snapshot(state: "pending"))
         XCTAssertEqual(live.captureInventoryLabel, "Apps playing audio at last check")
-        XCTAssertEqual(live.captureInventoryFreshnessNote, "Activity updates when an app starts or quits.")
+        XCTAssertEqual(live.captureInventoryFreshnessNote, "Activity updates when you press Refresh.")
         for text in [live.captureInventoryLabel, live.captureInventoryFreshnessNote ?? ""]
         where text.lowercased().contains("live") { XCTFail("Implies liveness: \(text)") }
         let stale = makeModel(try RoutingPickerPayload.snapshot(state: "pending", availability: "stale"))

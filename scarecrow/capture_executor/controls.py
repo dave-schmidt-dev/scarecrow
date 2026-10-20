@@ -97,7 +97,7 @@ class CaptureControlsMixin:
         return self._preferences_store.snapshot().to_dict()
 
     def capture_inventory(self, expected_revision=None) -> dict[str, object]:
-        """Read the observation cache, first refreshing it when idle and admitted."""
+        """Read the observation cache, first refreshing it when admitted and due."""
         CaptureControlsMixin.refresh_capture_inventory(self)
         return CaptureControlsMixin._read_inventory(self, expected_revision)
 
@@ -112,10 +112,11 @@ class CaptureControlsMixin:
     def refresh_capture_inventory(self) -> bool:
         """Refresh the production app cache inside the calling command's admission.
 
-        Idle only (recording refreshes run on the poll path), only when the cache
-        is not available; a no-op without it. Returns whether a refresh ran.
+        Idle or recording, at a bounded cadence (``InventoryReadRefresh``); a
+        no-op without a production inventory or an admitted command. Returns
+        whether a refresh ran.
         """
-        return self._tap_routing.refresh_idle_inventory()
+        return self._tap_routing.refresh_inventory_for_read()
 
     def update_capture_preferences(
         self, changes: Mapping[str, object], expected_revision: int

@@ -52,6 +52,7 @@ def _owner(tmp_path, *, gate=True, inventory=None, adapter=None):
     cfg.ROUTING_HOST_GATE_OPEN = gate
     return HeadlessCaptureExecutor(
         cfg=cfg,
+        monotonic_clock=lambda: 1000.0,  # frozen: the read throttle never elapses
         preferences_store=CapturePreferencesStore(tmp_path / "prefs.json"),
         app_inventory=inventory,
         routing_binding=adapter,
@@ -219,17 +220,22 @@ def test_idle_admitted_command_populates_the_picker_snapshot(bound):
     assert response.ok and host.queries == 2
 
 
-def test_refresh_needs_admission_and_an_idle_owner(bound):
+def test_refresh_needs_admission_and_a_routing_free_cache_while_recording(bound):
     owner, host = bound.owner, bound.host
     assert owner.capture_inventory()["availability"] == "unavailable"  # no token
     assert owner.refresh_capture_inventory() is False and host.queries == 0
     owner._recording = True
     try:
+        # An applied filter owns the cache: a read must not revoke its receipt.
+        owner._tap_routing._binding_receipt = object()
         assert _snapshot(bound)["inventory"]["availability"] == "unavailable"
+        assert host.queries == 0
+        # With nothing to protect (All mode) a live recording refreshes too.
+        owner._tap_routing._binding_receipt = None
+        assert _snapshot(bound)["inventory"]["availability"] == "available"
+        assert host.queries == 1
     finally:
         owner._recording = False
-    assert host.queries == 0
-    assert _snapshot(bound)["inventory"]["availability"] == "available"
 
 
 def test_a_failing_provider_leaves_the_cache_unavailable(bound):

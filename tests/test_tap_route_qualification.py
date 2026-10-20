@@ -15,7 +15,11 @@ import pytest
 from scarecrow import audio_tap, tap_route_qualification
 from scarecrow.audio_tap import MicTapHandle
 from scarecrow.routing_activation import BindingReceipt, binding_reason
-from scarecrow.tap_route_qualification import candidate_id, qualify_same_tap
+from scarecrow.tap_route_qualification import (
+    VerifiedDescription,
+    candidate_id,
+    qualify_same_tap,
+)
 from scarecrow.tap_routing_binding import LazyCoreAudioTapAPI
 from tests.test_tap_routing_owner import Description
 
@@ -290,6 +294,70 @@ def test_readback_mismatch_yields_none(native, field, value):
     api = FakeAPI()
     api.description.fields[field] = value
     assert _qualify(native, api) is None
+
+
+def _verified(**overrides):
+    values = {"tap_uuid": "fixture-tap", "bundle_ids": ("com.example.app",)}
+    values.update(overrides)
+    return VerifiedDescription(exclusive=values.pop("exclusive", False), **values)
+
+
+def _filtered_api(**fields):
+    api = FakeAPI()
+    api.description.fields.update(bundles=("com.example.app",), exclusive=False)
+    api.description.fields.update(fields)
+    return api
+
+
+def test_a_kept_tap_reading_exactly_the_verified_filter_qualifies(native):
+    api = _filtered_api()
+    assert _qualify(native, api) is None  # not the baseline on its own
+    result = qualify_same_tap(
+        native,
+        api,
+        capture_generation=3,
+        build_id=BUILD,
+        cfg=OPEN,
+        verified=_verified(),
+    )
+    assert result is not None and result == _qualify(native, FakeAPI())
+
+
+@pytest.mark.parametrize(
+    "fields,verified",
+    [
+        ({"bundles": ("com.example.other",)}, {}),
+        ({"exclusive": True}, {}),
+        ({"restore": False}, {}),
+        ({"mute": 1}, {}),
+        ({"processes": (501,)}, {}),
+        ({"UUID": "foreign-tap"}, {}),
+        ({}, {"tap_uuid": "foreign-tap"}),
+    ],
+)
+def test_any_drift_from_the_verified_filter_yields_none(native, fields, verified):
+    result = qualify_same_tap(
+        native,
+        _filtered_api(**fields),
+        capture_generation=3,
+        build_id=BUILD,
+        cfg=OPEN,
+        verified=_verified(**verified),
+    )
+    assert result is None
+
+
+def test_gate_closed_ignores_a_verified_filter_without_any_hal_read(native):
+    api = _filtered_api()
+    result = qualify_same_tap(
+        native,
+        api,
+        capture_generation=3,
+        build_id=BUILD,
+        cfg=CLOSED,
+        verified=_verified(),
+    )
+    assert result is None and api.calls == []
 
 
 def test_unreadable_description_yields_none(native):

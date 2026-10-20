@@ -12,7 +12,7 @@ import os
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from scarecrow.capture_preferences import SELF_BUNDLE_IDS
@@ -47,6 +47,15 @@ class InventoryAvailability(StrEnum):
     AVAILABLE = "available"
     UNAVAILABLE = "unavailable"
     STALE = "stale"
+
+
+class ActivityRefresh(StrEnum):
+    """Outcome of an activity-only refresh; only ``MEMBERSHIP`` needs follow-up."""
+
+    UPDATED = "updated"
+    UNCHANGED = "unchanged"
+    MEMBERSHIP = "membership"
+    FAILED = "failed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +224,63 @@ class AudioAppInventory:
             )
             self._error = error
             return self.snapshot()
+
+    def refresh_activity(self) -> ActivityRefresh:
+        """Update only ``output_active`` on an available cache, quietly.
+
+        Unlike ``refresh`` this never invalidates and never moves the revision,
+        generation or availability: routing receipts are fenced to those, so an
+        app starting or stopping sound must not revoke an applied filter. If the
+        provider reports different membership (a process or identity appeared,
+        left or changed) nothing is published and ``MEMBERSHIP`` is returned for
+        the caller to handle as the observers would. A failed observation, an
+        unavailable cache or a generation change mid-query keeps the last
+        snapshot untouched and returns ``FAILED``.
+        """
+        with self._lock:
+            if (
+                self._provider is None
+                or not self._started
+                or self._availability is not InventoryAvailability.AVAILABLE
+            ):
+                return ActivityRefresh.FAILED
+            generation = self._generation
+            known = self._rows
+        try:
+            observed: dict[int, AppObservation] = {}
+            for raw in self._provider():
+                if len(observed) >= MAX_APP_OBSERVATIONS:
+                    raise ValueError("app inventory exceeds capacity")
+                row = AppObservation.parse(raw)
+                if row.pid in observed:
+                    raise ValueError("ambiguous process identity")
+                observed[row.pid] = row
+        except Exception:
+            return ActivityRefresh.FAILED
+
+        def membership(row: AppObservation) -> tuple:
+            return (
+                row.bundle_id,
+                row.running,
+                row.diagnostic_reason,
+                row.app_bundle_id,
+                row.app_name,
+            )
+
+        if {row.pid: membership(row) for row in known} != {
+            pid: membership(row) for pid, row in observed.items()
+        }:
+            return ActivityRefresh.MEMBERSHIP
+        merged = tuple(
+            replace(row, output_active=observed[row.pid].output_active) for row in known
+        )
+        with self._lock:
+            if generation != self._generation or not self._started:
+                return ActivityRefresh.FAILED
+            if merged == self._rows:
+                return ActivityRefresh.UNCHANGED
+            self._rows = merged
+            return ActivityRefresh.UPDATED
 
     def start(self, *, refresh: bool = True) -> None:
         """Explicitly attach bounded change observers, without a background loop."""
