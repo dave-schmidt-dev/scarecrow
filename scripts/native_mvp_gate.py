@@ -23,10 +23,12 @@ from pathlib import Path
 try:
     from scripts import launchservices
     from scripts import native_defaults_guard as defaults_guard
+    from scripts.native_gate_signature import verify_mac_host_signature
     from scripts.native_gate_temp import run_with_native_temp_hygiene
 except ModuleNotFoundError:  # run as a script: scripts/ is sys.path[0]
     import launchservices
     import native_defaults_guard as defaults_guard
+    from native_gate_signature import verify_mac_host_signature
     from native_gate_temp import run_with_native_temp_hygiene
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -197,6 +199,9 @@ def run_tests(
         command.extend(f"-only-testing:{selector}" for selector in only_testing or ())
         try:
             run(command, timeout=xcode_timeout)
+            if scheme == "ScarecrowMacTests":
+                # The host is signed like the installed app; check it the same way.
+                verify_mac_host_signature(Path(output) / "Debug" / "ScarecrowMac.app")
         finally:
             # Xcode registers the test host it builds here; the registration
             # would outlive this directory (GATE-REGISTRY).

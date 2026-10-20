@@ -20,7 +20,8 @@ INSTALLER = ROOT / "scripts/install_mac_app.sh"
 BUNDLE_ID = "com.zerodelta.scarecrow.mac"
 # The project's team requirement (native/ScarecrowMac-designated.req).
 IDENTITY_REQUIREMENT = (
-    'designated => identifier "com.zerodelta.scarecrow.mac" and anchor apple generic'
+    'designated => (identifier "com.zerodelta.scarecrow.mac"'
+    ' or identifier "com.zerodelta.scarecrow.shared") and anchor apple generic'
     ' and certificate leaf[subject.OU] = "4CJ49V6QHW"'
 )
 BUILD_STAMP_KEY = "ScarecrowBuildStamp"

@@ -1071,7 +1071,10 @@ Documents and microphone access survive rebuilds and certificate renewal. The
 installer refuses a candidate that is not identity-signed (an ad-hoc cdhash
 requirement would lose every grant on the next build). The native gate's Mac
 test host shares the app's bundle ID and reads fixtures from the checkout, so it
-is team-signed too; the other test schemes stay unsigned.
+is team-signed too; the other test schemes stay unsigned. Xcode applies the
+app's signing flags to the embedded `ScarecrowShared.framework` as well, so the
+requirement names both identifiers, and the Mac lane runs
+`codesign --verify --deep --strict` on that host.
 
 Versions are checked together by `scripts/check_versions.py`: `pyproject.toml`
 and `scarecrow.__version__` agree, both Mac configurations share one
