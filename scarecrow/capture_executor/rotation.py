@@ -595,6 +595,10 @@ class RotationMixin:
                 if not committed:
                     rotation.rollback()
             self._tap_routing.requalify_in_place()
+            if committed:
+                # The strict fence stays up on the new segment's writer until a
+                # reconcile re-admits it; a still-baseline tap asks for one.
+                self._request_routing_refresh_if_qualified()
 
         except Exception:
             # The old recorders stay installed (the shared worker may already
