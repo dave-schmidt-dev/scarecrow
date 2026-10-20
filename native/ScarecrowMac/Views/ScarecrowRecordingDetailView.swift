@@ -143,6 +143,7 @@ struct ScarecrowRecordingDetailView: View {
         .textSelection(.enabled)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.recording.detail")
+        .sealsInlineEditOnResign(detail)
         .sheet(isPresented: $showsExport) {
             if let model = detail.exportModel, let row = detail.row, let document = detail.document {
                 ScarecrowRecordingExportSheet(model: model, row: row, document: document)

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import ScarecrowMac
@@ -205,5 +206,41 @@ final class ScarecrowRecordingInlineSealTests: XCTestCase {
         XCTAssertNil(model.inlineDraft)
         XCTAssertEqual(store.revision, 2)
         XCTAssertEqual(model.entries.first?.text, "Original words")
+    }
+
+    func testTypingDuringAHeldIdleOrResignSealKeepsTheNewText() async {
+        for (kind, trigger) in [("summary", "idle"), ("tasks", "resign"), ("transcript", "resign")] {
+            let store = Store(), model = store.model()
+            model.inlineIdle.delay = .milliseconds(30)
+            await open(kind, store, model)
+            model.setInlineText("Sealed part"); await model.flushInline()
+            store.holdNext = true
+            let seal = Task { if trigger == "resign" { await model.sealInlineOnResign() } }
+            await waitUntil { store.held != nil }
+            XCTAssertNotNil(store.held, kind)
+            // Keep the follow-up draft open: only the held seal may publish here.
+            model.inlineIdle.delay = .seconds(60)
+            model.setInlineText("Sealed part plus typing")
+            store.release(); await seal.value
+            await waitUntil { store.receipts.count == 1 && model.inlineDraft != nil }
+            XCTAssertEqual(store.receipts.count, 1, kind)
+            XCTAssertEqual(model.inlineDraft?.text, "Sealed part plus typing", kind)
+            XCTAssertNotEqual(model.inlineDraft?.initialText, "Sealed part plus typing", kind)
+            if kind == "tasks" { XCTAssertEqual(model.inlineDraft?.initialText, "Sealed part", kind) }
+            model.suspendInlineEditing()
+        }
+    }
+
+    func testFocusMovingToAChildPopoverOrSheetIsNotLeavingTheWindow() {
+        let frame = NSRect(x: 0, y: 0, width: 200, height: 120)
+        let main = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: true)
+        let child = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: true)
+        let other = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: true)
+        main.addChildWindow(child, ordered: .above)
+        defer { main.removeChildWindow(child) }
+        XCTAssertFalse(ScarecrowRecordingInlineSealObserver.focusLeft(main, for: main))
+        XCTAssertFalse(ScarecrowRecordingInlineSealObserver.focusLeft(main, for: child))
+        XCTAssertFalse(ScarecrowRecordingInlineSealObserver.focusLeft(main, for: nil))
+        XCTAssertTrue(ScarecrowRecordingInlineSealObserver.focusLeft(main, for: other))
     }
 }

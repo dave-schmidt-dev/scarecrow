@@ -41,7 +41,7 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     assert "Task.sleep(for: .milliseconds(450))" in editing
     assert "await self.flushInline()" in editing
     assert "await detail.flushInline(seal: true)" in inline
-    assert ".onExitCommand { detail.escapeInline() }" in inline
+    assert ".onExitCommand { Task { await detail.escapeInline() } }" in inline
     assert "!draft.hasSent && draft.pending == nil && !draft.inFlight" in editing
     assert "await detail.undo()" in inline
     export_sheet = (MAC / "Views/ScarecrowRecordingExportSheet.swift").read_text()

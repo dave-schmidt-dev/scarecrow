@@ -1374,9 +1374,26 @@ than silently falling back to the root summary.
 Click transcript, summary, archived notes or tasks to edit. Debounce saves a bounded
 durable draft outside formal Undo history; blur seals one transaction. Add note
 and Add archived task retain their annotation tags. Task editing reads only the
-canonical `## Action Items` section. Escape discards unsent text; persisted or
-unknown edits require reconciliation and, once committed, Undo. There is no manual
-Save step for these editors and no model call for wording changes.
+canonical `## Action Items` section. Escape cancels the open edit and restores the
+text from before it, even after the debounce saved a draft (the durable draft is
+cancelled, so no revision is created); while a save is still in flight it asks
+you to press Escape again. An open edit is also sealed when you select another
+recording, when focus leaves the Recording detail window for another window or
+app (its own popovers and sheets do not count), and after 60 s without typing.
+One quiet Saved status and one Undo sit in the detail header; Undo reverts an
+open edit, otherwise the last sealed change, including the summary selection a
+summary or task edit made. There is no manual Save step for these editors and no
+model call for wording changes.
+
+Human-origin summary versions (inline seals, task review and summary review)
+publish `summary.md` alone and record HTML, print HTML and PDF as `deferred`, so
+a seal no longer waits seconds for rendering. `ensure_version_derivatives`
+(`scarecrow/summarizer/derivatives.py`) renders them on first need into one
+re-export child, `<version_id>-derivatives`, from the parent's frozen input;
+its files are byte-identical to an eager render. Version HTML titles use the
+recording's directory name (or its last rename), never the staging directory.
+Markdown export writes checked tasks as `- [x]`; JSON export adds `tasks_done`
+indices only when a task is checked, so other exports keep their bytes and IDs.
 
 A human draft keeps one `human-<first draft_sequence>-<uuid>` intent and increasing
 per-recording sequence, with its initial revision/source/input guards. Reads return

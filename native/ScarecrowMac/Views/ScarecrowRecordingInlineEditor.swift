@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 import ScarecrowShared
 
@@ -88,13 +87,6 @@ struct ScarecrowRecordingInlineUndoControl: View {
                 .disabled(!detail.canUndo)
                 .accessibilityLabel("Undo last change")
                 .accessibilityIdentifier("scarecrow.recording.inline.undo")
-        }
-        // Leaving the app or the window seals an open edit, like blur does.
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            Task { await detail.sealInlineOnResign() }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-            Task { await detail.sealInlineOnResign() }
         }
     }
 }

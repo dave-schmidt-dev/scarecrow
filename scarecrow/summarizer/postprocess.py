@@ -189,6 +189,9 @@ def render_version_exports(
                 stats=json.loads(canonical(stats)),
                 output_name=name,
                 print_mode=print_mode,
+                # Staging lives inside the recording; its random name must not
+                # become the report title (renders must be reproducible).
+                subject_fallback=directory.parent.name,
             )
             collect(name)
         except Exception as exc:

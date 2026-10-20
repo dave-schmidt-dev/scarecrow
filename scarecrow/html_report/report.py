@@ -44,6 +44,7 @@ def render_session_report(
     stats: dict | None = None,
     output_name: str = "summary.html",
     print_mode: bool = False,
+    subject_fallback: str | None = None,
 ) -> Path:
     """Render summary.html (or a print-mode variant) for a session.
 
@@ -71,6 +72,10 @@ def render_session_report(
               printing; ``@page`` margins and ``break-inside: avoid``.
             When False (default), output is byte-identical to the previous
             behaviour and existing tests pass unmodified.
+        subject_fallback: Title used when no ``session_renamed`` event names
+            the session. Defaults to ``session_dir.name``; version renders in a
+            staging directory pass the recording's directory name so the
+            title, and therefore the bytes, do not depend on the staging name.
     """
     events = project_annotations(events)
     stats = stats or {}
@@ -84,7 +89,7 @@ def render_session_report(
     key_points_block = folded.get("key points", "")
     action_block = folded.get("action items", "")
 
-    subject = _extract_subject(events, fallback=session_dir.name)
+    subject = _extract_subject(events, fallback=subject_fallback or session_dir.name)
     participants = _extract_participants(events)
     start_iso, elapsed = _extract_session_window(events)
     minutes = _bucket_events_by_minute(events)

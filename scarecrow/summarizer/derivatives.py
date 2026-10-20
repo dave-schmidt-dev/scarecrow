@@ -46,6 +46,14 @@ def ensure_version_derivatives(
     version = read_summary_version(session, version_id)
     if not has_deferred_derivatives(version.manifest):
         return GenerationOutcome(version, "unselected", "ok")
+    child_id = version_id[: 128 - len(SUFFIX)] + SUFFIX
+    if (session / "summary_versions" / child_id).is_dir():
+        # A later call (perhaps at a newer document revision) reuses the
+        # verified child; re-admitting would collide on ``expected_revision``.
+        child = read_summary_version(session, child_id)
+        if child.manifest.get("parent", {}).get("version_id") != version_id:
+            raise ValueError("admission_collision")
+        return GenerationOutcome(child, "unselected", "ok")
     if expected_revision is None:
         expected_revision = store.load_document(recording_id).revision
     return reexport_summary_version(
@@ -53,7 +61,7 @@ def ensure_version_derivatives(
         recording_id,
         version_id,
         expected_revision=expected_revision,
-        admission_id=version_id[: 128 - len(SUFFIX)] + SUFFIX,
+        admission_id=child_id,
         html_renderer=html_renderer,
         pdf_adapter=pdf_adapter,
     )

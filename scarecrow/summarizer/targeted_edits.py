@@ -188,6 +188,7 @@ def publish_human_revision(
     tasks=None,
     done=None,
     publication_guard=None,
+    defer_derivatives=None,
 ):
     """Publish a truthful human child with no model ownership or calls.
 
@@ -224,6 +225,7 @@ def publish_human_revision(
         html_renderer=html_renderer,
         pdf_adapter=pdf_adapter,
         publication_guard=publication_guard,
+        defer_derivatives=defer_derivatives,
     )
 
 

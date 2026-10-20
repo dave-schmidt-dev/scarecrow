@@ -621,8 +621,10 @@ def publish_admitted_summary(
         "events_digest": digest(canonical(events, limit=None)),
         "settings_digest": digest(canonical(value["job"])),
     }
-    staging = None if defer_derivatives else Path(
-        tempfile.mkdtemp(prefix=".generation-", dir=session)
+    staging = (
+        None
+        if defer_derivatives
+        else Path(tempfile.mkdtemp(prefix=".generation-", dir=session))
     )
     try:
         if staging is None:

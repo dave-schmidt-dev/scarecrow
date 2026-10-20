@@ -476,7 +476,8 @@ extension ScarecrowRecordingDetailViewModel {
                 if latest.text != request.text {
                     // A successful old seal cannot consume typing that happened while its reply was held.
                     let entry = loaded.entries.first { $0.id == latest.entryID }
-                    let base = latest.kind == "transcript" ? (entry?.text ?? "") : Self.summaryBody(loaded.summaryText ?? "")
+                    let base = latest.kind == "transcript" ? (entry?.text ?? "") : latest.kind == "tasks"
+                        ? Self.taskLines(loaded.summaryText ?? "").joined(separator: "\n") : Self.summaryBody(loaded.summaryText ?? "")
                     beginInline(kind: latest.kind, text: base, entry: entry)
                     setInlineText(latest.text)
                 } else { activatePendingInline() }
