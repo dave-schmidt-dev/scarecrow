@@ -345,11 +345,19 @@ reap_jobs() {
   JOB_UPDATES=(${updates[@]+"${updates[@]}"})
 }
 
+JOB_SEQ=0
+
 launch_job() {
   local f="$1" logfile
   shift
   logfile="$TMPDIR_LOGS/${f//\//__}.log"
-  run_pytest "$@" "$f" > "$logfile" 2>&1 &
+  JOB_SEQ=$((JOB_SEQ + 1))
+  # Each file gets its own pytest basetemp inside the run directory. The shared
+  # default ($TMPDIR/pytest-of-$USER) grows without bound under parallel lanes,
+  # and once it holds tens of thousands of entries every tmp_path setup stalls
+  # for minutes. A short numeric name keeps tmp_path socket paths as short as
+  # the default's.
+  run_pytest "--basetemp=$TMPDIR_LOGS/t$JOB_SEQ" "$@" "$f" > "$logfile" 2>&1 &
   JOB_PIDS+=($!)
   JOB_FILES+=("$f")
   JOB_LOGS+=("$logfile")

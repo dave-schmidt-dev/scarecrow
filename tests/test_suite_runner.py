@@ -206,6 +206,26 @@ def test_suite_job_scratch_is_inside_its_run_directory(tmp_path: Path) -> None:
     assert not scratch.parent.exists(), "runner left its per-run directory"
 
 
+def test_suite_gives_each_job_a_private_basetemp(tmp_path: Path) -> None:
+    """tmp_path never touches the shared, unbounded ``pytest-of-$USER``."""
+    root = _suite_fixture(
+        tmp_path,
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "(Path(os.environ['TMPDIR']) / 'argv.json').write_text(json.dumps(sys.argv))\n",
+    )
+    result = _run_suite_fixture(root, None)
+    assert result.returncode == 0, result.stderr
+    argv = json.loads((root / "argv.json").read_text(encoding="utf-8"))
+    basetemps = [a for a in argv if a.startswith("--basetemp=")]
+    assert len(basetemps) == 1, argv
+    basetemp = Path(basetemps[0].removeprefix("--basetemp="))
+    assert basetemp.parent.parent == root
+    assert re.fullmatch(r"scarecrow-test-[1-9][0-9]*", basetemp.parent.name)
+    assert re.fullmatch(r"t[1-9][0-9]*", basetemp.name)
+    assert argv[-1] == "tests/test_synthetic.py"
+
+
 @pytest.mark.parametrize("host_tests", [True, False])
 def test_summary_gguf_env_reaches_jobs_only_for_host_tests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_tests: bool
