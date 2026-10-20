@@ -224,10 +224,12 @@ def test_deadline_releases_pending_and_cached_bytes(tmp_path):
             runtime,
             CommandName.VOICE_CLIP_OPEN,
             payload,
-            deadline=0.05,
+            # The open re-checks its deadline just before the provider, so a
+            # deadline shorter than worker startup under load never enters it.
+            deadline=0.5,
             voice_clip_owner=owner,
         )
-        assert entered.wait(1)
+        assert entered.wait(5)
         assert response(handle).error_code == RuntimeErrorCode.TIMEOUT
         release.set()
         runtime._voice_clip_test_provider = lambda snapshot, entry: span
