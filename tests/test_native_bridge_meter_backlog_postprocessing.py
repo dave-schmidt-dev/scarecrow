@@ -34,6 +34,12 @@ from tests._native_bridge_support import (
     recv_frame,
     recv_until,
 )
+from tests.helpers import timeout_scale
+
+# The decision is answered over a real socket by this test's own client, so the
+# pipeline's wait and the client's receives only have to be finite; a loaded
+# host must not turn a slow round trip into an unresolved decision.
+_DECISION_WAIT = 30.0 * timeout_scale()
 
 
 def test_socket_writer_coalesces_meter_after_bounded_fifo_backlog() -> None:
@@ -358,7 +364,7 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
         # original stop was a quick stop.
         assert _kwargs.get("skip_summary") is False
         answer = request_decision(
-            "task", "Review tasks", request_id="task-review", timeout=1.0
+            "task", "Review tasks", request_id="task-review", timeout=_DECISION_WAIT
         )
         if answer is None:
             raise RuntimeError("decision unresolved")
@@ -380,7 +386,7 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
         def handoff(request):
             captured = original_handoff(request)
             waiter_captured.set()
-            assert answered.wait(2.0)
+            assert answered.wait(_DECISION_WAIT)
             return captured
 
         def resolve(result):
@@ -397,7 +403,7 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    client.settimeout(2.0)
+    client.settimeout(_DECISION_WAIT)
     client.connect(str(path))
     try:
         client.sendall(
@@ -413,7 +419,7 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
         with pytest.raises(TimeoutError):
             client.settimeout(0.15)
             recv_frame(client)
-        client.settimeout(2.0)
+        client.settimeout(_DECISION_WAIT)
         assert server.runtime.state.value == "idle"
         assert server.runtime.capture.session is None
         assert pipeline_sessions == []
@@ -440,7 +446,7 @@ def test_production_bridge_relaunch_recovers_and_resumes_exact_session(
         )
         assert request["payload"]["request_id"] == "task-review"
         if answer_before_waiter_return:
-            assert waiter_captured.wait(1.0)
+            assert waiter_captured.wait(_DECISION_WAIT)
         client.sendall(
             encode_frame(
                 {

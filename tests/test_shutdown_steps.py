@@ -14,13 +14,21 @@ from scarecrow.batching import BatchTerminalError
 from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.native_runtime import RuntimeState
 from scarecrow.transcriber import client
-from tests.helpers import _read_jsonl
+from tests.helpers import _read_jsonl, timeout_scale
 from tests.native_pipeline_harness import (
     _bounded_wait,
     inject_mic_burst,
     native_pipeline,
 )
 from tests.python_source import function_sources
+
+# Success-path waits return as soon as their event fires, so they only need to
+# be finite on a loaded host.
+_WAIT = 10.0 * timeout_scale()
+# The stop deadline must still be open when stop reaches batch fencing, or a
+# loaded host expires it first and the fence is never set. The blocked worker
+# then keeps the deadline from being met, so the failure is still the deadline.
+_STOP_DEADLINE = 3.0 * timeout_scale()
 
 
 def _visible_failure(owner, error):
@@ -92,7 +100,7 @@ async def _batch_failure(*, interrupt=False):
             entered.set()
             if interrupt:
                 raise primary
-            assert release.wait(2.0)
+            assert release.wait(_WAIT)
             return rpc(*args, **kwargs)
 
         inject_mic_burst(owner, amplitude=8000, loud_chunks=5, silent_chunks=0)
@@ -100,14 +108,14 @@ async def _batch_failure(*, interrupt=False):
         owner._on_batch_transcript("prior committed text", 3, session=session)
         with patch.object(client, "stt_pcm", side_effect=neural):
             assert batch.submit("mic", np.full(16000, 0.2, np.float32), 7)
-            assert entered.wait(1.0)
+            assert entered.wait(_WAIT)
             future = batch.snapshot.pending_futures[0]
             executor = batch._impl._jobs.executor
             handle = owner._runtime.dispatch_capture_operation(
                 OperationKind.STOP,
                 lambda _token: owner.stop(),
                 operation_id="shutdown-batch-fault",
-                deadline=0.15,
+                deadline=_STOP_DEADLINE,
             )
             try:
                 _bounded_wait(
@@ -116,7 +124,7 @@ async def _batch_failure(*, interrupt=False):
                 )
                 if not interrupt:
                     assert not future.done()
-                assert not handle.wait(1.0).ok
+                assert not handle.wait(_WAIT).ok
                 _bounded_wait(lambda: owner._terminal_done, "terminal failure commit")
                 error = owner._terminal_error
                 assert isinstance(error, BatchTerminalError)
@@ -137,7 +145,7 @@ async def _batch_failure(*, interrupt=False):
                     assert error.outcome.deadline_exceeded
                 release.set()
                 try:
-                    future.result(timeout=1.0)
+                    future.result(timeout=_WAIT)
                 except KeyboardInterrupt as caught:
                     assert caught is primary
                 executor.shutdown(wait=True)

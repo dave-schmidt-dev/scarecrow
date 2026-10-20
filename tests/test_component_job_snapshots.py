@@ -25,6 +25,12 @@ from scarecrow.summarizer.backends import (
     _generate,
     bind_summary_job,
 )
+from tests.helpers import timeout_scale
+
+# Waits only need to be finite; a timeout fence's deadline must still be open
+# when the worker reaches its blocking point (30 ms expires before it starts).
+_T = 10.0 * timeout_scale()
+_TIMEOUT_FENCE = 1.0
 
 
 def fixture_bytes(name="synthetic"):
@@ -163,12 +169,12 @@ def test_hash_io_off_loop_and_bounded_pending(runtime, tmp_path, monkeypatch):
         {
             "command": "component_settings",
             "request_id": "slow",
-            "payload": {"generation": 1, "deadline": 0.03},
+            "payload": {"generation": 1, "deadline": _TIMEOUT_FENCE},
         }
     )
-    assert started.wait(10)
+    assert started.wait(_T)
     try:
-        assert handle.wait(10).result.error_code == RuntimeErrorCode.TIMEOUT
+        assert handle.wait(_T).result.error_code == RuntimeErrorCode.TIMEOUT
         assert (
             component_request(runtime, "component_settings", 2).error_code
             == RuntimeErrorCode.BUSY
@@ -607,7 +613,7 @@ def test_component_publication_fenced_after_slow_store_work(
 
         def inspect(*args, **kwargs):
             entered.set()
-            assert release.wait(2)
+            assert release.wait(_T)
             return original_inspect(*args, **kwargs)
 
         monkeypatch.setattr(store_module, "inspect_asset", inspect)
@@ -634,7 +640,7 @@ def test_component_publication_fenced_after_slow_store_work(
 
         def write(*args, **kwargs):
             entered.set()
-            assert release.wait(2)
+            assert release.wait(_T)
             return original_write(*args, **kwargs)
 
         monkeypatch.setattr(store, "_write", write)
@@ -652,14 +658,14 @@ def test_component_publication_fenced_after_slow_store_work(
         }
     )
     try:
-        assert entered.wait(1)
+        assert entered.wait(_T)
         assert runtime.dispatch({"command": "start"}).ok
         assert runtime.dispatch({"command": "pause"}).ok
         if fence == "timeout":
-            assert handle.wait(1).result.error_code == RuntimeErrorCode.TIMEOUT
+            assert handle.wait(_T).result.error_code == RuntimeErrorCode.TIMEOUT
         elif fence == "shutdown":
             runtime.shutdown_components()
-            assert handle.wait(1).result.error_code == RuntimeErrorCode.SHUTTING_DOWN
+            assert handle.wait(_T).result.error_code == RuntimeErrorCode.SHUTTING_DOWN
         else:
             assert component_request(runtime, "component_status", generation + 1).ok
         assert runtime.component_selection_snapshot() is initial
@@ -667,9 +673,9 @@ def test_component_publication_fenced_after_slow_store_work(
         release.set()
         if action == "clear":
             lock.__exit__(None, None, None)
-    assert finished.wait(1)
+    assert finished.wait(_T)
     if fence == "generation":
-        assert handle.wait(1).result.error_code == RuntimeErrorCode.STALE
+        assert handle.wait(_T).result.error_code == RuntimeErrorCode.STALE
     assert (store.path.read_bytes() if store.path.exists() else None) == before
     assert runtime.component_selection_snapshot() is initial
 
@@ -700,7 +706,7 @@ def test_linearized_component_save_reports_success_during_late_fence(
     def fsync(descriptor):
         if store.path.exists():
             published.set()
-            assert release.wait(2)
+            assert release.wait(_T)
         return original_fsync(descriptor)
 
     def work(*args, **kwargs):
@@ -717,14 +723,14 @@ def test_linearized_component_save_reports_success_during_late_fence(
             "request_id": "linearized",
             "payload": {
                 "generation": 1,
-                "deadline": 0.03 if fence == "timeout" else 2,
+                "deadline": _TIMEOUT_FENCE if fence == "timeout" else 2,
                 "path": str(path),
                 "expected_revision": 0,
             },
         }
     )
     try:
-        assert published.wait(1)
+        assert published.wait(_T)
         selected = runtime.component_selection_snapshot()
         assert selected.revision == 1
         if fence == "shutdown":
@@ -732,13 +738,13 @@ def test_linearized_component_save_reports_success_during_late_fence(
         elif fence == "generation":
             assert component_request(runtime, "component_status", 2).ok
         if fence != "generation":
-            result = handle.wait(1).result
+            result = handle.wait(_T).result
             assert result.ok, result.to_message()
             assert result.payload["selection"] == asdict(selected)
     finally:
         release.set()
-    assert finished.wait(1)
-    assert handle.wait(1).result.ok
+    assert finished.wait(_T)
+    assert handle.wait(_T).result.ok
     assert store.snapshot() == selected
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -25,6 +24,11 @@ from tests._native_runtime_support import (
     _unit_capture_factories,
     command,
 )
+from tests.helpers import timeout_scale, wait_until
+
+# Success-path waits only need to be finite: they return as soon as the event
+# fires, so a loaded host cannot turn a slow thread start into a failure.
+_WAIT = 10.0 * timeout_scale()
 
 
 class _BlockingPauseBatch(_HeadlessBatch):
@@ -40,7 +44,7 @@ class _BlockingPauseBatch(_HeadlessBatch):
         self.calls.append("pause-drain")
         self.pause_args.append((mic, system, elapsed))
         self.entered.set()
-        assert self.release.wait(2.0)
+        assert self.release.wait(_WAIT)
         self.finished.set()
         if self.fail:
             raise RuntimeError("pause drain failed")
@@ -60,10 +64,11 @@ def test_pause_during_rotation_is_refused_so_replacements_never_run_unpaused(
 
     poll_thread = threading.Thread(target=lambda: fixture.owner.poll(elapsed=30))
     poll_thread.start()
-    deadline = time.monotonic() + 1.0
-    while time.monotonic() < deadline and not fixture.batch.boundary_drain_calls:
-        time.sleep(0.01)
-    assert fixture.batch.boundary_drain_calls
+    wait_until(
+        lambda: fixture.batch.boundary_drain_calls,
+        _WAIT,
+        message="rotation boundary drain",
+    )
 
     paused = fixture.runtime.dispatch(command("pause", "pause-mid-rotation"))
     assert not paused.ok
@@ -74,7 +79,7 @@ def test_pause_during_rotation_is_refused_so_replacements_never_run_unpaused(
     assert fixture.owner._paused is False
 
     fixture.batch.both_done_result = True
-    poll_thread.join(2.0)
+    poll_thread.join(_WAIT)
     assert not poll_thread.is_alive()
     assert fixture.owner._segment == 2
     replacement_mic = fixture.mic_factory.made[1]
@@ -109,13 +114,13 @@ def test_pause_returns_after_hardware_pauses_while_drain_is_blocked(tmp_path) ->
 
     assert result.ok
     assert result.state is RuntimeState.PAUSED
-    assert batch.entered.wait(1.0)
+    assert batch.entered.wait(_WAIT)
     assert not batch.finished.is_set()
     assert mic.paused and system.paused and aec.paused
     assert batch.pause_args == [(aec, system, owner._elapsed)]
 
     batch.release.set()
-    owner._pause_drain_thread.join(1.0)
+    owner._pause_drain_thread.join(_WAIT)
     assert batch.finished.is_set()
 
 
@@ -138,7 +143,7 @@ def test_lifecycle_commands_wait_for_the_pause_drain(tmp_path, next_command) -> 
     runtime = RuntimeCoordinator(capture=owner)
     assert runtime.dispatch(command("start")).ok
     assert runtime.dispatch(command("pause", "pause-first")).ok
-    assert batch.entered.wait(1.0)
+    assert batch.entered.wait(_WAIT)
 
     result: list = []
     command_thread = threading.Thread(
@@ -155,7 +160,7 @@ def test_lifecycle_commands_wait_for_the_pause_drain(tmp_path, next_command) -> 
     assert session.session_dir.exists()
 
     batch.release.set()
-    command_thread.join(2.0)
+    command_thread.join(_WAIT)
     assert not command_thread.is_alive()
     assert result[0].ok
     if next_command == "resume":
@@ -191,9 +196,9 @@ def test_pause_drain_failure_is_surfaced_without_leaving_paused(tmp_path) -> Non
 
     result = runtime.dispatch(command("pause", "pause-fails"))
     assert result.ok
-    assert batch.entered.wait(1.0)
+    assert batch.entered.wait(_WAIT)
     batch.release.set()
-    owner._pause_drain_thread.join(1.0)
+    owner._pause_drain_thread.join(_WAIT)
 
     assert runtime.state is RuntimeState.PAUSED
     assert owner._paused is True
@@ -249,10 +254,10 @@ def test_discard_during_rotation_never_renames_an_active_writer(
 
     poll_thread = threading.Thread(target=lambda: fixture.owner.poll(elapsed=30))
     poll_thread.start()
-    assert entered_flush.wait(2.0)
+    assert entered_flush.wait(_WAIT)
 
     assert fixture.runtime.dispatch(command("discard", "discard-mid-rotation")).ok
-    poll_thread.join(5.0)
+    poll_thread.join(_WAIT)
     assert not poll_thread.is_alive()
 
     assert fixture.runtime.dispatch(command("discard", "discard-after-rotation")).ok
@@ -383,7 +388,7 @@ def test_late_transcript_never_attaches_to_a_superseded_session(tmp_path) -> Non
         OperationKind.START,
         lambda _token: owner.start({"surface": "native"}),
         operation_id="session-binding-first-start",
-    ).wait(1)
+    ).wait(_WAIT)
     assert first_start.ok, first_start.error
     first = sessions[0]
     owner.stop()
@@ -396,7 +401,7 @@ def test_late_transcript_never_attaches_to_a_superseded_session(tmp_path) -> Non
         OperationKind.START,
         start_second_session,
         operation_id="session-binding-second-start",
-    ).wait(1)
+    ).wait(_WAIT)
     assert second_start.ok, second_start.error
     second = sessions[1]
     assert first is not second
