@@ -61,22 +61,22 @@ def overlay_document(doc, session):
             else e
             for e in doc.entries
         ]
-    elif draft["kind"] == "summary":
-        from .summarizer.footer import _split_summary_footer
-
-        _, footer = _split_summary_footer(doc.summary_text or "")
-        tasks = action_items(doc.summary_text or "")
-        from .task_review import reviewed_tasks_text
-
-        result.summary_text = (
-            reviewed_tasks_text(draft["payload"]["text"], tasks).rstrip() + footer
-        )
     else:
-        from .task_review import reviewed_tasks_text
+        from .summary_compose import compose_human_summary, summary_body
 
-        result.summary_text = reviewed_tasks_text(
-            doc.summary_text or "", draft["payload"]["tasks"]
-        )
+        parent = doc.summary_text or ""
+        payload = draft["payload"]
+        # The same composer publishes the sealed child, so an export taken
+        # before blur is byte-identical to one taken after.
+        if draft["kind"] == "summary":
+            result.summary_text = compose_human_summary(parent, payload["text"])
+        else:
+            result.summary_text = compose_human_summary(
+                parent,
+                summary_body(parent),
+                payload["tasks"],
+                done=payload.get("done"),
+            )
     return result, draft
 
 

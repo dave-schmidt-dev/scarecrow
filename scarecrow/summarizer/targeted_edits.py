@@ -185,11 +185,17 @@ def publish_human_revision(
     pdf_adapter=None,
     parent_identity=None,
     admitted_input_digest=None,
-    preserve_action_items=True,
+    tasks=None,
+    done=None,
     publication_guard=None,
 ):
-    """Publish a truthful human child with no model ownership or calls."""
-    from .footer import _split_summary_footer
+    """Publish a truthful human child with no model ownership or calls.
+
+    The text comes from ``compose_human_summary``: ``edited_body`` replaces the
+    body, the parent's footer is kept and the parent's Action Items are kept
+    unless ``tasks`` (with optional ``done`` indices) replaces them.
+    """
+    from scarecrow.summary_compose import compose_human_summary, summary_body
 
     session = store.validate_address(recording_id)
     parent_text, parent = freeze_parent(session, summary_path)
@@ -201,18 +207,15 @@ def publish_human_revision(
         != admitted_input_digest
     ):
         raise ValueError("input_drift")
-    body, footer = _split_summary_footer(parent_text)
-    hidden = ""
-    marker = "\n## Action Items\n"
-    if preserve_action_items and marker in body:
-        hidden = marker + body.split(marker, 1)[1]
-    replacement = edited_body.strip()
-    if not replacement:
+    if tasks is None and not summary_body(edited_body):
+        raise ValueError("empty_human_revision")
+    summary = compose_human_summary(parent_text, edited_body, tasks, done=done)
+    if not summary.strip():
         raise ValueError("empty_human_revision")
     return publish_nonmodel_revision(
         store,
         recording_id,
-        replacement + hidden + footer,
+        summary,
         parent=parent,
         expected_revision=expected_revision,
         admission_id=admission_id,

@@ -332,7 +332,7 @@ extension ScarecrowRecordingDetailViewModel {
             ? doc.entries.first { $0.id == durable.targetEntryIDs[0] } : nil
         // Transcript recovery keeps all effective edits; no payload is needed on a seal.
         let text = durable.kind == "transcript" ? (entry?.text ?? doc.correctedText)
-            : durable.kind == "tasks" ? Self.taskLines(doc.summaryText ?? "").joined(separator: "\n") : (doc.summaryText ?? "")
+            : durable.kind == "tasks" ? Self.taskLines(doc.summaryText ?? "").joined(separator: "\n") : Self.summaryBody(doc.summaryText ?? "")
         inlineDraft = InlineDraft(identity: UUID(), address: doc.sessionID, kind: durable.kind,
             entryID: entry?.id, intentID: durable.intentID, revision: revision, source: source,
             input: input, entryDigest: entry?.sourceDigest, entry: entry, text: text, initialText: text, durableText: text,
@@ -484,7 +484,7 @@ extension ScarecrowRecordingDetailViewModel {
                 if latest.text != request.text {
                     // A successful old seal cannot consume typing that happened while its reply was held.
                     let entry = loaded.entries.first { $0.id == latest.entryID }
-                    let base = latest.kind == "transcript" ? (entry?.text ?? "") : (loaded.summaryText ?? "")
+                    let base = latest.kind == "transcript" ? (entry?.text ?? "") : Self.summaryBody(loaded.summaryText ?? "")
                     beginInline(kind: latest.kind, text: base, entry: entry)
                     setInlineText(latest.text)
                 } else { activatePendingInline() }

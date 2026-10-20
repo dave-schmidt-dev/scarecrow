@@ -120,16 +120,22 @@ def _validate_payload(doc, kind, payload):
             "draft",
         )
     elif kind == "summary":
+        from .summary_compose import summary_body
+
+        # Only the body is editable: the footer and Action Items belong to the
+        # parent version and are recomposed at publication.
         if (
             set(payload) != {"text"}
             or not isinstance(payload["text"], str)
-            or not payload["text"].strip()
+            or not summary_body(payload["text"])
         ):
             raise DocumentValidationError("draft summary must contain text")
     elif kind == "tasks":
+        from .summary_compose import normalize_done
+
         tasks = payload.get("tasks")
         if (
-            set(payload) != {"tasks"}
+            not {"tasks"} <= set(payload) <= {"tasks", "done"}
             or not isinstance(tasks, list)
             or len(tasks) > 256
             or any(
@@ -138,6 +144,12 @@ def _validate_payload(doc, kind, payload):
             )
         ):
             raise DocumentValidationError("draft tasks must be bounded single lines")
+        try:
+            normalize_done(payload.get("done"), len(tasks))
+        except ValueError as exc:
+            raise DocumentValidationError(
+                "draft done must list unique task indices"
+            ) from exc
     else:
         raise DocumentValidationError("unsupported human draft kind")
     if len(json.dumps(payload).encode()) > 128 * 1024:
@@ -336,7 +348,9 @@ def finish_draft(
             raise DocumentConflictError("draft was cancelled")
         _editable(doc)
         _require_binding(doc, draft, session)
-        _validate_payload(doc, draft["kind"], draft["payload"])
+        if not cancel:
+            # An older stored draft that no longer validates must stay cancellable.
+            _validate_payload(doc, draft["kind"], draft["payload"])
         if cancel:
             if draft["state"] == "sealing" and draft["kind"] != "transcript":
                 # A complete unselected child is safe to abandon; an unknown
@@ -401,7 +415,12 @@ def finish_draft(
         try:
             if draft["kind"] == "tasks":
                 outcome = publish_reviewed_tasks(
-                    store, recording_id, path, draft["payload"]["tasks"], **kwargs
+                    store,
+                    recording_id,
+                    path,
+                    draft["payload"]["tasks"],
+                    done=draft["payload"].get("done"),
+                    **kwargs,
                 )
             else:
                 outcome = publish_human_revision(
