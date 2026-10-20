@@ -289,6 +289,12 @@ class PostprocessingMixin:
                         raise NativePipelineControlRequestedError(late_control)
                     steps.start(Step.PUBLISH)
                     self.complete_postprocessing()
+                    # Release hooks also run user-visible work. A control
+                    # requested during either hook must reach the same
+                    # handler as one requested during gap fill.
+                    released_control = self.processing_control()
+                    if released_control not in (None, late_control):
+                        raise NativePipelineControlRequestedError(released_control)
                     steps.done(Step.PUBLISH)
                     success = True
                     if summary_skipped:

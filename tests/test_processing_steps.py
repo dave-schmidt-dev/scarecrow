@@ -612,6 +612,37 @@ def test_discard_during_gap_fill_is_applied_never_published(
     assert ("publish", "running") not in native_owner.sink.transitions()
 
 
+@pytest.mark.parametrize("action", ["skip", "discard"])
+def test_control_during_prior_context_release_hook_is_applied(
+    native_owner, monkeypatch, action
+) -> None:
+    """Controls arriving in the second release hook reach the handler."""
+    requested: list[str] = []
+    applied: list[str] = []
+
+    def write_after_release(*_args, **_kwargs):
+        assert native_owner.session.released == 1
+        native_owner.owner.control = action
+        requested.append(action)
+
+    monkeypatch.setattr(
+        "scarecrow.prior_context.signature.write_after_release", write_after_release
+    )
+    monkeypatch.setattr(
+        type(native_owner.owner),
+        "finish_processing_control",
+        lambda _self, value: applied.append(value),
+    )
+    (success, error), flags = native_owner.start()
+
+    assert (success, error) == (True, None)
+    assert requested == applied == [action]
+    assert flags["processing_skipped"] is (action == "skip")
+    assert flags["discarded"] is (action == "discard")
+    assert native_owner.session.released == 1
+    assert native_owner.sink.transitions()[-1] == ("publish", "skipped")
+
+
 @pytest.mark.parametrize(
     ("code", "phrase"),
     [
