@@ -12,9 +12,6 @@ from scarecrow.live_summary_context import (
     MAX_CONTEXT_REWRITES,
 )
 from scarecrow.live_summary_context import (
-    context_signature as _context_signature,
-)
-from scarecrow.live_summary_context import (
     strip_leading_speaker_prefix as _strip_leading_speaker_prefix,
 )
 from scarecrow.live_summary_labels import (
@@ -632,7 +629,7 @@ class LiveSummaryRequestMixin:
                 {"annotation_id": identity, "text": note.get("text", "")}
                 for identity, (_, note) in sorted(contexts.items())
             ]
-            context_signature = _context_signature(contexts, speaker_names)
+            context_signature = self._context_key(contexts, speaker_names)
             selected_entry_ids = {line.entry_id for line in selected}
         # This context is only a finite read-only dedupe hint, never the history.
         context = {"overview": recent_context(state), **{key: [] for key in _LIST_KEYS}}
@@ -701,7 +698,7 @@ class LiveSummaryRequestMixin:
             current_contexts = _context_revisions(
                 annotation_revisions(self._annotation_events)
             )
-            current_context_signature = _context_signature(
+            current_context_signature = self._context_key(
                 current_contexts, current_speaker_names
             )
             if current_context_signature != context_signature:

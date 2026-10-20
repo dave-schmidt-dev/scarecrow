@@ -29,6 +29,7 @@ from scarecrow.live_summary_child import SpawnedChild
 from scarecrow.live_summary_lifecycle import (
     LiveSummaryLifecycleMixin,
 )
+from scarecrow.live_summary_prior import LiveSummaryPriorMixin
 from scarecrow.live_summary_publication import DRAIN_TIMEOUT_SECONDS, emit_bounded
 from scarecrow.live_summary_requests import LiveSummaryRequestMixin
 from scarecrow.live_summary_roster import ATTRIBUTION_MAY_LAG, LiveSummaryRosterMixin
@@ -108,6 +109,7 @@ class LiveSummaryScheduler(
     LiveSummaryActivityMixin,
     LiveTranscriptFormatMixin,
     LiveSummaryRosterMixin,
+    LiveSummaryPriorMixin,
 ):
     """Own the live summary timer thread and its generation child.
 
@@ -188,6 +190,7 @@ class LiveSummaryScheduler(
         self._summary_gaps = []
         self._content_failures = 0
         self._reset_lifecycle()
+        self._reset_prior()
         self._failure_anchor = None
         self._last_rejection, self._rejection_streak = None, 0
         self._projection_signature = None
@@ -208,7 +211,7 @@ class LiveSummaryScheduler(
         policy = summary_policy(
             self._meeting_type if meeting_type is None else meeting_type
         )
-        return (
+        return self._with_prior(
             system + "\n\nMeeting type summary priorities:\n" + policy
             if policy
             else system
@@ -295,6 +298,7 @@ class LiveSummaryScheduler(
                 self._poll_speaker_ops,
                 self._poll_effective_document,
                 self._poll_admission,
+                self._poll_prior_context,
                 self._maybe_start_refresh,
             ):
                 if stop.is_set():

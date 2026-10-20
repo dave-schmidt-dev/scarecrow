@@ -114,9 +114,10 @@ def compose(stored: Mapping | None, overlays: Mapping) -> dict:
 class LiveSummaryAnnotationMixin:
     """Reconcile a compact job per changed note, retaining every unrelated note."""
 
-    @staticmethod
-    def _context_key(contexts: Mapping, speaker_names: Mapping[str, str]) -> str:
-        return context_signature(contexts, speaker_names)
+    def _context_key(self, contexts: Mapping, speaker_names: Mapping[str, str]) -> str:
+        return context_signature(
+            contexts, speaker_names, getattr(self, "_prior_digest", "")
+        )
 
     def _sync_annotations(self) -> dict:
         current = {
@@ -156,7 +157,7 @@ class LiveSummaryAnnotationMixin:
             meeting_policy = summary_policy(meeting_type)
         speaker_names = speaker_name_map(names, canonical)
         current_contexts = _context_revisions(annotation_revisions(events))
-        signature = context_signature(current_contexts, speaker_names)
+        signature = self._context_key(current_contexts, speaker_names)
         if not stored or not lines:
             return signature, None, False
 
@@ -230,6 +231,7 @@ class LiveSummaryAnnotationMixin:
                 "speaker_names": speaker_names,
                 "meeting_type": meeting_type,
                 "meeting_policy": meeting_policy,
+                "prior_block": getattr(self, "_prior_block", ""),
                 "evidence_signature": evidence_signature,
                 "covered_entry_ids": included,
                 "covered_items": items,
@@ -247,7 +249,7 @@ class LiveSummaryAnnotationMixin:
                 current_contexts = _context_revisions(annotation_revisions(events))
                 names, canonical = self._name_index()
                 speaker_names = speaker_name_map(names, canonical)
-                signature = context_signature(current_contexts, speaker_names)
+                signature = self._context_key(current_contexts, speaker_names)
                 if (
                     self._context_applied_signature is None
                     and not current_contexts
@@ -345,7 +347,7 @@ class LiveSummaryAnnotationMixin:
                         annotation_revisions(self._annotation_events)
                     )
                     latest_names, latest_canonical = self._name_index()
-                    latest_signature = context_signature(
+                    latest_signature = self._context_key(
                         latest_contexts,
                         speaker_name_map(latest_names, latest_canonical),
                     )
@@ -404,7 +406,7 @@ class LiveSummaryAnnotationMixin:
                     annotation_revisions(self._annotation_events)
                 )
                 latest_names, latest_canonical = self._name_index()
-                latest_signature = context_signature(
+                latest_signature = self._context_key(
                     latest_contexts,
                     speaker_name_map(latest_names, latest_canonical),
                 )
@@ -673,7 +675,7 @@ class LiveSummaryAnnotationMixin:
                 annotation_revisions(self._annotation_events)
             )
             names, canonical = self._name_index()
-            current_key = context_signature(
+            current_key = self._context_key(
                 current_contexts, speaker_name_map(names, canonical)
             )
             evidence_changed = bool(self._context_applied_evidence_ids) and (
