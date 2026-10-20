@@ -280,9 +280,17 @@ Original spec:
   `tests/test_capture_routing_availability.py`; `tests/test_routing_activation.py`
   fixture now installs at bind. `tests/conftest.py` fails any test that reaches the
   real HAL or NSWorkspace observers.
-- Known limit: while recording in All mode nothing refreshes the inventory (the old
-  reconcile skips All), so the list can go stale mid-recording until the next filter
-  change; out of M3's idle-only scope.
+- Known limit (closed 2026-10-20, gap c): the list used to go stale while recording
+  in All mode. `refresh_inventory_for_read` (renamed from `refresh_idle_inventory`)
+  now runs in an admitted snapshot read while idle or recording, throttled to one
+  query per `ACTIVITY_REFRESH_INTERVAL_SECONDS` by `InventoryReadRefresh`
+  (`scarecrow/inventory_read_refresh.py`). An activity-only change goes through
+  `AudioAppInventory.refresh_activity`, which republishes `output_active` without
+  moving revision or generation, so no applied receipt is revoked and no routing
+  refresh is requested. A stale or drifted cache is refreshed in full only when
+  idle or in All mode with nothing applied; a filtered recording leaves it to the
+  observer-requested reconcile (drift the observers missed invalidates and requests
+  like them). No CoreAudio output-activity listener exists, so the cadence is read-driven.
 
 - **Install point:** in `CaptureControlsMixin.bind_runtime` (`controls.py:35`), when
   the gate is open and `LazyCoreAudioTapAPI().supports_bundle_routing()`, install the

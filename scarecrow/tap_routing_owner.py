@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 
 from scarecrow.capture_lifecycle import OperationKind
+from scarecrow.inventory_read_refresh import InventoryReadRefresh
 
 
 class OwnerTapRouting:
@@ -37,6 +38,7 @@ class OwnerTapRouting:
         self._expected_binding = None
         self._clock_ledger = None
         self._production_inventory = False
+        self._read_refresh = InventoryReadRefresh(lambda: self.owner._monotonic())
         self._filter_attempted = False
         self._baseline_restored = False
 
@@ -416,30 +418,47 @@ class OwnerTapRouting:
         inventory.refresh()
         return inventory.snapshot()["availability"] == "available"
 
-    def refresh_idle_inventory(self) -> bool:
-        """Refresh a not-available production cache for an admitted idle command.
+    def refresh_inventory_for_read(self) -> bool:
+        """Refresh the production cache for an admitted snapshot read, idle or live.
 
-        Runs inside the calling command's own COMMAND lease, so the picker lists
-        running apps before any recording. Observer callbacks only invalidate;
-        this is the sole idle query. Returns whether a refresh ran.
+        Runs inside the calling command's own COMMAND lease, never from an
+        observer callback or the capture poll, so the picker lists running apps
+        before recording and keeps each app's activity current during it. The
+        cadence and the activity-only/membership routing live in
+        ``InventoryReadRefresh``. Returns whether a query ran.
         """
         with self._lock:
-            if (
-                self._closed
-                or not self._production_inventory
-                or getattr(self.owner, "_recording", False)
-            ):
+            if self._closed or not self._production_inventory:
                 return False
         inventory = self.owner._app_inventory
         token = getattr(self.owner, "current_operation_token", None)
-        if (
-            token is None
-            or inventory.snapshot()["availability"] == "available"
-            or not self._admitted(token)
-        ):
+        if token is None or not inventory._started or not self._admitted(token):
             return False
-        inventory.refresh()
-        return True
+        return self._read_refresh.run(
+            inventory,
+            recording=bool(getattr(self.owner, "_recording", False)),
+            direct_ok=self._inventory_free_to_republish,
+            on_drift=self.request_refresh,
+        )
+
+    def _inventory_free_to_republish(self) -> bool:
+        """Whether a full inventory refresh cannot disturb routing evidence.
+
+        True only in All mode with no filter applied, attempted or awaiting
+        restore: a full refresh moves the revision and generation that an applied
+        filter's receipt is fenced to.
+        """
+        with self._lock:
+            if (
+                self._busy
+                or self._binding_receipt is not None
+                or self._filter_attempted
+            ):
+                return False
+        try:
+            return self.owner._preferences_store.snapshot().routing_mode == "all"
+        except Exception:
+            return False
 
     def admit_boundary(self, token, preferences):
         from scarecrow.routing_activation import admit_owner_boundary
