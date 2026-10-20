@@ -125,7 +125,7 @@ def test_editing_a_child_does_not_grow_it(tmp_path):
     seal(store, intent="human-2-again", sequence=2)
     assert (
         store.load_document("recording").summary_selection["version_id"]
-        == "human-1-test"
+        == "human-2-again"
     )
     second = (session / "summary_versions/human-2-again/summary.md").read_text()
     assert counts(second) == (1, 1) and "second" in second
@@ -200,3 +200,14 @@ def test_removing_every_task_drops_the_section_and_keeps_the_footer(tmp_path):
         ]
         == "human"
     )
+
+
+def test_stored_draft_that_no_longer_validates_can_still_be_cancelled(tmp_path):
+    from scarecrow.recording_human_drafts import _write, read_draft
+
+    store, session = seeded(tmp_path, VARIANTS["both"])
+    save(store, payload={"text": "Body"})
+    draft = read_draft(session)
+    draft["payload"] = {"text": f"{ACTIONS}{FOOTER}"}
+    _write(store, session, draft)
+    assert seal(store, cancel=True)["state"] == "cancelled"

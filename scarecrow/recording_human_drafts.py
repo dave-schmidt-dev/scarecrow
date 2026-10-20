@@ -348,7 +348,9 @@ def finish_draft(
             raise DocumentConflictError("draft was cancelled")
         _editable(doc)
         _require_binding(doc, draft, session)
-        _validate_payload(doc, draft["kind"], draft["payload"])
+        if not cancel:
+            # An older stored draft that no longer validates must stay cancellable.
+            _validate_payload(doc, draft["kind"], draft["payload"])
         if cancel:
             if draft["state"] == "sealing" and draft["kind"] != "transcript":
                 # A complete unselected child is safe to abandon; an unknown
