@@ -177,8 +177,10 @@ async def test_ignore_batch_results_set_before_wait() -> None:
             try:
                 assert batch.submit("mic", _speech(), 0)
                 assert entered.wait(1)
+                # The deadline also covers this test's own waits below; on a
+                # loaded host 2 s ran out before teardown finished.
                 handle = owner._runtime.dispatch_operation(
-                    RuntimeCommand(CommandName.STOP), deadline=2
+                    RuntimeCommand(CommandName.STOP), deadline=10
                 )
                 limit = time.monotonic() + 1
                 while (
@@ -193,7 +195,7 @@ async def test_ignore_batch_results_set_before_wait() -> None:
                 session.force_flush()
                 assert "late result" not in session.transcript_path.read_text()
                 release.set()
-                assert (await asyncio.to_thread(handle.wait, 2)).ok
+                assert (await asyncio.to_thread(handle.wait, 10)).ok
                 assert session._finalized and batch._impl._terminal_outcome.ok
             finally:
                 release.set()
