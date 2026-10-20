@@ -96,12 +96,44 @@ def _summary(text: str) -> str:
     return re.sub(r"(?ms)^## Action Items\n.*?(?=^## |\Z)", "", body).strip()
 
 
-def public_projection(snapshot: dict, options: ExportOptions) -> dict:
-    """Select public fields, never copy internal entries, drafts or old text."""
+def _with_gap_fills(entries: list[dict], gap_fills: list[dict]) -> list[dict]:
+    """Merge recovered windows into the transcript at their window start.
+
+    Each fill goes before the first entry that starts later; entries keep their
+    order. Fills carry no speaker and are marked ``gap_fill`` for the renderer.
+    """
+    merged, pending = [], list(gap_fills)  # already sorted by start_s
+    for entry in entries:
+        started = entry.get("elapsed", 0.0)
+        while (
+            pending
+            and type(started) in (int, float)
+            and started > pending[0]["start_s"]
+        ):
+            merged.append(_fill_entry(pending.pop(0)))
+        merged.append(entry)
+    return merged + [_fill_entry(fill) for fill in pending]
+
+
+def _fill_entry(fill: dict) -> dict:
+    return {"text": fill["text"], "elapsed": fill["start_s"], "gap_fill": True}
+
+
+def public_projection(
+    snapshot: dict, options: ExportOptions, gap_fills: list[dict] | None = None
+) -> dict:
+    """Select public fields, never copy internal entries, drafts or old text.
+
+    ``gap_fills`` are text recovered after Stop for windows live transcription
+    dropped (``gap_fills.read_gap_fills``); without them the output is unchanged.
+    """
     if snapshot.get("archive_export_unavailable"):
         raise DocumentValidationError("canonical export projection unavailable")
     transcript = []
-    for entry in snapshot["effective_transcript"]:
+    entries = snapshot["effective_transcript"]
+    if gap_fills:
+        entries = _with_gap_fills(entries, gap_fills)
+    for entry in entries:
         if (
             entry.get("is_deleted")
             or entry.get("is_hidden")
@@ -112,6 +144,8 @@ def public_projection(snapshot: dict, options: ExportOptions) -> dict:
         if not text.strip():
             continue
         row = {"text": text}
+        if entry.get("gap_fill"):
+            row["recovered"] = True
         if options.speakers and entry.get("speaker"):
             row["speaker"] = _text(entry["speaker"])
         if options.timestamps:
@@ -221,10 +255,17 @@ def _lines(public: dict, *, markdown: bool) -> str:
     transcript = []
     for row in public["transcript"]:
         prefix = f"[{_elapsed(row['elapsed'])}] " if "elapsed" in row else ""
+        prefix += "[recovered] " if row.get("recovered") else ""
         prefix += (escape(row["speaker"]) + ": ") if row.get("speaker") else ""
         transcript.append(prefix + escape(row["text"]))
     section("Transcript", transcript)
     return "\n".join(output).rstrip() + "\n"
+
+
+def _fills(session_dir) -> list[dict]:
+    from scarecrow.gap_fills import read_gap_fills
+
+    return read_gap_fills(session_dir) if session_dir is not None else []
 
 
 def render_export(
@@ -257,7 +298,7 @@ def render_export(
         )
         content = render_subtitles(public, options.format)
     else:
-        public = public_projection(value, options)
+        public = public_projection(value, options, _fills(session_dir))
         content = (
             (
                 json.dumps(public, ensure_ascii=False, sort_keys=True, indent=2) + "\n"

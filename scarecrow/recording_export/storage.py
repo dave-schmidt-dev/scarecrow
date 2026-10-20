@@ -240,11 +240,7 @@ def create_export(
             expected_source_sha256,
             expected_projection_digest,
         )
-    artifact = (
-        render_export(snapshot, options, session_dir=session)
-        if options.format in {"srt", "vtt"}
-        else render_export(snapshot, options)
-    )
+    artifact = render_export(snapshot, options, session_dir=session)
     value = snapshot.to_dict()
     receipt = {
         "schema_version": SCHEMA_VERSION,
@@ -274,12 +270,9 @@ def create_export(
                 raise DocumentConflictError(
                     "effective export snapshot changed during rendering"
                 )
-            if (
-                options.format in {"srt", "vtt"}
-                and render_export(current, options, session_dir=session) != artifact
-            ):
+            if render_export(current, options, session_dir=session) != artifact:
                 raise DocumentConflictError(
-                    "subtitle archive proof changed during rendering"
+                    "archive proof or recovered text changed during rendering"
                 )
             return _publish(store, session, artifact, receipt)
     except OSError as exc:

@@ -268,6 +268,13 @@ class PostprocessingMixin:
                     )
                     summary_skipped = bool(getattr(result, "skipped", False))
                     review_timed_out = bool(getattr(result, "review_timed_out", False))
+                    from scarecrow.gap_fill_job import run_after_stop_hook
+
+                    run_after_stop_hook(
+                        session.session_dir,
+                        progress=runtime.emit_status,
+                        cancelled=lambda: self.processing_control() is not None,
+                    )
                     steps.start(Step.PUBLISH)
                     self.complete_postprocessing()
                     steps.done(Step.PUBLISH)

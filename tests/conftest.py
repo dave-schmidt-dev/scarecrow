@@ -52,6 +52,23 @@ def _no_summarizer():
 
 
 @pytest.fixture(autouse=True)
+def _no_real_gap_fill_daemon():
+    """After-Stop gap fill must never reach the host's speech daemon.
+
+    Post-processing runs ``gap_fill_job.run_after_stop_hook``; its production
+    transcriber is replaced by one that reports the daemon unavailable. Gap-fill
+    tests inject their own transcriber into ``run_gap_fill``.
+    """
+    from scarecrow.gap_fill_job import GapSttError
+
+    def unavailable(audio, source, elapsed):
+        raise GapSttError("unavailable_drops")
+
+    with patch("scarecrow.gap_fill_job._default_transcriber", return_value=unavailable):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _redirect_recordings_dir(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
