@@ -70,7 +70,11 @@ def _is_finished(path: Path) -> bool:
 
 
 def is_available(store, path: Path) -> bool:
-    """Whether *path* may be read as an earlier recording right now."""
+    """Whether *path* may be read as an earlier recording right now.
+
+    With ``store=None`` (live readers without a document store) the trash
+    fence is not consulted; a trashed recording has left the library anyway.
+    """
     if path.is_symlink() or not path.is_dir() or path.name.startswith("."):
         return False
     if (path / ".active").exists() or (path / ".discarded").exists():
@@ -78,10 +82,11 @@ def is_available(store, path: Path) -> bool:
     root = path.parent
     if (root / ".handoff" / f"{path.name}.json").exists():
         return False
-    try:
-        store.validate_address(path.name)
-    except Exception:  # trashed, quarantined or invalid
-        return False
+    if store is not None:
+        try:
+            store.validate_address(path.name)
+        except Exception:  # trashed, quarantined or invalid
+            return False
     return _is_finished(path)
 
 
@@ -123,9 +128,10 @@ def resolve(
 
     The hint (the directory name when the link was decided) is tried first
     and accepted only when its key matches; a rename falls back to a scan of
-    the library, stopped at *deadline*.
+    the library, stopped at *deadline*. *store* may be the document store or
+    the recordings root path.
     """
-    root = Path(store.recordings_root)
+    root = Path(getattr(store, "recordings_root", store))
     if hint_address and "/" not in hint_address and not hint_address.startswith("."):
         candidate = root / hint_address
         if candidate.is_dir() and recording_key(candidate) == key:
