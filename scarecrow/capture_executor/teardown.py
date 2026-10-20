@@ -216,6 +216,7 @@ class TeardownMixin:
     def _retire_terminal_sources(self) -> None:
         """Clear proven sources only after the whole terminal effect commits."""
         self._check_terminal_commit()
+        self._tap_routing.clear_qualification()
         if self._far_sink_holder is not None:
             self._far_sink_holder.target = None
         self._aec_capture = None
@@ -239,6 +240,7 @@ class TeardownMixin:
             self._paused = False
             self._elapsed = elapsed
             self._stop_event.set()
+            self._tap_routing.clear_qualification()
         deadline = self._terminal_deadline()
         self._join_terminal_workers(deadline)
         return self._stop_locked(session, batch, mic, system, elapsed, deadline)

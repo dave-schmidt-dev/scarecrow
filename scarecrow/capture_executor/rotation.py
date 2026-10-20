@@ -306,6 +306,7 @@ class RotationMixin:
             batch = self._batch
             far_sink_holder = self._far_sink_holder
 
+        self._tap_routing.clear_qualification()
         try:
             log.info(
                 "Rotating segment %d → %d at elapsed=%ds",
@@ -593,6 +594,7 @@ class RotationMixin:
             finally:
                 if not committed:
                     rotation.rollback()
+            self._tap_routing.requalify_in_place()
 
         except Exception:
             # The old recorders stay installed (the shared worker may already

@@ -120,6 +120,7 @@ class AecRecoveryMixin:
     ) -> bool:
         """Reopen the existing capture's stream; fall through to tier 2."""
         self._assert_hardware_open_admitted(token)
+        self._tap_routing.clear_qualification()
         log.debug("watchdog tag=aec event=restart_call t=%.3f", obs.now)
         try:
             aec.restart_stream()
@@ -140,6 +141,7 @@ class AecRecoveryMixin:
         # second reference after Stop has already proved and retired the source.
         self._assert_hardware_open_admitted(token)
         self._aec_policy.note_tier1_restarted()
+        self._tap_routing.requalify_in_place()
         with self._lock:
             # The reopened stream is entitled to its own cold-start allowance;
             # without this re-stamp the next tick judges it against the dead
@@ -162,6 +164,7 @@ class AecRecoveryMixin:
                 return bool(outcome.ok and outcome.result)
             return False
         self._assert_hardware_open_admitted(token)
+        self._tap_routing.clear_qualification()
         deadline = token.deadline
         with self._lock:
             old_aec = self._aec_capture
@@ -345,6 +348,7 @@ class AecRecoveryMixin:
                 self._finish_aec_gap(gap_capture, gap_outcome)
                 return False
         if fresh is None:
+            self._tap_routing.clear_qualification()
             if not retryable:
                 # The aggregate is gone; no later attempt can rebuild on it.
                 self._runtime_status(
@@ -393,6 +397,7 @@ class AecRecoveryMixin:
         fresh: object | None = None,
         restore_old: bool = True,
     ) -> None:
+        self._tap_routing.clear_qualification()
         if restore_old:
             with self._lock:
                 self._aec_capture = old_aec

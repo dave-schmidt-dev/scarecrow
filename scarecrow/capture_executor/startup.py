@@ -38,6 +38,7 @@ class StartupMixin:
             self._divider_pending = False
             self._last_divider_elapsed = -self._default_cfg().DIVIDER_INTERVAL
             self._stop_event.clear()
+            self._tap_routing.clear_qualification()
             handle = None
             transferred = False
             try:
@@ -198,6 +199,7 @@ class StartupMixin:
     def _cleanup_failed_start(self, error, handle, transferred) -> None:
         """Close independently safe resources once, preserving primary evidence."""
         retained = bool(self._resource_graph.quarantined())
+        self._tap_routing.clear_qualification()
         try:
             self._teardown_sources()
         except Exception as cleanup_error:

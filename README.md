@@ -761,6 +761,16 @@ current owner/readback, matching preference/inventory/capture revisions, an
 admitted writer epoch and its actual archive-write acknowledgement. Synthetic
 fixtures and decoded values cannot activate production routing.
 
+The owner's same-tap qualification comes only from
+`scarecrow/tap_route_qualification.py` (REAL-ROUTE M2). With the host gate open it
+makes read-only HAL queries to confirm the tap is this process's own mic+tap
+aggregate, holding exactly the mic sub-device and that tap, still carrying the
+global empty-exclude description; with the gate closed it makes no HAL read at
+all. The route and its candidate id are cleared on every tap or aggregate
+teardown, rebuild, segment rotation, AEC recovery tier, stop and close, before any
+new handle is bound. After a device-switch rebuild nothing qualifies the new tap
+until the routing binding is re-bound to it.
+
 `ROUTING_HOST_GATE_OPEN` remains false. Fresh **All** capture retains the existing
 unfiltered/AEC path without requiring app inventory or filter qualification. A
 failed include/exclude operation fences system delivery instead of silently

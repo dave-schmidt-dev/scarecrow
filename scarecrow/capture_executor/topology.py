@@ -209,6 +209,7 @@ class TopologyMixin:
 
         def cleanup(error):
             nonlocal handle_transferred
+            self._tap_routing.clear_qualification()
             if not any(value is not None for value in fresh.values()):
                 return
             # A failed source close keeps its tee and writer; no dependent retry.
@@ -252,6 +253,7 @@ class TopologyMixin:
 
         def prepare():
             nonlocal handle_transferred, inputs_closed
+            self._tap_routing.clear_qualification()
             # Keep the stable far tee pointing at its old writer until the
             # producing AEC proves termination. A failed close blocks all opens.
             try:

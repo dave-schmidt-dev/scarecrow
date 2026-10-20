@@ -531,10 +531,12 @@ class MonitoringMixin:
         return capture
 
     def _make_aec(self, handle, mic_uid: str | None = None):
+        self._tap_routing.clear_qualification()  # never carry a candidate to a new bind
         if handle is not None:
             self._tap_routing.bind_existing(
                 handle, lambda: getattr(self._aec_capture, "_handle", None) is handle
             )
+            self._tap_routing.qualify(handle)
         uid = mic_uid or getattr(handle, "mic_uid", None)
         kwargs = {
             "cfg": self._default_cfg(),

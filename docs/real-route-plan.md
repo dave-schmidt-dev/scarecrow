@@ -103,8 +103,12 @@ capture.
 
 ### M1: Host routing spike (answers "does it work at all?")
 
-**Status (2026-10-19): the probe is built and its headless tests pass; the attended
-hardware run has not happened.** Run it once, with the owner present:
+**Status (2026-10-20): PASSED on the owner's Mac.** macOS 27.0.1, SDK 27.0: include,
+exclude and restore of bundle IDs on the live tap read back as written and audibly
+changed routing; settle at most 0.1 s; no mic dropout; `processRestoreEnabled` true,
+mute 0. Receipt: `.logs/real-route/app-routing-probe-20261020T120157Z-44642.json`
+(main checkout). M2 to M5 are a go. The probe was built 2026-10-19 and is run once,
+with the owner present:
 
 ```
 uv run python scripts/hw_app_routing_probe.py --i-understand
@@ -197,6 +201,28 @@ Original spec:
   error. The runner discovers it as `tests/test_*.py`.
 
 ### M2: Same-tap qualification producer (core milestone)
+
+**Status (2026-10-20): implemented; the gate stays closed.**
+
+- `scarecrow/tap_route_qualification.py` holds `qualify_same_tap` (plus an optional
+  `cfg=` keyword so the owner's config supplies the gate) and `candidate_id`
+  (SHA-256 over length-prefixed tap UUID, aggregate UID, generation and build id,
+  cut to 40 hex characters; the build id is `scarecrow-<__version__>`).
+- `OwnerTapRouting` gained `clear_qualification`, `qualify` and `requalify_in_place`.
+  `CaptureExecutor._make_aec` clears first, then binds and qualifies the new handle.
+- Clearing sites: `_make_aec`, start (and failed-start cleanup), `_stop_impl` and
+  terminal retirement, topology refresh (start and rollback), input-switch rebuild
+  (start and discard), AEC tier 1 (clear, then re-qualify the same handle), tier 2
+  (clear, re-qualify through `_make_aec`, clear again on failure), segment rotation
+  (clear, then re-qualify the same handle) and `close_capture_controls`.
+- Known limits, both fail closed. Rotation and tier 1 keep the tap, so they
+  re-qualify it, but a tap whose `tdsc` is already filtered no longer reads as the
+  global baseline and stays unqualified for the rest of that recording. An
+  input-switch rebuild lets the new AEC allocate its own aggregate, so no handle
+  exists at `_make_aec` time; the routing binding is not re-bound there today (M4
+  decides).
+- Tests: `tests/test_tap_route_qualification.py` (producer, strict fakes) and
+  `tests/test_tap_route_clearing.py` (executor rigs).
 
 - **New module:** `scarecrow/tap_route_qualification.py`, so that
   `tap_routing_binding.py` (639 lines) and `capture_executor/monitoring.py` (630 lines)

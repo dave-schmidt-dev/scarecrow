@@ -289,8 +289,8 @@ class DeviceControlMixin:
             warning=True,
         )
 
-    @staticmethod
-    def _discard_prepared_switch(result: object) -> None:
+    def _discard_prepared_switch(self, result: object) -> None:
+        self._tap_routing.clear_qualification()
         if not isinstance(result, _PreparedInputSwitch):
             return
         for resource in (result.aec_capture, result.mic_recorder):
@@ -339,6 +339,7 @@ class DeviceControlMixin:
                 pre_futures = list(pending())
         # Stop the old AEC before the replacement aggregate exists; a failed
         # or stale switch restarts it (``_restore_retired_aec``).
+        self._tap_routing.clear_qualification()
         if old_aec is not None:
             old_aec.stop()
 

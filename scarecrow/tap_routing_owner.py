@@ -56,6 +56,55 @@ class OwnerTapRouting:
             self._resource_current = resource_current
             self._diagnostic = {"state": "unavailable"}
 
+    def clear_qualification(self) -> None:
+        """Revoke same-tap qualification and its candidate id on the owner.
+
+        Called on every tap or aggregate teardown, rebuild, rotation, recovery
+        tier and close, before any new handle is bound, so a stale candidate
+        can never qualify a different tap. Receipts and restore bookkeeping are
+        left alone: they are bound to the old candidate id and stop matching.
+        """
+        self.owner._qualified_app_audio_route = None
+        self.owner._routing_candidate_id = ""
+
+    def qualify(self, handle) -> None:
+        """Re-derive qualification for ``handle`` (a no-op while the gate is closed).
+
+        Never raises: any failure leaves the owner unqualified.
+        """
+        from scarecrow import __version__
+        from scarecrow.tap_route_qualification import qualify_same_tap
+
+        owner = self.owner
+        try:
+            # Startup binds the aggregate before the generation counter advances.
+            generation = int(owner._capture_generation) + (
+                0 if getattr(owner, "_recording", False) else 1
+            )
+            result = qualify_same_tap(
+                handle,
+                self.adapter.api,
+                capture_generation=generation,
+                build_id=f"scarecrow-{__version__}",
+                cfg=owner._default_cfg(),
+            )
+        except Exception:
+            result = None
+        if result is not None:
+            owner._qualified_app_audio_route, owner._routing_candidate_id = result
+
+    def requalify_in_place(self) -> None:
+        """Clear, then re-qualify the unchanged live handle after rotation or tier 1.
+
+        Those events keep the tap and aggregate, so the owner's AEC handle is
+        re-checked from scratch; a tap whose description is no longer the
+        untouched global baseline stays unqualified (fail closed).
+        """
+        self.clear_qualification()
+        handle = getattr(getattr(self.owner, "_aec_capture", None), "_handle", None)
+        if handle is not None:
+            self.qualify(handle)
+
     def preferences_changed(self, token, preferences) -> None:
         """Use current COMMAND admission or queue intent for the owner worker.
 
@@ -435,6 +484,7 @@ class OwnerTapRouting:
         boundary = getattr(self.owner, "_system_boundary", None)
         if boundary is not None:
             boundary.revoke_intake()
+        self.clear_qualification()
         with self._lock:
             self._closed = True
             self._diagnostic = {"state": "unavailable"}
