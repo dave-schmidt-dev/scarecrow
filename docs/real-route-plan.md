@@ -355,9 +355,9 @@ Original spec:
   `OwnerTapRouting.reconcile` now name the M2 producer. The chain test
   `test_filter_failure_fences_system_audio_and_never_applies_all` is in the INV-6
   `gate_test` list.
-- **Merge note:** re-run this test after M3 lands. It installs a provider only when
-  the executor has none, and it patches the process and workspace observers, so it
-  should work with the bind-time inventory.
+- **Merge note:** the chain test runs on top of M3. With the gate open it uses the
+  production inventory installed at bind (observers and the process listing are
+  injected); it adds a stand-in provider only where the gate is closed.
 
 - **Executor test:** one test drives a fake-HAL `CaptureExecutor` with an injected
   `Config(ROUTING_HOST_GATE_OPEN=True)` instance (never the module default) through:

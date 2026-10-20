@@ -147,7 +147,7 @@ def env(monkeypatch):
 
 
 def _prepare(owner):
-    """Give the owner an inventory provider so Only/Except is offered."""
+    """Refresh the inventory; a gate-closed owner gets a stand-in provider."""
     if not owner._app_inventory.has_provider:
         owner._app_inventory = AudioAppInventory(lambda: [AppObservation(APP, 111)])
     owner._app_inventory.refresh()
