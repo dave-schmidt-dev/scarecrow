@@ -74,7 +74,8 @@ def interval_id(gap: dict) -> str:
     return "gap-" + hashlib.sha256(body.encode()).hexdigest()[:16]
 
 
-def _number(value: object) -> bool:
+def valid_seconds(value: object) -> bool:
+    """Whether ``value`` is a finite, non-negative int or float (not a bool)."""
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
@@ -86,8 +87,8 @@ def _valid_row(row: object) -> bool:
         isinstance(row.get("interval_id"), str)
         and isinstance(row.get("gaps_sha256"), str)
         and row.get("source") in ("mic", "sys")
-        and _number(row.get("start_s"))
-        and _number(row.get("duration_s"))
+        and valid_seconds(row.get("start_s"))
+        and valid_seconds(row.get("duration_s"))
         and row.get("status") in STATUSES
         and isinstance(text, str)
         and len(text) <= MAX_TEXT_CHARS

@@ -275,6 +275,10 @@ class PostprocessingMixin:
                         progress=runtime.emit_status,
                         cancelled=lambda: self.processing_control() is not None,
                     )
+                    # A skip or discard that ended the gap fill is applied by
+                    # the control branch below, never published past.
+                    if (late_control := self.processing_control()) is not None:
+                        raise NativePipelineControlRequestedError(late_control)
                     steps.start(Step.PUBLISH)
                     self.complete_postprocessing()
                     steps.done(Step.PUBLISH)

@@ -147,7 +147,7 @@ def _rows(session):
 
 
 async def test_window_across_a_segment_rotation_is_one_exact_stream(recording):
-    audio_map, (first, second, tail, head) = _add_cross_boundary_interval(recording)
+    _, (first, second, _, _) = _add_cross_boundary_interval(recording)
     fake = _Fake()
     outcome = run_gap_fill(recording, fake)
     assert outcome.counts == {"filled": 2}
@@ -227,9 +227,7 @@ async def test_deadline_cap_and_unavailable_daemon_bound_the_job(recording):
     rows = store.load_rows(recording)
     assert len(fake.calls) == 1
     assert sorted(r["status"] for r in rows) == ["filled", "not_attempted"]
-    assert {r["reason"] for r in rows if r["status"] == "not_attempted"} == {
-        "deadline"
-    }
+    assert {r["reason"] for r in rows if r["status"] == "not_attempted"} == {"deadline"}
     resumed = _Fake()  # the next run picks up only what the deadline deferred
     assert run_gap_fill(recording, resumed).counts == {"filled": 2}
     assert len(resumed.calls) == 1
@@ -317,3 +315,73 @@ async def test_unavailable_audio_map_writes_nothing(recording):
     (recording / "archive_spans.json").unlink()
     outcome = run_gap_fill(recording, _Fake())
     assert not outcome.available and not (recording / store.SIDECAR_NAME).exists()
+
+
+async def test_digest_bound_consumers_see_the_same_recording(recording):
+    from scarecrow.recording_document_store import RecordingDocumentStore
+    from scarecrow.session.archive_turn_spans import iter_archive_turn_spans
+
+    _add_cross_boundary_interval(recording)
+    documents = RecordingDocumentStore(recording.parent)
+    doc = documents.load_document(recording.name)
+    snapshot = documents.snapshot_for_job(recording.name, doc.revision)
+    audio_map = build_turn_audio_map(recording)
+    spans = list(
+        iter_archive_turn_spans(
+            recording, audio_map.recording_id, allow_incomplete=True
+        )
+    )
+    assert spans and audio_map.turns
+    assert run_gap_fill(recording, _Fake()).counts == {"filled": 2}
+    after = documents.load_document(recording.name)
+    assert (after.revision, after.source_sha256) == (doc.revision, doc.source_sha256)
+    again = documents.snapshot_for_job(recording.name, doc.revision)
+    assert (again.input_digest, again.projection_digest) == (
+        snapshot.input_digest,
+        snapshot.projection_digest,
+    )
+    assert again.canonical_json == snapshot.canonical_json
+    # Every journal row still anchors to its transcript line's bytes.
+    assert (
+        list(
+            iter_archive_turn_spans(
+                recording, audio_map.recording_id, allow_incomplete=True
+            )
+        )
+        == spans
+    )
+    assert {t["status"] for t in build_turn_audio_map(recording).turns} == {
+        t["status"] for t in audio_map.turns
+    }
+    assert all(t["reason"] != "journal_source_anchor_mismatch" for t in audio_map.turns)
+
+
+async def test_malformed_or_repeated_windows_never_spoil_the_sidecar(recording):
+    gaps = json.loads((recording / SIDECAR_NAME).read_text())
+    good = gaps["intervals"][0]
+    gaps["intervals"] = [
+        {**good, "start_s": None},  # no identity: no row
+        {**good, "source": "aec"},  # no identity: no row
+        good,
+        dict(good),  # an identical repeat is the same window
+        {**good, "start_s": 70.0, "unlocated": [{"frames": "x"}, 5]},
+    ]
+    (recording / SIDECAR_NAME).write_text(json.dumps(gaps))
+    fake = _Fake()
+    outcome = run_gap_fill(recording, fake)
+    rows = store.load_rows(recording)
+    assert rows is not None and len(rows) == 2
+    assert {r["start_s"] for r in rows} == {good["start_s"], 70.0}
+    assert outcome.counts == {"filled": 2}
+    assert len(fake.calls) == 2
+
+
+async def test_unreadable_control_stops_the_job(recording):
+    def broken():
+        raise RuntimeError("processing control is malformed")
+
+    fake = _Fake()
+    run_gap_fill(recording, fake, cancelled=broken)
+    assert fake.calls == []
+    (row,) = store.load_rows(recording)
+    assert (row["status"], row["reason"]) == ("not_attempted", "cancelled")

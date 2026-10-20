@@ -588,6 +588,30 @@ def test_owner_skip_request_ends_steps_skipped_before_completion(
     assert not heartbeat_threads()
 
 
+def test_discard_during_gap_fill_is_applied_never_published(
+    native_owner, monkeypatch
+) -> None:
+    """A control that ends the after-Stop gap fill still reaches its branch."""
+    seen: list[bool] = []
+
+    def gap_fill(_session_dir, *, progress, cancelled):
+        native_owner.owner.control = "discard"
+        seen.append(cancelled())
+
+    applied: list[str] = []
+    monkeypatch.setattr("scarecrow.gap_fill_job.run_after_stop_hook", gap_fill)
+    monkeypatch.setattr(
+        type(native_owner.owner),
+        "finish_processing_control",
+        lambda self, action: applied.append(action),
+    )
+    (success, error), flags = native_owner.start()
+    assert (success, error) == (True, None) and flags["discarded"]
+    assert seen == [True] and applied == ["discard"]
+    assert native_owner.session.released == 0
+    assert ("publish", "running") not in native_owner.sink.transitions()
+
+
 @pytest.mark.parametrize(
     ("code", "phrase"),
     [

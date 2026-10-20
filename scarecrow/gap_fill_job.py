@@ -23,6 +23,7 @@ from pathlib import Path
 import numpy as np
 
 from scarecrow import gap_fills as store
+from scarecrow.roster_replay import STT_RATE
 from scarecrow.turn_audio_map import build_turn_audio_map
 
 log = logging.getLogger(__name__)
@@ -31,7 +32,6 @@ MAX_INTERVALS = 32
 MAX_INTERVAL_SECONDS = 120.0
 CHUNK_SECONDS = 30.0  # one daemon call; the daemon's steady-state deadline
 DEADLINE_SECONDS = 240.0
-STT_RATE = 16000
 # A whole-job loss records the job's samples, and the span map covers the same
 # audio, so the two agree to within resampling rounding.
 _JOB_TOLERANCE_SECONDS = 0.25
@@ -63,9 +63,11 @@ class GapFillOutcome:
 def daemon_transcriber(model: str | None = None) -> Transcribe:
     """The production transcriber: ``Transcriber`` over the resident daemon.
 
-    It keeps the batch path's per-call deadline, retry policy and hallucination
-    filter. Any loss it reports raises ``GapSttError`` with the loss bucket, so
-    a busy or failed call is never mistaken for silence.
+    It keeps the batch path's per-call deadline and hallucination filter but
+    makes no retry, so one call costs at most one daemon deadline (a failed
+    window is retried by the next run). Any loss it reports raises
+    ``GapSttError`` with the loss bucket, so a busy or failed call is never
+    mistaken for silence.
     """
     from scarecrow.transcriber import Transcriber, TranscriberBindings
 
@@ -77,7 +79,7 @@ def daemon_transcriber(model: str | None = None) -> Transcribe:
     def transcribe(audio: np.ndarray, source: str, elapsed: int) -> str:
         losses.clear()
         text = engine.transcribe_batch(
-            audio, elapsed, source=source, emit_callback=False, max_retries=1
+            audio, elapsed, source=source, emit_callback=False, max_retries=0
         )
         if losses or text is None:
             raise GapSttError(losses[-1] if losses else "failed_drops")
@@ -90,6 +92,15 @@ def _model_name() -> str:
     from scarecrow.config import config
 
     return str(config.PARAKEET_MODEL)
+
+
+def _identity_valid(gap: dict) -> bool:
+    """Whether a window has the fields every sidecar row must carry."""
+    return (
+        gap.get("source") in ("mic", "sys")
+        and store.valid_seconds(gap.get("start_s"))
+        and store.valid_seconds(gap.get("duration_s"))
+    )
 
 
 def _range_seconds(ranges: list[dict]) -> float:
@@ -114,12 +125,15 @@ def _skip_reason(gap: dict) -> str | None:
 
 
 def _unlocated_seconds(gap: dict) -> float:
-    return round(
-        sum(
-            u["frames"] / u["sample_rate"] for u in gap["unlocated"] if u["sample_rate"]
-        ),
-        3,
-    )
+    """Seconds the archive never received; malformed extents count as none."""
+    total = 0.0
+    for item in gap.get("unlocated") or []:
+        if not isinstance(item, dict):
+            continue
+        frames, rate = item.get("frames"), item.get("sample_rate")
+        if store.valid_seconds(frames) and store.valid_seconds(rate) and rate:
+            total += frames / rate
+    return round(total, 3)
 
 
 def _pcm_pieces(audio_map, gap: dict) -> list[np.ndarray]:
@@ -153,7 +167,7 @@ def _row(gap: dict, gaps_sha: str, status: str, **extra) -> dict:
         "ranges": [
             {
                 "audio_asset_id": r["audio_asset_id"],
-                "segment_id": r["segment_id"],
+                "segment_id": r.get("segment_id"),
                 "start_frame": r["start_frame"],
                 "end_frame": r["end_frame"],
                 "sample_rate": r["sample_rate"],
@@ -202,11 +216,21 @@ class _Run:
 
     def _halted(self) -> str | None:
         if self.stop_reason is None:
-            if self.cancelled is not None and self.cancelled():
+            if self._cancel_requested():
                 self.stop_reason = "cancelled"
             elif self.clock() >= self.cutoff:
                 self.stop_reason = "deadline"
         return self.stop_reason
+
+    def _cancel_requested(self) -> bool:
+        """Poll the owner's control; one that cannot be read means stop."""
+        if self.cancelled is None:
+            return False
+        try:
+            return bool(self.cancelled())
+        except Exception:
+            log.warning("Gap fill control unreadable; stopping", exc_info=True)
+            return True
 
     def _transcribe_gap(self, audio_map, gap: dict, gaps_sha: str) -> dict:
         """Transcribe one eligible window into a row; failures stay in the row."""
@@ -258,7 +282,13 @@ class _Run:
         if not audio_map.available or gaps_sha is None or not audio_map.gaps:
             self.outcome.available = False
             return self.outcome
-        gaps = [(store.interval_id(g), g) for g in audio_map.gaps]
+        # A window without a valid identity cannot be a row; an identical
+        # repeat is one window. Neither may make the sidecar unreadable.
+        gaps = list(
+            {
+                store.interval_id(g): g for g in audio_map.gaps if _identity_valid(g)
+            }.items()
+        )
         # Rows answering this exact stt_gaps.json stay in place until replaced,
         # so readers never lose a recovered window while a later one is redone.
         rows = {
@@ -273,21 +303,35 @@ class _Run:
         ]
         attempts = 0
         for key, gap in todo:
-            reason = _skip_reason(gap)
-            if reason is not None:
-                row = _row(gap, gaps_sha, store.SKIPPED, reason=reason)
-            elif self._halted():
-                row = _row(gap, gaps_sha, store.NOT_ATTEMPTED, reason=self.stop_reason)
-            elif attempts >= self.max_intervals:
-                row = _row(gap, gaps_sha, store.NOT_ATTEMPTED, reason="interval_cap")
-            else:
-                attempts += 1
-                if self.progress is not None:
-                    self.progress(
-                        "Re-transcribing skipped audio "
-                        f"({attempts} of {min(len(todo), self.max_intervals)})"
+            try:
+                reason = _skip_reason(gap)
+                if reason is not None:
+                    row = _row(gap, gaps_sha, store.SKIPPED, reason=reason)
+                elif self._halted():
+                    row = _row(
+                        gap, gaps_sha, store.NOT_ATTEMPTED, reason=self.stop_reason
                     )
-                row = self._transcribe_gap(audio_map, gap, gaps_sha)
+                elif attempts >= self.max_intervals:
+                    row = _row(
+                        gap, gaps_sha, store.NOT_ATTEMPTED, reason="interval_cap"
+                    )
+                else:
+                    attempts += 1
+                    if self.progress is not None:
+                        self.progress(
+                            "Re-transcribing skipped audio "
+                            f"({attempts} of {min(len(todo), self.max_intervals)})"
+                        )
+                    row = self._transcribe_gap(audio_map, gap, gaps_sha)
+            except (KeyError, TypeError, ValueError):
+                log.warning("Gap fill skipped a malformed window", exc_info=True)
+                row = _row(
+                    {**gap, "ranges": [], "unlocated": []},
+                    gaps_sha,
+                    store.FAILED,
+                    reason="malformed",
+                    interval_id=key,
+                )
             rows[key] = row
             self._persist([rows[k] for k, _ in gaps if k in rows])
         for key, _ in gaps:

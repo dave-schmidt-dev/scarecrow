@@ -24,7 +24,7 @@ native post-session worker (`capture_executor/postprocessing.py`), after the
 pipeline succeeds and before the publish step. By then the archive journal is
 drained and the recording folder has its final name. It never raises: any error
 is logged and the pipeline continues. Skip or discard requests stop it between
-daemon calls.
+daemon calls; the worker then applies that request instead of publishing.
 
 ## What is transcribed
 
@@ -52,12 +52,18 @@ any, each located range is transcribed separately and the row records
 | --- | --- |
 | Intervals per run | 32 (the rest are `not_attempted: interval_cap`) |
 | Audio per interval | 120 s (extra is counted in `truncated_seconds`) |
-| One daemon call | at most 30 s of audio, the daemon's own 30 s deadline |
+| One daemon call | at most 30 s of audio, the daemon's own 30 s deadline (60 s for the first, warm-up call), no retry |
 | Whole job | 240 s wall clock, checked before every call |
+
+The deadline is checked before each call, and a call cannot be cancelled once
+sent, so the worst case is the job deadline plus one call deadline (about
+300 s).
 
 A daemon that is unavailable ends the run at once; the remaining intervals are
 `not_attempted`. A failed interval keeps its error bucket (for example
-`timeout_drops`), never its message.
+`timeout_drops`), never its message. An interval without a valid source, start
+or duration gets no row; one whose fields fail later is `failed: malformed`.
+Neither stops the other intervals or makes the sidecar unreadable.
 
 ## Sidecar `stt_gap_fills.jsonl`
 
