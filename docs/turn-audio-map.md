@@ -13,8 +13,9 @@ if audio_map.available:
 ```
 
 Consumers: the roster replay gate (`scarecrow/roster_replay.py`,
-`scripts/roster_replay_gate.py`), re-transcription of dropped intervals,
-mixed playback of the library, and the rich transcript.
+`scripts/roster_replay_gate.py`) and re-transcription of dropped intervals.
+Rich transcript attribution is a planned consumer. Library Mixed playback reads
+`mixed_alignment.json` directly rather than this turn map.
 
 ## Where the data comes from
 
