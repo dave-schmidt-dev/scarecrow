@@ -431,6 +431,24 @@ class ArchiveRegistry:
                 raise
             if complete and alignment is not None:
                 self._publish_alignment(asset, alignment)
+            self._publish_mixed()
+
+    def _publish_mixed(self):
+        """Best effort: rederive the Mixed playback verdict from every asset
+        finished so far; a failed write removes any earlier verdict."""
+        from .mixed_alignment import publish_mixed_alignment
+
+        try:
+            publish_mixed_alignment(
+                self.session.session_dir,
+                self.recording_id,
+                list(self.assets.values()),
+                self._alignment,
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Mixed alignment verdict not written", exc_info=True
+            )
 
     def _publish_alignment(self, asset, alignment):
         """Best effort: a failed sidecar leaves this asset unaligned, never
