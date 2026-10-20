@@ -14,6 +14,7 @@ process-wide active-handle registry the real allocator would set.
 
 from __future__ import annotations
 
+import contextlib
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -258,6 +259,70 @@ async def test_input_switch_requalifies_the_new_tap_and_reapplies_the_filter(env
         assert env.hal.descriptions[new_tap.tap_id].fields["bundles"] == (APP,)
 
 
+def _refresh_topology(owner):
+    """Drive one admitted native topology refresh through the executor."""
+    from scarecrow import devices
+    from tests.native_pipeline_harness import _bounded_wait
+
+    owner._ca_baseline_session = owner.session
+    owner._ca_device_count = 4
+    owner._ca_device_uids = None
+    topology = devices.DeviceTopology(
+        count=3, uids=frozenset({"external-1", "external-2", "external-3"})
+    )
+    boundary = owner._system_boundary
+    patches = [
+        patch("scarecrow.devices.snapshot_device_topology", return_value=topology)
+    ]
+    if boundary is not None:
+        # Test-only seam: the production boundary has no injected provenance,
+        # so ``fresh_proof`` is None and a strict topology refresh would abort
+        # before this fix is reachable. Supply the proof it would need.
+        from scarecrow.system_routing_boundary import SourceSpan
+
+        def fresh_proof():
+            return SourceSpan(
+                "fresh-sys:1",
+                boundary.segment,
+                0,
+                0,
+                boundary.rate,
+                boundary.generation,
+                boundary.revision,
+                boundary.epoch,
+            )
+
+        patches.append(patch.object(boundary, "fresh_proof", fresh_proof))
+    with contextlib.ExitStack() as stack:
+        for entered in patches:
+            stack.enter_context(entered)
+        assert owner.sync_audio_devices_if_stale()
+        _bounded_wait(
+            lambda: owner._runtime.lifecycle.active is None, "topology refresh"
+        )
+
+
+async def test_topology_refresh_requalifies_the_new_tap_and_reapplies_the_filter(env):
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        _prepare(owner)
+        assert _update(owner, "include", 0).ok
+        _assert_applied(owner, "include", [APP])
+        old_tap = owner._aec_capture._handle
+        old_candidate = owner._routing_candidate_id
+        _refresh_topology(owner)
+        new_tap = owner._aec_capture._handle
+        assert new_tap is not old_tap
+        assert owner._qualified_app_audio_route == "same-tap"
+        assert owner._routing_candidate_id not in ("", old_candidate)
+        assert env.hal.descriptions[new_tap.tap_id].fields["bundles"] == ()
+        _assert_fenced(owner)  # fresh global tap: nothing applied until reconcile
+        routing = owner._tap_routing
+        routing.flush_requested()
+        assert routing._pending.wait(5).ok
+        _assert_applied(owner, "include", [APP])
+        assert env.hal.descriptions[new_tap.tap_id].fields["bundles"] == (APP,)
+
+
 async def test_failed_input_switch_requalifies_the_restored_old_aec(env):
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
         _prepare(owner)
@@ -411,6 +476,27 @@ async def test_gate_closed_input_switch_adds_no_routing_work(env, tmp_path):
         routing = owner._tap_routing
         requested = routing._requested
         owner.switch_input(0)
+        assert routing._requested == requested  # no refresh queued
+        assert owner._qualified_app_audio_route is None
+        assert env.hal.calls == []
+        _assert_fenced(owner)
+
+
+async def test_gate_closed_topology_refresh_adds_no_routing_work(env, tmp_path):
+    """A saved Only with the shipped closed gate: a refresh stays inert and fenced."""
+    from scarecrow.capture_preferences import CapturePreferencesStore
+
+    env.monkeypatch.setattr(harness, "Config", Config)  # closed gate
+    store = CapturePreferencesStore(tmp_path / "prefs.json")
+    store.update({"routing_mode": "include", "include_bundle_ids": [APP]}, 0)
+    async with native_pipeline(
+        sys_audio=True, with_runtime=True, preferences_store=store
+    ) as owner:
+        routing = owner._tap_routing
+        requested = routing._requested
+        old_tap = owner._aec_capture._handle
+        _refresh_topology(owner)
+        assert owner._aec_capture._handle is not old_tap  # the rebuild did happen
         assert routing._requested == requested  # no refresh queued
         assert owner._qualified_app_audio_route is None
         assert env.hal.calls == []

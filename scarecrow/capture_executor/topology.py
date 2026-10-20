@@ -399,6 +399,10 @@ class TopologyMixin:
                         "elapsed": self.elapsed,
                     }
                 )
+            if result.aec_capture is not None:
+                # The fresh AEC's aggregate was qualified in ``_make_aec``; a
+                # saved Only/Except filter must now be re-applied to it.
+                self._request_routing_refresh_if_qualified()
             if pinned_mic_name is not None and result.device_id is None:
                 # Only after commit: a rolled-back refresh never fell back.
                 # _mic_device_id is now None, so capture stays on the default

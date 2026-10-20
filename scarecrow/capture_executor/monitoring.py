@@ -557,8 +557,17 @@ class MonitoringMixin:
         """
         handle = getattr(aec, "_handle", None)
         self._bind_and_qualify_tap(handle)
-        # Only a qualified tap (never true while the host gate is closed) has
-        # anything to re-apply, so a closed gate does no extra work here.
+        self._request_routing_refresh_if_qualified()
+
+    def _request_routing_refresh_if_qualified(self) -> None:
+        """Ask the next poll to re-apply the saved filter to a freshly qualified tap.
+
+        A rebuilt tap starts as the global baseline while the strict system
+        fence stays up, so without a request it would stay fenced for the rest
+        of the recording. Only a qualified tap (never true while the host gate
+        is closed) with a strict boundary has anything to re-apply, so a closed
+        gate or an All-mode recording does no extra work here.
+        """
         if (
             getattr(self, "_qualified_app_audio_route", None) == "same-tap"
             and getattr(self, "_system_boundary", None) is not None

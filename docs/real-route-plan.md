@@ -219,7 +219,8 @@ Original spec:
   re-qualify it, but a tap whose `tdsc` is already filtered no longer reads as the
   global baseline and stays unqualified for the rest of that recording. An
   input-switch rebuild lets the new AEC allocate its own aggregate, so no handle
-  exists at `_make_aec` time. M4 closed that half: see the M4 status block.
+  exists at `_make_aec` time. M4 closed that half, and topology refresh now
+  re-applies the saved filter too: see the M4 status block.
 - Tests: `tests/test_tap_route_qualification.py` (producer, strict fakes) and
   `tests/test_tap_route_clearing.py` (executor rigs).
 
@@ -349,8 +350,13 @@ Original spec:
   the next poll re-applies the saved Only/Except filter to the new, fresh tap;
   without that request the new tap would stay global while the fence stayed up.
   Rotation and tier 1 are unchanged (still clear then re-qualify, pending owner
-  decision). Topology refresh qualifies the new tap but requests no refresh, so a
-  saved filter is not re-applied there; this is left for a decision.
+  decision). Topology refresh now does the same: after commit it requests a refresh
+  only when the new tap qualified and a strict boundary exists
+  (`_request_routing_refresh_if_qualified`, shared with the input-switch path), so a
+  saved filter is re-applied and a closed gate adds no work. Known limit: a strict
+  topology refresh needs `boundary.fresh_proof()`, which the production boundary
+  (no injected provenance) never supplies, so that refresh aborts before it commits.
+  The topology chain tests inject the proof; closing that gap is a separate decision.
 - **Docs and gate:** stale docstrings in `tap_routing.py` and
   `OwnerTapRouting.reconcile` now name the M2 producer. The chain test
   `test_filter_failure_fences_system_audio_and_never_applies_all` is in the INV-6
