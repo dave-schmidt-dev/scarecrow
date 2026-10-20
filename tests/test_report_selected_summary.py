@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import sys
+from datetime import date, datetime
 from pathlib import Path
 
 from scarecrow.report_summary_source import selected_summary_path
 from scarecrow.summarizer.generation import admit_generation, generate_summary_version
+from tests.test_recording_effective_snapshot import save, seal, seed
 from tests.test_summary_requests import (
     ExistingOwner,
     FakeCompletion,
@@ -21,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from report import (
     extract_action_items,
     extract_session_brief,
+    format_report,
     read_session_meta,
 )
 
@@ -84,3 +87,32 @@ def test_tampered_selected_bundle_is_skipped_without_legacy_fallback(tmp_path):
     assert meta is not None and meta["summary_md"] is None
     assert extract_action_items(meta["summary_md"]) == []
     assert extract_session_brief(meta["summary_md"]) == ""
+
+
+def _report_tasks(session):
+    meta = {
+        "dir": session,
+        "summary_md": selected_summary_path(session),
+        "start_dt": datetime(2026, 10, 12, 10, 0, 0),
+        "elapsed_seconds": 1800,
+        "word_count": 3000,
+        "slug": "synthetic",
+    }
+    content = format_report({date(2026, 10, 12): [meta]}, "test", is_daily=True)
+    section = content.split("## Action Items\n\n", 1)[1]
+    return [line for line in section.splitlines() if line.startswith("- [")]
+
+
+def test_report_shows_rows_edited_tasks_with_owner_and_done(tmp_path):
+    """Task rows: the parent task removed, owners kept, a done row and an added row."""
+    store, session = seed(tmp_path)
+    save(
+        store,
+        kind="tasks",
+        payload={"tasks": ["(Ana) Send the deck", "Book the room"], "done": [0]},
+    )
+    seal(store)
+    assert _report_tasks(session) == [
+        "- [x] (Ana) Send the deck",
+        "- [ ] Book the room",
+    ]

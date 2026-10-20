@@ -308,9 +308,8 @@ def test_mac_decision_card_renders_markdown_prompt_and_review_tasks() -> None:
         )
     ]
     assert "ScarecrowSummaryMarkdown.inlineAttributedString(markdown)" in inline
-    row = mac[
-        mac.index("struct ScarecrowReviewTaskRow") : mac.index("private func pick")
-    ]
+    row = mac[mac.index("struct ScarecrowReviewTaskRow") :]
+    row = row[: row.index('accessibilityIdentifier("scarecrow.review.task")')]
     assert "ScarecrowReviewInlineText(markdown: row.task.text)" in row
 
 

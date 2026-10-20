@@ -30,10 +30,21 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     client = (MAC / "Services/ScarecrowRecordingDocumentClient.swift").read_text()
 
     assert "ScarecrowRecordingInlineEditor(detail: detail" in view
-    assert 'kind: "summary"' in view
-    assert 'kind: "tasks"' in view
+    sections_call = (
+        "ScarecrowRecordingSummarySectionsView(detail: detail, summary: summary)"
+    )
+    assert sections_call in view
+    sections = (MAC / "Views/ScarecrowRecordingSummarySectionsView.swift").read_text()
+    assert 'kind: "summary"' in sections
+    assert "section: section.index" in sections
+    assert "ScarecrowRecordingTaskRowsEditor(detail: detail)" in view
+    rows = (MAC / "Views/ScarecrowRecordingTaskRowsEditor.swift").read_text()
+    assert "detail.editTaskRows" in rows
+    assert ".onExitCommand { Task { await detail.escapeInline() } }" in rows
+    assert "await detail.flushInline(seal: true)" in rows
     assert 'kind: "transcript"' in view
-    assert ".onTapGesture { detail.beginInline(" in inline
+    assert ".onTapGesture { begin() }" in inline
+    assert "detail.beginInline(kind: kind, text: text, entry: entry)" in inline
     # Keyboard reach: focusable, and Space or Return starts the edit.
     assert ".focusable()" in inline
     assert ".onKeyPress(keys: [.space, .return])" in inline
@@ -41,7 +52,7 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     assert "Task.sleep(for: .milliseconds(450))" in editing
     assert "await self.flushInline()" in editing
     assert "await detail.flushInline(seal: true)" in inline
-    assert ".onExitCommand { detail.escapeInline() }" in inline
+    assert ".onExitCommand { Task { await detail.escapeInline() } }" in inline
     assert "!draft.hasSent && draft.pending == nil && !draft.inFlight" in editing
     assert "await detail.undo()" in inline
     export_sheet = (MAC / "Views/ScarecrowRecordingExportSheet.swift").read_text()

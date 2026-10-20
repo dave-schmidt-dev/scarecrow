@@ -148,11 +148,8 @@ extension ScarecrowRecordingDetailViewModel {
         if let row { drafts[draftKey(row.canonicalDirectoryName)] = draft }
     }
 
-    var canUndo: Bool {
-        canEdit && !hasDraft && (document.map { $0.revision > ($0.historyMetadata?.earliestUndoableRevision ?? 0) } ?? false)
-    }
-
     func undo() async {
+        if inlineDraft != nil, !(await undoOpenInlineDraft()) { return }
         guard canUndo, let row, let doc = document else { return }
         let token = generation
         isSaving = true; errorMessage = nil
@@ -213,6 +210,8 @@ extension ScarecrowRecordingDetailViewModel {
         var wantsSeal = false
         var blocked = false
         var explanation: String?
+        /// For one summary section: the body around it, so the payload stays the whole body.
+        var sectionFrame: ScarecrowSummarySections.Frame?
     }
 
     func configureInline(client: ScarecrowRecordingDocumentClient) {
@@ -236,10 +235,12 @@ extension ScarecrowRecordingDetailViewModel {
             && !isLoading && !isSaving && !isSelectingSummaryVersion && !hasPendingSummarySelection
     }
 
-    func beginInline(kind: String, text: String, entry: ScarecrowRecordingEntry? = nil) {
+    func beginInline(kind: String, text: String, entry: ScarecrowRecordingEntry? = nil,
+                     entryID: String? = nil, frame: ScarecrowSummarySections.Frame? = nil) {
+        let target = entry?.id ?? entryID
         if let draft = inlineDraft {
-            guard draft.kind != kind || draft.entryID != entry?.id else { return }
-            pendingInlineTarget = (kind, text, entry)
+            guard draft.kind != kind || draft.entryID != target else { return }
+            pendingInlineTarget = (kind, text, entry, target)
             Task { await flushInline(seal: true) }
             return
         }
@@ -247,10 +248,10 @@ extension ScarecrowRecordingDetailViewModel {
               let doc = document, let input = doc.inputDigest, let row else { return }
         let address = row.canonicalDirectoryName
         let sequence = (inlineSequences[draftKey(address)] ?? 0) + 1
-        inlineDraft = InlineDraft(identity: UUID(), address: address, kind: kind, entryID: entry?.id,
+        inlineDraft = InlineDraft(identity: UUID(), address: address, kind: kind, entryID: target,
             intentID: "human-\(sequence)-\(UUID().uuidString.lowercased())", revision: doc.revision,
             source: doc.sourceSHA256, input: input, entryDigest: entry?.sourceDigest, entry: entry,
-            text: text, initialText: text, sequence: sequence - 1)
+            text: text, initialText: text, sequence: sequence - 1, sectionFrame: frame)
         inlineStatus = nil
         cacheInline()
     }
@@ -277,7 +278,7 @@ extension ScarecrowRecordingDetailViewModel {
     }
 
     func scheduleInlineSave() {
-        inlineDebounce?.cancel()
+        inlineDebounce?.cancel(); armInlineIdleSeal()
         guard let identity = inlineDraft?.identity, inlineDraft?.blocked == false else { return }
         inlineDebounce = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
@@ -288,7 +289,7 @@ extension ScarecrowRecordingDetailViewModel {
 
     func suspendInlineEditing() {
         pendingInlineTarget = nil
-        inlineDebounce?.cancel(); inlineDebounce = nil
+        inlineDebounce?.cancel(); inlineDebounce = nil; inlineIdle.cancel()
         cacheInline()
     }
 
@@ -332,7 +333,7 @@ extension ScarecrowRecordingDetailViewModel {
             ? doc.entries.first { $0.id == durable.targetEntryIDs[0] } : nil
         // Transcript recovery keeps all effective edits; no payload is needed on a seal.
         let text = durable.kind == "transcript" ? (entry?.text ?? doc.correctedText)
-            : durable.kind == "tasks" ? Self.taskLines(doc.summaryText ?? "").joined(separator: "\n") : Self.summaryBody(doc.summaryText ?? "")
+            : durable.kind == "tasks" ? ScarecrowTaskRows.draftText(summary: doc.summaryText ?? "") : Self.summaryBody(doc.summaryText ?? "")
         inlineDraft = InlineDraft(identity: UUID(), address: doc.sessionID, kind: durable.kind,
             entryID: entry?.id, intentID: durable.intentID, revision: revision, source: source,
             input: input, entryDigest: entry?.sourceDigest, entry: entry, text: text, initialText: text, durableText: text,
@@ -341,23 +342,10 @@ extension ScarecrowRecordingDetailViewModel {
         cacheInline()
     }
 
-    /// Match the canonical action_items() section and checkbox grammar.
-    static func taskLines(_ summary: String) -> [String] {
-        let pattern = #"(?ms)^## Action Items\n(.*?)(?=^## |\n---\n|\z)"#
-        guard let expression = try? NSRegularExpression(pattern: pattern),
-              let match = expression.firstMatch(in: summary, range: NSRange(summary.startIndex..., in: summary)),
-              let range = Range(match.range(at: 1), in: summary) else { return [] }
-        return summary[range].components(separatedBy: .newlines).compactMap { line in
-            let value = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard ["- [ ]", "- [x]", "- [X]"].contains(where: value.hasPrefix) else { return nil }
-            return String(value.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-    }
-
     func inlinePayload(_ draft: InlineDraft) -> [String: Any] {
         switch draft.kind {
-        case "summary": return ["text": draft.text]
-        case "tasks": return ["tasks": draft.text.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }]
+        case "summary": return ["text": draft.sectionFrame?.compose(draft.text) ?? draft.text]
+        case "tasks": return ScarecrowTaskRows.payload(draftText: draft.text)
         default:
             let entry = draft.entry
             return ["edits": [ScarecrowRecordingEntryEdit(entryID: draft.entryID ?? "", expectedDigest: draft.entryDigest,
@@ -374,7 +362,7 @@ extension ScarecrowRecordingDetailViewModel {
         if seal { draft.wantsSeal = true; inlineDraft = draft; cacheInline() }
         guard !draft.inFlight, !draft.blocked else { return }
         if !draft.hasSent && draft.text == draft.initialText {
-            if seal { escapeInline() }
+            if seal { await escapeInline() }
             return
         }
         if draft.durableText != draft.text {
@@ -386,24 +374,23 @@ extension ScarecrowRecordingDetailViewModel {
         }
     }
 
-    /// Escape only discards text that has never been sent or durably persisted.
-    func escapeInline() {
+    /// Escape cancels the open edit: never-sent text is dropped locally, a sent draft through `cancel`.
+    func escapeInline() async {
         guard let draft = inlineDraft else { return }
         inlineDebounce?.cancel(); inlineDebounce = nil
         if !draft.hasSent && draft.pending == nil && !draft.inFlight {
             inlineDrafts.removeValue(forKey: draftKey(draft.address)); inlineDraft = nil; inlineStatus = nil
             activatePendingInline()
-        } else if !draft.inFlight, draft.pending == nil, let durableText = draft.durableText, draft.text != durableText {
-            inlineDraft?.text = durableText; cacheInline()
-            inlineStatus = "Unsent text cancelled. Saved changes remain available to Undo."
-        } else {
-            inlineStatus = "Changes were sent or saved. Finish the edit, then use Undo."
-        }
+        } else { await cancelSentInline() }
     }
 
     func activatePendingInline() {
         guard inlineDraft == nil, let target = pendingInlineTarget else { return }
         pendingInlineTarget = nil
+        // A section's frame is read again: the edit that just finished may have changed the body.
+        if target.kind == "summary", let section = ScarecrowSummarySections.index(ofDraftID: target.entryID) {
+            beginSummarySection(section); return
+        }
         let entry = document?.entries.first { $0.id == target.entry?.id }
         beginInline(kind: target.kind, text: entry?.text ?? target.text, entry: entry)
     }
@@ -417,7 +404,7 @@ extension ScarecrowRecordingDetailViewModel {
     }
 
     func cancelInlineTransaction() async {
-        guard let draft = inlineDraft, !draft.inFlight, draft.hasSent else { escapeInline(); return }
+        guard let draft = inlineDraft, !draft.inFlight, draft.hasSent else { await escapeInline(); return }
         // Unknown save/publication must be reconciled before a cancellation can be claimed.
         guard draft.pending == nil || draft.explanation != nil else {
             inlineStatus = "Reload or retry the pending edit before cancelling."; return
@@ -484,8 +471,10 @@ extension ScarecrowRecordingDetailViewModel {
                 if latest.text != request.text {
                     // A successful old seal cannot consume typing that happened while its reply was held.
                     let entry = loaded.entries.first { $0.id == latest.entryID }
-                    let base = latest.kind == "transcript" ? (entry?.text ?? "") : Self.summaryBody(loaded.summaryText ?? "")
-                    beginInline(kind: latest.kind, text: base, entry: entry)
+                    let base = latest.kind == "transcript" ? (entry?.text ?? "") : latest.kind == "tasks"
+                        ? ScarecrowTaskRows.draftText(summary: loaded.summaryText ?? "")
+                        : latest.sectionFrame != nil ? request.text : Self.summaryBody(loaded.summaryText ?? "")
+                    beginInline(kind: latest.kind, text: base, entry: entry, entryID: latest.sectionFrame == nil ? nil : latest.entryID, frame: latest.sectionFrame)
                     setInlineText(latest.text)
                 } else { activatePendingInline() }
             }

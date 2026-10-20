@@ -30,8 +30,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         let requestDigest: String
     }
     @Published var nonundoableExplanation: String?
-    var acknowledgedEdit: ((String, String, Int, String, [ScarecrowRecordingEntryEdit]) async throws -> ScarecrowRecordingMutationReceipt)?
-    var acknowledgesNonundoable = false
+    var acknowledgedEdit: Edit?; var acknowledgesNonundoable = false
     @Published var selectedTab = "Transcript"
     @Published var row: ScarecrowMacRecordingRow?
     @Published var document: ScarecrowRecordingDocument? {
@@ -65,8 +64,9 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     var inlineDrafts: [String: InlineDraft] = [:]
     var inlineSequences: [String: Int] = [:]
     var inlineDebounce: Task<Void, Never>?
+    let inlineIdle = ScarecrowInlineIdleSeal()
     var inlineOperation: InlineOperation?
-    var pendingInlineTarget: (kind: String, text: String, entry: ScarecrowRecordingEntry?)?
+    var pendingInlineTarget: (kind: String, text: String, entry: ScarecrowRecordingEntry?, entryID: String?)?
     private var pendingSummarySelections: [String: PendingSummarySelection] = [:]
     static let definiteRejectionCodes: Set<String> = [
         "stale", "invalid_state", "document_validation", "document_capacity", "invalid_command"
@@ -202,7 +202,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
 
     func select(_ row: ScarecrowMacRecordingRow?) async {
         reportModel?.navigationChanged()
-        suspendInlineEditing()
+        guard await sealInlineBeforeSelecting(row) else { return }
         if let old = self.row { drafts[draftKey(old.canonicalDirectoryName)] = draft }
         cancelSummaryRequests()
         generation += 1

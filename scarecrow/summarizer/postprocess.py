@@ -94,6 +94,29 @@ def sync_selected_version(store, recording_id, outcome, *, sink, enabled=False) 
     return True
 
 
+DERIVATIVE_NAMES = ("summary.html", "summary.print.html", "summary.pdf")
+
+
+def deferred_version_exports(
+    summary_text: str, provenance: dict
+) -> tuple[dict[str, bytes], dict]:
+    """Publish only ``summary.md`` now and record every derivative as deferred.
+
+    A human seal must return quickly, and rendering HTML and PDF is the slow part.
+    The bundle stays immutable and verifiable (a deferred receipt claims no file);
+    ``ensure_version_derivatives`` creates the HTML and PDF on first need.
+    """
+    from .requests import digest
+
+    raw = summary_text.encode("utf-8")
+    receipts: dict = {
+        "summary.md": {"available": True, "sha256": digest(raw), **provenance}
+    }
+    for name in DERIVATIVE_NAMES:
+        receipts[name] = {"available": False, "code": "deferred"}
+    return {"summary.md": raw}, receipts
+
+
 def render_version_exports(
     directory: Path,
     *,
@@ -166,6 +189,9 @@ def render_version_exports(
                 stats=json.loads(canonical(stats)),
                 output_name=name,
                 print_mode=print_mode,
+                # Staging lives inside the recording; its random name must not
+                # become the report title (renders must be reproducible).
+                subject_fallback=directory.parent.name,
             )
             collect(name)
         except Exception as exc:

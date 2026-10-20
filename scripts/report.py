@@ -76,6 +76,7 @@ def _week_label(start: date, end: date) -> str:
 # directory is safe to touch. Re-exported so importers of this module (and
 # scripts/cleanup.py) keep their existing entry point.
 from scarecrow.session import session_awaits_decision, session_is_live  # noqa: E402
+from scarecrow.task_lines import parse_checkbox  # noqa: E402
 
 
 def find_sessions(recordings_dir: Path, start: date, end: date) -> list[Path]:
@@ -254,6 +255,12 @@ def action_item_details_from_text(text: str) -> list[dict[str, str]]:
                 }
             )
     return items
+
+
+def _checkbox(raw: str) -> str:
+    """``- [x]`` for a done task line, else ``- [ ]``."""
+    task = parse_checkbox(raw)
+    return "- [x]" if task and task.done else "- [ ]"
 
 
 def extract_first_summary_para(summary_md: Path | None) -> str:
@@ -455,7 +462,7 @@ def format_report(
     total_elapsed = 0
     total_words = 0
 
-    all_action_items: list[tuple[str, list[str]]] = []
+    all_action_items: list[tuple[str, list[dict[str, str]]]] = []
 
     if not is_daily and overview_text:
         lines.append(overview_text.strip())
@@ -471,7 +478,7 @@ def format_report(
             total_elapsed += meta["elapsed_seconds"]
             total_words += meta["word_count"]
 
-            items = extract_action_items(_summary_md(meta))
+            items = extract_action_item_details(_summary_md(meta))
             if items:
                 all_action_items.append((_action_item_label(meta), items))
             if _is_notable(meta):
@@ -484,7 +491,7 @@ def format_report(
         lines.append("")
         for label, items in all_action_items:
             lines.append(label)
-            lines.extend(f"- [ ] {item}" for item in items)
+            lines.extend(f"{_checkbox(item['raw'])} {item['text']}" for item in items)
             lines.append("")
 
     if not is_daily:

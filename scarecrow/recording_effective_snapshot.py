@@ -14,18 +14,31 @@ from .recording_document_snapshot import RecordingJobSnapshot
 from .recording_human_drafts import _receipt_digest, _require_binding, read_draft
 
 
-def action_items(text: str) -> list[str]:
-    """Read the selected summary's reviewed/generated task section only."""
+def action_item_rows(text: str) -> list[tuple[str, bool]]:
+    """Read ``(task, done)`` rows from the selected summary's task section only."""
     match = re.search(r"(?ms)^## Action Items\n(.*?)(?=^## |\n---\n|\Z)", text)
     return (
         [
-            re.sub(r"^- \[[ xX]\]\s*", "", line.strip()).strip()
+            (
+                re.sub(r"^- \[[ xX]\]\s*", "", line.strip()).strip(),
+                line.strip()[3] in "xX",
+            )
             for line in match[1].splitlines()
             if re.match(r"^- \[[ xX]\]", line.strip())
         ]
         if match
         else []
     )
+
+
+def action_items(text: str) -> list[str]:
+    """Read the selected summary's reviewed/generated task section only."""
+    return [task for task, _done in action_item_rows(text)]
+
+
+def action_items_done(text: str) -> list[int]:
+    """Indices into :func:`action_items` whose task is checked ``- [x]``."""
+    return [i for i, (_task, done) in enumerate(action_item_rows(text)) if done]
 
 
 def overlay_document(doc, session):

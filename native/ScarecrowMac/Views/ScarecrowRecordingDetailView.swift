@@ -90,8 +90,7 @@ struct ScarecrowRecordingDetailView: View {
                             .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                     }
                     if let summary = document.summaryText, !summary.isEmpty {
-                        ScarecrowRecordingInlineEditor(detail: detail, kind: "summary",
-                            text: ScarecrowRecordingDetailViewModel.summaryBody(summary))
+                        ScarecrowRecordingSummarySectionsView(detail: detail, summary: summary)
                     } else { Text("No summary is available. The transcript remains available.") }
                     summaryVersionsBrowser
                 } else {
@@ -121,8 +120,6 @@ struct ScarecrowRecordingDetailView: View {
                         ForEach(document.history, id: \.revision) { entry in
                             Text("Revision \(entry.revision) · \(entry.action) · \(entry.timestamp.formatted())").scarecrowFont(.caption)
                         }
-                        Button("Undo last change") { Task { await detail.undo() } }
-                            .disabled(!detail.canUndo)
                     }
                 }
             } else if !detail.isLoading {
@@ -145,6 +142,7 @@ struct ScarecrowRecordingDetailView: View {
         .textSelection(.enabled)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.recording.detail")
+        .sealsInlineEditOnResign(detail)
         .sheet(isPresented: $showsExport) {
             if let model = detail.exportModel, let row = detail.row, let document = detail.document {
                 ScarecrowRecordingExportSheet(model: model, row: row, document: document)
@@ -341,6 +339,7 @@ struct ScarecrowRecordingDetailView: View {
             Button("Change history") { showsHistory.toggle() }
             Button("Export…") { showsExport = true }.disabled(!detail.canExport || detail.exportModel == nil)
             Button("Create Report…") { showsReport = true }.disabled(!detail.canExport || detail.reportModel == nil)
+            ScarecrowRecordingInlineUndoControl(detail: detail)
         }.buttonStyle(ScarecrowMacActionButtonStyle())
     }
     private var transcript: some View {
@@ -384,8 +383,7 @@ struct ScarecrowRecordingDetailView: View {
                         Button("Add archived task") { detail.beginInlineNote(tag: "TASK") }
                     }.labelsHidden()
                 }.buttonStyle(ScarecrowMacActionButtonStyle()).disabled(!detail.canEdit)
-                ScarecrowRecordingInlineEditor(detail: detail, kind: "tasks",
-                    text: ScarecrowRecordingDetailViewModel.taskLines(detail.document?.summaryText ?? "").joined(separator: "\n"))
+                ScarecrowRecordingTaskRowsEditor(detail: detail)
             }
             Text("Legacy HTML, PDF and reports remain original-source snapshots. Selected summary freshness follows its verified input digest.")
                 .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)

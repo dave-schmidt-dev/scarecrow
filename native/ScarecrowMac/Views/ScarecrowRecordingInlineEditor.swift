@@ -7,40 +7,51 @@ struct ScarecrowRecordingInlineEditor: View {
     let kind: String
     let text: String
     var entry: ScarecrowRecordingEntry?
+    /// One summary body section (see `ScarecrowSummarySections`) instead of the whole body.
+    var section: Int?
     @FocusState private var focused: Bool
 
     private var active: Bool {
-        detail.inlineDraft?.kind == kind && detail.inlineDraft?.entryID == entry?.id
+        detail.inlineDraft?.kind == kind
+            && detail.inlineDraft?.entryID == (entry?.id ?? section.map(ScarecrowSummarySections.draftID))
+    }
+
+    private func begin() {
+        if let section { detail.beginSummarySection(section) } else { detail.beginInline(kind: kind, text: text, entry: entry) }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             if active {
                 TextEditor(text: Binding(get: { detail.inlineDraft?.text ?? text }, set: detail.setInlineText))
-                    .frame(minHeight: kind == "summary" ? 180 : 72)
+                    .frame(minHeight: kind == "summary" ? (section == nil ? 180 : 96) : 72)
                     .focused($focused)
                     .disabled(!detail.inlineCanType)
-                    .accessibilityLabel(kind == "tasks" ? "Edit tasks, one per line" : "Edit \(entry?.entryType == "note" ? "archived note wording" : kind)")
+                    .accessibilityLabel("Edit \(entry?.entryType == "note" ? "archived note wording" : kind)")
                     .accessibilityIdentifier("scarecrow.recording.inline.\(kind).editor")
-                    .onExitCommand { detail.escapeInline() }
+                    .onExitCommand { Task { await detail.escapeInline() } }
                     .onAppear { focused = true }
                     .onChange(of: focused) { _, value in
                         if !value { Task { await detail.flushInline(seal: true) } }
                     }
             } else {
-                Text(text.isEmpty ? (kind == "tasks" ? "Add tasks…" : "Add \(kind)…") : text)
+                Group {
+                    if kind == "summary", !text.isEmpty { ScarecrowSummaryMarkdownView(markdown: text) }
+                    else { Text(text.isEmpty ? "Add \(kind)…" : text) }
+                }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
-                    .onTapGesture { detail.beginInline(kind: kind, text: text, entry: entry) }
+                    .onTapGesture { begin() }
                     // Tab (with Full Keyboard Access) reaches the text and Space or Return
                     // starts the edit; a tap gesture alone was pointer-only.
                     .focusable()
                     .onKeyPress(keys: [.space, .return]) { _ in
-                        detail.beginInline(kind: kind, text: text, entry: entry)
+                        begin()
                         return .handled
                     }
+                    .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isButton)
-                    .accessibilityAction { detail.beginInline(kind: kind, text: text, entry: entry) }
+                    .accessibilityAction { begin() }
                     .accessibilityIdentifier("scarecrow.recording.inline.\(kind).text")
             }
         }
@@ -51,7 +62,7 @@ struct ScarecrowRecordingInlineStatus: View {
     @ObservedObject var detail: ScarecrowRecordingDetailViewModel
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            if let status = detail.inlineStatus {
+            if let status = detail.inlineStatus, !ScarecrowRecordingDetailViewModel.inlineQuietStatuses.contains(status) {
                 Text(status).scarecrowFont(.caption)
                     .foregroundStyle(detail.inlineDraft?.blocked == true ? Color.scarecrowError : Color.scarecrowTextMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -69,8 +80,24 @@ struct ScarecrowRecordingInlineStatus: View {
                 .buttonStyle(ScarecrowMacActionButtonStyle())
                 .disabled(draft.inFlight)
             }
-            Button("Undo last change") { Task { await detail.undo() } }
-                .buttonStyle(ScarecrowMacActionButtonStyle()).disabled(!detail.canUndo)
+        }
+    }
+}
+
+/// The one quiet Saved status and Undo control, in the header actions row near the top.
+struct ScarecrowRecordingInlineUndoControl: View {
+    @ObservedObject var detail: ScarecrowRecordingDetailViewModel
+
+    var body: some View {
+        HStack(spacing: ScarecrowDesign.Spacing.s) {
+            if let status = detail.inlineStatus, ScarecrowRecordingDetailViewModel.inlineQuietStatuses.contains(status) {
+                Text(status).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                    .accessibilityIdentifier("scarecrow.recording.inline.status")
+            }
+            Button("Undo") { Task { await detail.undo() } }
+                .disabled(!detail.canUndo)
+                .accessibilityLabel("Undo last change")
+                .accessibilityIdentifier("scarecrow.recording.inline.undo")
         }
     }
 }

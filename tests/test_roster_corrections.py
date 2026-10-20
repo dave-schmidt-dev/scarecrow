@@ -117,7 +117,16 @@ def test_human_revision_keeps_roster_names_and_stays_without_the_removed_line(
     assert events[0]["text"] == "Attendees: A, B, C"
     lines = {e["text"]: e["speaker"] for e in events if "speaker" in e}
     assert lines["Closing remarks."] == "B"  # not the diarization name
-    assert b"Attendees: A, B, C" in files["summary.html"]
+    # Human versions defer HTML/PDF; the on-demand child renders the same names.
+    assert "summary.html" not in files
+    from scarecrow.summarizer.derivatives import ensure_version_derivatives
+
+    child = ensure_version_derivatives(
+        store, "synthetic", "human", pdf_adapter=fake_pdf
+    ).version
+    rendered = _version_files(session, child.version_id)
+    assert_removed_line_absent(rendered)
+    assert b"Attendees: A, B, C" in rendered["summary.html"]
 
 
 def test_human_revision_after_undo_restores_the_line(tmp_path):

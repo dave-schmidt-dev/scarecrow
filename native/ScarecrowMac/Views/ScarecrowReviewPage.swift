@@ -212,16 +212,17 @@ struct ScarecrowReviewInlineText: View {
 }
 
 /// One task: its owner chip, its text (a field while the page edits), and Remove.
+/// Recording detail task rows reuse the same chip and Remove button.
 struct ScarecrowReviewTaskRow: View {
     @Binding var row: ScarecrowReviewDraft.Row
     let isEditing: Bool
     let ownerNames: [String]
     let onRemove: () -> Void
-    @State private var isPickingOwner = false
 
     var body: some View {
         HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.s) {
-            ownerChip
+            ScarecrowTaskOwnerChip(owner: $row.task.owner, ownerNames: ownerNames,
+                                   identifier: "scarecrow.review.task-owner")
             if isEditing {
                 TextField("Task", text: $row.task.text, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
@@ -232,63 +233,11 @@ struct ScarecrowReviewTaskRow: View {
                     .foregroundStyle(Color.scarecrowTextPrimary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Button(action: onRemove) {
-                Image(systemName: "minus.circle")
-                    .frame(
-                        width: ScarecrowDesign.Metrics.minimumHitTarget,
-                        height: ScarecrowDesign.Metrics.minimumHitTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(Color.scarecrowTextSecondary)
-            .help("Remove this task")
-            .accessibilityLabel("Remove task")
-            .accessibilityIdentifier("scarecrow.review.remove-task")
+            ScarecrowTaskRowIconButton(systemImage: "minus.circle", help: "Remove this task",
+                                       label: "Remove task", identifier: "scarecrow.review.remove-task",
+                                       action: onRemove)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.review.task")
-    }
-
-    private var ownerChip: some View {
-        Button { isPickingOwner = true } label: {
-            Label(row.task.owner ?? "No owner", systemImage: "person")
-                .scarecrowFont(.caption)
-                .lineLimit(1)
-                .padding(.horizontal, ScarecrowDesign.Spacing.s)
-                .padding(.vertical, ScarecrowDesign.Spacing.xs)
-                .background(Capsule().fill(Color.scarecrowSurface))
-                .overlay(Capsule().strokeBorder(Color.scarecrowBorder))
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(row.task.owner == nil ? Color.scarecrowTextSecondary : Color.scarecrowTextPrimary)
-        .help("Change the owner")
-        .accessibilityLabel(row.task.owner.map { "Owner: \($0)" } ?? "No owner")
-        .accessibilityIdentifier("scarecrow.review.task-owner")
-        .popover(isPresented: $isPickingOwner, arrowEdge: .bottom) { ownerPicker }
-    }
-
-    private var ownerPicker: some View {
-        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            TextField("Owner", text: Binding(
-                get: { row.task.owner ?? "" },
-                set: { row.task.owner = $0.isEmpty ? nil : $0 }))
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 220)
-                .onSubmit { isPickingOwner = false }
-            ForEach(ownerNames, id: \.self) { name in
-                Button(name) { pick(name) }
-                    .buttonStyle(.borderless)
-            }
-            Divider()
-            Button("No owner") { pick(nil) }
-                .buttonStyle(.borderless)
-        }
-        .padding(ScarecrowDesign.Spacing.m)
-    }
-
-    private func pick(_ owner: String?) {
-        row.task.owner = owner
-        isPickingOwner = false
     }
 }

@@ -124,6 +124,13 @@ def public_projection(snapshot: dict, options: ExportOptions) -> dict:
         result["summary"] = _summary(_text(snapshot["summary_text"]))
     if options.tasks:
         result["tasks"] = [_text(task) for task in snapshot["tasks"]]
+        from scarecrow.recording_effective_snapshot import action_items_done
+
+        # Optional so an export with no checked task keeps its schema-1 bytes
+        # and identity; when present it binds done state into ``export_id``.
+        done = action_items_done(_text(snapshot["summary_text"]))
+        if done and len(result["tasks"]) > max(done):
+            result["tasks_done"] = done
     if options.notes:
         notes = []
         for entry in snapshot["annotations"]:
@@ -202,11 +209,13 @@ def _lines(public: dict, *, markdown: bool) -> str:
         )
     section("Participants", participants)
     section("Summary", [public["summary"]] if public.get("summary") else [])
+    done = set(public.get("tasks_done", []))
     section(
         "Tasks",
         [
-            ("- [ ] " if markdown else "- ") + escape(task)
-            for task in public.get("tasks", [])
+            (("- [x] " if index in done else "- [ ] ") if markdown else "- ")
+            + escape(task)
+            for index, task in enumerate(public.get("tasks", []))
         ],
     )
     section(
