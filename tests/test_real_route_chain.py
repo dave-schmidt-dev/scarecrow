@@ -14,7 +14,6 @@ process-wide active-handle registry the real allocator would set.
 
 from __future__ import annotations
 
-import contextlib
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -259,7 +258,7 @@ async def test_input_switch_requalifies_the_new_tap_and_reapplies_the_filter(env
         assert env.hal.descriptions[new_tap.tap_id].fields["bundles"] == (APP,)
 
 
-def _refresh_topology(owner):
+def _refresh_topology(owner, *, wait=True):
     """Drive one admitted native topology refresh through the executor."""
     from scarecrow import devices
     from tests.native_pipeline_harness import _bounded_wait
@@ -270,36 +269,12 @@ def _refresh_topology(owner):
     topology = devices.DeviceTopology(
         count=3, uids=frozenset({"external-1", "external-2", "external-3"})
     )
-    boundary = owner._system_boundary
-    patches = [
-        patch("scarecrow.devices.snapshot_device_topology", return_value=topology)
-    ]
-    if boundary is not None:
-        # Test-only seam: the production boundary has no injected provenance,
-        # so ``fresh_proof`` is None and a strict topology refresh would abort
-        # before this fix is reachable. Supply the proof it would need.
-        from scarecrow.system_routing_boundary import SourceSpan
-
-        def fresh_proof():
-            return SourceSpan(
-                "fresh-sys:1",
-                boundary.segment,
-                0,
-                0,
-                boundary.rate,
-                boundary.generation,
-                boundary.revision,
-                boundary.epoch,
-            )
-
-        patches.append(patch.object(boundary, "fresh_proof", fresh_proof))
-    with contextlib.ExitStack() as stack:
-        for entered in patches:
-            stack.enter_context(entered)
+    with patch("scarecrow.devices.snapshot_device_topology", return_value=topology):
         assert owner.sync_audio_devices_if_stale()
-        _bounded_wait(
-            lambda: owner._runtime.lifecycle.active is None, "topology refresh"
-        )
+        if wait:
+            _bounded_wait(
+                lambda: owner._runtime.lifecycle.active is None, "topology refresh"
+            )
 
 
 async def test_topology_refresh_requalifies_the_new_tap_and_reapplies_the_filter(env):
@@ -309,7 +284,11 @@ async def test_topology_refresh_requalifies_the_new_tap_and_reapplies_the_filter
         _assert_applied(owner, "include", [APP])
         old_tap = owner._aec_capture._handle
         old_candidate = owner._routing_candidate_id
-        _refresh_topology(owner)
+        old_segment, old_sys = owner._segment, owner._sys_capture
+        _refresh_topology(owner)  # production boundary: no injected provenance
+        assert owner._system_boundary.provenance is None
+        assert owner._segment == old_segment + 1  # the refresh committed
+        assert owner._sys_capture is not old_sys and owner._aec_capture.is_alive
         new_tap = owner._aec_capture._handle
         assert new_tap is not old_tap
         assert owner._qualified_app_audio_route == "same-tap"
@@ -321,6 +300,32 @@ async def test_topology_refresh_requalifies_the_new_tap_and_reapplies_the_filter
         assert routing._pending.wait(5).ok
         _assert_applied(owner, "include", [APP])
         assert env.hal.descriptions[new_tap.tap_id].fields["bundles"] == (APP,)
+
+
+async def test_injected_provenance_topology_refresh_still_needs_a_fresh_proof(env):
+    """The legacy fixture seam keeps its fail-closed proof requirement."""
+
+    class NoProof:
+        def fresh_span(self, _epoch):
+            return None
+
+        def callback_span(self, _count, _epoch):
+            return None
+
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        _prepare(owner)
+        assert _update(owner, "include", 0).ok
+        owner._system_boundary.provenance = NoProof()
+        statuses = []
+        original = owner._runtime_status
+        owner._runtime_status = lambda message, **kw: (
+            statuses.append(message),
+            original(message, **kw),
+        )[1]
+        old_segment = owner._segment
+        _refresh_topology(owner)
+        assert any("source proof unavailable" in message for message in statuses)
+        assert owner._segment == old_segment  # nothing committed
 
 
 async def test_failed_input_switch_requalifies_the_restored_old_aec(env):
@@ -495,7 +500,10 @@ async def test_gate_closed_topology_refresh_adds_no_routing_work(env, tmp_path):
         routing = owner._tap_routing
         requested = routing._requested
         old_tap = owner._aec_capture._handle
+        old_segment = owner._segment
         _refresh_topology(owner)
+        assert owner._segment == old_segment + 1  # the refresh committed
+        assert owner._aec_capture.is_alive
         assert owner._aec_capture._handle is not old_tap  # the rebuild did happen
         assert routing._requested == requested  # no refresh queued
         assert owner._qualified_app_audio_route is None

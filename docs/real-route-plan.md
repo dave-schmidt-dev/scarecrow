@@ -353,10 +353,13 @@ Original spec:
   decision). Topology refresh now does the same: after commit it requests a refresh
   only when the new tap qualified and a strict boundary exists
   (`_request_routing_refresh_if_qualified`, shared with the input-switch path), so a
-  saved filter is re-applied and a closed gate adds no work. Known limit: a strict
-  topology refresh needs `boundary.fresh_proof()`, which the production boundary
-  (no injected provenance) never supplies, so that refresh aborts before it commits.
-  The topology chain tests inject the proof; closing that gap is a separate decision.
+  saved filter is re-applied and a closed gate adds no work. The strict fresh
+  system source no longer needs `boundary.fresh_proof()` there: like startup, topology
+  resumes from a proof only for the legacy injected-provenance fixture (which still
+  raises when the proof is missing). Owner-admitted intake (provenance None) binds
+  the fresh source and leaves it fenced until the post-commit refresh re-admits it.
+  Before this fix a strict topology refresh always aborted. Rotation already tolerates
+  a missing proof and is unchanged.
 - **Docs and gate:** stale docstrings in `tap_routing.py` and
   `OwnerTapRouting.reconcile` now name the M2 producer. The chain test
   `test_filter_failure_fences_system_audio_and_never_applies_all` is in the INV-6

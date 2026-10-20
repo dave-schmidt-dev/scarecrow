@@ -336,8 +336,14 @@ class TopologyMixin:
                         segment=next_segment,
                         revision=self._preferences_store.snapshot().revision,
                     )
+                    # Only the legacy injected-provenance fixture is re-proved
+                    # here. Owner-admitted intake (provenance None) has no
+                    # producer proof to read: the bound boundary stays fenced
+                    # (known False, intake revoked) until the post-commit
+                    # routing refresh re-admits the fresh system source.
                     proof = boundary.fresh_proof()
-                    if proof is None or not boundary.resume(proof):
+                    resumed = proof is not None and boundary.resume(proof)
+                    if boundary.provenance is not None and not resumed:
                         raise RuntimeError(
                             "fresh topology system source proof unavailable"
                         )
