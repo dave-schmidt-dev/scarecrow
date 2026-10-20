@@ -92,7 +92,7 @@ final class ScarecrowRecordingAutonameTests: XCTestCase {
         try writeSyntheticWAV(session.appendingPathComponent("audio.wav"))
         let suite = "ScarecrowAutonameTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        addTeardownBlock { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
+        addTeardownBlock { ScarecrowTestSuite.remove(defaults, suite: suite); try? FileManager.default.removeItem(at: root) }
         let row = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: root).load().first { $0.canonicalDirectoryName == address })
         XCTAssertEqual(row.processingState, .complete, "Title lifecycle requires a catalog-qualified completed recording")
         let bridge = try TitleBridge(root: root, address: address)

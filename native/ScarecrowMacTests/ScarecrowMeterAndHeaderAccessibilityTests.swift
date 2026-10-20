@@ -166,7 +166,7 @@ final class ScarecrowMeterAndHeaderAccessibilityTests: XCTestCase {
             window.contentView = nil
             window.close()
             model.disconnect()
-            defaults.removePersistentDomain(forName: suite)
+            ScarecrowTestSuite.remove(defaults, suite: suite)
             try? FileManager.default.removeItem(at: directory)
         }
         return Mounted(model: model, host: host)

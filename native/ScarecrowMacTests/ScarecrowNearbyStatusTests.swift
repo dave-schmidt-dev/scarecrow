@@ -19,7 +19,7 @@ final class ScarecrowNearbyStatusTests: XCTestCase {
         let model = ScarecrowMacNearbyViewModel(
             keychain: keychain, recordingsDirectory: directory,
             onRecordingCommitted: { XCTFail("Failed transfer published a recording") })
-        return (model, { defaults.removePersistentDomain(forName: suite) })
+        return (model, { ScarecrowTestSuite.remove(defaults, suite: suite) })
     }
 
     func testReceivingFailureRetainsPhoneRetryAndReleasesFolderChange() throws {

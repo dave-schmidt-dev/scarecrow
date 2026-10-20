@@ -106,19 +106,15 @@ extension ScarecrowMacContentView {
                     .onChanged { value in
                         let start = sidebarDragStartWidth ?? resolvedSidebarWidth
                         sidebarDragStartWidth = start
-                        sidebarDragWidth = min(
-                            max(start + value.translation.width, Self.sidebarRailWidth),
-                            Self.sidebarMaxWidth)
+                        sidebarDragWidth = Self.liveSidebarDragWidth(
+                            start: start, translation: value.translation.width)
                     }
                     .onEnded { _ in
                         let finished = sidebarDragWidth ?? resolvedSidebarWidth
                         sidebarDragStartWidth = nil
                         if finished >= Self.sidebarLabelThreshold { labeledSidebarWidth = Double(finished) }
                         withAnimation(ScarecrowDesign.Motion.sidebar(reduceMotion: reduceMotion, snap: true)) {
-                            storedSidebarWidth = Double(
-                                finished < Self.sidebarLabelThreshold
-                                    ? Self.sidebarRailWidth
-                                    : finished)
+                            storedSidebarWidth = Double(Self.releasedSidebarWidth(finished: finished))
                             sidebarDragWidth = nil
                         }
                     }

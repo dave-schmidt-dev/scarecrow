@@ -122,7 +122,7 @@ final class ScarecrowGGUFSelectionTransportTests: XCTestCase {
         func cleanup() {
             nearby.setForegroundEligible(false)
             view.model.bridge.disconnect()
-            preferences.removePersistentDomain(forName: suiteName)
+            ScarecrowTestSuite.remove(preferences, suite: suiteName)
             try? FileManager.default.removeItem(at: directory)
         }
     }
@@ -136,7 +136,7 @@ final class ScarecrowGGUFSelectionTransportTests: XCTestCase {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
-            preferences.removePersistentDomain(forName: suiteName)
+            ScarecrowTestSuite.remove(preferences, suite: suiteName)
             throw error
         }
         let recorder = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: MountPermission())

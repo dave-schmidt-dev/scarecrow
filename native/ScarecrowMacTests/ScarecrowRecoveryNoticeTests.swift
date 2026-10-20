@@ -274,7 +274,7 @@ extension ScarecrowRecoveryNoticeTests {
             window.contentView = nil
             window.close()
             model.disconnect()
-            defaults.removePersistentDomain(forName: suite)
+            ScarecrowTestSuite.remove(defaults, suite: suite)
             try? FileManager.default.removeItem(at: directory)
         }
         return host

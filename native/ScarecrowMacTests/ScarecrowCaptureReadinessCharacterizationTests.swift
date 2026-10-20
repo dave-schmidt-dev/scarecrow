@@ -275,7 +275,7 @@ final class ScarecrowCaptureReadinessCharacterizationTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         addTeardownBlock { @MainActor in
-            defaults.removePersistentDomain(forName: suite)
+            ScarecrowTestSuite.remove(defaults, suite: suite)
             try? FileManager.default.removeItem(at: directory)
         }
         return ScarecrowMacContentView(

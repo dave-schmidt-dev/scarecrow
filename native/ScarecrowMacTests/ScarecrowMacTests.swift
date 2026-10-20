@@ -2751,7 +2751,7 @@ final class ScarecrowMacTests: XCTestCase {
     func testNearbyRefreshRestoresExplicitUnpairedStateAndStatus() throws {
         let suiteName = "scarecrow-mac-pair-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suiteName) }
         let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)", defaults: defaults)
         let model = ScarecrowMacNearbyViewModel(keychain: keychain)
         model.refresh()
@@ -2764,7 +2764,7 @@ final class ScarecrowMacTests: XCTestCase {
     func testNearbyRefreshExposesStoredPeerNameWithoutReplacingIdentity() throws {
         let suiteName = "scarecrow-mac-pair-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suiteName) }
         let keychain = ScarecrowNearbyKeychain(
             service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)",
             defaults: defaults,
@@ -2804,7 +2804,7 @@ final class ScarecrowMacTests: XCTestCase {
         let suiteName = "scarecrow.tests.library-location.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer {
-            defaults.removePersistentDomain(forName: suiteName)
+            ScarecrowTestSuite.remove(defaults, suite: suiteName)
             try? FileManager.default.removeItem(at: root)
         }
         let persisted = try ScarecrowMacLibraryLocation.validateAndPersist(
@@ -2836,7 +2836,7 @@ final class ScarecrowMacTests: XCTestCase {
 
         let suiteName = "scarecrow-mac-pair-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suiteName) }
         let keychain = ScarecrowNearbyKeychain(service: "com.zerodelta.scarecrow.tests.\(UUID().uuidString)", defaults: defaults)
         let nearby = ScarecrowMacNearbyViewModel(keychain: keychain, recordingsDirectory: first)
         nearby.reconfigure(recordingsDirectory: selected)
