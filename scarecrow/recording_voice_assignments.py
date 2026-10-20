@@ -365,8 +365,8 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
 
     Runs only after the ``.active`` marker is released; a read-only or
     conflicted document is refused without raising. Human and detected names
-    retain separate provenance; automatic names never replace human entry or
-    cluster decisions. With a roster
+    retain separate provenance; no live name replaces a human entry decision or
+    a human cluster name that applies to the line. With a roster
     the automatic member names are written as their own record, and lines the
     owner removed become document deletions (see ``recording_live_publication``),
     so no consumer needs the journal. Returns the receipt, or None when nothing
@@ -427,7 +427,12 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
                 ),
                 {},
             )
-            if automatic_name and cluster.get("provenance") == "human":
+            # A human cluster name stays authoritative: it applies to proven
+            # members, so a live entry row would shadow it; detected names also
+            # yield when membership is unproven.
+            if cluster.get("provenance") == "human" and (
+                automatic_name or entry.membership_proven
+            ):
                 continue
             # Unbound roster placeholders remain unresolved, as before.
             if automatic_name and view.attendees and name not in view.attendees:

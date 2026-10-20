@@ -13,9 +13,15 @@ from scarecrow.live_speaker_labels import JOURNAL_FILENAME
 from scarecrow.recording_document import MAX_HISTORY_BYTES
 from scarecrow.recording_document_history import (
     history_bytes,
+    state_at,
 )
-from scarecrow.recording_document_projection import project_recording_document
+from scarecrow.recording_document_projection import (
+    VOICE_KEY,
+    project_recording_document,
+    scope_key,
+)
 from scarecrow.recording_document_store import RecordingDocumentStore
+from scarecrow.recording_summary_selection import metadata_correction, publish_metadata
 
 SESSION = "2026-10-09_10-00-00_live-speakers"
 N_ENTRIES = 2000
@@ -347,3 +353,126 @@ def test_publication_uses_same_chronological_undo_authority():
     for ops in ([detected, forward, assigned], [detected, assigned, undo, restore]):
         names, _ = rva._live_publication_names(ops, entries)
         assert names == {"a": "Library Leo"}
+
+
+def _cluster_seed(root: Path, *, proven: bool) -> tuple[RecordingDocumentStore, Path]:
+    """Two sys lines in one cluster, with a human cluster name and no entry rows.
+
+    The cluster decision predates the lines' proof (as after a legacy reprocess),
+    so ``recording_voice_assign`` left no per-entry override behind.
+    """
+    session = root / SESSION
+    session.mkdir()
+    events = [
+        {
+            "type": "transcript",
+            "text": f"cluster line {i}",
+            "speaker": "orig",
+            "source": "sys",
+            "elapsed": float(i),
+            "run_id": "run-A",
+            "segment_id": "1",
+            "cluster_label": "SPEAKER_00",
+            "membership_proven": proven,
+        }
+        for i in range(2)
+    ]
+    (session / "transcript.jsonl").write_text(
+        "".join(json.dumps(e) + "\n" for e in events)
+    )
+    ops = [
+        _op("l", op="label", speaker_id="ls:60", name="Live Lena"),
+        _op("a", op="assign", entry_id="line_0", speaker_id="ls:60", scope="turn"),
+    ]
+    (session / JOURNAL_FILENAME).write_text("".join(json.dumps(o) + "\n" for o in ops))
+    store = RecordingDocumentStore(root)
+    doc = store.load_document(SESSION)
+    cluster = {
+        "recording_id": SESSION,
+        "source_sha256": doc.source_sha256,
+        "run_id": "run-A",
+        "segment_id": "1",
+        "cluster_label": "SPEAKER_00",
+        "source": "sys",
+        "remember": False,
+        "provenance": "human",
+        "name": "Cluster Cora",
+    }
+    corrections = state_at(
+        doc.history_checkpoint, doc.base_revision, doc.history, doc.revision
+    )
+    corrections[VOICE_KEY] = metadata_correction(
+        {
+            "assignments": {scope_key("run-A", "1", "sys", "SPEAKER_00"): cluster},
+            "entries": {},
+        }
+    )
+    publish_metadata(store, session, doc, corrections, "cluster-first", "d", "assign")
+    return store, session
+
+
+def test_live_name_never_shadows_a_human_cluster_name(tmp_path):
+    store, session = _cluster_seed(tmp_path, proven=True)
+    assert _speakers(store)["line_0"] == "Cluster Cora"
+    rva.publish_live_speakers(store, SESSION, session_dir=session)
+    assert "line_0" not in store.load_document(SESSION).entry_voice_overrides
+    assert _speakers(store)["line_0"] == "Cluster Cora"
+
+
+def test_live_name_still_publishes_when_the_cluster_name_does_not_apply(tmp_path):
+    store, session = _cluster_seed(tmp_path, proven=False)
+    rva.publish_live_speakers(store, SESSION, session_dir=session)
+    assert _speakers(store)["line_0"] == "Live Lena"
+
+
+def _mk(root: Path, name: str) -> Path:
+    (root / name).mkdir()
+    return root / name
+
+
+def _publish_large(root: Path, encoder_group_size: int | None):
+    """Publish the 2000-line journal, optionally with the per-key (old) encoder."""
+    from scarecrow import recording_document_voice_deltas as deltas
+
+    store, session = _seed(root)
+    ops = [
+        _op("l", op="label", speaker_id="ls:60", name="Human Hana"),
+        _op("a", op="assign", entry_id="line_0", speaker_id="ls:60", scope="following"),
+        _op(
+            "b",
+            op="assign",
+            entry_id="line_1000",
+            speaker_id="ls:60",
+            scope="following",
+        ),
+    ]
+    (session / JOURNAL_FILENAME).write_text("".join(json.dumps(o) + "\n" for o in ops))
+    saved = deltas.MIN_GROUP_SIZE
+    if encoder_group_size:
+        deltas.MIN_GROUP_SIZE = encoder_group_size
+    try:
+        assert rva.publish_live_speakers(store, SESSION, session_dir=session)
+    finally:
+        deltas.MIN_GROUP_SIZE = saved
+    return store, session
+
+
+def test_per_key_history_written_by_older_builds_reads_projects_and_undoes(tmp_path):
+    grouped_store, _ = _publish_large(_mk(tmp_path, "new"), None)
+    legacy_store, legacy_session = _publish_large(_mk(tmp_path, "old"), 10**9)
+    stored = json.loads((legacy_session / "recording_document.json").read_text())
+    change = stored["history"][-1]["details"]["delta"][VOICE_KEY]["value"]
+    assert change["voice_delta_version"] == 1 and "groups" not in change["voice_delta"]
+    new = project_recording_document(grouped_store.load_document(SESSION))
+    old = project_recording_document(legacy_store.load_document(SESSION))
+    for key in ("input_digest", "mapping_digest", "effective_transcript_digest"):
+        assert new[key] == old[key]
+    doc = legacy_store.load_document(SESSION)
+    legacy_store.undo(
+        SESSION,
+        mutation_id="undo-old-encoding",
+        target_revision=0,
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+    )
+    assert legacy_store.load_document(SESSION).entry_voice_overrides == {}
