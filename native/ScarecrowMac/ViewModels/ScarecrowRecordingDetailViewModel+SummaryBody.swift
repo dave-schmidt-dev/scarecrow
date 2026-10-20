@@ -20,10 +20,20 @@ extension ScarecrowRecordingDetailViewModel {
     }
 
     /// Opens an edit of one body section; another open edit finishes first.
+    ///
+    /// A negative index counts from the end. A section after the one being edited waits
+    /// in that form, because the edit may add or remove headings: everything after it
+    /// stays byte for byte, so its position from the end does not move.
     func beginSummarySection(_ index: Int) {
         let body = Self.summaryBody(document?.summaryText ?? "")
+        let count = ScarecrowSummarySections.split(body).count
+        let index = index < 0 ? count + index : index
         guard let edit = ScarecrowSummarySections.edit(body, section: index) else { return }
-        beginInline(kind: "summary", text: edit.text,
-                    entryID: ScarecrowSummarySections.draftID(index), frame: edit.frame)
+        var id = ScarecrowSummarySections.draftID(index)
+        if let draft = inlineDraft, draft.sectionFrame != nil,
+           let open = ScarecrowSummarySections.index(ofDraftID: draft.entryID), index > open {
+            id = ScarecrowSummarySections.draftID(index - count)
+        }
+        beginInline(kind: "summary", text: edit.text, entryID: id, frame: edit.frame)
     }
 }

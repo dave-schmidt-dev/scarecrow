@@ -86,6 +86,22 @@ final class ScarecrowSummarySectionsTests: XCTestCase {
                        "## Summary\nFirst.\n\n## Decisions\nChanged.")
     }
 
+    func testSwitchingAfterAnEditThatAddsAHeadingOpensTheClickedSection() async throws {
+        let store = Store()
+        store.summary = "## Summary\nFirst.\n\n## Decisions\nSecond.\n\n## Next steps\nThird."
+        let model = store.model()
+        await model.select(store.row)
+        model.beginSummarySection(1)
+        model.setInlineText("## Decisions\nChanged.\n\n## Added\nNew.")
+        await model.flushInline()
+        // Autosave leaves the shown body alone until the edit finishes.
+        XCTAssertEqual(Sections.split(ScarecrowRecordingDetailViewModel.summaryBody(model.document?.summaryText ?? "")).count, 3)
+        model.beginSummarySection(2)
+        await waitUntil { model.inlineDraft?.entryID == "section:3" }
+        XCTAssertEqual(model.inlineDraft?.text, "## Next steps\nThird.")
+        XCTAssertEqual(store.receipts.count, 1)
+    }
+
     func testEscapeRestoresTheSectionAndRecoveryEditsTheWholeBody() async throws {
         let store = Store()
         store.summary = "## Summary\nFirst.\n\n## Decisions\nSecond."
