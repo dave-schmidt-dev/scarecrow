@@ -6,9 +6,9 @@ credentials, queries, fragments, paths, and every other scheme. The transport
 uses ``http.client`` directly: it never reads proxy environment variables,
 never follows redirects, never sends credentials, enforces a finite total
 deadline, supports cancellation, and caps the response size. The listener
-must be owned by the current user: the accepted server-side socket is verified
-before any request byte is sent, so a squatting process of another user never
-receives a transcript.
+must be owned by the current user: the listening socket's owner is looked up
+by port (never by walking every process) and verified before any request byte
+is sent, so a squatting process of another user never receives a transcript.
 """
 
 from __future__ import annotations
@@ -16,14 +16,13 @@ from __future__ import annotations
 import http.client
 import os
 import re
+import subprocess
 import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from urllib.parse import urlsplit
-
-import psutil
 
 
 class ServiceError(Exception):
@@ -105,68 +104,87 @@ class CancelToken:
         closer()
 
 
-_PEER_POLL_SECONDS = 0.02
+_PEER_POLL_SECONDS = 0.05
 # A real local service accepts at once; a short window keeps an untrusted
-# listener from pinning a long generation timeout in a psutil polling loop.
-_PEER_VERIFY_SECONDS = 2.0
+# listener from pinning a long generation timeout in a lookup polling loop.
+# The window also has to cover one ``lsof`` spawn on a heavily loaded host.
+_PEER_VERIFY_SECONDS = 5.0
+_LSOF = "/usr/sbin/lsof"
 
 
-def _peer_owned_by_current_user(local: tuple, endpoint: Endpoint) -> bool:
-    """Return True if the accepted peer socket belongs to a process of this user.
+def _listener_uids(port: int, timeout: float) -> set[int] | None:
+    """Return the uids of the processes listening on loopback TCP ``port``.
 
-    ``local`` is our client socket's ``(host, port)``. The server side of that
-    connection is the TCP entry whose local address is ``endpoint`` and whose
-    remote address is ``local``; its owning process must have our effective uid.
-    Fails closed: a process whose connections cannot be read is skipped, and
-    an error enumerating processes returns False.
+    A direct per-port lookup (``lsof -iTCP:<port> -sTCP:LISTEN``) replaces the
+    old walk over every process, whose cost grew with host load and made the
+    bound unreachable at high load average. ``-b`` and ``-w`` keep lsof from
+    blocking on or warning about unreachable network mounts. Unprivileged
+    lsof only reports this user's processes, so a foreign-owned listener
+    yields an empty set.
+
+    Returns ``None`` when the lookup itself failed or timed out.
     """
-    euid = os.geteuid()
-    want_local = (endpoint.host, endpoint.port)
+    if timeout <= 0:
+        return None
     try:
-        for proc in psutil.process_iter(["uids"]):
-            uids = proc.info.get("uids")
-            if uids is None or uids.effective != euid:
-                continue
+        result = subprocess.run(
+            [_LSOF, "-nP", "-b", "-w", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpu"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # lsof exits 1 with no output when nothing matches: a valid empty answer.
+    if result.returncode not in (0, 1):
+        return None
+    uids: set[int] = set()
+    for line in result.stdout.splitlines():
+        if line.startswith("u"):
             try:
-                connections = proc.net_connections(kind="tcp")
-            except Exception:
-                # One unreadable process (macOS can raise RuntimeError, not
-                # only AccessDenied) must not hide the listener; skipping
-                # can only miss a match, never invent one.
-                continue
-            for conn in connections:
-                if (
-                    conn.laddr
-                    and conn.raddr
-                    and tuple(conn.laddr[:2]) == want_local
-                    and tuple(conn.raddr[:2]) == local
-                ):
-                    return True
-    except Exception:  # fail closed on any lookup error
-        return False
-    return False
+                uids.add(int(line[1:]))
+            except ValueError:
+                return None
+    return uids
+
+
+def _listener_owned_by_current_user(endpoint: Endpoint, timeout: float) -> bool | None:
+    """Classify the loopback listener on ``endpoint``'s port by owner.
+
+    Returns True when every listener on the port has our effective uid,
+    False when none is visible to this user or any belongs to another uid
+    (definitively untrusted), and None when the lookup itself failed or timed
+    out (retryable; callers must still treat it as untrusted at the bound).
+    """
+    uids = _listener_uids(endpoint.port, timeout)
+    if uids is None:
+        return None
+    return bool(uids) and uids == {os.geteuid()}
 
 
 def _verify_peer(
-    connection: http.client.HTTPConnection,
     endpoint: Endpoint,
     deadline: float,
     cancel: CancelToken,
 ) -> None:
-    """Poll until the connected listener is proven user-owned, or raise.
+    """Prove the connected listener is user-owned, or raise.
 
-    Bounded by ``_PEER_VERIFY_SECONDS``, ``deadline`` (monotonic) and
-    ``cancel``; never sleeps past them.
+    A definite foreign or missing owner is refused at once; a failed or
+    timed-out lookup is retried until ``_PEER_VERIFY_SECONDS``, ``deadline``
+    (monotonic) or ``cancel``, never sleeping past them, and then fails closed.
     """
     deadline = min(deadline, time.monotonic() + _PEER_VERIFY_SECONDS)
-    local = tuple(connection.sock.getsockname()[:2])
     while True:
         if cancel.cancelled:
             raise ServiceError("cancelled")
-        if _peer_owned_by_current_user(local, endpoint):
+        owned = _listener_owned_by_current_user(
+            endpoint, max(deadline - time.monotonic(), 0.0)
+        )
+        if owned:
             return
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if owned is False or remaining <= 0:
             break
         # Event.wait wakes immediately on cancel instead of sleeping it out.
         cancel._event.wait(min(_PEER_POLL_SECONDS, remaining))
@@ -230,7 +248,7 @@ def request(
     try:
         try:
             connection.connect()
-            _verify_peer(connection, endpoint, deadline, cancel)
+            _verify_peer(endpoint, deadline, cancel)
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
             status = response.status
