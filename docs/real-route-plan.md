@@ -390,7 +390,57 @@ Original spec:
 
 ### M5: Picker identities and UX (Mac, CLEAR)
 
-- **Grouping:** use M1's helper findings to decide how one picker row maps to bundle
+**Status (2026-10-20): implemented; the gate stays closed. Browser and conferencing
+helpers are not yet observed on hardware (M6 verifies Chrome, Zoom, Meet).**
+
+- **Grouping, derived from data.** The HAL observation has no path, so
+  `scarecrow/app_bundle_resolver.py` adds one: libproc `proc_pidpath` gives the
+  executable path, the outermost `*.app` component names the containing bundle, and
+  its `Contents/Info.plist` gives the row's bundle id and display name (read once
+  per bundle per pass, best effort). `strict_process_observations` attaches
+  `app_bundle_id` and `app_name` to each `AppObservation`; an injected API gets no
+  resolver unless it supplies one, so tests never touch real processes. No helper
+  bundle id is listed anywhere. The wire files are untouched (the wire-surface
+  check matches); the new `name` and `helper_bundle_ids` keys ride inside the
+  existing inventory app dicts.
+- **Real-process check (read-only, 2026-10-20).** The resolver, run on live Signal
+  and Slack pids, maps Signal's `Signal Helper` and `Signal Helper (Renderer)`
+  processes (the M1 receipt's `org.whispersystems.signal-desktop.helper` and
+  `.helper.Renderer`) to `org.whispersystems.signal-desktop`, and Slack's helpers
+  (`com.tinyspeck.slackmacgap.helper`) to `com.tinyspeck.slackmacgap`. Signal's
+  parent id was never observed in the HAL list, so the row's id comes from the
+  bundle, not from an observed process.
+- **Routing set.** One picker row is the top-level app. Preferences keep only the
+  top-level id. `AudioAppInventory.routing_bundle_ids` expands it inside
+  `compile_description` to that id plus every observed helper bundle id (and is
+  fenced to the inventory revision); the tap readback compares the full set. A
+  helper that appears later changes the next description through the existing
+  process-list refresh. `_routing_details` publishes the pick through
+  `selection_from_routing`, because the Mac wire validator requires the applied
+  selection to equal the saved one. A partial readback is shown as raw ids, never as
+  the app applied. A group with any process of our own bundle is unselectable, and
+  its ids join the self set.
+- **Picker UX (CLEAR 2, 4, 7, 12).** One status line: "App selection applied",
+  "Updating app selection…", or "App selection failed: system audio off" (the old
+  "active" and "failed; system audio unavailable" wording is gone from the Mac app,
+  tests and the UI-test source). Failure alone uses the error color. The echo note
+  is one line replacing the old one: "Playback left out of system audio may echo
+  into the microphone." Rows show the app name, with the bundle id only when no name
+  is known, and "includes N helpers". Missing selections, unknown activity and
+  unavailable rows still show. Activity is worded "at last check", with one line
+  that it updates when an app starts or quits, because the cache refreshes only on
+  process and workspace events and not at all while recording in All mode.
+- **Tests.** `tests/test_audio_app_grouping.py`, `tests/test_app_bundle_resolver.py`
+  and a helper case in `tests/test_real_route_chain.py` (include and exclude);
+  Swift: `ScarecrowCaptureRoutingPickerTests`, a mounted-popover test in
+  `ScarecrowCaptureRenderTests` and a wire-validation test in
+  `ScarecrowCaptureColdStartRoutingTests`. No XCUITest ran;
+  `ScarecrowMacVisibleJourneys.swift` has the new status strings but was not run.
+- **Left for M6:** real Chrome, Zoom and Meet grouping; whether an audio helper
+  that starts after the pick is routed in time (the next process-list refresh
+  re-applies, but the interval is unmeasured).
+
+- **Grouping (original spec):** use M1's helper findings to decide how one picker row maps to bundle
   IDs. For example, does "Google Chrome" need its helper bundle IDs, and do Zoom and
   Teams helpers play the call audio? Grouping, if needed, lives in Python
   (`audio_app_inventory.py`, 449 lines), so the readback compares the full set. The Mac

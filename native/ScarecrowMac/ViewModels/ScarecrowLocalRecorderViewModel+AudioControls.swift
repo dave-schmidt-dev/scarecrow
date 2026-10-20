@@ -71,6 +71,11 @@ extension ScarecrowLocalRecorderViewModel: ScarecrowCaptureControlsHost {
     public var supportsCapturePreferences: Bool { captureControls.supportsCapturePreferences }
     public var supportsRoutingDetails: Bool { captureControls.supportsRoutingDetails }
     public var captureRoutingLabel: String { captureControls.captureRoutingLabel }
+    var captureRoutingStatus: (text: String, kind: ScarecrowCaptureControlsModel.RoutingStatusKind) {
+        captureControls.captureRoutingStatus
+    }
+    var captureInventoryFreshnessNote: String? { captureControls.captureInventoryFreshnessNote }
+    func captureAppCaption(_ app: ScarecrowCaptureApp) -> String { captureControls.captureAppCaption(app) }
     public var isAppRoutingUnavailable: Bool { captureControls.isAppRoutingUnavailable }
     public var offeredCaptureRoutingModes: [ScarecrowCaptureRoutingMode] { captureControls.offeredCaptureRoutingModes }
     public var needsCaptureRoutingReset: Bool { captureControls.needsCaptureRoutingReset }

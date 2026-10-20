@@ -403,7 +403,7 @@ class AudioAppInventory:
                 "apps": [grouped[key] for key in sorted(grouped)],
                 "diagnostics": diagnostics,
                 "identity_matching": (
-                    "exact_bundle_id; helpers group only by containing top-level app"
+                    "exact_bundle_id; shared helpers are separate identities"
                 ),
             }
 

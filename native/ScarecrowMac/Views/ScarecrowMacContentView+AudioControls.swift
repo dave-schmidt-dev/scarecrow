@@ -146,15 +146,18 @@ struct ScarecrowCaptureAudioPopover: View {
                 }
                 if model.desiredRoutingMode != .all {
                     Text(model.captureInventoryLabel).foregroundStyle(Color.scarecrowTextSecondary)
+                    if let freshness = model.captureInventoryFreshnessNote {
+                        notice(freshness, id: "scarecrow.audio.routing.freshness", font: .caption,
+                               textColor: NSColor(Color.scarecrowTextSecondary))
+                    }
                     ForEach(model.captureApps) { app in
                         let selected = app.bundleID.map {
                             model.selectedCaptureApps(mode: model.desiredRoutingMode).contains($0)
                         } ?? false
                         Toggle(isOn: Binding(get: { selected }, set: { model.selectCaptureApp(app, selected: $0) })) {
                             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                                Text(app.bundleID ?? "Unattributed audio").textSelection(.enabled)
-                                Text(app.running == false ? "Not running" : app.outputActive == true ? "Playing audio"
-                                     : app.outputActive == false ? "Not playing audio" : "Audio activity unknown")
+                                Text(app.displayName).textSelection(.enabled)
+                                Text(model.captureAppCaption(app))
                                     .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
                             }
                         }
@@ -163,11 +166,13 @@ struct ScarecrowCaptureAudioPopover: View {
                     }
                 }
             }
-            notice(model.captureRoutingLabel, id: "scarecrow.audio.routing.status", font: .callout,
-                   textColor: NSColor(Color.scarecrowTextSecondary))
+            let status = model.captureRoutingStatus
+            notice(status.text, id: "scarecrow.audio.routing.status", font: .callout,
+                   textColor: NSColor(status.kind == .failed ? Color.scarecrowError : Color.scarecrowTextSecondary))
             if model.desiredRoutingMode != .all, !model.isAppRoutingUnavailable {
-                Text("Filters direct system audio. Other playback may still reach the microphone.")
-                    .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                notice(ScarecrowCaptureControlsModel.routingEchoDisclosure,
+                       id: "scarecrow.audio.routing.echo", font: .caption,
+                       textColor: NSColor(Color.scarecrowTextSecondary))
             }
         }
     }

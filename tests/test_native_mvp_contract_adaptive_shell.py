@@ -317,7 +317,7 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "Text(model.effectiveSessionName)" in layout
     assert '"scarecrow.capture.name"' in layout
     audio = (native / "Views/ScarecrowMacContentView+AudioControls.swift").read_text()
-    assert "notice(model.captureRoutingLabel" in audio
+    assert "notice(status.text" in audio
     assert 'id: "scarecrow.audio.routing.status"' in audio
     for selector in (
         "model.selectRoutingMode",

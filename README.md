@@ -775,6 +775,26 @@ teardown, rebuild, segment rotation, AEC recovery tier, stop and close, before a
 new handle is bound. After a device-switch rebuild nothing qualifies the new tap
 until the routing binding is re-bound to it.
 
+The picker shows one row per top-level app (REAL-ROUTE M5). The grouping is
+derived, not listed: `scarecrow/app_bundle_resolver.py` maps each audio process's
+executable path (libproc) to the outermost `.app` that contains it and reads that
+bundle's `Info.plist` for the row's bundle id and name, so a helper inside
+`Foo.app/Contents/...` folds into the Foo row. The saved selection stays the
+top-level id; `AudioAppInventory.routing_bundle_ids` expands it at reconcile time to
+that id plus every helper bundle id observed inside the bundle, and the tap readback
+compares the whole set. The wire publishes the pick, not the expansion
+(`selection_from_routing`), and shows a partial readback as raw ids rather than as
+the app applied. A process that does not resolve (no path, no `.app`, unreadable
+plist) stays its own exact-identifier row. Any process in Scarecrow's own bundle
+makes the whole row unselectable. The inventory refreshes only on process and
+workspace events (at idle, or when a filter changes while recording), so the Audio
+popover words activity as "at last check" and says the list updates when an app
+starts or quits; it never claims live activity. The status line reads applied,
+updating, or failed (system audio off), and one line notes that playback left out of
+system audio may echo into the microphone. The M6 owner run verifies grouping on
+real Chrome, Zoom and Meet; until then browser and conferencing helpers are
+unobserved.
+
 `ROUTING_HOST_GATE_OPEN` remains false. Fresh **All** capture retains the existing
 unfiltered/AEC path without requiring app inventory or filter qualification. A
 failed include/exclude operation fences system delivery instead of silently

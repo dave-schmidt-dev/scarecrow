@@ -60,34 +60,49 @@ final class ScarecrowCaptureControlsModel: ObservableObject {
     private var routingDetailsPayload: [String: String] {
         supportsRoutingDetails ? ["routing_details_version": "1"] : [:]
     }
-    var captureRoutingLabel: String {
-        if isLoadingCapturePreferences { return "Checking app audio selection…" }
+    /// How the picker's one status line reads the owner's routing state.
+    enum RoutingStatusKind: Equatable { case applied, updating, failed, other }
+    static let routingAppliedLabel = "App selection applied"
+    static let routingUpdatingLabel = "Updating app selection…"
+    static let routingFailedLabel = "App selection failed: system audio off"
+    /// Applied, updating or failed (system audio off), from the recorder's routing state; every
+    /// other situation (unknown, unsupported, saved-only) is `.other` and shows no verdict color.
+    var captureRoutingStatus: (text: String, kind: RoutingStatusKind) {
+        if isLoadingCapturePreferences { return ("Checking app audio selection…", .updating) }
         if captureSnapshot != nil, captureSnapshot?.preferences?.schemaVersion != 1 {
-            return "App routing preferences unavailable on this recorder"
+            return ("App routing preferences unavailable on this recorder", .other)
         }
         if captureRefreshRequired {
             if captureIntent.routingMode != nil || captureIntent.includeBundleIDs != nil
                 || captureIntent.excludeBundleIDs != nil {
-                return "Selection pending; app audio status unknown; refresh required"
+                return ("Selection pending; app audio status unknown; refresh required", .other)
             }
-            return "App audio status unknown; refresh required"
+            return ("App audio status unknown; refresh required", .other)
         }
         if queuedCaptureEdit?.routingMode != nil || queuedCaptureEdit?.includeBundleIDs != nil
-            || queuedCaptureEdit?.excludeBundleIDs != nil { return "Updating app selection…" }
+            || queuedCaptureEdit?.excludeBundleIDs != nil { return (Self.routingUpdatingLabel, .updating) }
         if captureRequest?.command == "capture_preferences_update",
            captureIntent.routingMode != nil || captureIntent.includeBundleIDs != nil || captureIntent.excludeBundleIDs != nil {
-            return "Updating app selection…"
+            return (Self.routingUpdatingLabel, .updating)
         }
-        guard captureSnapshot != nil else { return "App audio status unknown; refresh required" }
-        if needsCaptureRoutingReset { return Self.routingUnavailableNotice }
+        guard captureSnapshot != nil else { return ("App audio status unknown; refresh required", .other) }
+        if needsCaptureRoutingReset { return (Self.routingUnavailableNotice, .failed) }
         switch captureSnapshot?.routing?.state {
-        case "active": return "App selection active"
-        case "pending": return "Updating app selection…"
-        case "failed": return "App selection failed; system audio unavailable"
-        default: return captureSnapshot?.preferences?.routingMode == .all ? "System audio includes all apps." : "Selection saved; app filtering unavailable"
+        case "active": return (Self.routingAppliedLabel, .applied)
+        case "pending": return (Self.routingUpdatingLabel, .updating)
+        case "failed": return (Self.routingFailedLabel, .failed)
+        default:
+            return (captureSnapshot?.preferences?.routingMode == .all ? "System audio includes all apps."
+                    : "Selection saved; app filtering unavailable", .other)
         }
     }
+    var captureRoutingLabel: String { captureRoutingStatus.text }
     static let routingUnavailableNotice = "System audio off: app filtering unavailable"
+    /// Shown once under the filter controls: filtering changes the echo canceller's reference, so
+    /// playback left out of system audio is cancelled less and can reach the microphone.
+    static let routingEchoDisclosure = "Playback left out of system audio may echo into the microphone."
+    /// The inventory refreshes when apps start or quit, so activity is never a live meter.
+    static let inventoryFreshnessNote = "Activity updates when an app starts or quits."
     /// The recorder reported that Only/Except can never filter system audio here.
     var isAppRoutingUnavailable: Bool { captureSnapshot?.appRoutingAvailable == false }
     var offeredCaptureRoutingModes: [ScarecrowCaptureRoutingMode] {
@@ -152,12 +167,26 @@ final class ScarecrowCaptureControlsModel: ObservableObject {
             return "App inventory \(inventory.availability ?? "unknown"): \(inventory.error ?? "freshness unknown")"
         }
         if (inventory.apps ?? []).contains(where: { $0.isSelectable && $0.outputActive == true }) {
-            return "Apps playing audio"
+            return "Apps playing audio at last check"
         }
         if (inventory.apps ?? []).contains(where: { $0.isSelectable && $0.outputActive == nil }) {
             return "Output eligibility unknown"
         }
-        return "No eligible output active; microphone permission and silence are separate"
+        return "No eligible output active at last check; microphone permission and silence are separate"
+    }
+    /// One line saying how fresh the list is; nil when there is no available list to qualify.
+    var captureInventoryFreshnessNote: String? {
+        guard supportsCapturePreferences, captureSnapshot?.inventory?.availability == "available" else { return nil }
+        return Self.inventoryFreshnessNote
+    }
+    /// The row's secondary line: running state and last-seen activity, plus folded helpers.
+    /// Activity is a snapshot from the last app launch or quit, so it is worded as such.
+    func captureAppCaption(_ app: ScarecrowCaptureApp) -> String {
+        let state = app.running == false ? "Not running" : app.outputActive == true ? "Playing audio at last check"
+            : app.outputActive == false ? "Silent at last check" : "Audio activity unknown"
+        let helpers = app.helperBundleIDs?.count ?? 0
+        guard helpers > 0 else { return state }
+        return "\(state) · includes \(helpers) helper\(helpers == 1 ? "" : "s")"
     }
     func desiredGain(source: String) -> ScarecrowCaptureGainPreset? {
         source == "mic" ? captureIntent.micGain ?? captureSnapshot?.preferences?.micGain

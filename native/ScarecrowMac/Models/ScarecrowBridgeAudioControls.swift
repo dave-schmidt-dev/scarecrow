@@ -44,7 +44,14 @@ public struct ScarecrowCaptureApp: Codable, Equatable, Sendable, Identifiable {
     public let running: Bool?
     public let outputActive: Bool?
     public let selectable: Bool?
+    /// The top-level app's display name, when the recorder could resolve its bundle.
+    public var name: String? = nil
+    /// Bundle ids of helper processes folded into this row, so one row stands for the whole app.
+    public var helperBundleIDs: [String]? = nil
     public var id: String { bundleID ?? "unattributed:\((pids ?? []).map(String.init).joined(separator: ","))" }
+
+    /// What the picker calls this row: the app's name, else its bundle id.
+    public var displayName: String { name ?? bundleID ?? "Unattributed audio" }
 
     /// Display eligibility only; this never establishes runtime routing support.
     public var isSelectable: Bool {
@@ -53,8 +60,9 @@ public struct ScarecrowCaptureApp: Codable, Equatable, Sendable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case bundleID = "bundle_id"
-        case pids, running, selectable
+        case pids, running, selectable, name
         case outputActive = "output_active"
+        case helperBundleIDs = "helper_bundle_ids"
     }
 }
 
@@ -318,6 +326,9 @@ enum ScarecrowCaptureWire {
               (snapshot.inventory?.apps ?? []).allSatisfy({ app in
                   (app.bundleID == nil ? app.selectable != true : app.bundleID!.utf8.count <= 512)
                       && (app.pids ?? []).count <= 512 && (app.pids ?? []).allSatisfy({ $0 >= 0 })
+                      && (app.name?.utf8.count ?? 0) <= 255
+                      && (app.helperBundleIDs ?? []).count <= 256
+                      && (app.helperBundleIDs ?? []).allSatisfy({ !$0.isEmpty && $0.utf8.count <= 255 })
               }) else { throw ScarecrowBridgeClientError.invalidFrame }
         let gains = [snapshot.gain?.mic?.desired, snapshot.gain?.mic?.applied,
                      snapshot.gain?.sys?.desired, snapshot.gain?.sys?.applied].compactMap { $0 }

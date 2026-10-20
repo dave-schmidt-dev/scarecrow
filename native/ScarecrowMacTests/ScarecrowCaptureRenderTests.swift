@@ -157,6 +157,38 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
         }
     }
 
+    /// REAL-ROUTE M5: the status line, freshness note and the single echo disclosure, mounted.
+    func testMountedPickerShowsStatusLineAndOneEchoDisclosure() throws {
+        var colors: [String: NSColor?] = [:]
+        for (state, line) in [("active", "App selection applied"), ("pending", "Updating app selection…"),
+                              ("failed", "App selection failed: system audio off")] {
+            let model = CaptureFakeBridge.model(CaptureFakeBridge())
+            model.captureSnapshot = try RoutingPickerPayload.snapshot(state: state)
+            let host = NSHostingView(rootView: ScarecrowCaptureAudioPopover(model: model))
+            host.frame = NSRect(x: 0, y: 0, width: 380, height: 900)
+            let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer { window.contentView = nil; window.close() }
+            host.layoutSubtreeIfNeeded()
+            let shown = displayedAudioText(in: host)
+            let fields = descendants(host).compactMap { $0 as? NSTextField }
+            func count(_ id: String) -> Int { fields.filter { $0.accessibilityIdentifier() == id }.count }
+            XCTAssertTrue(shown.contains(line), "\(state): \(shown)")
+            XCTAssertEqual(count("scarecrow.audio.routing.status"), 1)
+            XCTAssertEqual(count("scarecrow.audio.routing.echo"), 1, "One disclosure, not repeated")
+            XCTAssertTrue(shown.contains(ScarecrowCaptureControlsModel.routingEchoDisclosure))
+            XCTAssertTrue(shown.contains(ScarecrowCaptureControlsModel.inventoryFreshnessNote))
+            // Row titles are SwiftUI-native Toggles the AppKit walk cannot see; the grouped rows are
+            // asserted on the view model in ScarecrowCaptureRoutingPickerTests.
+            let status = try XCTUnwrap(fields.first { $0.accessibilityIdentifier() == "scarecrow.audio.routing.status" })
+            colors[state] = status.textColor
+        }
+        // Only the failure reads as an error; applied and updating share the quiet color.
+        XCTAssertNotEqual(colors["failed"], colors["active"])
+        XCTAssertEqual(colors["pending"], colors["active"])
+    }
+
     func testActualPopoverBoundsAndAccessibleOwnerActionsAtBothWidths() async throws {
         for width in [380, 280] {
             let bridge = CaptureFakeBridge()
@@ -446,40 +478,7 @@ final class ScarecrowCaptureRenderTests: XCTestCase {
         XCTAssertEqual(input.numberOfItems, 0)
     }
 
-    /// Collect exact strings only from the mounted AppKit and SwiftUI accessibility trees.
-    private func displayedAudioText(in root: NSView) -> [String] {
-        var seen = Set<ObjectIdentifier>()
-        var text: [String] = []
-        func value(_ object: NSObject, _ name: String) -> AnyObject? {
-            let selector = NSSelectorFromString(name)
-            guard object.responds(to: selector) else { return nil }
-            return object.perform(selector)?.takeUnretainedValue()
-        }
-        func walk(_ object: NSObject, depth: Int) {
-            guard depth < 32, seen.count < 2_000, seen.insert(ObjectIdentifier(object)).inserted else { return }
-            for key in ["accessibilityLabel", "accessibilityValue"] {
-                let actual = value(object, key)
-                if let string = actual as? String { text.append(string) }
-                else if let string = actual as? NSAttributedString { text.append(string.string) }
-            }
-            if let view = object as? NSView {
-                for child in view.subviews { walk(child, depth: depth + 1) }
-                for child in NSAccessibility.unignoredChildren(from: view.subviews) as? [NSObject] ?? [] {
-                    walk(child, depth: depth + 1)
-                }
-            }
-            for key in ["accessibilityChildren", "accessibilityVisibleChildren", "accessibilityChildrenInNavigationOrder"] {
-                for child in value(object, key) as? [NSObject] ?? [] { walk(child, depth: depth + 1) }
-            }
-            if let actual = NSAccessibility.unignoredDescendant(of: object) as? NSObject,
-               actual !== object { walk(actual, depth: depth + 1) }
-        }
-        // SwiftUI may ignore NSHostingView; the owned fixture window is its AX entry point.
-        // Never traverse NSApplication or another window.
-        if let window = root.window { walk(window, depth: 0) }
-        walk(root, depth: 0)
-        return text
-    }
+    private func displayedAudioText(in root: NSView) -> [String] { ScarecrowCaptureAXText.strings(in: root) }
 
     func testLiveMirrorTranscriptRendersWithTwoSources() throws {
         let bridge = CaptureFakeBridge()
