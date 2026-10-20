@@ -113,7 +113,7 @@ final class ScarecrowRecordingDefaultsSettingsTests: XCTestCase {
         var host = mount(model, width: 380)
         await ScarecrowHostingAccessibility.drain(host)
         var toggle = try await element(id, in: host)
-        XCTAssertEqual(String(describing: ScarecrowHostingAccessibility.value(toggle, "accessibilityValue") ?? ""), "1")
+        XCTAssertEqual(axText(toggle), "1")
         XCTAssertTrue(ScarecrowHostingAccessibility.text(in: host).contains("Manual titles are always kept."))
 
         try await press(id, in: host)
@@ -123,7 +123,7 @@ final class ScarecrowRecordingDefaultsSettingsTests: XCTestCase {
         host = mount(model, width: 380)
         await ScarecrowHostingAccessibility.drain(host)
         toggle = try await element(id, in: host)
-        XCTAssertEqual(String(describing: ScarecrowHostingAccessibility.value(toggle, "accessibilityValue") ?? ""), "0")
+        XCTAssertEqual(axText(toggle), "0")
     }
 
     func testMicSaveFailureKeepsDraftAndShowsError() async throws {
@@ -285,6 +285,10 @@ final class ScarecrowRecordingDefaultsSettingsTests: XCTestCase {
                       "Mounted editor does not expose its native AppKit text control: \(identifier)")
         await ScarecrowHostingAccessibility.drain(host)
         XCTAssertEqual(ScarecrowHostingAccessibility.value(field, "accessibilityValue") as? String, value)
+    }
+
+    private func axText(_ control: NSObject) -> String {
+        ScarecrowHostingAccessibility.value(control, "accessibilityValue").map { "\($0)" } ?? ""
     }
 
     private func isEnabled(_ identifier: String, in host: NSView) async throws -> Bool {
