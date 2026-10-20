@@ -126,6 +126,11 @@ tolerance). A stall over 100 ms that loses no frames re-anchors late; up to
 about one second of audio can then be off by the stall until the window
 corrects it. `frame_to_monotonic_ns(entry, frame)` maps a frame.
 
+The library's Mixed playback reads `mixed_alignment.json`, a verdict rederived
+from this file each time an asset finishes (`scarecrow/session/mixed_alignment.py`):
+one constant Mic/System offset, qualified only for one unsegmented asset per
+source whose anchors all stay within 20 ms combined of a straight line.
+
 A recording without the file (all older ones) reads exactly as before; a
 malformed or mismatched file is refused (`ArchiveSpanError`), never guessed
 around. Live-device accuracy is not yet qualified on hardware.

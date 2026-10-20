@@ -1361,8 +1361,18 @@ Recordings supports title/corrected-transcript search, lifecycle filters, a coun
 matching the query, retained selection and reading position, and Transcript/Summary
 detail. Playback and Share Audio consume every ordered segment of the selected
 Mic or System channel. Seeking uses measured audio durations; unknown duration
-or unavailable inventory does not invent a global clock or mixed channel.
-Active, incomplete, processing and recovery rows remain guarded.
+or unavailable inventory does not invent a global clock. A recording with both
+sources also shows Mixed: one Mic file and one System file on one timeline with
+the same scrubber, the later source shifted by the offset in
+`mixed_alignment.json` (schema `scarecrow.mixed_alignment.v1`,
+`scarecrow/session/mixed_alignment.py`). That verdict is derived from
+`archive_alignment.json` each time an asset finishes and is qualified only for
+exactly one complete Mic and one System asset whose host-clock anchors all stay
+within 20 ms combined of a straight line (no segment rotation, pause, dropped
+write or lost system audio). The app also refuses a verdict whose files changed.
+Otherwise Mixed is disabled and its tooltip says why; recordings made before the
+verdict existed stay unavailable. Active, incomplete, processing and recovery rows
+remain guarded.
 
 #### Effective snapshot, edits and receipts
 
