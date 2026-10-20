@@ -2,6 +2,7 @@
 
 import pytest
 
+from scarecrow.recording_export.render import _escape
 from scarecrow.task_lines import (
     TaskLine,
     format_checkbox,
@@ -9,6 +10,7 @@ from scarecrow.task_lines import (
     parse_checkbox,
     split_owner,
 )
+from tests.test_human_summary_compose import md
 from tests.test_recording_effective_snapshot import save, seal, seed
 
 # Same cases as ScarecrowTaskRowsTests.testSharedGrammarVectors.
@@ -75,6 +77,13 @@ def test_rows_edit_round_trips_through_a_sealed_summary(tmp_path):
     text = (session / "summary_versions/human-1-test/summary.md").read_text()
     section = text.split("## Action Items\n\n", 1)[1].splitlines()
     assert [parse_checkbox(line) for line in section] == rows
+    assert "Original task" not in text
+    export = md(store.snapshot_for_job("recording", 1)).content.decode()
+    tasks = export.split("## Tasks\n\n", 1)[1].split("\n\n", 1)[0]
+    # Markdown export escapes task text; done state and owners carry through.
+    assert tasks.splitlines() == [
+        f"- [{'x' if row.done else ' '}] {_escape(row.task)}" for row in rows
+    ]
 
 
 def test_last_row_removed_gives_zero_tasks(tmp_path):

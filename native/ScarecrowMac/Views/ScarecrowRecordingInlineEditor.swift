@@ -20,7 +20,7 @@ struct ScarecrowRecordingInlineEditor: View {
                     .frame(minHeight: kind == "summary" ? 180 : 72)
                     .focused($focused)
                     .disabled(!detail.inlineCanType)
-                    .accessibilityLabel(kind == "tasks" ? "Edit tasks, one per line" : "Edit \(entry?.entryType == "note" ? "archived note wording" : kind)")
+                    .accessibilityLabel("Edit \(entry?.entryType == "note" ? "archived note wording" : kind)")
                     .accessibilityIdentifier("scarecrow.recording.inline.\(kind).editor")
                     .onExitCommand { Task { await detail.escapeInline() } }
                     .onAppear { focused = true }
@@ -28,7 +28,7 @@ struct ScarecrowRecordingInlineEditor: View {
                         if !value { Task { await detail.flushInline(seal: true) } }
                     }
             } else {
-                Text(text.isEmpty ? (kind == "tasks" ? "Add tasks…" : "Add \(kind)…") : text)
+                Text(text.isEmpty ? "Add \(kind)…" : text)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                     .onTapGesture { detail.beginInline(kind: kind, text: text, entry: entry) }

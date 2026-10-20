@@ -48,7 +48,9 @@ final class ScarecrowRecordingInlineEditingTests: XCTestCase {
                         with: "", options: .regularExpression)
                         .replacingOccurrences(of: #"\s+\z"#, with: "", options: .regularExpression)
                     if !tasks.isEmpty {
-                        let section = "## Action Items\n\n" + tasks.map { "- [ ] " + $0 }.joined(separator: "\n")
+                        let done = Set(durablePayload["done"] as? [Int] ?? [])
+                        let section = "## Action Items\n\n" + tasks.enumerated()
+                            .map { (done.contains($0.offset) ? "- [x] " : "- [ ] ") + $0.element }.joined(separator: "\n")
                         body += (body.isEmpty ? "" : "\n\n") + section
                     }
                     summaryText = body + (footer.isEmpty ? "\n" : footer)
@@ -233,10 +235,12 @@ final class ScarecrowRecordingInlineEditingTests: XCTestCase {
             let store = Store(), model = store.model()
             await model.select(store.row)
             model.beginInline(kind: kind, text: "Original", entry: kind == "transcript" ? model.entries[0] : nil)
-            model.setInlineText("Latest human text"); await model.flushInline()
+            // A tasks draft is its rows; recovery rebuilds them from the effective summary.
+            let typed = kind == "tasks" ? ScarecrowTaskRows.draftText([ScarecrowTaskRow(text: "Latest human text")]) : "Latest human text"
+            model.setInlineText(typed); await model.flushInline()
             let restored = store.model(); await restored.select(store.row)
             XCTAssertEqual(restored.inlineDraft?.intentID, model.inlineDraft?.intentID)
-            XCTAssertEqual(restored.inlineDraft?.text, "Latest human text")
+            XCTAssertEqual(restored.inlineDraft?.text, typed)
             XCTAssertEqual(restored.inlineStatus, "Saved")
             XCTAssertEqual(store.requests.count, 1)
             await restored.flushInline(seal: true)
@@ -316,14 +320,16 @@ final class ScarecrowRecordingInlineEditingTests: XCTestCase {
             await model.select(store.row)
             let text = ScarecrowRecordingDetailViewModel.taskLines(try XCTUnwrap(model.document?.summaryText))
             XCTAssertEqual(text, fixture.tasks)
-            model.beginInline(kind: "tasks", text: text.joined(separator: "\n"))
-            let edited = fixture.tasks + ["Owner addition"]
-            model.setInlineText(edited.joined(separator: "\n"))
+            let done = model.taskRows.indices.filter { model.taskRows[$0].done }
+            XCTAssertTrue(model.editTaskRows { $0.append(ScarecrowTaskRow(owner: "Ana", text: "Owner addition")) })
+            let edited = fixture.tasks + ["(Ana) Owner addition"]
             await model.flushInline()
             XCTAssertEqual(store.durablePayload["tasks"] as? [String], edited)
+            XCTAssertEqual(store.durablePayload["done"] as? [Int], done)
             let reopened = store.model()
             await reopened.select(store.row)
-            XCTAssertEqual(reopened.inlineDraft?.text, edited.joined(separator: "\n"))
+            XCTAssertEqual(reopened.taskRows.map(\.task), edited)
+            XCTAssertEqual(reopened.taskRows.last, ScarecrowTaskRow(owner: "Ana", text: "Owner addition"))
             XCTAssertEqual(reopened.inlineDraft?.intentID, model.inlineDraft?.intentID)
             XCTAssertEqual(ScarecrowRecordingDetailViewModel.taskLines(try XCTUnwrap(reopened.document?.summaryText)), edited)
             for preserved in fixture.preserved {

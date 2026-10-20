@@ -103,7 +103,8 @@ def _report_tasks(session):
     return [line for line in section.splitlines() if line.startswith("- [")]
 
 
-def test_report_checks_done_tasks_from_an_inline_task_edit(tmp_path):
+def test_report_shows_rows_edited_tasks_with_owner_and_done(tmp_path):
+    """Task rows: the parent task removed, owners kept, a done row and an added row."""
     store, session = seed(tmp_path)
     save(
         store,

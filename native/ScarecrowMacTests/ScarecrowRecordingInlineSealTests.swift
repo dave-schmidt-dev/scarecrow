@@ -226,7 +226,9 @@ final class ScarecrowRecordingInlineSealTests: XCTestCase {
             XCTAssertEqual(store.receipts.count, 1, kind)
             XCTAssertEqual(model.inlineDraft?.text, "Sealed part plus typing", kind)
             XCTAssertNotEqual(model.inlineDraft?.initialText, "Sealed part plus typing", kind)
-            if kind == "tasks" { XCTAssertEqual(model.inlineDraft?.initialText, "Sealed part", kind) }
+            if kind == "tasks" {
+                XCTAssertEqual(model.inlineDraft?.initialText, ScarecrowTaskRows.draftText([ScarecrowTaskRow(text: "Sealed part")]), kind)
+            }
             model.suspendInlineEditing()
         }
     }

@@ -329,7 +329,7 @@ extension ScarecrowRecordingDetailViewModel {
             ? doc.entries.first { $0.id == durable.targetEntryIDs[0] } : nil
         // Transcript recovery keeps all effective edits; no payload is needed on a seal.
         let text = durable.kind == "transcript" ? (entry?.text ?? doc.correctedText)
-            : durable.kind == "tasks" ? Self.taskLines(doc.summaryText ?? "").joined(separator: "\n") : Self.summaryBody(doc.summaryText ?? "")
+            : durable.kind == "tasks" ? ScarecrowTaskRows.draftText(summary: doc.summaryText ?? "") : Self.summaryBody(doc.summaryText ?? "")
         inlineDraft = InlineDraft(identity: UUID(), address: doc.sessionID, kind: durable.kind,
             entryID: entry?.id, intentID: durable.intentID, revision: revision, source: source,
             input: input, entryDigest: entry?.sourceDigest, entry: entry, text: text, initialText: text, durableText: text,
@@ -338,23 +338,10 @@ extension ScarecrowRecordingDetailViewModel {
         cacheInline()
     }
 
-    /// Match the canonical action_items() section and checkbox grammar.
-    static func taskLines(_ summary: String) -> [String] {
-        let pattern = #"(?ms)^## Action Items\n(.*?)(?=^## |\n---\n|\z)"#
-        guard let expression = try? NSRegularExpression(pattern: pattern),
-              let match = expression.firstMatch(in: summary, range: NSRange(summary.startIndex..., in: summary)),
-              let range = Range(match.range(at: 1), in: summary) else { return [] }
-        return summary[range].components(separatedBy: .newlines).compactMap { line in
-            let value = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard ["- [ ]", "- [x]", "- [X]"].contains(where: value.hasPrefix) else { return nil }
-            return String(value.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-    }
-
     func inlinePayload(_ draft: InlineDraft) -> [String: Any] {
         switch draft.kind {
         case "summary": return ["text": draft.text]
-        case "tasks": return ["tasks": draft.text.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }]
+        case "tasks": return ScarecrowTaskRows.payload(draftText: draft.text)
         default:
             let entry = draft.entry
             return ["edits": [ScarecrowRecordingEntryEdit(entryID: draft.entryID ?? "", expectedDigest: draft.entryDigest,
@@ -477,7 +464,7 @@ extension ScarecrowRecordingDetailViewModel {
                     // A successful old seal cannot consume typing that happened while its reply was held.
                     let entry = loaded.entries.first { $0.id == latest.entryID }
                     let base = latest.kind == "transcript" ? (entry?.text ?? "") : latest.kind == "tasks"
-                        ? Self.taskLines(loaded.summaryText ?? "").joined(separator: "\n") : Self.summaryBody(loaded.summaryText ?? "")
+                        ? ScarecrowTaskRows.draftText(summary: loaded.summaryText ?? "") : Self.summaryBody(loaded.summaryText ?? "")
                     beginInline(kind: latest.kind, text: base, entry: entry)
                     setInlineText(latest.text)
                 } else { activatePendingInline() }

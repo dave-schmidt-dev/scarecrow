@@ -31,7 +31,11 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
 
     assert "ScarecrowRecordingInlineEditor(detail: detail" in view
     assert 'kind: "summary"' in view
-    assert 'kind: "tasks"' in view
+    assert "ScarecrowRecordingTaskRowsEditor(detail: detail)" in view
+    rows = (MAC / "Views/ScarecrowRecordingTaskRowsEditor.swift").read_text()
+    assert "detail.editTaskRows" in rows
+    assert ".onExitCommand { Task { await detail.escapeInline() } }" in rows
+    assert "await detail.flushInline(seal: true)" in rows
     assert 'kind: "transcript"' in view
     assert ".onTapGesture { detail.beginInline(" in inline
     # Keyboard reach: focusable, and Space or Return starts the edit.

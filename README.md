@@ -1395,6 +1395,17 @@ recording's directory name (or its last rename), never the staging directory.
 Markdown export writes checked tasks as `- [x]`; JSON export adds `tasks_done`
 indices only when a task is checked, so other exports keep their bytes and IDs.
 
+Tasks edit as rows (`Views/ScarecrowRecordingTaskRowsEditor.swift`): a done
+toggle, an owner chip shared with the after-Stop review (Participants and
+transcript speakers offered, or type a name), the task text, and Remove and Add
+below beside each row. Return adds a row under the current one. Rows are the
+tasks draft (`Models/ScarecrowTaskRows.swift`), so they autosave, seal and cancel
+exactly like the other editors; a change made with no field focused seals at once.
+The payload is each non-blank row as `(Owner) text` plus `done` indices into
+those rows, always sent so an uncheck sticks. `scarecrow/task_lines.py` is the
+Python side of the same line grammar (`- [ ] (Owner) text`); its vectors are
+mirrored in `ScarecrowTaskRowsTests`.
+
 A human draft keeps one `human-<first draft_sequence>-<uuid>` intent and increasing
 per-recording sequence, with its initial revision/source/input guards. Reads return
 a payload-free descriptor with binding, payload and request digests, target IDs and

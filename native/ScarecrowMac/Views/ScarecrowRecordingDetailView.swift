@@ -384,8 +384,7 @@ struct ScarecrowRecordingDetailView: View {
                         Button("Add archived task") { detail.beginInlineNote(tag: "TASK") }
                     }.labelsHidden()
                 }.buttonStyle(ScarecrowMacActionButtonStyle()).disabled(!detail.canEdit)
-                ScarecrowRecordingInlineEditor(detail: detail, kind: "tasks",
-                    text: ScarecrowRecordingDetailViewModel.taskLines(detail.document?.summaryText ?? "").joined(separator: "\n"))
+                ScarecrowRecordingTaskRowsEditor(detail: detail)
             }
             Text("Legacy HTML, PDF and reports remain original-source snapshots. Selected summary freshness follows its verified input digest.")
                 .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
