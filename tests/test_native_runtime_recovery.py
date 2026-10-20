@@ -380,15 +380,21 @@ def test_recover_pinned_pre_admission_source_without_synthesizing_v1(
         assert kwargs["summary_admission"] is admission_token
         assert kwargs["legacy_default"] is False
         assert not checkpoint_path.exists()
+        assert kwargs["processing_control"]() == ("skip" if control_file else None)
+        if control_before is not None:
+            assert control_path.read_bytes() == control_before
         return PostSessionResult()
 
     monkeypatch.setattr("scarecrow.pipeline.run_native_post_session_pipeline", pipeline)
     finished = threading.Event()
-    runtime.bind_event_sink(
-        lambda event: (
-            finished.set() if event.name is EventName.PIPELINE_FINISHED else None
-        )
-    )
+    completions = []
+
+    def event_sink(event):
+        if event.name is EventName.PIPELINE_FINISHED:
+            completions.append(event.payload)
+            finished.set()
+
+    runtime.bind_event_sink(event_sink)
     try:
         if auto_recovery:
             assert runtime.recover_postprocessing()
@@ -406,6 +412,14 @@ def test_recover_pinned_pre_admission_source_without_synthesizing_v1(
         recovered_marker = json.loads(session.active_marker_path.read_bytes())
         assert recovered_marker["summary_job"] == marker_before["summary_job"]
         assert qualified_on == ["scarecrow-native-post-session"]
+        assert session.transcript_path.read_bytes() == transcript_before
+        if control_before is not None:
+            assert control_path.read_bytes() == control_before
+        else:
+            assert not control_path.exists()
+        release_qualification.set()
+        # Observe completion before shutdown can start a second durable close.
+        assert finished.wait(3)
     finally:
         release_qualification.set()
         runtime.shutdown()
@@ -414,8 +428,17 @@ def test_recover_pinned_pre_admission_source_without_synthesizing_v1(
     assert admitted_on == ["scarecrow-native-post-session"]
     assert not checkpoint_path.exists()
     assert session.transcript_path.read_bytes() == transcript_before
-    if control_before is not None:
-        assert control_path.read_bytes() == control_before
+    assert len(completions) == 1
+    completion = completions[0]
+    assert completion["success"] is True and completion["error"] is None
+    assert completion["processing_skipped"] is control_file
+    assert completion["discarded"] is False
+    assert completion["summary_skipped"] is False
+    assert completion["recording_address"] == session.session_dir.name
+    assert session.session_dir.is_dir()
+    assert not control_path.exists()
+    assert not session.active_marker_path.exists()
+    assert not owner.post_processing_pending
 
 
 @pytest.mark.parametrize("auto_recovery", [False, True])
