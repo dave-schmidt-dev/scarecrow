@@ -90,7 +90,8 @@ struct ScarecrowRecordingDetailView: View {
                             .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
                     }
                     if let summary = document.summaryText, !summary.isEmpty {
-                        ScarecrowRecordingInlineEditor(detail: detail, kind: "summary", text: summary)
+                        ScarecrowRecordingInlineEditor(detail: detail, kind: "summary",
+                            text: ScarecrowRecordingDetailViewModel.summaryBody(summary))
                     } else { Text("No summary is available. The transcript remains available.") }
                     summaryVersionsBrowser
                 } else {
