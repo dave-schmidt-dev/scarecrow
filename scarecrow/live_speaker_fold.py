@@ -21,7 +21,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from .live_speaker_assignments import TrackedAssignments
+from .live_speaker_assignments import MAX_LOG, TrackedAssignments
 from .live_speaker_carry import StickyCarry
 from .live_speaker_roster import (
     active_members,
@@ -29,6 +29,7 @@ from .live_speaker_roster import (
     fold_roster,
     human_bind_seed_entries,
 )
+from .live_speaker_roster_run import RosterRun
 from .live_speaker_split import sub_entry_ids
 
 # The Mac fallback's source spellings (ScarecrowSpeakerTurn.defaultName).
@@ -37,7 +38,6 @@ _SOURCE_NAMES = {
     **dict.fromkeys(("ls:sys", "ls:system"), "System speaker"),
 }
 _DEFAULT_SOURCES = ("mic", "sys")
-_MAX_LOG = 1 << 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,9 +99,10 @@ def _default_name(sid: str) -> str:
 class FoldRun:
     """One fold's working state: ``apply`` each active op, then ``finish``.
 
-    With ``resumable`` (open-set journals only) the run keeps a tail per
-    source and tracks which lines change, so ``append_entries`` and further
-    ``detect`` ops followed by ``finish`` cost the change, not the transcript.
+    With ``resumable`` the run keeps a tail per source and tracks which lines
+    change, so ``append_entries`` and further ``detect`` ops followed by
+    ``finish`` cost the change, not the transcript. Under a roster the open-set
+    half resumes the same way and a :class:`RosterRun` keeps the roster half.
     """
 
     def __init__(
@@ -132,7 +133,7 @@ class FoldRun:
         self.detect_names: dict[str, str] = {}
 
         self.entry_list = entry_list
-        self.resumable = resumable and not self.members
+        self.resumable = resumable
         self.tails: dict[str, _Tail] = {}
         if self.resumable:
             for source in (*_DEFAULT_SOURCES, *(src for _, src in entry_list)):
@@ -178,6 +179,7 @@ class FoldRun:
         self._heaps: dict[str, list[int]] = {}
         self._op_speakers: dict[str, None] = {}
         self._excluded: tuple[str, ...] = ()
+        self._roster: RosterRun | None = None
         # Lines in ``_final`` order, and each line whose speaker a resume
         # changed (see live_speaker_assignments). Both only grow.
         self._order: list[str] = []
@@ -365,6 +367,10 @@ class FoldRun:
         # Entry order, with split parts where their parent was.
         final = {eid: canon(self.assignments[eid]) for eid, _ in self._real_entries()}
         excluded = excluded_entries(self.active_ops, self.splits)
+        if self.members and self.resumable:
+            self._roster = RosterRun(self.members, self.active_ops, canon)
+            self._keep(final, {}, excluded)
+            return self._roster_state()
         if self.members:
             resolved = fold_roster(
                 self.members,
@@ -400,18 +406,39 @@ class FoldRun:
                 splits=self.splits,
                 excluded=excluded,
             )
-        self._final, self._op_speakers, self._excluded = final, op_speakers, excluded
-        self._order = list(final)
-        self._dirty.clear()
-        self.carry.painted = self._dirty
-        for op in self.active_ops:
-            self.referenced.add(str(op.get("entry_id", "")))
+        self._keep(final, op_speakers, excluded)
         for index, (eid, _) in enumerate(self.entry_list):
             if not isinstance(eid, _Tail):
                 sid = final[eid]
                 if self._eligible(sid):
                     self._heaps.setdefault(sid, []).append(index)
         return self._state(list(spk_order))
+
+    def _keep(self, final: dict, op_speakers: dict, excluded: tuple) -> None:
+        """Start resume bookkeeping from the first ``finish``'s results."""
+        self._final, self._op_speakers, self._excluded = final, op_speakers, excluded
+        self._order = list(final)
+        self._dirty.clear()
+        self.carry.painted = self._dirty
+        for op in self.active_ops:
+            self.referenced.add(str(op.get("entry_id", "")))
+
+    def _roster_state(self) -> LiveSpeakerState:
+        resolved = self._roster.resolve(
+            list(self._real_entries()),
+            self._final,
+            {**self.detect_names, **self.human_labels},
+            self._excluded,
+        )
+        return LiveSpeakerState(
+            speakers=resolved.speakers,
+            assignments=resolved.assignments,
+            splits=dict(self.splits),
+            roster=resolved.roster,
+            roster_prior=resolved.prior,
+            human_entries=resolved.human_entries,
+            excluded=self._excluded,
+        )
 
     def _note_op_speakers(self, op: Mapping[str, object], into: dict) -> None:
         for key in ("speaker_id", "into_speaker_id"):
@@ -450,6 +477,10 @@ class FoldRun:
             seen.add(eid)
         return True
 
+    def can_apply(self, ops: Sequence[Mapping[str, object]]) -> bool:
+        """Whether appended ``detect`` ops can be replayed without a full refold."""
+        return self._roster is None or self._roster.can_apply(ops)
+
     def append_entries(self, pairs: Sequence[tuple[str, str]]) -> None:
         """Add new lines (``can_append`` checked); each starts as its tail."""
         tails = len(self.tails)
@@ -474,9 +505,17 @@ class FoldRun:
         self.referenced.add(str(op.get("entry_id", "")))
         self._note_op_speakers(op, self._op_speakers)
         self.apply(op)
+        if self._roster is not None:
+            self._roster.apply_detect(op)
 
     def _finish_resumed(self) -> LiveSpeakerState:
         final, canon, heaps = self._final, self.canon, self._heaps
+        if self._roster is not None:
+            for eid in self._dirty:
+                if not isinstance(eid, _Tail):
+                    final[eid] = canon(self.assignments[eid])
+            self._dirty.clear()
+            return self._roster_state()
         for eid in self._dirty:
             if isinstance(eid, _Tail):
                 continue
@@ -487,7 +526,7 @@ class FoldRun:
                 if self._eligible(sid):
                     heapq.heappush(heaps.setdefault(sid, []), self.first_index[eid])
         self._dirty.clear()
-        if len(self._log) > _MAX_LOG:  # a fresh log: the next frame goes full
+        if len(self._log) > MAX_LOG:  # a fresh log: the next frame goes full
             self._log = []
         firsts = []
         for sid, heap in list(heaps.items()):

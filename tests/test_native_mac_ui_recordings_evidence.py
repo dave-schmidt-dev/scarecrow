@@ -65,18 +65,7 @@ def synthetic_records_audit(case):
     audit["scenario"] = scenario
     session = evidence.SESSIONS.get(scenario)
     leaves = ["audio.wav", "transcript.jsonl"] if session else []
-    if scenario == "metadata-retry":
-        leaves += ["manifest.json"]
-    if scenario == "recovery-refusal":
-        leaves += [".active"]
     entries = {f"recordings/{session}/{leaf}": b"{}" for leaf in leaves}
-    if scenario == "metadata-retry":
-        entries["recordings/.recording-library-metadata.json"] = b"{}"
-        audit["metadata_retry_release"] = {
-            "request_id": str(uuid.uuid4()).upper(),
-            "released": True,
-            "permissions_restored": True,
-        }
     if scenario == "recovery-success":
         entries["recordings/2026-10-08_12-00-05/audio.wav.partial"] = b""
         audit["manual_marker_cleanup"] = {
@@ -119,9 +108,8 @@ def synthetic_records_audit(case):
             idle_entered=False,
             idle_request_id=None,
         )
-    if scenario in {"recovery-success", "recovery-refusal"}:
+    if scenario == "recovery-success":
         digest = hashlib.sha256(b"{}").hexdigest()
-        success = scenario == "recovery-success"
         audit["recovery_validation_release"] = {
             "request_id": str(uuid.uuid4()).upper(),
             "released": True,
@@ -141,33 +129,18 @@ def synthetic_records_audit(case):
                     },
                 }
             ],
-            "pipeline_finished": success,
-            "success": success,
+            "pipeline_finished": True,
+            "success": True,
             "marker_reconciliation": {
                 "active_before_sha256": digest,
                 "pipeline_before_sha256": None,
-                "active_claimed_sha256": digest if success else None,
-                "pipeline_created_sha256": digest if success else None,
-                "active_after_sha256": None if success else digest,
+                "active_claimed_sha256": digest,
+                "pipeline_created_sha256": digest,
+                "active_after_sha256": None,
                 "pipeline_after_sha256": None,
-                "active_after_present": not success,
+                "active_after_present": False,
                 "pipeline_after_present": False,
             },
-        }
-    if scenario == "voices-retry":
-        audit["voice_library"] = {
-            "capability_advertised": True,
-            "initial_name": "Ada",
-            "rename_attempts": [
-                {
-                    "label": "S1",
-                    "name": "Grace Hopper",
-                    "ok": False,
-                    "error": "Synthetic refusal",
-                },
-                {"label": "S1", "name": "Grace Hopper", "ok": True},
-            ],
-            "final_name": "Grace Hopper",
         }
     return audit
 
@@ -331,18 +304,13 @@ def test_capture_follow_fixture_bounds_reads_seeds_once_and_disables_window_rest
         "duplicate",
         "digest",
         "false_success",
-        "lost_refusal",
         "manual",
         "pending_admission",
         "unreleased_admission",
     ],
 )
 def test_record_audit_rejects_foreign_or_false_terminal_proof(mutation):
-    case = (
-        "testRootLegacyRecoveryRefusal"
-        if mutation == "lost_refusal"
-        else "testRootLegacyRecoverySuccess"
-    )
+    case = "testRootLegacyRecoverySuccess"
     audit = synthetic_records_audit(case)
     entry = audit["records_manifest"][0]
     if mutation == "foreign":
@@ -357,8 +325,6 @@ def test_record_audit_rejects_foreign_or_false_terminal_proof(mutation):
         entry["sha256"] = "not-a-digest"
     elif mutation == "false_success":
         audit["recovery"]["marker_reconciliation"]["active_after_present"] = True
-    elif mutation == "lost_refusal":
-        audit["recovery"]["marker_reconciliation"]["active_after_sha256"] = None
     elif mutation == "pending_admission":
         audit["recovery"]["admission_pending"] = True
     elif mutation == "unreleased_admission":
@@ -369,7 +335,7 @@ def test_record_audit_rejects_foreign_or_false_terminal_proof(mutation):
         evidence.validate_records_audit(audit, case)
 
 
-def test_actual_swift_record_inventory_and_eight_case_cleanup(tmp_path):
+def test_actual_swift_record_inventory_and_live_case_cleanup(tmp_path):
     source = (ROOT / "native/ScarecrowMacUITests/RootFixtureEvidence.swift").read_text()
     helper = source.split("// BEGIN ROOT FIXTURE RECORDS", 1)[1].split(
         "// END ROOT FIXTURE RECORDS", 1
@@ -389,9 +355,7 @@ let root = input.resolvingSymlinksInPath()
 func rejected(_ action: () throws -> Void) {
     do { try action(); fatalError("Accepted foreign recording evidence") } catch {}
 }
-let cases = ["testRootNavigationDraftAndSavedReference", "testRootHelpFocusRecovery",
-    "testRootExpandedMetadataReachability", "testRootMetadataDraftRetry", "testRootVoiceDraftRetry",
-    "testRootLegacyRecoverySuccess", "testRootLegacyRecoveryRefusal",
+let cases = ["testRootHelpFocusRecovery", "testRootLegacyRecoverySuccess",
     "testRootCaptureFollowAndParticipants"]
 for method in cases {
     let directory = root.appendingPathComponent("scarecrow-mac-\(UUID().uuidString)")
@@ -405,11 +369,6 @@ for method in cases {
         let folder = records.appendingPathComponent(session)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         for leaf in ["audio.wav", "transcript.jsonl"] { try Data("{}".utf8).write(to: folder.appendingPathComponent(leaf)) }
-        if scenario == "metadata-retry" {
-            try Data("{}".utf8).write(to: folder.appendingPathComponent("manifest.json"))
-            try Data("{}".utf8).write(to: records.appendingPathComponent(".recording-library-metadata.json"))
-        }
-        if scenario == "recovery-refusal" { try Data("{}".utf8).write(to: folder.appendingPathComponent(".active")) }
         if scenario == "recovery-success" {
             let manual = records.appendingPathComponent("2026-10-08_12-00-05")
             try fm.createDirectory(at: manual, withIntermediateDirectories: false)
@@ -431,45 +390,15 @@ for method in cases {
     let auditURL = directory.appendingPathComponent("audit.json")
     try JSONSerialization.data(withJSONObject: audit).write(to: auditURL)
     _ = try Records.validatedRecords(directory: directory, method: method)
-    if scenario == "metadata-retry" {
-        let before = try Records.recordInventory(directory: directory, method: method)
-        let canonicalBefore = before.filter { entry in
-            let leaf = URL(fileURLWithPath: entry["path"] as! String).lastPathComponent
-            return ["audio.wav", "transcript.jsonl", "manifest.json"].contains(leaf)
-        }
-        let sidecar = records.appendingPathComponent(".recording-library-metadata.json")
-        let saved: [String: Any] = ["2026-10-08_12-00-01":
-            ["displayTitle": "Retain this exact title", "details": "Original details"]]
-        try JSONSerialization.data(withJSONObject: saved, options: [.sortedKeys]).write(to: sidecar)
-        rejected { _ = try Records.validatedRecords(directory: directory, method: method) }
-        let refreshed = try Records.recordInventory(directory: directory, method: method)
-        audit["records_manifest"] = refreshed
-        try JSONSerialization.data(withJSONObject: audit).write(to: auditURL)
-        _ = try Records.validatedRecords(directory: directory, method: method)
-        let canonicalAfter = refreshed.filter { entry in
-            let leaf = URL(fileURLWithPath: entry["path"] as! String).lastPathComponent
-            return ["audio.wav", "transcript.jsonl", "manifest.json"].contains(leaf)
-        }
-        let baseline = try JSONSerialization.data(withJSONObject: canonicalBefore, options: [.sortedKeys])
-        let current = try JSONSerialization.data(withJSONObject: canonicalAfter, options: [.sortedKeys])
-        precondition(baseline == current)
-        let audio = records.appendingPathComponent("2026-10-08_12-00-01/audio.wav")
-        let originalAudio = try Data(contentsOf: audio)
-        try Data("unexpected immutable mutation".utf8).write(to: audio)
-        rejected { _ = try Records.validatedRecords(directory: directory, method: method) }
-        try originalAudio.write(to: audio)
-        _ = try Records.validatedRecords(directory: directory, method: method)
-    }
     let originalAudit = try Data(contentsOf: auditURL)
     audit["records_manifest"] = [["path": "recordings/foreign", "size": 0, "sha256": "bad"]]
     try JSONSerialization.data(withJSONObject: audit).write(to: auditURL)
     rejected { _ = try Records.validatedRecords(directory: directory, method: method) }
     try originalAudit.write(to: auditURL)
-    if scenario == "metadata-retry" || scenario == "recovery-success" || scenario == "capture-follow" {
+    if scenario == "recovery-success" || scenario == "capture-follow" {
         let id = UUID().uuidString
         let request = directory.appendingPathComponent("fixture-control-\(id).request.json")
-        let operation = scenario == "metadata-retry" ? "release-metadata-blocker" :
-            scenario == "capture-follow" ? "append-late-transcript" : "remove-manual-fixture-marker"
+        let operation = scenario == "capture-follow" ? "append-late-transcript" : "remove-manual-fixture-marker"
         let body = ["nonce": String(directory.lastPathComponent.dropFirst("scarecrow-mac-".count)), "request_id": id, "scenario": scenario!, "operation": operation]
         try JSONSerialization.data(withJSONObject: body).write(to: request)
         try Records.validateControl(request, directory: directory, method: method)
@@ -489,7 +418,7 @@ for method in cases {
         rejected { try Records.validateControl(request, directory: directory, method: method) }
         try fm.removeItem(at: request)
     }
-    if scenario == "recovery-success" || scenario == "recovery-refusal" {
+    if scenario == "recovery-success" {
         let id = UUID().uuidString
         let request = directory.appendingPathComponent("fixture-control-\(id).request.json")
         var body = ["nonce": String(directory.lastPathComponent.dropFirst("scarecrow-mac-".count)),
@@ -501,7 +430,6 @@ for method in cases {
         rejected { try Records.validateControl(request, directory: directory, method: method) }
         try fm.removeItem(at: request)
     }
-    if scenario == "metadata-retry" { try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: records.path) }
     try Records.removeRecords(directory: directory, method: method)
     precondition(!fm.fileExists(atPath: records.path))
     try fm.removeItem(at: directory)
@@ -521,7 +449,7 @@ routeBody["operation"] = "append-late-transcript"; try JSONSerialization.data(wi
 try fm.removeItem(at: routeControl); try fm.removeItem(at: routeFolder)
 let remaining = try fm.contentsOfDirectory(atPath: root.path)
 precondition(remaining.isEmpty)
-print("EIGHT_CASE_FINITE_RECORD_CLEANUP_PASS")
+print("LIVE_CASE_FINITE_RECORD_CLEANUP_PASS")
 """
     )
     result = subprocess.run(
@@ -537,7 +465,7 @@ print("EIGHT_CASE_FINITE_RECORD_CLEANUP_PASS")
         timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "EIGHT_CASE_FINITE_RECORD_CLEANUP_PASS" in result.stdout
+    assert "LIVE_CASE_FINITE_RECORD_CLEANUP_PASS" in result.stdout
     assert '.filter { $0.lastPathComponent != "recordings" }' in source
     assert "Unbounded evidence payload" in source
     fixture = (
@@ -797,3 +725,36 @@ def test_routing_final_proof_is_method_specific_and_follow_requires_completed_pr
     audit["capture_follow"]["appended_rows"] = 2
     with pytest.raises(ValueError):
         evidence.validate_records_audit(audit, ROUTING_CASE)
+
+
+def test_removed_journeys_leave_no_scenario_or_fixture_residue():
+    """The UI gate keeps two scenario journeys; cut ones must not linger."""
+    assert sorted(evidence.SCENARIOS.values()) == [
+        "capture-follow",
+        "capture-follow",
+        "recovery-success",
+    ]
+    assert list(evidence.SESSIONS) == ["recovery-success"]
+    for field in ("metadata_retry_release", "voice_library"):
+        audit = synthetic_records_audit("testRootLegacyRecoverySuccess")
+        audit[field] = {}
+        with pytest.raises(ValueError, match="Foreign audit payload field"):
+            evidence.validate_records_audit(audit, "testRootLegacyRecoverySuccess")
+    for path in (
+        "scripts/native_mac_ui_records_evidence.py",
+        "native/ScarecrowMacUITests/RootFixtureEvidence.swift",
+        "native/ScarecrowMacUIFixture/ScarecrowRecoveryEditorFixture.swift",
+        "native/ScarecrowMacUIFixture/ScarecrowMacUIFixtureApp.swift",
+    ):
+        text = (ROOT / path).read_text()
+        for needle in (
+            "metadata-retry",
+            "voices-retry",
+            "recovery-refusal",
+            "metadataRetry",
+            "voicesRetry",
+            "recoveryRefusal",
+            "SCARECROW_UI_EXTREMES",
+            "metadata_retry_release",
+        ):
+            assert needle not in text, f"{needle} still present in {path}"

@@ -375,6 +375,29 @@ extension ScarecrowMacContentView {
         return min(max(stored, sidebarRailWidth), sidebarMaxWidth)
     }
 
+    /// The width a sidebar divider drag is at after `translation` points of
+    /// travel from `start`, clamped to the rail and the maximum but never
+    /// snapped: crossing the label threshold must not move the sidebar under a
+    /// cursor that is still travelling.
+    static func liveSidebarDragWidth(start: CGFloat, translation: CGFloat) -> CGFloat {
+        min(max(start + translation, sidebarRailWidth), sidebarMaxWidth)
+    }
+
+    /// The width the sidebar draws. While a drag is in flight (`dragging`) the
+    /// live, unsnapped width wins; otherwise the stored width resolves, snapping
+    /// to the rail below the label threshold. Reading the snapped width during
+    /// a drag made the sidebar flutter (fixed in 1bf5a81).
+    static func drawnSidebarWidth(stored: CGFloat, dragging: CGFloat?) -> CGFloat {
+        if let dragging { return min(max(dragging, sidebarRailWidth), sidebarMaxWidth) }
+        return resolvedSidebarWidth(stored: stored)
+    }
+
+    /// The width a released drag rests at: the rail below the label threshold,
+    /// the dragged width otherwise. Snapping belongs here, never mid-gesture.
+    static func releasedSidebarWidth(finished: CGFloat) -> CGFloat {
+        finished < sidebarLabelThreshold ? sidebarRailWidth : finished
+    }
+
     /// Width the header toggle moves to: the rail when labels show, otherwise
     /// the last labeled width (never narrower than the label threshold).
     static func toggledSidebarWidth(current: CGFloat, lastLabeled: CGFloat) -> CGFloat {

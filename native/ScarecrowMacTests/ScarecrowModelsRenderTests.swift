@@ -194,7 +194,7 @@ final class ScarecrowModelsRenderTests: XCTestCase {
     func testDraftScrollAndReferenceSurviveNavigationRefreshAndRelaunch() throws {
         let name = "ScarecrowModelsRenderTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
-        defer { defaults.removePersistentDomain(forName: name) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: name) }
         let service = ModelsRenderSelection()
         let client = ScarecrowComponentClient { _, _ in {} }
         let model = ScarecrowModelsViewModel(client: client, selectionClient: service, draftStorage: defaults)

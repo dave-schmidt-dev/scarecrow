@@ -221,18 +221,19 @@ def test_sidebar_resize_drag_cannot_fight_itself() -> None:
 
     # A drag must not be measured against a space that moves with the drag.
     assert "DragGesture(minimumDistance: 1, coordinateSpace: .global)" in handle
-    # Snapping is a release action, never a mid-gesture one.
-    assert "sidebarDragWidth = min(" in handle
+    # Snapping is a release action, never a mid-gesture one. The decisions are
+    # pure functions pinned by ScarecrowSidebarResizeTests; here we pin only
+    # that the gesture routes through them.
+    assert "sidebarDragWidth = Self.liveSidebarDragWidth(" in handle
     assert "storedSidebarWidth" not in handle.split(".onEnded")[0]
-    assert "finished < Self.sidebarLabelThreshold" in handle
+    assert "Self.releasedSidebarWidth(finished: finished)" in handle
 
     # The live width wins over the snapped resolver while a drag is in flight.
     resolver_start = source.index("    var resolvedSidebarWidth: CGFloat {")
     resolver_end = source.index("    var showsSidebarLabels")
     resolver = source[resolver_start:resolver_end]
-    assert "if let dragging = sidebarDragWidth {" in resolver
-    stored_read = "stored: CGFloat(storedSidebarWidth)"
-    assert resolver.index("dragging") < resolver.index(stored_read)
+    assert "Self.drawnSidebarWidth(" in resolver
+    assert "dragging: sidebarDragWidth" in resolver
 
 
 def test_sidebar_resize_cursor_is_balanced() -> None:

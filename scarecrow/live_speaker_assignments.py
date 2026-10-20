@@ -14,6 +14,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+# A run's change log is replaced by a fresh one past this many lines, so the
+# next frame after that goes full instead of the log growing without bound.
+MAX_LOG = 1 << 16
+
 
 class TrackedAssignments(dict):
     """``line -> speaker`` of one fold, read-only, with its change stamp.

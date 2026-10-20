@@ -133,7 +133,7 @@ final class ScarecrowParticipantsStagingTests: XCTestCase {
     func testMeetingTypeStageIsCapturedAtFreshStartAndRosterCanChangeDuringPermission() async throws {
         let suite = "ScarecrowMeetingTypeStart.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
         let saved = ScarecrowRecordingDefaults(defaults: defaults)
         try saved.saveMicSpeakers(["Ada Quill"])
         saved.saveMeetingType(.work)
@@ -183,7 +183,7 @@ final class ScarecrowParticipantsStagingTests: XCTestCase {
     func testManualMicStageDuringPermissionSuppressesSnapshottedDefault() async throws {
         let suite = "ScarecrowManualMicDuringPermission.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
         try ScarecrowRecordingDefaults(defaults: defaults).saveMicSpeakers(["Saved Default"])
 
         let bridge = FakeBridge()
@@ -210,7 +210,7 @@ final class ScarecrowParticipantsStagingTests: XCTestCase {
     func testExplicitEmptyStageDuringPermissionSuppressesSavedMicDefaults() async throws {
         let suite = "ScarecrowEmptyMicStageDuringPermission.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
         try ScarecrowRecordingDefaults(defaults: defaults).saveMicSpeakers(["Saved Default"])
 
         let bridge = FakeBridge()
@@ -232,7 +232,7 @@ final class ScarecrowParticipantsStagingTests: XCTestCase {
     func testMeetingTypeStageResetsWithSessionDraftsAndRecoveryDoesNotReadDefaultsAsRecordingType() throws {
         let suite = "ScarecrowMeetingTypeRecovery.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
         let bridge = FakeBridge()
         let model = ScarecrowLocalRecorderViewModel(
             bridge: bridge,

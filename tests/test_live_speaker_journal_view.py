@@ -69,11 +69,8 @@ def test_resumed_fold_equals_the_full_fold_at_every_write(tmp_path, monkeypatch,
         if step % 9 == 0:
             assert got == reference_fold(ops, entries)
         steps += 1
-    if seed % 5 != 4:
-        # Open-set journals resume most writes; human ops still refold.
-        assert len(full) < steps / 4, (len(full), steps)
-    else:
-        assert len(full) == steps
+    # Open-set and roster journals resume most writes; human ops still refold.
+    assert len(full) < steps / 4, (len(full), steps)
 
 
 def test_a_returned_state_is_not_changed_by_later_resumes(tmp_path):

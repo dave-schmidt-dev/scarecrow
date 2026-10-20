@@ -16,7 +16,7 @@ final class ScarecrowRecordingDefaultsSettingsTests: XCTestCase {
         }
         windows.removeAll()
         for suite in suites {
-            UserDefaults.standard.removePersistentDomain(forName: suite)
+            ScarecrowTestSuite.remove(UserDefaults.standard, suite: suite)
         }
         suites.removeAll()
         super.tearDown()

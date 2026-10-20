@@ -97,7 +97,7 @@ final class ScarecrowModelsRootRenderTests: XCTestCase {
         for f in fixtures {
             for owned in f.window.childWindows ?? [] { owned.close() }
             f.window.contentView = nil; f.window.close(); f.bridge.disconnect()
-            f.defaults.removePersistentDomain(forName: f.suiteName)
+            ScarecrowTestSuite.remove(f.defaults, suite: f.suiteName)
             try? FileManager.default.removeItem(at: f.directory)
         }
         fixtures.removeAll(); super.tearDown()

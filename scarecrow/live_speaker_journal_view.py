@@ -147,7 +147,7 @@ class JournalView:
         if list(entries[: len(held)]) != held:
             return None
         pairs = entry_pairs(entries[len(held) :])
-        if not run.can_append(pairs):
+        if not run.can_append(pairs) or not run.can_apply(self.active[self._run_ops :]):
             return None
         run.append_entries(pairs)
         for op in self.active[self._run_ops :]:
@@ -162,11 +162,8 @@ class JournalView:
         self.folds += 1
         state, run = fold_active(list(self.active), self.canon, entries, resumable=True)
         self._entry_ids = {eid for eid, _ in entry_pairs(entries)}
-        if run.resumable:
-            self._run, self._run_ops = run, len(self.active)
-            self._run_input = list(entries)
-        else:  # roster mode keeps no run: every fold is a full one
-            self._run, self._run_input = None, None
+        self._run, self._run_ops = run, len(self.active)
+        self._run_input = list(entries)
         return state
 
 

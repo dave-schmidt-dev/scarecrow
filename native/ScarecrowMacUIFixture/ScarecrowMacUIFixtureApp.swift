@@ -139,12 +139,11 @@ private final class FixtureOwner: ObservableObject {
         width = env["SCARECROW_UI_WIDTH"] == "1040" ? 1040 : 720
         switch scenarioValue {
         case .captureFollow: destination = .capture
-        case .metadataRetry, .recoverySuccess, .recoveryRefusal: destination = .recordings
-        case .voicesRetry: destination = .settings
+        case .recoverySuccess: destination = .recordings
         case nil: destination = env["SCARECROW_UI_DESTINATION"] == "capture" ? .capture : .settings
         }
         bridge = FixtureBridge(directory: directory, recordingsDirectory: recordingsURL,
-            nonce: nonce, scenario: scenarioValue, extremes: env["SCARECROW_UI_EXTREMES"] == "1")
+            nonce: nonce, scenario: scenarioValue)
         recorder = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: FixturePermission())
         let keychain = ScarecrowNearbyKeychain(service: suite, defaults: defaults, useVolatileStore: true)
         nearby = ScarecrowMacNearbyViewModel(keychain: keychain, recordingsDirectory: recordingsURL)

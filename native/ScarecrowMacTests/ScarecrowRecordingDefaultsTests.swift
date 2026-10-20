@@ -12,7 +12,7 @@ final class ScarecrowRecordingDefaultsTests: XCTestCase {
 
     func testAutomaticTitlesDefaultOnAndUseOnlyInjectedSuite() throws {
         let (defaults, suite) = try makeDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
         let store = ScarecrowRecordingDefaults(defaults: defaults)
         XCTAssertTrue(store.automaticTitles)
         store.saveAutomaticTitles(false)
@@ -23,7 +23,7 @@ final class ScarecrowRecordingDefaultsTests: XCTestCase {
 
     func testMicSpeakerPreferenceIsCanonicalMicOnlyAndEmptyClearsIt() throws {
         let (defaults, suite) = try makeDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
         let store = ScarecrowRecordingDefaults(defaults: defaults)
 
         try store.saveMicSpeakers([" Ada Quill ", "ADA QUILL", "Bo Reyes", "  "])
@@ -38,7 +38,7 @@ final class ScarecrowRecordingDefaultsTests: XCTestCase {
 
     func testStoredMeetingTypeRoundTripsAndUnknownValuesUseGeneral() throws {
         let (defaults, suite) = try makeDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
         let store = ScarecrowRecordingDefaults(defaults: defaults)
 
         XCTAssertEqual(store.meetingType, .general)
@@ -62,7 +62,7 @@ final class ScarecrowRecordingDefaultsTests: XCTestCase {
 
     func testInvalidPersistedMicNamesAreDroppedBeforeAStartPayload() throws {
         let (defaults, suite) = try makeDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
         let store = ScarecrowRecordingDefaults(defaults: defaults)
         let compatibilityExpansion = String(repeating: "\u{FDFA}", count: 5)
         let malformed = "mic:\"Valid\",\"bad\u{0001}\",\"\(compatibilityExpansion)\""
@@ -78,7 +78,7 @@ final class ScarecrowRecordingDefaultsTests: XCTestCase {
 
     func testSavingInvalidMicNamesStoresOnlyWireSafeNames() throws {
         let (defaults, suite) = try makeDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
         let store = ScarecrowRecordingDefaults(defaults: defaults)
         let compatibilityExpansion = String(repeating: "\u{FDFA}", count: 5)
 
@@ -92,7 +92,7 @@ final class ScarecrowRecordingDefaultsTests: XCTestCase {
 
     func testSavingMoreThanTwelveUniqueMicNamesFailsWithoutReplacingTheSavedValue() throws {
         let (defaults, suite) = try makeDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
         let store = ScarecrowRecordingDefaults(defaults: defaults)
         try store.saveMicSpeakers(["Ada"])
         let tooMany = (1...13).map { "Guest \($0)" }
@@ -164,7 +164,7 @@ final class ScarecrowRecordingDefaultsRetryTests: XCTestCase {
     func testFailedStartRetryReappliesNewDefaultWithoutOverridingLaterManualMicEdit() async throws {
         let suite = "ScarecrowRecordingDefaultsRetry.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
         let store = ScarecrowRecordingDefaults(defaults: defaults)
         try store.saveMicSpeakers(["Old Default"])
 

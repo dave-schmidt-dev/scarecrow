@@ -11,6 +11,7 @@ import pytest
 import scarecrow.live_source_entries as source_cache
 import scarecrow.live_speaker_detection as detection
 import scarecrow.live_speaker_labels as labels
+import scarecrow.live_speaker_open_set as open_set
 import scarecrow.native_runtime.live_speakers as runtime_speakers
 from scarecrow.capture_executor import RuntimeCommandError
 from tests.test_native_runtime_live_speakers import _setup_live_session
@@ -150,7 +151,7 @@ def test_detector_and_human_create_allocate_under_same_transaction(
             yield handle
 
     monkeypatch.setattr(labels, "journal_transaction", controlled)
-    monkeypatch.setattr(detection, "journal_transaction", controlled)
+    monkeypatch.setattr(open_set, "journal_transaction", controlled)
     monkeypatch.setattr(runtime_speakers, "journal_transaction", controlled)
     errors, reply = [], []
 
@@ -415,9 +416,9 @@ def test_document_failure_keeps_detector_alive_and_rolls_back_unpublished_voice(
         library_loader=lambda: None, on_notice=notices.append
     )
     detector._session = state
-    original = detection.append_op
+    original = open_set.append_op
     monkeypatch.setattr(
-        detection,
+        open_set,
         "append_op",
         lambda *args, **kwargs: (_ for _ in ()).throw(
             DocumentCapacityError("synthetic")
@@ -429,7 +430,7 @@ def test_document_failure_keeps_detector_alive_and_rolls_back_unpublished_voice(
     assert state.provisional.sources == {}
     assert labels.read_ops(path)[0] == []
     assert notices and "recording continues" in notices[-1]
-    monkeypatch.setattr(detection, "append_op", original)
+    monkeypatch.setattr(open_set, "append_op", original)
     detector._emit_detect(state, "line_0", "mic", np.array([1.0, 0.0]), parent=parent)
     ops = labels.read_ops(path)[0]
     assert len(ops) == 1 and ops[0]["speaker_id"].startswith("ls:unknown:")
@@ -445,7 +446,7 @@ def test_document_rejection_does_not_end_detector_worker_queue(tmp_path, monkeyp
     detector = detection.LiveSpeakerDetector(library_loader=lambda: None)
     detector._session = state
     calls = []
-    original = detection.append_op
+    original = open_set.append_op
 
     def append(*args, **kwargs):
         calls.append(1)
@@ -453,7 +454,7 @@ def test_document_rejection_does_not_end_detector_worker_queue(tmp_path, monkeyp
             raise DocumentCorruptError("synthetic")
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(detection, "append_op", append)
+    monkeypatch.setattr(open_set, "append_op", append)
     monkeypatch.setattr(
         detector,
         "_process",

@@ -97,7 +97,7 @@ final class ScarecrowTextSizeRenderTests: XCTestCase {
     func testPersistedChoiceReachesActualRootAndSurvivesRemount() async throws {
         let suite = "ScarecrowTextSize.\(UUID().uuidString)"
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { preferences.removePersistentDomain(forName: suite) }
+        defer { ScarecrowTestSuite.remove(preferences, suite: suite) }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }

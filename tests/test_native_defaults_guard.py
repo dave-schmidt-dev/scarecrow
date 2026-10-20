@@ -318,7 +318,10 @@ def test_native_tests_isolate_their_defaults() -> None:
             f"leaks an install-generation key: {leaks[0][:90]!r}"
         )
         suites = source.count("UserDefaults(suiteName:")
-        removals = source.count("removePersistentDomain(")
+        # ScarecrowTestSuite.remove also deletes the plist the suite created.
+        removals = source.count("removePersistentDomain(") + source.count(
+            "ScarecrowTestSuite.remove("
+        )
         assert removals >= suites, (
             f"{path.name}: {suites} suites but {removals} removals"
         )

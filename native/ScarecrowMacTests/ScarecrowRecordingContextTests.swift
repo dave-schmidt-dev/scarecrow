@@ -18,7 +18,7 @@ final class ScarecrowRecordingContextTests: XCTestCase {
         }
         windows.removeAll()
         for (suite, defaults) in suites {
-            defaults.removePersistentDomain(forName: suite)
+            ScarecrowTestSuite.remove(defaults, suite: suite)
         }
         suites.removeAll()
         for directory in directories {

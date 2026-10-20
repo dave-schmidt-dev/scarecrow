@@ -229,7 +229,7 @@ final class ScarecrowCaptureRoutingDeadEndTests: XCTestCase {
             }
             window.contentView = nil
             window.close()
-            defaults.removePersistentDomain(forName: suite)
+            ScarecrowTestSuite.remove(defaults, suite: suite)
             try? FileManager.default.removeItem(at: directory)
         }
         return .init(model: model, bridge: bridge, root: root, host: host)

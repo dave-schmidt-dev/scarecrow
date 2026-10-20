@@ -120,10 +120,7 @@ public struct ScarecrowMacContentView: View {
     @State var isHoveringSidebarHandle = false
 
     var resolvedSidebarWidth: CGFloat {
-        if let dragging = sidebarDragWidth {
-            return min(max(dragging, Self.sidebarRailWidth), Self.sidebarMaxWidth)
-        }
-        return Self.resolvedSidebarWidth(stored: CGFloat(storedSidebarWidth))
+        Self.drawnSidebarWidth(stored: CGFloat(storedSidebarWidth), dragging: sidebarDragWidth)
     }
 
     /// Labels render only when the sidebar is wide enough to hold them.
