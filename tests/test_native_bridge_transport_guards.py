@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import io
 import os
@@ -259,9 +260,17 @@ def test_server_closes_rejected_peer_without_reading_or_replying(
     try:
         client = _connect(path)
         try:
-            client.sendall(encode_frame({**_HELLO, "owner_token": _TOKEN}))
+            # The server rejects at accept and closes. If that close lands
+            # before the hello is written, the write fails (EPIPE) and the
+            # read sees a reset; both mean "closed with no reply".
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                client.sendall(encode_frame({**_HELLO, "owner_token": _TOKEN}))
+            try:
+                reply = client.recv(4096)
+            except ConnectionResetError:
+                reply = b""
             # Closed with no acknowledgement, so the token is never echoed.
-            assert client.recv(4096) == b""
+            assert reply == b""
         finally:
             client.close()
         assert thread.is_alive()
