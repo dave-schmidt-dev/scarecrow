@@ -13,6 +13,9 @@ LSREGISTER = (
     "LaunchServices.framework/Support/lsregister"
 )
 UNREGISTER_TIMEOUT_SECONDS = 30
+# kLSApplicationNotFoundErr: lsregister -u exits 1 with this on stderr when the
+# bundle was never registered (the swiftc-built companion, for example).
+NOT_REGISTERED = "-10814"
 
 log = logging.getLogger(__name__)
 
@@ -26,8 +29,9 @@ def unregister(path: Path | str) -> bool:
     """Run ``lsregister -u path`` and never raise.
 
     Returns:
-        True when lsregister ran and exited 0. A missing, failing or timed-out
-        tool logs one WARNING and returns False, so callers keep cleaning up.
+        True when lsregister ran and exited 0, or reported the bundle was never
+        registered. A missing, failing or timed-out tool logs one WARNING and
+        returns False, so callers keep cleaning up.
     """
     tool = lsregister_path()
     if not (os.path.isfile(tool) and os.access(tool, os.X_OK)):
@@ -44,6 +48,9 @@ def unregister(path: Path | str) -> bool:
     except (OSError, subprocess.SubprocessError) as error:
         log.warning("lsregister -u %s did not complete: %s", path, error)
         return False
+    if result.returncode != 0 and NOT_REGISTERED in result.stderr:
+        log.debug("lsregister -u %s: bundle was never registered", path)
+        return True
     if result.returncode != 0:
         log.warning("lsregister -u %s exited %d", path, result.returncode)
         return False

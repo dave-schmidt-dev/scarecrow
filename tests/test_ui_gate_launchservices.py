@@ -24,7 +24,9 @@ STAGED_APPS = (
 )
 
 
-def _fake_lsregister(path: Path, log: Path, *, status: int = 0, delay: float = 0):
+def _fake_lsregister(
+    path: Path, log: Path, *, status: int = 0, delay: float = 0, stderr: str = ""
+):
     """Record ``<args> exists|missing`` per call, then exit with ``status``.
 
     A ``delay`` execs sleep so a timeout kill leaves no child holding the pipes.
@@ -33,6 +35,7 @@ def _fake_lsregister(path: Path, log: Path, *, status: int = 0, delay: float = 0
         "#!/bin/bash\n"
         'state=missing; [[ -e "$2" ]] && state=exists\n'
         f'printf "%s %s %s\\n" "$1" "$2" "$state" >> {shlex.quote(str(log))}\n'
+        + (f"printf %s {shlex.quote(stderr)} >&2\n" if stderr else "")
         + (f"exec sleep {delay}\n" if delay else "")
         + f"exit {status}\n",
         encoding="utf-8",
@@ -279,3 +282,30 @@ def test_unregister_apps_in_attempts_every_app_then_raises_first_interrupt(
     assert caught.value is first
     assert attempted == bundles
     launchservices.unregister_apps_in(tmp_path / "absent", lambda _message: None)
+
+
+@pytest.mark.parametrize(
+    ("stderr", "expected", "warns"),
+    [
+        # Real macOS 27 output for a bundle LaunchServices never registered.
+        ("failed to scan {bundle}: -10814\n from spotlight\n", True, False),
+        ("lsregister: some other failure\n", False, True),
+    ],
+    ids=["never-registered", "other-failure"],
+)
+def test_never_registered_bundle_is_not_a_failed_unregister(
+    tmp_path, monkeypatch, caplog, stderr, expected, warns
+) -> None:
+    """The swiftc-built companion is never registered, so -u exits 1 (-10814)."""
+    log = tmp_path / "lsregister.log"
+    bundle = tmp_path / "Scarecrow Companion.app"
+    bundle.mkdir()
+    tool = _fake_lsregister(
+        tmp_path / "lsregister", log, status=1, stderr=stderr.format(bundle=bundle)
+    )
+    monkeypatch.setenv("SCARECROW_LSREGISTER", str(tool))
+    with caplog.at_level(logging.DEBUG, logger=launchservices.log.name):
+        assert launchservices.unregister(bundle) is expected
+    assert _calls(log) == [f"-u {bundle} exists"]
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert bool(warnings) is warns
