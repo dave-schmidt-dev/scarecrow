@@ -107,6 +107,7 @@ def test_source_gap_reanchors_at_once_without_bounds_on_that_callback():
     assert chain.stamp(FRAMES, paused) is None
     assert chain.stamp(FRAMES, paused + STEP) == (paused, paused + STEP)
     assert chain.reanchors == 1
+    assert chain.max_residual_ns == 0  # a source gap is not jitter
 
 
 def test_window_minimum_corrects_a_late_first_anchor():
@@ -361,3 +362,69 @@ def test_system_receipt_stamps_and_queue_drop_keep_mapping(tmp_path, monkeypatch
     spans = system.drain_buffer_with_spans().span_map.spans
     assert spans[0].availability == "available"
     assert spans[-1].monotonic_start_ns is None  # the dropped chunk
+
+
+def test_stamped_mic_turn_qualifies_end_to_end_and_unstamped_does_not(
+    tmp_path, monkeypatch
+):
+    """Recorder -> journal row -> strict re-read -> post-stop qualification."""
+    import hashlib
+    import json
+
+    import soundfile as sf
+
+    from scarecrow.config import Config
+    from scarecrow.poststop_speaker_reconciliation import qualified_archive_turns
+    from scarecrow.recorder import AudioRecorder
+    from scarecrow.recording_document_io import parse_source_entries
+    from scarecrow.session import Session
+    from scarecrow.session.archive_alignment import load_archive_alignment
+    from scarecrow.session.archive_spans import load_archive_spans
+
+    results = {}
+    for stamped in (True, False):
+        session = Session(base_dir=tmp_path / str(stamped))
+        registry = session.begin_archive_spans("recording")
+        ctx = replace(context(), recording_id="recording")
+        rec = AudioRecorder(session.audio_path, RATE, 1, cfg=Config())
+        rec.bind_source_clock(ctx, registry)
+        registry.register(ctx)
+        rec._sound_file = sf.SoundFile(
+            session.audio_path, "w", samplerate=RATE, channels=1, subtype="PCM_16"
+        )
+        rec._clock = rec._new_source_clock() if stamped else PassiveSourceClock(ctx)
+        rec._recording = True
+        with monkeypatch.context() as patch:
+            fake_clock(patch, [T0 + (i + 1) * STEP for i in range(3)])
+            for _ in range(3):
+                rec._callback(np.full((FRAMES, 1), 900, np.int16), FRAMES, None, None)
+        while not rec._write_queue.empty():
+            rec._write_item(rec._write_queue.get_nowait(), LOG)
+        span_map = rec.drain_buffer_with_spans().span_map
+        raw = (
+            json.dumps({"type": "transcript", "text": "Hi", "source": "mic"}) + "\n"
+        ).encode()
+        journal = session.archive_turn_journal
+        digest = hashlib.sha256(raw).hexdigest()
+        assert journal.submit("line-0", digest, span_map.to_dict()) == "queued"
+        rec._sound_file.close()
+        alignment = rec._clock.alignment
+        registry.terminal(ctx, 3 * FRAMES, True, alignment=alignment)
+        session.drain_archive_spans(time.monotonic() + 5)
+        directory = session.session_dir
+        (directory / "transcript.jsonl").write_bytes(raw)
+        (directory / ".active").unlink(missing_ok=True)
+        _, entries = parse_source_entries(raw)
+        results[stamped] = qualified_archive_turns(directory, "recording", entries)
+        loaded = load_archive_alignment(
+            directory, load_archive_spans(directory, "recording")
+        )
+        assert (loaded is not None) == stamped
+        if stamped:
+            assert loaded["audio"]["monotonic_start_ns"] == T0
+    assert list(results[True]["qualified"]) == ["line_0"]
+    partitions = results[True]["qualified"]["line_0"]["partitions"]
+    assert (partitions[0]["start_frame"], partitions[0]["end_frame"]) == (0, 1440)
+    assert results[False]["unavailable"] == {
+        "line_0": "partial_or_unknown_source_clock"
+    }

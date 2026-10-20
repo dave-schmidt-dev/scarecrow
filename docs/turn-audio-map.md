@@ -120,8 +120,11 @@ PortAudio's `inputBufferAdcTime` is not used: its mapping to
 sample clock and re-anchored only when, over about one second, the earliest
 stamp disagrees by more than `reanchor_tolerance_ns` (10 ms), or at once when
 a stamp is over 100 ms late (frames missing at the source).
-`max_residual_ns` records the largest stamp-to-chain disagreement seen, the
-measured jitter bound. `frame_to_monotonic_ns(entry, frame)` maps a frame.
+`max_residual_ns` records the largest stamp-to-chain disagreement seen outside
+those source gaps, the measured jitter bound (it includes drift up to the
+tolerance). A stall over 100 ms that loses no frames re-anchors late; up to
+about one second of audio can then be off by the stall until the window
+corrects it. `frame_to_monotonic_ns(entry, frame)` maps a frame.
 
 A recording without the file (all older ones) reads exactly as before; a
 malformed or mismatched file is refused (`ArchiveSpanError`), never guessed

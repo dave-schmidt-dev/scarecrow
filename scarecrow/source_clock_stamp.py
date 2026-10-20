@@ -128,11 +128,12 @@ class HostClockChain:
         if observed_end_ns is None:
             return start, end
         residual = observed_end_ns - end
-        if abs(residual) > self.max_residual_ns:
-            self.max_residual_ns = abs(residual)
         if residual > self.gap_ns:
+            # Missing source frames, not jitter: excluded from the bound.
             self._reanchor(observed_end_ns)
             return None
+        if abs(residual) > self.max_residual_ns:
+            self.max_residual_ns = abs(residual)
         if self._window_min is None or residual < self._window_min:
             self._window_min = residual
         self._window_frames += frames

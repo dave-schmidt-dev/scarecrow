@@ -83,7 +83,8 @@ class SystemAudioIngestionMixin:
 
     def _ingest_int16(self, raw: np.ndarray) -> None:
         """Reserve, stage and queue without capture-to-boundary lock nesting."""
-        # Host-clock receipt stamp (SYS_STAMP_METHOD), taken before any lock.
+        # Host-clock receipt stamp (SYS_STAMP_METHOD), taken before the capture
+        # lock but after the far-sink holder and routing-boundary admission.
         received_ns = time.monotonic_ns()
         boundary = self._routing_boundary
         epoch = boundary.staging_epoch if boundary is not None else None
