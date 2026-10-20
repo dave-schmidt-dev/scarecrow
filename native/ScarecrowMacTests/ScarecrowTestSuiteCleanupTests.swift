@@ -25,10 +25,11 @@ final class ScarecrowTestSuiteCleanupTests: XCTestCase {
         ScarecrowTestSuite.remove(defaults, suite: suite)
 
         XCTAssertTrue(waitForPlist(url, exists: false, timeout: 5), "Teardown left \(url.lastPathComponent) behind")
-        // cfprefsd writes asynchronously; a plist rewritten after the delete
-        // would bring the residue back, so check it stays gone.
+        // cfprefsd rewrites a removed domain's empty plist on its next flush,
+        // seconds later; the sweep deletes it again once cfprefsd is quiet.
+        XCTAssertTrue(ScarecrowTestSuite.sweep(), "Recorded plists kept coming back")
         XCTAssertFalse(waitForPlist(url, exists: true, timeout: 1),
-                       "\(url.lastPathComponent) reappeared after teardown")
+                       "\(url.lastPathComponent) reappeared after the sweep")
         XCTAssertNil(defaults.object(forKey: "key"))
     }
 
@@ -46,7 +47,10 @@ final class ScarecrowTestSuiteCleanupTests: XCTestCase {
         let suite = "ScarecrowTestSuiteCleanup.\(UUID().uuidString)"
         let url = ScarecrowTestSuite.plistURL(for: suite)
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { try? FileManager.default.removeItem(at: url) }
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            ScarecrowTestSuite.record(suite)  // the bundle-end sweep catches the rewrite
+        }
         defaults.set("value", forKey: "key")
         defaults.synchronize()
         XCTAssertTrue(waitForPlist(url, exists: true, timeout: 5))
