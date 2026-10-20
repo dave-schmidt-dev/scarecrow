@@ -23,6 +23,9 @@ final class ScarecrowRecordingInlineEditingTests: XCTestCase {
         var archivedNotes: [ScarecrowRecordingEntry] = []
         var transcript = "Original words"
         var summary = "Summary\n\n## Action Items\n\n- [ ] Original task"
+        /// Sealed summary or task edits select a human version; Undo must put the selection back.
+        var selectedVersion: String?
+        var snapshots: [(transcript: String, summary: String, selected: String?)] = []
 
         func document(_ address: String) -> ScarecrowRecordingDocument {
             var text = transcript, summaryText = summary
@@ -53,7 +56,8 @@ final class ScarecrowRecordingInlineEditingTests: XCTestCase {
             }
             return .init(sessionID: address, sourceSHA256: source, revision: revision,
                 entries: [ScarecrowRecordingDetailTests.entry(text)] + notes, receipts: receipts,
-                summaryText: summaryText, inputDigest: input, humanDraft: descriptor)
+                summaryText: summaryText, inputDigest: input, selectedSummaryVersionID: selectedVersion,
+                humanDraft: descriptor)
         }
 
         func noteEntry(_ edit: [String: Any]) -> ScarecrowRecordingEntry {
@@ -69,7 +73,10 @@ final class ScarecrowRecordingInlineEditingTests: XCTestCase {
                       let receipt = ScarecrowRecordingMutationReceipt(mutationID: UUID().uuidString,
                           revision: revision + 1, sourceSHA256: source, timestamp: Date(),
                           requestDigest: try ScarecrowRecordingIntent.undo(revision: revision, source: source), sessionID: address)
-                      self.revision += 1; self.transcript = "Original words"; self.receipts.append(receipt)
+                      self.revision += 1; self.receipts.append(receipt)
+                      if let previous = self.snapshots.popLast() {
+                          (self.transcript, self.summary, self.selectedVersion) = previous
+                      } else { self.transcript = "Original words" }
                       return receipt
                   }, inlineOperation: { try await self.send($0) })
         }
@@ -111,6 +118,11 @@ final class ScarecrowRecordingInlineEditingTests: XCTestCase {
                     sourceSHA256: source, timestamp: Date(), action: "human_" + (descriptor?.kind ?? "transcript"),
                     requestDigest: descriptor?.requestDigest, sessionID: row.canonicalDirectoryName)
                 revision += 1; receipts.append(receipt)
+                snapshots.append((transcript, summary, selectedVersion))
+                if descriptor?.kind == "summary" || descriptor?.kind == "tasks" {
+                    summary = document(row.canonicalDirectoryName).summaryText ?? summary
+                    selectedVersion = intent
+                }
                 if descriptor?.kind == "transcript", let edits = durablePayload["edits"] as? [[String: Any]] {
                     for edit in edits {
                         if edit["entry_type"] as? String == "note" {
@@ -200,14 +212,17 @@ final class ScarecrowRecordingInlineEditingTests: XCTestCase {
         let store = Store(), model = store.model()
         await model.select(store.row)
         model.beginInline(kind: "transcript", text: "Original words", entry: model.entries[0])
-        model.setInlineText("Unsent"); model.escapeInline()
+        model.setInlineText("Unsent"); await model.escapeInline()
         XCTAssertNil(model.inlineDraft); XCTAssertTrue(store.requests.isEmpty)
         model.beginInline(kind: "transcript", text: "Original words", entry: model.entries[0])
         model.setInlineText("Durable"); await model.flushInline()
-        model.escapeInline()
-        XCTAssertNotNil(model.inlineDraft)
-        XCTAssertTrue(model.inlineStatus?.contains("Undo") == true)
-        await model.flushInline(seal: true)
+        await model.escapeInline()
+        XCTAssertNil(model.inlineDraft)
+        XCTAssertEqual(store.receipts.count, 0)
+        XCTAssertEqual(store.revision, 0)
+        XCTAssertEqual(model.entries.first?.text, "Original words")
+        model.beginInline(kind: "transcript", text: "Original words", entry: model.entries[0])
+        model.setInlineText("Sealed"); await model.flushInline(seal: true)
         await model.undo()
         XCTAssertEqual(model.entries.first?.text, "Original words")
         XCTAssertEqual(store.revision, 2)

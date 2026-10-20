@@ -121,8 +121,6 @@ struct ScarecrowRecordingDetailView: View {
                         ForEach(document.history, id: \.revision) { entry in
                             Text("Revision \(entry.revision) · \(entry.action) · \(entry.timestamp.formatted())").scarecrowFont(.caption)
                         }
-                        Button("Undo last change") { Task { await detail.undo() } }
-                            .disabled(!detail.canUndo)
                     }
                 }
             } else if !detail.isLoading {
@@ -341,6 +339,7 @@ struct ScarecrowRecordingDetailView: View {
             Button("Change history") { showsHistory.toggle() }
             Button("Export…") { showsExport = true }.disabled(!detail.canExport || detail.exportModel == nil)
             Button("Create Report…") { showsReport = true }.disabled(!detail.canExport || detail.reportModel == nil)
+            ScarecrowRecordingInlineUndoControl(detail: detail)
         }.buttonStyle(ScarecrowMacActionButtonStyle())
     }
     private var transcript: some View {

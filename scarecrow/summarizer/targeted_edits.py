@@ -242,8 +242,16 @@ def publish_nonmodel_revision(
     html_renderer=None,
     pdf_adapter=None,
     publication_guard=None,
+    defer_derivatives=None,
 ):
-    """Journal human/export identity, publish exclusively, then guard selection."""
+    """Journal human/export identity, publish exclusively, then guard selection.
+
+    Human-origin versions defer their HTML and PDF derivatives by default (they are
+    created on first need, see ``ensure_version_derivatives``); pass
+    ``defer_derivatives=False`` to render them while publishing.
+    """
+    if defer_derivatives is None:
+        defer_derivatives = origin == "human"
     safe_id(admission_id)
     session = store.validate_address(recording_id)
     journal = _journal(session, admission_id)
@@ -347,6 +355,7 @@ def publish_nonmodel_revision(
             publication_guard=admit_before_publication
             if publication_guard is not None
             else None,
+            defer_derivatives=defer_derivatives,
         )
         journal.append(
             {

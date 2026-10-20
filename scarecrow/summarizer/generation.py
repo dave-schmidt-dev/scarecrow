@@ -39,7 +39,7 @@ from .output_check import (
     check_phase_output,
     check_summary_sections,
 )
-from .postprocess import render_version_exports
+from .postprocess import deferred_version_exports, render_version_exports
 from .prompts import (
     _SYNTHESIS_PROMPT,
     _append_meeting_policy,
@@ -605,8 +605,13 @@ def publish_admitted_summary(
     html_renderer=None,
     pdf_adapter=None,
     publication_guard=None,
+    defer_derivatives=False,
 ):
-    """Publish matching derivatives from one frozen input without legacy IO."""
+    """Publish matching derivatives from one frozen input without legacy IO.
+
+    ``defer_derivatives`` publishes ``summary.md`` alone with deferred receipts so
+    no renderer runs; see :func:`deferred_version_exports`.
+    """
     events = admission_events(value)
     provenance = {
         "version_id": value["admission_id"],
@@ -616,17 +621,22 @@ def publish_admitted_summary(
         "events_digest": digest(canonical(events, limit=None)),
         "settings_digest": digest(canonical(value["job"])),
     }
-    staging = Path(tempfile.mkdtemp(prefix=".generation-", dir=session))
+    staging = None if defer_derivatives else Path(
+        tempfile.mkdtemp(prefix=".generation-", dir=session)
+    )
     try:
-        artifacts, receipts = render_version_exports(
-            staging,
-            summary_text=summary,
-            events=events,
-            stats=_parse_footer_stats(summary),
-            provenance=provenance,
-            html_renderer=html_renderer,
-            pdf_adapter=pdf_adapter,
-        )
+        if staging is None:
+            artifacts, receipts = deferred_version_exports(summary, provenance)
+        else:
+            artifacts, receipts = render_version_exports(
+                staging,
+                summary_text=summary,
+                events=events,
+                stats=_parse_footer_stats(summary),
+                provenance=provenance,
+                html_renderer=html_renderer,
+                pdf_adapter=pdf_adapter,
+            )
         artifacts["input.json"] = canonical(value)
         artifacts["requests.json"] = canonical(records)
         return publish_summary_version(
@@ -641,4 +651,5 @@ def publish_admitted_summary(
             publication_guard=publication_guard,
         )
     finally:
-        shutil.rmtree(staging)
+        if staging is not None:
+            shutil.rmtree(staging)

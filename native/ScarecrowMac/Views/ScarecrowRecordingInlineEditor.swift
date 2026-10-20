@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import ScarecrowShared
 
@@ -22,7 +23,7 @@ struct ScarecrowRecordingInlineEditor: View {
                     .disabled(!detail.inlineCanType)
                     .accessibilityLabel(kind == "tasks" ? "Edit tasks, one per line" : "Edit \(entry?.entryType == "note" ? "archived note wording" : kind)")
                     .accessibilityIdentifier("scarecrow.recording.inline.\(kind).editor")
-                    .onExitCommand { detail.escapeInline() }
+                    .onExitCommand { Task { await detail.escapeInline() } }
                     .onAppear { focused = true }
                     .onChange(of: focused) { _, value in
                         if !value { Task { await detail.flushInline(seal: true) } }
@@ -51,7 +52,7 @@ struct ScarecrowRecordingInlineStatus: View {
     @ObservedObject var detail: ScarecrowRecordingDetailViewModel
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-            if let status = detail.inlineStatus {
+            if let status = detail.inlineStatus, !ScarecrowRecordingDetailViewModel.inlineQuietStatuses.contains(status) {
                 Text(status).scarecrowFont(.caption)
                     .foregroundStyle(detail.inlineDraft?.blocked == true ? Color.scarecrowError : Color.scarecrowTextMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -69,8 +70,31 @@ struct ScarecrowRecordingInlineStatus: View {
                 .buttonStyle(ScarecrowMacActionButtonStyle())
                 .disabled(draft.inFlight)
             }
-            Button("Undo last change") { Task { await detail.undo() } }
-                .buttonStyle(ScarecrowMacActionButtonStyle()).disabled(!detail.canUndo)
+        }
+    }
+}
+
+/// The one quiet Saved status and Undo control, in the header actions row near the top.
+struct ScarecrowRecordingInlineUndoControl: View {
+    @ObservedObject var detail: ScarecrowRecordingDetailViewModel
+
+    var body: some View {
+        HStack(spacing: ScarecrowDesign.Spacing.s) {
+            if let status = detail.inlineStatus, ScarecrowRecordingDetailViewModel.inlineQuietStatuses.contains(status) {
+                Text(status).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted)
+                    .accessibilityIdentifier("scarecrow.recording.inline.status")
+            }
+            Button("Undo") { Task { await detail.undo() } }
+                .disabled(!detail.canUndo)
+                .accessibilityLabel("Undo last change")
+                .accessibilityIdentifier("scarecrow.recording.inline.undo")
+        }
+        // Leaving the app or the window seals an open edit, like blur does.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            Task { await detail.sealInlineOnResign() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            Task { await detail.sealInlineOnResign() }
         }
     }
 }

@@ -148,11 +148,8 @@ extension ScarecrowRecordingDetailViewModel {
         if let row { drafts[draftKey(row.canonicalDirectoryName)] = draft }
     }
 
-    var canUndo: Bool {
-        canEdit && !hasDraft && (document.map { $0.revision > ($0.historyMetadata?.earliestUndoableRevision ?? 0) } ?? false)
-    }
-
     func undo() async {
+        if inlineDraft != nil, !(await undoOpenInlineDraft()) { return }
         guard canUndo, let row, let doc = document else { return }
         let token = generation
         isSaving = true; errorMessage = nil
@@ -277,7 +274,7 @@ extension ScarecrowRecordingDetailViewModel {
     }
 
     func scheduleInlineSave() {
-        inlineDebounce?.cancel()
+        inlineDebounce?.cancel(); armInlineIdleSeal()
         guard let identity = inlineDraft?.identity, inlineDraft?.blocked == false else { return }
         inlineDebounce = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
@@ -288,7 +285,7 @@ extension ScarecrowRecordingDetailViewModel {
 
     func suspendInlineEditing() {
         pendingInlineTarget = nil
-        inlineDebounce?.cancel(); inlineDebounce = nil
+        inlineDebounce?.cancel(); inlineDebounce = nil; inlineIdle.cancel()
         cacheInline()
     }
 
@@ -374,7 +371,7 @@ extension ScarecrowRecordingDetailViewModel {
         if seal { draft.wantsSeal = true; inlineDraft = draft; cacheInline() }
         guard !draft.inFlight, !draft.blocked else { return }
         if !draft.hasSent && draft.text == draft.initialText {
-            if seal { escapeInline() }
+            if seal { await escapeInline() }
             return
         }
         if draft.durableText != draft.text {
@@ -386,19 +383,14 @@ extension ScarecrowRecordingDetailViewModel {
         }
     }
 
-    /// Escape only discards text that has never been sent or durably persisted.
-    func escapeInline() {
+    /// Escape cancels the open edit: never-sent text is dropped locally, a sent draft through `cancel`.
+    func escapeInline() async {
         guard let draft = inlineDraft else { return }
         inlineDebounce?.cancel(); inlineDebounce = nil
         if !draft.hasSent && draft.pending == nil && !draft.inFlight {
             inlineDrafts.removeValue(forKey: draftKey(draft.address)); inlineDraft = nil; inlineStatus = nil
             activatePendingInline()
-        } else if !draft.inFlight, draft.pending == nil, let durableText = draft.durableText, draft.text != durableText {
-            inlineDraft?.text = durableText; cacheInline()
-            inlineStatus = "Unsent text cancelled. Saved changes remain available to Undo."
-        } else {
-            inlineStatus = "Changes were sent or saved. Finish the edit, then use Undo."
-        }
+        } else { await cancelSentInline() }
     }
 
     func activatePendingInline() {
@@ -417,7 +409,7 @@ extension ScarecrowRecordingDetailViewModel {
     }
 
     func cancelInlineTransaction() async {
-        guard let draft = inlineDraft, !draft.inFlight, draft.hasSent else { escapeInline(); return }
+        guard let draft = inlineDraft, !draft.inFlight, draft.hasSent else { await escapeInline(); return }
         // Unknown save/publication must be reconciled before a cancellation can be claimed.
         guard draft.pending == nil || draft.explanation != nil else {
             inlineStatus = "Reload or retry the pending edit before cancelling."; return
