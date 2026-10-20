@@ -210,6 +210,8 @@ extension ScarecrowRecordingDetailViewModel {
         var wantsSeal = false
         var blocked = false
         var explanation: String?
+        /// For one summary section: the body around it, so the payload stays the whole body.
+        var sectionFrame: ScarecrowSummarySections.Frame?
     }
 
     func configureInline(client: ScarecrowRecordingDocumentClient) {
@@ -233,10 +235,12 @@ extension ScarecrowRecordingDetailViewModel {
             && !isLoading && !isSaving && !isSelectingSummaryVersion && !hasPendingSummarySelection
     }
 
-    func beginInline(kind: String, text: String, entry: ScarecrowRecordingEntry? = nil) {
+    func beginInline(kind: String, text: String, entry: ScarecrowRecordingEntry? = nil,
+                     entryID: String? = nil, frame: ScarecrowSummarySections.Frame? = nil) {
+        let target = entry?.id ?? entryID
         if let draft = inlineDraft {
-            guard draft.kind != kind || draft.entryID != entry?.id else { return }
-            pendingInlineTarget = (kind, text, entry)
+            guard draft.kind != kind || draft.entryID != target else { return }
+            pendingInlineTarget = (kind, text, entry, target)
             Task { await flushInline(seal: true) }
             return
         }
@@ -244,10 +248,10 @@ extension ScarecrowRecordingDetailViewModel {
               let doc = document, let input = doc.inputDigest, let row else { return }
         let address = row.canonicalDirectoryName
         let sequence = (inlineSequences[draftKey(address)] ?? 0) + 1
-        inlineDraft = InlineDraft(identity: UUID(), address: address, kind: kind, entryID: entry?.id,
+        inlineDraft = InlineDraft(identity: UUID(), address: address, kind: kind, entryID: target,
             intentID: "human-\(sequence)-\(UUID().uuidString.lowercased())", revision: doc.revision,
             source: doc.sourceSHA256, input: input, entryDigest: entry?.sourceDigest, entry: entry,
-            text: text, initialText: text, sequence: sequence - 1)
+            text: text, initialText: text, sequence: sequence - 1, sectionFrame: frame)
         inlineStatus = nil
         cacheInline()
     }
@@ -340,7 +344,7 @@ extension ScarecrowRecordingDetailViewModel {
 
     func inlinePayload(_ draft: InlineDraft) -> [String: Any] {
         switch draft.kind {
-        case "summary": return ["text": draft.text]
+        case "summary": return ["text": draft.sectionFrame?.compose(draft.text) ?? draft.text]
         case "tasks": return ScarecrowTaskRows.payload(draftText: draft.text)
         default:
             let entry = draft.entry
@@ -383,6 +387,10 @@ extension ScarecrowRecordingDetailViewModel {
     func activatePendingInline() {
         guard inlineDraft == nil, let target = pendingInlineTarget else { return }
         pendingInlineTarget = nil
+        // A section's frame is read again: the edit that just finished may have changed the body.
+        if target.kind == "summary", let section = ScarecrowSummarySections.index(ofDraftID: target.entryID) {
+            beginSummarySection(section); return
+        }
         let entry = document?.entries.first { $0.id == target.entry?.id }
         beginInline(kind: target.kind, text: entry?.text ?? target.text, entry: entry)
     }
@@ -464,8 +472,9 @@ extension ScarecrowRecordingDetailViewModel {
                     // A successful old seal cannot consume typing that happened while its reply was held.
                     let entry = loaded.entries.first { $0.id == latest.entryID }
                     let base = latest.kind == "transcript" ? (entry?.text ?? "") : latest.kind == "tasks"
-                        ? ScarecrowTaskRows.draftText(summary: loaded.summaryText ?? "") : Self.summaryBody(loaded.summaryText ?? "")
-                    beginInline(kind: latest.kind, text: base, entry: entry)
+                        ? ScarecrowTaskRows.draftText(summary: loaded.summaryText ?? "")
+                        : latest.sectionFrame != nil ? request.text : Self.summaryBody(loaded.summaryText ?? "")
+                    beginInline(kind: latest.kind, text: base, entry: entry, entryID: latest.sectionFrame == nil ? nil : latest.entryID, frame: latest.sectionFrame)
                     setInlineText(latest.text)
                 } else { activatePendingInline() }
             }

@@ -1406,6 +1406,15 @@ those rows, always sent so an uncheck sticks. `scarecrow/task_lines.py` is the
 Python side of the same line grammar (`- [ ] (Owner) text`); its vectors are
 mirrored in `ScarecrowTaskRowsTests`.
 
+The summary body renders as its `## ` sections
+(`Views/ScarecrowRecordingSummarySectionsView.swift`); clicking one edits only
+that section, under draft entry id `section:<n>`. `Models/ScarecrowSummarySections.swift`
+splits the body before each `## ` line so the parts join back byte for byte, and
+a section edit keeps the exact text around it, so the payload is still the whole
+body with every other section unchanged. Clicking another section finishes the
+open edit and reopens on the new body. Action Items never get a section editor.
+A whole-body draft recovered after relaunch edits as one text until it finishes.
+
 A human draft keeps one `human-<first draft_sequence>-<uuid>` intent and increasing
 per-recording sequence, with its initial revision/source/input guards. Reads return
 a payload-free descriptor with binding, payload and request digests, target IDs and

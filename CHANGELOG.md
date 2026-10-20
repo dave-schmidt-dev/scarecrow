@@ -69,6 +69,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Changed
 - In Recording detail, Escape now cancels an edit and puts the text back even after it was saved as a draft, instead of telling you to finish and use Undo. An open edit is also finished when you pick another recording, switch to another window or app, or stop typing for a minute. There is one Saved status and one Undo button, in the header; the two extra Undo buttons lower on the page are gone. Undo works while an edit is open (it cancels that edit) and, after a summary or task edit, puts the previous summary back.
+- The summary in Recording detail now shows formatted, section by section. Clicking a section edits just that section; the rest of the summary stays as it was.
 - Tasks in Recording detail are now rows instead of one text box. Each row has a done checkbox, an owner you can pick from the recording's participants and speakers (or type), the task text, and buttons to remove it or add a row below. Return adds a new row. Edits save and finish the same way as summary edits, and Undo puts the previous tasks back.
 - Finishing a summary or task edit no longer waits for the HTML and PDF to render, which took 5 to 40 seconds on long recordings. Those files are made when first needed, and they come out byte-for-byte the same as before.
 - Automatic recording names now read `2026-10-12 Vendor pricing review` (date first) instead of `Vendor pricing review · 2026-10-12`. Names already saved are left as they are.

@@ -7,17 +7,24 @@ struct ScarecrowRecordingInlineEditor: View {
     let kind: String
     let text: String
     var entry: ScarecrowRecordingEntry?
+    /// One summary body section (see `ScarecrowSummarySections`) instead of the whole body.
+    var section: Int?
     @FocusState private var focused: Bool
 
     private var active: Bool {
-        detail.inlineDraft?.kind == kind && detail.inlineDraft?.entryID == entry?.id
+        detail.inlineDraft?.kind == kind
+            && detail.inlineDraft?.entryID == (entry?.id ?? section.map(ScarecrowSummarySections.draftID))
+    }
+
+    private func begin() {
+        if let section { detail.beginSummarySection(section) } else { detail.beginInline(kind: kind, text: text, entry: entry) }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             if active {
                 TextEditor(text: Binding(get: { detail.inlineDraft?.text ?? text }, set: detail.setInlineText))
-                    .frame(minHeight: kind == "summary" ? 180 : 72)
+                    .frame(minHeight: kind == "summary" ? (section == nil ? 180 : 96) : 72)
                     .focused($focused)
                     .disabled(!detail.inlineCanType)
                     .accessibilityLabel("Edit \(entry?.entryType == "note" ? "archived note wording" : kind)")
@@ -28,19 +35,23 @@ struct ScarecrowRecordingInlineEditor: View {
                         if !value { Task { await detail.flushInline(seal: true) } }
                     }
             } else {
-                Text(text.isEmpty ? "Add \(kind)…" : text)
+                Group {
+                    if kind == "summary", !text.isEmpty { ScarecrowSummaryMarkdownView(markdown: text) }
+                    else { Text(text.isEmpty ? "Add \(kind)…" : text) }
+                }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
-                    .onTapGesture { detail.beginInline(kind: kind, text: text, entry: entry) }
+                    .onTapGesture { begin() }
                     // Tab (with Full Keyboard Access) reaches the text and Space or Return
                     // starts the edit; a tap gesture alone was pointer-only.
                     .focusable()
                     .onKeyPress(keys: [.space, .return]) { _ in
-                        detail.beginInline(kind: kind, text: text, entry: entry)
+                        begin()
                         return .handled
                     }
+                    .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isButton)
-                    .accessibilityAction { detail.beginInline(kind: kind, text: text, entry: entry) }
+                    .accessibilityAction { begin() }
                     .accessibilityIdentifier("scarecrow.recording.inline.\(kind).text")
             }
         }

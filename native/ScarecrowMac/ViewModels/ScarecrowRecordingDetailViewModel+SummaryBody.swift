@@ -18,4 +18,12 @@ extension ScarecrowRecordingDetailViewModel {
         }
         return body.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// Opens an edit of one body section; another open edit finishes first.
+    func beginSummarySection(_ index: Int) {
+        let body = Self.summaryBody(document?.summaryText ?? "")
+        guard let edit = ScarecrowSummarySections.edit(body, section: index) else { return }
+        beginInline(kind: "summary", text: edit.text,
+                    entryID: ScarecrowSummarySections.draftID(index), frame: edit.frame)
+    }
 }

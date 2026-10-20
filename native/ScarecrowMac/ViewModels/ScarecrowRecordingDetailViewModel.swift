@@ -66,7 +66,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     var inlineDebounce: Task<Void, Never>?
     let inlineIdle = ScarecrowInlineIdleSeal()
     var inlineOperation: InlineOperation?
-    var pendingInlineTarget: (kind: String, text: String, entry: ScarecrowRecordingEntry?)?
+    var pendingInlineTarget: (kind: String, text: String, entry: ScarecrowRecordingEntry?, entryID: String?)?
     private var pendingSummarySelections: [String: PendingSummarySelection] = [:]
     static let definiteRejectionCodes: Set<String> = [
         "stale", "invalid_state", "document_validation", "document_capacity", "invalid_command"
