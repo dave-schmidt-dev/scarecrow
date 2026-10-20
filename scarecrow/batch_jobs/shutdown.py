@@ -157,7 +157,7 @@ class _ShutdownMixin:
                 return self._spans.unpack(result)[0]
         return cap.drain_buffer()
 
-    def _wait_for_workers(self) -> tuple[bool, list[tuple[str, str, int, object]]]:
+    def _wait_for_workers(self) -> tuple[bool, list[BatchTurn]]:
         """app.py origin: ``_wait_for_batch_workers`` (1520-1546).
 
         Uses the ``self._elapsed`` fallback default — see the extraction
@@ -165,7 +165,7 @@ class _ShutdownMixin:
         a call argument, so the fallback default is ``0`` instead."""
         self._guard_terminal_mutation()
         timed_out = False
-        captured: list[tuple[str, str, int, object]] = []
+        captured: list[BatchTurn] = []
         deadline = self._monotonic() + self._WORKER_DRAIN_TIMEOUT
         futures = self._jobs.ordered_futures()
         for future in futures:
@@ -174,7 +174,18 @@ class _ShutdownMixin:
             try:
                 text, words = split_transcription(future.result(timeout=remaining))
                 if text:
-                    captured.append((text, source, elapsed, words))
+                    # Keep the job's frozen span map so the turn can publish
+                    # its durable archive row (TURN-MAP-MISSING).
+                    captured.append(
+                        BatchTurn(
+                            source,
+                            text,
+                            elapsed,
+                            self._jobs.spans.get(future),
+                            self._jobs.pcm.get(future),
+                            words=words,
+                        )
+                    )
             except FuturesTimeoutError:
                 timed_out = True
                 log.warning(
@@ -249,19 +260,10 @@ class _ShutdownMixin:
         """Fence, wait, and flush final audio as one teardown operation."""
         self._set_ignore_results(True)
         finished, captured = self._wait_for_workers()
-        for text, source, elapsed, words in captured:
-            if words is None:
-                self._bindings.on_transcript(
-                    text, elapsed, include_ui=include_ui, source=source
-                )
-            else:
-                self._bindings.on_transcript(
-                    text,
-                    elapsed,
-                    include_ui=include_ui,
-                    source=source,
-                    words=words,
-                )
+        for turn in captured:
+            # Persist and publish together: a persisted turn without its span
+            # map leaves the archive turn journal incomplete for strict readers.
+            self._emit_final_turn(turn, include_ui=include_ui)
         if finished:
             self._flush_final(mic, sys_cap, include_ui=include_ui)
         return finished

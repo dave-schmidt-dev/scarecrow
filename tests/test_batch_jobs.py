@@ -117,3 +117,42 @@ def test_admitted_delivery_timeout_retains_proof_and_rejects_late_live_turn():
         release.set()
         worker.join(timeout=2)
         assert not worker.is_alive()
+
+
+def test_shutdown_drain_publishes_captured_turn_with_its_span_map() -> None:
+    """TURN-MAP-MISSING: a result drained at shutdown/rotation is persisted
+    and published with the job's frozen span map, never persisted alone."""
+    persisted: list[tuple] = []
+    published: list = []
+    core = _BatchCoordinatorCore(
+        BatchCoordinatorBindings(
+            transcriber=None,
+            on_transcript=lambda text, elapsed, **kw: persisted.append(
+                (text, elapsed, kw.get("source"))
+            ),
+            on_warning=lambda *_args, **_kwargs: None,
+            on_error=lambda *_args, **_kwargs: None,
+            post_to_ui=lambda *_args, **_kwargs: None,
+            cfg=Config(),
+            mic_muted=lambda: False,
+            sys_muted=lambda: False,
+            rotation_guard=lambda: False,
+            on_turn=published.append,
+        )
+    )
+    spans = object()
+    done = Future()
+    done.set_result("in flight at rotation")
+    core._jobs.track(done, "sys", 12, spans)
+
+    assert core._shutdown_flush(None, None) is True
+
+    assert persisted == [("in flight at rotation", 12, "sys")]
+    assert len(published) == 1
+    turn = published[0]
+    assert (turn.source, turn.text, turn.elapsed) == (
+        "sys",
+        "in flight at rotation",
+        12,
+    )
+    assert turn.span_map is spans
