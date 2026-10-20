@@ -95,7 +95,12 @@ class SystemAudioWriterMixin:
                     if not current():
                         raise RuntimeError("routing writer admission became stale")
                     self._clock_context = operation.context
-                    self._clock = PassiveSourceClock(operation.context)
+                    # Same asset: keep its stamp method and archive anchors.
+                    self._clock = (
+                        self._clock.successor(operation.context)
+                        if self._clock is not None
+                        else PassiveSourceClock(operation.context)
+                    )
                 operation.cursor = cursor
         except Exception as exc:
             registry = self._archive_registry

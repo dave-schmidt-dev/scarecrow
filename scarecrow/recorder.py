@@ -16,16 +16,18 @@ import numpy as np
 from scarecrow import config
 from scarecrow.audio_util import ChunkBuffer
 from scarecrow.config import Config
+from scarecrow.recorder_clock import RecorderSourceClockMixin
 from scarecrow.recorder_stream import RecorderStreamClosure
 from scarecrow.recorder_writer import RecorderWriterMixin
-from scarecrow.source_clock_feed import PassiveSourceClock
 
 if TYPE_CHECKING:
     import sounddevice as sd
     import soundfile as sf
 
 
-class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
+class AudioRecorder(
+    RecorderSourceClockMixin, RecorderStreamClosure, RecorderWriterMixin
+):
     """Records audio from microphone to WAV file.
 
     Also maintains an in-memory buffer of audio for VAD-based batch
@@ -158,6 +160,7 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
 
     def _callback_inner(self, indata, _frames, _time, status):
         """Inner body of PortAudio callback (separated for safety-net wrapping)."""
+        now_ns = time.monotonic_ns()  # shared host-clock stamp (MIC_STAMP_METHOD)
         now = time.monotonic()
         self._last_callback_time = now
         self._first_callback_received = True
@@ -183,7 +186,9 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
             if self._paused:
                 silence = np.zeros_like(indata)
                 ticket = (
-                    self._clock.prepare(len(silence), audible=False)
+                    self._clock.prepare(
+                        len(silence), audible=False, observed_end_ns=now_ns
+                    )
                     if self._clock
                     else None
                 )
@@ -214,7 +219,9 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
                 else:
                     data_copy = raw
                 ticket = (
-                    self._clock.prepare(len(raw), audible=True) if self._clock else None
+                    self._clock.prepare(len(raw), audible=True, observed_end_ns=now_ns)
+                    if self._clock
+                    else None
                 )
                 queued = True
                 try:
@@ -242,43 +249,6 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
                 rms = float(np.sqrt(np.mean((raw.astype(np.float32) / 32768.0) ** 2)))
                 # Buffer for batch transcription (post-gain, as Parakeet hears)
                 self._buffer_chunk(data_copy, rms, len(raw), queued, ticket)
-
-    def _buffer_chunk(self, data, rms, frames: int, queued: bool, ticket=None) -> None:
-        """Buffer one chunk with its clock span; any clock fault keeps the chunk
-        as legacy explicit-unknown rather than losing transcription audio."""
-        clock = self._clock
-        if clock is not None:
-            try:
-                span = (
-                    (ticket.span if queued else clock.discard(ticket))
-                    if ticket
-                    else clock.callback(frames, queued=queued, audible=True)
-                )
-                if span is not None:
-                    self._buffer.append_with_spans(data, rms, span)
-                    return
-            except ValueError:
-                logging.getLogger(__name__).warning(
-                    "Source clock rejected a chunk; recording it as unknown"
-                )
-        self._buffer.append(data, rms)
-
-    def bind_source_clock(self, context, registry=None) -> None:
-        """Supply the owner's clock identity; spans stay unknown until bound."""
-        if self._recording:
-            raise RuntimeError("cannot rebind an active source clock")
-        self._clock_context = context
-        self._archive_registry = registry
-
-    @property
-    def source_clock_ack(self):
-        """Exact latest ledger-minted acknowledgement, or no current proof."""
-        return self._clock.latest_ack if self._clock else None
-
-    @property
-    def source_clock_ledger(self):
-        """Owner ledger; acknowledged object identity is never recreated."""
-        return self._clock.ledger if self._clock else None
 
     def start(self) -> None:
         """Opens sounddevice InputStream with callback, opens SoundFile for writing."""
@@ -345,11 +315,7 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
             except queue.Empty:
                 break
         self._shutdown_requested.clear()
-        self._clock = (
-            PassiveSourceClock(self._clock_context)
-            if self._clock_context is not None
-            else None
-        )
+        self._clock = self._new_source_clock()
 
         self._writer_thread = threading.Thread(
             target=self._writer_loop,
@@ -440,10 +406,6 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
     def drain_buffer_with_spans(self):
         """Flush-all drain paired atomically with its frozen source span map."""
         return self._resolve_clock(self._buffer.drain_buffer_with_spans())
-
-    def _resolve_clock(self, drain):
-        clock = self._clock
-        return drain if clock is None else clock.resolve(drain)
 
     def drain_to_silence_with_spans(
         self,
@@ -573,7 +535,10 @@ class AudioRecorder(RecorderStreamClosure, RecorderWriterMixin):
             )
             try:
                 self._archive_registry.terminal(
-                    self._clock_context, self._written_frames, complete
+                    self._clock_context,
+                    self._written_frames,
+                    complete,
+                    alignment=self._clock.alignment if self._clock else None,
                 )
                 self._archive_terminal_published = True
                 if complete and self._incomplete_marker_path is not None:

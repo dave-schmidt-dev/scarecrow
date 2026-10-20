@@ -283,7 +283,10 @@ class SystemAudioTerminalMixin:
             try:
                 if self._archive_registry is not None:
                     self._archive_registry.terminal(
-                        self._clock_context, self._written_frames, True
+                        self._clock_context,
+                        self._written_frames,
+                        True,
+                        alignment=self._clock.alignment if self._clock else None,
                     )
                 if self._incomplete_marker_path is not None:
                     self._incomplete_marker_path.unlink(missing_ok=True)

@@ -819,7 +819,10 @@ actual writer-acknowledged archived frames in their recorded rate/layout and
 clock context, never elapsed-time estimates or cleaned-AEC coordinates. Policy
 changes start a fresh context in the same system asset without sys-only segment
 rotation. A partial archive acknowledgement may retain usable frame positions
-without wall time; missing positions remain unknown. Stale contexts, write/close
+without wall time; missing positions remain unknown. Newer recordings stamp each
+raw mic and system callback on the shared `time.monotonic_ns()` clock and record
+each completed asset's frame-to-host-time anchors in `archive_alignment.json`
+(see `docs/turn-audio-map.md`, Host-clock alignment). Stale contexts, write/close
 failures and incomplete assets remain unavailable; placeholders do not invent
 usable audio. B must resolve the registry and exact source map before extraction;
 legacy assets without producer metadata remain unknown. Conversion cannot turn

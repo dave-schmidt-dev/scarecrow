@@ -83,6 +83,8 @@ class SystemAudioIngestionMixin:
 
     def _ingest_int16(self, raw: np.ndarray) -> None:
         """Reserve, stage and queue without capture-to-boundary lock nesting."""
+        # Host-clock receipt stamp (SYS_STAMP_METHOD), taken before any lock.
+        received_ns = time.monotonic_ns()
         boundary = self._routing_boundary
         epoch = boundary.staging_epoch if boundary is not None else None
         ticket = None
@@ -96,7 +98,13 @@ class SystemAudioIngestionMixin:
                     self._last_ingest_at = now
                     self._ingest_count += 1
                 clock = self._clock
-                ticket = clock.prepare(len(raw), audible=not paused) if clock else None
+                ticket = (
+                    clock.prepare(
+                        len(raw), audible=not paused, observed_end_ns=received_ns
+                    )
+                    if clock
+                    else None
+                )
             staged = epoch is not None and not paused
             if staged and (ticket is None or not boundary.stage_ticket(ticket, epoch)):
                 raise RuntimeError("routing chunk staging unavailable")
@@ -137,9 +145,12 @@ class SystemAudioIngestionMixin:
             count,
             {"type": "routing_placeholder", "policy_epoch": epoch},
             require_clock=True,
+            observed_end_ns=time.monotonic_ns(),  # withheld callback frames
         )
 
-    def _queue_routing_placeholder(self, count, event, *, require_clock=False):
+    def _queue_routing_placeholder(
+        self, count, event, *, require_clock=False, observed_end_ns=None
+    ):
         ticket = None
         try:
             with self._lock:
@@ -151,7 +162,11 @@ class SystemAudioIngestionMixin:
                 ):
                     raise RuntimeError("routing placeholder unavailable")
                 ticket = (
-                    self._clock.prepare(count, audible=False) if self._clock else None
+                    self._clock.prepare(
+                        count, audible=False, observed_end_ns=observed_end_ns
+                    )
+                    if self._clock
+                    else None
                 )
                 if require_clock:
                     if ticket is None:
