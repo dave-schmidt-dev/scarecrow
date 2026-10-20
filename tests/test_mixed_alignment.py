@@ -117,28 +117,51 @@ def test_small_reanchors_within_tolerance_still_qualify():
     assert verdict["qualified"] and verdict["max_deviation_ns"] == 8 * MS
 
 
+def line_at(frame, start=T0):
+    return start + frame * 1_000_000_000 // RATE
+
+
+def stepped(stem, start, steps):
+    """Anchors every 480 frames, each ``steps[i]`` ns further off the line."""
+    anchors, off = [[0, start]], 0
+    for index, step in enumerate(steps, start=1):
+        off += step
+        anchors.append([index * 480, line_at(index * 480, start) + off])
+    return entry(stem, start, anchors)
+
+
 @pytest.mark.parametrize(
-    ("mic_off", "sys_off", "reason"),
+    ("mic_steps", "sys_steps", "reason"),
     [
-        (15 * MS, 6 * MS, "drift"),
-        (0, 150 * MS, "timing_gap"),
-        (-150 * MS - 1, 0, "timing_gap"),
+        ([15 * MS], [-6 * MS], "drift"),
+        ([12 * MS, 12 * MS], [-12 * MS], "drift"),
+        ([0], [150 * MS], "timing_gap"),
+        ([-150 * MS - 1], [0], "timing_gap"),
     ],
 )
-def test_anchor_off_the_line_is_unqualified(mic_off, sys_off, reason):
-    line = T0 + 960 * 1_000_000_000 // RATE
+def test_anchor_off_the_line_is_unqualified(mic_steps, sys_steps, reason):
     verdict = derive(
         entries={
-            "audio": entry("audio", T0, [[0, T0], [960, line + mic_off]]),
-            "audio_sys": entry(
-                "audio_sys",
-                T0 + OFFSET,
-                [[0, T0 + OFFSET], [960, line + OFFSET + sys_off]],
-            ),
+            "audio": stepped("audio", T0, mic_steps),
+            "audio_sys": stepped("audio_sys", T0 + OFFSET, sys_steps),
         }
     )
     assert not verdict["qualified"] and verdict["reason"] == reason
     assert verdict["sys_offset_ns"] is None
+
+
+def test_sources_drifting_together_qualify_however_far_they_drift():
+    # Twelve 11 ms re-anchors in each source: 132 ms from the host clock, but
+    # Mic and System never differ by more than one step at a re-anchor.
+    steps = [11 * MS] * 12
+    verdict = derive(
+        entries={
+            "audio": stepped("audio", T0, steps),
+            "audio_sys": stepped("audio_sys", T0 + OFFSET, steps),
+        }
+    )
+    assert verdict["qualified"] and verdict["sys_offset_ns"] == OFFSET
+    assert verdict["max_deviation_ns"] == 11 * MS
 
 
 @pytest.mark.parametrize(

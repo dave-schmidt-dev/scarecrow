@@ -91,7 +91,7 @@ authoritative even when native prechecks pass.
 
 Mixed library playback is no longer deferred outright: it is offered only when
 `mixed_alignment.json` qualifies one Mic and one System asset on the shared host
-clock (one segment each, no gap, combined drift within 20 ms; see the README
+clock (one segment each, no gap, Mic and System within 20 ms of each other; see the README
 Recordings section). Every other recording, including all recorded before
 host-clock stamping, says why Mixed is unavailable. Mixed subtitles remain
 unavailable as above, and live-device timing accuracy awaits owner qualification.

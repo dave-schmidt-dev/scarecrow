@@ -1367,9 +1367,9 @@ the same scrubber, the later source shifted by the offset in
 `mixed_alignment.json` (schema `scarecrow.mixed_alignment.v1`,
 `scarecrow/session/mixed_alignment.py`). That verdict is derived from
 `archive_alignment.json` each time an asset finishes and is qualified only for
-exactly one complete Mic and one System asset whose host-clock anchors all stay
-within 20 ms combined of a straight line (no segment rotation, pause, dropped
-write or lost system audio). The app also refuses a verdict whose files changed.
+exactly one complete Mic and one System asset that stay within 20 ms of each
+other on the host clock throughout, with no segment rotation and no single jump
+over 100 ms (a pause, dropped write or lost system audio). The app also refuses a verdict whose files changed.
 Otherwise Mixed is disabled and its tooltip says why; recordings made before the
 verdict existed stay unavailable. Active, incomplete, processing and recovery rows
 remain guarded.

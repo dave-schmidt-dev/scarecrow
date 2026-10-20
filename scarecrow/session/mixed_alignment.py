@@ -15,10 +15,12 @@ The offset is constant, so it is qualified only when it is right everywhere:
    captured or never finished: ``missing_source``);
 2. both have an alignment entry whose first frame has a host time, whose
    anchors are complete and map every written frame (else ``unaligned``);
-3. every anchor of each asset sits on the straight line from its first frame
-   at the nominal rate, and the two worst deviations sum to at most
-   ``tolerance_ns`` (else ``timing_gap`` when either exceeds the stamp gap
-   threshold, which is lost or paused source audio, or ``drift``).
+3. no anchor of either asset jumps more than the stamp gap threshold from the
+   one before it (lost or paused source audio: ``timing_gap``), and at every
+   point of the shared timeline the two sources' deviations from their
+   first-frame lines differ by at most ``tolerance_ns`` (else ``drift``). Both
+   sources may drift from the host clock together; only their difference is
+   heard.
 
 Schema ``scarecrow.mixed_alignment.v1``::
 
@@ -35,6 +37,7 @@ verdict whose files have changed.
 from __future__ import annotations
 
 import contextlib
+from itertools import pairwise
 from pathlib import Path
 
 from scarecrow.session.archive_spans import atomic_json
@@ -42,16 +45,37 @@ from scarecrow.source_clock_stamp import GAP_THRESHOLD_NS, NS_PER_S
 
 MIXED_NAME = "mixed_alignment.json"
 MIXED_SCHEMA = "scarecrow.mixed_alignment.v1"
-# Largest combined Mic/System timing error accepted for one constant offset.
+# Largest Mic-versus-System timing difference accepted for one constant offset.
 MIXED_TOLERANCE_NS = 20_000_000
 REASONS = ("segmented", "missing_source", "unaligned", "timing_gap", "drift")
 
 
-def _deviation(entry) -> int:
-    """Largest anchor distance (ns) from the asset's first-frame line."""
+def _steps(entry, shift_ns):
+    """``(timeline_ns, deviation_ns)`` at each anchor; constant until the next.
+
+    Timeline 0 is the mic's first frame; ``shift_ns`` places this asset on it.
+    """
     start, rate = entry["monotonic_start_ns"], entry["sample_rate"]
+    return [
+        (shift_ns + frame * NS_PER_S // rate, ns - (start + frame * NS_PER_S // rate))
+        for frame, ns in entry["anchors"]
+    ]
+
+
+def _deviation_at(steps, position) -> int:
+    value = 0
+    for at, deviation in steps:
+        if at > position:
+            break
+        value = deviation
+    return value
+
+
+def _largest_jump(steps) -> int:
+    deviations = [deviation for _at, deviation in steps]
     return max(
-        abs(ns - (start + frame * NS_PER_S // rate)) for frame, ns in entry["anchors"]
+        (abs(b - a) for a, b in pairwise(deviations)),
+        default=0,
     )
 
 
@@ -118,15 +142,20 @@ def derive_mixed_alignment(
         verdict["reason"] = "unaligned"
         return verdict
     mic, sys = (entries[a["audio_asset_id"]] for a in pair)
-    worst = (_deviation(mic), _deviation(sys))
-    verdict["max_deviation_ns"] = sum(worst)
-    if max(worst) > GAP_THRESHOLD_NS:
+    offset = sys["monotonic_start_ns"] - mic["monotonic_start_ns"]
+    mic_steps, sys_steps = _steps(mic, 0), _steps(sys, offset)
+    relative = max(
+        abs(_deviation_at(mic_steps, at) - _deviation_at(sys_steps, at))
+        for at, _deviation in mic_steps + sys_steps
+    )
+    verdict["max_deviation_ns"] = relative
+    if max(_largest_jump(mic_steps), _largest_jump(sys_steps)) > GAP_THRESHOLD_NS:
         verdict["reason"] = "timing_gap"
-    elif sum(worst) > tolerance_ns:
+    elif relative > tolerance_ns:
         verdict["reason"] = "drift"
     else:
         verdict["qualified"] = True
-        verdict["sys_offset_ns"] = sys["monotonic_start_ns"] - mic["monotonic_start_ns"]
+        verdict["sys_offset_ns"] = offset
     return verdict
 
 

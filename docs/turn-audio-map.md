@@ -129,7 +129,8 @@ corrects it. `frame_to_monotonic_ns(entry, frame)` maps a frame.
 The library's Mixed playback reads `mixed_alignment.json`, a verdict rederived
 from this file each time an asset finishes (`scarecrow/session/mixed_alignment.py`):
 one constant Mic/System offset, qualified only for one unsegmented asset per
-source whose anchors all stay within 20 ms combined of a straight line.
+source, no anchor jump over 100 ms, and Mic and System within 20 ms of each
+other at every anchor (both may drift from the host clock together).
 
 A recording without the file (all older ones) reads exactly as before; a
 malformed or mismatched file is refused (`ArchiveSpanError`), never guessed
