@@ -79,6 +79,12 @@ class PostprocessingMixin:
                 session.session_dir,
                 getattr(getattr(self, "_runtime", None), "document_store", None),
             )
+            from scarecrow.prior_context.signature import write_after_release
+
+            write_after_release(
+                session.session_dir,
+                getattr(getattr(self, "_runtime", None), "document_store", None),
+            )
 
     def begin_postprocessing(self, on_complete: Callable[..., object]) -> bool:
         """Start the native post-session pipeline on one owned worker."""
