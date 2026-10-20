@@ -15,6 +15,8 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
     private var itemGeneration = 0
     private var segmentIndex = 0
     private var channel: ScarecrowRecordingAudioChannel?
+    private var mix: ScarecrowRecordingMix?
+    private var mixTask: Task<Void, Never>?
     private var player: AVPlayer?
     private var clockObserver: Any?
     private var finishObserver: NSObjectProtocol?
@@ -27,14 +29,17 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
     init(segmentPlayer: @escaping (ScarecrowRecordingAudioSegment, Double, @escaping (Result<Void, Error>) -> Void) -> (() -> Void)) {
         self.segmentPlayer = segmentPlayer
     }
-    func playVerifiedChannel(_ channel: ScarecrowRecordingAudioChannel, recordingID: String) {
+    func playVerifiedChannel(_ channel: ScarecrowRecordingAudioChannel, recordingID: String, mix: ScarecrowRecordingMix? = nil) {
         stop()
         if let session = channel.segments.first?.url.deletingLastPathComponent() {
             do { try admit(root: session.deletingLastPathComponent(), session: session) }
             catch { self.error = error.localizedDescription; return }
         }
-        self.channel = channel; self.recordingID = recordingID; channelName = channel.name; duration = channel.duration
+        self.channel = channel; self.mix = mix; self.recordingID = recordingID; channelName = channel.name; duration = channel.duration
         loadSegment(0, offset: 0, token: generation)
+    }
+    func playVerifiedMix(_ mix: ScarecrowRecordingMix, recordingID: String) {
+        playVerifiedChannel(mix.channel, recordingID: recordingID, mix: mix)
     }
     public var canSeek: Bool { duration != nil && error == nil }
     public func play(recordingID: String, session: URL, libraryRoot: URL, channelName: String) {
@@ -54,6 +59,14 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
                 return ScarecrowMacRecordingAudioInventory.scan(session: session, libraryRoot: libraryRoot)
             }.value
             guard let self, token == generation, !Task.isCancelled else { return }
+            if channelName == ScarecrowRecordingMixedAlignment.channelName {
+                guard inventory.unavailableReason == nil, let mix = inventory.mixed?.mix else {
+                    error = inventory.unavailableReason ?? inventory.mixed?.unavailableReason ?? "Mixed playback is unavailable."
+                    return
+                }
+                self.mix = mix; self.channel = mix.channel; duration = mix.duration; loadSegment(0, offset: 0, token: token)
+                return
+            }
             guard inventory.unavailableReason == nil,
                   let channel = inventory.channels.first(where: { $0.name == channelName }),
                   channel.unavailableReason == nil, !channel.segments.isEmpty else {
@@ -76,7 +89,7 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
     public func stop() {
         generation += 1; loadTask?.cancel(); loadTask = nil; tearDownPlayer()
         readLease?.close(); readLease = nil
-        channel = nil; recordingID = nil; channelName = nil; position = 0; duration = nil; isPlaying = false; error = nil
+        channel = nil; mix = nil; recordingID = nil; channelName = nil; position = 0; duration = nil; isPlaying = false; error = nil
     }
     private func admit(root: URL, session: URL) throws {
         readLease = try ScarecrowRecordingArchiveOperations.beginRead(root: root, recordingID: session.lastPathComponent) { [weak self] in
@@ -85,6 +98,7 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
     }
     private func tearDownPlayer() {
         itemGeneration += 1; injectedCancel?(); injectedCancel = nil
+        mixTask?.cancel(); mixTask = nil
         player?.pause()
         if let clockObserver { player?.removeTimeObserver(clockObserver) }; clockObserver = nil
         if let finishObserver { NotificationCenter.default.removeObserver(finishObserver) }; finishObserver = nil
@@ -98,7 +112,9 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
         tearDownPlayer()
         let itemToken = itemGeneration
         let segment = channel.segments[index]
-        guard (try? readLease?.validate()) != nil, segment.isCurrent() else { fail("Audio segment changed or is unavailable."); return }
+        guard (try? readLease?.validate()) != nil, segment.isCurrent(), mix?.isCurrent() ?? true else {
+            fail("Audio segment changed or is unavailable."); return
+        }
         segmentIndex = index
         position = channel.globalPosition(index: index, localTime: offset) ?? offset
         if let segmentPlayer {
@@ -110,7 +126,20 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
             }
             return
         }
-        let item = AVPlayerItem(url: segment.url); let player = AVPlayer(playerItem: item); self.player = player
+        if let mix {
+            mixTask = Task { [weak self] in
+                let composition = try? await ScarecrowRecordingMixedAlignment.composition(mix)
+                guard let self, token == generation, itemToken == itemGeneration, !Task.isCancelled else { return }
+                guard let composition else { fail("Mixed playback failed. Try Mic or System."); return }
+                startPlayer(AVPlayerItem(asset: composition), offset: offset, token: token, itemToken: itemToken, index: index)
+            }
+            return
+        }
+        startPlayer(AVPlayerItem(url: segment.url), offset: offset, token: token, itemToken: itemToken, index: index)
+    }
+    private func startPlayer(_ item: AVPlayerItem, offset: Double, token: Int, itemToken: Int, index: Int) {
+        guard let channel else { return }
+        let player = AVPlayer(playerItem: item); self.player = player
         finishObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in guard let self, itemToken == self.itemGeneration else { return }; self.segmentFinished(token: token, index: index) }
         }

@@ -328,22 +328,17 @@ private struct ScarecrowLibraryPlaybackControls: View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
             ForEach(row.audioInventory.channels, id: \.name) { channel in
                 HStack {
-                    Button {
-                        if playback.recordingID == row.canonicalDirectoryName && playback.channelName == channel.name {
-                            if playback.isPlaying { playback.pause() } else { playback.resume() }
-                        } else {
-                            playback.play(recordingID: row.canonicalDirectoryName,
-                                          session: root.appendingPathComponent(row.canonicalDirectoryName),
-                                          libraryRoot: root, channelName: channel.name)
-                        }
-                    } label: {
-                        Label(channel.name == "mic" ? "Mic" : "System",
-                              systemImage: playback.recordingID == row.canonicalDirectoryName && playback.channelName == channel.name && playback.isPlaying ? "pause.fill" : "play.fill")
-                    }.buttonStyle(ScarecrowMacArtifactChipStyle())
-                     .disabled(channel.unavailableReason != nil)
-                     .accessibilityIdentifier("scarecrow.recordings.play.\(row.canonicalDirectoryName).\(channel.name)")
+                    channelButton(channel.name, title: channel.name == "mic" ? "Mic" : "System")
+                        .disabled(channel.unavailableReason != nil)
                     if let reason = channel.unavailableReason { Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError) }
                 }
+            }
+            if let mixed = row.audioInventory.mixed {
+                // Unavailable on most recordings: the reason lives in the help popover, not a caption.
+                channelButton(ScarecrowRecordingMixedAlignment.channelName, title: "Mixed")
+                    .disabled(mixed.mix == nil)
+                    .help(mixed.unavailableReason ?? "Play Mic and System together")
+                    .accessibilityHint(mixed.unavailableReason ?? "Plays Mic and System together on one timeline.")
             }
             if playback.recordingID == row.canonicalDirectoryName {
                 if let duration = playback.duration, duration > 0 {
@@ -357,5 +352,19 @@ private struct ScarecrowLibraryPlaybackControls: View {
             }
             if let reason = row.audioInventory.unavailableReason { Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextMuted) }
         }
+    }
+    private func channelButton(_ name: String, title: String) -> some View {
+        let selected = playback.recordingID == row.canonicalDirectoryName && playback.channelName == name
+        return Button {
+            if selected {
+                if playback.isPlaying { playback.pause() } else { playback.resume() }
+            } else {
+                playback.play(recordingID: row.canonicalDirectoryName, session: root.appendingPathComponent(row.canonicalDirectoryName),
+                              libraryRoot: root, channelName: name)
+            }
+        } label: {
+            Label(title, systemImage: selected && playback.isPlaying ? "pause.fill" : "play.fill")
+        }.buttonStyle(ScarecrowMacArtifactChipStyle())
+         .accessibilityIdentifier("scarecrow.recordings.play.\(row.canonicalDirectoryName).\(name)")
     }
 }
