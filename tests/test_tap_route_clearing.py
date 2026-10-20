@@ -48,7 +48,9 @@ class Qualifier:
         self.owner = None
         self.seen_route = []
 
-    def __call__(self, handle, api, *, capture_generation, build_id, cfg=None):
+    def __call__(
+        self, handle, api, *, capture_generation, build_id, cfg=None, verified=None
+    ):
         if self.owner is not None:
             self.seen_route.append(
                 (

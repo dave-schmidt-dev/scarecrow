@@ -8,8 +8,8 @@ library. Nothing here opens the gate on `main`; M7 is a separate owner-authored 
 ## 0. Before you start
 
 1. `main` holds push 6 (M5 helper picker) and the REAL-ROUTE lane after M5 (gap c and
-   the rotation re-admission fix). Decision (a) is settled or deferred, because it sets
-   step 14's pass rule.
+   the rotation re-admission fix) and decision (a), keep qualification across rotation
+   and AEC tier 1.
 2. Host on macOS 26 or later. Scarecrow is not recording, and nothing is mid-processing.
 3. Have ready: Zoom (`us.zoom.xos`) with a test call you can join from a second device,
    Google Chrome with a Google Meet test call, Apple Music with a track, AirPods or
@@ -87,7 +87,7 @@ left open.
 | 11 | Relaunch Scarecrow with Only saved, start recording | Filter applied before any system audio is admitted |
 | 12 | Speakers: call plus Music; Except = Music | No more echo in the mic transcript than the All baseline |
 | 13 | Stop; let Batch B finish | `archive_spans.json` shows the routing-revision change; no unknown spans beyond it |
-| 14 | Short segments (below); Only = Zoom across the first rotation | Per decision (a): filter re-applied in `audio_sys_seg2.wav`, or (fail-closed) picker shows failed at the rotation and system audio stays off; never All |
+| 14 | Short segments (below); Only = Zoom across the first rotation | Filter re-applied in `audio_sys_seg2.wav` after a gap of a few seconds at the rotation; never All, never Music |
 | 15 | Short segments: Only, then All, then cross a rotation | `audio_sys_seg2.wav` has system audio (the re-admission fix) |
 | 16 | Only = Google Chrome, then start Meet audio in a new tab | Time from first sound to captured audio; note any helper that shows as its own row |
 

@@ -777,7 +777,10 @@ global empty-exclude description; with the gate closed it makes no HAL read at
 all. The route and its candidate id are cleared on every tap or aggregate
 teardown, rebuild, segment rotation, AEC recovery tier, stop and close, before any
 new handle is bound. After a device-switch rebuild nothing qualifies the new tap
-until the routing binding is re-bound to it.
+until the routing binding is re-bound to it. Rotation and an AEC tier-1 restart
+keep the tap, so it re-qualifies when it reads back exactly the filter the last
+reconcile verified; the receipt is dropped and system audio stays fenced until the
+next reconcile re-verifies and re-admits it (owner decision (a)).
 
 The picker shows one row per top-level app (REAL-ROUTE M5). The grouping is
 derived, not listed: `scarecrow/app_bundle_resolver.py` maps each audio process's

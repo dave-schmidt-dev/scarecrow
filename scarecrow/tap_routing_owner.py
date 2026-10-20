@@ -37,6 +37,8 @@ class OwnerTapRouting:
         self._binding_receipt = None
         self._expected_binding = None
         self._clock_ledger = None
+        # The tdsc fields behind the current receipt, for same-tap re-qualify.
+        self._verified_description = None
         self._production_inventory = False
         self._read_refresh = InventoryReadRefresh(lambda: self.owner._monotonic())
         self._filter_attempted = False
@@ -120,6 +122,7 @@ class OwnerTapRouting:
             boundary.revoke_intake()
         with self._lock:
             self._baseline_restored = False
+            self._verified_description = None
             try:
                 self._binding = existing_tap_binding(handle)
             except (RuntimeError, ValueError):
@@ -138,10 +141,12 @@ class OwnerTapRouting:
         self.owner._qualified_app_audio_route = None
         self.owner._routing_candidate_id = ""
 
-    def qualify(self, handle) -> None:
+    def qualify(self, handle, *, verified=None) -> None:
         """Re-derive qualification for ``handle`` (a no-op while the gate is closed).
 
-        Never raises: any failure leaves the owner unqualified.
+        ``verified`` lets a kept tap that still reads exactly that filter qualify
+        (``requalify_in_place``). Never raises: any failure leaves the owner
+        unqualified.
         """
         from scarecrow import __version__
         from scarecrow.tap_route_qualification import qualify_same_tap
@@ -158,6 +163,7 @@ class OwnerTapRouting:
                 capture_generation=generation,
                 build_id=f"scarecrow-{__version__}",
                 cfg=owner._default_cfg(),
+                verified=verified,
             )
         except Exception:
             result = None
@@ -168,13 +174,32 @@ class OwnerTapRouting:
         """Clear, then re-qualify the unchanged live handle after rotation or tier 1.
 
         Those events keep the tap and aggregate, so the owner's AEC handle is
-        re-checked from scratch; a tap whose description is no longer the
-        untouched global baseline stays unqualified (fail closed).
+        re-checked from scratch. A tap carrying a filter re-qualifies only if it
+        still reads back exactly the filter behind the current receipt (owner
+        decision a, 2026-10-20). That receipt is then dropped and a refresh is
+        requested, so system audio stays fenced until a new reconcile re-verifies
+        the readback and re-admits through the current writer. Any other
+        description stays unqualified (fail closed).
         """
         self.clear_qualification()
         handle = getattr(getattr(self.owner, "_aec_capture", None), "_handle", None)
-        if handle is not None:
-            self.qualify(handle)
+        if handle is None:
+            return
+        with self._lock:
+            verified = self._verified_description
+            if verified is not None and (
+                not verified.filtered or self._binding_receipt is None
+            ):
+                verified = None
+        self.qualify(handle, verified=verified)
+        if (
+            verified is None
+            or getattr(self.owner, "_qualified_app_audio_route", None) != "same-tap"
+        ):
+            return
+        with self._lock:
+            self._binding_receipt = None
+        self.request_refresh()
 
     def preferences_changed(self, token, preferences) -> None:
         """Use current COMMAND admission or queue intent for the owner worker.
@@ -286,7 +311,7 @@ class OwnerTapRouting:
             self._busy = True
             needs_restore = self._binding_receipt is not None or self._filter_attempted
             self._binding_receipt = self._expected_binding = self._clock_ledger = None
-            self._verified_context = None
+            self._verified_context = self._verified_description = None
             self._diagnostic = unavailable
         try:
             if not self.adapter.fixture_only:
@@ -373,6 +398,16 @@ class OwnerTapRouting:
                 if current():
                     self._binding_receipt = result.pop("receipt", None)
                     self._expected_binding = expected
+                    if self._binding_receipt is not None:
+                        from scarecrow.tap_route_qualification import (
+                            VerifiedDescription,
+                        )
+
+                        self._verified_description = VerifiedDescription(
+                            result["tap_uuid"],
+                            tuple(result["bundle_ids"]),
+                            result["exclusive"],
+                        )
                     if preferences.routing_mode == "all" and expected is not None:
                         from scarecrow.routing_activation import binding_reason
 

@@ -4,7 +4,9 @@
 ``_qualified_app_audio_route = "same-tap"``. It proves, with read-only HAL
 queries, that the handle is the process's own freshly allocated mic+tap
 aggregate and that its tap still carries the global empty-exclude description
-Scarecrow created. It never writes ``tdsc``, creates a tap or opens a stream.
+Scarecrow created, or, across a segment rotation or AEC tier-1 restart of that
+same tap, exactly the filter this process last wrote and read back. It never
+writes ``tdsc``, creates a tap or opens a stream.
 
 The host gate is checked before anything else: with the gate closed (the
 shipped default) the function returns ``None`` without a single HAL read, so a
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from dataclasses import dataclass
 
 from scarecrow.tap_routing_binding import CATapRoutingBinding, _declared_native_api
 
@@ -24,6 +27,24 @@ log = logging.getLogger(__name__)
 
 ROUTE_SAME_TAP = "same-tap"
 _CANDIDATE_DOMAIN = b"scarecrow.same-tap-candidate.v1"
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedDescription:
+    """Policy fields of a ``tdsc`` this process wrote and read back with a receipt.
+
+    Lets a tap that rotation or tier 1 kept re-qualify while it still carries
+    that exact filter; it never stands in for the receipt itself.
+    """
+
+    tap_uuid: str
+    bundle_ids: tuple[str, ...]
+    exclusive: bool
+
+    @property
+    def filtered(self) -> bool:
+        """Whether this is anything other than the global baseline."""
+        return bool(self.bundle_ids) or self.exclusive is not True
 
 
 def candidate_id(
@@ -90,15 +111,23 @@ def _topology_is_owned(api: object, handle: object) -> bool:
     )
 
 
-def _description_is_baseline(api: object, handle: object) -> bool:
-    """Tap still reads as the global, empty-exclude description we created."""
+def _description_qualifies(
+    api: object, handle: object, verified: VerifiedDescription | None
+) -> bool:
+    """Tap reads as the global baseline we created, or exactly ``verified``."""
     description = api.read_description(handle.tap_id)
     fields = CATapRoutingBinding._read_fields(description)
+    if fields["tap_uuid"] != handle.tap_uuid or tuple(description.processes()):
+        return False
+    if fields["bundle_ids"] == () and fields["exclusive"] is True:
+        return True
     return (
-        fields["tap_uuid"] == handle.tap_uuid
-        and fields["bundle_ids"] == ()
-        and fields["exclusive"] is True
-        and tuple(description.processes()) == ()
+        verified is not None
+        and verified.tap_uuid == handle.tap_uuid
+        and fields["bundle_ids"] == verified.bundle_ids
+        and fields["exclusive"] is verified.exclusive
+        and fields["restore"] is True
+        and fields["mute"] == 0
     )
 
 
@@ -109,6 +138,7 @@ def qualify_same_tap(
     capture_generation: int,
     build_id: str,
     cfg: object | None = None,
+    verified: VerifiedDescription | None = None,
 ) -> tuple[str, str] | None:
     """Qualify the owner's own mic+tap handle for same-tap app routing.
 
@@ -120,7 +150,9 @@ def qualify_same_tap(
     3. ``handle`` is the live ``MicTapHandle`` this process allocated;
     4. the OS supports bundle-ID routing (macOS 26 or later);
     5. the aggregate holds exactly the mic sub-device plus this tap;
-    6. the tap's ``tdsc`` reads back as the global empty-exclude description.
+    6. the tap's ``tdsc`` reads back as the global empty-exclude description,
+       or as exactly ``verified`` (same tap UUID, bundle set and exclusive flag,
+       restore on, mute 0, no process list).
 
     Args:
         handle: Candidate ``MicTapHandle``.
@@ -129,6 +161,8 @@ def qualify_same_tap(
         build_id: Identifier of the running build.
         cfg: Config carrying ``ROUTING_HOST_GATE_OPEN``; the module config
             when omitted.
+        verified: The filter last verified on this same tap, passed only when
+            re-qualifying a tap that rotation or tier 1 kept.
 
     Returns:
         ``("same-tap", candidate_id)`` when qualified, otherwise ``None``.
@@ -149,7 +183,7 @@ def qualify_same_tap(
             return None
         if not _topology_is_owned(api, handle):
             return None
-        if not _description_is_baseline(api, handle):
+        if not _description_qualifies(api, handle, verified):
             return None
         return ROUTE_SAME_TAP, candidate_id(
             tap_uuid=handle.tap_uuid,

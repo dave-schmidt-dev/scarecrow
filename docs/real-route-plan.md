@@ -357,8 +357,8 @@ Original spec:
   allocates a new one). With a strict boundary present it also requests a refresh so
   the next poll re-applies the saved Only/Except filter to the new, fresh tap;
   without that request the new tap would stay global while the fence stayed up.
-  Rotation and tier 1 are unchanged (still clear then re-qualify, pending owner
-  decision). Topology refresh now does the same: after commit it requests a refresh
+  Rotation and tier 1 clear then re-qualify the kept tap against the last
+  verified filter (owner decision (a), below). Topology refresh now does the same: after commit it requests a refresh
   only when the new tap qualified and a strict boundary exists
   (`_request_routing_refresh_if_qualified`, shared with the input-switch path), so a
   saved filter is re-applied and a closed gate adds no work. The strict fresh
@@ -405,25 +405,25 @@ Original spec:
 - **INV-6 gate test:** add one gate test to the INV-6 `gate_test` list if it proves the
   "filter failure fences, never All" rule end to end.
 
-### Open owner decision (a): rotation and AEC tier 1 with a filter applied
+### Owner decision (a): rotation and AEC tier 1 with a filter applied
 
-**Status (2026-10-20): awaiting the owner; fail-closed behaviour stays.**
+**Status (2026-10-20): decided by the owner: Option 1, keep qualification;
+implemented.**
 
-- **Today.** Segment rotation (every `SEGMENT_DURATION_SECONDS`, 60 min by default)
+- **Before the decision.** Segment rotation (every `SEGMENT_DURATION_SECONDS`, 60 min by default)
   and an AEC tier-1 restart keep the same tap and aggregate, but
   `requalify_in_place` clears qualification and re-runs `qualify_same_tap`, whose
   last check wants the untouched global baseline. A tap that is filtered no longer
   reads that way, so it stays unqualified, the old receipt's candidate id no longer
   matches, and system audio stays fenced (picker: failed) until Stop. The user
   cannot recover mid-recording: switching back to All also needs a qualified tap.
-  Only an input switch or topology rebuild (a new tap) re-qualifies. Pinned by
-  `tests/test_real_route_rotation.py::test_a_filtered_recording_fails_closed_at_its_first_rotation`.
+  Only an input switch or topology rebuild (a new tap) re-qualified.
 - **Fixed regardless (2026-10-20).** A rotation on a tap that is back at the
   baseline (Only, then All) used to leave the new segment's writer fenced for the
   rest of the recording, because nothing requested the re-admitting reconcile.
   A committed rotation now calls `_request_routing_refresh_if_qualified`, as
   topology refresh and input switch do. Gate closed: no request, no HAL call.
-- **Option 1 (recommended): keep qualification for the same tap.** In
+- **Option 1 (chosen): keep qualification for the same tap.** In
   `requalify_in_place`, accept a tap whose `tdsc` reads back exactly the
   description this process last verified (`_expected_binding`: same tap UUID,
   bundle set and exclusive flag), with the aggregate composition re-checked (mic
@@ -436,8 +436,16 @@ Original spec:
   recording crosses a rotation and is re-applied, fenced in the gap, never All; a
   `tdsc` that differs from the last verified one stays unqualified; a different
   tap UUID stays unqualified; tier 1 behaves the same; gate closed makes zero HAL
-  reads. About half a day.
-- **Option 2: keep fail-closed.** No code change. M6 step 14 then passes only if
+  reads.
+- **As built.** A successful reconcile records a `VerifiedDescription` (tap UUID,
+  bundle ids, exclusive). `requalify_in_place` passes it to `qualify_same_tap`
+  only while the filter is non-baseline and a receipt is held; `tdsc` must match
+  it exactly with restore on and mute off, and the process list must stay empty.
+  On success the receipt is dropped and a refresh requested, so the fence holds
+  until the next poll's reconcile. A second rotation before that reconcile finds
+  no receipt and fails closed. Tests: `tests/test_real_route_rotation.py` and the
+  `VerifiedDescription` cases in `tests/test_tap_route_qualification.py`.
+- **Option 2 (not chosen): keep fail-closed.** No code change. M6 step 14 then passes only if
   the UI names the failure at the rotation, and long filtered recordings lose
   system audio after the first hour. README and the picker would need to say so.
 
