@@ -273,7 +273,7 @@ def test_pipeline_forwards_admitted_context_to_task_review():
 
     from scarecrow import pipeline
 
-    source = inspect.getsource(pipeline)
+    source = inspect.getsource(pipeline.review_version)
     compact = "".join(source.split())
     assert (
         'prompt_for_task_review(draft_root,draft,frozen_context=value.get("context"))'

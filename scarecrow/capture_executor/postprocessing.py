@@ -71,6 +71,9 @@ class PostprocessingMixin:
         with self._lock:
             self._post_processing_pending = False
         if released:
+            enrichment = getattr(getattr(self, "_runtime", None), "enrichment", None)
+            if enrichment is not None:
+                enrichment.after_release(session.session_dir.name, session=session)
             # Recovery and legacy reprocess also complete here; publication is
             # best effort and never retains a terminal error.
             from scarecrow.recording_voice_assignments import (

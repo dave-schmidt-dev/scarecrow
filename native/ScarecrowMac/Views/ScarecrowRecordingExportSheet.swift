@@ -23,6 +23,11 @@ struct ScarecrowRecordingExportSheet: View {
                 GridRow { Toggle("Speakers", isOn: $model.options.speakers); Toggle("Timestamps", isOn: $model.options.timestamps) }
                 GridRow { Toggle("Summary", isOn: $model.options.summary); Toggle("Participants", isOn: $model.options.participants) }
                 GridRow { Toggle("Notes", isOn: $model.options.notes); Toggle("Tasks", isOn: $model.options.tasks) }
+                GridRow {
+                    Toggle("References", isOn: $model.options.references)
+                        .disabled([.srt, .vtt].contains(model.options.format))
+                        .accessibilityIdentifier("scarecrow.export.references")
+                }
             }.disabled(model.isBusy)
             if let reason = Self.subtitleUnavailableReason(document) {
                 Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
@@ -97,6 +102,7 @@ struct ScarecrowRecordingExportSheet: View {
     }
 
     static func warningText(_ warning: String) -> String {
+        if warning == "references_unavailable" { return "References are unavailable or out of date and were omitted." }
         if warning == "subtitle_transcript_only" { return "Subtitles contain transcript cues only; summary, notes, tasks and participants are omitted." }
         return warning == "selected_summary_stale"
             ? "The selected summary is out of date after transcript changes. It is included as selected."

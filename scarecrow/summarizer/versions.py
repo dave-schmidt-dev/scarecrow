@@ -65,7 +65,7 @@ def _root(session: Path, *, create: bool = False) -> Path:
 
 
 def _read_regular(path: Path) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("invalid_artifact")
@@ -217,6 +217,7 @@ def read_summary_version(session: Path, version_id: str) -> SummaryVersion:
                 records,
                 job=admission["job"],
                 context_budget=admission["context_budget"],
+                citation_contract=admission.get("rich_transcript"),
             )
         for name, receipt in manifest["derivatives"].items():
             if receipt["available"]:

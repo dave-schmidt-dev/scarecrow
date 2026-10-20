@@ -38,6 +38,23 @@ final class ScarecrowMotifTests: XCTestCase {
         }
     }
 
+    func testDestinationSidebarUsesApprovedMotifsAndContrastTokens() {
+        XCTAssertEqual(ScarecrowMacContentView.destinationSidebarMotif(for: .capture), .captureHat)
+        XCTAssertEqual(ScarecrowMacContentView.destinationSidebarMotif(for: .recordings), .recordingsHat)
+        XCTAssertNil(ScarecrowMacContentView.destinationSidebarMotif(for: .settings))
+        XCTAssertEqual(ScarecrowMacContentView.destinationSidebarMotifTint(isSelected: true), .scarecrowAccentInk)
+        XCTAssertEqual(ScarecrowMacContentView.destinationSidebarMotifTint(isSelected: false), .scarecrowTextSecondary)
+
+        let selected = ScarecrowMotifView(
+            motif: .captureHat, size: 20, isDecorative: true,
+            stillAssetTint: ScarecrowMacContentView.destinationSidebarMotifTint(isSelected: true))
+        let inactive = ScarecrowMotifView(
+            motif: .recordingsHat, size: 20, isDecorative: true,
+            stillAssetTint: ScarecrowMacContentView.destinationSidebarMotifTint(isSelected: false))
+        XCTAssertEqual(selected.stillAssetTint, .scarecrowAccentInk)
+        XCTAssertEqual(inactive.stillAssetTint, .scarecrowTextSecondary)
+    }
+
     func testAfterStopProcessingStepsUseTheApprovedMotifMapping() {
         XCTAssertEqual(ScarecrowMotif.forProcessingStep(.compress), .waitSave)
         XCTAssertEqual(ScarecrowMotif.forProcessingStep(.diarize), .waitSearch)

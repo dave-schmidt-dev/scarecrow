@@ -6,11 +6,12 @@ import Foundation
 // shape is pinned by `tests/fixtures/unified_review_decision.json`.
 
 /// One task row. `source` is `explicit` (a TASK note), `generated` (the summary's action
-/// items) or `reviewed` (the owner's own text). Only `text` and `owner` go back on the wire.
+/// items) or `reviewed` (the owner's own text). Generated identities are echoed only when decoded from the request.
 public struct ScarecrowReviewTask: Equatable, Sendable {
     public var text: String
     public var owner: String?
     public var source: String
+    var richIdentity: ScarecrowRichReviewIdentity?
 
     public init(text: String, owner: String? = nil, source: String = "generated") {
         self.text = text
@@ -23,7 +24,7 @@ public struct ScarecrowReviewTask: Equatable, Sendable {
     static func decodeList(_ raw: Any?) -> [ScarecrowReviewTask]? {
         guard let items = raw as? [Any] else { return nil }
         return items.compactMap { item in
-            let row: ScarecrowReviewTask
+            var row: ScarecrowReviewTask
             switch item {
             case let text as String:
                 row = .init(text: text)
@@ -31,6 +32,7 @@ public struct ScarecrowReviewTask: Equatable, Sendable {
                 guard let text = object["text"] as? String else { return nil }
                 row = .init(text: text, owner: object["owner"] as? String,
                             source: object["source"] as? String ?? "generated")
+                row.richIdentity = ScarecrowRichReviewIdentity(object)
             default:
                 return nil
             }
@@ -42,7 +44,9 @@ public struct ScarecrowReviewTask: Equatable, Sendable {
     var normalized: ScarecrowReviewTask {
         func clean(_ value: String) -> String { value.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
         let owner = owner.map(clean).flatMap { $0.isEmpty ? nil : $0 }
-        return .init(text: clean(text), owner: owner, source: source)
+        var row = self
+        row.text = clean(text); row.owner = owner
+        return row
     }
 }
 
@@ -85,10 +89,18 @@ public struct ScarecrowReviewAnswer: Equatable, Sendable {
     }
 
     /// The decision frame's `value`: compact JSON with every key present (`null` when absent)
-    /// in the golden's order. Rows carry `text` and `owner` only.
+    /// in the golden's order. Legacy rows carry `text` and `owner`; decoded generated rows retain their binding.
     public var wireValue: String {
         let rows = tasks.map { list in
-            "[" + list.map { "{\"text\":\(Self.json($0.text)),\"owner\":\(Self.json($0.owner))}" }
+            "[" + list.map { row in
+                var fields = "\"text\":\(Self.json(row.text)),\"owner\":\(Self.json(row.owner))"
+                if let identity = row.richIdentity,
+                   let data = try? JSONSerialization.data(withJSONObject: identity.binding, options: [.sortedKeys, .withoutEscapingSlashes]) {
+                    fields += ",\"item_id\":\(Self.json(identity.itemID)),\"item_binding\":\(String(decoding: data, as: UTF8.self))"
+                        + ",\"kind\":\(Self.json(identity.kind)),\"section\":\(Self.json(identity.section)),\"done\":\(identity.done ? "true" : "false")"
+                }
+                return "{" + fields + "}"
+            }
                 .joined(separator: ",") + "]"
         } ?? "null"
         return "{\"action\":\(Self.json(action.rawValue)),\"feedback\":\(Self.json(feedback)),"
@@ -161,8 +173,11 @@ public struct ScarecrowReviewDraft: Equatable, Sendable {
         rows.map(\.task.normalized).filter { !$0.text.isEmpty }
     }
 
-    private static func keys(_ tasks: [ScarecrowReviewTask]) -> [[String?]] {
-        tasks.map { [$0.text, $0.owner] }
+    private static func keys(_ tasks: [ScarecrowReviewTask]) -> [[Data?]] {
+        tasks.map { task in
+            let values: [String?] = [task.text, task.owner, task.richIdentity.map { $0.done ? "true" : "false" }]
+            return values.map { $0.map { Data($0.utf8) } }
+        }
     }
 
     private static func body(of request: ScarecrowBridgeDecisionRequest) -> String {

@@ -155,6 +155,22 @@ def journaled_completion(llm, *, asset_path: Path, ctx_size: int, **kwargs):
     if binding is None:
         return llm.create_chat_completion(**kwargs)
     journal, identity, phase = binding
+    admitted_identity = json.loads(identity)
+    if admitted_identity.get("citation_contract") is not None:
+        from scarecrow.rich_transcript.source_plan import MAX_TOTAL_CALLS
+
+        try:
+            prior_records = journal.read()
+        except FileNotFoundError:
+            prior_records = []
+        previous = [r["request"] for r in prior_records if r["kind"] == "request"]
+        # Structured plans reserve one call per phase, including an uncited
+        # continuation. The ordinary backend's forced-prefix retry must not
+        # silently increase the admitted 31-call bound or salvage citations.
+        if len(previous) >= MAX_TOTAL_CALLS or any(
+            r["phase"] == phase for r in previous
+        ):
+            raise ValueError("citation_call_capacity")
     request = FrozenRequest(
         canonical(
             {
@@ -195,7 +211,7 @@ def journaled_completion(llm, *, asset_path: Path, ctx_size: int, **kwargs):
 
 
 def validate_call_evidence(
-    records: list[dict], *, job: dict, context_budget: int
+    records: list[dict], *, job: dict, context_budget: int, citation_contract=None
 ) -> str:
     """Verify actual call records against admitted asset/settings before publication."""
     requests = [record for record in records if record["kind"] == "request"]
@@ -213,7 +229,21 @@ def validate_call_evidence(
                 or request["context_budget"] != context_budget
             ):
                 raise ValueError("owner_identity_mismatch")
+            contract = request["identity"].get("citation_contract")
+            if contract is not None and contract != citation_contract:
+                raise ValueError("unadmitted_citation_schema")
         return digest(canonical([r["digest"] for r in requests]))
+    if citation_contract is not None and citation_contract.get("requests"):
+        from scarecrow.rich_transcript.source_plan import MAX_TOTAL_CALLS
+
+        structured = [
+            r
+            for r in requests
+            if r["request"]["identity"].get("citation_contract") is not None
+        ]
+        phases = [r["request"]["phase"] for r in structured]
+        if len(structured) > MAX_TOTAL_CALLS or len(set(phases)) != len(phases):
+            raise ValueError("citation_call_capacity")
     settings = job["generation"]
     for record in requests:
         request = record["request"]
@@ -227,6 +257,22 @@ def validate_call_evidence(
             "top_k": settings["top_k"],
             "top_p": settings["top_p"],
         }
+        contract = request["identity"].get("citation_contract")
+        if "response_format" in kwargs:
+            from scarecrow.rich_transcript.source_prompts import MODE, response_schema
+
+            if (
+                contract is None
+                or contract != citation_contract
+                or contract.get("mode") != MODE
+                or contract.get("schema") != response_schema()
+                or retry
+            ):
+                raise ValueError("unadmitted_citation_schema")
+            expected["response_format"] = {
+                "type": "json_object",
+                "schema": contract["schema"],
+            }
         if (
             digest(canonical(request)) != record["digest"]
             or request["asset_path"] != job["selection"]["asset"]["path"]

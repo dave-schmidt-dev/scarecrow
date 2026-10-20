@@ -681,3 +681,40 @@ private struct ReviewPixels {
         try png.write(to: URL(fileURLWithPath: path).appendingPathComponent("\(name).png"), options: .atomic)
     }
 }
+
+extension ScarecrowReviewPageTests {
+    func testRichReviewIdentityEchoesOnlyFromValidDecode() throws {
+        let hash = String(repeating: "a", count: 64)
+        let binding = ["version_id": "v1", "manifest_digest": hash, "summary_digest": hash,
+                       "input_digest": hash, "admission_digest": hash]
+        let raw: [String: Any] = ["text": "Keep task", "owner": NSNull(), "source": "generated", "item_id": "stable_task",
+                                  "kind": "task", "section": "action_items", "done": true, "item_binding": binding]
+        var row = try XCTUnwrap(ScarecrowReviewTask.decodeList([raw])?.first)
+        row.text = "Changed wording"
+        let answer = ScarecrowReviewAnswer(action: .accept, tasks: [row.normalized])
+        let rows = try XCTUnwrap(ReviewWire.object(answer.wireValue)["tasks"] as? [[String: Any]])
+        XCTAssertEqual(rows[0]["item_id"] as? String, "stable_task")
+        XCTAssertEqual(rows[0]["item_binding"] as? [String: String], binding)
+        XCTAssertEqual(rows[0]["done"] as? Bool, true)
+        XCTAssertEqual(rows[0]["text"] as? String, "Changed wording")
+        for key in ["item_id", "item_binding", "kind", "section", "done"] {
+            var bad = raw; bad[key] = NSNull()
+            let task = try XCTUnwrap(ScarecrowReviewTask.decodeList([bad])?.first)
+            XCTAssertNil(task.richIdentity, key)
+            let value = try ReviewWire.object(ScarecrowReviewAnswer(action: .accept, tasks: [task]).wireValue)
+            XCTAssertNil((value["tasks"] as? [[String: Any]])?.first?["item_id"])
+        }
+    }
+    func testUntouchedRichReviewTasksRemainNull() throws {
+        let hash = String(repeating: "a", count: 64)
+        let row: [String: Any] = ["text": "Keep task", "owner": NSNull(), "source": "generated", "item_id": "stable_task",
+            "kind": "task", "section": "action_items", "done": false,
+            "item_binding": ["version_id": "v1", "manifest_digest": hash, "summary_digest": hash,
+                             "input_digest": hash, "admission_digest": hash]]
+        let (bridge, model) = makeModel()
+        try bridge.ask(ReviewWire.request("rich-review", tasks: [row]))
+        let request = try XCTUnwrap(model.pendingDecision)
+        let draft = try XCTUnwrap(model.currentReviewDraft)
+        XCTAssertTrue(try ReviewWire.object(draft.answer(.accept, for: request).wireValue)["tasks"] is NSNull)
+    }
+}

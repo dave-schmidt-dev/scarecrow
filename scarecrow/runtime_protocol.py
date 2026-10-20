@@ -99,6 +99,7 @@ class CommandName(StrEnum):
     RECORDING_SUMMARY_REGENERATE = "recording_summary_regenerate"
     RECORDING_SUMMARY_LIST = "recording_summary_list"
     RECORDING_SUMMARY_READ = "recording_summary_read"
+    RECORDING_ENRICHMENT = "recording_enrichment"
     PRIOR_CONTEXT = "prior_context"
     ARCHIVE_JOB_ADMIT = "archive_job_admit"
     ARCHIVE_JOB_START = "archive_job_start"
@@ -166,6 +167,7 @@ ARCHIVE_COMMANDS = frozenset(
         CommandName.RECORDING_SUMMARY_LIST,
         CommandName.RECORDING_SUMMARY_READ,
         CommandName.PRIOR_CONTEXT,
+        CommandName.RECORDING_ENRICHMENT,
     }
 )
 
@@ -189,6 +191,7 @@ class EventName(StrEnum):
     LIVE_SPEAKERS_DELTA = "live_speakers_delta"
     LIVE_SUMMARY = "live_summary"
     TRANSCRIPT_FORMAT = "transcript_format"
+    ENRICHMENT = "enrichment"
     PROCESSING_STEP = "processing_step"
 
 
@@ -235,7 +238,12 @@ COMPONENT_COMMANDS = frozenset(
 )
 
 # Strict-envelope commands: integer version and object payload are mandatory.
-_STRICT_COMMANDS = COMPONENT_COMMANDS | VOICE_CLIP_COMMANDS | VOICE_INFERENCE_COMMANDS
+_STRICT_COMMANDS = (
+    COMPONENT_COMMANDS
+    | VOICE_CLIP_COMMANDS
+    | VOICE_INFERENCE_COMMANDS
+    | {CommandName.RECORDING_ENRICHMENT}
+)
 
 
 class DecisionKind(StrEnum):

@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import CryptoKit
 import Foundation
 import ScarecrowShared
@@ -320,6 +322,86 @@ final class ScarecrowRecordingExportTests: XCTestCase {
             raw["words"] = words
             XCTAssertNil(ScarecrowRecordingEntry.fromDictionary(raw))
         }
+    }
+
+    func testExplicitReferencesOptionsAgreeWithCanonicalPythonDigestAndSubtitleIdentity() throws {
+        var options = ScarecrowRecordingExportOptions()
+        let legacy = try options.digest
+        XCTAssertFalse(options.references)
+        XCTAssertNil(options.dictionary["references"])
+        options.references = true
+        XCTAssertEqual(options.dictionary["references"] as? Bool, true)
+        XCTAssertEqual(try options.digest, "1d0afc95e0e1d1eb1dfd8731d376d0d517f6b0ab1bc64713644598b02a2fe733")
+        XCTAssertNotEqual(try options.digest, legacy)
+        for format in [ScarecrowRecordingExportOptions.Format.srt, .vtt] {
+            options.format = format
+            let ignored = try options.digest
+            XCTAssertNil(options.dictionary["references"])
+            options.references = false
+            XCTAssertEqual(try options.digest, ignored)
+            options.references = true
+        }
+    }
+
+    func testReferenceReceiptsRequireBoundedTypedEvidenceAndMatchingProjection() throws {
+        let fixture = try fixture()
+        var options = ScarecrowRecordingExportOptions(); options.references = true
+        var raw = try fixture.receipt(options: options)
+        XCTAssertThrowsError(try ScarecrowRecordingExportArtifact.decode(raw, selection: fixture.selection, options: options))
+        let catalog: [String: Any] = ["catalog_id": "catalog-1", "revision": 1, "digest": String(repeating: "d", count: 64)]
+        let evidence: [String: Any] = [
+            "state": "present", "sidecar_sha256": String(repeating: "1", count: 64),
+            "frozen_catalog_sha256": String(repeating: "2", count: 64),
+            "current_catalog_sha256": String(repeating: "3", count: 64),
+            "catalog": catalog, "current_catalog": catalog,
+            "projection_digest": fixture.document.projectionDigest!,
+            "transcript_revision": 2, "enrichment_revision": 3]
+        raw["enrichment"] = evidence
+        XCTAssertNoThrow(try ScarecrowRecordingExportArtifact.decode(raw, selection: fixture.selection, options: options))
+        for (key, bad) in [("projection_digest", "wrong" as Any), ("transcript_revision", true),
+                           ("enrichment_revision", -1), ("sidecar_sha256", "bad"),
+                           ("state", "unknown"), ("catalog", ["revision": 1]),
+                           ("current_catalog", ["catalog_id": "x", "revision": true, "digest": String(repeating: "d", count: 64)])] {
+            var changed = evidence; changed[key] = bad; raw["enrichment"] = changed
+            XCTAssertThrowsError(try ScarecrowRecordingExportArtifact.decode(raw, selection: fixture.selection, options: options), key)
+        }
+        var absent = evidence; absent["state"] = "absent"
+        for key in ["sidecar_sha256", "frozen_catalog_sha256", "current_catalog_sha256", "catalog", "current_catalog", "enrichment_revision"] { absent[key] = NSNull() }
+        raw["enrichment"] = absent
+        XCTAssertNoThrow(try ScarecrowRecordingExportArtifact.decode(raw, selection: fixture.selection, options: options))
+    }
+
+    func testReferencesToggleIsMountedAndOptionsChangeCancelsHeldExport() async throws {
+        ScarecrowHostingAccessibility.enable(for: self)
+        let fixture = try fixture()
+        let bridge = ExportFixtureBridge(); bridge.payload = try fixture.receipt(); bridge.held = true
+        let model = model(fixture, bridge: bridge)
+        let host = NSHostingView(rootView: ScarecrowRecordingExportSheet(model: model, row: fixture.row, document: fixture.document))
+        host.frame = NSRect(x: 0, y: 0, width: 540, height: 760)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        await ScarecrowHostingAccessibility.drain(host, duration: 0.15)
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        XCTAssertGreaterThan(bitmap.pixelsWide, 0)
+        let elements = ScarecrowHostingAccessibility.elements(in: host)
+        let labels = elements.flatMap { element in
+            ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"].compactMap {
+                ScarecrowHostingAccessibility.value(element, $0) as? String
+            }
+        }
+        XCTAssertTrue(elements.contains {
+            ScarecrowHostingAccessibility.value($0, "accessibilityIdentifier") as? String == "scarecrow.export.references"
+        })
+        XCTAssertTrue(labels.contains(where: { $0.contains("References") }), labels.joined(separator: " | "))
+        model.prepare(row: fixture.row, document: fixture.document)
+        await bridge.waitUntilEntered()
+        model.options.references = true
+        bridge.release(); await settle(model)
+        XCTAssertNil(model.artifact)
+        XCTAssertFalse(model.isPending)
+        XCTAssertTrue(model.options.references)
     }
 
     private func settle(_ model: ScarecrowRecordingExportViewModel) async {

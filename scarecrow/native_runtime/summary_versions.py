@@ -14,6 +14,7 @@ from scarecrow.recording_document import (
     RecordingDocumentError,
     validate_fields,
 )
+from scarecrow.rich_transcript.navigation import CITATION_FIELDS, VIEWS, citation_page
 from scarecrow.runtime_protocol import CommandName, RuntimeErrorCode, RuntimeResponse
 from scarecrow.summarizer.backends import (
     GenerationSettings,
@@ -106,6 +107,7 @@ class SummaryVersionsMixin:
                     "view": str,
                     "request_index": int,
                     "request_digest": str,
+                    **CITATION_FIELDS,
                 },
             )
             recording_id = payload["recording_id"]
@@ -207,6 +209,8 @@ class SummaryVersionsMixin:
             for key in ("manifest_digest", "summary_digest"):
                 if key not in p or p[key] != reference[key]:
                     raise DocumentConflictError("summary_read_identity_changed")
+            if p.get("view") in VIEWS:
+                return citation_page(self.document_store, session, snapshot, version, p)
             if p.get("view", "summary") == "request":
                 return summary_request_page(
                     p, base, version, reference, snapshot, session, cursor

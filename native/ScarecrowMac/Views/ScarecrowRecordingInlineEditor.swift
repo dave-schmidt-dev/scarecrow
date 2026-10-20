@@ -37,7 +37,9 @@ struct ScarecrowRecordingInlineEditor: View {
             } else {
                 Group {
                     if kind == "summary", !text.isEmpty { ScarecrowSummaryMarkdownView(markdown: text) }
-                    else { Text(text.isEmpty ? "Add \(kind)…" : text) }
+                    else if kind == "transcript", let entry, detail.verifiedRichArtifact != nil {
+                        ScarecrowRichTranscriptText(text: text, highlight: detail.richTranscript.highlightedEntry == entry.id ? detail.richTranscript.highlightedRange : nil)
+                    } else { Text(text.isEmpty ? "Add \(kind)…" : text) }
                 }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())

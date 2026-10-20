@@ -84,6 +84,32 @@ final class ScarecrowVisibilityMountedTests: XCTestCase {
         XCTAssertEqual(ScarecrowHostingAccessibility.value(ring, "accessibilityLabel") as? String, "Starting recording")
         XCTAssertNotNil(element("scarecrow.recorder.reconnecting", in: mounted.host),
                         "The status capsule shows the pending Start too")
+        XCTAssertTrue(ScarecrowHostingAccessibility.text(in: mounted.host).contains("Starting…"),
+                      "The capsule keeps its progress copy beside the motif")
+    }
+
+    func testSidebarKeepsDestinationsAccessibleInExpandedAndIconRailModes() async throws {
+        ScarecrowHostingAccessibility.enable(for: self)
+        let mounted = try mount(expandedSidebar: true)
+        await ScarecrowHostingAccessibility.drain(mounted.host)
+        for destination in ScarecrowDesign.Destination.allCases {
+            let button = try XCTUnwrap(element(destination.navigationIdentifier, in: mounted.host))
+            XCTAssertEqual(ScarecrowHostingAccessibility.value(button, "accessibilityLabel") as? String,
+                           destination.title)
+        }
+
+        let toggle = try XCTUnwrap(element("scarecrow.header.sidebarToggle", in: mounted.host))
+        XCTAssertEqual(ScarecrowHostingAccessibility.value(toggle, "accessibilityLabel") as? String, "Collapse to icons")
+        XCTAssertTrue(try press(toggle))
+        await ScarecrowHostingAccessibility.drain(mounted.host)
+        let railToggle = try XCTUnwrap(element("scarecrow.header.sidebarToggle", in: mounted.host))
+        XCTAssertEqual(ScarecrowHostingAccessibility.value(railToggle, "accessibilityLabel") as? String,
+                       "Show sidebar labels")
+        for destination in ScarecrowDesign.Destination.allCases {
+            let button = try XCTUnwrap(element(destination.navigationIdentifier, in: mounted.host))
+            XCTAssertEqual(ScarecrowHostingAccessibility.value(button, "accessibilityLabel") as? String,
+                           destination.title)
+        }
     }
 
     // MARK: - Fixtures
@@ -93,9 +119,13 @@ final class ScarecrowVisibilityMountedTests: XCTestCase {
         let host: NSView
     }
 
-    private func mount() throws -> Mounted {
+    private func mount(expandedSidebar: Bool = false) throws -> Mounted {
         let suite = "ScarecrowVisibilityMounted.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(
+            expandedSidebar ? ScarecrowMacContentView.sidebarWidth : ScarecrowMacContentView.sidebarRailWidth,
+            forKey: "ScarecrowMacSidebarWidth")
+        defaults.set(ScarecrowMacContentView.sidebarWidth, forKey: "ScarecrowMacSidebarLabeledWidth")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let bridge = CaptureFakeBridge()

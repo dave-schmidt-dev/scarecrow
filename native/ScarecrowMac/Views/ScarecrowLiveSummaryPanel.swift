@@ -321,6 +321,7 @@ struct ScarecrowLiveSummaryPanel: View {
     @ViewBuilder
     private var summaryBody: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.l) {
+            ScarecrowReferencesSection(model: model.references, restorationScope: "capture")
             if let summary = model.liveSummary, summary.hasContent {
                 if !summary.overview.isEmpty {
                     Text(summary.overview)

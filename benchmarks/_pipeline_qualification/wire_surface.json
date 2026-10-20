@@ -176,9 +176,9 @@
             "exchanges": [
               {
                 "reply": {
-                  "decoded_sha256": "19d8c0062ead425f784495bf5a403475108f7e0e302a4845f65108daaef10e16",
-                  "encoded_bytes": 641,
-                  "encoded_sha256": "e8632eff4520e010211728753d894deaabd913c9669e5ec78a21e9344fe5c461"
+                  "decoded_sha256": "b6835added4240f68084b5148ad612fea1f2ebe540ea3bf16d9138d1e1986a5b",
+                  "encoded_bytes": 688,
+                  "encoded_sha256": "5abb1f80aafeff21659014f25d002831dc9a5d739967326d9324374631c7d2c4"
                 },
                 "request": {
                   "decoded_sha256": "ba98d615bc28fb4374c83b1e810cd518e5268d6bba72b54ddb6197d8cc28f5d3",
@@ -401,6 +401,7 @@
             "prior_context",
             "recording_document",
             "recording_edit",
+            "recording_enrichment",
             "recording_export",
             "recording_read",
             "recording_report_cancel",
@@ -651,6 +652,10 @@
               "recording_edit"
             ],
             [
+              "RECORDING_ENRICHMENT",
+              "recording_enrichment"
+            ],
+            [
               "RECORDING_EXPORT",
               "recording_export"
             ],
@@ -843,6 +848,10 @@
             [
               "DECISION_RESULT",
               "decision_result"
+            ],
+            [
+              "ENRICHMENT",
+              "enrichment"
             ],
             [
               "ERROR",

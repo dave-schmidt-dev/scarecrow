@@ -15,7 +15,9 @@ struct ScarecrowRecordingSummarySectionsView: View {
         } else {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
                 ForEach(ScarecrowSummarySections.sections(body)) { section in
-                    if section.isEditable {
+                    if let items = detail.richItems(sectionText: section.text) {
+                        ScarecrowRichSummarySection(detail: detail, section: section, items: items)
+                    } else if section.isEditable {
                         ScarecrowRecordingInlineEditor(detail: detail, kind: "summary", text: section.text,
                                                        section: section.index)
                     } else {

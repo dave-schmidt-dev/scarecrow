@@ -326,6 +326,16 @@ class _GgufBackend:
             generation=self._generation,
         )
 
+    def prepare_json(self, schema):
+        """Check the selected grammar before any completion is requested."""
+        from scarecrow.rich_transcript.production import check_grammar
+
+        try:
+            check_grammar(self._llm, schema)
+        except ValueError:
+            return False
+        return True
+
     def complete_json(
         self, system_prompt: str, user_content: str, schema: dict, max_tokens: int
     ) -> str:
@@ -333,6 +343,13 @@ class _GgufBackend:
         generation = self._generation or GenerationSettings(
             config.SUMMARIZER_OUTPUT_BUDGET
         )
+        from .requests import current_request_binding
+
+        binding = current_request_binding()
+        if binding and binding["identity"].get("citation_contract"):
+            from scarecrow.rich_transcript.production import check_grammar
+
+            check_grammar(self._llm, schema)
         response = journaled_completion(
             self._llm,
             asset_path=self._gguf_path,

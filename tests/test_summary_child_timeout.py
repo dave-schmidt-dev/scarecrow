@@ -1,5 +1,6 @@
 """Owner summary generation runs in a killable child bounded by a timeout."""
 
+import json
 import multiprocessing
 import signal
 import threading
@@ -98,7 +99,34 @@ def test_child_writes_exact_completion_records_into_parent_journal(
 ):
     store, session, job = synthetic(tmp_path)
     admission = admit(store, job)
-    llm = FakeCompletion()
+    # The production child advertises structured output, so its fake must
+    # answer the admitted grammar rather than the ordinary Markdown branch.
+    llm = FakeCompletion(
+        outputs=[
+            json.dumps(
+                {
+                    "items": [
+                        {
+                            "id": "fact",
+                            "kind": "claim",
+                            "section": "summary",
+                            "text": "Synthetic summary.",
+                            "owner": None,
+                            "done": False,
+                            "refs": [
+                                {
+                                    "source_id": "src-0",
+                                    "start": 0,
+                                    "end": 11,
+                                    "quote": "raw fixture",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            )
+        ]
+    )
     monkeypatch.setattr("scarecrow.summarizer.backends._load_model", lambda *_a: llm)
     monkeypatch.setattr("os.nice", lambda _n: 0)
     outcome = generate_summary_version(
@@ -107,11 +135,22 @@ def test_child_writes_exact_completion_records_into_parent_journal(
     assert outcome.code == "ok", outcome
     records = RequestJournal(session / "summary_requests/v1.jsonl").read()
     kinds = [record["kind"] for record in records]
-    assert kinds[:4] == ["admitted", "owner_request", "request", "call_completed"]
+    assert kinds[:5] == [
+        "admitted",
+        "citation_mode",
+        "owner_request",
+        "request",
+        "call_completed",
+    ]
+    assert records[1]["mode"] == "structured"
     request = next(r for r in records if r["kind"] == "request")["request"]
     assert request["phase"] == "initial"
     assert request["asset_path"] == job.selection.asset.path
     assert request["identity"]["admission_digest"] == admission.sha256
     assert [request["kwargs"]] == llm.calls
+    assert request["kwargs"]["response_format"] == {
+        "type": "json_object",
+        "schema": admission.to_dict()["rich_transcript"]["schema"],
+    }
     # Publication cites the exact GGUF calls, not only the owner invocation.
     assert outcome.version.manifest["provenance"]["request_digest"]

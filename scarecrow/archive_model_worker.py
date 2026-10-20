@@ -75,10 +75,15 @@ def _archive_child(conn, _path, payload, context_size):
                 conn.send(("error", "archive_model_load_failed"))
                 return
             options = request[3] if len(request) > 3 else None
+            if isinstance(options, dict) and options.get("preflight"):
+                supported = backend.prepare_json(options["schema"])
+                conn.send(("ok", "supported" if supported else "unsupported"))
+                continue
             if isinstance(options, dict) and options.get("schema") is not None:
-                text = backend.complete_json(
-                    request[1], request[2], options["schema"], options["max_tokens"]
-                )
+                with _request_binding(options):
+                    text = backend.complete_json(
+                        request[1], request[2], options["schema"], options["max_tokens"]
+                    )
             else:
                 with _request_binding(options):
                     text, _ = backend.generate(request[1], request[2])
@@ -149,7 +154,10 @@ class ChildGgufBackend:
         options = {"schema": None, "journal": current_request_binding()}
         try:
             text = self._child.generate(
-                system_prompt, user_content, timeout=self._timeout, options=options
+                system_prompt,
+                user_content,
+                timeout=self._call_timeout(),
+                options=options,
             )
         except TimeoutError:
             log.warning("Summary model timed out after %.0f s", self._timeout)
@@ -163,3 +171,55 @@ class ChildGgufBackend:
         child, self._child = self._child, None
         if child is not None and not child.terminate_and_reap(5.0):
             log.warning("Summary model child did not exit within 5 s")
+
+    def complete_json(self, system_prompt, user_content, schema, max_tokens):
+        """Run one journal-bound structured request with the same child deadline."""
+        from scarecrow.summarizer.requests import current_request_binding
+
+        if self._child is None:
+            raise RuntimeError("summary_child_not_loaded")
+        options = {
+            "schema": schema,
+            "max_tokens": max_tokens,
+            "journal": current_request_binding(),
+        }
+        try:
+            return self._child.generate(
+                system_prompt,
+                user_content,
+                timeout=self._call_timeout(),
+                options=options,
+            )
+        except TimeoutError:
+            self.close()
+            raise
+
+    def prepare_json(self, schema):
+        """Probe grammar capability in the existing loaded child without inference."""
+        if self._child is None:
+            raise RuntimeError("summary_child_not_loaded")
+        self._preflight_deadline = time.monotonic() + self._timeout
+        try:
+            return (
+                self._child.generate(
+                    "",
+                    "",
+                    timeout=self._timeout,
+                    options={"preflight": True, "schema": schema},
+                )
+                == "supported"
+            )
+        except TimeoutError:
+            self.close()
+            raise
+
+    def _call_timeout(self):
+        """Grammar preflight and first completion share the original call bound."""
+        deadline = getattr(self, "_preflight_deadline", None)
+        self._preflight_deadline = None
+        if deadline is None:
+            return self._timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("summary grammar preparation exhausted call deadline")
+        return remaining

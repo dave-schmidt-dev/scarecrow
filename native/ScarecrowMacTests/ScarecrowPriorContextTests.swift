@@ -9,48 +9,89 @@ import XCTest
 final class FakePriorContextService: ScarecrowPriorContextService {
     enum Call: Equatable {
         case suggest(String?)
-        case decide(String?, String, ScarecrowPriorContextLink.State)
+        case decide(String?, String, String, ScarecrowPriorContextLink.State)
         case list(String?)
-        case remove(String?, String)
+        case remove(String?, String, String)
     }
 
+    var isSupported = true
     var calls: [Call] = []
+    var recordingKey = "rk:" + String(repeating: "c", count: 64)
     var candidates: [ScarecrowPriorContextCandidate] = []
     var links: [ScarecrowPriorContextLink] = []
     var failDecide = false
+    var holdNextSuggest = false
+    var holdNextDecide = false
+    var holdNextRemove = false
+    fileprivate var heldSuggest: CheckedContinuation<ScarecrowPriorContextSuggestions, Never>?
+    fileprivate var heldDecide: CheckedContinuation<ScarecrowPriorContextMutation, Error>?
+    fileprivate var heldRemove: CheckedContinuation<ScarecrowPriorContextMutation, Error>?
 
-    func suggest(address: String?, limit: Int) async throws -> [ScarecrowPriorContextCandidate] {
+    func suggest(address: String?, limit: Int) async throws -> ScarecrowPriorContextSuggestions {
         calls.append(.suggest(address))
         let decided = Set(links.map(\.targetKey))
-        return Array(candidates.filter { !decided.contains($0.targetKey) }.prefix(limit))
+        let response = ScarecrowPriorContextSuggestions(
+            recordingKey: recordingKey,
+            suggestions: Array(candidates.filter { !decided.contains($0.targetKey) }.prefix(limit)),
+            complete: true)
+        if holdNextSuggest {
+            holdNextSuggest = false
+            return await withCheckedContinuation { heldSuggest = $0 }
+        }
+        return response
     }
 
-    func decide(address: String?, candidate: ScarecrowPriorContextCandidate,
-                state: ScarecrowPriorContextLink.State) async throws -> ScarecrowPriorContextLink {
-        calls.append(.decide(address, candidate.targetKey, state))
+    func decide(address: String?, expectedRecordingKey: String,
+                candidate: ScarecrowPriorContextCandidate,
+                state: ScarecrowPriorContextLink.State) async throws -> ScarecrowPriorContextMutation {
+        calls.append(.decide(address, expectedRecordingKey, candidate.targetKey, state))
         if failDecide { throw ScarecrowBridgeClientError.commandFailed("synthetic") }
         let link = ScarecrowPriorContextLink(targetKey: candidate.targetKey, state: state,
                                              title: candidate.title, date: candidate.date,
                                              address: candidate.address)
         links.removeAll { $0.targetKey == link.targetKey }
         links.append(link)
-        return link
+        if holdNextDecide {
+            holdNextDecide = false
+            return try await withCheckedThrowingContinuation { heldDecide = $0 }
+        }
+        return .init(recordingKey: recordingKey, link: link)
     }
 
-    func list(address: String?) async throws -> [ScarecrowPriorContextLink] {
+    func list(address: String?) async throws -> ScarecrowPriorContextLinks {
         calls.append(.list(address))
-        return links
+        return .init(recordingKey: recordingKey, links: links)
     }
 
-    func remove(address: String?, targetKey: String) async throws -> ScarecrowPriorContextLink {
-        calls.append(.remove(address, targetKey))
+    func remove(address: String?, expectedRecordingKey: String,
+                targetKey: String) async throws -> ScarecrowPriorContextMutation {
+        calls.append(.remove(address, expectedRecordingKey, targetKey))
         guard let index = links.firstIndex(where: { $0.targetKey == targetKey }) else {
             throw ScarecrowBridgeClientError.commandFailed("not linked")
         }
         let old = links[index]
         links[index] = ScarecrowPriorContextLink(targetKey: old.targetKey, state: .removed,
                                                  title: old.title, date: old.date, address: old.address)
-        return links[index]
+        if holdNextRemove {
+            holdNextRemove = false
+            return try await withCheckedThrowingContinuation { heldRemove = $0 }
+        }
+        return .init(recordingKey: recordingKey, link: links[index])
+    }
+
+    func completeHeldSuggest(recordingKey: String, suggestions: [ScarecrowPriorContextCandidate]) {
+        heldSuggest?.resume(returning: .init(recordingKey: recordingKey, suggestions: suggestions, complete: true))
+        heldSuggest = nil
+    }
+
+    func completeHeldDecide(recordingKey: String, link: ScarecrowPriorContextLink) {
+        heldDecide?.resume(returning: .init(recordingKey: recordingKey, link: link))
+        heldDecide = nil
+    }
+
+    func completeHeldRemove(recordingKey: String, link: ScarecrowPriorContextLink) {
+        heldRemove?.resume(returning: .init(recordingKey: recordingKey, link: link))
+        heldRemove = nil
     }
 }
 
@@ -153,7 +194,7 @@ final class ScarecrowPriorContextTests: XCTestCase {
         await model.refresh(token: 1)
         XCTAssertEqual(model.suggestion?.targetKey, second.targetKey)
         await model.connect()
-        XCTAssertEqual(service.calls.last, .decide(nil, second.targetKey, .confirmed))
+        XCTAssertEqual(service.calls.last, .decide(nil, service.recordingKey, second.targetKey, .confirmed))
         await model.refresh(token: 1)
         XCTAssertNil(model.suggestion)
     }
@@ -238,5 +279,103 @@ final class ScarecrowPriorContextTests: XCTestCase {
         service.calls.removeAll()
         await unsupported.load()
         XCTAssertTrue(service.calls.isEmpty)
+    }
+
+    func testStaleLiveSuggestionAndDecisionKeepTheirOriginalIdentity() async {
+        let service = FakePriorContextService()
+        let a = candidate("a"), b = candidate("b", "New capture")
+        let keyA = service.recordingKey
+        let keyB = "rk:" + String(repeating: "d", count: 64)
+        service.candidates = [a]
+        service.holdNextSuggest = true
+        let model = capture(service)
+        let staleSuggest = Task { await model.transcriptGrew() }
+        await Task.yield()
+        XCTAssertNotNil(service.heldSuggest)
+
+        model.captureStarted()
+        service.recordingKey = keyB
+        service.candidates = [b]
+        service.completeHeldSuggest(recordingKey: keyA, suggestions: [a])
+        await staleSuggest.value
+        XCTAssertNil(model.suggestion)
+        XCTAssertNil(model.recordingKey)
+
+        await model.transcriptGrew()
+        XCTAssertEqual(model.recordingKey, keyB)
+        XCTAssertEqual(model.suggestion?.targetKey, b.targetKey)
+
+        service.holdNextDecide = true
+        let staleDecision = Task { await model.connect() }
+        await Task.yield()
+        XCTAssertNotNil(service.heldDecide)
+        model.captureStarted()
+        let oldLink = ScarecrowPriorContextLink(targetKey: b.targetKey, state: .confirmed,
+                                               title: b.title, date: b.date, address: b.address)
+        service.completeHeldDecide(recordingKey: keyB, link: oldLink)
+        await staleDecision.value
+        XCTAssertEqual(service.calls.last, .decide(nil, keyB, b.targetKey, .confirmed))
+        XCTAssertNil(model.recordingKey)
+        XCTAssertNil(model.suggestion)
+    }
+
+    func testStaleRemovalAndUndoRepliesCannotRepaintAnotherRecording() async {
+        let service = FakePriorContextService()
+        let linked = candidate("a")
+        let keyA = service.recordingKey
+        let keyB = "rk:" + String(repeating: "e", count: 64)
+        let confirmed = ScarecrowPriorContextLink(targetKey: linked.targetKey, state: .confirmed,
+                                                  title: linked.title, date: linked.date,
+                                                  address: linked.address)
+        service.links = [confirmed]
+        let model = ScarecrowRecordingLinksModel(address: "current", service: service,
+                                                 isSupported: true, defaults: defaults())
+        await model.load()
+
+        service.holdNextRemove = true
+        let staleRemoval = Task { await model.remove(confirmed) }
+        await Task.yield()
+        XCTAssertNotNil(service.heldRemove)
+        model.contextChanged(isSupported: false)
+        service.recordingKey = keyB
+        service.links = []
+        model.contextChanged(isSupported: true)
+        await model.load()
+        let removed = ScarecrowPriorContextLink(targetKey: linked.targetKey, state: .removed,
+                                                title: linked.title, date: linked.date,
+                                                address: linked.address)
+        service.completeHeldRemove(recordingKey: keyA, link: removed)
+        await staleRemoval.value
+        XCTAssertEqual(model.recordingKey, keyB)
+        XCTAssertTrue(model.links.isEmpty)
+        XCTAssertNil(model.undoable)
+        XCTAssertTrue(service.calls.contains(.remove("current", keyA, linked.targetKey)))
+
+        service.recordingKey = keyA
+        service.links = [confirmed]
+        model.contextChanged(isSupported: false)
+        model.contextChanged(isSupported: true)
+        await model.load()
+        await model.remove(model.confirmed[0])
+        XCTAssertEqual(model.undoable?.targetKey, linked.targetKey)
+
+        service.holdNextDecide = true
+        let staleUndo = Task { await model.undoRemove() }
+        await Task.yield()
+        XCTAssertNotNil(service.heldDecide)
+        model.contextChanged(isSupported: false)
+        service.recordingKey = keyB
+        service.links = []
+        model.contextChanged(isSupported: true)
+        await model.load()
+        let restored = ScarecrowPriorContextLink(targetKey: linked.targetKey, state: .confirmed,
+                                                 title: linked.title, date: linked.date,
+                                                 address: linked.address)
+        service.completeHeldDecide(recordingKey: keyA, link: restored)
+        await staleUndo.value
+        XCTAssertEqual(model.recordingKey, keyB)
+        XCTAssertTrue(model.links.isEmpty)
+        XCTAssertNil(model.undoable)
+        XCTAssertTrue(service.calls.contains(.decide("current", keyA, linked.targetKey, .confirmed)))
     }
 }

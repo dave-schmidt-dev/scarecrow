@@ -154,9 +154,12 @@ public protocol ScarecrowBridgeServing: AnyObject {
     func speakerRecall() async throws
     func subscribeDocumentEvents(_ handler: @escaping @Sendable (ScarecrowRecordingDocumentResponse) -> Void) -> ScarecrowBridgeCancellable
     func sendDocumentCommand(name: String, payload: [String: Any], requestID: String) async throws -> ScarecrowRecordingDocumentResponse
+    func subscribeEnrichmentEvents(_ handler: @escaping @MainActor (ScarecrowEnrichmentTransportEvent) -> Void) -> ScarecrowBridgeCancellable
 }
 
 public extension ScarecrowBridgeServing {
+    func subscribeEnrichmentEvents(_ handler: @escaping @MainActor (ScarecrowEnrichmentTransportEvent) -> Void) -> ScarecrowBridgeCancellable { ScarecrowBridgeAnyCancellable {} }
+
     func stopWithoutSummary() async throws {
         try await send(command: "stop_without_summary", payload: [:])
     }
@@ -182,9 +185,10 @@ public extension ScarecrowBridgeServing {
 public enum ScarecrowBridgeFrameParser {
     public static let protocolName = "scarecrow.native.bridge"
     public static let version = 1
+    public static let priorContextCapability = "prior_context_v1"
 
     public static let documentCommands: Set<String> = [
-        "recording_document", "recording_export",
+        "recording_enrichment", "recording_document", "recording_export",
         "recording_report_templates", "recording_report_submit",
         "recording_report_status", "recording_report_cancel",
         "archive_job_admit", "archive_job_start", "archive_job_status", "archive_job_cancel",
@@ -200,7 +204,7 @@ public enum ScarecrowBridgeFrameParser {
         "recording_summary_list", "recording_summary_read",
         "voice_clip_open", "voice_clip_page", "voice_clip_cancel",
         "voice_inference_submit", "voice_inference_status", "voice_inference_cancel",
-        "voice_inference_stop", "recording_voice_reference", "live_speaker_op",
+        "voice_inference_stop", "recording_voice_reference", "live_speaker_op", "prior_context",
         "live_summary_snapshot"
     ]
 

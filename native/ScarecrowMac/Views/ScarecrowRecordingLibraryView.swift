@@ -81,7 +81,9 @@ struct ScarecrowRecordingLibraryView: View {
                 }, recover: recover, runtimeState: runtimeState,
                    readingAnchor: Binding(get: { library.readingState.detailAnchors[selectedID ?? ""] },
                                           set: { if let anchor = $0, !detail.isLoading { library.setDetailAnchor(anchor, address: selectedID ?? "") } }),
-                   participantBridge: client.bridge, voiceReview: { label in
+                   participantBridge: client.bridge,
+                   priorContextCapabilities: capabilities,
+                   voiceReview: { label in
                     voiceCache.viewModel(capabilities: capabilities, bridge: client.bridge,
                                          recordingID: selectedID ?? "", label: label)
                 })

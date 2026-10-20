@@ -26,10 +26,16 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
         MAC / "ViewModels/ScarecrowRecordingDetailViewModel+Editing.swift"
     ).read_text()
     view = (MAC / "Views/ScarecrowRecordingDetailView.swift").read_text()
+    transcript = (MAC / "Views/ScarecrowRecordingTranscriptSection.swift").read_text()
     inline = (MAC / "Views/ScarecrowRecordingInlineEditor.swift").read_text()
     client = (MAC / "Services/ScarecrowRecordingDocumentClient.swift").read_text()
 
-    assert "ScarecrowRecordingInlineEditor(detail: detail" in view
+    assert "ScarecrowRecordingTranscriptSection(detail: detail)" in view
+    assert "ScarecrowRecordingTranscriptRow(detail: detail, entry: entry)" in transcript
+    assert (
+        'ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", '
+        "text: entry.text, entry: entry)" in transcript
+    )
     sections_call = (
         "ScarecrowRecordingSummarySectionsView(detail: detail, summary: summary)"
     )
@@ -37,12 +43,12 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     sections = (MAC / "Views/ScarecrowRecordingSummarySectionsView.swift").read_text()
     assert 'kind: "summary"' in sections
     assert "section: section.index" in sections
-    assert "ScarecrowRecordingTaskRowsEditor(detail: detail)" in view
+    assert "ScarecrowRecordingTaskRowsEditor(detail: detail)" in transcript
     rows = (MAC / "Views/ScarecrowRecordingTaskRowsEditor.swift").read_text()
     assert "detail.editTaskRows" in rows
     assert ".onExitCommand { Task { await detail.escapeInline() } }" in rows
     assert "await detail.flushInline(seal: true)" in rows
-    assert 'kind: "transcript"' in view
+    assert 'kind: "transcript"' in transcript
     assert ".onTapGesture { begin() }" in inline
     assert "detail.beginInline(kind: kind, text: text, entry: entry)" in inline
     # Keyboard reach: focusable, and Space or Return starts the edit.
@@ -87,7 +93,9 @@ def test_detail_mutation_receipts_drafts_and_snapshot_rendering_are_connected():
     assert 'Button("Save changes")' not in view + inline
 
     assert "ScarecrowSummaryMarkdownView(markdown: summary)" in view
-    assert "Notes & Tasks" in view
+    assert "Notes & Tasks" in transcript
+    assert "reports remain original-source snapshots" in transcript
+    assert "Selected summary freshness follows its verified input digest" in transcript
     assert "Original-source snapshot" in view
     assert "retainedCorrections" in view
 

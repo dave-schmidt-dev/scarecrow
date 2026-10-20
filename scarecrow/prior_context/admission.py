@@ -44,6 +44,8 @@ class AdmissionBlock:
     unavailable_keys: tuple[str, ...] = ()
     budget_chars: int = 0
     linked: bool = False
+    sources: tuple[dict, ...] = ()
+    rich_text: str = ""
 
     @property
     def text(self) -> str:
@@ -154,7 +156,44 @@ def admission_block(
     block = build_block(sources, terms=terms, max_chars=budget)
     if unavailable:
         log.info("Prior-context: %d linked recording(s) unavailable", len(unavailable))
-    return AdmissionBlock(block, tuple(unavailable), budget, linked=True)
+    from scarecrow.rich_transcript.connected_sources import freeze_connected_sources
+
+    frozen = freeze_connected_sources(
+        store,
+        links,
+        block.used_keys,
+        terms,
+        deadline=deadline,
+        budget_chars=budget,
+        clock=clock,
+    )
+    rich_text = block.text
+    if frozen:
+        import json
+
+        from scarecrow.rich_transcript.connected_sources import model_row
+
+        used = {source["reference"]["recording_key"] for source in frozen}
+        cost = len(json.dumps(list(map(model_row, frozen)), ensure_ascii=False))
+        # Unproved earlier hints remain useful and explicitly uncited. Charge
+        # them and the source rows to the same original prior-context budget.
+        rich_text = build_block(
+            [
+                source
+                for source in sources
+                if source.key in block.used_keys and source.key not in used
+            ],
+            terms=terms,
+            max_chars=max(0, budget - cost),
+        ).text
+    return AdmissionBlock(
+        block,
+        tuple(unavailable),
+        budget,
+        linked=True,
+        sources=frozen,
+        rich_text=rich_text,
+    )
 
 
 def admit_with_prior_context(
@@ -171,9 +210,14 @@ def admit_with_prior_context(
     template,
 ):
     """Freeze generation inputs together with prior-context text and evidence."""
+    rich_context = context
     prior = admission_block(store, session_dir, job, context_budget)
     if prior.text:
         context = f"{context}\n\n{prior.text}" if context else prior.text
+    if prior.sources and prior.rich_text:
+        rich_context = (
+            f"{rich_context}\n\n{prior.rich_text}" if rich_context else prior.rich_text
+        )
     revision = store.load_document(recording_id).revision
     from scarecrow.summarizer.generation import admit_generation
 
@@ -189,4 +233,6 @@ def admit_with_prior_context(
         live_draft=live_draft,
         template=template,
         prior_context=prior.evidence(),
+        connected_sources=prior.sources,
+        rich_context=rich_context,
     )

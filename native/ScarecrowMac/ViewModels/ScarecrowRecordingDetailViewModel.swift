@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 
@@ -38,11 +39,15 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             if oldValue?.sessionID != document?.sessionID || oldValue?.revision != document?.revision
                 || oldValue?.sourceSHA256 != document?.sourceSHA256 || oldValue?.inputDigest != document?.inputDigest
                 || oldValue?.projectionDigest != document?.projectionDigest {
+                richTranscript.invalidate()
                 exportModel?.navigationChanged()
                 reportModel?.navigationChanged()
             }
         }
     }
+    let references = ScarecrowEnrichmentModel()
+    let richTranscript = ScarecrowRecordingRichTranscriptModel()
+    var richRelay: AnyCancellable?
     @Published private(set) var exportModel: ScarecrowRecordingExportViewModel?
     @Published private(set) var reportModel: ScarecrowRecordingReportViewModel?
     @Published private(set) var sourceSummary: String?
@@ -114,6 +119,8 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             versionID: $1, expectedRevision: $2, expectedSourceSHA256: $3, mutationID: $4) }
         summaryRequestsOperation = { try await client.inspectSummaryRequests(from: $0, versionID: $1) }
         configureInline(client: client)
+        configureEnrichment(client: client)
+        configureRichTranscript(client: client)
         summaryRegeneration.configure(client: client, namespace: namespace)
     }
 
@@ -174,10 +181,13 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         generation += 1
         nonundoableExplanation = nil; acknowledgesNonundoable = false
         row = nil; document = nil; sourceSummary = nil; draft = Draft(); errorMessage = nil; isLoading = false; isSaving = false
+        references.select(address: nil)
         summaryVersionList = nil; summaryPreview = nil; summaryVersionError = nil
         summaryRequestInspection = nil; isLoadingSummaryRequests = false
         summarySelectionNeedsReload = false
         configureInline(client: client)
+        configureEnrichment(client: client)
+        configureRichTranscript(client: client)
         exportModel?.navigationChanged()
         exportModel = ScarecrowRecordingExportViewModel(client: client)
         reportModel?.navigationChanged()
@@ -218,6 +228,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         let token = generation
         inlineDraft = row.flatMap { inlineDrafts[draftKey($0.canonicalDirectoryName)] }; inlineStatus = nil
         self.row = row; document = nil; sourceSummary = nil; errorMessage = nil; isSaving = false
+        references.select(address: row?.canonicalDirectoryName)
         summaryVersionList = nil; summaryPreview = nil; summaryVersionError = nil
         summaryRequestInspection = nil; isLoadingSummaryRequests = false
         summarySelectionNeedsReload = false

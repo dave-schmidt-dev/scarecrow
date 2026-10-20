@@ -171,7 +171,7 @@ def test_guarded_revalidation_rejects_changes_during_off_lock_render(
     assert not (session / "exports").exists()
 
 
-def test_gap_fill_sidecar_change_between_render_passes_blocks_publication(
+def test_gap_fill_sidecar_change_after_off_lock_render_blocks_publication(
     tmp_path, monkeypatch
 ):
     store, session = seed(tmp_path)
@@ -191,7 +191,8 @@ def test_gap_fill_sidecar_change_between_render_passes_blocks_publication(
     monkeypatch.setattr(storage, "render_export", alter)
     with pytest.raises(DocumentConflictError, match="recovered text changed"):
         export(store)
-    assert calls == 2
+    # Rendering stays off lock; revalidation checks the frozen byte identity.
+    assert calls == 1
     assert not (session / "exports").exists()
 
 

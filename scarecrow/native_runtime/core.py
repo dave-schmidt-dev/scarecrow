@@ -30,6 +30,8 @@ from scarecrow.decision_runtime import (
     DurableDecisionAdapter,  # noqa: F401 - compatibility import path
     QueueDecisionAdapter,
 )
+from scarecrow.enrichment.coordinator import EnrichmentMixin
+from scarecrow.enrichment.coordinator import initialize as initialize_enrichment
 from scarecrow.runtime_protocol import (
     ARCHIVE_COMMANDS,
     COMPONENT_COMMANDS,
@@ -73,6 +75,7 @@ from .voices import RuntimeVoicesMixin
 
 
 class RuntimeCoordinator(
+    EnrichmentMixin,
     ArchiveOperationsMixin,
     SummaryAdmissionMixin,
     ArchiveComponentJobsMixin,
@@ -113,6 +116,7 @@ class RuntimeCoordinator(
         component_processing_owner=None,
         component_project_root: Path | None = None,
         component_state_root: Path | None = None,
+        **enrichment_options,
     ) -> None:
         self.owner_id = _request_id(owner_id)
         self.capture: CaptureOwner = capture or NullCaptureOwner()
@@ -152,6 +156,7 @@ class RuntimeCoordinator(
             component_state_root,
         )
         self._init_archive_jobs()
+        initialize_enrichment(self, **enrichment_options)
         bind_runtime = getattr(self.capture, "bind_runtime", None)
         if callable(bind_runtime):
             bind_runtime(self)

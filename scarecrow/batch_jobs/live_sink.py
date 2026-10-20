@@ -205,8 +205,10 @@ class LiveSessionBinder:
         self,
         publisher: LivePublisher,
         detector=None,
+        enrichment=None,
     ) -> None:
         self._publisher = publisher
+        self.enrichment = enrichment
         self.detector = detector  # LiveSpeakerDetector, or None when disabled
         self._persisted = PersistedEvents()
         self._sink: LiveTurnSink | None = None
@@ -241,6 +243,13 @@ class LiveSessionBinder:
             getattr(session, "archive_turn_journal", None),
         )
         session._archive_turn_admission_sealer = self._sink.seal
+        if self.enrichment is not None:
+            self.enrichment.attach(
+                recording_id,
+                address,
+                lambda keys: self._enrichment_sources(live, keys),
+                session=session,
+            )
         session.observe_events(self._mirror)
         if self.detector is not None:
             try:
@@ -300,6 +309,23 @@ class LiveSessionBinder:
             self._publisher.resync(live.recording_id, "mirror_failed")
         elif event.get("type") == "transcript":
             self._persisted.record(event, turn_id)
+            if self.enrichment is not None:
+                self.enrichment.enqueue(
+                    live.recording_id,
+                    f"line_{live.count - 1}",
+                    live.count,
+                    live.prefix_digest,
+                )
+
+    def _enrichment_sources(self, live, keys):
+        """Read selected immutable entries under the existing publisher lock."""
+        with self._publisher._lock:
+            index = live.projection_index()
+            return live.prefix_digest, {
+                key: dict(value)
+                for key in keys
+                if (value := index.value(key)) is not None
+            }
 
     def __call__(self, turn: BatchTurn) -> dict | None:
         sink = self._sink

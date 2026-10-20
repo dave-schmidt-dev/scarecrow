@@ -22,7 +22,7 @@ struct ScarecrowSummaryRegenerationStatus: View {
                 switch operation.state {
                 case .queued, .running:
                     HStack(spacing: ScarecrowDesign.Spacing.s) {
-                        ProgressView().controlSize(.small)
+                        ScarecrowMotifView(motif: .waitGenerate, size: 20, isDecorative: true)
                         Text(operation.message).scarecrowFont(.caption)
                             .foregroundStyle(Color.scarecrowTextSecondary)
                         Spacer(minLength: ScarecrowDesign.Spacing.s)

@@ -23,6 +23,7 @@ struct ScarecrowRecordingTaskRowsEditor: View {
                     .accessibilityIdentifier("scarecrow.recording.task.add-first")
             }
         }
+        .scrollTargetLayout()
         .disabled(!detail.inlineCanType)
         .onChange(of: focused) { _, value in if value == nil { sealAfterBlur() } }
         .onChange(of: rows.count) { _, _ in applyPendingFocus() }
@@ -73,6 +74,7 @@ struct ScarecrowRecordingTaskRowsEditor: View {
                     .accessibilityAction { open(focus: index) }
                     .accessibilityIdentifier("scarecrow.recording.task.text")
             }
+            if let item = detail.verifiedTaskItem(index) { ScarecrowRichSourceMark(detail: detail, item: item) }
             ScarecrowTaskRowIconButton(systemImage: "minus.circle", help: "Remove this task",
                                        label: "Remove task", identifier: "scarecrow.recording.task.remove") {
                 remove(index)
@@ -83,6 +85,8 @@ struct ScarecrowRecordingTaskRowsEditor: View {
             }
             .disabled(count >= ScarecrowTaskRows.rowLimit)
         }
+        .background(detail.verifiedTaskItem(index)?.id == detail.richTranscript.highlightedItem ? Color.scarecrowAccent.opacity(0.12) : Color.clear)
+        .id(detail.verifiedTaskItem(index).map { "rich.task."+$0.id } ?? "task.editor.\(index)")
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.recording.task")
     }

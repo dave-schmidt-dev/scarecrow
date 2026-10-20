@@ -92,6 +92,7 @@ def test_ten_thousand_line_recording_admits_and_summarizes(tmp_path):
         store, "synthetic", 0, job, admission_id="v1", context_budget=None
     )
     value = admission.to_dict()
+    assert value["rich_transcript"] == {"mode": "uncited", "reason": "source_capacity"}
     # The transcript is stored once: compact forms were used, with headroom.
     assert {"event_refs", "prompt_refs"} <= set(value)
     assert not {"events", "prompts"} & set(value)

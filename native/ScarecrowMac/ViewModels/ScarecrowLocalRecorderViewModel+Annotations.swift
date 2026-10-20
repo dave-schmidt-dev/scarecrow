@@ -76,6 +76,7 @@ extension ScarecrowLocalRecorderViewModel {
                         return
                     }
                     savedAnnotations.append(annotation)
+                    priorContextMetadataSaved(command: category.command)
                     if category == .speakers { participantsNoteConfirmed() }
                     if category == .name {
                         sessionName = payloadValue
@@ -156,6 +157,7 @@ extension ScarecrowLocalRecorderViewModel {
                     return
                 }
                 savedAnnotations[index] = updated
+                priorContextMetadataSaved(command: annotation.command)
                 if annotation.command == "speaker" { participantsNoteConfirmed() }
                 if annotation.command == "name" {
                     sessionName = value
@@ -191,6 +193,7 @@ extension ScarecrowLocalRecorderViewModel {
                     "source": annotation.source,
                 ])
                 savedAnnotations.removeAll { $0.id == annotation.id }
+                priorContextMetadataSaved(command: annotation.command)
                 if annotation.command == "name" {
                     sessionName = ""
                 }
@@ -317,6 +320,8 @@ extension ScarecrowLocalRecorderViewModel {
     func applyRuntimeState(_ state: ScarecrowBridgeRuntimeState) {
         guard runtimeState != state else { return }
         let previous = runtimeState
+        let wasCapturing = previous == .recording || previous == .paused
+        let isCapturing = state == .recording || state == .paused
         runtimeState = state
         if state != .recording { isPausing = false }
         if state == .paused { clearTransientRecorderTimeout(command: "pause") }
@@ -330,6 +335,11 @@ extension ScarecrowLocalRecorderViewModel {
             isStarting = false
         }
         let wasActive = Self.activeRuntimeStates.contains(previous)
+        if isCapturing && !wasCapturing {
+            priorContextCaptureStarted()
+        } else if wasCapturing && !isCapturing {
+            priorContextCaptureEnded()
+        }
         if state == .recording && !wasActive {
             // Defensive: a fresh session never inherits stale telemetry, even if the
             // previous session ended without a terminal event reaching us.

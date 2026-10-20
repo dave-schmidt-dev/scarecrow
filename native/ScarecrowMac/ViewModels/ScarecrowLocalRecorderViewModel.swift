@@ -10,7 +10,10 @@ import ScarecrowShared
 @MainActor
 public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public internal(set) var connectionState: ScarecrowBridgeConnectionState = .disconnected {
-        didSet { if connectionState != .connected { resetTranscriptFormat(clearCache: false) } }
+        didSet {
+            if connectionState != .connected { resetTranscriptFormat(clearCache: false) }
+            if oldValue != connectionState { priorContextConnectionChanged() }
+        }
     }
     @Published public internal(set) var runtimeState: ScarecrowBridgeRuntimeState = .idle {
         didSet {
@@ -111,7 +114,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// Highest revision already applied, so a snapshot that raced past a newer
     /// edit is discarded instead of overwriting it.
     var appliedAnnotationRevision = 0
-    var annotationSessionID: String? { didSet { captureTranscriptMemo = nil } }
+    var annotationSessionID: String? { didSet { captureTranscriptMemo = nil; enrichmentCaptureChanged() } }
     /// Start owns a short lifecycle lease while its response is pending. The
     /// recorder refuses read queries during that lease, so refreshes observed
     /// on capabilities/state events are deferred until start completes.
@@ -137,6 +140,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// starts another capture or explicitly stops/discards it.
     @Published public internal(set) var recorderSessionInterrupted = false
     @Published public internal(set) var capabilities: Set<String> = []
+    let priorContextService: ScarecrowBridgePriorContextService
+    let priorContextModel: ScarecrowPriorContextModel
+    var priorContextCapabilitiesConfirmed = false
     @Published public internal(set) var inputDevices: [ScarecrowBridgeInputDevice] = []
     @Published public internal(set) var selectedInputID: Int?
     @Published public internal(set) var hasLoadedInputDevices = false
@@ -277,6 +283,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
 
 
 
+    let references = ScarecrowEnrichmentModel()
+    let enrichmentConfiguration = ScarecrowEnrichmentConfigurationModel()
+
     let bridge: any ScarecrowBridgeServing
     let microphonePermission: any ScarecrowMacMicrophonePermissionProviding
     let recordingDefaultsStore: ScarecrowRecordingDefaults
@@ -292,6 +301,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         recordingDefaults: UserDefaults? = nil
     ) {
         self.bridge = bridge
+        let priorContextService = ScarecrowBridgePriorContextService(bridge: bridge)
+        self.priorContextService = priorContextService
+        self.priorContextModel = ScarecrowPriorContextModel(service: priorContextService, isSupported: false)
         self.microphonePermission = microphonePermission
         self.telemetry = telemetry
         let recordingDefaultsStore = ScarecrowRecordingDefaults(defaults: recordingDefaults)
@@ -303,6 +315,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         captureControlsRelay = captureControls.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         bridge.onConnectionState = { [weak self] state in self?.apply(connection: state) }
         bridge.onEvent = { [weak self] event in self?.apply(event: event) }
+        configureEnrichment()
     }
 
     /// Persists the default mic group. Invalid rosters leave both storage and the current value

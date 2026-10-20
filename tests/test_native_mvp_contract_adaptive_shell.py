@@ -223,8 +223,13 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "private var deviceAndTransferCard" in mac
     assert "Paired iPhone" in mac
     assert "Last direct contact" in mac
-    destination_label = "Label(destination.title, systemImage: destination.symbolName)"
-    assert mac.count(destination_label) == 1
+    assert "Label {" in mac
+    assert "Text(destination.title)" in mac
+    assert mac.count("destinationSidebarIcon(for: destination)") == 2
+    assert "Image(systemName: destination.symbolName)" in mac
+    assert "case .capture: .captureHat" in mac
+    assert "case .recordings: .recordingsHat" in mac
+    assert "case .settings: nil" in mac
 
     transcript_view = content_view[
         content_view.index("var transcript: some View") : content_view.index(

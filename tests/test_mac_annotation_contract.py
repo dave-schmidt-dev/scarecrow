@@ -455,9 +455,18 @@ def test_annotation_mutations_show_progress_and_disable_every_mutation_control()
     assert model.count("defer { finishAnnotationMutation() }") == 3
     assert "guard !isAnnotationMutationInFlight else { return false }" in model
 
-    assert "if let label = model.annotationMutationLabel" in annotation
-    assert "ProgressView().controlSize(.small)" in annotation
-    assert 'accessibilityIdentifier("scarecrow.annotation-pane.progress")' in annotation
+    progress_start = annotation.index("if let label = model.annotationMutationLabel")
+    progress_end = annotation.index("HStack {", progress_start)
+    progress = annotation[progress_start:progress_end]
+    assert (
+        "ScarecrowMotifView(motif: .waitCompact, size: 16, isDecorative: true)"
+        in progress
+    )
+    assert "Text(label)" in progress
+    assert 'accessibilityIdentifier("scarecrow.annotation-pane.progress")' in progress
+    assert ".accessibilityHidden(true)" not in progress
+    motif = (MAC_DIR / "Views/ScarecrowMotifView.swift").read_text()
+    assert ".accessibilityHidden(isDecorative)" in motif
     # Five controls fence on `editable` (live session, or Participants while idle);
     # Recall remains live-session only. All six keep the mutation-in-flight fence.
     assert (

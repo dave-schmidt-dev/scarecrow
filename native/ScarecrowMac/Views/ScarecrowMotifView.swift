@@ -7,6 +7,7 @@ struct ScarecrowMotifView: View {
     var size: CGFloat = 20
     var isActive = true
     var isDecorative = false
+    var stillAssetTint: Color = .scarecrowAccent
     var reduceMotionOverride: Bool? = nil
 
     @Environment(\.accessibilityReduceMotion) private var environmentReduceMotion
@@ -22,7 +23,7 @@ struct ScarecrowMotifView: View {
                     .resizable()
                     .interpolation(.high)
                     .renderingMode(motif.usesOriginalAssetColors ? .original : .template)
-                    .foregroundStyle(Color.scarecrowAccent)
+                    .foregroundStyle(stillAssetTint)
                     .accessibilityHidden(true)
             } else if motif.assetName(sizePixels: Int(size)) == nil {
                 EmptyView()
@@ -248,5 +249,30 @@ private struct ScarecrowMotifCanvas: View {
         context.stroke(check.trimmedPath(from: 0, to: progress).applying(transform),
                        with: .color(.scarecrowAccent),
                        style: StrokeStyle(lineWidth: 5.4, lineCap: .round, lineJoin: .round))
+    }
+}
+
+extension ScarecrowMacContentView {
+    static func destinationSidebarMotif(for destination: ScarecrowDesign.Destination) -> ScarecrowMotif? {
+        switch destination {
+        case .capture: .captureHat
+        case .recordings: .recordingsHat
+        case .settings: nil
+        }
+    }
+
+    static func destinationSidebarMotifTint(isSelected: Bool) -> Color {
+        isSelected ? .scarecrowAccentInk : .scarecrowTextSecondary
+    }
+
+    @ViewBuilder
+    func destinationSidebarIcon(for destination: ScarecrowDesign.Destination) -> some View {
+        if let motif = Self.destinationSidebarMotif(for: destination) {
+            ScarecrowMotifView(
+                motif: motif, size: 20, isDecorative: true,
+                stillAssetTint: Self.destinationSidebarMotifTint(isSelected: selection == destination))
+        } else {
+            Image(systemName: destination.symbolName)
+        }
     }
 }

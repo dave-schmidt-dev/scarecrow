@@ -281,9 +281,13 @@ public struct ScarecrowRecordingExportOptions: Equatable, Sendable {
     public var notes = true
     public var tasks = true
     public var participants = true
+    public var references = false
+    var usesReferences: Bool { references && [.md, .txt, .json].contains(format) }
     public var dictionary: [String: Any] {
-        ["format": format.rawValue, "speakers": speakers, "timestamps": timestamps,
+        var result: [String: Any] = ["format": format.rawValue, "speakers": speakers, "timestamps": timestamps,
          "summary": summary, "notes": notes, "tasks": tasks, "participants": participants]
+        if usesReferences { result["references"] = true }
+        return result
     }
     var digest: String { get throws { try ScarecrowRecordingIntent.digest(dictionary) } }
 }
@@ -331,7 +335,8 @@ public struct ScarecrowRecordingExportArtifact: Identifiable, Equatable, Sendabl
     }
     public static func decode(_ raw: [String: Any], selection: ScarecrowRecordingExportSelection,
                               options: ScarecrowRecordingExportOptions) throws -> Self {
-        guard recordingWireInteger(raw["schema_version"]) == 1,
+        guard validReferences(raw["enrichment"], selection: selection, options: options),
+              recordingWireInteger(raw["schema_version"]) == 1,
               raw["recording_id"] as? String == selection.recordingID,
               recordingWireInteger(raw["revision"]) == selection.revision,
               raw["source_sha256"] as? String == selection.sourceSHA256,
@@ -346,6 +351,42 @@ public struct ScarecrowRecordingExportArtifact: Identifiable, Equatable, Sendabl
               let warnings = raw["warnings"] as? [String], warnings.count <= 64,
               warnings.allSatisfy({ $0.utf8.count <= 1024 }) else { throw ScarecrowBridgeClientError.invalidFrame }
         return .init(id: id, selection: selection, options: options, byteCount: count, sha256: hash, warnings: warnings)
+    }
+
+    private static func validReferences(_ raw: Any?, selection: ScarecrowRecordingExportSelection,
+                                        options: ScarecrowRecordingExportOptions) -> Bool {
+        guard options.usesReferences else { return raw == nil }
+        guard let value = raw as? [String: Any], Set(value.keys) == Set([
+            "state", "sidecar_sha256", "frozen_catalog_sha256", "current_catalog_sha256",
+            "catalog", "current_catalog", "projection_digest", "transcript_revision", "enrichment_revision"]),
+              let state = value["state"] as? String,
+              ["absent", "present", "incomplete", "stale", "unavailable"].contains(state),
+              value["projection_digest"] as? String == selection.projectionDigest,
+              recordingWireInteger(value["transcript_revision"]) == selection.revision else { return false }
+        for key in ["sidecar_sha256", "frozen_catalog_sha256", "current_catalog_sha256"] {
+            guard value[key] is NSNull || (value[key] as? String).map(ScarecrowRecordingExportSelection.hex) == true else { return false }
+        }
+        for key in ["catalog", "current_catalog"] {
+            if value[key] is NSNull { continue }
+            guard let catalog = value[key] as? [String: Any],
+                  Set(catalog.keys) == Set(["catalog_id", "revision", "digest"]),
+                  let id = catalog["catalog_id"] as? String, id.utf8.count <= 512,
+                  ScarecrowRecordingExportSelection.component(id),
+                  let revision = recordingWireInteger(catalog["revision"]), revision >= 1,
+                  let digest = catalog["digest"] as? String,
+                  ScarecrowRecordingExportSelection.hex(digest) else { return false }
+        }
+        if state == "absent" {
+            return ["sidecar_sha256", "frozen_catalog_sha256", "current_catalog_sha256",
+                    "catalog", "current_catalog", "enrichment_revision"].allSatisfy { value[$0] is NSNull }
+        }
+        guard value["sidecar_sha256"] is String,
+              let revision = recordingWireInteger(value["enrichment_revision"]), revision >= 0 else { return false }
+        if ["present", "incomplete"].contains(state) {
+            return value["frozen_catalog_sha256"] is String && value["current_catalog_sha256"] is String
+                && value["catalog"] is [String: Any] && value["current_catalog"] is [String: Any]
+        }
+        return true
     }
 
     /// Open only the receipt's contained regular file, then bind size and digest to that descriptor.

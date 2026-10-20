@@ -1,3 +1,4 @@
+import Combine
 import Darwin
 import Foundation
 import ScarecrowShared
@@ -177,8 +178,9 @@ public final class ScarecrowBridgeResponseAwaiter {
 /// Owns exactly one Python bridge child at a time and validates transport,
 /// acknowledgement, and heartbeat liveness before presenting readiness.
 @MainActor
-public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowComponentCommandServing {
+public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowComponentCommandServing, ObservableObject {
     private let componentTransport = ScarecrowBridgeComponentTransportState()
+    private let enrichmentTransport = ScarecrowBridgeEnrichmentTransport()
     /// Finite readiness budget for the launcher to reach its Unix socket.
     ///
     /// The app-parent launch path can pay macOS process and security startup
@@ -204,6 +206,9 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
 
     public var onEvent: ((ScarecrowBridgeEvent) -> Void)?
     public var onConnectionState: ((ScarecrowBridgeConnectionState) -> Void)?
+    @Published public private(set) var connectionState: ScarecrowBridgeConnectionState = .disconnected
+    @Published public private(set) var connectionRevision = 0
+    @Published public private(set) var negotiatedCapabilities: Set<String> = []
 
     private let socketPath: String
     private let bridgeCommand: [String]
@@ -272,6 +277,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         componentTransport.reset()
         documentCapability = nil
         documentNegotiation = nil
+        negotiatedCapabilities = []
         generation += 1
         supervisionTask?.cancel()
         supervisionTask = nil
@@ -284,7 +290,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
             let sleep = dependencies.sleep
             pendingReap = Task { await Self.reap(child, sleep: sleep) }
         }
-        onConnectionState?(.disconnected)
+        publishConnectionState(.disconnected)
         componentTransport.publish(.disconnected)
     }
 
@@ -342,6 +348,10 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         try await send(command: "speaker_recall")
     }
 
+    public func subscribeEnrichmentEvents(_ handler: @escaping @MainActor (ScarecrowEnrichmentTransportEvent) -> Void) -> ScarecrowBridgeCancellable {
+        enrichmentTransport.subscribe(handler)
+    }
+
     public func subscribeDocumentEvents(
         _ handler: @escaping @Sendable (ScarecrowRecordingDocumentResponse) -> Void
     ) -> ScarecrowBridgeCancellable {
@@ -355,6 +365,11 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
     }
 
     private var documentCapability: Bool?
+    /// Negotiated separately because `prior_context` is a runtime command,
+    /// not a recording-document operation.
+    private var priorContextCapability: Bool {
+        negotiatedCapabilities.contains(ScarecrowBridgeFrameParser.priorContextCapability)
+    }
     /// This connection's `live_speakers` chain; reset with each hello.
     private var liveSpeakerChain = ScarecrowLiveSpeakerDeltaChain()
     private var documentNegotiation: (version: Int, epoch: String)?
@@ -365,9 +380,23 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
         requestID: String = UUID().uuidString
     ) async throws -> ScarecrowRecordingDocumentResponse {
         guard let transport else { throw ScarecrowBridgeClientError.unavailable("Local recorder is disconnected.") }
-        guard let documentCapability else { throw ScarecrowBridgeClientError.unavailable("Recorder capabilities are not confirmed.") }
-        guard documentCapability else { throw ScarecrowBridgeClientError.unsupportedDocuments }
-        guard let negotiation = documentNegotiation else { throw ScarecrowBridgeClientError.unsupportedDocuments }
+        if name == "recording_enrichment", !negotiatedCapabilities.contains("recording_enrichment_v1") {
+            throw ScarecrowBridgeClientError.commandFailed("This recorder does not support references.", code: "unsupported_capability")
+        }
+        let isPriorContext = name == "prior_context"
+        let negotiation: (version: Int, epoch: String)?
+        if isPriorContext {
+            guard priorContextCapability else {
+                throw ScarecrowBridgeClientError.commandFailed(
+                    "This recorder does not support connected recordings.", code: "unsupported_capability")
+            }
+            negotiation = nil
+        } else {
+            guard let documentCapability else { throw ScarecrowBridgeClientError.unavailable("Recorder capabilities are not confirmed.") }
+            guard documentCapability else { throw ScarecrowBridgeClientError.unsupportedDocuments }
+            guard let documentNegotiation else { throw ScarecrowBridgeClientError.unsupportedDocuments }
+            negotiation = documentNegotiation
+        }
         let frame = try ScarecrowBridgeFrameParser.documentCommand(name, payload: payload, requestID: requestID, negotiation: negotiation)
         return try await documentAwaiter.wait(
             requestID: requestID,
@@ -389,11 +418,18 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
                                                   timeout: timeout) { try transport.write($0) }
     }
 
+    private func publishConnectionState(_ state: ScarecrowBridgeConnectionState) {
+        enrichmentTransport.connection(state, capabilities: negotiatedCapabilities)
+        connectionRevision &+= 1
+        connectionState = state
+        onConnectionState?(state)
+    }
+
     private func supervise(generation expectedGeneration: Int) async {
         for attempt in 0...maximumRestarts {
             guard generation == expectedGeneration, !Task.isCancelled else { return }
             let startedAt = dependencies.now()
-            onConnectionState?(attempt == 0 ? .connecting : .restarting(attempt: attempt, maximum: maximumRestarts))
+            publishConnectionState(attempt == 0 ? .connecting : .restarting(attempt: attempt, maximum: maximumRestarts))
             componentTransport.publish(attempt == 0 ? .connecting : .restarting(attempt: attempt, maximum: maximumRestarts))
             do {
                 let child = try launchChild(startedAt: startedAt)
@@ -405,9 +441,11 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
                 }
                 guard generation == expectedGeneration, !Task.isCancelled else { return }
                 documentNegotiation = ScarecrowBridgeFrameParser.documentNegotiation(from: acknowledgement)
-                documentCapability = ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: acknowledgement).contains("recording_documents")
-                componentTransport.negotiated(Set(ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: acknowledgement)))
-                onConnectionState?(.connected)
+                let capabilities = ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: acknowledgement)
+                documentCapability = capabilities.contains("recording_documents")
+                negotiatedCapabilities = capabilities
+                componentTransport.negotiated(capabilities)
+                publishConnectionState(.connected)
                 ScarecrowLog.shared.info(
                     ScarecrowLogCategory.bridge,
                     "recorder_startup phase=client_ready")
@@ -427,6 +465,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
                 transport = nil
                 documentCapability = nil
                 documentNegotiation = nil
+                negotiatedCapabilities = []
                 if let child = process {
                     process = nil
                     await Self.reap(child, sleep: dependencies.sleep)
@@ -439,7 +478,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
                 if attempt == maximumRestarts {
                     let terminal = maximumRestarts == 0 ? diagnostic : lifecycleDiagnostic(
                         .restartExhausted, diagnostic.errorKind, exitStatus: diagnostic.exitStatus, startedAt: startedAt)
-                    onConnectionState?(.degraded(terminal))
+                    publishConnectionState(.degraded(terminal))
                     componentTransport.publish(.degraded(terminal))
                     return
                 }
@@ -580,6 +619,7 @@ public final class ScarecrowBridgeClient: ScarecrowBridgeServing, ScarecrowCompo
 
     @discardableResult
     func consume(_ frame: Data, receivedAt: Date? = nil) throws -> Bool {
+        if try enrichmentTransport.consume(frame) { return true }
         var frame = frame
         switch liveSpeakerChain.resolve(frame) {
         case .unchanged: break

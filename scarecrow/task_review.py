@@ -3,151 +3,53 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 import re
 import sys
 from collections.abc import Callable
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from scarecrow import config
-from scarecrow.annotations import project_annotations
-from scarecrow.atomic_io import atomic_write_text
 from scarecrow.pipeline import NativePipelineIncompleteError
+from scarecrow.task_review_candidates import (
+    TASK_REVIEW_FILENAME as TASK_REVIEW_FILENAME,
+)
+from scarecrow.task_review_candidates import (
+    _extract_action_item_details as _extract_action_item_details,
+)
+from scarecrow.task_review_candidates import (
+    _extract_explicit_task_notes as _extract_explicit_task_notes,
+)
+from scarecrow.task_review_candidates import (
+    _normalize_action_item as _normalize_action_item,
+)
+from scarecrow.task_review_candidates import (
+    collect_task_candidates as collect_task_candidates,
+)
+from scarecrow.task_review_candidates import (
+    load_reviewed_tasks as load_reviewed_tasks,
+)
+from scarecrow.task_review_candidates import (
+    load_task_review as load_task_review,
+)
+from scarecrow.task_review_candidates import (
+    reviewed_tasks_text as reviewed_tasks_text,
+)
+from scarecrow.task_review_candidates import (
+    rewrite_summary_action_items as rewrite_summary_action_items,
+)
+from scarecrow.task_review_candidates import (
+    save_task_review as save_task_review,
+)
+from scarecrow.task_review_candidates import (
+    task_review_path as task_review_path,
+)
 
 log = logging.getLogger(__name__)
 
-TASK_REVIEW_FILENAME = "task_review.json"
 TASK_REVIEW_TIMEOUT = 120.0
-_TASK_TAG_RE = re.compile(r"\s*\[TASK\]\s*$", re.IGNORECASE)
-
-
-def _strip_task_tag(text: str) -> str:
-    """Drop a trailing literal ``[TASK]`` tag the capture layer may leave behind."""
-    return _TASK_TAG_RE.sub("", text).strip()
-
-
-def task_review_path(session_dir: Path) -> Path:
-    """Return the persisted task review path for a session."""
-    return session_dir / TASK_REVIEW_FILENAME
-
-
-def load_task_review(session_dir: Path) -> dict[str, Any] | None:
-    """Load a persisted task review if present."""
-    path = task_review_path(session_dir)
-    if not path.exists():
-        return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
-def load_reviewed_tasks(session_dir: Path) -> list[str] | None:
-    """Return reviewed task texts, or None if no review exists."""
-    if (session_dir / "transcript.jsonl").exists():
-        from scarecrow.recording_document_store import RecordingDocumentStore
-        from scarecrow.recording_effective_snapshot import action_items
-        from scarecrow.summarizer.versions import read_summary_version
-
-        store = RecordingDocumentStore(session_dir.parent)
-        doc = store.load_document(session_dir.name)
-        selected = doc.summary_selection.get("version_id")
-        if (
-            selected
-            and read_summary_version(session_dir, selected).manifest.get("origin")
-            == "human"
-        ):
-            return action_items(
-                store.snapshot_for_job(session_dir.name, doc.revision)["summary_text"]
-            )
-    review = load_task_review(session_dir)
-    if review is None or review.get("review_timed_out") is True:
-        return None
-    tasks = review.get("tasks", [])
-    return [
-        task.get("text", "").strip() for task in tasks if task.get("text", "").strip()
-    ]
-
-
-def save_task_review(session_dir: Path, tasks: list[dict[str, Any]]) -> Path:
-    """Persist reviewed tasks for reuse by later reprocess runs."""
-    payload = {
-        "reviewed_at": datetime.now().isoformat(timespec="seconds"),
-        "tasks": tasks,
-    }
-    path = task_review_path(session_dir)
-    atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
-    return path
-
-
-def collect_task_candidates(
-    session_dir: Path, summary_path: Path, *, explicit: bool = True
-) -> list[dict[str, Any]]:
-    """Return merged task candidates from explicit notes and summary output.
-
-    ``explicit=False`` returns the summary's generated action items only.
-    """
-    merged: dict[str, dict[str, Any]] = {}
-
-    for item in _extract_explicit_task_notes(session_dir) if explicit else ():
-        normalized = item["normalized"]
-        if not normalized:
-            continue
-        merged[normalized] = {
-            "text": item["text"],
-            "normalized": normalized,
-            "sources": ["explicit"],
-        }
-
-    for item in _extract_action_item_details(summary_path):
-        normalized = item["normalized"]
-        if not normalized:
-            continue
-        entry = merged.setdefault(
-            normalized,
-            {
-                "text": item["text"],
-                "normalized": normalized,
-                "sources": [],
-            },
-        )
-        if "generated" not in entry["sources"]:
-            entry["sources"].append("generated")
-        if not entry["text"].strip():
-            entry["text"] = item["text"]
-
-    return list(merged.values())
-
-
-def rewrite_summary_action_items(summary_path: Path, tasks: list[str]) -> None:
-    """Replace the Action Items section in summary.md with reviewed tasks."""
-    try:
-        text = summary_path.read_text(encoding="utf-8")
-    except OSError:
-        return
-    atomic_write_text(summary_path, reviewed_tasks_text(text, tasks))
-
-
-def reviewed_tasks_text(
-    text: str, tasks: list[str], done: list[int] | None = None
-) -> str:
-    """Build reviewed action items without touching a generated original.
-
-    Tasks that still match a done (``- [x]``) line keep that state unless
-    ``done`` names the checked indices explicitly.
-    """
-    from scarecrow.summary_compose import (
-        compose_human_summary,
-        split_footer,
-        summary_body,
-    )
-
-    composed = compose_human_summary(text, summary_body(text), tasks, done=done)
-    return composed if split_footer(text)[1] else composed + "\n"
 
 
 def publish_reviewed_tasks(store, recording_id, summary_path, tasks, **guards):
@@ -241,19 +143,48 @@ def write_reviewed_tasks(
     sources=None,
     *,
     preserve_generated: bool = False,
+    rows=None,
 ) -> None:
     """Write reviewed tasks, or receipt the unchanged generated items on expiry."""
-    if preserve_generated:
+    if preserve_generated and rows is None:
         tasks = [item["text"] for item in _extract_action_item_details(summary_path)]
         sources = ["generated"] * len(tasks)
     else:
         sources = sources or ["reviewed"] * len(tasks)
-        rewrite_summary_action_items(summary_path, tasks)
+        if not preserve_generated:
+            done = (
+                [i for i, row in enumerate(rows) if row.get("done")]
+                if rows is not None and all("done" in row for row in rows)
+                else None
+            )
+            rewrite_summary_action_items(summary_path, tasks, done=done)
     save_task_review(
         session_dir,
         [
-            {"text": text, "normalized": _normalize_action_item(text), "sources": [src]}
-            for text, src in zip(tasks, sources, strict=True)
+            {
+                "text": text,
+                "normalized": _normalize_action_item(text),
+                "sources": [src],
+                **(
+                    {
+                        k: row[k]
+                        for k in (
+                            "item_id",
+                            "item_binding",
+                            "kind",
+                            "section",
+                            "owner",
+                            "done",
+                        )
+                        if k in row
+                    }
+                    if rows is not None
+                    else {}
+                ),
+            }
+            for text, src, row in zip(
+                tasks, sources, rows or [{} for _ in tasks], strict=True
+            )
         ],
     )
 
@@ -549,70 +480,3 @@ def prompt_for_task_review(
                 print_fn("  No remaining tasks.")
             continue
         print_fn("  Invalid choice. Use a or e.")
-
-
-def _normalize_action_item(text: str) -> str:
-    normalized = text.casefold().strip()
-    normalized = re.sub(r"^[\-\*\d\.\)\s]+", "", normalized)
-    normalized = re.sub(r"[^\w\s]", " ", normalized)
-    normalized = re.sub(r"\s+", " ", normalized)
-    return normalized.strip()
-
-
-def _extract_action_item_details(summary_md: Path) -> list[dict[str, str]]:
-    if not summary_md.exists():
-        return []
-    try:
-        text = summary_md.read_text(encoding="utf-8")
-    except OSError:
-        return []
-
-    items: list[dict[str, str]] = []
-    for match in re.finditer(
-        r"^## Action Items\n(.*?)(?=^##|\Z)", text, re.M | re.DOTALL
-    ):
-        for line in match.group(1).splitlines():
-            stripped = line.strip()
-            if not stripped.startswith("- ["):
-                continue
-            item_text = _strip_task_tag(re.sub(r"^- \[[ xX]\]\s*", "", stripped))
-            items.append(
-                {
-                    "text": item_text,
-                    "normalized": _normalize_action_item(item_text),
-                }
-            )
-    return items
-
-
-def _extract_explicit_task_notes(session_dir: Path) -> list[dict[str, str]]:
-    transcript = session_dir / "transcript.jsonl"
-    if not transcript.exists():
-        return []
-
-    events: list[dict] = []
-    try:
-        with transcript.open(encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                events.append(event)
-    except OSError:
-        return []
-
-    items: list[dict[str, str]] = []
-    for event in project_annotations(events):
-        if event.get("type") != "note":
-            continue
-        if event.get("tag", "").upper() != "TASK":
-            continue
-        text = _strip_task_tag(event.get("text", ""))
-        if not text:
-            continue
-        items.append({"text": text, "normalized": _normalize_action_item(text)})
-    return items

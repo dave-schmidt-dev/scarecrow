@@ -80,10 +80,19 @@ def _submitted_row(item: object, current: list[dict[str, Any]]):
         text, owner = item.get("text"), item.get("owner")
         if not isinstance(text, str) or not isinstance(owner, (str, type(None))):
             return None
+        if "done" in item and type(item["done"]) is not bool:
+            return None
         owner = _clean(re.sub(r"[()]", " ", owner or ""))
         row = {"text": _clean(text), "owner": owner or None, "source": "reviewed"}
     else:
         return None
+    from scarecrow.rich_transcript.review_items import submitted_identity
+
+    verified = submitted_identity(item, current)
+    if verified is not None:
+        return verified
+    if isinstance(item, dict) and type(item.get("done")) is bool:
+        row["done"] = item["done"]
     for prior in current:
         if (prior["text"], prior["owner"]) == (row["text"], row["owner"]):
             return {**row, "source": prior["source"]}
@@ -217,14 +226,20 @@ def settle_rows(rows, *, body, roster, notes, dropped=frozenset()):
     result = reconcile_task_names(
         [task_line(row) for row in auto], roster=roster, notes=notes, body=body
     )
+    from scarecrow.rich_transcript.review_items import without_identity
+
     fixed = iter(result.tasks)
     settled: dict[str, dict[str, Any]] = {}
     for row in rows:
         if row["source"] != "reviewed":
-            row = task_row(next(fixed), row["source"])
+            fixed_line = next(fixed)
+            if fixed_line != task_line(row):
+                row = {**without_identity(row), **task_row(fixed_line, row["source"])}
             if row_key(row) in dropped:
                 continue
         kept = settled.setdefault(row_key(row), row)
-        if kept is not row and kept["owner"] is None and kept["source"] != "reviewed":
-            kept["owner"] = row["owner"]
+        if kept is not row:
+            settled[row_key(row)] = kept = without_identity(kept)
+            if kept["owner"] is None and kept["source"] != "reviewed":
+                kept["owner"] = row["owner"]
     return list(settled.values()), [dict(item) for item in result.substitutions]
