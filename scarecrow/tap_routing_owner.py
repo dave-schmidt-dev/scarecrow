@@ -191,14 +191,16 @@ class OwnerTapRouting:
                 not verified.filtered or self._binding_receipt is None
             ):
                 verified = None
+            if verified is not None:
+                # Dropped before re-qualifying, so no reader ever pairs the old
+                # receipt with the (identical) re-derived candidate id.
+                self._binding_receipt = None
         self.qualify(handle, verified=verified)
         if (
             verified is None
             or getattr(self.owner, "_qualified_app_audio_route", None) != "same-tap"
         ):
             return
-        with self._lock:
-            self._binding_receipt = None
         self.request_refresh()
 
     def preferences_changed(self, token, preferences) -> None:

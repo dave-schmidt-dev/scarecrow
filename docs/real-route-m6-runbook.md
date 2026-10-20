@@ -87,7 +87,7 @@ left open.
 | 11 | Relaunch Scarecrow with Only saved, start recording | Filter applied before any system audio is admitted |
 | 12 | Speakers: call plus Music; Except = Music | No more echo in the mic transcript than the All baseline |
 | 13 | Stop; let Batch B finish | `archive_spans.json` shows the routing-revision change; no unknown spans beyond it |
-| 14 | Short segments (below); Only = Zoom across the first rotation | Filter re-applied in `audio_sys_seg2.wav` after a gap of a few seconds at the rotation; never All, never Music |
+| 14 | Short segments (below); Only = Zoom across the first rotation | Filter re-applied in `audio_sys_seg2.wav`; never All, never Music. The re-check starts on the rotation's own 150 ms poll, so expect a gap well under a second: note how much of seg2's start is silent, and press Refresh after it (picker should say "App selection applied") |
 | 15 | Short segments: Only, then All, then cross a rotation | `audio_sys_seg2.wav` has system audio (the re-admission fix) |
 | 16 | Only = Google Chrome, then start Meet audio in a new tab | Time from first sound to captured audio; note any helper that shows as its own row |
 
