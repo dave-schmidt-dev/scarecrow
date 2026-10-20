@@ -19,6 +19,7 @@ from scarecrow.components.gguf_metadata import (
     Reader,
     inspect_metadata,
 )
+from tests.helpers import suite_test_files
 
 
 def gguf_bytes(
@@ -214,13 +215,7 @@ def test_no_scan_and_candidate_source():
 
     root = Path(__file__).resolve().parents[1]
     assert Path(assets.__file__).resolve().is_relative_to(root)
-    manifest = (
-        (root / "scripts/run_test_suite.sh")
-        .read_text()
-        .split("TEST_FILES=(", 1)[1]
-        .split(")", 1)[0]
-        .split()
-    )
+    manifest = suite_test_files()
     assert len(manifest) == len(set(manifest))
     assert manifest.count("tests/test_component_assets.py") == 1
     assert manifest.count("tests/test_component_settings.py") == 1

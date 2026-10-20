@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import ScarecrowShared
 
 /// Canonical PCM (float32 little-endian interleaved) that passed full verification.
 public struct ScarecrowVerifiedClip: Equatable, Sendable {
@@ -163,8 +164,8 @@ public final class ScarecrowVoiceClient {
         // The manifest must be bound to the snapshot this request named. source_digest is the
         // producer's audio-artifact hash, which the client cannot know in advance.
         guard manifest.snapshotDigest == snapshotDigest,
-              ScarecrowVoiceWire.isSHA256Hex(manifest.sourceDigest),
-              ScarecrowVoiceWire.isSHA256Hex(manifest.requestDigest) else {
+              ScarecrowHex.isLowercaseSHA256(manifest.sourceDigest),
+              ScarecrowHex.isLowercaseSHA256(manifest.requestDigest) else {
             throw ScarecrowVoiceClipError.invalidManifest("manifest not bound to requested snapshot")
         }
         let pageCount = (pcm.totalBytes + manifest.pageBytes - 1) / manifest.pageBytes
@@ -204,7 +205,7 @@ public final class ScarecrowVoiceClient {
             throw bad("clip exceeds 30 seconds")
         }
         guard pcm.totalBytes == pcm.frameCount * pcm.bytesPerFrame else { throw bad("total length mismatch") }
-        guard ScarecrowVoiceWire.isSHA256Hex(pcm.sha256), ScarecrowVoiceWire.isSHA256Hex(open.cursor) else {
+        guard ScarecrowHex.isLowercaseSHA256(pcm.sha256), ScarecrowHex.isLowercaseSHA256(open.cursor) else {
             throw bad("expected lowercase SHA-256 values")
         }
         guard m.pageBytes > 0, m.pageBytes <= ScarecrowVoiceWire.maxPageBytes,
@@ -220,7 +221,7 @@ public final class ScarecrowVoiceClient {
         guard page.manifestID == open.manifestID else { throw reject("manifest mismatch") }
         guard page.index == index, page.offset == offset else { throw reject("duplicate, skipped or out-of-order page") }
         guard page.cursor == cursor else { throw reject("cursor mismatch") }
-        guard ScarecrowVoiceWire.isSHA256Hex(page.nextCursor), ScarecrowVoiceWire.isSHA256Hex(page.sha256) else {
+        guard ScarecrowHex.isLowercaseSHA256(page.nextCursor), ScarecrowHex.isLowercaseSHA256(page.sha256) else {
             throw reject("malformed cursor or digest")
         }
         // Bound the encoded size before decoding: base64 of 64 KiB is at most 87,384 characters.

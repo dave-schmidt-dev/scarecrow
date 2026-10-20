@@ -15,6 +15,7 @@ from scarecrow.summarizer.prompts import (
     _SYSTEM_PROMPT_TEMPLATE,
     _build_prompt,
 )
+from scarecrow.summarizer.stored_snapshot import admission_events, admission_prompts
 from tests.test_summary_requests import (
     ExistingOwner,
     FakeCompletion,
@@ -113,7 +114,7 @@ def _admit(store, job, revision: int = 0, admission_id: str = "live-names"):
 def _lines(admission) -> dict[str, dict]:
     return {
         e["text"]: e
-        for e in admission.to_dict()["events"]
+        for e in admission_events(admission.to_dict())
         if e.get("type") == "transcript"
     }
 
@@ -200,7 +201,7 @@ def test_admission_is_deterministic_and_prompt_has_names(tmp_path):
     first = _admit(store, job)
     again = _admit(store, job)
     assert first.canonical_json == again.canonical_json
-    prompt = first.to_dict()["prompts"][0]
+    prompt = admission_prompts(first.to_dict())[0]
     assert f"[Library Lee]: {_TEXTS[1]}" in prompt["user"]
     assert "unconfirmed" in prompt["system"]
 

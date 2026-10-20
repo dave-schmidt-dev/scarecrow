@@ -317,10 +317,10 @@ def _fail_second_source_read(monkeypatch) -> None:
 def _refuse_the_label(monkeypatch) -> None:
     original = labels.validate_current
 
-    def refusing(op, ops, entries):
+    def refusing(op, ops, entries, **kwargs):
         if op["op"] == "label":
             raise ValueError("label refused")
-        return original(op, ops, entries)
+        return original(op, ops, entries, **kwargs)
 
     monkeypatch.setattr(labels, "validate_current", refusing)
 

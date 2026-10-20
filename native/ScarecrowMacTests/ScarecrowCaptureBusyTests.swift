@@ -60,7 +60,7 @@ final class ScarecrowCaptureBusyTests: XCTestCase {
             await bridge.dispatched(0)
             bridge.finish(0, error: ScarecrowBridgeClientError.commandFailed("slot occupied", code: "busy"))
             await bridge.dispatched(1)
-            model.recordCommandFailure(ScarecrowBridgeClientError.commandFailed("Recorder response timed out."), command: command)
+            model.recordCommandFailure(ScarecrowBridgeClientError.responseTimeout, command: command)
             bridge.finish(1)
             await drain?.value
             XCTAssertEqual(model.errorMessage, "Recorder response timed out.")
@@ -69,7 +69,7 @@ final class ScarecrowCaptureBusyTests: XCTestCase {
 
     func testSuccessfulEventClearsOnlyMatchingKnownTransientCommand() {
         let model = CaptureFakeBridge.model(CaptureFakeBridge())
-        model.recordCommandFailure(ScarecrowBridgeClientError.commandFailed("Recorder response timed out."), command: "pause")
+        model.recordCommandFailure(ScarecrowBridgeClientError.responseTimeout, command: "pause")
         for command: String? in ["input_devices", nil] {
             model.apply(event: .init(name: "command_response", state: nil, text: nil, source: nil,
                 micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,

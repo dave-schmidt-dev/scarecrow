@@ -1,0 +1,401 @@
+{
+  "description": "Recording edit receipts, each guarded by the prior revision: a text edit, a line removal, a sidecar note, a speaker change on that note; then the document read back.",
+  "exchanges": [
+    {
+      "reply": {
+        "command": "recording_edit",
+        "ok": true,
+        "payload": {
+          "mutation_id": "golden-edit-1",
+          "ok": true,
+          "request_digest": "85f4018816aa471b38ec3ca461136f0c0b8c874ef245f27c62f551d081b19228",
+          "revision": 1,
+          "session_id": "golden_recording",
+          "source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+          "timestamp": 1700000000.0
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000E101",
+        "state": "idle",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "recording_edit",
+        "payload": {
+          "acknowledge_nonundoable": false,
+          "edits": [
+            {
+              "entry_id": "line_0",
+              "expected_digest": "22745d4fddb41467632738e0ed8e6f6d7bd22e24f4b51106c910f4f18ec1a472",
+              "is_deleted": false,
+              "text": "Welcome to the quarterly review."
+            }
+          ],
+          "expected_revision": 0,
+          "expected_source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+          "mutation_id": "golden-edit-1",
+          "session_id": "golden_recording"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "recording_document_epoch": "0123456789abcdef0123456789abcdef",
+        "request_id": "00000000-0000-4000-8000-00000000E101",
+        "type": "command",
+        "version": 1
+      }
+    },
+    {
+      "reply": {
+        "command": "recording_edit",
+        "ok": true,
+        "payload": {
+          "mutation_id": "golden-edit-2",
+          "ok": true,
+          "request_digest": "bd69e9fe9d566296e6bd0de302e6d882a01be81b42b4f5000bb7a9aa63983f3b",
+          "revision": 2,
+          "session_id": "golden_recording",
+          "source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+          "timestamp": 1700000000.0
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000E102",
+        "state": "idle",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "recording_edit",
+        "payload": {
+          "acknowledge_nonundoable": false,
+          "edits": [
+            {
+              "entry_id": "line_3",
+              "expected_digest": "9a6deb967acc951bcaaa3a3666a965c1b1dfb8614d7bfbb9441701abeaa751b0",
+              "is_deleted": true,
+              "text": "Budget looks fine to me."
+            }
+          ],
+          "expected_revision": 1,
+          "expected_source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+          "mutation_id": "golden-edit-2",
+          "session_id": "golden_recording"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "recording_document_epoch": "0123456789abcdef0123456789abcdef",
+        "request_id": "00000000-0000-4000-8000-00000000E102",
+        "type": "command",
+        "version": 1
+      }
+    },
+    {
+      "reply": {
+        "command": "recording_edit",
+        "ok": true,
+        "payload": {
+          "mutation_id": "golden-edit-3",
+          "ok": true,
+          "request_digest": "44fa91854a6a48bf5cc4896ed4488c9931f581557e4c840c31ecf4a29c14d63e",
+          "revision": 3,
+          "session_id": "golden_recording",
+          "source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+          "timestamp": 1700000000.0
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000E103",
+        "state": "idle",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "recording_edit",
+        "payload": {
+          "acknowledge_nonundoable": false,
+          "edits": [
+            {
+              "elapsed": 12.0,
+              "entry_id": "note_golden",
+              "entry_type": "note",
+              "is_deleted": false,
+              "source": "mic",
+              "speaker": "Alice",
+              "text": "Follow up on budget.",
+              "timestamp": "2026-10-01T10:00:12Z"
+            }
+          ],
+          "expected_revision": 2,
+          "expected_source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+          "mutation_id": "golden-edit-3",
+          "session_id": "golden_recording"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "recording_document_epoch": "0123456789abcdef0123456789abcdef",
+        "request_id": "00000000-0000-4000-8000-00000000E103",
+        "type": "command",
+        "version": 1
+      }
+    },
+    {
+      "reply": {
+        "command": "recording_edit",
+        "ok": true,
+        "payload": {
+          "mutation_id": "golden-edit-4",
+          "ok": true,
+          "request_digest": "026fa987735150413d2076e11244b1e53a5798537240f7f0d0c2e8dea2ac77e1",
+          "revision": 4,
+          "session_id": "golden_recording",
+          "source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+          "timestamp": 1700000000.0
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000E104",
+        "state": "idle",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "recording_edit",
+        "payload": {
+          "acknowledge_nonundoable": false,
+          "edits": [
+            {
+              "entry_id": "note_golden",
+              "entry_type": "note",
+              "expected_digest": "",
+              "is_deleted": false,
+              "speaker": "Bob",
+              "text": "Follow up on budget."
+            }
+          ],
+          "expected_revision": 3,
+          "expected_source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+          "mutation_id": "golden-edit-4",
+          "session_id": "golden_recording"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "recording_document_epoch": "0123456789abcdef0123456789abcdef",
+        "request_id": "00000000-0000-4000-8000-00000000E104",
+        "type": "command",
+        "version": 1
+      }
+    },
+    {
+      "reply": {
+        "command": "recording_document",
+        "ok": true,
+        "payload": {
+          "conflict_reason": null,
+          "correction_state_available": true,
+          "document_version": 2,
+          "entries": [
+            {
+              "cluster_label": null,
+              "elapsed": 1.0,
+              "entry_id": "line_0",
+              "entry_type": "transcript",
+              "is_deleted": false,
+              "is_modified": true,
+              "line_index": 0,
+              "membership_proven": false,
+              "original_text": "Welcome to the review.",
+              "run_id": null,
+              "segment_id": "unknown",
+              "source": "mic",
+              "source_digest": "22745d4fddb41467632738e0ed8e6f6d7bd22e24f4b51106c910f4f18ec1a472",
+              "speaker": "Alice",
+              "text": "Welcome to the quarterly review.",
+              "timestamp": ""
+            },
+            {
+              "cluster_label": null,
+              "elapsed": 4.0,
+              "entry_id": "line_1",
+              "entry_type": "transcript",
+              "is_deleted": false,
+              "is_modified": false,
+              "line_index": 1,
+              "membership_proven": false,
+              "original_text": "Thanks, glad to join.",
+              "run_id": null,
+              "segment_id": "unknown",
+              "source": "sys",
+              "source_digest": "e2d80cfa9db67d173bf01f9c04e0d42c2cda8ed508ee2354fb7027c305149eda",
+              "speaker": "Bob",
+              "text": "Thanks, glad to join.",
+              "timestamp": ""
+            },
+            {
+              "cluster_label": null,
+              "elapsed": 7.5,
+              "entry_id": "line_2",
+              "entry_type": "transcript",
+              "is_deleted": false,
+              "is_modified": false,
+              "line_index": 2,
+              "membership_proven": false,
+              "original_text": "First item is the budget.",
+              "run_id": null,
+              "segment_id": "unknown",
+              "source": "mic",
+              "source_digest": "76ed706ae48e098810703772949712a2b7474e9aa33af1eaba563c18a110e7bc",
+              "speaker": "Alice",
+              "text": "First item is the budget.",
+              "timestamp": ""
+            },
+            {
+              "cluster_label": null,
+              "elapsed": 11.0,
+              "entry_id": "line_3",
+              "entry_type": "transcript",
+              "is_deleted": true,
+              "is_modified": true,
+              "line_index": 3,
+              "membership_proven": false,
+              "original_text": "Budget looks fine to me.",
+              "run_id": null,
+              "segment_id": "unknown",
+              "source": "sys",
+              "source_digest": "9a6deb967acc951bcaaa3a3666a965c1b1dfb8614d7bfbb9441701abeaa751b0",
+              "speaker": "Bob",
+              "text": "Budget looks fine to me.",
+              "timestamp": ""
+            },
+            {
+              "cluster_label": null,
+              "elapsed": 12.0,
+              "entry_id": "note_golden",
+              "entry_type": "note",
+              "is_deleted": false,
+              "is_modified": true,
+              "is_sidecar_addition": true,
+              "line_index": -1,
+              "membership_proven": false,
+              "original_text": "",
+              "run_id": null,
+              "segment_id": "unknown",
+              "source": "mic",
+              "source_digest": "",
+              "speaker": "Bob",
+              "tag": "NOTE",
+              "text": "Follow up on budget.",
+              "timestamp": "2026-10-01T10:00:12Z"
+            }
+          ],
+          "entry_count": 5,
+          "has_conflict": false,
+          "has_more": false,
+          "history": [
+            {
+              "action": "edit",
+              "mutation_id": "golden-edit-1",
+              "revision": 1,
+              "timestamp": 1700000000.0
+            },
+            {
+              "action": "edit",
+              "mutation_id": "golden-edit-2",
+              "revision": 2,
+              "timestamp": 1700000000.0
+            },
+            {
+              "action": "edit",
+              "mutation_id": "golden-edit-3",
+              "revision": 3,
+              "timestamp": 1700000000.0
+            },
+            {
+              "action": "edit",
+              "mutation_id": "golden-edit-4",
+              "revision": 4,
+              "timestamp": 1700000000.0
+            }
+          ],
+          "history_complete": true,
+          "history_count": 4,
+          "history_metadata": {
+            "base_revision": 0,
+            "earliest_undoable_revision": 0,
+            "horizon_shortened": false,
+            "older_history_compacted": false,
+            "retained_bytes": 4096,
+            "retained_count": 4,
+            "version": 2
+          },
+          "history_version": 2,
+          "input_digest": "b9717f1a919f8cb61dc4a4e65abcdba1d051d5742976bcba0a46d18c151b5df6",
+          "is_read_only": false,
+          "mapping_digest": "c551b5710623bb23443eecb59f0cb90a226d3a5c7df61babfdb3764d9468b38e",
+          "next_cursor": null,
+          "projection_digest": "1a8a6dcaf6eea0de5e683f139c4f10561652f49691f3db340edc4f14777d5285",
+          "receipts": [
+            {
+              "mutation_id": "golden-edit-1",
+              "ok": true,
+              "request_digest": "85f4018816aa471b38ec3ca461136f0c0b8c874ef245f27c62f551d081b19228",
+              "revision": 1,
+              "session_id": "golden_recording",
+              "source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+              "timestamp": 1700000000.0
+            },
+            {
+              "mutation_id": "golden-edit-2",
+              "ok": true,
+              "request_digest": "bd69e9fe9d566296e6bd0de302e6d882a01be81b42b4f5000bb7a9aa63983f3b",
+              "revision": 2,
+              "session_id": "golden_recording",
+              "source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+              "timestamp": 1700000000.0
+            },
+            {
+              "mutation_id": "golden-edit-3",
+              "ok": true,
+              "request_digest": "44fa91854a6a48bf5cc4896ed4488c9931f581557e4c840c31ecf4a29c14d63e",
+              "revision": 3,
+              "session_id": "golden_recording",
+              "source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+              "timestamp": 1700000000.0
+            },
+            {
+              "mutation_id": "golden-edit-4",
+              "ok": true,
+              "request_digest": "026fa987735150413d2076e11244b1e53a5798537240f7f0d0c2e8dea2ac77e1",
+              "revision": 4,
+              "session_id": "golden_recording",
+              "source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+              "timestamp": 1700000000.0
+            }
+          ],
+          "retained_corrections": [],
+          "revision": 4,
+          "selected_summary_input_digest": null,
+          "selected_summary_stale": false,
+          "selected_summary_version_id": null,
+          "session_id": "golden_recording",
+          "source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+          "summary_available": false,
+          "summary_chunks": []
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000E105",
+        "state": "idle",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "recording_document",
+        "payload": {
+          "byte_budget": 120000,
+          "cursor": 0,
+          "session_id": "golden_recording"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "recording_document_epoch": "0123456789abcdef0123456789abcdef",
+        "request_id": "00000000-0000-4000-8000-00000000E105",
+        "type": "command",
+        "version": 1
+      }
+    }
+  ],
+  "scenario": "document",
+  "schema": 1
+}

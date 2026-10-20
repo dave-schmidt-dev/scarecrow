@@ -14,6 +14,7 @@ from scarecrow.aec_capture.components import AECTerminalError
 from scarecrow.config import Config
 from tests._aec_capture_support import FakeInputStream, _fake_handle, _get_callback
 from tests._aec_capture_support import aec_env as aec_env
+from tests.helpers import wait_until
 
 
 def block(samples=480):
@@ -21,10 +22,12 @@ def block(samples=480):
 
 
 def wait_for(predicate):
-    deadline = time.monotonic() + 1.0
-    while not predicate():
-        assert time.monotonic() < deadline, "Synthetic worker did not reach barrier"
-        time.sleep(0.002)
+    wait_until(
+        predicate,
+        timeout=1.0,
+        interval=0.002,
+        message="Synthetic worker did not reach barrier",
+    )
 
 
 def finish_retained_workers(cap):

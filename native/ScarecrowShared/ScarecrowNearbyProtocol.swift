@@ -1098,11 +1098,7 @@ public struct ScarecrowNearbyPackageHeader: Codable, Equatable, Sendable {
         }
     }
 
-    private static func isSHA256(_ value: String) -> Bool {
-        value.utf8.count == 64 && value.utf8.allSatisfy {
-            ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102)
-        }
-    }
+    private static func isSHA256(_ value: String) -> Bool { ScarecrowHex.isLowercaseSHA256(value) }
 }
 
 public struct ScarecrowNearbyReceiptEnvelope: Codable, Equatable, Sendable {

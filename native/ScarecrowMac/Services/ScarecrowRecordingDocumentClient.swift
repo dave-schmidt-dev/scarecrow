@@ -229,10 +229,12 @@ public final class ScarecrowRecordingDocumentClient {
 
     /// Select a verified immutable bundle; originals remain untouched.
     public func selectSummaryVersion(sessionID: String, versionID: String,
-                                     expectedRevision: Int, mutationID: String) async throws -> ScarecrowRecordingMutationReceipt {
+                                     expectedRevision: Int, expectedSourceSHA256: String,
+                                     mutationID: String) async throws -> ScarecrowRecordingMutationReceipt {
         let response = try await bridge.sendDocumentCommand(name: "recording_summary_select",
             payload: ["recording_id": sessionID, "version_id": versionID,
-                      "expected_revision": expectedRevision, "mutation_id": mutationID],
+                      "expected_revision": expectedRevision,
+                      "expected_source_sha256": expectedSourceSHA256, "mutation_id": mutationID],
             requestID: UUID().uuidString)
         guard response.ok, let receipt = ScarecrowRecordingMutationReceipt.fromPayload(response.payloadDictionary),
               receipt.mutationID == mutationID, receipt.sessionID == sessionID else {

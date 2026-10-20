@@ -103,3 +103,20 @@ def _isolated_capture_preferences(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr(CapturePreferencesStore, "__init__", isolated_init)
+
+
+@pytest.fixture
+def short_socket_dir():
+    """A private directory short enough for AF_UNIX socket paths (104 bytes).
+
+    See ``tests.helpers.short_socket_dir`` for how the location is chosen.
+    """
+    import shutil
+
+    from tests.helpers import short_socket_dir as make_short_socket_dir
+
+    directory = make_short_socket_dir(name_budget=16)
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)

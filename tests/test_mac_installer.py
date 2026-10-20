@@ -22,6 +22,7 @@ from tests._mac_installer_support import (
     _plant_quarantined_bundle,
     _write_lsregister,
 )
+from tests.helpers import suite_test_files
 
 
 @pytest.fixture(autouse=True)
@@ -669,5 +670,4 @@ def test_installer_guards_identity_signature_foreign_target_and_replace_flag(
 
 
 def test_canonical_runner_wires_installer_regression() -> None:
-    runner = (ROOT / "scripts/run_test_suite.sh").read_text(encoding="utf-8")
-    assert "tests/test_mac_installer.py" in runner
+    assert "tests/test_mac_installer.py" in suite_test_files()

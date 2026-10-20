@@ -1,0 +1,141 @@
+{
+  "description": "Recording document first page: loadDocument under schema-3 negotiation against a synthetic two-speaker transcript.",
+  "exchanges": [
+    {
+      "reply": {
+        "command": "recording_document",
+        "ok": true,
+        "payload": {
+          "conflict_reason": null,
+          "correction_state_available": true,
+          "document_version": 2,
+          "entries": [
+            {
+              "cluster_label": null,
+              "elapsed": 1.0,
+              "entry_id": "line_0",
+              "entry_type": "transcript",
+              "is_deleted": false,
+              "is_modified": false,
+              "line_index": 0,
+              "membership_proven": false,
+              "original_text": "Welcome to the review.",
+              "run_id": null,
+              "segment_id": "unknown",
+              "source": "mic",
+              "source_digest": "22745d4fddb41467632738e0ed8e6f6d7bd22e24f4b51106c910f4f18ec1a472",
+              "speaker": "Alice",
+              "text": "Welcome to the review.",
+              "timestamp": ""
+            },
+            {
+              "cluster_label": null,
+              "elapsed": 4.0,
+              "entry_id": "line_1",
+              "entry_type": "transcript",
+              "is_deleted": false,
+              "is_modified": false,
+              "line_index": 1,
+              "membership_proven": false,
+              "original_text": "Thanks, glad to join.",
+              "run_id": null,
+              "segment_id": "unknown",
+              "source": "sys",
+              "source_digest": "e2d80cfa9db67d173bf01f9c04e0d42c2cda8ed508ee2354fb7027c305149eda",
+              "speaker": "Bob",
+              "text": "Thanks, glad to join.",
+              "timestamp": ""
+            },
+            {
+              "cluster_label": null,
+              "elapsed": 7.5,
+              "entry_id": "line_2",
+              "entry_type": "transcript",
+              "is_deleted": false,
+              "is_modified": false,
+              "line_index": 2,
+              "membership_proven": false,
+              "original_text": "First item is the budget.",
+              "run_id": null,
+              "segment_id": "unknown",
+              "source": "mic",
+              "source_digest": "76ed706ae48e098810703772949712a2b7474e9aa33af1eaba563c18a110e7bc",
+              "speaker": "Alice",
+              "text": "First item is the budget.",
+              "timestamp": ""
+            },
+            {
+              "cluster_label": null,
+              "elapsed": 11.0,
+              "entry_id": "line_3",
+              "entry_type": "transcript",
+              "is_deleted": false,
+              "is_modified": false,
+              "line_index": 3,
+              "membership_proven": false,
+              "original_text": "Budget looks fine to me.",
+              "run_id": null,
+              "segment_id": "unknown",
+              "source": "sys",
+              "source_digest": "9a6deb967acc951bcaaa3a3666a965c1b1dfb8614d7bfbb9441701abeaa751b0",
+              "speaker": "Bob",
+              "text": "Budget looks fine to me.",
+              "timestamp": ""
+            }
+          ],
+          "entry_count": 4,
+          "has_conflict": false,
+          "has_more": false,
+          "history": [],
+          "history_complete": true,
+          "history_count": 0,
+          "history_metadata": {
+            "base_revision": 0,
+            "earliest_undoable_revision": 0,
+            "horizon_shortened": false,
+            "older_history_compacted": false,
+            "retained_bytes": 2,
+            "retained_count": 0,
+            "version": 2
+          },
+          "history_version": 2,
+          "input_digest": "aab0befa3e1242cc6c813c039853155e5bc5426c01b93dd6388c5d6eada415e3",
+          "is_read_only": false,
+          "mapping_digest": "c551b5710623bb23443eecb59f0cb90a226d3a5c7df61babfdb3764d9468b38e",
+          "next_cursor": null,
+          "projection_digest": "76960412a31f863438ca167d475781f527d4baba65a3a4b3aa7ff3f867447fce",
+          "receipts": [],
+          "retained_corrections": [],
+          "revision": 0,
+          "selected_summary_input_digest": null,
+          "selected_summary_stale": false,
+          "selected_summary_version_id": null,
+          "session_id": "golden_recording",
+          "source_sha256": "813cde2dbf541848fbcfbffd98ffe8d3e140c4821998216bf948e154b2fdc453",
+          "summary_available": false,
+          "summary_chunks": []
+        },
+        "protocol": "scarecrow.native.bridge",
+        "request_id": "00000000-0000-4000-8000-00000000E001",
+        "state": "idle",
+        "type": "response",
+        "version": 1
+      },
+      "request": {
+        "command": "recording_document",
+        "payload": {
+          "byte_budget": 120000,
+          "cursor": 0,
+          "session_id": "golden_recording"
+        },
+        "protocol": "scarecrow.native.bridge",
+        "recording_document_epoch": "0123456789abcdef0123456789abcdef",
+        "request_id": "00000000-0000-4000-8000-00000000E001",
+        "type": "command",
+        "version": 1
+      }
+    }
+  ],
+  "scenario": "document",
+  "schema": 1
+}

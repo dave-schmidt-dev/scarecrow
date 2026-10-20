@@ -18,7 +18,7 @@ from .generation import (
 )
 from .prompts import _targeted_edit_prompt
 from .requests import canonical, digest, safe_id
-from .stored_snapshot import compact_snapshot
+from .stored_snapshot import EVENT_KEYS, compact_events, compact_snapshot
 from .versions import read_summary_version
 
 
@@ -63,6 +63,7 @@ def admit_targeted_edit(
         frozen_context=context,
     )
     system += "\n\nTask guidance:\n" + task_guidance if task_guidance else ""
+    base.pop("prompt_refs", None)
     base.update(
         {
             "origin": "targeted",
@@ -275,7 +276,7 @@ def publish_nonmodel_revision(
         "recording_id": recording_id,
         "expected_revision": expected_revision,
         "snapshot": compact_snapshot(snapshot),
-        "events": summary_events(raw, snapshot, session),
+        **compact_events(summary_events(raw, snapshot, session), snapshot),
         "job": None,
         "origin": origin,
         "parent": parent,
@@ -284,7 +285,10 @@ def publish_nonmodel_revision(
     if frozen_input is not None:
         # Export preserves the parent's exact input identity rather than attaching
         # an old body to today's corrected snapshot.
-        value.update({k: frozen_input[k] for k in ("snapshot", "events", "job")})
+        for key in ("snapshot", *EVENT_KEYS, "job"):
+            value.pop(key, None)
+            if key in frozen_input:
+                value[key] = frozen_input[key]
         value["export_input_digest"] = digest(canonical(frozen_input))
         value["source_provenance"] = source_provenance
     journal = _journal(session, admission_id)

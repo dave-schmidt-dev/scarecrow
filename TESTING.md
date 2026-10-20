@@ -9,26 +9,42 @@ are covered separately by human-run scripts (see below).
 ## TL;DR
 
 ```bash
-bash scripts/run_test_suite.sh                       # full gate -> "80 passed (80 files)"
+bash scripts/run_test_suite.sh                       # full gate -> "<N> passed (<N> files)"
 .venv/bin/python scripts/run_pytest_file.py tests/test_aec_capture_lifecycle.py   # one file, while iterating
 uv run ruff check scarecrow/ tests/                  # lint
 ```
 
 ## The gate
 
-`bash scripts/run_test_suite.sh` is the authoritative suite. It runs every file in the
-`TEST_FILES` array, **each in its own subprocess**, so PortAudio/MLX teardown in one file
-can't corrupt another, and it restores the macOS Homebrew GLib loader fallback the app
-uses at startup.
+`bash scripts/run_test_suite.sh` is the authoritative suite. It discovers every
+`tests/**/test_*.py` except those listed in `tests/suite_excludes.txt`, and runs **each
+file in its own subprocess**, so PortAudio/MLX teardown in one file can't corrupt another.
+It also restores the macOS Homebrew GLib loader fallback the app uses at startup.
 
 - **Golden rule: never run `pytest` directly.** A bare `pytest` shares one process across
   files and will flake or abort on PortAudio/Metal teardown. Always go through the runner.
-- **Expected tail:** `<N> passed (<N> files)`, matching the registered manifest.
+- **Expected tail:** `<N> passed (<N> files)`, where N is the discovered file count.
+  `SCARECROW_TEST_LIST=1 bash scripts/run_test_suite.sh` prints that list and runs nothing.
+- **Scheduling:** a sliding window keeps `SCARECROW_TEST_JOBS` files running; a freed slot
+  starts the next file at once instead of waiting for the slowest file of a batch.
 - **Knobs:**
   - `SCARECROW_TEST_JOBS=N` — cap concurrent files (default 8). E.g. `SCARECROW_TEST_JOBS=4 bash scripts/run_test_suite.sh`.
-  - Per-file timeout is 240 s; a file exceeding it is killed and reported as `TIMEOUT`.
-- **Adding a test file:** it is not in the gate until its path is added to the `TEST_FILES=(...)`
-  array in `scripts/run_test_suite.sh` — wire it in the same change (verify by the file-count delta).
+  - Per-file timeout is 240 s (`SCARECROW_TEST_FILE_TIMEOUT_SECONDS`); a file exceeding it is killed and reported as `TIMEOUT`.
+  - `SCARECROW_TEST_TIMEOUT_SCALE=F` — multiplies every `tests.helpers.wait_until` deadline, for a loaded or slow host.
+- **Adding a test file:** name it `tests/test_*.py` and it is in the gate. To keep a file out,
+  add its path and a reason to `tests/suite_excludes.txt`; an exclude naming a missing file
+  fails the run.
+- **Failures are never retried.** A flaky file fails the gate; fix the wait, don't rerun it.
+
+### Shared helpers
+
+- `tests.helpers.wait_until(predicate, timeout=2.0, interval=0.005, message=...)` polls
+  until the predicate is truthy and returns its value, or raises `AssertionError` after the
+  scaled deadline. `wait_until_async` is the event-loop form. Use them instead of a new
+  `deadline = time.monotonic() + ...` loop.
+- The `short_socket_dir` fixture (`tests/conftest.py`) gives a private 0700 directory whose
+  socket paths fit macOS's 104-byte AF_UNIX limit. It prefers the run's scratch, then the
+  per-user temp directory, then `/tmp`, so tests do not hardcode `/tmp`.
 
 Iterate on a single file with the same runner the gate uses:
 

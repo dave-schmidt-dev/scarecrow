@@ -30,7 +30,6 @@ CORE_IMPORT_MODULES = [
 # that these packages are installed and discoverable from the environment.
 CORE_DISCOVERABLE_MODULES = [
     "parakeet_mlx",
-    "mlx_vlm",
 ]
 
 

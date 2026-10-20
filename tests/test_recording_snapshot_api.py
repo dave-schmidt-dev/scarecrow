@@ -178,6 +178,19 @@ def test_symlink_bundle_and_stale_selection_reject(tmp_path):
         store.select_summary_version("synthetic", "../escape", 0, "escape")
 
 
+def test_selection_against_a_replaced_transcript_is_stale(tmp_path):
+    from scarecrow.recording_document import DocumentSourceConflictError
+
+    store, session = setup(tmp_path)
+    bundle(store, session)
+    seen = store.load_document("synthetic").source_sha256
+    with pytest.raises(DocumentSourceConflictError):
+        store.select_summary_version("synthetic", "v1", 0, "stale-source", "0" * 64)
+    assert store.load_document("synthetic").revision == 0
+    receipt = store.select_summary_version("synthetic", "v1", 0, "fresh", seen)
+    assert receipt.ok and receipt.source_sha256 == seen
+
+
 def test_snapshot_and_selection_reject_unknown_overlay_without_touching_bytes(tmp_path):
     from scarecrow.recording_document import DocumentReadOnlyError
 

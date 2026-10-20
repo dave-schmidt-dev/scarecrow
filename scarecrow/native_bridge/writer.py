@@ -31,8 +31,10 @@ class _QueuedFrame(bytes):
     """One byte-compatible frame with its local send-order position."""
 
     order: int
-    # A full ``live_speakers`` frame the writer may send as a delta.
+    # A full ``live_speakers`` frame the writer may send as a delta, and the
+    # message it encodes (read-only from here on).
     live_speakers = False
+    message: Mapping[str, object] | None = None
 
     def __new__(cls, frame: bytes, order: int) -> _QueuedFrame:
         queued = super().__new__(cls, frame)
@@ -139,7 +141,8 @@ class _SocketWriter:
                 return False
             self._outbound_order += 1
             queued = _QueuedFrame(frame, self._outbound_order)
-            queued.live_speakers = event_name == EventName.LIVE_SPEAKERS.value
+            if event_name == EventName.LIVE_SPEAKERS.value:
+                queued.live_speakers, queued.message = True, message
             if processing_step is not None:
                 if processing_step in self._pending_processing_steps:
                     with self._meter_lock:
@@ -268,7 +271,7 @@ class _SocketWriter:
         if encoder is None:
             return frame
         try:
-            return encoder.encode(frame)
+            return encoder.encode(frame, getattr(frame, "message", None))
         except Exception:
             # Never let the delta path stop the writer. A full frame resets
             # the client's chain, and a fresh encoder sends full next.

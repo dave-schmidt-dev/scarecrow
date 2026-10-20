@@ -25,6 +25,16 @@ def _adds_app_filter(changes: Mapping[str, object]) -> bool:
     )
 
 
+def active_input_device_id(owner: object) -> int | None:
+    """Return the pinned mic, else the device the default-following mic opened."""
+    pinned = getattr(owner, "_mic_device_id", None)
+    if pinned is not None:
+        return pinned
+    recorder = getattr(owner, "_audio_recorder", None)
+    opened = getattr(recorder, "_opened_device_id", None)
+    return opened if isinstance(opened, int) and not isinstance(opened, bool) else None
+
+
 class CaptureControlsMixin:
     """Expose desired/applied/unsupported state on the existing capture owner."""
 
@@ -361,7 +371,7 @@ class CaptureControlsMixin:
                 "recording": bool(getattr(self, "_recording", False)),
                 "paused": bool(getattr(self, "_paused", False)),
                 "capture_generation": getattr(self, "_capture_generation", None),
-                "active_device_id": getattr(self, "_mic_device_id", None),
+                "active_device_id": active_input_device_id(self),
                 "mute": mutes,
                 "gain": gains,
                 "routing": {

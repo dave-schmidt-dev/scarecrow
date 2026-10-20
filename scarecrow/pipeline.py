@@ -233,7 +233,11 @@ def review_version(
         progress(message)
 
     def transcript(root, source):
-        events = json.loads(_read_regular(source.parent / "input.json"))["events"]
+        from scarecrow.summarizer.stored_snapshot import admission_events
+
+        events = admission_events(
+            json.loads(_read_regular(source.parent / "input.json"))
+        )
         _write_exclusive(
             root / "transcript.jsonl",
             b"".join(canonical(e) + b"\n" for e in events),

@@ -466,6 +466,59 @@ async def test_pinned_mic_fallback_is_announced_after_commit() -> None:
     ) in messages
 
 
+async def test_start_follows_the_default_mic_without_pinning_it() -> None:
+    """The default opened at Start is not the owner's choice (follow-up 1)."""
+    import sounddevice as sd
+
+    two = [
+        {"default_samplerate": 48000, "max_input_channels": 2, "name": "Synthetic PCM"},
+        {"default_samplerate": 48000, "max_input_channels": 2, "name": "USB Mic"},
+    ]
+    tables = {"current": two}
+
+    def query_devices(*args, **kwargs):
+        table = tables["current"]
+        if not args and not kwargs:
+            return table
+        device = kwargs.get("device", args[0] if args else None)
+        if isinstance(device, int) and 0 <= device < len(two):
+            return two[device]
+        return table[0]
+
+    with (
+        patch("sounddevice.query_devices", side_effect=query_devices),
+        patch.object(sd.default, "device", (1, 1)),
+    ):
+        async with native.native_pipeline(sys_audio=True, with_runtime=True) as owner:
+            assert owner.audio_recorder._opened_device_id == 1
+            assert owner._mic_device_id is None
+            assert owner.input_devices()["active_device_id"] == 1
+            snapshot = owner.capture_controls_snapshot()
+            assert snapshot["active_device_id"] == 1
+            owner._runtime.drain_events()
+
+            tables["current"] = two[:1]  # the default USB mic goes away
+            owner._ca_baseline_session = owner.session
+            owner._ca_device_count, owner._ca_device_uids = 4, None
+            topology = devices.DeviceTopology(count=3, uids=frozenset({"x"}))
+            with patch(
+                "scarecrow.devices.snapshot_device_topology", return_value=topology
+            ):
+                assert owner.sync_audio_devices_if_stale()
+                native._bounded_wait(
+                    lambda: owner._runtime.lifecycle.active is None,
+                    "topology refresh",
+                )
+            assert owner._mic_device_id is None
+            assert owner.audio_recorder._device_id is None
+            messages = [
+                str(event.payload.get("message", ""))
+                for event in owner._runtime.drain_events()
+                if event.name is EventName.WARNING
+            ]
+    assert not any("Selected microphone" in message for message in messages)
+
+
 # --- B6: CFString release on every property read ------------------------------
 
 

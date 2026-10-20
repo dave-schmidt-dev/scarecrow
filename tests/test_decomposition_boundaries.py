@@ -113,6 +113,7 @@ def test_structural_budgets_fail_closed() -> None:
     independent_lines = 0
     for module in (
         "recording_documents",
+        "archive_executor",
         "components",
         "component_configuration",
         "voices",

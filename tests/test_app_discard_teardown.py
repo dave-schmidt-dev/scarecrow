@@ -17,6 +17,26 @@ from tests.test_app import command
 from tests.test_app_context_menu import inventory
 
 
+def _signal_rollback(transaction_type):
+    """Patch *transaction_type*.rollback to set an event once it has returned.
+
+    The writer thread marks the recorder durably closed before it exits, and
+    ``stop()`` clears ``_writer_thread`` only after joining it. Waiting on the
+    durable flag therefore races the rollback's own teardown; waiting on the
+    rollback's return does not.
+    """
+    done = threading.Event()
+    rollback = transaction_type.rollback
+
+    def signalled(transaction):
+        try:
+            return rollback(transaction)
+        finally:
+            done.set()
+
+    return patch.object(transaction_type, "rollback", signalled), done
+
+
 async def test_executor_cancel_branch_discards_started_recorder():
     async with native_pipeline(with_runtime=True, sys_audio=True) as owner:
         old = owner.audio_recorder
@@ -33,15 +53,15 @@ async def test_executor_cancel_branch_discards_started_recorder():
             )
             return result
 
+        rollback_patch, rolled_back = _signal_rollback(DeviceRebuildTransaction)
         with (
             patch.object(DeviceRebuildTransaction, "prepare", canceled),
+            rollback_patch,
             patch("sounddevice.query_devices", side_effect=inventory),
         ):
             response = command(owner, "switch_input", device_id=7)
-        _bounded_wait(
-            lambda: built and built[0].is_durably_closed,
-            "cancelled replacement writer close",
-        )
+            _bounded_wait(rolled_back.is_set, "cancelled replacement rollback")
+        assert built and built[0].is_durably_closed
         assert not response.ok
         assert owner.audio_recorder is old
         assert built[0]._writer_thread is None
@@ -119,11 +139,11 @@ async def test_quit_during_successful_rebuild_discards_built_recorder():
             )
             return result
 
-        with patch.object(RotationTransaction, "prepare", stale):
+        rollback_patch, rolled_back = _signal_rollback(RotationTransaction)
+        with patch.object(RotationTransaction, "prepare", stale), rollback_patch:
             owner._rotate_segment(60)
-            _bounded_wait(
-                lambda: built and built[0].is_durably_closed, "stale rotation rollback"
-            )
+            _bounded_wait(rolled_back.is_set, "stale rotation rollback")
+        assert built and built[0].is_durably_closed
         assert owner.audio_recorder is old
         assert built[0]._writer_thread is None
         assert old.is_durably_closed

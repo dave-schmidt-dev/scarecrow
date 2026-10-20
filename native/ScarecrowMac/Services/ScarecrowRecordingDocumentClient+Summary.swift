@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import ScarecrowShared
 
 public extension ScarecrowRecordingDocumentClient {
     /// Loads the complete, revision-bound list before returning any rows.
@@ -10,7 +11,7 @@ public extension ScarecrowRecordingDocumentClient {
         byteBudget: Int = 120_000
     ) async throws -> ScarecrowSummaryVersionList {
         guard isSafeRecordingDocumentAddress(sessionID), expectedRevision >= 0,
-              isSHA256(expectedInputDigest), (256...256 * 1024).contains(byteBudget) else {
+              ScarecrowHex.isLowercaseSHA256(expectedInputDigest), (256...256 * 1024).contains(byteBudget) else {
             throw ScarecrowBridgeClientError.invalidFrame
         }
 
@@ -41,7 +42,7 @@ public extension ScarecrowRecordingDocumentClient {
                   let inputDigest = page["input_digest"] as? String,
                   inputDigest == expectedInputDigest,
                   let incomingListDigest = page["list_digest"] as? String,
-                  isSHA256(incomingListDigest),
+                  ScarecrowHex.isLowercaseSHA256(incomingListDigest),
                   let selected = decodeSelectedVersionID(page["selected_version_id"]),
                   let rows = page["versions"] as? [[String: Any]], rows.count <= 5,
                   let hasMore = recordingWireBoolean(page["has_more"]),
@@ -101,7 +102,7 @@ public extension ScarecrowRecordingDocumentClient {
     ) async throws -> ScarecrowSummaryVersionPreview {
         guard let version = list.versions.first(where: { $0.versionID == versionID }),
               isSafeRecordingDocumentAddress(list.recordingID), list.revision >= 0,
-              isSHA256(list.inputDigest), (256...256 * 1024).contains(byteBudget) else {
+              ScarecrowHex.isLowercaseSHA256(list.inputDigest), (256...256 * 1024).contains(byteBudget) else {
             throw ScarecrowBridgeClientError.invalidFrame
         }
 
@@ -171,7 +172,7 @@ public extension ScarecrowRecordingDocumentClient {
     ) async throws -> ScarecrowSummaryRequestInspection {
         guard let version = list.versions.first(where: { $0.versionID == versionID }),
               isSafeRecordingDocumentAddress(list.recordingID), list.revision >= 0,
-              isSHA256(list.inputDigest), (256...256 * 1024).contains(byteBudget) else {
+              ScarecrowHex.isLowercaseSHA256(list.inputDigest), (256...256 * 1024).contains(byteBudget) else {
             throw ScarecrowBridgeClientError.invalidFrame
         }
         var entries: [ScarecrowSummaryRequestEntry] = []
@@ -227,7 +228,7 @@ public extension ScarecrowRecordingDocumentClient {
                     }
                     return .init(recordingID: list.recordingID, versionID: version.versionID, entries: [])
                 }
-                guard let incomingDigest = page["request_digest"] as? String, isSHA256(incomingDigest),
+                guard let incomingDigest = page["request_digest"] as? String, ScarecrowHex.isLowercaseSHA256(incomingDigest),
                       digest == nil || digest == incomingDigest,
                       let incomingPhase = page["phase"] as? String, !incomingPhase.isEmpty,
                       incomingPhase.count <= 64, phase == nil || phase == incomingPhase else {

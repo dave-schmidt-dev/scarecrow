@@ -12,11 +12,12 @@ from dataclasses import replace
 from pathlib import Path
 
 from scarecrow.capture_executor import RuntimeCommandError
+from scarecrow.live_speaker_journal_view import journal_facts, session_fold
 from scarecrow.live_speaker_labels import (
     append_op,
     current_source_entries,
-    fold,
     journal_transaction,
+    last_speakers_note,
     read_ops,
     snapshot,
     speaker_entries,
@@ -168,12 +169,7 @@ def handle_live_speaker_op(
                 payload, warnings = _roster_op_from_note(session_path, payload)
                 op_type = str(payload["op"])
             operation = dict(payload)
-            notes = [
-                e.text
-                for e in entries
-                if e.entry_type == "note" and e.tag == "SPEAKERS"
-            ]
-            note_digest = compute_digest(notes[-1] if notes else "")
+            note_digest = compute_digest(last_speakers_note(entries) or "")
             if op_type == "participant_metadata":
                 require_metadata_links(
                     operation, read_ops(session_path)[0], note_digest
@@ -206,7 +202,9 @@ def handle_live_speaker_op(
             else:
                 validate_op(operation)
             ops, skipped = read_ops(session_path)
-            speaker_state = fold(ops, spoken)
+            # Resumed from the previous fold while only lines and detections grew.
+            speaker_state = session_fold(session_path, ops, spoken)
+            facts = journal_facts(session_path, ops)
             if skipped:
                 speaker_state = replace(speaker_state, notices=skipped)
     except (RecordingDocumentError, OSError) as exc:
@@ -219,13 +217,15 @@ def handle_live_speaker_op(
         raise RuntimeCommandError(RuntimeErrorCode.INVALID_COMMAND, str(exc)) from exc
 
     snap = snapshot(speaker_state)
-    _, roster_revision = roster_identity(ops)
+    _, roster_revision = roster_identity(facts.raw_human)
     snap["participant_metadata_context"] = {
         "version": 1,
         "note_sha256": note_digest,
         "roster_revision": roster_revision,
     }
-    metadata = fold_metadata(ops, list(speaker_state.roster), note_digest)
+    metadata = fold_metadata(
+        ops, list(speaker_state.roster), note_digest, active=facts.human
+    )
     if metadata:
         snap["participant_metadata"] = metadata
     coordinator._emit(EventName.LIVE_SPEAKERS, session_id=session_id, **snap)

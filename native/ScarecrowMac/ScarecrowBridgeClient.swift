@@ -136,7 +136,7 @@ public final class ScarecrowBridgeResponseAwaiter {
             let timeoutTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(max(0.01, timeout)))
                 guard !Task.isCancelled else { return }
-                self?.fail(requestID: requestID, error: ScarecrowBridgeClientError.commandFailed("Recorder response timed out."))
+                self?.fail(requestID: requestID, error: ScarecrowBridgeClientError.responseTimeout)
             }
             pending[requestID] = .init(continuation: continuation, timeoutTask: timeoutTask)
             do { try send() }

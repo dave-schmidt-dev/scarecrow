@@ -23,6 +23,7 @@ from scarecrow.summarizer.generation import (
     admit_generation,
 )
 from scarecrow.summarizer.requests import canonical, digest, safe_id
+from scarecrow.summarizer.stored_snapshot import admission_events
 from scarecrow.summarizer.versions import (
     _read_regular,
     _write_exclusive,
@@ -320,7 +321,7 @@ def _prepare_pipeline_admission(
             or 1
             + sum(
                 e.get("type") == "segment_boundary"
-                for e in admission.to_dict()["events"]
+                for e in admission_events(admission.to_dict())
             ),
             "sys_audio_enabled": sys_audio_enabled,
             "skip_summary": False,

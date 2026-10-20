@@ -172,12 +172,20 @@ def publish_metadata(
 
 
 def select_summary_version(
-    store, recording_id, version_id, expected_revision, mutation_id
+    store,
+    recording_id,
+    version_id,
+    expected_revision,
+    mutation_id,
+    expected_source_sha256=None,
 ):
     """Select only a digest-verified bundle at summary_versions/<id>/manifest.json.
 
     Manifest v1: schema_version, recording_id, version_id, input_digest,
     artifacts (relative path -> SHA256). No generated text is written here.
+    A client passes ``expected_source_sha256`` so a selection made against a
+    replaced transcript is refused as stale, like every other document write.
+    Internal publishers that select right after generating omit it.
     """
     validate_mutation_id(mutation_id)
     if (
@@ -202,7 +210,13 @@ def select_summary_version(
         receipt = reconcile(doc, mutation_id, request_digest)
         if receipt:
             return receipt
-        require_guards(doc, expected_revision, doc.source_sha256)
+        require_guards(
+            doc,
+            expected_revision,
+            doc.source_sha256
+            if expected_source_sha256 is None
+            else expected_source_sha256,
+        )
         if doc.has_conflict or (
             doc.is_read_only and not owns_processing_lease(session, doc)
         ):

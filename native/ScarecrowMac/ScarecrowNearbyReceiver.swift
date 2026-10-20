@@ -55,30 +55,17 @@ enum ScarecrowNearbyReceiverRuntime {
         cancel: @escaping @Sendable () -> Void,
         start: @escaping @Sendable (@escaping @Sendable (Error?) -> Void) -> Void
     ) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            final class State: @unchecked Sendable {
-                let lock = NSLock()
-                var done = false
-            }
-            let state = State()
-            let timer = DispatchWorkItem {
-                if state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) {
-                    cancel()
-                    continuation.resume(throwing: ScarecrowNearbyError.timeout(phase))
+        try await ScarecrowFramedConnection.awaitBounded(
+            queue: queue,
+            deadline: .init(
+                delay: { max(0.001, timeout) },
+                error: ScarecrowNearbyError.timeout(phase)),
+            cancel: cancel,
+            start: { (complete: @escaping @Sendable (Result<Void, any Error>) -> Void) in
+                start { error in
+                    complete(error == nil ? .success(()) : .failure(ScarecrowNearbyError.invalidFrame("send failed")))
                 }
-            }
-            start { error in
-                guard state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) else { return }
-                timer.cancel()
-                if let error {
-                    _ = error
-                    continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("send failed"))
-                } else {
-                    continuation.resume()
-                }
-            }
-            queue.asyncAfter(deadline: .now() + max(0.001, timeout), execute: timer)
-        }
+            })
     }
 
     /// Hash-verified event bytes that fail canonical decoding fail the same
@@ -436,68 +423,38 @@ public final class ScarecrowNearbyReceiver: @unchecked Sendable {
         }
     }
 
+    private func framePolicy(deadline: ScarecrowFramedPolicy.Deadline) -> ScarecrowFramedPolicy {
+        ScarecrowFramedPolicy(
+            deadline: deadline,
+            closedError: ScarecrowNearbyError.invalidFrame("connection closed"),
+            emptyReadError: ScarecrowNearbyError.invalidFrame("empty receive"),
+            sendFailedError: ScarecrowNearbyError.invalidFrame("send failed"))
+    }
+
     private func sendFrame(
         _ frame: ScarecrowNearbyFrame,
         on connection: NWConnection,
         timeout: TimeInterval,
         timeoutPhase: String
     ) async throws {
-        let data = try ScarecrowNearbyFrameCodec.encode(frame)
-        try await ScarecrowNearbyReceiverRuntime.awaitBoundedSend(
-            timeout: timeout,
-            phase: timeoutPhase,
-            queue: queue,
-            cancel: { connection.cancel() },
-            start: { completion in
-                connection.send(content: data, completion: .contentProcessed(completion))
-            })
+        try await ScarecrowFramedConnection(connection: connection, queue: queue).send(
+            frame,
+            policy: framePolicy(deadline: .init(
+                delay: { max(0.001, timeout) },
+                error: ScarecrowNearbyError.timeout(timeoutPhase))))
     }
 
+    /// One absolute deadline covers the whole frame, header and body.
     private func receiveFrame(
         on connection: NWConnection,
         timeout: TimeInterval,
         timeoutPhase: String
     ) async throws -> ScarecrowNearbyFrame {
         let expires = Date().addingTimeInterval(timeout)
-        let prefix = try await receiveExact(4, on: connection, expires: expires, timeoutPhase: timeoutPhase)
-        let length = prefix.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        guard length <= UInt32(ScarecrowNearbyConstants.maximumFrameBytes) else {
-            throw ScarecrowNearbyError.frameTooLarge(Int(length))
-        }
-        return try ScarecrowNearbyFrameCodec.decode(prefix + (try await receiveExact(
-            Int(length), on: connection, expires: expires, timeoutPhase: timeoutPhase)))
-    }
-
-    private func receiveExact(
-        _ count: Int,
-        on connection: NWConnection,
-        expires: Date,
-        timeoutPhase: String
-    ) async throws -> Data {
-        var result = Data()
-        while result.count < count {
-            let remaining = count - result.count
-            let chunk: Data = try await withCheckedThrowingContinuation { continuation in
-                final class State: @unchecked Sendable { let lock = NSLock(); var done = false }
-                let state = State()
-                let timer = DispatchWorkItem {
-                    if state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) {
-                        connection.cancel()
-                        continuation.resume(throwing: ScarecrowNearbyError.timeout(timeoutPhase))
-                    }
-                }
-                connection.receive(minimumIncompleteLength: 1, maximumLength: remaining) { data, _, complete, error in
-                    guard state.lock.withLock({ guard !state.done else { return false }; state.done = true; return true }) else { return }
-                    timer.cancel()
-                    if let data, !data.isEmpty { continuation.resume(returning: data) }
-                    else if complete || error != nil { continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("connection closed")) }
-                    else { continuation.resume(throwing: ScarecrowNearbyError.invalidFrame("empty receive")) }
-                }
-                queue.asyncAfter(deadline: .now() + max(0.001, expires.timeIntervalSinceNow), execute: timer)
-            }
-            result.append(chunk)
-        }
-        return result
+        return try await ScarecrowFramedConnection(connection: connection, queue: queue).receive(
+            policy: framePolicy(deadline: .init(
+                delay: { max(0.001, expires.timeIntervalSinceNow) },
+                error: ScarecrowNearbyError.timeout(timeoutPhase))))
     }
 
     private func encode<T: Encodable>(_ value: T) throws -> Data {

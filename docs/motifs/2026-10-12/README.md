@@ -41,7 +41,7 @@ All paths below exist in this checkout; line numbers are from this working tree.
 - `recordings-hat-over-open-inbox`: replaces the Recordings destination symbol
   `tray.full` (`native/ScarecrowShared/ScarecrowDesign.swift:51`), rendered in the sidebar at
   `native/ScarecrowMac/Views/ScarecrowMacContentView+Capture.swift:151` and `:154`. iOS renders
-  the same symbol at `native/ScarecrowiOS/ScarecrowiOS.swift:1738`; keep `symbolName` as the
+  the same symbol at `native/ScarecrowiOS/ScarecrowiOSContentView.swift:56`; keep `symbolName` as the
   fallback there and resolve the motif from the Mac view layer.
 - `capture-hat-topped-microphone`: replaces the Capture destination symbol `waveform`
   (`native/ScarecrowShared/ScarecrowDesign.swift:50`), rendered in the sidebar at
@@ -52,7 +52,8 @@ All paths below exist in this checkout; line numbers are from this working tree.
   `native/ScarecrowMac/Views/ScarecrowMacContentView+Capture.swift:261`,
   `native/ScarecrowMac/Views/ScarecrowMacContentView+Layout.swift:21`,
   `native/ScarecrowMac/Views/ScarecrowMacContentView+Screens.swift:354`). iOS uses
-  `arrow.clockwise` at `native/ScarecrowiOS/ScarecrowiOS.swift:2334`.
+  `arrow.clockwise` at `native/ScarecrowiOS/ScarecrowiOSContentView+Recordings.swift:68`
+  and `:148`.
 - `wait-search-lens-sweeps-furrows`: replaces `ProgressView("Searching corrected transcripts...")`
   at `native/ScarecrowMac/Views/ScarecrowRecordingLibraryView.swift:61`; the search field it
   belongs to starts at `:53`.
@@ -152,7 +153,7 @@ measurements is required.
 ### Reduced motion, sizes and accessibility
 
 - Reduced motion: read `@Environment(\.accessibilityReduceMotion)` (existing use at
-  `native/ScarecrowiOS/ScarecrowiOS.swift:1715`) and draw the settled asset
+  `native/ScarecrowiOS/ScarecrowiOSContentView.swift:33`) and draw the settled asset
   `assets/<id>-<size>-dark.svg` statically. It is the documented reduced frame (wait-search
   parks the lens at centre (32, 32); wait-save rests the record at y offset 24).
 - Sizes: every size is its own markup (`markup: "own markup"` for all sizes). Use the 20 px

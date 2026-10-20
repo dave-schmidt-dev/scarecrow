@@ -261,7 +261,8 @@ final class ScarecrowSummaryVersionTests: XCTestCase {
             XCTFail("A late read reply must be discarded")
         } catch { XCTAssertEqual(error as? ScarecrowBridgeClientError, .invalidFrame) }
         do {
-            _ = try await client.selectSummaryVersion(sessionID: "r", versionID: "v1", expectedRevision: 3, mutationID: "m")
+            _ = try await client.selectSummaryVersion(sessionID: "r", versionID: "v1", expectedRevision: 3,
+                                                         expectedSourceSHA256: String(repeating: "a", count: 64), mutationID: "m")
             XCTFail("A late select reply must be discarded")
         } catch { XCTAssertNotNil(error as? ScarecrowBridgeClientError) }
     }

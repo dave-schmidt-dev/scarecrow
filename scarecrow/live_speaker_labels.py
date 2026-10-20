@@ -12,42 +12,37 @@ import fcntl
 import json
 import math
 import re
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
 
 from scarecrow.atomic_io import full_fsync
 
+from . import live_speaker_journal_view as journal_view
 from .live_source_entries import current_source_entries as current_source_entries
-from .live_speaker_carry import StickyCarry
+from .live_speaker_fold import _SOURCE_NAMES as _SOURCE_NAMES
+from .live_speaker_fold import LiveSpeakerState as LiveSpeakerState
+from .live_speaker_fold import default_speaker_id as default_speaker_id
+from .live_speaker_fold import fold as fold
 from .live_speaker_journal_reads import read_journal
 from .live_speaker_metadata_ops import OP_KEYS as METADATA_OP_KEYS
 from .live_speaker_metadata_ops import snapshot as snapshot
 from .live_speaker_metadata_ops import validate_metadata_op
 from .live_speaker_roster import (
     ROSTER_OPS,
-    active_members,
     check_admission,
-    current_members,
-    excluded_entries,
-    fold_roster,
-    human_bind_seed_entries,
     is_open_source_detection,
     referenced_ids,
     validate_roster_fields,
 )
-from .live_speaker_split import sub_entry_ids, validate_at_words
+from .live_speaker_split import validate_at_words
 from .recording_document import RecordingDocumentError
 
 JOURNAL_FILENAME = "speaker_ops.jsonl"
 MAX_NAME_LENGTH, MAX_ID_LENGTH = 80, 128
-# The Mac fallback's source spellings (ScarecrowSpeakerTurn.defaultName).
-_SOURCE_NAMES = {
-    **dict.fromkeys(("ls:mic", "ls:microphone", "ls:"), "Mic speaker"),
-    **dict.fromkeys(("ls:sys", "ls:system"), "System speaker"),
-}
 _OP_KEYS = {
     "detect": {
         "op",
@@ -75,23 +70,6 @@ _OP_KEYS = {
 }
 
 _OP_KEYS["participant_metadata"] = METADATA_OP_KEYS
-
-
-@dataclass(frozen=True, slots=True)
-class LiveSpeakerState:
-    """Pure folded state of live speaker labels and assignments."""
-
-    speakers: dict[str, dict[str, object]]
-    assignments: dict[str, str]
-    notices: int = 0
-    splits: dict[str, tuple[int, ...]] = field(default_factory=dict)
-    # Closed-set roster (empty tuple = open-set): members in roster order with
-    # ``color_index``, the per-source fallback member ids, and the entries whose
-    # speaker is human provenance (roster mode only; see live_speaker_roster).
-    roster: tuple[dict[str, object], ...] = ()
-    roster_prior: dict[str, str] = field(default_factory=dict)
-    human_entries: frozenset[str] = frozenset()
-    excluded: tuple[str, ...] = ()
 
 
 def _check_str(
@@ -188,16 +166,27 @@ def journal_transaction(session_dir: Path | str):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def validate_current(op, ops, entries):
-    """Admit an operation against the freshly folded journal without writing."""
+def validate_current(op, ops, entries, *, session_dir=None):
+    """Admit an operation against the freshly folded journal without writing.
+
+    With ``session_dir`` the fold comes from that session's journal view,
+    resumed instead of refolded while only lines and detections were added.
+    """
     from .live_speaker_changes import canonicalizer
 
-    state = fold(ops, entries)
-    known = set(state.speakers)
-    canon = canonicalizer(ops)
     entry = op.get("entry_id")
-    parents = {str(e[0]) for e in entries}
-    if entry is not None and entry not in parents and entry not in state.assignments:
+    if session_dir is None:
+        state = fold(ops, entries)
+        canon = canonicalizer(ops)
+        is_line = entry in {str(e[0]) for e in entries}
+    else:
+        with journal_view.locked():
+            view = journal_view.journal_view(session_dir, ops)
+            state = view.state(entries)
+            canon = view.canon
+            is_line = view.knows_entry(entry)
+    known = set(state.speakers)
+    if entry is not None and not is_line and entry not in state.assignments:
         raise ValueError(f"unknown entry_id: {entry}")
     kind = op["op"]
     check_admission(op, state, ops)
@@ -260,7 +249,14 @@ def _source_context(session_dir, entries):
 
 
 def _prepare_append_op(
-    raw, projected, entries, source_entries, *, create_new_assign=False, ts=None
+    raw,
+    projected,
+    entries,
+    source_entries,
+    *,
+    create_new_assign=False,
+    ts=None,
+    session_dir=None,
 ):
     """Normalize and admit an op against projected journal and source words."""
     assigned = {
@@ -286,7 +282,7 @@ def _prepare_append_op(
         }
         validate_current(item, [*projected, probe], entries)
     else:
-        validate_current(item, projected, entries)
+        validate_current(item, projected, entries, session_dir=session_dir)
     return item
 
 
@@ -334,20 +330,22 @@ def append_op(
     ops, entries, source_entries = _append_context(session_dir, entries)
     assigned = {**op}
     if create_new:
-        members = current_members(ops)
+        facts = journal_view.journal_facts(session_dir, ops)
+        members = list(facts.members)
         if members and not is_open_source_detection(assigned, members, dict(entries)):
             raise ValueError("create_new is not allowed while a roster is active")
         if assigned.get("op") not in {"assign", "detect"} or "speaker_id" in assigned:
             raise ValueError(
                 "create-new requires assign/detect without an existing target"
             )
-        assigned["speaker_id"] = next_speaker_id(ops)
+        assigned["speaker_id"] = facts.next_speaker_id
     validated = _prepare_append_op(
         assigned,
         ops,
         entries,
         source_entries,
         create_new_assign=create_new and assigned.get("op") == "assign",
+        session_dir=session_dir,
     )
     written = [validated]
     if name is not None:
@@ -384,7 +382,9 @@ def append_ops(
     ops, entries, source_entries = _append_context(session_dir, entries)
     projected, validated = list(ops), []
     for raw in operations:
-        item = _prepare_append_op(raw, projected, entries, source_entries)
+        item = _prepare_append_op(
+            raw, projected, entries, source_entries, session_dir=session_dir
+        )
         projected.append(item)
         validated.append(item)
     _write_ops(transaction, validated)
@@ -403,7 +403,10 @@ def append_backfill(
     Each op rereads the source words, so a document rejection skips only that
     op, and a refused op (ValueError) is left out of what later ops see: the
     same outcome as one ``append_op`` each, with one write and fsync in place of
-    one per op. Returns, per op, the written op or the error that skipped it.
+    one per op. Each reread is a cache hit while the transcript is unchanged,
+    and each admission resumes the previous op's fold, so k ops cost O(k)
+    rather than k full folds. Returns, per op, the written op or the error
+    that skipped it.
     """
     if not operations:
         return []
@@ -412,7 +415,9 @@ def append_backfill(
     for raw in operations:
         try:
             item_entries, source_entries = _source_context(session_dir, entries)
-            item = _prepare_append_op(raw, projected, item_entries, source_entries)
+            item = _prepare_append_op(
+                raw, projected, item_entries, source_entries, session_dir=session_dir
+            )
         except (RecordingDocumentError, ValueError) as exc:
             results.append(exc)
             continue
@@ -429,11 +434,6 @@ def read_ops(session_dir: Path | str) -> tuple[list[dict[str, object]], int]:
     return read_journal(Path(session_dir) / JOURNAL_FILENAME, validate_op)
 
 
-def default_speaker_id(source: str) -> str:
-    """Sticky default speaker id of ``source`` (``ls:mic``, ``ls:sys``)."""
-    return f"ls:{source}"
-
-
 def next_speaker_id(ops: Sequence[Mapping[str, object]]) -> str:
     """Allocate the next opaque live speaker id ls:<n>."""
     max_n, pattern = 0, re.compile(r"^ls:(\d+)$")
@@ -444,276 +444,60 @@ def next_speaker_id(ops: Sequence[Mapping[str, object]]) -> str:
     return f"ls:{max_n + 1}"
 
 
+def _project(entries: Sequence[object], note: str | None = None):
+    """Spoken ``(entry_id, source)`` pairs and the last SPEAKERS note text."""
+    pairs = []
+    for e in entries:
+        kind = getattr(e, "entry_type", "transcript")
+        if kind == "transcript":
+            pairs.append((str(e.entry_id), str(getattr(e, "source", "mic"))))
+        elif kind == "note" and getattr(e, "tag", None) == "SPEAKERS":
+            note = e.text
+    return pairs, note
+
+
+# Source tuple -> (pairs, note), keyed by the tuple's first entry.
+_PROJECTED: OrderedDict[int, tuple] = OrderedDict()
+_PROJECTED_LOCK = threading.Lock()
+
+
+def _projection(entries: Sequence[object]):
+    """``_project`` of a source tuple, extending the previous one it grew from.
+
+    ``current_source_entries`` returns a grown transcript as a longer tuple of
+    the same entry objects, so only the new entries are projected (and the
+    pair objects stay shared across reads).
+    """
+    if not isinstance(entries, tuple) or not entries:
+        return _project(entries)
+    with _PROJECTED_LOCK:
+        key = id(entries[0])
+        hit = _PROJECTED.pop(key, None)
+        if (
+            hit is not None
+            and hit[0][0] is entries[0]
+            and len(entries) >= len(hit[0])
+            and entries[len(hit[0]) - 1] is hit[0][-1]
+        ):
+            more, note = _project(entries[len(hit[0]) :], hit[2])
+            pairs = hit[1] + more
+        else:
+            pairs, note = _project(entries)
+        _PROJECTED[key] = (entries, pairs, note)
+        while len(_PROJECTED) > 4:
+            _PROJECTED.popitem(last=False)
+        return pairs, note
+
+
 def speaker_entries(entries: Sequence[object]) -> list[tuple[str, str]]:
     """``(entry_id, source)`` for spoken entries only.
 
     Notes and other annotations have no speaker; folding them would add a
     default speaker the transcript never shows.
     """
-    return [
-        (str(e.entry_id), str(getattr(e, "source", "mic")))
-        for e in entries
-        if getattr(e, "entry_type", "transcript") == "transcript"
-    ]
+    return list(_projection(entries)[0])
 
 
-def fold(
-    ops: Sequence[Mapping[str, object]],
-    entries: Sequence[object],
-) -> LiveSpeakerState:
-    """Pure reconciliation fold of journal ops over transcript entries."""
-    entry_list: list[tuple[str, str]] = []
-    for it in entries:
-        if isinstance(it, (tuple, list)) and len(it) >= 2:
-            entry_list.append((str(it[0]), str(it[1])))
-        elif hasattr(it, "entry_id"):
-            entry_list.append((str(it.entry_id), str(getattr(it, "source", "mic"))))
-        elif isinstance(it, Mapping):
-            entry_list.append(
-                (str(it.get("entry_id", "")), str(it.get("source", "mic")))
-            )
-
-    from .live_speaker_changes import canonicalizer, reconciled_ops
-
-    active_ops = reconciled_ops(ops)
-    members = active_members(active_ops)
-    canon = canonicalizer(active_ops)
-    unsplit_parents = {
-        str(op.get("entry_id", "")) for op in active_ops if op.get("op") == "unsplit"
-    }
-    following_parents = {
-        str(op.get("entry_id", ""))
-        for op in active_ops
-        if op.get("op") == "assign" and op.get("scope") == "following"
-    }
-
-    human_confirmed: set[str] = set()
-    human_labels, detect_names = {}, {}
-    for op in active_ops:
-        ot = op.get("op")
-        if ot == "label":
-            sid = canon(str(op["speaker_id"]))
-            human_confirmed.add(sid)
-            human_labels[sid] = str(op["name"])
-        elif ot == "merge":
-            i_id = canon(str(op["into_speaker_id"]))
-            f_id = canon(str(op["from_speaker_id"]))
-            human_confirmed.add(i_id)
-            if f_id in human_labels and i_id not in human_labels:
-                human_labels[i_id] = human_labels[f_id]
-        elif ot == "detect":
-            sid, name = canon(str(op["speaker_id"])), op.get("name")
-            if isinstance(name, str) and name:
-                detect_names[sid] = name
-
-    # One sticky default per source. Its id names the source, so it is stable
-    # across folds and never collides with allocated numeric ``ls:<n>`` ids;
-    # a human op that names it (rename, merge) keeps addressing the same turns.
-    assignments, human_assigned, detected_entries = {}, set(), set()
-    for eid, src in entry_list:
-        assignments[eid] = canon(default_speaker_id(src))
-
-    entry_src = dict(entry_list)
-    human_bind_seeds = (
-        human_bind_seed_entries(active_ops, members, entry_src)
-        if members
-        else frozenset()
-    )
-    splits: dict[str, tuple[int, ...]] = {}
-
-    def target_ids(eid: str) -> list[str]:
-        """Ops naming an effectively split parent apply to every sub-entry."""
-        at_words = splits.get(eid)
-        return [eid] if at_words is None else sub_entry_ids(eid, at_words)
-
-    # First position of each entry, where its carry-over starts. Rebuilt when a
-    # split reshapes the list.
-    first_index: dict[str, int] = {}
-
-    def index_entries() -> None:
-        first_index.clear()
-        for i, (ek, _) in enumerate(entry_list):
-            first_index.setdefault(ek, i)
-
-    index_entries()
-    carry = StickyCarry(
-        entry_list, first_index, assignments, human_assigned, detected_entries
-    )
-
-    # Confirmation applies from the human op onward: an earlier detection into a
-    # speaker the user later names keeps its turns.
-    confirmed_so_far: set[str] = set()
-    following_protected: set[str] = set()
-    provisional_ids: set[str] = set()
-    human_targets: set[str] = set()
-
-    def apply_split(op: Mapping[str, object]) -> None:
-        """Expand the parent in place when every split precondition holds."""
-        eid = str(op.get("entry_id", ""))
-        if eid not in entry_src or eid in splits:
-            return
-        if eid in unsplit_parents or eid in following_parents:
-            return
-        if eid in human_assigned or eid in human_bind_seeds:
-            return
-        cur_spk = assignments.get(eid)
-        # As for detections, only a detected line on a named speaker is
-        # evidence; a placeholder on a named default can still split.
-        if cur_spk is None or (cur_spk in confirmed_so_far and eid in detected_entries):
-            return
-        raw_words = op.get("at_words")
-        if not isinstance(raw_words, (list, tuple)) or not raw_words:
-            return
-        at_words = tuple(int(w) for w in raw_words)
-        sub_ids = sub_entry_ids(eid, at_words)
-        src = entry_src[eid]
-        index = first_index[eid]
-        entry_list[index : index + 1] = [(sid, src) for sid in sub_ids]
-        index_entries()
-        carry.after_split(index, len(sub_ids) - 1)
-        was_detected = eid in detected_entries
-        detected_entries.discard(eid)
-        assignments.pop(eid, None)
-        for sid in sub_ids:
-            entry_src[sid] = src
-            assignments[sid] = cur_spk
-            if was_detected:
-                detected_entries.add(sid)
-        splits[eid] = at_words
-
-    for op in active_ops:
-        ot = op.get("op")
-        if ot == "label":
-            confirmed_so_far.add(canon(str(op["speaker_id"])))
-        elif ot == "detect":
-            eid = str(op.get("entry_id", ""))
-            t_spk = canon(str(op.get("speaker_id", "")))
-            promotion = op.get("promotion") is True
-            if op.get("provisional") is True:
-                # A speaker the user already chose is not a candidate, even when
-                # a stabilizing voice adopts it.
-                if t_spk not in human_targets:
-                    provisional_ids.add(t_spk)
-            elif promotion:
-                provisional_ids.discard(t_spk)
-            for tid in target_ids(eid):
-                if tid not in assignments or tid in human_assigned:
-                    continue
-                if promotion and tid in following_protected:
-                    continue
-                # A source default or sticky carry-over is only a placeholder, so
-                # any detection replaces it, even into a named speaker. A detected
-                # turn is evidence: naming its speaker keeps it there.
-                if tid not in detected_entries or (
-                    assignments[tid] not in confirmed_so_far
-                    and (promotion or t_spk not in confirmed_so_far)
-                ):
-                    src = entry_src.get(tid, "mic")
-                    carry.before_write(tid, src, carries=not promotion)
-                    assignments[tid] = t_spk
-                    detected_entries.add(tid)
-                    if not promotion:
-                        carry.start(tid, t_spk, src)
-        elif ot == "assign":
-            carry.flush()
-            eid = str(op.get("entry_id", ""))
-            t_spk = canon(str(op.get("speaker_id", "")))
-            human_targets.add(t_spk)
-            for tid in target_ids(eid):
-                if tid not in assignments:
-                    continue
-                old_spk = assignments[tid]
-                assignments[tid] = t_spk
-                human_assigned.add(tid)
-                detected_entries.discard(tid)
-                if op.get("scope") == "following":
-                    # Later turns follow the correction without being pinned, so a
-                    # confident later detection can still change them.
-                    found = False
-                    for ek, _ in entry_list:
-                        if ek == tid:
-                            found = True
-                        elif (
-                            found
-                            and ek not in human_assigned
-                            and assignments.get(ek) == old_spk
-                        ):
-                            assignments[ek] = t_spk
-                            detected_entries.discard(ek)
-                            following_protected.add(ek)
-        elif ot == "merge":
-            carry.flush()
-            f_spk = canon(str(op.get("from_speaker_id", "")))
-            i_spk = canon(str(op.get("into_speaker_id", "")))
-            confirmed_so_far.add(i_spk)
-            for k, v in list(assignments.items()):
-                if v == f_spk:
-                    assignments[k] = i_spk
-        elif ot == "split":
-            eid = str(op.get("entry_id", ""))
-            if eid in first_index:
-                carry.before_split(eid, entry_src[eid])
-            apply_split(op)
-
-    carry.flush()
-    final_assignments = {eid: canon(spk) for eid, spk in assignments.items()}
-    excluded = excluded_entries(active_ops, splits)
-    if members:
-        resolved = fold_roster(
-            members,
-            active_ops,
-            entry_list,
-            final_assignments,
-            {**detect_names, **human_labels},
-            canon,
-            excluded,
-        )
-        return LiveSpeakerState(
-            speakers=resolved.speakers,
-            assignments=resolved.assignments,
-            splits=splits,
-            roster=resolved.roster,
-            roster_prior=resolved.prior,
-            human_entries=resolved.human_entries,
-            excluded=excluded,
-        )
-    spk_order: list[str] = []
-    candidates = [final_assignments[eid] for eid, _ in entry_list] + [
-        canon(str(op[k]))
-        for op in active_ops
-        for k in ("speaker_id", "into_speaker_id")
-        if k in op
-    ]
-    for sid in candidates:
-        # Overflow/unattributed evidence is assignment-only. These IDs are
-        # unique per entry and must not become renameable roster identities.
-        if (
-            not sid.startswith("ls:unknown:") or sid in human_labels
-        ) and sid not in spk_order:
-            spk_order.append(sid)
-
-    def default_name(sid):
-        numeric = re.fullmatch(r"ls:(\d+)", sid)
-        # A numbered voice shows its own number, stable through roster removal
-        # and merging; source defaults are named for their source, never numbered.
-        if numeric:
-            return f"Speaker {int(numeric[1])}"
-        return _SOURCE_NAMES.get(sid, "Unidentified")
-
-    speakers = {
-        sid: {
-            "name": human_labels.get(sid, detect_names.get(sid, default_name(sid))),
-            "human": sid in human_confirmed,
-            "color_index": idx,
-            "default": sid not in human_labels and sid not in detect_names,
-            "provisional": sid in provisional_ids and sid not in human_labels,
-        }
-        for idx, sid in enumerate(spk_order)
-    }
-
-    return LiveSpeakerState(
-        speakers=speakers,
-        assignments=final_assignments,
-        splits=splits,
-        excluded=excluded,
-    )
+def last_speakers_note(entries: Sequence[object]) -> str | None:
+    """Text of the last ``SPEAKERS`` note among ``entries``, if any."""
+    return _projection(entries)[1]

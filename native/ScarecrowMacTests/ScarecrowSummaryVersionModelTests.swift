@@ -107,7 +107,7 @@ final class ScarecrowSummaryVersionModelTests: XCTestCase {
         var sentMutationIDs: [String] = []
         let model = model(load: { _ in stored }, list: { address, revision, _ in
             self.versionList(address, revision: revision, selectedID: stored.selectedSummaryVersionID)
-        }, select: { address, versionID, revision, mutationID in
+        }, select: { address, versionID, revision, _, mutationID in
             sentMutationIDs.append(mutationID)
             let accepted = try self.receipt(address: address, mutationID: mutationID, revision: revision + 1, versionID: versionID)
             stored = self.document(address, revision: revision + 1, selectedID: versionID, receipts: [accepted])
@@ -134,7 +134,7 @@ final class ScarecrowSummaryVersionModelTests: XCTestCase {
             .init(recordingID: list.recordingID, revision: list.revision,
                   inputDigest: list.inputDigest,
                   version: self.version(false, stale: true, inputDigest: staleInput), text: "Prior input preview")
-        }, select: { _, _, _, _ in
+        }, select: { _, _, _, _, _ in
             XCTFail("Stale versions must not submit a selection request")
             throw ScarecrowBridgeClientError.invalidFrame
         })
@@ -153,7 +153,7 @@ final class ScarecrowSummaryVersionModelTests: XCTestCase {
         var attempts = 0
         let model = model(load: { _ in stored }, list: { address, revision, _ in
             self.versionList(address, revision: revision, selectedID: stored.selectedSummaryVersionID)
-        }, select: { address, versionID, revision, mutationID in
+        }, select: { address, versionID, revision, _, mutationID in
             attempts += 1
             mutationIDs.append(mutationID)
             if attempts == 1 { throw ScarecrowBridgeClientError.unavailable("unknown transport outcome") }
@@ -193,7 +193,7 @@ final class ScarecrowSummaryVersionModelTests: XCTestCase {
         var sentID: String?
         let model = model(load: { _ in stored }, list: { address, revision, _ in
             self.versionList(address, revision: revision, selectedID: stored.selectedSummaryVersionID)
-        }, select: { address, versionID, revision, mutationID in
+        }, select: { address, versionID, revision, _, mutationID in
             sentID = mutationID
             let accepted = try self.receipt(address: address, mutationID: mutationID,
                                             revision: revision + 1, versionID: versionID)
@@ -221,7 +221,7 @@ final class ScarecrowSummaryVersionModelTests: XCTestCase {
         var sentID: String?
         let model = model(load: { _ in stored }, list: { address, revision, _ in
             self.versionList(address, revision: revision, selectedID: stored.selectedSummaryVersionID)
-        }, select: { address, versionID, revision, mutationID in
+        }, select: { address, versionID, revision, _, mutationID in
             sentID = mutationID
             let accepted = try self.receipt(address: address, mutationID: mutationID,
                                             revision: revision + 1, versionID: versionID)
@@ -257,7 +257,7 @@ final class ScarecrowSummaryVersionModelTests: XCTestCase {
                 return try await withCheckedThrowingContinuation { pendingList = $0 }
             }
             return self.versionList(address, revision: revision, selectedID: stored.selectedSummaryVersionID)
-        }, select: { _, _, _, _ in
+        }, select: { _, _, _, _, _ in
             throw ScarecrowBridgeClientError.unavailable("selection outcome unknown")
         })
         let row = recordingRow(address)
@@ -392,7 +392,7 @@ final class ScarecrowSummaryVersionModelTests: XCTestCase {
         var pendingSelection: CheckedContinuation<ScarecrowRecordingMutationReceipt, Error>?
         let model = model(load: { self.document($0) }, list: { address, revision, _ in
             self.versionList(address, revision: revision)
-        }, select: { address, _, revision, mutationID in
+        }, select: { address, _, revision, _, mutationID in
             if address == first {
                 return try await withCheckedThrowingContinuation { pendingSelection = $0 }
             }
@@ -419,7 +419,7 @@ final class ScarecrowSummaryVersionModelTests: XCTestCase {
         var oldMutationID: String?
         let oldModel = model(load: { self.document($0) }, list: { address, revision, _ in
             self.versionList(address, revision: revision)
-        }, select: { _, _, _, mutationID in
+        }, select: { _, _, _, _, mutationID in
             oldMutationID = mutationID
             throw ScarecrowBridgeClientError.unavailable("uncertain")
         })
@@ -429,6 +429,7 @@ final class ScarecrowSummaryVersionModelTests: XCTestCase {
 
         let bridge = SummaryVersionModelBridge()
         var newRootMutationID: String?
+        var sentSourceSHA256: String?
         bridge.handler = { name, payload, requestID in
             if name == "recording_document" {
                 return .init(requestID: requestID, command: name, ok: true, state: "idle", payload: [
@@ -446,6 +447,7 @@ final class ScarecrowSummaryVersionModelTests: XCTestCase {
             }
             if name == "recording_summary_select" {
                 newRootMutationID = payload["mutation_id"] as? String
+                sentSourceSHA256 = payload["expected_source_sha256"] as? String
                 return .init(requestID: requestID, command: name, ok: false, state: "idle",
                              payload: [:], errorCode: "timeout", error: "uncertain")
             }
@@ -461,5 +463,6 @@ final class ScarecrowSummaryVersionModelTests: XCTestCase {
         await oldModel.selectSummaryVersion("v1")
         XCTAssertNotNil(newRootMutationID)
         XCTAssertNotEqual(oldMutationID, newRootMutationID)
+        XCTAssertEqual(sentSourceSHA256, source, "Selection must fence on the loaded transcript digest")
     }
 }
