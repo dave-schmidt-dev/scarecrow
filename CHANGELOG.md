@@ -68,6 +68,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - One-pass allowlisted summary templates, exact stored-request inspection (paged, digest-bound cursors) and a context plan that rejects overflow, chunks oversized input losslessly and synthesizes hierarchically without truncation; the Mac detail version list shows exact requests.
 
 ### Changed
+- With a Participants list, a live speaker update no longer refolds the whole speaker journal. Each new detection is added to the kept fold, which cuts the fold cost at 4,000 lines from about 17 ms to about 2 ms, and the bridge receives a delta of the changed lines instead of a full comparison. Speaker attribution is unchanged.
 - Automatic recording names now read `2026-10-12 Vendor pricing review` (date first) instead of `Vendor pricing review · 2026-10-12`. Names already saved are left as they are.
 - A failed automatic recording name no longer shows a message in the corner of the window. The recording keeps its default name and the reason goes to the log without any recording content.
 - Pipeline qualification now checks the bridge wire surface instead of byte-hashing five source files. Comment-only edits no longer need an owner re-pin, while framing constants, fixture round-trips, commands and enum values still fail until the checked-in expected surface is deliberately regenerated.

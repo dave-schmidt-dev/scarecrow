@@ -71,7 +71,7 @@ def test_stamped_deltas_are_the_bytes_the_full_diff_wrote(tmp_path, seed):
     stamped_frames = any(
         isinstance(p["assignments"], TrackedAssignments) for p in payloads
     )
-    assert stamped_frames == (seed % 6 != 5)  # roster mode folds whole, unstamped
+    assert stamped_frames  # open-set and roster folds both resume, stamped
     pairs, oracle, stamped = _both(payloads)
     for expected, got in pairs:
         assert got == expected
@@ -81,12 +81,11 @@ def test_stamped_deltas_are_the_bytes_the_full_diff_wrote(tmp_path, seed):
             chain.receive(json.loads(frame))
             == json.loads(encode_frame({"payload": payload}))["payload"]
         )
-    if seed % 6 != 5:
-        # Only frames from another fold run (refold, eviction) diff every line.
-        assert stamped.full_diffs < oracle.full_diffs / 3, (
-            stamped.full_diffs,
-            oracle.full_diffs,
-        )
+    # Only frames from another fold run (refold, eviction) diff every line.
+    assert stamped.full_diffs < oracle.full_diffs / 3, (
+        stamped.full_diffs,
+        oracle.full_diffs,
+    )
 
 
 def test_truncated_windows_patch_like_the_full_diff(tmp_path):
