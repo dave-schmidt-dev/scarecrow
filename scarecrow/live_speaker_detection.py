@@ -370,7 +370,7 @@ class LiveSpeakerDetector:
             return
         short = is_short(words, audio, rate)
         if not (roster and self._emit_roster(state, entry_id, source, vector, short)):
-            self._emit_detect(state, entry_id, source, vector)
+            self._emit_detect(state, entry_id, source, vector, short=short)
         if roster and self._split_enabled:
             emit_roster_reply_split(
                 self, state, entry_id, source, audio, rate, words, embedder
@@ -464,12 +464,17 @@ class LiveSpeakerDetector:
             with self._lock:
                 self.embeddings += 1
             if vector is not None:
-                self._emit_detect(state, sub_id, source, vector, parent=entry_id)
+                part = words[bounds[index] : bounds[index + 1]]
+                short = is_short(part, slice_pcm, rate)
+                self._emit_detect(
+                    state, sub_id, source, vector, parent=entry_id, short=short
+                )
         self._snapshot()
 
     def _emit_detect(
-        self, state: _Session, entry_id: str, source: str, vector, *, parent=None
+        self, state, entry_id, source, vector, *, parent=None, short=False
     ) -> None:
+        """Journal one unmatched or matched vector; ``short`` marks a fragment."""
         if not self._current(state):
             return
         state.entry_sources[entry_id] = source
@@ -534,6 +539,8 @@ class LiveSpeakerDetector:
                         entry_id,
                         vector,
                         PROVISIONAL_MATCH_THRESHOLD,
+                        short=short,
+                        confirmed_score=confidence,
                     )
                     if voice is None or not stable:
                         # Unmatched overflow remains unique and assignment-only.
