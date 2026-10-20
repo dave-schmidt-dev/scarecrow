@@ -133,6 +133,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- The Settings Access card's recorder row now shows the same status as the Capture badge, so it can no longer read READY while Start is disabled (for example while microphone access is denied or the app selection is unconfirmed). It previously used its own rules.
 - The Mac app installs again. The team signing requirement was also applied to the embedded ScarecrowShared framework, which then failed strict signature verification and stopped the installer; the requirement now admits both identities, still anchored to team `4CJ49V6QHW`.
 - The Capture badge, ring and Start button now agree. The badge reads CHECKING during a pre-reprocessing check, NEEDS ACTION with Start off while microphone access is denied, and CHECK AUDIO with Start off while an app selection is still being applied. A saved selection the recorder cannot filter reads MIC ONLY. An error no longer shows NEEDS ACTION while Start still works. The ring offers no action while a Start is pending, and Start re-checks every condition after the microphone prompt.
 - Choosing a summary version on the Mac is now also checked against the transcript the app last read. If the transcript was replaced in the meantime, the choice is refused as stale instead of being applied to the newer transcript.
