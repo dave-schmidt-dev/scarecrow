@@ -149,7 +149,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
-- Skip or Discard requested while connected-recording context is saved after processing now reaches the control handler before processing reports success.
+- Skip or Discard requested between pipeline completion and gap filling, or while connected-recording context is saved, reaches its control handler before processing reports success. A Discard that supersedes Skip during release is retained through final control consumption.
 - A local summarizer is no longer refused as "not owned by this user" when the Mac is under very heavy load. The check now looks up the listener on its port directly instead of scanning every running process; a listener it cannot prove is yours is still refused.
 - Retrying a timed-out archive step no longer fails with "recording permit already released" when the previous worker finishes at the same moment. The retry now waits for a fresh permit instead of reusing the one being released.
 - A transcript turn that finished while a segment rotated or the recording stopped is now saved together with its audio position. Before, such a turn was saved without one, and later reads of that recording's turn-to-audio map refused the whole recording as incomplete.

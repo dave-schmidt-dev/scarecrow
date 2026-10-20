@@ -453,6 +453,7 @@ def native_owner(tmp_path, monkeypatch):
     owner._session, owner._runtime = session, runtime
     owner._lock = threading.RLock()
     owner._post_processing_pending = owner._postprocessing_resumable = True
+    owner._discarded = False
     owner._pipeline_thread = None
     owner._pipeline_retry_requested = False
     owner._segment, owner._sys_audio, owner.skip_summary = 1, False, False
@@ -512,6 +513,9 @@ def test_native_run_emits_admission_then_compress_diarize_generate(
         ("speaker", State.WAITING),
         ("summary", State.WAITING),
     ]
+    for action in ("skip", "discard"):
+        with pytest.raises(RuntimeError, match="settled"):
+            native_owner.owner.request_processing_control(action)
     assert {u.total for u in native_owner.sink.updates} == {7}
     assert not heartbeat_threads()
 
@@ -588,59 +592,171 @@ def test_owner_skip_request_ends_steps_skipped_before_completion(
     assert not heartbeat_threads()
 
 
-def test_discard_during_gap_fill_is_applied_never_published(
-    native_owner, monkeypatch
+@pytest.mark.parametrize(
+    ("action", "window"),
+    [
+        (a, w)
+        for a in ("skip", "discard")
+        for w in ("pipeline_return", "gap_fill", "release_hook")
+    ]
+    + [("skip", "skip_escalation")],
+)
+def test_controls_across_pipeline_gap_fill_and_release_handoffs(
+    native_owner, monkeypatch, action, window
 ) -> None:
-    """A control that ends the after-Stop gap fill still reaches its branch."""
-    seen: list[bool] = []
+    """Acknowledged intent at each handoff reaches the real handler once."""
+    from scarecrow.capture_executor.postprocessing import PostprocessingMixin
+    from scarecrow.pipeline import run_native_post_session_pipeline
+    from scarecrow.runtime_protocol import PROCESSING_CONTROL_FILENAME
+
+    owner = native_owner.owner
+    # Use durable intent and the real handler, including skip's nested release,
+    # rather than the fixture's synthetic control flag.
+    monkeypatch.setattr(
+        type(owner), "processing_control", PostprocessingMixin.processing_control
+    )
+    source = native_owner.session.session_dir
+    effective = "discard" if window == "skip_escalation" else action
+    requested, applied, cancelled_at_gap = [], [], []
+    statuses, projections = [], []
+    # This fixture has no runtime adapter; retain observable notification and
+    # projection seams while exercising the actual filesystem/control handler.
+    monkeypatch.setattr(owner, "_runtime_status", statuses.append, raising=False)
+    monkeypatch.setattr(
+        owner,
+        "_sync_resource_projection",
+        lambda **kw: projections.append(kw["state"]),
+        raising=False,
+    )
+    finish = owner.finish_processing_control
+
+    def request(value=action):
+        receipt = owner.request_processing_control(value)
+        assert receipt == {"action": value, "pending": True}
+        requested.append(value)
+
+    def pipeline_then_request(*args, **kwargs):
+        result = run_native_post_session_pipeline(*args, **kwargs)
+        assert owner.processing_control() is None
+        if window == "pipeline_return":
+            # The last pipeline check returned None. Intent is acknowledged
+            # before the outer owner can take its first gap-fill snapshot.
+            request()
+        return result
 
     def gap_fill(_session_dir, *, progress, cancelled):
-        native_owner.owner.control = "discard"
-        seen.append(cancelled())
-
-    applied: list[str] = []
-    monkeypatch.setattr("scarecrow.gap_fill_job.run_after_stop_hook", gap_fill)
-    monkeypatch.setattr(
-        type(native_owner.owner),
-        "finish_processing_control",
-        lambda self, action: applied.append(action),
-    )
-    (success, error), flags = native_owner.start()
-    assert (success, error) == (True, None) and flags["discarded"]
-    assert seen == [True] and applied == ["discard"]
-    assert native_owner.session.released == 0
-    assert ("publish", "running") not in native_owner.sink.transitions()
-
-
-@pytest.mark.parametrize("action", ["skip", "discard"])
-def test_control_during_prior_context_release_hook_is_applied(
-    native_owner, monkeypatch, action
-) -> None:
-    """Controls arriving in the second release hook reach the handler."""
-    requested: list[str] = []
-    applied: list[str] = []
+        assert owner.post_processing_pending and native_owner.session.released == 0
+        if window in {"gap_fill", "skip_escalation"}:
+            request()
+        cancelled_at_gap.append(cancelled())
 
     def write_after_release(*_args, **_kwargs):
         assert native_owner.session.released == 1
-        native_owner.owner.control = action
-        requested.append(action)
+        if window in {"release_hook", "skip_escalation"}:
+            request(effective)
 
+    def apply_control(value):
+        applied.append(value)
+        return finish(value)
+
+    monkeypatch.setattr(
+        "scarecrow.pipeline.run_native_post_session_pipeline", pipeline_then_request
+    )
+    monkeypatch.setattr("scarecrow.gap_fill_job.run_after_stop_hook", gap_fill)
     monkeypatch.setattr(
         "scarecrow.prior_context.signature.write_after_release", write_after_release
     )
-    monkeypatch.setattr(
-        type(native_owner.owner),
-        "finish_processing_control",
-        lambda _self, value: applied.append(value),
-    )
+    monkeypatch.setattr(owner, "finish_processing_control", apply_control)
     (success, error), flags = native_owner.start()
 
     assert (success, error) == (True, None)
-    assert requested == applied == [action]
-    assert flags["processing_skipped"] is (action == "skip")
-    assert flags["discarded"] is (action == "discard")
-    assert native_owner.session.released == 1
-    assert native_owner.sink.transitions()[-1] == ("publish", "skipped")
+    assert requested == (
+        ["skip", "discard"] if window == "skip_escalation" else [action]
+    )
+    assert applied == [action]
+    assert cancelled_at_gap == [window != "release_hook"]
+    assert flags["processing_skipped"] is (effective == "skip")
+    assert flags["discarded"] is (effective == "discard")
+    assert not owner.post_processing_pending
+    assert len(statuses) == 1
+    assert len(projections) == int(effective == "discard")
+    assert native_owner.session.released == int(
+        action == "skip" or window == "release_hook"
+    )
+    if effective == "discard":
+        assert not source.exists()
+        assert (source.parent / ".discarded" / source.name).is_dir()
+        assert flags["recording_address"] is None
+    else:
+        assert source.is_dir() and not (source / PROCESSING_CONTROL_FILENAME).exists()
+        assert flags["recording_address"] == source.name
+    transitions = native_owner.sink.transitions()
+    assert transitions[-1] == ("publish", "skipped")
+    assert (("publish", "running") in transitions) is (window == "release_hook")
+    assert not heartbeat_threads()
+
+
+def test_request_at_skip_consumption_is_serialized_or_refused(
+    native_owner, monkeypatch
+):
+    """A request competing with unlink cannot be acknowledged and then erased."""
+    from scarecrow.capture_executor.postprocessing import PostprocessingMixin
+
+    owner = native_owner.owner
+    owner.control = "skip"
+    # The pipeline raises for the synthetic Skip; real consumption rereads disk.
+    monkeypatch.setattr(owner, "_runtime_status", lambda *_: None, raising=False)
+    entered, release, requested = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    outcomes, results = [], []
+    unlink = Path.unlink
+
+    def paused_unlink(path, *args, **kwargs):
+        if path.name == ".native-processing-control.json":
+            entered.set()
+            assert release.wait(3)
+        return unlink(path, *args, **kwargs)
+
+    def request():
+        requested.set()
+        try:
+            outcomes.append(owner.request_processing_control("discard"))
+        except RuntimeError as exc:
+            outcomes.append(str(exc))
+
+    monkeypatch.setattr(Path, "unlink", paused_unlink)
+    # Preserve the fixture's pipeline control, but use the production reader
+    # while consuming, so the request and unlink share the real durable state.
+    finish = owner.finish_processing_control
+
+    def consume(action):
+        monkeypatch.setattr(
+            type(owner), "processing_control", PostprocessingMixin.processing_control
+        )
+        return finish(action)
+
+    monkeypatch.setattr(owner, "finish_processing_control", consume)
+    worker = threading.Thread(target=lambda: results.append(native_owner.start()))
+    requester = threading.Thread(target=request)
+    try:
+        worker.start()
+        assert entered.wait(3)
+        requester.start()
+        assert requested.wait(1)
+    finally:
+        release.set()
+        worker.join(5)
+        if requester.ident is not None:
+            requester.join(3)
+    assert not worker.is_alive() and not requester.is_alive()
+    assert results[0][0] == (True, None)
+    assert (
+        len(outcomes) == 1 and isinstance(outcomes[0], str) and "settled" in outcomes[0]
+    )
+    assert owner.processing_control() is None
 
 
 @pytest.mark.parametrize(
