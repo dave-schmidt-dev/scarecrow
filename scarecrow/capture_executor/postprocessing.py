@@ -270,14 +270,16 @@ class PostprocessingMixin:
                     review_timed_out = bool(getattr(result, "review_timed_out", False))
                     from scarecrow.gap_fill_job import run_after_stop_hook
 
+                    control_before = self.processing_control()
                     run_after_stop_hook(
                         session.session_dir,
                         progress=runtime.emit_status,
                         cancelled=lambda: self.processing_control() is not None,
                     )
-                    # A skip or discard that ended the gap fill is applied by
-                    # the control branch below, never published past.
-                    if (late_control := self.processing_control()) is not None:
+                    # A skip or discard requested during the gap fill is applied
+                    # by the control branch below, never published past.
+                    late_control = self.processing_control()
+                    if late_control not in (None, control_before):
                         raise NativePipelineControlRequestedError(late_control)
                     steps.start(Step.PUBLISH)
                     self.complete_postprocessing()

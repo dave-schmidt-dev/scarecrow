@@ -142,8 +142,8 @@ def test_guarded_revalidation_rejects_changes_during_off_lock_render(
     store, session = seed(tmp_path)
     render = storage.render_export
 
-    def alter(snapshot, chosen):
-        result = render(snapshot, chosen)
+    def alter(snapshot, chosen, **kwargs):
+        result = render(snapshot, chosen, **kwargs)
         if change == "source":
             (session / "transcript.jsonl").write_text(
                 '{"type":"transcript","text":"new source"}\n'
