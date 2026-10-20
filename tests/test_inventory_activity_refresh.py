@@ -247,6 +247,40 @@ def test_closed_gate_and_unadmitted_reads_never_query(rig):
     assert rig.host.queries == 0
 
 
+def test_a_gate_closed_after_bind_stops_every_read_query(rig):
+    rig.owner._cfg.ROUTING_HOST_GATE_OPEN = False
+    rig.snapshot()
+    rig.owner._recording = True
+    rig.clock.advance()
+    rig.snapshot()
+    assert rig.host.queries == 0
+
+
+def test_a_failed_full_refresh_waits_an_interval_but_a_stale_cache_does_not(rig):
+    rig.host.fail = True
+    assert rig.snapshot()["availability"] == "unavailable"
+    rig.clock.advance(STEP / 2)
+    rig.snapshot()
+    assert rig.host.queries == 1  # a burst against a failing host costs one query
+    rig.host.fail = False
+    rig.clock.advance(STEP)
+    assert rig.snapshot()["availability"] == "available"
+    for callback in rig.host.callbacks:
+        callback()
+    assert rig.snapshot()["availability"] == "available"  # no wait after a change
+    assert rig.host.queries == 3
+
+
+def test_a_read_right_after_the_owner_refreshed_reuses_that_query(rig, monkeypatch):
+    rig.snapshot()
+    rig.clock.advance()
+    monkeypatch.setattr(rig.routing, "_admitted", lambda _token: True)
+    assert rig.routing._prepare_inventory(object()) is True
+    queries = rig.host.queries
+    rig.snapshot()
+    assert rig.host.queries == queries
+
+
 def _inventory(rows):
     state = {"rows": list(rows), "fail": False}
 

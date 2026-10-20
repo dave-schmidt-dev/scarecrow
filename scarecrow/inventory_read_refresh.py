@@ -55,16 +55,21 @@ class InventoryReadRefresh:
                 that the observers missed; it must invalidate-and-request like them.
         """
         now = self._clock()
-        if inventory.snapshot()["availability"] != "available":
+        availability = inventory.snapshot()["availability"]
+        if availability != "available":
             # A stale or failed cache is refreshed in full, as it always was when
             # idle. During a recording only a cache with no routing to protect is
             # refreshed here; otherwise the observer-requested reconcile owns it.
+            # A stale cache (an observer saw a change) refreshes at once; one whose
+            # last full query failed waits a full interval like any other check.
             if recording and not direct_ok():
+                return False
+            if availability == "unavailable" and not self._due(now):
                 return False
             inventory.refresh()
             self._checked_at = now
             return True
-        if self._checked_at is not None and now - self._checked_at < self._interval:
+        if not self._due(now):
             return False
         self._checked_at = now  # a failed query also waits a full interval
         if inventory.refresh_activity() is not ActivityRefresh.MEMBERSHIP:
@@ -75,3 +80,10 @@ class InventoryReadRefresh:
             inventory.invalidate()
             on_drift()
         return True
+
+    def checked(self) -> None:
+        """Record a full query the owner ran itself, so a read right after skips."""
+        self._checked_at = self._clock()
+
+    def _due(self, now: float) -> bool:
+        return self._checked_at is None or now - self._checked_at >= self._interval

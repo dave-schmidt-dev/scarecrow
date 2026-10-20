@@ -416,6 +416,7 @@ class OwnerTapRouting:
         if not inventory._started:
             return False
         inventory.refresh()
+        self._read_refresh.checked()
         return inventory.snapshot()["availability"] == "available"
 
     def refresh_inventory_for_read(self) -> bool:
@@ -423,13 +424,16 @@ class OwnerTapRouting:
 
         Runs inside the calling command's own COMMAND lease, never from an
         observer callback or the capture poll, so the picker lists running apps
-        before recording and keeps each app's activity current during it. The
-        cadence and the activity-only/membership routing live in
-        ``InventoryReadRefresh``. Returns whether a query ran.
+        before recording and keeps each app's activity current during it. It
+        makes no query while the host gate is closed. The cadence and the
+        activity-only/membership routing live in ``InventoryReadRefresh``.
+        Returns whether a query ran.
         """
         with self._lock:
             if self._closed or not self._production_inventory:
                 return False
+        if not self.host_gate_open():
+            return False
         inventory = self.owner._app_inventory
         token = getattr(self.owner, "current_operation_token", None)
         if token is None or not inventory._started or not self._admitted(token):
