@@ -805,6 +805,12 @@ usable audio. B must resolve the registry and exact source map before extraction
 legacy assets without producer metadata remain unknown. Conversion cannot turn
 an unverified derivative into the canonical raw asset or clear failure markers.
 
+`scarecrow/turn_audio_map.py` reads those files back as a replay input: every
+transcript turn and every `stt_gaps.json` dropped interval as exact sample ranges
+per segment asset, with unplaced extents kept explicit. Schema, loss classes and
+limits (mic turns under AEC stay unlocated): [docs/turn-audio-map.md](docs/turn-audio-map.md).
+`scripts/roster_replay_gate.py` runs the roster attribution replay on that map.
+
 The C4 preparation receipt under `.logs/imp-c/C4-1-preparation-receipt.json`
 records affected Python checks and 31 targeted headless Swift methods, including
 focused repairs; these are synthetic/source checks. C4 adds no registered test
