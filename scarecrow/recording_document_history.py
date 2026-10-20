@@ -57,13 +57,12 @@ def make_delta(before: dict, after: dict) -> dict:
             if identity == "__recording_voices_v1__" and key == "value":
                 from .recording_document_voice_deltas import make_voice_delta
 
+                compact = make_voice_delta(left.get(key, {}), right.get(key, {}))
                 fields[key] = {
-                    "voice_delta_version": 1,
+                    "voice_delta_version": 2 if "groups" in compact else 1,
                     "before_present": key in left,
                     "after_present": key in right,
-                    "voice_delta": make_voice_delta(
-                        left.get(key, {}), right.get(key, {})
-                    ),
+                    "voice_delta": compact,
                 }
                 continue
             fields[key] = {
@@ -105,12 +104,14 @@ def validate_delta(delta: object) -> None:
                         "voice_delta",
                     }
                     or type(change["voice_delta_version"]) is not int
-                    or change["voice_delta_version"] != 1
+                    or change["voice_delta_version"] not in (1, 2)
                     or type(change["before_present"]) is not bool
                     or type(change["after_present"]) is not bool
                 ):
                     raise DocumentCorruptError("invalid compact voice delta")
-                validate_voice_delta(change["voice_delta"])
+                validate_voice_delta(
+                    change["voice_delta"], change["voice_delta_version"]
+                )
                 continue
             try:
                 validate_fields(change, {"before_present": bool, "after_present": bool})
@@ -137,7 +138,11 @@ def apply_delta(state: dict, delta: dict) -> dict:
 
                 if (key in entry) != change["before_present"]:
                     raise DocumentCorruptError("voice delta presence mismatch")
-                value = apply_voice_delta(entry.get(key, {}), change["voice_delta"])
+                value = apply_voice_delta(
+                    entry.get(key, {}),
+                    change["voice_delta"],
+                    change["voice_delta_version"],
+                )
                 if change["after_present"]:
                     entry[key] = value
                 else:

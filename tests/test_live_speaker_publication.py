@@ -423,3 +423,56 @@ def test_live_name_still_publishes_when_the_cluster_name_does_not_apply(tmp_path
     store, session = _cluster_seed(tmp_path, proven=False)
     rva.publish_live_speakers(store, SESSION, session_dir=session)
     assert _speakers(store)["line_0"] == "Live Lena"
+
+
+def _mk(root: Path, name: str) -> Path:
+    (root / name).mkdir()
+    return root / name
+
+
+def _publish_large(root: Path, encoder_group_size: int | None):
+    """Publish the 2000-line journal, optionally with the per-key (old) encoder."""
+    from scarecrow import recording_document_voice_deltas as deltas
+
+    store, session = _seed(root)
+    ops = [
+        _op("l", op="label", speaker_id="ls:60", name="Human Hana"),
+        _op("a", op="assign", entry_id="line_0", speaker_id="ls:60", scope="following"),
+        _op(
+            "b",
+            op="assign",
+            entry_id="line_1000",
+            speaker_id="ls:60",
+            scope="following",
+        ),
+    ]
+    (session / JOURNAL_FILENAME).write_text("".join(json.dumps(o) + "\n" for o in ops))
+    saved = deltas.MIN_GROUP_SIZE
+    if encoder_group_size:
+        deltas.MIN_GROUP_SIZE = encoder_group_size
+    try:
+        assert rva.publish_live_speakers(store, SESSION, session_dir=session)
+    finally:
+        deltas.MIN_GROUP_SIZE = saved
+    return store, session
+
+
+def test_per_key_history_written_by_older_builds_reads_projects_and_undoes(tmp_path):
+    grouped_store, _ = _publish_large(_mk(tmp_path, "new"), None)
+    legacy_store, legacy_session = _publish_large(_mk(tmp_path, "old"), 10**9)
+    stored = json.loads((legacy_session / "recording_document.json").read_text())
+    change = stored["history"][-1]["details"]["delta"][VOICE_KEY]["value"]
+    assert change["voice_delta_version"] == 1 and "groups" not in change["voice_delta"]
+    new = project_recording_document(grouped_store.load_document(SESSION))
+    old = project_recording_document(legacy_store.load_document(SESSION))
+    for key in ("input_digest", "mapping_digest", "effective_transcript_digest"):
+        assert new[key] == old[key]
+    doc = legacy_store.load_document(SESSION)
+    legacy_store.undo(
+        SESSION,
+        mutation_id="undo-old-encoding",
+        target_revision=0,
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+    )
+    assert legacy_store.load_document(SESSION).entry_voice_overrides == {}

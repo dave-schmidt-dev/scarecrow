@@ -78,6 +78,16 @@ final contiguous operation count. Older readers remain incomplete/read-only.
 Undo/restore creates a new human operation. A target below the base returns
 unavailable/resync; stale pagination returns stale and requires a new read.
 
+Voice-decision history uses compact `voice_delta`s. Version 1 lists each changed
+decision under its key. Version 2 adds `groups`: at least eight per-entry changes
+that differ only in their entry id fold into one `{before, after, ids}` record
+(templates carry no `entry_id`; it is restored from each id, and ids are sorted and
+unique). Readers accept both versions and replay them to identical state, digests
+and undo targets; a delta with no large group is still written as version 1, and a
+build that predates version 2 shows the document read-only from its previous
+generation. A publication naming every line of an 8,192-entry recording stores about
+0.3 MB of history instead of exceeding the 2 MiB per-operation budget.
+
 An individual delta larger than the history budget is rejected before publication
 with the exact nonundoable explanation. The explicit boolean
 `acknowledge_nonundoable=true` accepts that explanation for the same guarded
