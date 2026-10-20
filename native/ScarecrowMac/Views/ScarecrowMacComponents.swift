@@ -323,14 +323,14 @@ public enum ScarecrowMacCaptureRingAction: Equatable, Sendable {
 
     /// Resolves the ring's action from the capability flags the view model
     /// already publishes. `nil` means the ring is inert (for example while
-    /// processing, where the rail owns the available actions).
+    /// processing, where the rail owns the available actions, or while a Start
+    /// is pending: the ring keeps its Start look and reads Starting…, but offers
+    /// nothing until `canStart` allows it again).
     public static func resolve(
-        canPause: Bool, canResume: Bool, canStart: Bool,
-        isStartPending: Bool = false, isPausePending: Bool = false
+        canPause: Bool, canResume: Bool, canStart: Bool, isPausePending: Bool = false
     ) -> ScarecrowMacCaptureRingAction? {
         if canPause || isPausePending { return .pause }
         if canResume { return .resume }
-        if isStartPending { return .start }
         if canStart { return .start }
         return nil
     }

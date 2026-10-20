@@ -163,6 +163,27 @@ final class ScarecrowCaptureStartRoutingTests: XCTestCase {
         XCTAssertFalse(fixture.bridge.calls.contains { $0.name == "start" })
     }
 
+    func testStartReReadsTheWholeGateAfterTheMicrophonePrompt() async throws {
+        let permission = PromptHookPermission()
+        let fixture = Fixture(permission: permission)
+        defer { fixture.cleanup() }
+        try await fixture.hydrate(mode: "all")
+        XCTAssertTrue(fixture.model.canStart)
+        // Routing readback is lost while the prompt is up: connection and runtime are still fine.
+        permission.duringPrompt = { fixture.model.captureRefreshRequired = true }
+        fixture.model.start()
+        // The lost readback triggers a re-read; it fails too, so the selection stays unknown.
+        try await fixture.wait { fixture.bridge.calls.count == 2 }
+        fixture.bridge.reply(nil, command: "capture_snapshot", ok: false, state: .idle)
+        fixture.finish(1)
+        try await fixture.wait { !fixture.model.isStarting }
+        try await fixture.settleMetadata()
+        XCTAssertFalse(fixture.bridge.calls.contains { $0.name == "start" },
+                       "A gate that closed during the prompt must stop Start; calls: \(fixture.bridge.calls.map(\.name))")
+        XCTAssertFalse(fixture.model.canStart)
+        XCTAssertEqual(fixture.model.recorderAccess.label, "CHECK AUDIO")
+    }
+
     func testLegacyPeerStartDoesNotRequireCapturePreferenceReadback() async throws {
         let fixture = Fixture()
         defer { fixture.cleanup() }
@@ -181,8 +202,13 @@ final class ScarecrowCaptureStartRoutingTests: XCTestCase {
         let model: ScarecrowLocalRecorderViewModel
         private var finished = Set<Int>()
 
-        init() {
-            model = CaptureFakeBridge.model(bridge)
+        init(permission: (any ScarecrowMacMicrophonePermissionProviding)? = nil) {
+            if let permission {
+                model = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: permission)
+                model.connectionState = .connected
+            } else {
+                model = CaptureFakeBridge.model(bridge)
+            }
             model.runtimeState = .idle
             model.capabilities = ["capture_snapshot", "capture_preferences_update"]
         }
@@ -308,4 +334,15 @@ final class ScarecrowCaptureStartRoutingTests: XCTestCase {
     }
 
     private enum WaitFailure: Error { case timeout }
+
+    /// Grants access, running a hook first to change readiness while the prompt is up.
+    private final class PromptHookPermission: ScarecrowMacMicrophonePermissionProviding {
+        var recordingPermission: ScarecrowMacMicrophonePermissionState = .allowed
+        var duringPrompt: (@MainActor () -> Void)?
+
+        func requestRecordingPermission() async -> Bool {
+            await duringPrompt?()
+            return true
+        }
+    }
 }

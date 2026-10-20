@@ -3,16 +3,13 @@ import XCTest
 @_spi(Testing) import ScarecrowShared
 @testable import ScarecrowMac
 
-/// Characterization of every Capture readiness derivation, side by side.
+/// Every Capture readiness derivation, side by side.
 ///
 /// Start enablement (`canStart`, `startGateReason`), the blocked reason, the caption, the hint, the
-/// header badge (`recorderAccess`) and the ring action are derived separately and do not always
-/// agree. This table pins what each one answers today, row by row, so a consolidation can be proven
-/// behavior-preserving. The `testPinsCurrentBehaviorOwnerDecision...` rows record disagreements the
-/// owner has not decided on; they must keep passing unchanged and are NOT to be fixed here.
-///
-/// Known and intentionally unpinned: `start()` re-checks only connection and runtime after the
-/// microphone permission prompt resolves, not the routing notice, error or legacy admission.
+/// header badge (`recorderAccess`) and the ring action must agree: the badge never reads READY (or
+/// MIC ONLY or CONNECTED) while Start is off, and the ring offers Start only when `canStart` does.
+/// The `testAgreement...` rows cover the cases where they used to disagree. `start()` re-reading
+/// the whole gate after the microphone prompt is covered in `ScarecrowCaptureStartRoutingTests`.
 @MainActor
 final class ScarecrowCaptureReadinessCharacterizationTests: XCTestCase {
     /// One row's answers, as plain values so a mismatch prints the whole tuple.
@@ -33,6 +30,7 @@ final class ScarecrowCaptureReadinessCharacterizationTests: XCTestCase {
     }
 
     private static let status = "Preparing local recorder"
+    private static let micOff = "Microphone access is off.|Open Microphone Settings"
     private static let unknownSelection = "App selection unknown; refresh audio state before recording."
 
     // MARK: - Plain precedence rows
@@ -100,7 +98,7 @@ final class ScarecrowCaptureReadinessCharacterizationTests: XCTestCase {
             badge: "PREPARING", detail: Self.status, ring: nil))
         try check("starting", { $0.isStarting = true }, .init(
             canStart: false, gate: nil, blocked: nil, caption: nil,
-            hint: "Your transcript will appear here.", badge: "PREPARING", detail: Self.status, ring: .start))
+            hint: "Your transcript will appear here.", badge: "PREPARING", detail: Self.status, ring: nil))
     }
 
     func testRoutingNoticeRows() throws {
@@ -130,60 +128,77 @@ final class ScarecrowCaptureReadinessCharacterizationTests: XCTestCase {
             hint: "Press Start to capture this Mac.", badge: "NEEDS ACTION", detail: "late", ring: .pause))
         try check("starting beats routing notice", { $0.isStarting = true; $0.captureRefreshRequired = true }, .init(
             canStart: false, gate: "\(Self.unknownSelection)|Refresh", blocked: nil, caption: nil,
-            hint: "Your transcript will appear here.", badge: "PREPARING", detail: Self.status, ring: .start))
+            hint: "Your transcript will appear here.", badge: "PREPARING", detail: Self.status, ring: nil))
         try check("error beats routing notice", { $0.errorMessage = "e"; $0.captureRefreshRequired = true }, .init(
             canStart: false, gate: "\(Self.unknownSelection)|Refresh", blocked: "\(Self.unknownSelection)|Refresh",
             caption: "\(Self.unknownSelection)|Refresh", hint: "Select Refresh, then press Start.",
             badge: "NEEDS ACTION", detail: "e", ring: nil))
         try check("runtime error beats starting", { $0.runtimeState = .error; $0.isStarting = true }, .init(
             canStart: false, gate: "The recorder hit an error.|Restart Recorder", blocked: nil, caption: nil,
-            hint: "Your transcript will appear here.", badge: "NEEDS ACTION", detail: Self.status, ring: .start))
+            hint: "Your transcript will appear here.", badge: "NEEDS ACTION", detail: Self.status, ring: nil))
         try check("denied microphone with banner shown", {
             $0.microphonePermissionState = .denied
             $0.showsMicrophoneDeniedNotice = true
         }, .init(
-            canStart: true, gate: nil, blocked: "Microphone access is off.|Open Microphone Settings", caption: nil,
-            hint: "Select Open Microphone Settings, then press Start.", badge: "READY", detail: Self.status, ring: .start))
+            canStart: false, gate: Self.micOff, blocked: Self.micOff, caption: nil,
+            hint: "Select Open Microphone Settings, then press Start.", badge: "NEEDS ACTION",
+            detail: "Microphone access is off.", ring: nil))
     }
 
-    // MARK: - Disagreements: pin current behavior; owner decision
+    // MARK: - Agreement between the badge, the ring and Start
 
-    func testPinsCurrentBehaviorOwnerDecision1ReadyWhileLegacyAdmissionRuns() throws {
+    func testAgreement1LegacyAdmissionReadsChecking() throws {
         try check("legacy admission", { $0.isCheckingLegacyRecording = true }, .init(
             canStart: false, gate: "Checking a recording before reprocessing…",
             blocked: "Checking a recording before reprocessing…", caption: nil,
-            hint: "Start will be available shortly.", badge: "READY", detail: Self.status, ring: nil))
+            hint: "Start will be available shortly.", badge: "CHECKING",
+            detail: "Checking a recording before reprocessing…", ring: nil))
     }
 
-    func testPinsCurrentBehaviorOwnerDecision2ReadyWhileMicrophoneDenied() throws {
+    func testAgreement2DeniedMicrophoneNeedsActionAndDisablesStart() throws {
         try check("mic denied", { $0.microphonePermissionState = .denied }, .init(
-            canStart: true, gate: nil, blocked: "Microphone access is off.|Open Microphone Settings",
-            caption: "Microphone access is off.|Open Microphone Settings",
-            hint: "Select Open Microphone Settings, then press Start.", badge: "READY", detail: Self.status, ring: .start))
+            canStart: false, gate: Self.micOff, blocked: Self.micOff, caption: Self.micOff,
+            hint: "Select Open Microphone Settings, then press Start.", badge: "NEEDS ACTION",
+            detail: "Microphone access is off.", ring: nil))
+        try check("routing notice outranks mic denied", {
+            $0.microphonePermissionState = .denied
+            $0.captureRefreshRequired = true
+        }, .init(
+            canStart: false, gate: "\(Self.unknownSelection)|Refresh", blocked: "\(Self.unknownSelection)|Refresh",
+            caption: "\(Self.unknownSelection)|Refresh", hint: "Select Refresh, then press Start.",
+            badge: "CHECK AUDIO", detail: Self.unknownSelection, ring: nil))
     }
 
-    func testPinsCurrentBehaviorOwnerDecision3NeedsActionWithStartEnabled() throws {
+    func testAgreement3NonBlockingErrorLeavesBadgeAndStartToReadiness() throws {
         try check("any error text", { $0.errorMessage = "Synthetic failure" }, .init(
             canStart: true, gate: nil, blocked: nil, caption: nil,
-            hint: "Press Start to capture this Mac.", badge: "NEEDS ACTION", detail: "Synthetic failure", ring: .start))
+            hint: "Press Start to capture this Mac.", badge: "READY", detail: Self.status, ring: .start))
         try check("empty error text is ignored", { $0.errorMessage = "" }, .init(
             canStart: true, gate: nil, blocked: nil, caption: nil,
             hint: "Press Start to capture this Mac.", badge: "READY", detail: Self.status, ring: .start))
     }
 
-    func testPinsCurrentBehaviorOwnerDecision4CheckAudioWithStartEnabled() throws {
+    func testAgreement4UnconfirmedFilterIsMicOnlyAndPendingFilterDisablesStart() throws {
         let saved = "Selection saved; app filtering unavailable"
         for mode in ["include", "exclude"] {
-            try check("\(mode) not applied", { $0.captureSnapshot = try Self.snapshot(mode: mode) }, .init(
-                canStart: true, gate: nil, blocked: nil, caption: nil,
-                hint: "Press Start to capture this Mac.", badge: "CHECK AUDIO", detail: saved, ring: .start))
+            for state in ["unsupported", "failed"] {
+                try check("\(mode) \(state)", { $0.captureSnapshot = try Self.snapshot(mode: mode, routingState: state) }, .init(
+                    canStart: true, gate: nil, blocked: nil, caption: nil,
+                    hint: "Press Start to capture this Mac.", badge: "MIC ONLY",
+                    detail: state == "unsupported" ? saved : "App selection failed; system audio unavailable",
+                    ring: .start))
+            }
+            let pending = "Updating app selection before recording…"
+            try check("\(mode) pending", { $0.captureSnapshot = try Self.snapshot(mode: mode, routingState: "pending") }, .init(
+                canStart: false, gate: "\(pending)|Refresh", blocked: "\(pending)|Refresh", caption: "\(pending)|Refresh",
+                hint: "Select Refresh, then press Start.", badge: "CHECK AUDIO", detail: pending, ring: nil))
         }
         try check("exclude applied", { $0.captureSnapshot = try Self.snapshot(mode: "exclude", routingState: "active") }, .init(
             canStart: true, gate: nil, blocked: nil, caption: nil,
             hint: "Press Start to capture this Mac.", badge: "READY", detail: Self.status, ring: .start))
     }
 
-    func testPinsCurrentBehaviorOwnerDecision5MicOnlyWithStartEnabled() throws {
+    func testAgreement5MicOnlyKeepsStartEnabled() throws {
         try check("include without apps", { $0.captureSnapshot = try Self.snapshot(mode: "include", includeIDs: []) }, .init(
             canStart: true, gate: nil, blocked: nil, caption: nil,
             hint: "Press Start to capture this Mac.", badge: "MIC ONLY",
@@ -196,17 +211,20 @@ final class ScarecrowCaptureReadinessCharacterizationTests: XCTestCase {
             detail: "System audio off: app filtering unavailable", ring: .start))
     }
 
-    func testPinsCurrentBehaviorOwnerDecision6ConnectedUnverifiedWithStartEnabled() throws {
+    /// Not changed: a recorder without capture preferences can never report routing, so disabling
+    /// Start "until verified" would lock it out for good. The bridge delivers capabilities in the
+    /// same turn as `.connected`, so there is no transient unverified window to wait out.
+    func testAgreement6RecorderWithoutCapturePreferencesStaysStartable() throws {
         try check("no capture capabilities", { $0.capabilities = [] }, .init(
             canStart: true, gate: nil, blocked: nil, caption: nil,
             hint: "Press Start to capture this Mac.", badge: "CONNECTED",
             detail: "Capture readiness unverified", ring: .start))
     }
 
-    func testPinsCurrentBehaviorOwnerDecision7RingStartsWhilePendingEvenWhenCanStartIsFalse() throws {
+    func testAgreement7RingOffersNothingWhileStartIsPending() throws {
         try check("start pending", { $0.isStarting = true }, .init(
             canStart: false, gate: nil, blocked: nil, caption: nil,
-            hint: "Your transcript will appear here.", badge: "PREPARING", detail: Self.status, ring: .start))
+            hint: "Your transcript will appear here.", badge: "PREPARING", detail: Self.status, ring: nil))
     }
 
     // MARK: - Harness
@@ -228,7 +246,7 @@ final class ScarecrowCaptureReadinessCharacterizationTests: XCTestCase {
             hint: model.startHint, badge: access.label, detail: access.detail,
             ring: ScarecrowMacCaptureRingAction.resolve(
                 canPause: model.canPause, canResume: model.canResume, canStart: model.canStart,
-                isStartPending: model.isStarting, isPausePending: model.isPausing))
+                isPausePending: model.isPausing))
         XCTAssertEqual(actual, expected, "row '\(name)'", file: file, line: line)
         model.disconnect()
         for index in bridge.calls.indices where !bridge.completedCalls.contains(index) {

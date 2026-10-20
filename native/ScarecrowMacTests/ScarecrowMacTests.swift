@@ -149,7 +149,7 @@ final class ScarecrowMacTests: XCTestCase {
 
     func testDeniedMicrophonePermissionNeverSendsStart() async {
         let bridge = FakeBridge()
-        let permission = FakeMicrophonePermission(granted: false)
+        let permission = FakeMicrophonePermission(state: .notRequested, requestedState: .denied)
         let model = ScarecrowLocalRecorderViewModel(
             bridge: bridge, microphonePermission: permission)
         bridge.emitConnection(.connected)
@@ -1270,19 +1270,18 @@ final class ScarecrowMacTests: XCTestCase {
         XCTAssertNil(model.errorMessage)
     }
 
-    func testCaptureRingKeepsYellowStartPresentationWhileStartIsPending() {
-        XCTAssertEqual(
-            ScarecrowMacCaptureRingAction.resolve(
-                canPause: false, canResume: false, canStart: false, isStartPending: true),
-            .start)
+    func testCaptureRingOffersNoActionWhileStartIsPending() {
         XCTAssertNil(
             ScarecrowMacCaptureRingAction.resolve(
                 canPause: false, canResume: false, canStart: false))
+        XCTAssertEqual(
+            ScarecrowMacCaptureRingAction.title(for: nil, isStartPending: true, isPausePending: false),
+            "Starting…", "The inert ring keeps its Start look while the start runs")
     }
 
     func testStartLeaseClearsOnDeniedPermissionAndRecordingState() async {
         let bridge = FakeBridge()
-        let denied = FakeMicrophonePermission(granted: false)
+        let denied = FakeMicrophonePermission(state: .notRequested, requestedState: .denied)
         let model = ScarecrowLocalRecorderViewModel(bridge: bridge, microphonePermission: denied)
         bridge.emitConnection(.connected)
 

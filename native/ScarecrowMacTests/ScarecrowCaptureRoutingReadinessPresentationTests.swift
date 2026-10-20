@@ -90,7 +90,7 @@ final class ScarecrowCaptureRoutingReadinessPresentationTests: XCTestCase {
         let text = ScarecrowHostingAccessibility.text(in: mounted.host)
         XCTAssertTrue(text.contains("Selection saved; app filtering unavailable"))
         XCTAssertFalse(text.contains("App selection active"))
-        XCTAssertEqual(mounted.root.recorderAccess.label, "CHECK AUDIO")
+        XCTAssertEqual(mounted.root.recorderAccess.label, "MIC ONLY", "Start works, but app audio is not filtered")
         XCTAssertFalse(text.contains("READY"))
         XCTAssertTrue(mounted.model.canStart, "Settled saved intent remains startable without claiming applied filtering")
         try attachRender(mounted.host, name: "capture-idle-filter-unavailable.png")
