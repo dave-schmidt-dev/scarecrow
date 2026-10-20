@@ -505,14 +505,27 @@ class CATapRoutingBinding:
         }
 
 
-def strict_process_observations(api=None) -> list[AppObservation]:
+def strict_process_observations(api=None, *, app_resolver=None) -> list[AppObservation]:
     """Observe complete process identities, retaining nullable output activity.
 
     Injection is mandatory in hermetic checks. The default library is loaded
     only if a separately qualified caller explicitly invokes this function.
+
+    Each row also carries its top-level ``.app`` bundle identity when the process
+    path resolves (REAL-ROUTE M5 grouping). ``app_resolver`` maps a pid to
+    ``(bundle id, name)`` or ``None``; it defaults to the real libproc lookup only
+    with the real HAL, and an injected ``api`` may supply
+    ``get_audio_process_app_bundle``. A failed lookup leaves the row ungrouped.
     """
     if api is None:
         from scarecrow import _coreaudio as api
+        from scarecrow.app_bundle_resolver import make_app_resolver
+
+        app_resolver = app_resolver or make_app_resolver()
+    else:
+        app_resolver = app_resolver or getattr(
+            api, "get_audio_process_app_bundle", None
+        )
     try:
         objects = api.get_audio_process_list(require_complete=True)
         if len(objects) > MAX_APP_OBSERVATIONS:
@@ -535,6 +548,12 @@ def strict_process_observations(api=None) -> list[AppObservation]:
             activity = api.get_uint32_property(
                 object_id, api.PROP_PROCESS_IS_RUNNING_OUTPUT
             )
+            container = None
+            if app_resolver is not None and type(pid) is int and pid > 0:
+                try:
+                    container = app_resolver(pid)
+                except Exception:
+                    container = None  # grouping is best effort, never fatal
             rows.append(
                 AppObservation.parse(
                     {
@@ -542,6 +561,8 @@ def strict_process_observations(api=None) -> list[AppObservation]:
                         "bundle_id": bundle_id,
                         "running": True,
                         "output_active": None if activity is None else bool(activity),
+                        "app_bundle_id": container[0] if container else None,
+                        "app_name": container[1] if container else None,
                     }
                 )
             )

@@ -96,14 +96,21 @@ def compile_description(
         raise ValueError("existing tap identity unavailable")
     desired = validate_preferences(preferences.to_dict(), self_bundle_ids=self_ids)
     exclusive = desired.routing_mode != "include"
+    # The picker selects top-level apps; the tap needs each app's own bundle id
+    # plus every observed helper id inside it (browser and conferencing helpers).
+    revision = snapshot["revision"]
     bundles = (
-        desired.include_bundle_ids
+        inventory.routing_bundle_ids(
+            desired.include_bundle_ids, expected_revision=revision
+        )
         if not exclusive
         else tuple(
             sorted(
                 self_ids
                 | set(
-                    desired.exclude_bundle_ids
+                    inventory.routing_bundle_ids(
+                        desired.exclude_bundle_ids, expected_revision=revision
+                    )
                     if desired.routing_mode == "exclude"
                     else ()
                 )

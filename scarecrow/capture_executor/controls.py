@@ -476,11 +476,16 @@ class CaptureControlsMixin:
                     ):
                         return result
                     mode = "include" if not exclusive else "exclude" if ids else "all"
+                    # The tap carries each app's helper ids too; the picker and
+                    # the wire validator compare top-level selections.
+                    inventory = self._app_inventory
                     applied = {
                         "routing_mode": mode,
-                        "include_bundle_ids": list(ids) if mode == "include" else [],
-                        "exclude_bundle_ids": sorted(
-                            set(ids) - self._app_inventory.self_bundle_ids
+                        "include_bundle_ids": inventory.selection_from_routing(ids)
+                        if mode == "include"
+                        else [],
+                        "exclude_bundle_ids": inventory.selection_from_routing(
+                            set(ids) - inventory.self_bundle_ids
                         )
                         if mode == "exclude"
                         else [],

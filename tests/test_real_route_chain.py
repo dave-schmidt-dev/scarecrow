@@ -222,6 +222,51 @@ async def test_only_app_chain_applies_include_after_writer_acknowledgement(env):
         assert env.hal.descriptions[tap].fields["exclusive"] is False
 
 
+PARENT = "com.example.chat"
+HELPER = "com.example.chat.helper"
+
+
+def _grouped_rows():
+    """A parent that never reports audio itself plus one helper inside its bundle."""
+    return [
+        AppObservation(HELPER, 112, app_bundle_id=PARENT, app_name="Chat"),
+        AppObservation(APP, 111),
+    ]
+
+
+@pytest.mark.parametrize("mode", ["include", "exclude"])
+async def test_helper_grouped_selection_routes_the_full_set_and_publishes_the_pick(
+    env, mode
+):
+    env.monkeypatch.setattr(
+        "scarecrow.tap_routing_binding.strict_process_observations", _grouped_rows
+    )
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        _prepare(owner)
+        field = f"{mode}_bundle_ids"
+        response = owner._runtime.dispatch(
+            command(
+                "capture_preferences_update",
+                changes={"routing_mode": mode, field: [PARENT]},
+                expected_revision=0,
+                routing_details_version=1,
+            )
+        )
+        assert response.ok, response.error
+        _burst(owner)
+        details = _details(owner)
+        assert details["state"] == "active", details
+        # The tap carries parent and helper; the readback compared the full set.
+        tap = owner._aec_capture._handle.tap_id
+        written = set(env.hal.descriptions[tap].fields["bundles"])
+        assert {PARENT, HELPER} <= written
+        assert env.hal.descriptions[tap].fields["exclusive"] is (mode == "exclude")
+        # The picker's selection is what is published, matching saved preferences.
+        assert details["applied"][field] == [PARENT]
+        assert details["desired"][field] == [PARENT]
+        assert owner._tap_routing.diagnostic()["state"] == "verified"
+
+
 async def test_restoring_all_after_a_filter_is_verified_before_it_is_applied(env):
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
         _prepare(owner)
