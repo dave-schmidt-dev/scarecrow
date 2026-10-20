@@ -1,0 +1,1067 @@
+{
+  "modules": {
+    "scarecrow": {
+      "constants": [
+        [
+          "TELEMETRY_OFF_ENV",
+          [
+            [
+              "HF_HUB_DISABLE_TELEMETRY",
+              "1"
+            ],
+            [
+              "OTEL_SDK_DISABLED",
+              "true"
+            ],
+            [
+              "PYANNOTE_METRICS_ENABLED",
+              "false"
+            ]
+          ]
+        ]
+      ]
+    },
+    "scarecrow.meeting_types": {
+      "constants": [
+        [
+          "MEETING_TYPES",
+          [
+            "class",
+            "general",
+            "work"
+          ]
+        ]
+      ]
+    },
+    "scarecrow.mic_speaker_defaults": {
+      "constants": [
+        [
+          "MAX_MIC_SPEAKER_DEFAULTS",
+          12
+        ],
+        [
+          "MAX_MIC_SPEAKER_NAME_LENGTH",
+          80
+        ],
+        [
+          "MAX_SESSION_START_BYTES",
+          16384
+        ]
+      ]
+    },
+    "scarecrow.native_bridge.framing": {
+      "constants": [
+        [
+          "BRIDGE_PROTOCOL",
+          "scarecrow.native.bridge"
+        ],
+        [
+          "BRIDGE_VERSION",
+          1
+        ],
+        [
+          "DEFAULT_CLIENT_IDLE_TIMEOUT",
+          30.0
+        ],
+        [
+          "DEFAULT_HANDSHAKE_TIMEOUT",
+          10.0
+        ],
+        [
+          "DEFAULT_OUTBOUND_CAPACITY",
+          256
+        ],
+        [
+          "DEFAULT_RESTART_LIMIT",
+          3
+        ],
+        [
+          "DEFAULT_RESTART_WINDOW",
+          60.0
+        ],
+        [
+          "MAX_FRAME_BYTES",
+          262144
+        ],
+        [
+          "METER_SERVICE_INTERVAL",
+          16
+        ],
+        [
+          "RUNTIME_PROTOCOL",
+          "scarecrow.native.runtime"
+        ],
+        [
+          "RUNTIME_VERSION",
+          1
+        ],
+        [
+          "SHUTDOWN_WAIT_TIMEOUT",
+          1.0
+        ],
+        [
+          "VOICE_CLIP_COMMANDS",
+          [
+            "voice_clip_cancel",
+            "voice_clip_open",
+            "voice_clip_page"
+          ]
+        ],
+        [
+          "WRITER_JOIN_TIMEOUT",
+          1.0
+        ]
+      ],
+      "fixtures": [
+        [
+          "capture_preferences_update.json",
+          {
+            "exchanges": [
+              {
+                "reply": {
+                  "decoded_sha256": "647066563b71119569dd157b00ef5c999bbd32b86e068f727ea351f5b8f25594",
+                  "encoded_bytes": 1346,
+                  "encoded_sha256": "2b1887cd5f2cd512ceacbbd0e8774a42f140dadf32d4163206533bc704dbb61d"
+                },
+                "request": {
+                  "decoded_sha256": "b088881752e0d45199d370106f671e22234bda1d19f07f84e98aabd3f3e9a2a6",
+                  "encoded_bytes": 251,
+                  "encoded_sha256": "782c910eb8c0c6cc847fe9a2e700037230eac9d07479f8df2e48aaa010c66144"
+                }
+              }
+            ]
+          }
+        ],
+        [
+          "capture_snapshot.json",
+          {
+            "exchanges": [
+              {
+                "reply": {
+                  "decoded_sha256": "0edbaa3d735d5497d5d7a3b2fac4c51d7ec884ceacef7c5231815c6035c72119",
+                  "encoded_bytes": 1338,
+                  "encoded_sha256": "8de1723156145585dfc63fede813a08bffc1cbdcb853e7188dfbd3aec3bee686"
+                },
+                "request": {
+                  "decoded_sha256": "02819bac62f594f48d5ae3e5c660dcb4ea41afa17bbcc67bb1c646811433aac4",
+                  "encoded_bytes": 189,
+                  "encoded_sha256": "7ab67154df22127e790929846cbe3d187c24f6111e44c10018c041e036521214"
+                }
+              }
+            ]
+          }
+        ],
+        [
+          "component_status.json",
+          {
+            "exchanges": [
+              {
+                "reply": {
+                  "decoded_sha256": "ce391301137df7560db6a99a5e2993017ce56e65a9c0cc5dfec9a4426c0d6721",
+                  "encoded_bytes": 600,
+                  "encoded_sha256": "9d9b908f12bc67d50133fbe831237b484b40a3be37ca721ceb15bc0f86b58639"
+                },
+                "request": {
+                  "decoded_sha256": "9156021945797e06f244b09bc70746e56b7f74d1fa94f78499c73fc2df118a5c",
+                  "encoded_bytes": 201,
+                  "encoded_sha256": "b080dbf52bf04b0b988a63e522a02fa4fda027f5d00e0d2a4b94d08bac417798"
+                }
+              }
+            ]
+          }
+        ],
+        [
+          "hello.json",
+          {
+            "exchanges": [
+              {
+                "reply": {
+                  "decoded_sha256": "02caa13941c486e22240ec1c15831c2aacf6333c8a02cc0f1f2c378d7d7f692e",
+                  "encoded_bytes": 622,
+                  "encoded_sha256": "66613cbbce6b9dfba2eb48b59886abda62eaf316a86e9a1115d0786d7bec8f28"
+                },
+                "request": {
+                  "decoded_sha256": "ba98d615bc28fb4374c83b1e810cd518e5268d6bba72b54ddb6197d8cc28f5d3",
+                  "encoded_bytes": 149,
+                  "encoded_sha256": "cd02d961fc008833a874352c0e1a46b0ed8d362f8c992fc652f9a88cb9a13cd8"
+                }
+              }
+            ]
+          }
+        ],
+        [
+          "live_speaker_op_participant_metadata.json",
+          {
+            "exchanges": [
+              {
+                "reply": {
+                  "decoded_sha256": "1be4c6dfb1b71a004f78ec1e4bcee9437cc6f3f78086c87b1a36a66a077db229",
+                  "encoded_bytes": 865,
+                  "encoded_sha256": "5a92bc6c8f3253b1deec58214c650ffe5955d400c660d7ed6c56459dc8372d04"
+                },
+                "request": {
+                  "decoded_sha256": "0459683fe532d91fc7715c71e6f2271352430c8e93c5c1472a0138033b695219",
+                  "encoded_bytes": 176,
+                  "encoded_sha256": "487da841a27be3ccd5febd437b6efbec323ffaa8e9e9943240a19b7e3949bae8"
+                }
+              },
+              {
+                "reply": {
+                  "decoded_sha256": "9e84d187f462f4beca856c7b791fc47d767aae3c585b9aac963afbb7010d2f69",
+                  "encoded_bytes": 1231,
+                  "encoded_sha256": "e708a6128217347d8bc37374ee641f0f53c6a321cd8b0f00901c8a60b657fbf6"
+                },
+                "request": {
+                  "decoded_sha256": "20f379e4139bb78769a41114ec2bf43c81cc3e66df54ddb60cd9513e67e1dcb3",
+                  "encoded_bytes": 599,
+                  "encoded_sha256": "0e6a905be03116b76d7985017e7f7cb89e9652cf814eb38da8239cbaad98240a"
+                }
+              }
+            ]
+          }
+        ],
+        [
+          "recording_document_read.json",
+          {
+            "exchanges": [
+              {
+                "reply": {
+                  "decoded_sha256": "8da6e9a35564765babcb534afbb5f34393abb0d32acb0f675a89dd83d95eb326",
+                  "encoded_bytes": 2817,
+                  "encoded_sha256": "59a4480467feb75c1344addf827bf9f281ed8fde3a6ab6695cec2aa088d4307d"
+                },
+                "request": {
+                  "decoded_sha256": "3e56b4ef50b26e6453a475a08c26d1044603ae964d4c3cb7edfe3c90349fc0dc",
+                  "encoded_bytes": 289,
+                  "encoded_sha256": "1466036ff01041f0623a141cc531aa7c9c339f0161d710800f267175fb0f6353"
+                }
+              }
+            ]
+          }
+        ],
+        [
+          "recording_edit.json",
+          {
+            "exchanges": [
+              {
+                "reply": {
+                  "decoded_sha256": "2098eb5f78804b5d5a18edc09b6c99e243e2b84d6316469cb96b0ef3019ff544",
+                  "encoded_bytes": 462,
+                  "encoded_sha256": "d0be093a75884ab1821032780b9b89a67f928353ef7d21578374283f4d0395c9"
+                },
+                "request": {
+                  "decoded_sha256": "0bc5fe0ae9a4122743c0423ced170b0f233667a70f4b9062ceb68bab2f6d566f",
+                  "encoded_bytes": 607,
+                  "encoded_sha256": "f2ebf31df3e3681465526e8fa2aaf42c748975495c54e9a3cd804b6791b80f8e"
+                }
+              },
+              {
+                "reply": {
+                  "decoded_sha256": "bf95c26e8ca4bd27d0ef9b174b8bdfdf0a473094f5923e305e06e7086ff9609e",
+                  "encoded_bytes": 462,
+                  "encoded_sha256": "dd08ea6d3f2fb0722e11143ec601e09814d50c469c485cf847a912e68fed0dd4"
+                },
+                "request": {
+                  "decoded_sha256": "80de69cec801d6a2a9e3040353e18b8c5b1145c78fd6a0f2b437c27f3eceb5d8",
+                  "encoded_bytes": 598,
+                  "encoded_sha256": "0ae6515e0abc36eaf08bd79d1ab455ef2412287056d6647ba6bdb772d80f1bc6"
+                }
+              },
+              {
+                "reply": {
+                  "decoded_sha256": "4b74b42fc9201d970209f0586095e03fde460894ca3196d4b49b893518ba5ffd",
+                  "encoded_bytes": 462,
+                  "encoded_sha256": "085c6bff84d545c154af6aba5c300873d508ebe72c491e6f811b12ebdf21ccb1"
+                },
+                "request": {
+                  "decoded_sha256": "3962b5aeda1ab3029cd4862aadd9cd16e67d863b10731277fd358c6650b51da2",
+                  "encoded_bytes": 618,
+                  "encoded_sha256": "dc01fc8953c644f54c7d2cb97b82fb1599a1cb83eedfad6efa27d61d58837ef1"
+                }
+              },
+              {
+                "reply": {
+                  "decoded_sha256": "973ec639c33cb35c25f41fd66e0982f24341cd5bb3a26072f27c2d2d8ffd62cc",
+                  "encoded_bytes": 462,
+                  "encoded_sha256": "196737bca34c31dc0643685053f7512b5b33a2b0f8578b4faa037f351a8382e1"
+                },
+                "request": {
+                  "decoded_sha256": "2adbfcc76f5e0821300c97b462f09f9e110162b00200e055f2aa3a869ef4819e",
+                  "encoded_bytes": 572,
+                  "encoded_sha256": "9b361bdbef01f8c8af65d0a7cc068ee34148669dfd36e09af9c77d4b29a66ce4"
+                }
+              },
+              {
+                "reply": {
+                  "decoded_sha256": "6bf3fbf30c0237d4ea47859f43abdbc76a6f681db8fb145042f4665459b93b83",
+                  "encoded_bytes": 4659,
+                  "encoded_sha256": "675b3ae59a80ac856252ec6fb81cf5ee7aa079cc4162d3d2bca9f81a3464e7ae"
+                },
+                "request": {
+                  "decoded_sha256": "fad90644492d86c7396cafef86de13ab5bce093a18d25387e71e46e9d9b834b5",
+                  "encoded_bytes": 289,
+                  "encoded_sha256": "675cd609283b75772f967dc0a709bce812636faab31561a366995ee306cff772"
+                }
+              }
+            ]
+          }
+        ],
+        [
+          "recording_report_templates.json",
+          {
+            "exchanges": [
+              {
+                "reply": {
+                  "decoded_sha256": "0c8dbccbc617259c44eba35db864a474c724b39588df50a9483db2e202328655",
+                  "encoded_bytes": 1019,
+                  "encoded_sha256": "b532a928a9a0a0c739683a5ebf4976446e3b4bc2f4a6d0fd5cdad7af4a457472"
+                },
+                "request": {
+                  "decoded_sha256": "a77d9ba88180adf5c719623ce8668c00960c79d328bf432b7b510d5f7034bbe1",
+                  "encoded_bytes": 234,
+                  "encoded_sha256": "53d6139af84d85bbe5ab104172a9eaaaffc537634700710f869fb601e84d7ce6"
+                }
+              }
+            ]
+          }
+        ],
+        [
+          "recording_trash_status.json",
+          {
+            "exchanges": [
+              {
+                "reply": {
+                  "decoded_sha256": "4e8c19bb455cd79fdd0ac47cbb7df4bc910c57fe775593fc9f3ab87f2c0206c4",
+                  "encoded_bytes": 258,
+                  "encoded_sha256": "ba91b8290c848bfcdb753259a29b7dcbfcc72bababb304f1074826865d65c8dd"
+                },
+                "request": {
+                  "decoded_sha256": "8587112e1a08b90fa9f8c59c1d360f7853634b6a1ba57b4ac3591cf7f12162a8",
+                  "encoded_bytes": 230,
+                  "encoded_sha256": "6274e7e6e907cced6683b6c3b8352f1efdefd4bcaf2b6297f70fe45f76e575b4"
+                }
+              }
+            ]
+          }
+        ],
+        [
+          "recording_undo.json",
+          {
+            "exchanges": [
+              {
+                "reply": {
+                  "decoded_sha256": "fa32cdc4c701f06c7fb1fb775e30e4b732491a3e184187148f1c445c520de234",
+                  "encoded_bytes": 465,
+                  "encoded_sha256": "30c30f75d195c7aba30880b1e430d71c4f21cecb2da3c974f8977749c2f8e45b"
+                },
+                "request": {
+                  "decoded_sha256": "0cdd26d7c602231f6140d89d617fa43fcb5cd31e5f5e813e61139fd645424542",
+                  "encoded_bytes": 610,
+                  "encoded_sha256": "b857095777b7b7c5138f23ff01b58d8cb6954fb289f988010a9b8223d012e942"
+                }
+              },
+              {
+                "reply": {
+                  "decoded_sha256": "abba94f49229e4e78a46fdf62446dae2d6502bf46a22f788022d9b48acab2c98",
+                  "encoded_bytes": 462,
+                  "encoded_sha256": "c25b98f15b3aa7d955a9668c373790b06492ec0abf6dd1b14898d9ce4f72b272"
+                },
+                "request": {
+                  "decoded_sha256": "e59d8033da735f8b2d99d3f58ca96732db5006cf21cc469ae22cb2e9f540e809",
+                  "encoded_bytes": 397,
+                  "encoded_sha256": "42a90f0baec4a509dab276945c7485ecfbc770ad361971dc26b3a5d65f639c47"
+                }
+              },
+              {
+                "reply": {
+                  "decoded_sha256": "445c1914d74edfbf00fb7aaeb31db01daf5a887c3850a5a8e87cabe420986309",
+                  "encoded_bytes": 3576,
+                  "encoded_sha256": "e36c991fd24dd18fa7dc2fe95e71927254a58dcb7c22074967f95d61ac089de0"
+                },
+                "request": {
+                  "decoded_sha256": "b45e6104c4a7c7155fea2dd771606459c8e4c6122c888a3cdb2bce9d074e6dae",
+                  "encoded_bytes": 289,
+                  "encoded_sha256": "aacf50a032472cb1344fefbb2a4ae597f2079f34b8a670d72c985d6ab567c9be"
+                }
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    "scarecrow.runtime_protocol": {
+      "constants": [
+        [
+          "ARCHIVE_COMMANDS",
+          [
+            "archive_job_admit",
+            "archive_job_cancel",
+            "archive_job_start",
+            "archive_job_status",
+            "recording_document",
+            "recording_edit",
+            "recording_export",
+            "recording_read",
+            "recording_report_cancel",
+            "recording_report_status",
+            "recording_report_submit",
+            "recording_report_templates",
+            "recording_search",
+            "recording_snapshot",
+            "recording_summary_admit",
+            "recording_summary_list",
+            "recording_summary_read",
+            "recording_summary_select",
+            "recording_trash_move",
+            "recording_trash_prepare",
+            "recording_trash_reconcile",
+            "recording_trash_result",
+            "recording_trash_status",
+            "recording_undo",
+            "recording_voice_assign",
+            "recording_voice_read"
+          ]
+        ],
+        [
+          "CAPTURE_ROUTING_DETAILS_CAPABILITY",
+          "capture_routing_details_v1"
+        ],
+        [
+          "COMPONENT_COMMANDS",
+          [
+            "component_clear",
+            "component_inspect",
+            "component_list",
+            "component_select",
+            "component_settings",
+            "component_status"
+          ]
+        ],
+        [
+          "DEFAULT_EVENT_CAPACITY",
+          256
+        ],
+        [
+          "MAX_DECISION_WAIT_SECONDS",
+          300.0
+        ],
+        [
+          "MAX_EVENT_TEXT",
+          16384
+        ],
+        [
+          "MAX_PROCESSING_STEP_TEXT",
+          200
+        ],
+        [
+          "PROCESSING_CONTROL_FILENAME",
+          ".native-processing-control.json"
+        ],
+        [
+          "PROCESSING_STEP_HEARTBEAT_SECONDS",
+          5.0
+        ],
+        [
+          "PROCESSING_STEP_ORDER",
+          [
+            "admission",
+            "compress",
+            "diarize",
+            "speaker_review",
+            "generate",
+            "review",
+            "publish"
+          ]
+        ],
+        [
+          "RUNTIME_PROTOCOL",
+          "scarecrow.native.runtime"
+        ],
+        [
+          "RUNTIME_VERSION",
+          1
+        ],
+        [
+          "TERMINAL_STEP_STATES",
+          [
+            "done",
+            "failed",
+            "skipped"
+          ]
+        ],
+        [
+          "VOICE_CLIP_COMMANDS",
+          [
+            "voice_clip_cancel",
+            "voice_clip_open",
+            "voice_clip_page"
+          ]
+        ],
+        [
+          "VOICE_INFERENCE_COMMANDS",
+          [
+            "recording_voice_reference",
+            "voice_inference_cancel",
+            "voice_inference_status",
+            "voice_inference_stop",
+            "voice_inference_submit"
+          ]
+        ]
+      ],
+      "enums": [
+        [
+          "CommandName",
+          [
+            [
+              "ANNOTATIONS",
+              "annotations"
+            ],
+            [
+              "ANNOTATION_DELETE",
+              "annotation_delete"
+            ],
+            [
+              "ANNOTATION_UPDATE",
+              "annotation_update"
+            ],
+            [
+              "ARCHIVE_JOB_ADMIT",
+              "archive_job_admit"
+            ],
+            [
+              "ARCHIVE_JOB_CANCEL",
+              "archive_job_cancel"
+            ],
+            [
+              "ARCHIVE_JOB_START",
+              "archive_job_start"
+            ],
+            [
+              "ARCHIVE_JOB_STATUS",
+              "archive_job_status"
+            ],
+            [
+              "CAPTURE_INVENTORY",
+              "capture_inventory"
+            ],
+            [
+              "CAPTURE_PREFERENCES",
+              "capture_preferences"
+            ],
+            [
+              "CAPTURE_PREFERENCES_UPDATE",
+              "capture_preferences_update"
+            ],
+            [
+              "CAPTURE_SNAPSHOT",
+              "capture_snapshot"
+            ],
+            [
+              "COMPONENT_CLEAR",
+              "component_clear"
+            ],
+            [
+              "COMPONENT_INSPECT",
+              "component_inspect"
+            ],
+            [
+              "COMPONENT_LIST",
+              "component_list"
+            ],
+            [
+              "COMPONENT_SELECT",
+              "component_select"
+            ],
+            [
+              "COMPONENT_SETTINGS",
+              "component_settings"
+            ],
+            [
+              "COMPONENT_STATUS",
+              "component_status"
+            ],
+            [
+              "CONTEXT",
+              "context"
+            ],
+            [
+              "DECISION",
+              "decision"
+            ],
+            [
+              "DISCARD",
+              "discard"
+            ],
+            [
+              "DISCARD_PROCESSING",
+              "discard_processing"
+            ],
+            [
+              "FLUSH",
+              "flush"
+            ],
+            [
+              "GAIN",
+              "gain"
+            ],
+            [
+              "HEARTBEAT",
+              "heartbeat"
+            ],
+            [
+              "INPUT_DEVICES",
+              "input_devices"
+            ],
+            [
+              "LIVE_SPEAKER_OP",
+              "live_speaker_op"
+            ],
+            [
+              "LIVE_SUMMARY_SNAPSHOT",
+              "live_summary_snapshot"
+            ],
+            [
+              "MUTE",
+              "mute"
+            ],
+            [
+              "NAME",
+              "name"
+            ],
+            [
+              "NOTE",
+              "note"
+            ],
+            [
+              "PAUSE",
+              "pause"
+            ],
+            [
+              "RECORDING_DOCUMENT",
+              "recording_document"
+            ],
+            [
+              "RECORDING_EDIT",
+              "recording_edit"
+            ],
+            [
+              "RECORDING_EXPORT",
+              "recording_export"
+            ],
+            [
+              "RECORDING_READ",
+              "recording_read"
+            ],
+            [
+              "RECORDING_REPORT_CANCEL",
+              "recording_report_cancel"
+            ],
+            [
+              "RECORDING_REPORT_STATUS",
+              "recording_report_status"
+            ],
+            [
+              "RECORDING_REPORT_SUBMIT",
+              "recording_report_submit"
+            ],
+            [
+              "RECORDING_REPORT_TEMPLATES",
+              "recording_report_templates"
+            ],
+            [
+              "RECORDING_SEARCH",
+              "recording_search"
+            ],
+            [
+              "RECORDING_SNAPSHOT",
+              "recording_snapshot"
+            ],
+            [
+              "RECORDING_SUMMARY_ADMIT",
+              "recording_summary_admit"
+            ],
+            [
+              "RECORDING_SUMMARY_LIST",
+              "recording_summary_list"
+            ],
+            [
+              "RECORDING_SUMMARY_READ",
+              "recording_summary_read"
+            ],
+            [
+              "RECORDING_SUMMARY_SELECT",
+              "recording_summary_select"
+            ],
+            [
+              "RECORDING_TRASH_MOVE",
+              "recording_trash_move"
+            ],
+            [
+              "RECORDING_TRASH_PREPARE",
+              "recording_trash_prepare"
+            ],
+            [
+              "RECORDING_TRASH_RECONCILE",
+              "recording_trash_reconcile"
+            ],
+            [
+              "RECORDING_TRASH_RESULT",
+              "recording_trash_result"
+            ],
+            [
+              "RECORDING_TRASH_STATUS",
+              "recording_trash_status"
+            ],
+            [
+              "RECORDING_UNDO",
+              "recording_undo"
+            ],
+            [
+              "RECORDING_VOICE_ASSIGN",
+              "recording_voice_assign"
+            ],
+            [
+              "RECORDING_VOICE_READ",
+              "recording_voice_read"
+            ],
+            [
+              "RECORDING_VOICE_REFERENCE",
+              "recording_voice_reference"
+            ],
+            [
+              "RECOVER",
+              "recover"
+            ],
+            [
+              "RESUME",
+              "resume"
+            ],
+            [
+              "SHUTDOWN",
+              "shutdown"
+            ],
+            [
+              "SKIP_PROCESSING",
+              "skip_processing"
+            ],
+            [
+              "SPEAKER",
+              "speaker"
+            ],
+            [
+              "SPEAKER_RECALL",
+              "speaker_recall"
+            ],
+            [
+              "START",
+              "start"
+            ],
+            [
+              "STATUS",
+              "status"
+            ],
+            [
+              "STOP",
+              "stop"
+            ],
+            [
+              "STOP_WITHOUT_SUMMARY",
+              "stop_without_summary"
+            ],
+            [
+              "SWITCH_INPUT",
+              "switch_input"
+            ],
+            [
+              "TASK",
+              "task"
+            ],
+            [
+              "VOICE_CLIP_CANCEL",
+              "voice_clip_cancel"
+            ],
+            [
+              "VOICE_CLIP_OPEN",
+              "voice_clip_open"
+            ],
+            [
+              "VOICE_CLIP_PAGE",
+              "voice_clip_page"
+            ],
+            [
+              "VOICE_INFERENCE_CANCEL",
+              "voice_inference_cancel"
+            ],
+            [
+              "VOICE_INFERENCE_STATUS",
+              "voice_inference_status"
+            ],
+            [
+              "VOICE_INFERENCE_STOP",
+              "voice_inference_stop"
+            ],
+            [
+              "VOICE_INFERENCE_SUBMIT",
+              "voice_inference_submit"
+            ]
+          ]
+        ],
+        [
+          "DecisionKind",
+          [
+            [
+              "SPEAKER",
+              "speaker"
+            ],
+            [
+              "SUMMARY",
+              "summary"
+            ],
+            [
+              "TASK",
+              "task"
+            ]
+          ]
+        ],
+        [
+          "EventName",
+          [
+            [
+              "DECISION_REQUEST",
+              "decision_request"
+            ],
+            [
+              "DECISION_RESULT",
+              "decision_result"
+            ],
+            [
+              "ERROR",
+              "error"
+            ],
+            [
+              "LIFECYCLE",
+              "lifecycle"
+            ],
+            [
+              "LIVE_SPEAKERS",
+              "live_speakers"
+            ],
+            [
+              "LIVE_SPEAKERS_DELTA",
+              "live_speakers_delta"
+            ],
+            [
+              "LIVE_SUMMARY",
+              "live_summary"
+            ],
+            [
+              "METER",
+              "meter"
+            ],
+            [
+              "PIPELINE_FINISHED",
+              "pipeline_finished"
+            ],
+            [
+              "PROCESSING_STEP",
+              "processing_step"
+            ],
+            [
+              "RECORDING_LIVE",
+              "recording_live"
+            ],
+            [
+              "STATE",
+              "state"
+            ],
+            [
+              "STATUS",
+              "status"
+            ],
+            [
+              "TRANSCRIPT",
+              "transcript"
+            ],
+            [
+              "TRANSCRIPT_FORMAT",
+              "transcript_format"
+            ],
+            [
+              "WARNING",
+              "warning"
+            ]
+          ]
+        ],
+        [
+          "ProcessingStepName",
+          [
+            [
+              "ADMISSION",
+              "admission"
+            ],
+            [
+              "COMPRESS",
+              "compress"
+            ],
+            [
+              "DIARIZE",
+              "diarize"
+            ],
+            [
+              "GENERATE",
+              "generate"
+            ],
+            [
+              "PUBLISH",
+              "publish"
+            ],
+            [
+              "REVIEW",
+              "review"
+            ],
+            [
+              "SPEAKER_REVIEW",
+              "speaker_review"
+            ]
+          ]
+        ],
+        [
+          "ProcessingStepState",
+          [
+            [
+              "DONE",
+              "done"
+            ],
+            [
+              "FAILED",
+              "failed"
+            ],
+            [
+              "PENDING",
+              "pending"
+            ],
+            [
+              "RUNNING",
+              "running"
+            ],
+            [
+              "SKIPPED",
+              "skipped"
+            ],
+            [
+              "WAITING",
+              "waiting"
+            ]
+          ]
+        ],
+        [
+          "RuntimeErrorCode",
+          [
+            [
+              "BUSY",
+              "busy"
+            ],
+            [
+              "CAPTURE_FAILURE",
+              "capture_failure"
+            ],
+            [
+              "DOCUMENT_CAPACITY",
+              "document_capacity"
+            ],
+            [
+              "DOCUMENT_VALIDATION",
+              "document_validation"
+            ],
+            [
+              "INVALID_COMMAND",
+              "invalid_command"
+            ],
+            [
+              "INVALID_STATE",
+              "invalid_state"
+            ],
+            [
+              "SHUTTING_DOWN",
+              "shutting_down"
+            ],
+            [
+              "STALE",
+              "stale"
+            ],
+            [
+              "TIMEOUT",
+              "timeout"
+            ],
+            [
+              "UNAVAILABLE",
+              "unavailable"
+            ]
+          ]
+        ],
+        [
+          "RuntimeState",
+          [
+            [
+              "DISCARDED",
+              "discarded"
+            ],
+            [
+              "ERROR",
+              "error"
+            ],
+            [
+              "IDLE",
+              "idle"
+            ],
+            [
+              "PAUSED",
+              "paused"
+            ],
+            [
+              "PROCESSING",
+              "processing"
+            ],
+            [
+              "RECORDING",
+              "recording"
+            ],
+            [
+              "STOPPED",
+              "stopped"
+            ]
+          ]
+        ]
+      ],
+      "exports": [
+        "ARCHIVE_COMMANDS",
+        "CommandName",
+        "DEFAULT_EVENT_CAPACITY",
+        "DecisionKind",
+        "DecisionRequest",
+        "DecisionResult",
+        "EventName",
+        "MAX_DECISION_WAIT_SECONDS",
+        "MAX_EVENT_TEXT",
+        "MAX_PROCESSING_STEP_TEXT",
+        "PROCESSING_CONTROL_FILENAME",
+        "PROCESSING_STEP_HEARTBEAT_SECONDS",
+        "PROCESSING_STEP_ORDER",
+        "ProcessingStepName",
+        "ProcessingStepState",
+        "ProcessingStepUpdate",
+        "RUNTIME_PROTOCOL",
+        "RUNTIME_VERSION",
+        "RuntimeCommand",
+        "RuntimeErrorCode",
+        "RuntimeEvent",
+        "RuntimeResponse",
+        "RuntimeState",
+        "TERMINAL_STEP_STATES",
+        "_bounded_text",
+        "_request_id"
+      ]
+    }
+  },
+  "version": 1
+}

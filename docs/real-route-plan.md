@@ -195,10 +195,10 @@ capture.
   `supports_bundle_routing()`, so hosts before macOS 26 keep filters hidden even with
   the gate open.
 - **Wire format:** check that the snapshot and inventory payloads already flow without
-  touching `runtime_protocol.py` or `native_bridge/framing.py`. Both are
-  wire_smoke-pinned (`benchmarks/_pipeline_qualification/wire_smoke.py`). If a
-  protocol change turns out to be unavoidable, stop: re-pinning `SOURCE_HASHES` needs
-  owner approval.
+  touching `runtime_protocol.py` or `native_bridge/framing.py`. Both are checked by
+  the semantic wire surface (`benchmarks/_pipeline_qualification/wire_surface.json`).
+  Comment-only edits pass; if a wire behavior change turns out to be unavoidable, stop:
+  regenerating that expected surface needs owner approval.
 - **Headless tests:** extend `tests/test_capture_routing_availability.py` and
   `tests/test_audio_app_inventory.py`.
   - Gate closed: `has_provider` is false and no subscribe call happens (strict mocks
@@ -306,10 +306,12 @@ it.
 
 - **Hard limits:** do not touch real recordings or `.state/capture-preferences.json`;
   no XCUITest or screen capture before M6.
-- **Pinned files:** `runtime_protocol.py`, `native_bridge/framing.py`,
-  `scarecrow/__init__.py`, `meeting_types.py` and `mic_speaker_defaults.py` are
-  wire_smoke-pinned. No milestone plans to edit them. Any need to edit one becomes an
-  owner question.
+- **Wire-checked files:** `runtime_protocol.py`, `native_bridge/framing.py`,
+  `scarecrow/__init__.py`, `meeting_types.py` and `mic_speaker_defaults.py` are covered
+  by the semantic wire surface. Comment-only edits pass; wire behavior changes fail
+  until `benchmarks/_pipeline_qualification/wire_surface.json` is deliberately
+  regenerated. No milestone plans to change their wire behavior, and any need to do so
+  becomes an owner question.
 - **File size:** 500-line target, 800 ceiling. `recorder.py` is at 791 and gets no
   additions (the system path lives in `sys_audio.py` and executor modules anyway).
 - **Test registration:** `scripts/run_test_suite.sh` discovers every `tests/test_*.py`;

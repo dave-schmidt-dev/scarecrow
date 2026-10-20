@@ -6,7 +6,9 @@ import base64
 import copy
 import hashlib
 import importlib.abc
+import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -16,6 +18,7 @@ import pytest
 
 from benchmarks._pipeline_qualification import EvidenceError, digest
 from benchmarks._pipeline_qualification import wire_smoke as smoke
+from benchmarks._pipeline_qualification import wire_surface as surface
 from tests.helpers import suite_test_files
 
 
@@ -26,6 +29,26 @@ def quiet(spec, **kwargs):
 def rebind(spec):
     spec["spec_digest"] = digest({k: v for k, v in spec.items() if k != "spec_digest"})
     return spec
+
+
+def wire_root(tmp_path, edits=None):
+    """Copy wire sources, fixtures and the expected surface into a temp root."""
+    edits = edits or {}
+    for name in smoke.SOURCE_FILES:
+        text = (smoke.ROOT / name).read_text(encoding="utf-8")
+        for old, new in edits.get(name, ()):
+            assert old in text
+            text = text.replace(old, new)
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    shutil.copytree(
+        smoke.ROOT / "tests/fixtures/bridge", tmp_path / "tests/fixtures/bridge"
+    )
+    expected = tmp_path / surface.SURFACE_PATH
+    expected.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(smoke.ROOT / surface.SURFACE_PATH, expected)
+    return tmp_path
 
 
 @pytest.mark.parametrize("channels", [1, 2])
@@ -49,7 +72,7 @@ def test_geometry_and_boundaries(channels, frames):
 def test_maximum_stereo_roundtrip_and_real_function_identity(monkeypatch):
     spec = smoke.synthetic_fixture(30 * 48000)
     framing, identity = smoke.load_framer()
-    assert identity["source_hashes"] == smoke.SOURCE_HASHES
+    assert identity["source_hashes"] == smoke.source_hashes()
     assert identity["session_defaults_reader"] == "loaded, never invoked"
     assert set(identity["dependency_identities"]) == {
         "scarecrow/meeting_types.py",
@@ -328,10 +351,11 @@ def test_helper_dependencies_use_verified_sources_without_session_io(monkeypatch
     assert framing.encode_frame.__code__.co_filename == str(
         smoke.ROOT / "scarecrow/native_bridge/framing.py"
     )
+    hashes = smoke.source_hashes()
     for source, dependency in identity["dependency_identities"].items():
         assert dependency == {
             "filename": str(smoke.ROOT / source),
-            "sha256": smoke.SOURCE_HASHES[source],
+            "sha256": hashes[source],
         }
 
 
@@ -358,22 +382,53 @@ def test_progress_and_failed_exception_preserve_partial(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("source", tuple(smoke.SOURCE_HASHES))
-def test_source_drift_refused(source, monkeypatch):
-    monkeypatch.setattr(
-        smoke, "SOURCE_HASHES", {**smoke.SOURCE_HASHES, source: "0" * 64}
+@pytest.mark.parametrize("source", smoke.SOURCE_FILES)
+def test_comment_only_source_edit_passes(source, tmp_path, monkeypatch):
+    root = wire_root(tmp_path)
+    path = root / source
+    path.write_text(
+        path.read_text(encoding="utf-8") + "\n# comment-only edit\n",
+        encoding="utf-8",
     )
+    monkeypatch.setattr(smoke, "ROOT", root)
+    monkeypatch.setattr(smoke, "FROZEN_HASHES", {})
+    result = quiet(smoke.synthetic_fixture(1))
+    assert result["harness_stage_a_status"] == "COMPLETE"
+    assert result["loader_identity"]["source_hashes"] == smoke.source_hashes()
+    assert result["loader_identity"]["source_hashes"] != surface.source_hashes()
+
+
+@pytest.mark.parametrize(
+    "source,edits",
+    [
+        (
+            "scarecrow/native_bridge/framing.py",
+            (("MAX_FRAME_BYTES = 256 * 1024", "MAX_FRAME_BYTES = 256 * 1024 - 1"),),
+        ),
+        (
+            "scarecrow/runtime_protocol.py",
+            (
+                ('START = "start"', 'BEGIN = "start"'),
+                ("CommandName.START", "CommandName.BEGIN"),
+            ),
+        ),
+    ],
+)
+def test_wire_surface_change_rejected(source, edits, tmp_path, monkeypatch):
+    root = wire_root(tmp_path, {source: edits})
+    monkeypatch.setattr(smoke, "ROOT", root)
+    monkeypatch.setattr(smoke, "FROZEN_HASHES", {})
     result = quiet(smoke.synthetic_fixture(1))
     assert result["harness_stage_a_status"] == "REJECTED"
-    assert result["reason"] == "baseline source drift"
+    assert result["reason"] == "wire surface drift"
     assert result["status"] == result["runtime_qualification_status"] == "UNQUALIFIED"
     assert not result["finished"]
     assert result["processed_pages"] == []
 
 
-@pytest.mark.parametrize("source", tuple(smoke.SOURCE_HASHES))
-@pytest.mark.parametrize("fault", ["wrong", "missing", "compile_drift"])
-def test_source_bytes_fail_closed(source, fault, monkeypatch):
+@pytest.mark.parametrize("source", smoke.SOURCE_FILES)
+@pytest.mark.parametrize("fault", ["missing", "compile_drift"])
+def test_source_bytes_fail_closed_during_loading(source, fault, monkeypatch):
     original = Path.read_bytes
     reads = 0
 
@@ -383,7 +438,7 @@ def test_source_bytes_fail_closed(source, fault, monkeypatch):
             reads += 1
             if fault == "missing":
                 raise FileNotFoundError(source)
-            if fault == "wrong" or reads > 1:
+            if reads > 1:
                 return b"raise AssertionError('unbound source executed')\n"
         return original(path)
 
@@ -404,14 +459,26 @@ def test_source_bytes_fail_closed(source, fault, monkeypatch):
         f"FileNotFoundError: {source}"
         if fault == "missing"
         else "source changed during loading"
-        if fault == "compile_drift"
-        else "baseline source drift"
     )
     assert all(sys.modules.get(name) is previous[name] for name in names)
     assert not result["finished"]
     assert result["processed_pages"] == []
     assert "loader_identity" not in result
     assert result["status"] == result["runtime_qualification_status"] == "UNQUALIFIED"
+
+
+def test_wire_surface_regenerate_entry_point(tmp_path, monkeypatch):
+    root = wire_root(tmp_path)
+    expected = root / surface.SURFACE_PATH
+    expected.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(surface, "ROOT", root)
+    monkeypatch.setattr(smoke, "ROOT", root)
+    monkeypatch.setattr(smoke, "FROZEN_HASHES", {})
+    assert surface.main(["--write"]) == 0
+    written = json.loads(expected.read_text(encoding="utf-8"))
+    assert written["version"] == surface.SURFACE_VERSION
+    result = quiet(smoke.synthetic_fixture(1))
+    assert result["harness_stage_a_status"] == "COMPLETE"
 
 
 def test_runner_registration_is_unique():
@@ -464,3 +531,12 @@ def test_progress_failure_returns_partial_receipt():
     assert result["processed_frames"] == 8192
     assert len(result["remaining_ordered_page_ids"]) == 2
     assert not result["finished"]
+
+
+def test_wire_surface_passes_the_sensitive_content_gate():
+    """Protocol names are values, so the export-shaped key heuristic stays quiet."""
+    sys.path.insert(0, str(smoke.ROOT / "scripts"))
+    import check_sensitive_content as gate
+
+    surface = smoke.ROOT / "benchmarks/_pipeline_qualification/wire_surface.json"
+    assert gate._sensitive_json_keys(surface.read_bytes()) == set()

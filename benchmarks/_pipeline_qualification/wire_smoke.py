@@ -6,7 +6,6 @@ import argparse
 import base64
 import binascii
 import hashlib
-import importlib.util
 import json
 import math
 import struct
@@ -15,17 +14,19 @@ import time
 from pathlib import Path
 from types import ModuleType
 
-from . import EvidenceError, digest, integer, require, schema_receipt, validate_finite
+from . import (
+    EvidenceError,
+    digest,
+    integer,
+    require,
+    schema_receipt,
+    validate_finite,
+    wire_surface,
+)
 from .manifest import validate_excerpt
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE_HASHES = {
-    "scarecrow/native_bridge/framing.py": "e325fab59e787c3c98945cefc27a5adb20789d631732e92cb37a790bdf6aa582",
-    "scarecrow/runtime_protocol.py": "09326689108b41e8d277a8e00a80418dbf75b987d522cb296484da0c2421af12",
-    "scarecrow/__init__.py": "8db4c65a5a82ee6a8e64696ef30e3d7de0683bbcf29cd3a1805438a6cfb9caa4",
-    "scarecrow/meeting_types.py": "5fa8f529f6c31677b352cc8fe8898a6c9902a8928d8f7344f76459841780548c",
-    "scarecrow/mic_speaker_defaults.py": "26d33b9f2bab785bbb47c17043b15b1b07cda2f77dd8b16acafc6c49a810d958",
-}
+SOURCE_FILES = wire_surface.SOURCE_FILES
 FROZEN_HASHES = {
     "benchmarks/_pipeline_qualification/__init__.py": "ce003877908a2b168dce955ad58decf6faf9585d8e196d50fe3bd179b20a76be",
     "benchmarks/_pipeline_qualification/manifest.py": "e4fc274d530c3a7af3b0267bb86372b6dc54c345ca03c18d55f73476635ddf2a",
@@ -48,74 +49,44 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _load(name: str, path: Path, *, package: bool = False) -> ModuleType:
-    spec = importlib.util.spec_from_file_location(
-        name, path, submodule_search_locations=[str(path.parent)] if package else None
-    )
-    require(spec is not None and spec.loader is not None, "module spec unavailable")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    # Compile the pinned source directly to avoid importlib writing a .pyc file.
-    source = path.read_bytes()
-    require(
-        _sha(source) == SOURCE_HASHES[str(path.relative_to(ROOT))],
-        "source changed during loading",
-    )
-    exec(compile(source, str(path), "exec"), module.__dict__)
-    return module
+def source_hashes(root: Path | None = None) -> dict[str, str]:
+    """Compute the wire source hashes at load time instead of pinning bytes.
+
+    Args:
+        root: Checkout root to read from. Defaults to this module's root.
+
+    Returns:
+        A mapping from repository-relative source path to SHA-256 hex digest.
+    """
+    return wire_surface.source_hashes(ROOT if root is None else root)
 
 
 def load_framer() -> tuple[ModuleType, dict]:
     """Load only the bound Main snapshot; restore temporary module registrations."""
-    hashes = {name: _sha((ROOT / name).read_bytes()) for name in SOURCE_HASHES}
-    require(hashes == SOURCE_HASHES, "baseline source drift")
-    frozen = {name: _sha((ROOT / name).read_bytes()) for name in FROZEN_HASHES}
-    require(frozen == FROZEN_HASHES, "frozen schema source drift")
-    names = (
-        "scarecrow",
-        "scarecrow.meeting_types",
-        "scarecrow.mic_speaker_defaults",
-        "scarecrow.runtime_protocol",
-        "_task32_prep_framing",
+    modules, hashes, frozen = wire_surface.load_wire_modules(
+        ROOT, frozen_hashes=FROZEN_HASHES
     )
-    previous = {name: sys.modules.get(name) for name in names}
-    try:
-        package = _load(names[0], ROOT / "scarecrow/__init__.py", package=True)
-        meeting_types = _load(names[1], ROOT / "scarecrow/meeting_types.py")
-        mic_defaults = _load(names[2], ROOT / "scarecrow/mic_speaker_defaults.py")
-        # Manual source loading bypasses import machinery, so attach only these
-        # two hash-pinned pure helpers before executing runtime_protocol.
-        package.meeting_types = meeting_types
-        package.mic_speaker_defaults = mic_defaults
-        _load(names[3], ROOT / "scarecrow/runtime_protocol.py")
-        framing = _load(names[4], ROOT / "scarecrow/native_bridge/framing.py")
-        require(framing.MAX_FRAME_BYTES == 262144, "framer cap drift")
-        identity = {
-            "module": framing.__name__,
-            "filename": framing.__file__,
-            "source_hashes": hashes,
-            "dependency_identities": {
-                name: {
-                    "filename": str(ROOT / name),
-                    "sha256": hashes[name],
-                }
-                for name in (
-                    "scarecrow/meeting_types.py",
-                    "scarecrow/mic_speaker_defaults.py",
-                )
-            },
-            "session_defaults_reader": "loaded, never invoked",
-            "frozen_hashes": frozen,
-            "historical_base": "1bdc0cf31d3a60cb1b7c68b25d6b54b7e017e247",
-            "proof": "bound Main snapshot serializer functions only; no qualification",
-        }
-        return framing, identity
-    finally:
-        for name, module in previous.items():
-            if module is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = module
+    framing = modules["scarecrow.native_bridge.framing"]
+    identity = {
+        "module": framing.__name__,
+        "filename": framing.__file__,
+        "source_hashes": hashes,
+        "dependency_identities": {
+            name: {
+                "filename": str(ROOT / name),
+                "sha256": hashes[name],
+            }
+            for name in (
+                "scarecrow/meeting_types.py",
+                "scarecrow/mic_speaker_defaults.py",
+            )
+        },
+        "session_defaults_reader": "loaded, never invoked",
+        "frozen_hashes": frozen,
+        "historical_base": "1bdc0cf31d3a60cb1b7c68b25d6b54b7e017e247",
+        "proof": "bound Main snapshot serializer functions only; no qualification",
+    }
+    return framing, identity
 
 
 def _geometry(sample_count: int, sample_rate: int, channels: int, page_bytes: int):

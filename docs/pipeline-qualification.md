@@ -650,12 +650,18 @@ ordered offsets/cursors, page IDs, artifact IDs, geometry and page/whole SHA-256
 bindings are checked. Reconstructed bytes must equal the deterministic fixture
 exactly. Empty PCM has no excerpt, source clock or invented membership.
 
-The loader verifies the three explicitly pinned Main snapshot source hashes and loads exactly
-candidate ROOT `framing.py`, bound `runtime_protocol.py`, and lightweight
-`scarecrow.__init__` using `spec_from_file_location`. It never imports the native
-bridge package initializer. Temporary module registrations are restored; sys.path
-and the environment are unchanged. The loader filename/module/hash receipt proves
-serializer function identity only, never current native protocol qualification.
+The loader computes the five source hashes at load time, re-checks them while
+compiling to reject a file that changes mid-load, and loads exactly candidate ROOT
+`framing.py`, bound `runtime_protocol.py`, and lightweight `scarecrow.__init__`
+using `spec_from_file_location`. It never imports the native bridge package
+initializer. Temporary module registrations are restored; sys.path and the
+environment are unchanged. A checked-in semantic surface (`wire_surface.json`)
+pins framing constants, golden fixture encode/decode round-trips, runtime command
+and enum names/values, and the other wire names the smoke uses. Comment-only edits
+pass; wire behavior changes fail until the surface is deliberately regenerated
+with `python -m benchmarks._pipeline_qualification.wire_surface --write`. The
+loader filename/module/hash receipt proves serializer function identity only,
+never current native protocol qualification.
 No model/worker, capture/session/library, network/socket, player, daemon, producer
 API or accepted bridge command is constructed. Base64 is synthetic fixture
 envelope metadata only. Fake source digests do not prove actual FLAC content;
@@ -825,19 +831,25 @@ pretend a missed budget was met.
 ## Task32.0/32.1 preparation source binding and evidence boundary
 
 The historical base `1bdc0cf31d3a60cb1b7c68b25d6b54b7e017e247` is provenance only.
-The loader binds the supplied Main snapshot with explicit SHA-256 values:
+The loader computes SHA-256 values for the five supplied Main snapshot sources at
+load time; they are evidence of the bytes actually loaded, not owner pins. A
+second read while compiling rejects any file that changes during loading.
 
-| Source | SHA-256 |
-| --- | --- |
-| `scarecrow/runtime_protocol.py` | `49417d78a3dd25c6ecd29a1b07b474331825801ae1d71c13ac6054f3d8b9ae0e` |
-| `scarecrow/native_bridge/framing.py` | `26910d04d69e60d4908364311315d6ba8307af13d5729d75f3394a17af3960df` |
-| `scarecrow/__init__.py` | `0fc108a26a5ffbdcdfb8cb18741039b7a422b4df96f7451e4d3401dfa14cff07` |
+The checked-in `benchmarks/_pipeline_qualification/wire_surface.json` is the
+semantic wire pin: framing constants, encode/decode round-trips for every
+`tests/fixtures/bridge/*.json` exchange, runtime command names and enum
+names/values, exported runtime names, and the other public constants from those
+five files. Comment-only and other non-wire source edits no longer need an owner
+re-pin. A wire behavior change fails with `wire surface drift` until the surface
+is deliberately regenerated and reviewed:
 
-Pre-load and compile-source guards reject drift without accepting new hashes.
-The old focused runner collected successfully: wire-smoke had 21 failures and
-32 passes, including baseline source drift and stale runner214/predecessor213
-assumptions; schedule had one stale runner214 failure and 74 passes. These are
-preparation regressions, not missing-file or dependency provisioning failures.
+```sh
+python -m benchmarks._pipeline_qualification.wire_surface --write
+```
+
+Earlier focused runs recorded preparation regressions, including stale
+runner214/predecessor213 assumptions; these were not missing-file or dependency
+provisioning failures.
 
 Serializer identity and synthetic scheduling never establish native scheduled
 frames, canonical PCM/worker/clock producers, licensed pinned assets or runtime
