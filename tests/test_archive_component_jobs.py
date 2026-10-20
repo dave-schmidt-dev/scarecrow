@@ -12,6 +12,7 @@ from scarecrow.capture_executor.core import HeadlessCaptureExecutor
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.native_runtime.primitives import NullCaptureOwner
 from scarecrow.runtime_protocol import CommandName, RuntimeCommand, RuntimeState
+from tests.helpers import wait_until
 from tests.test_summary_requests import ExistingOwner, FakeCompletion, synthetic
 
 
@@ -295,12 +296,86 @@ def test_timeout_retry_keeps_same_intent_and_input(tmp_path):
         before = admit(runtime, session)
         runtime.start_archive_job("fixture")
         assert finished(runtime)["error"] == "archive_timeout"
+        # The job reports "failed" before its worker has reaped the child and
+        # freed the lane; a retry in that window is deferred by design.
+        wait_until(lambda: lane_idle(runtime), message="archive lane not freed")
         runtime._archive_model_child_factory = lambda *a: Child()
         runtime.start_archive_job("fixture")
         after = finished(runtime)
         assert after["state"] == "completed"
         assert after["intent_digest"] == before["intent_digest"]
     finally:
+        runtime.shutdown()
+
+
+def lane_idle(runtime):
+    """True once a finished worker has reaped its child and released the lane."""
+    with runtime._archive_jobs_lock:
+        return (
+            runtime._archive_active_intent is None
+            and runtime._archive_model_child is None
+            and not runtime._component_settings_busy
+        )
+
+
+class _NoReleaseExecutor:
+    """Executor stand-in that drops the worker-permit release task."""
+
+    def __init__(self, real):
+        self._real = real
+        self.dropped = []
+
+    def submit(self, task):
+        self.dropped.append(task)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def test_retry_survives_worker_permit_release_between_read_and_start(tmp_path):
+    """The release task may free the job's permit after start read it.
+
+    Before the fix the retry installed that released permit into the job and
+    the new worker failed with ``recording permit already released``.
+    """
+    runtime, _, session = fixture(tmp_path)
+
+    class TimeoutChild(Child):
+        def generate(self, *args, **kwargs):
+            raise TimeoutError("synthetic")
+
+    executor = _NoReleaseExecutor(runtime._archive_executor)
+    runtime._archive_executor = executor
+    runtime._archive_model_child_factory = lambda *a: TimeoutChild()
+    try:
+        admit(runtime, session)
+        runtime.start_archive_job("fixture")
+        assert finished(runtime)["error"] == "archive_timeout"
+        wait_until(lambda: executor.dropped and lane_idle(runtime))
+        job = runtime._archive_jobs["fixture"]
+        stale = job["permit"]
+        first_worker = job["worker"]
+        first_worker.join(3)
+        original = stale.check_current
+        raced = []
+
+        def check_then_race():
+            original()
+            if not raced:
+                raced.append(True)
+                # The queued release task runs exactly here: after start read
+                # the permit and checked it, before it takes the owner locks.
+                runtime._release_archive_worker_permit("fixture", first_worker)
+
+        stale.check_current = check_then_race
+        runtime._archive_model_child_factory = lambda *a: Child()
+        runtime.start_archive_job("fixture")
+        assert raced
+        assert job.get("permit") is not stale
+        after = finished(runtime)
+        assert after["state"] == "completed", after
+    finally:
+        runtime._archive_executor = executor._real
         runtime.shutdown()
 
 

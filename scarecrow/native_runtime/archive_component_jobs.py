@@ -249,11 +249,20 @@ class ArchiveComponentJobsMixin:
             and not self._archive_shutting_down
         )
 
-    def _start_archive_job(self, intent_id, permit):
+    def _start_archive_job(self, intent_id, permit, borrowed=False):
+        """Start under the owner locks; ``None`` means a borrowed permit went stale.
+
+        ``borrowed`` marks a permit read from the job before these locks were
+        taken. A finished worker's release task may have dropped and released
+        it in between; installing it would hand the new worker a dead permit,
+        so the caller must re-read.
+        """
         with self._archive_jobs_lock, self._components_lock:
             job = self._archive_jobs[safe_id(intent_id)]
             if job["state"] in {"running", "completed"}:
                 return self.archive_job_status(intent_id)
+            if borrowed and job.get("permit") is not permit:
+                return None
             if job.get("permit") is None:
                 job["permit"] = permit
             begin = getattr(self.capture, "begin_archive_model_job", None)

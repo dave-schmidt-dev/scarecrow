@@ -13,6 +13,7 @@ from scarecrow.archive_model_worker import drain_child
 from scarecrow.atomic_io import atomic_write_bytes, fsync_directory
 from scarecrow.components.assets import inspect_asset, verify_with_owner
 from scarecrow.components.settings_store import Selection
+from scarecrow.recording_document import DocumentReadOnlyError
 from scarecrow.session import read_active_marker
 from scarecrow.summarizer.backends import (
     GenerationSettings,
@@ -422,27 +423,42 @@ class SummaryAdmissionMixin:
 
     def start_archive_job(self, intent_id):
         """Try the shared post-session lane; deferred jobs retain their exact intent."""
-        with self._archive_jobs_lock:
-            job = self._archive_jobs[safe_id(intent_id)]
-            frozen = json.loads(job["raw"])
-            permit = job.get("permit")
-        acquired = permit is None
-        if acquired:
-            permit = self.document_store.trash_fence.acquire(frozen["recording_id"])
-        try:
-            permit.check_current()
-            if frozen["archive_permit"] != {
-                "identity": permit.identity,
-                "address": permit.address,
-                "generation": permit.generation,
-            }:
-                raise ValueError("archive_permit_changed")
-            return self._start_archive_job(intent_id, permit)
-        finally:
+        while True:
+            with self._archive_jobs_lock:
+                job = self._archive_jobs[safe_id(intent_id)]
+                frozen = json.loads(job["raw"])
+                permit = job.get("permit")
+            acquired = permit is None
             if acquired:
-                with self._archive_jobs_lock:
-                    if job.get("permit") is not permit:
-                        permit.release()
+                permit = self.document_store.trash_fence.acquire(frozen["recording_id"])
+            try:
+                try:
+                    permit.check_current()
+                    if frozen["archive_permit"] != {
+                        "identity": permit.identity,
+                        "address": permit.address,
+                        "generation": permit.generation,
+                    }:
+                        raise ValueError("archive_permit_changed")
+                except DocumentReadOnlyError:
+                    # A finished worker's release task can drop the job's
+                    # permit right after it was read above. That permit is
+                    # stale, not the recording; re-read instead of failing.
+                    with self._archive_jobs_lock:
+                        stale = not acquired and job.get("permit") is not permit
+                    if not stale:
+                        raise
+                    continue
+                status = self._start_archive_job(
+                    intent_id, permit, borrowed=not acquired
+                )
+                if status is not None:
+                    return status
+            finally:
+                if acquired:
+                    with self._archive_jobs_lock:
+                        if job.get("permit") is not permit:
+                            permit.release()
 
     def cancel_archive_job(self, intent_id):
         """Signal cancellation immediately; Start performs the bounded drain."""
