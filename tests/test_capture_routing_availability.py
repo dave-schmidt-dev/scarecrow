@@ -13,6 +13,7 @@ from scarecrow.capture_preferences import CapturePreferencesStore
 from scarecrow.config import Config
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.native_runtime.primitives import NullCaptureOwner
+from scarecrow.tap_routing_binding import CATapRoutingBinding
 from tests._native_runtime_support import command
 
 # The owner's saved state on 2026-10-17: Only selected with no apps, rev 2.
@@ -33,12 +34,25 @@ def _saved_store(tmp_path):
     return CapturePreferencesStore(path)
 
 
-def _owner(store, *, gate=False, provider=None):
+class _Host:
+    """An injected host OS: only the bundle-routing capability matters here."""
+
+    def __init__(self, macos):
+        self._macos = macos
+
+    def supports_bundle_routing(self):
+        return self._macos >= (26, 0, 0)
+
+
+def _owner(store, *, gate=False, provider=None, macos=(26, 0, 0)):
     cfg = Config()
     cfg.ROUTING_HOST_GATE_OPEN = gate
     inventory = AudioAppInventory(provider) if provider is not None else None
     return HeadlessCaptureExecutor(
-        cfg=cfg, preferences_store=store, app_inventory=inventory
+        cfg=cfg,
+        preferences_store=store,
+        app_inventory=inventory,
+        routing_binding=CATapRoutingBinding(_Host(macos)),
     )
 
 
@@ -61,19 +75,25 @@ def test_production_defaults_report_app_routing_unavailable(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("gate", "provider", "expected"),
+    ("gate", "provider", "macos", "expected"),
     [
-        (False, None, False),
-        (True, None, False),
-        (False, _provider, False),
-        (True, _provider, True),
+        (False, None, (26, 0, 0), False),
+        (True, None, (26, 0, 0), False),
+        (False, _provider, (26, 0, 0), False),
+        (True, _provider, (26, 0, 0), True),
+        (True, _provider, (27, 0, 0), True),
+        (True, _provider, (25, 6, 0), False),  # M3: no bundle routing before 26
+        (False, _provider, (25, 6, 0), False),
     ],
 )
-def test_availability_needs_open_gate_and_inventory_provider(
-    tmp_path, gate, provider, expected
+def test_availability_needs_gate_provider_and_bundle_routing_host(
+    tmp_path, gate, provider, macos, expected
 ):
     owner = _owner(
-        CapturePreferencesStore(tmp_path / "prefs.json"), gate=gate, provider=provider
+        CapturePreferencesStore(tmp_path / "prefs.json"),
+        gate=gate,
+        provider=provider,
+        macos=macos,
     )
     assert owner.app_routing_available() is expected
     assert owner.capture_controls_snapshot()["app_routing_available"] is expected
