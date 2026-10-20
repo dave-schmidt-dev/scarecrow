@@ -43,12 +43,20 @@ def strip_leading_speaker_prefix(text: str) -> tuple[str, list[str]]:
     return candidate[match.end() :], _PLACEHOLDER.findall(match.group("markers"))
 
 
-def context_signature(contexts: Mapping, speaker_names: Mapping[str, str]) -> str:
-    """Fingerprint active context revisions and the current explicit name map."""
+def context_signature(
+    contexts: Mapping, speaker_names: Mapping[str, str], prior_digest: str = ""
+) -> str:
+    """Fingerprint active context revisions and the current explicit name map.
+
+    ``prior_digest`` identifies the confirmed earlier-recordings block; it is
+    included only when non-empty, so signatures without links are unchanged.
+    """
     payload = {
         "contexts": sorted((key, value[0]) for key, value in contexts.items()),
         "speaker_names": sorted(speaker_names.items()),
     }
+    if prior_digest:
+        payload["prior_digest"] = prior_digest
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -240,7 +248,11 @@ def context_rebase_prompt(job: Mapping, index: int) -> tuple[str | None, dict]:
         "free text. Unknown or ambiguous speakers have no speaker ID. "
         f"{framing_instruction}"
     )
-    request_bytes = len(system.encode("utf-8")) + len(prompt.encode("utf-8"))
+    request_bytes = (
+        len(system.encode("utf-8"))
+        + len(prompt.encode("utf-8"))
+        + len(str(job.get("prior_block", "")).encode("utf-8"))
+    )
     if request_bytes > CONTEXT_REBASE_INPUT_BYTES:
         return None, target_state
     return prompt, target_state

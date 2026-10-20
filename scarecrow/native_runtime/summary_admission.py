@@ -296,6 +296,11 @@ def _prepare_pipeline_admission(
         task_guidance = _validated_task_guidance(session.session_dir)
     if live_draft is None:
         live_draft = load_live_draft(session.session_dir)
+    from scarecrow.prior_context.admission import admission_block
+
+    prior = admission_block(store, session.session_dir, job, context_budget)
+    if prior.text:
+        context = f"{context}\n\n{prior.text}" if context else prior.text
     revision = store.load_document(recording_id).revision
     admission = admit_generation(
         store,
@@ -308,6 +313,7 @@ def _prepare_pipeline_admission(
         task_guidance=task_guidance,
         live_draft=live_draft,
         template=template,
+        prior_context=prior.evidence(),
     )
     reference = persist_admission(store, admission)
     _permit.check_current()

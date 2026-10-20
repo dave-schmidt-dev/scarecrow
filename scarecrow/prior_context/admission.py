@@ -1,0 +1,151 @@
+"""Post-stop admission integration: the frozen prior-context block.
+
+The block is built once, when the summary admission is frozen, and appended
+to the admitted ``context`` (the permanent-context channel), so targeted
+edits, task refinement and recovery reuse exactly the same text. A recording
+with no confirmed link (or whose links all fail to load) admits a byte-
+identical request to one made without this feature.
+
+Admission runs while this recording's trash-fence permit is held, so every
+earlier recording is read with a short lock timeout under one overall
+deadline; a linked recording that is trashed, locked, moving or missing is
+dropped whole and listed in the evidence. Nothing here raises.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from .block import EMPTY, PriorBlock, build_block, poststop_budget
+from .library import is_available, resolve
+from .signature import signature_for
+from .store import read_links
+from .text import tokens, top_keywords
+from .title import recording_title
+
+log = logging.getLogger(__name__)
+
+#: Overall budget for reading every linked recording during admission.
+ADMISSION_DEADLINE = 3.0
+#: Per-recording lock wait, well under the store's 10 s default.
+LOCK_TIMEOUT = 1.0
+MAX_TERMS = 60
+
+
+@dataclass(frozen=True)
+class AdmissionBlock:
+    """The block to append plus its admission evidence."""
+
+    block: PriorBlock = EMPTY
+    unavailable_keys: tuple[str, ...] = ()
+    budget_chars: int = 0
+    linked: bool = False
+
+    @property
+    def text(self) -> str:
+        """The rendered block text (empty when nothing is used)."""
+        return self.block.text
+
+    def evidence(self) -> dict | None:
+        """Evidence for the admission, or ``None`` when no block is used."""
+        if not self.block.text:
+            return None
+        return {
+            "schema": 1,
+            **self.block.evidence(),
+            "unavailable_link_keys": list(self.unavailable_keys),
+            "budget_chars": self.budget_chars,
+        }
+
+
+def window_tokens(job, context_budget: int | None) -> int | None:
+    """The admitted window, else the model's maximum window, else ``None``."""
+    if context_budget:
+        return context_budget
+    try:
+        from scarecrow.summarizer.context_window import context_cap
+
+        return context_cap(Path(job.selection.asset.path))
+    except Exception:
+        return None
+
+
+def current_terms(store, session_dir: Path) -> tuple[str, ...]:
+    """Content words of the recording being summarized (excerpt choice)."""
+    try:
+        recording_id = Path(session_dir).name
+        revision = store.load_document(recording_id).revision
+        snapshot = store.snapshot_for_job(recording_id, revision).to_dict()
+    except Exception:
+        log.info("Prior-context terms unavailable for excerpt choice")
+        return ()
+    texts = [recording_title(session_dir)]
+    texts += [
+        str(a.get("text") or "")
+        for a in snapshot.get("annotations", []) or []
+        if str(a.get("tag", "")).upper() == "CONTEXT"
+    ]
+    texts += [
+        str(e.get("text") or "") for e in snapshot.get("effective_transcript", [])
+    ]
+    return tuple(dict.fromkeys(tokens(texts[0]) + top_keywords(texts[1:], MAX_TERMS)))
+
+
+def admission_block(
+    store,
+    session_dir: Path,
+    job,
+    context_budget: int | None,
+    *,
+    deadline_s: float = ADMISSION_DEADLINE,
+    clock: Callable[[], float] = time.monotonic,
+) -> AdmissionBlock:
+    """Build the prior-context block for one post-stop admission.
+
+    Args:
+        store: The library's ``RecordingDocumentStore``.
+        session_dir: The recording being admitted.
+        job: Its frozen ``SummaryJob`` (for chars-per-token and the model).
+        context_budget: The requested window, or ``None`` when derived later.
+        deadline_s: Overall budget for reading linked recordings.
+        clock: Monotonic clock (tests inject one).
+
+    Returns:
+        The block and evidence; an empty block when nothing is linked.
+    """
+    links = read_links(session_dir).confirmed()
+    if not links:
+        return AdmissionBlock()
+    try:
+        cpt = job.generation.chars_per_token
+    except AttributeError:
+        cpt = 4
+    budget = poststop_budget(window_tokens(job, context_budget), cpt)
+    deadline = clock() + deadline_s
+    sources = []
+    unavailable = []
+    for link in links:
+        if clock() >= deadline:
+            unavailable.append(link.target_key)
+            continue
+        path = resolve(store, link.target_key, link.address, deadline=deadline)
+        if path is None or not is_available(store, path):
+            unavailable.append(link.target_key)
+            continue
+        remaining = max(0.05, deadline - clock())
+        signature = signature_for(
+            store, path, lock_timeout=min(LOCK_TIMEOUT, remaining)
+        )
+        if signature is None or signature.recording_key != link.target_key:
+            unavailable.append(link.target_key)
+            continue
+        sources.append(signature.source())
+    terms = current_terms(store, session_dir) if sources else ()
+    block = build_block(sources, terms=terms, max_chars=budget)
+    if unavailable:
+        log.info("Prior-context: %d linked recording(s) unavailable", len(unavailable))
+    return AdmissionBlock(block, tuple(unavailable), budget, linked=True)

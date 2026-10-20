@@ -295,7 +295,9 @@ def review_version(
         _write_exclusive(draft, parent_version.summary_bytes)
         transcript(draft_root, current)
         if rows is None:
-            changed = prompt_for_task_review(draft_root, draft)[1]
+            changed = prompt_for_task_review(
+                draft_root, draft, frozen_context=value.get("context")
+            )[1]
         else:
             write_reviewed_tasks(
                 draft_root,

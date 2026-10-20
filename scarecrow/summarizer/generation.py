@@ -218,12 +218,16 @@ def admit_generation(
     task_guidance: str = "",
     live_draft: str = "",
     template: str | None = None,
+    prior_context: dict | None = None,
 ) -> GenerationAdmission:
     """Freeze the actual guarded projection, raw source and explicit guidance.
 
     An invalid template or a context overflow is rejected here, before any
     admission is persisted or backend is created. ``context_budget=None``
     derives the window from the admitted job's own token heuristics.
+    ``prior_context`` is evidence for an earlier-recordings block already in
+    ``context``; it is recorded only when given, so admissions without one
+    are unchanged.
     """
     safe_id(admission_id)
     if template is not None:
@@ -317,6 +321,8 @@ def admit_generation(
     }
     if live_draft:
         value["live_draft"] = live_draft
+    if prior_context:
+        value["prior_context"] = prior_context
     if meeting_type != "general":
         value["meeting_type"] = meeting_type
     return GenerationAdmission(canonical(value))

@@ -331,10 +331,13 @@ def _refine_tasks_with_feedback(
     feedback_lines: list[str],
     *,
     print_fn: Callable[..., None],
+    frozen_context: str | None = None,
 ) -> list[dict[str, Any]]:
     """Use the local LLM to revise the task list from freeform feedback.
 
     Feedback that only says no tasks are wanted clears the list without a model.
+    ``frozen_context`` is the admitted context (permanent context plus any
+    earlier-recordings block); ``None`` keeps the legacy live read.
     """
     from scarecrow.review_rows import is_no_tasks_correction
 
@@ -362,7 +365,13 @@ def _refine_tasks_with_feedback(
         "- Preserve concrete nouns, names, and acronyms when the user corrects them.\n"
         "- If no tasks remain, output exactly `NONE`.\n"
     )
-    system_prompt += _permanent_context_block()
+    system_prompt += (
+        _permanent_context_block()
+        if frozen_context is None
+        else "\n\nPermanent context:\n" + frozen_context
+        if frozen_context
+        else ""
+    )
     user_content = (
         "Current tasks:\n"
         f"{chr(10).join(task_lines) if task_lines else 'NONE'}\n\n"
@@ -447,8 +456,12 @@ def prompt_for_task_review(
     *,
     input_fn: Callable[[str], str] | None = None,
     print_fn: Callable[..., None] = print,
+    frozen_context: str | None = None,
 ) -> tuple[list[str] | None, bool]:
     """Prompt the user to review tasks and rewrite summary.md if confirmed.
+
+    ``frozen_context`` is forwarded to task refinement (see
+    :func:`_refine_tasks_with_feedback`).
 
     Returns:
         A tuple ``(tasks, rewritten)`` where *tasks* is the accepted task list
@@ -514,6 +527,7 @@ def prompt_for_task_review(
                     working,
                     feedback_lines,
                     print_fn=print_fn,
+                    frozen_context=frozen_context,
                 )
             except TimeoutError:
                 print_fn(
