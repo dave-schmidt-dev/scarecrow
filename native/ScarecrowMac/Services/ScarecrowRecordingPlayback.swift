@@ -79,7 +79,8 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
     public func pause() { player?.pause(); isPlaying = false }
     public func resume() {
         guard error == nil, channel != nil else { return }
-        if player == nil && injectedCancel == nil { loadSegment(0, offset: 0, token: generation) }
+        if mixTask != nil && player == nil { isPlaying = true }
+        else if player == nil && injectedCancel == nil { loadSegment(0, offset: 0, token: generation) }
         else { player?.play(); isPlaying = true }
     }
     public func seek(to target: Double) {
@@ -127,17 +128,19 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
             return
         }
         if let mix {
+            isPlaying = true  // Pause during the composition load is honoured below.
             mixTask = Task { [weak self] in
                 let composition = try? await ScarecrowRecordingMixedAlignment.composition(mix)
                 guard let self, token == generation, itemToken == itemGeneration, !Task.isCancelled else { return }
                 guard let composition else { fail("Mixed playback failed. Try Mic or System."); return }
-                startPlayer(AVPlayerItem(asset: composition), offset: offset, token: token, itemToken: itemToken, index: index)
+                startPlayer(AVPlayerItem(asset: composition), offset: offset, token: token, itemToken: itemToken, index: index,
+                            play: isPlaying)
             }
             return
         }
         startPlayer(AVPlayerItem(url: segment.url), offset: offset, token: token, itemToken: itemToken, index: index)
     }
-    private func startPlayer(_ item: AVPlayerItem, offset: Double, token: Int, itemToken: Int, index: Int) {
+    private func startPlayer(_ item: AVPlayerItem, offset: Double, token: Int, itemToken: Int, index: Int, play: Bool = true) {
         guard let channel else { return }
         let player = AVPlayer(playerItem: item); self.player = player
         finishObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
@@ -154,7 +157,7 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
             }
         }
         player.seek(to: CMTime(seconds: offset, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-        player.play(); isPlaying = true
+        if play { player.play(); isPlaying = true }
     }
     private func segmentFinished(token: Int, index: Int) {
         guard token == generation, index == segmentIndex, let channel else { return }
