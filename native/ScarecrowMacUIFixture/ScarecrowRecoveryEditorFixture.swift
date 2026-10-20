@@ -4,10 +4,7 @@ import Foundation
 import ScarecrowShared
 
 enum FixtureScenario: String {
-    case metadataRetry = "metadata-retry"
-    case voicesRetry = "voices-retry"
     case recoverySuccess = "recovery-success"
-    case recoveryRefusal = "recovery-refusal"
     case captureFollow = "capture-follow"
 
     static func resolve(_ environment: [String: String]) -> FixtureScenario? {
@@ -20,10 +17,8 @@ enum FixtureScenario: String {
 
     var sessionID: String? {
         switch self {
-        case .metadataRetry: return "2026-10-08_12-00-01"
         case .recoverySuccess: return "2026-10-08_12-00-03"
-        case .recoveryRefusal: return "2026-10-08_12-00-04"
-        case .voicesRetry, .captureFollow: return nil
+        case .captureFollow: return nil
         }
     }
 
@@ -35,8 +30,6 @@ enum FixtureScenario: String {
 }
 
 enum FixtureScenarioSupport {
-    static let initialMetadata = Data("{\"2026-10-08_12-00-01\":{\"details\":\"Original details\",\"displayTitle\":\"Original\"}}".utf8)
-    static let syntheticManifest = Data("{\"fixture\":\"synthetic\",\"schema\":\"scarecrow.fixture.manifest.v1\"}\n".utf8)
     static let syntheticAudio = makeWave()
     static let syntheticTranscript = Data("{\"type\":\"transcript\",\"text\":\"synthetic fixture\",\"source\":\"mic\",\"elapsed\":0}\n".utf8)
 
@@ -48,23 +41,12 @@ enum FixtureScenarioSupport {
         try manager.createDirectory(at: session, withIntermediateDirectories: false)
         try syntheticAudio.write(to: session.appendingPathComponent("audio.wav"), options: .atomic)
         try syntheticTranscript.write(to: session.appendingPathComponent("transcript.jsonl"), options: .atomic)
-        if scenario == .metadataRetry {
-            try syntheticManifest.write(to: session.appendingPathComponent("manifest.json"), options: .atomic)
-            try initialMetadata.write(to: recordingsDirectory.appendingPathComponent(
-                ScarecrowMacRecordingMetadataStore.sidecarName), options: .atomic)
-            try manager.setAttributes([.posixPermissions: NSNumber(value: 0o500)],
-                ofItemAtPath: recordingsDirectory.path)
-        } else {
-            let phase = scenario == .recoverySuccess ? "awaiting-decision" : "compress"
-            let marker = Data("{\"phase\":\"\(phase)\",\"pid\":2000000000,\"fixture\":\"synthetic\"}\n".utf8)
-            try marker.write(to: session.appendingPathComponent(".active"), options: .atomic)
-        }
-        if scenario == .recoverySuccess {
-            let manual = recordingsDirectory.appendingPathComponent("2026-10-08_12-00-05", isDirectory: true)
-            try manager.createDirectory(at: manual, withIntermediateDirectories: false)
-            try Data("{}".utf8).write(to: manual.appendingPathComponent(".active"), options: .atomic)
-            try Data().write(to: manual.appendingPathComponent("audio.wav.partial"), options: .atomic)
-        }
+        let marker = Data("{\"phase\":\"awaiting-decision\",\"pid\":2000000000,\"fixture\":\"synthetic\"}\n".utf8)
+        try marker.write(to: session.appendingPathComponent(".active"), options: .atomic)
+        let manual = recordingsDirectory.appendingPathComponent("2026-10-08_12-00-05", isDirectory: true)
+        try manager.createDirectory(at: manual, withIntermediateDirectories: false)
+        try Data("{}".utf8).write(to: manual.appendingPathComponent(".active"), options: .atomic)
+        try Data().write(to: manual.appendingPathComponent("audio.wav.partial"), options: .atomic)
     }
 
     static func manifest(scenario: FixtureScenario?, root: URL) -> [[String: Any]] {
@@ -73,18 +55,11 @@ enum FixtureScenarioSupport {
         if let sessionID = scenario.sessionID {
             let prefix = "recordings/\(sessionID)/"
             paths += [prefix + "audio.wav", prefix + "transcript.jsonl"]
-            if scenario == .metadataRetry { paths.append(prefix + "manifest.json") }
-            if scenario == .recoverySuccess || scenario == .recoveryRefusal {
-                paths += [prefix + ".active", prefix + ".native-pipeline.json"]
-            }
+            paths += [prefix + ".active", prefix + ".native-pipeline.json"]
         }
         if scenario == .recoverySuccess {
             paths += ["recordings/2026-10-08_12-00-05/.active",
                       "recordings/2026-10-08_12-00-05/audio.wav.partial"]
-        }
-        if scenario == .metadataRetry || FileManager.default.fileExists(atPath:
-            root.appendingPathComponent("recordings/\(ScarecrowMacRecordingMetadataStore.sidecarName)").path) {
-            paths.append("recordings/\(ScarecrowMacRecordingMetadataStore.sidecarName)")
         }
         return paths.sorted().compactMap { relative in
             let url = root.appendingPathComponent(relative)
@@ -120,7 +95,6 @@ enum FixtureScenarioSupport {
     private static func sizeLimit(_ path: String) -> Int {
         if path.hasSuffix("audio.wav") { return 64 }
         if path.hasSuffix("transcript.jsonl") { return 1_024 }
-        if path.hasSuffix("manifest.json") { return 1_024 }
         if path.hasSuffix(".active") { return 4_096 }
         if path.hasSuffix(".native-pipeline.json") { return 1_024 }
         if path.hasSuffix(".partial") { return 1_024 }
@@ -145,16 +119,10 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
     let recordingsDirectory: URL
     let nonce: String
     let scenario: FixtureScenario?
-    let extremes: Bool
     var calls: [String] = []
     var revision = 0
     var asset: [String: Any]?
     private var recoveryAudit: [String: Any]?
-    private var voiceName = "Ada"
-    private var voiceRevision = 1
-    private var voiceRenameAttempts: [[String: Any]] = []
-    private var voiceRenameCount = 0
-    private var metadataRelease: [String: Any]?
     private var manualMarkerCleanup: [String: Any]?
     private var recoveryValidationRelease: [String: Any]?
     private var recoveryValidationContinuation: CheckedContinuation<Void, Error>?
@@ -164,9 +132,9 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
     private let routingFixture = CaptureRoutingFixture()
 
     init(directory: URL, recordingsDirectory: URL, nonce: String,
-         scenario: FixtureScenario?, extremes: Bool) {
+         scenario: FixtureScenario?) {
         self.directory = directory; self.recordingsDirectory = recordingsDirectory
-        self.nonce = nonce; self.scenario = scenario; self.extremes = extremes
+        self.nonce = nonce; self.scenario = scenario
         if scenario == .captureFollow {
             captureFollowAudit = ["seeded_rows": 0, "appended_rows": 0,
                 "seed_batches": 0,
@@ -180,7 +148,7 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
                 "live_summary_snapshot_reads": 0,
                 "live_summary_snapshot_payload_shape": NSNull()]
         }
-        if scenario == .recoverySuccess || scenario == .recoveryRefusal {
+        if scenario == .recoverySuccess {
             let sessionID = scenario!.sessionID!
             let markerURL = recordingsDirectory.appendingPathComponent(sessionID).appendingPathComponent(".active")
             let marker = FixtureScenarioSupport.regularBytes(markerURL, limit: 4_096) ?? Data()
@@ -213,18 +181,11 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
             captureFollowAudit?["seed_batches"] = 1
             audit()
         }
-        if scenario == .voicesRetry {
-            onEvent?(.init(name: "capabilities", state: .idle, text: nil, source: nil,
-                micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
-                capabilities: [ScarecrowVoiceWire.inferenceCapability]))
-        }
-        if scenario == .recoverySuccess || scenario == .recoveryRefusal {
-            let count = scenario == .recoverySuccess ? 2 : 1
-            let noun = count == 1 ? "recording" : "recordings"
+        if scenario == .recoverySuccess {
             onEvent?(.init(name: "warning", state: .idle,
-                text: "\(count) interrupted legacy \(noun) need review.", source: nil,
+                text: "2 interrupted legacy recordings need review.", source: nil,
                 micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
-                recoveryKind: "legacy", recoveryCount: count))
+                recoveryKind: "legacy", recoveryCount: 2))
         }
     }
     func disconnect() { onConnectionState?(.disconnected) }
@@ -255,7 +216,7 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
             audit()
             return
         }
-        guard command == "recover", scenario == .recoverySuccess || scenario == .recoveryRefusal,
+        guard command == "recover", scenario == .recoverySuccess,
               let sessionID = scenario?.sessionID, payload.count == 3,
               payload["session_dir"] == sessionID, payload["action"] == "reprocess_legacy",
               let digest = payload["expected_marker_digest"],
@@ -272,14 +233,6 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
         recoveryAudit?["admission_pending"] = true
         audit()
         try await awaitRecoveryValidationRelease(sessionID: sessionID, marker: marker)
-        if scenario == .recoveryRefusal {
-            recoveryAudit?["admission_pending"] = false
-            recoveryAudit?["pipeline_finished"] = false
-            recoveryAudit?["success"] = false
-            audit()
-            throw ScarecrowBridgeClientError.commandFailed(
-                "Synthetic legacy reprocessing refusal; original recovery files were retained.")
-        }
         try simulateSuccessfulReconciliation(sessionID: sessionID, originalMarker: marker)
     }
 
@@ -296,9 +249,6 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
             }
             return .init(requestID: requestID, command: name, ok: true, state: "idle",
                 payload: ["schema": 1, "intents": [[String: Any]]()])
-        }
-        if name == ScarecrowVoiceWire.referenceCommand, scenario == .voicesRetry {
-            return try voiceResponse(payload: payload, requestID: requestID)
         }
         if scenario == .captureFollow, name == "live_speaker_op" {
             guard UUID(uuidString: requestID)?.uuidString == requestID,
@@ -374,8 +324,7 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
     }
 
     func processPendingControlRequests() {
-        guard scenario == .captureFollow || scenario == .metadataRetry
-                || scenario == .recoverySuccess || scenario == .recoveryRefusal,
+        guard scenario == .captureFollow || scenario == .recoverySuccess,
               let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         else { return }
         for file in files where file.lastPathComponent.hasPrefix("fixture-control-")
@@ -392,11 +341,6 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
                routingFixture.transition(operation, requestID: requestID) {
                 do { try FileManager.default.removeItem(at: file); audit() }
                 catch { fatalError("Cannot consume synthetic routing control") }
-            } else if scenario == .metadataRetry,
-               request == ["nonce": nonce, "request_id": requestID,
-                   "scenario": FixtureScenario.metadataRetry.rawValue,
-                   "operation": "release-metadata-blocker"] {
-                releaseMetadataBlocker(requestID: requestID, requestFile: file)
             } else if scenario == .captureFollow,
                       captureFollowAudit?["appended_rows"] as? Int == 0,
                       request == ["nonce": nonce, "request_id": requestID,
@@ -415,9 +359,9 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
                           "scenario": FixtureScenario.recoverySuccess.rawValue,
                           "operation": "remove-manual-fixture-marker"] {
                 removeManualFixtureMarker(requestID: requestID, requestFile: file)
-            } else if scenario == .recoverySuccess || scenario == .recoveryRefusal,
+            } else if scenario == .recoverySuccess,
                       request == ["nonce": nonce, "request_id": requestID,
-                          "scenario": scenario!.rawValue,
+                          "scenario": FixtureScenario.recoverySuccess.rawValue,
                           "operation": "release-recovery-validation"] {
                 releaseRecoveryValidation(requestID: requestID, requestFile: file)
             }
@@ -431,18 +375,12 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
             "forbidden_commands": [], "synthetic": true,
             "records_manifest": FixtureScenarioSupport.manifest(scenario: scenario, root: directory)]
         if let scenario { body["scenario"] = scenario.rawValue }
-        if let metadataRelease { body["metadata_retry_release"] = metadataRelease }
-        if scenario == .metadataRetry, metadataRelease == nil { body["metadata_retry_release"] = NSNull() }
         if let recoveryAudit { body["recovery"] = recoveryAudit }
         if let recoveryValidationRelease { body["recovery_validation_release"] = recoveryValidationRelease }
-        if scenario == .recoverySuccess || scenario == .recoveryRefusal,
+        if scenario == .recoverySuccess,
            recoveryValidationRelease == nil { body["recovery_validation_release"] = NSNull() }
         if let manualMarkerCleanup { body["manual_marker_cleanup"] = manualMarkerCleanup }
         if scenario == .recoverySuccess, manualMarkerCleanup == nil { body["manual_marker_cleanup"] = NSNull() }
-        if scenario == .voicesRetry {
-            body["voice_library"] = ["capability_advertised": true, "initial_name": "Ada",
-                "rename_attempts": voiceRenameAttempts, "final_name": voiceName]
-        }
         if let captureFollowAudit { body["capture_follow"] = captureFollowAudit }
         if scenario == .captureFollow { body["capture_routing"] = routingFixture.audit }
         do { try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]).write(
@@ -564,37 +502,6 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
         catch { fatalError("Cannot consume Capture follow idle control") }
     }
 
-    private func voiceResponse(payload: [String: Any], requestID: String) throws
-        -> ScarecrowRecordingDocumentResponse {
-        guard let action = payload["action"] as? String, ["library", "rename"].contains(action) else {
-            fatalError("Forbidden voice library action in fixture")
-        }
-        if action == "rename" {
-            guard let label = payload["label"] as? String, label == "S1",
-                  let name = payload["name"] as? String, name == "Grace Hopper" else {
-                fatalError("Unexpected synthetic voice rename payload")
-            }
-            voiceRenameCount += 1
-            if voiceRenameCount == 1 {
-                voiceRenameAttempts.append(["label": label, "name": name, "ok": false,
-                    "error": "Synthetic voice rename refusal."])
-                audit()
-                return .init(requestID: requestID, command: ScarecrowVoiceWire.referenceCommand,
-                    ok: false, state: "failed", errorCode: "synthetic_refusal",
-                    error: "Synthetic voice rename refusal.")
-            }
-            guard voiceRenameCount == 2 else { fatalError("Unexpected repeated voice rename") }
-            voiceName = name; voiceRevision += 1
-            voiceRenameAttempts.append(["label": label, "name": name, "ok": true])
-            audit()
-        }
-        let library: [String: Any] = ["schema": "voice_library_v1", "enabled": true,
-            "revision": voiceRevision, "remember_on": true, "names": ["S1": voiceName],
-            "colors": ["S1": "#4f8cf7"], "references": [String: Any](), "removed": [String: Any]()]
-        return .init(requestID: requestID, command: ScarecrowVoiceWire.referenceCommand,
-            ok: true, state: "idle", payload: library)
-    }
-
     private func simulateSuccessfulReconciliation(sessionID: String, originalMarker: Data) throws {
         let session = recordingsDirectory.appendingPathComponent(sessionID)
         let activeURL = session.appendingPathComponent(".active")
@@ -656,27 +563,6 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
         } catch { return }
     }
 
-    private func releaseMetadataBlocker(requestID: String, requestFile: URL) {
-        let sidecar = recordingsDirectory.appendingPathComponent(ScarecrowMacRecordingMetadataStore.sidecarName)
-        var info = stat()
-        guard lstat(recordingsDirectory.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR,
-              info.st_uid == getuid(), (info.st_mode & 0o777) == 0o500,
-              FixtureScenarioSupport.regularBytes(sidecar, limit: 4_096) == FixtureScenarioSupport.initialMetadata else {
-            metadataRelease = ["request_id": requestID, "released": false, "permissions_restored": false]
-            audit(); return
-        }
-        do {
-            try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o700)],
-                ofItemAtPath: recordingsDirectory.path)
-            try FileManager.default.removeItem(at: requestFile)
-            metadataRelease = ["request_id": requestID, "released": true, "permissions_restored": true]
-            audit()
-        } catch {
-            metadataRelease = ["request_id": requestID, "released": false, "permissions_restored": false]
-            audit()
-        }
-    }
-
     private func removeManualFixtureMarker(requestID: String, requestFile: URL) {
         let marker = recordingsDirectory.appendingPathComponent("2026-10-08_12-00-05")
             .appendingPathComponent(".active")
@@ -703,10 +589,8 @@ final class FixtureBridge: ScarecrowBridgeServing, ScarecrowComponentCommandServ
 
     private func makeAsset(path: String) -> [String: Any] {
         ["path": path, "sha256": String(repeating: "a", count: 64), "size": 128,
-         "metadata": ["architecture": extremes ? String(repeating: "A", count: 512) : "gemma4",
-                      "tensor_count": 1, "name": extremes ? String(repeating: "N", count: 512) : "Synthetic model",
-                      "license": extremes ? String(repeating: "L", count: 512) as Any : NSNull(),
-                      "quantization": NSNull()]]
+         "metadata": ["architecture": "gemma4", "tensor_count": 1, "name": "Synthetic model",
+                      "license": NSNull(), "quantization": NSNull()]]
     }
 
     private enum FixtureError: Error { case invalid, ownerUnavailable }

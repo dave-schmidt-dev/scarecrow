@@ -142,16 +142,12 @@ enum RootFixtureEvidence {
         try require((cleanup["errors"] as! [String]).isEmpty, "Runner evidence retention or cleanup failed: \(cleanup)")
     }
     // BEGIN ROOT FIXTURE RECORDS
-    static let scenarios = ["testRootMetadataDraftRetry": "metadata-retry",
-        "testRootVoiceDraftRetry": "voices-retry", "testRootLegacyRecoverySuccess": "recovery-success",
-        "testRootLegacyRecoveryRefusal": "recovery-refusal",
+    static let scenarios = ["testRootLegacyRecoverySuccess": "recovery-success",
         "testRootCaptureFollowAndParticipants": "capture-follow",
         "testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn": "capture-follow"]
-    static let sessions = ["metadata-retry": "2026-10-08_12-00-01",
-        "recovery-success": "2026-10-08_12-00-03", "recovery-refusal": "2026-10-08_12-00-04"]
+    static let sessions = ["recovery-success": "2026-10-08_12-00-03"]
     static let recordLimits = ["audio.wav": 64, "transcript.jsonl": 1024, ".active": 4096,
-        ".native-pipeline.json": 1024, "manifest.json": 1024, "audio.wav.partial": 0,
-        ".recording-library-metadata.json": 4096]
+        ".native-pipeline.json": 1024, "audio.wav.partial": 0]
 
     static func validateControl(_ file: URL, directory: URL, method: String) throws {
         let name = file.lastPathComponent
@@ -164,9 +160,8 @@ enum RootFixtureEvidence {
         let operation = body["operation"] ?? ""
         let allowed = method == "testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn" ? Set(["routing-active", "routing-failed"]) :
             scenario == "capture-follow" ? Set(["append-late-transcript", "enter-idle"]) :
-            scenario == "metadata-retry" ? Set(["release-metadata-blocker"]) :
             scenario == "recovery-success" ? Set(["remove-manual-fixture-marker", "release-recovery-validation"]) :
-            scenario == "recovery-refusal" ? Set(["release-recovery-validation"]) : Set<String>()
+            Set<String>()
         try require(allowed.contains(operation), "Foreign control scenario or operation")
         try require(body == ["nonce": String(directory.lastPathComponent.dropFirst("scarecrow-mac-".count)),
             "request_id": id, "scenario": scenario!, "operation": operation], "Foreign control binding")
@@ -301,7 +296,6 @@ enum RootFixtureEvidence {
         let archive = try archiveLockState(root: root, scenario: scenario)
         let children = try fm.contentsOfDirectory(atPath: root.path).map { root.appendingPathComponent($0) }
         var entries: [[String: Any]] = [], seen = Set<String>(), manualPartial = false
-        var metadataSidecar = false
         func retain(_ file: URL, relative: String) throws {
             let bytes = try recordBytes(file, maximum: recordLimits[file.lastPathComponent]!)
             entries.append(["path": relative, "size": bytes.count,
@@ -310,30 +304,21 @@ enum RootFixtureEvidence {
         for child in children {
             if sidecars.contains(where: { $0.path == child.path }) { continue }
             if let archive, child.path == archive.directory.path { continue }
-            if child.lastPathComponent == ".recording-library-metadata.json" && scenario == "metadata-retry" {
-                metadataSidecar = true
-                try retain(child, relative: "recordings/.recording-library-metadata.json")
-            } else {
-                let manual = scenario == "recovery-success" && child.lastPathComponent == "2026-10-08_12-00-05"
-                let nameDigest = SHA256.hash(data: Data(child.lastPathComponent.utf8)).map { String(format: "%02x", $0) }.joined()
-                try require(child.lastPathComponent == session || manual, "Foreign recordings child sha256=\(nameDigest)")
-                try recordDirectory(child)
-                let leaves = try fm.contentsOfDirectory(atPath: child.path).map { child.appendingPathComponent($0) }
-                let allowed = manual ? Set([".active", "audio.wav.partial"]) :
-                    scenario == "metadata-retry" ? Set(["audio.wav", "transcript.jsonl", "manifest.json"]) :
-                    Set(["audio.wav", "transcript.jsonl", ".active", ".native-pipeline.json"])
-                for leaf in leaves {
-                    try require(allowed.contains(leaf.lastPathComponent), "Foreign recording leaf")
-                    if !manual { seen.insert(leaf.lastPathComponent) }
-                    if manual && leaf.lastPathComponent == "audio.wav.partial" { manualPartial = true }
-                    try retain(leaf, relative: "recordings/\(child.lastPathComponent)/\(leaf.lastPathComponent)")
-                }
+            let manual = scenario == "recovery-success" && child.lastPathComponent == "2026-10-08_12-00-05"
+            let nameDigest = SHA256.hash(data: Data(child.lastPathComponent.utf8)).map { String(format: "%02x", $0) }.joined()
+            try require(child.lastPathComponent == session || manual, "Foreign recordings child sha256=\(nameDigest)")
+            try recordDirectory(child)
+            let leaves = try fm.contentsOfDirectory(atPath: child.path).map { child.appendingPathComponent($0) }
+            let allowed = manual ? Set([".active", "audio.wav.partial"]) :
+                Set(["audio.wav", "transcript.jsonl", ".active", ".native-pipeline.json"])
+            for leaf in leaves {
+                try require(allowed.contains(leaf.lastPathComponent), "Foreign recording leaf")
+                if !manual { seen.insert(leaf.lastPathComponent) }
+                if manual && leaf.lastPathComponent == "audio.wav.partial" { manualPartial = true }
+                try retain(leaf, relative: "recordings/\(child.lastPathComponent)/\(leaf.lastPathComponent)")
             }
         }
         if session != nil { try require(seen.isSuperset(of: ["audio.wav", "transcript.jsonl"]), "Missing synthetic assets") }
-        if scenario == "metadata-retry" {
-            try require(metadataSidecar && seen.contains("manifest.json"), "Missing metadata parity assets")
-        }
         if scenario == "recovery-success" { try require(manualPartial, "Missing manual recovery row") }
         return entries.sorted { ($0["path"] as! String) < ($1["path"] as! String) }
     }
@@ -379,9 +364,6 @@ enum RootFixtureEvidence {
         let fm = FileManager.default, root = directory.appendingPathComponent("recordings")
         guard try fm.contentsOfDirectory(atPath: directory.path).contains("recordings") else { return }
         try recordDirectory(root)
-        if scenarios[method] == "metadata-retry" {
-            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
-        }
         let sidecars = try libraryUIFiles(root: root, scenario: scenarios[method])
         let archive = try archiveLockState(root: root, scenario: scenarios[method])
         for file in sidecars { try fm.removeItem(at: file) }

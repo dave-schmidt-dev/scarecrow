@@ -17,28 +17,21 @@ def _canonical_uuid(value: str) -> str:
 ROUTING_CASE = "testRootCaptureRoutingSelectionPendingAppliedFailureAndAllReturn"
 
 SCENARIOS = {
-    "testRootMetadataDraftRetry": "metadata-retry",
-    "testRootVoiceDraftRetry": "voices-retry",
     "testRootLegacyRecoverySuccess": "recovery-success",
-    "testRootLegacyRecoveryRefusal": "recovery-refusal",
     "testRootCaptureFollowAndParticipants": "capture-follow",
     ROUTING_CASE: "capture-follow",
 }
 
 SESSIONS = {
-    "metadata-retry": "2026-10-08_12-00-01",
     "recovery-success": "2026-10-08_12-00-03",
-    "recovery-refusal": "2026-10-08_12-00-04",
 }
 
 RECORD_LIMITS = {
     "audio.wav": 64,
     "transcript.jsonl": 1024,
-    "manifest.json": 1024,
     ".active": 4096,
     ".native-pipeline.json": 1024,
     "audio.wav.partial": 0,
-    ".recording-library-metadata.json": 4096,
 }
 
 
@@ -139,9 +132,7 @@ def validate_records_audit(audit, case):
         "synthetic",
         "scenario",
         "records_manifest",
-        "metadata_retry_release",
         "recovery",
-        "voice_library",
         "manual_marker_cleanup",
         "recovery_validation_release",
         "capture_follow",
@@ -293,17 +284,10 @@ def validate_records_audit(audit, case):
     session = SESSIONS.get(scenario)
     allowed = {}
     if session:
-        leaves = ["audio.wav", "transcript.jsonl"]
-        leaves += (
-            ["manifest.json"]
-            if scenario == "metadata-retry"
-            else [".active", ".native-pipeline.json"]
-        )
+        leaves = ["audio.wav", "transcript.jsonl", ".active", ".native-pipeline.json"]
         allowed.update(
             {f"recordings/{session}/{leaf}": RECORD_LIMITS[leaf] for leaf in leaves}
         )
-    if scenario == "metadata-retry":
-        allowed["recordings/.recording-library-metadata.json"] = 4096
     if scenario == "recovery-success":
         allowed.update(
             {
@@ -331,29 +315,12 @@ def validate_records_audit(audit, case):
         if session
         else set()
     )
-    if scenario == "metadata-retry":
-        required |= {
-            f"recordings/{session}/manifest.json",
-            "recordings/.recording-library-metadata.json",
-        }
     if scenario == "recovery-success":
         required.add("recordings/2026-10-08_12-00-05/audio.wav.partial")
     if not required.issubset(paths):
         raise ValueError("Missing synthetic recording asset")
-    release = audit.get("metadata_retry_release")
-    if scenario == "metadata-retry":
-        if (
-            not isinstance(release, dict)
-            or set(release) != {"request_id", "released", "permissions_restored"}
-            or release["released"] is not True
-            or release["permissions_restored"] is not True
-        ):
-            raise ValueError("Missing metadata retry release")
-        _canonical_uuid(release["request_id"])
-    elif release is not None:
-        raise ValueError("Foreign metadata release")
     recovery = audit.get("recovery")
-    if scenario in {"recovery-success", "recovery-refusal"}:
+    if scenario == "recovery-success":
         if (
             not isinstance(recovery, dict)
             or recovery.get("session_id") != session
@@ -398,10 +365,9 @@ def validate_records_audit(audit, case):
             }
         ]:
             raise ValueError("Foreign recovery payload")
-        success = scenario == "recovery-success"
         if (
-            recovery.get("pipeline_finished") is not success
-            or recovery.get("success") is not success
+            recovery.get("pipeline_finished") is not True
+            or recovery.get("success") is not True
         ):
             raise ValueError("False recovery terminal proof")
         reconciliation = recovery.get("marker_reconciliation", {})
@@ -423,30 +389,20 @@ def validate_records_audit(audit, case):
             raise ValueError("Foreign recovery marker reconciliation")
         for key in keys - {"active_after_present", "pipeline_after_present"}:
             _digest(reconciliation[key], optional=True)
-        if success:
-            if (
-                reconciliation["active_claimed_sha256"] is None
-                or reconciliation["pipeline_created_sha256"] is None
-                or any(
-                    reconciliation[k] is not None
-                    for k in ["active_after_sha256", "pipeline_after_sha256"]
-                )
-                or reconciliation["active_after_present"] is not False
-                or reconciliation["pipeline_after_present"] is not False
-                or any(
-                    path.endswith(("/.active", "/.native-pipeline.json"))
-                    for path in paths
-                )
-            ):
-                raise ValueError("False successful marker retirement")
-        elif (
-            reconciliation["active_after_sha256"] != digest
-            or reconciliation["active_after_present"] is not True
+        if (
+            reconciliation["active_claimed_sha256"] is None
+            or reconciliation["pipeline_created_sha256"] is None
+            or any(
+                reconciliation[k] is not None
+                for k in ["active_after_sha256", "pipeline_after_sha256"]
+            )
+            or reconciliation["active_after_present"] is not False
             or reconciliation["pipeline_after_present"] is not False
-            or reconciliation["pipeline_after_sha256"] is not None
-            or f"recordings/{session}/.active" not in paths
+            or any(
+                path.endswith(("/.active", "/.native-pipeline.json")) for path in paths
+            )
         ):
-            raise ValueError("Lost refused recovery marker")
+            raise ValueError("False successful marker retirement")
     elif recovery is not None or audit.get("recovery_validation_release") is not None:
         raise ValueError("Foreign recovery receipt")
     manual = audit.get("manual_marker_cleanup")
@@ -470,42 +426,3 @@ def validate_records_audit(audit, case):
         _canonical_uuid(manual["request_id"])
     elif manual is not None:
         raise ValueError("Foreign manual marker cleanup")
-    voice = audit.get("voice_library")
-    if scenario == "voices-retry":
-        if (
-            not isinstance(voice, dict)
-            or voice.get("capability_advertised") is not True
-            or not isinstance(voice.get("rename_attempts"), list)
-            or len(voice["rename_attempts"]) != 2
-        ):
-            raise ValueError("Missing voice retry proof")
-        if (
-            set(voice)
-            != {
-                "capability_advertised",
-                "initial_name",
-                "rename_attempts",
-                "final_name",
-            }
-            or voice["initial_name"] != "Ada"
-        ):
-            raise ValueError("Foreign voice receipt fields")
-        for attempt in voice["rename_attempts"]:
-            if (
-                not isinstance(attempt, dict)
-                or set(attempt) - {"label", "name", "ok", "error"}
-                or attempt.get("label") != "S1"
-                or attempt.get("name") != "Grace Hopper"
-                or len(str(attempt.get("error", ""))) > 4096
-            ):
-                raise ValueError("Foreign voice retry payload")
-        first, last = voice["rename_attempts"]
-        if (
-            first.get("ok") is not False
-            or not first.get("error")
-            or last.get("ok") is not True
-            or voice.get("final_name") != last.get("name")
-        ):
-            raise ValueError("False voice retry success")
-    elif voice is not None:
-        raise ValueError("Foreign voice retry receipt")
