@@ -149,3 +149,38 @@ def admission_block(
     if unavailable:
         log.info("Prior-context: %d linked recording(s) unavailable", len(unavailable))
     return AdmissionBlock(block, tuple(unavailable), budget, linked=True)
+
+
+def admit_with_prior_context(
+    store,
+    recording_id: str,
+    session_dir: Path,
+    job,
+    *,
+    admission_id_factory: Callable[[], str],
+    context_budget: int | None,
+    context: str | None,
+    task_guidance,
+    live_draft,
+    template,
+):
+    """Freeze generation inputs together with prior-context text and evidence."""
+    prior = admission_block(store, session_dir, job, context_budget)
+    if prior.text:
+        context = f"{context}\n\n{prior.text}" if context else prior.text
+    revision = store.load_document(recording_id).revision
+    from scarecrow.summarizer.generation import admit_generation
+
+    return admit_generation(
+        store,
+        recording_id,
+        revision,
+        job,
+        admission_id=admission_id_factory(),
+        context_budget=context_budget,
+        context=context,
+        task_guidance=task_guidance,
+        live_draft=live_draft,
+        template=template,
+        prior_context=prior.evidence(),
+    )

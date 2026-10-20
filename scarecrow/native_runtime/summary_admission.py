@@ -13,6 +13,7 @@ from scarecrow.archive_model_worker import drain_child
 from scarecrow.atomic_io import atomic_write_bytes, fsync_directory
 from scarecrow.components.assets import inspect_asset, verify_with_owner
 from scarecrow.components.settings_store import Selection
+from scarecrow.prior_context.admission import admit_with_prior_context
 from scarecrow.recording_document import DocumentReadOnlyError
 from scarecrow.session import read_active_marker
 from scarecrow.summarizer.backends import (
@@ -21,7 +22,6 @@ from scarecrow.summarizer.backends import (
 )
 from scarecrow.summarizer.generation import (
     GenerationAdmission,
-    admit_generation,
 )
 from scarecrow.summarizer.requests import canonical, digest, safe_id
 from scarecrow.summarizer.stored_snapshot import admission_events
@@ -296,24 +296,17 @@ def _prepare_pipeline_admission(
         task_guidance = _validated_task_guidance(session.session_dir)
     if live_draft is None:
         live_draft = load_live_draft(session.session_dir)
-    from scarecrow.prior_context.admission import admission_block
-
-    prior = admission_block(store, session.session_dir, job, context_budget)
-    if prior.text:
-        context = f"{context}\n\n{prior.text}" if context else prior.text
-    revision = store.load_document(recording_id).revision
-    admission = admit_generation(
+    admission = admit_with_prior_context(
         store,
         recording_id,
-        revision,
+        session.session_dir,
         job,
-        admission_id="summary-" + uuid.uuid4().hex,
+        admission_id_factory=lambda: "summary-" + uuid.uuid4().hex,
         context_budget=context_budget,
         context=context,
         task_guidance=task_guidance,
         live_draft=live_draft,
         template=template,
-        prior_context=prior.evidence(),
     )
     reference = persist_admission(store, admission)
     _permit.check_current()
