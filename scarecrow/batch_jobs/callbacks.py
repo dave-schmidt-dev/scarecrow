@@ -64,13 +64,33 @@ class _CallbacksMixin:
         self._loss.record(bucket, samples, sample_rate=rate)
         window = getattr(self._result_token, "window", None)
         if window is not None:
-            self._dropped.record(window[0], window[1], samples, rate, bucket)
+            # The daemon reports how much was lost, not which part of the job:
+            # the whole job's archive ranges bound it (``bounds == "job"``).
+            self._dropped.record(
+                window[0],
+                window[1],
+                samples,
+                rate,
+                bucket,
+                span_map=getattr(self._result_token, "spans", None),
+                bounds="job",
+            )
 
-    def _record_drop(self, bucket: str, source: str, audio, elapsed) -> None:
-        """Count a window the coordinator refused and remember where it was."""
+    def _record_drop(
+        self, bucket: str, source: str, audio, elapsed, span_map=None
+    ) -> None:
+        """Count a window the coordinator refused and remember where it was.
+
+        The refused audio's own span map (passed, or still held by the ledger
+        because the drop precedes ``take``) locates it in the archive.
+        """
         rate = self._sample_rate()
         self._loss.record(bucket, len(audio), sample_rate=rate)
-        self._dropped.record(source, elapsed, len(audio), rate, bucket)
+        if span_map is None:
+            span_map = self._spans.of(audio)
+        self._dropped.record(
+            source, elapsed, len(audio), rate, bucket, span_map=span_map
+        )
 
     def _on_result(self, text: str, elapsed: int, *, source: str = "mic") -> None:
         """Dispatch a source-tagged transcriber callback."""

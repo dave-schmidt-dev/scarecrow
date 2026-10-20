@@ -38,7 +38,8 @@ def test_contiguous_drops_coalesce_and_other_sources_do_not() -> None:
         ("mic", 60.0, 1.0),
     ]
     assert truncated == 0
-    assert set(intervals[0]) == {"source", "start_s", "duration_s", "bucket"}
+    assert {"source", "start_s", "duration_s", "bucket"} <= set(intervals[0])
+    assert intervals[0]["bounds"] == "none" and intervals[0]["ranges"] == []
 
 
 def test_log_is_bounded() -> None:

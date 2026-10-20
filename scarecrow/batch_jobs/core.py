@@ -262,7 +262,7 @@ class _BatchCoordinatorCore(
         if transcriber.consecutive_failures >= self._MAX_CONSECUTIVE_FAILURES:
             admitted = self._admit_breaker_probe()
             if not admitted:
-                self._record_drop("breaker_skips", source, audio, elapsed)
+                self._record_drop("breaker_skips", source, audio, elapsed, span_map)
                 return False
             is_probe = True
 
@@ -276,7 +276,7 @@ class _BatchCoordinatorCore(
         if not isinstance(until, int | float) or isinstance(until, bool):
             until = 0.0
         if until and self._monotonic() < until:
-            self._record_drop("unavailable_drops", source, audio, elapsed)
+            self._record_drop("unavailable_drops", source, audio, elapsed, span_map)
             return False
 
         # Per-source busy check — mic and sys can run concurrently. Pause
@@ -291,7 +291,7 @@ class _BatchCoordinatorCore(
                 source,
             )
             # Was log-only: a dropped batch with no counter and no surface.
-            self._record_drop("inflight_skips", source, audio, elapsed)
+            self._record_drop("inflight_skips", source, audio, elapsed, span_map)
             if self._bindings.on_busy is not None:
                 self._bindings.on_busy(source)
             return False

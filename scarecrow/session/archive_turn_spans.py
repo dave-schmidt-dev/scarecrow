@@ -65,14 +65,20 @@ def validate_turn_row(row, recording_id):
     return row
 
 
-def iter_archive_turn_spans(session_dir, recording_id):
-    """Stream durable rows with bounded records; never infer missing maps."""
+def iter_archive_turn_spans(session_dir, recording_id, *, allow_incomplete=False):
+    """Stream durable rows with bounded records; never infer missing maps.
+
+    By default an incomplete journal (its marker still present) is unavailable
+    as a whole. ``allow_incomplete`` is for read models that report each turn's
+    own availability: every row yielded is still fully validated, a torn final
+    line is dropped, and a turn without a row stays missing, never inferred.
+    """
     directory = Path(session_dir)
     path = directory / JOURNAL_NAME
     if (
         directory.is_symlink()
         or path.is_symlink()
-        or (directory / MARKER_NAME).exists()
+        or (not allow_incomplete and (directory / MARKER_NAME).exists())
     ):
         raise ArchiveUnavailableError("turn journal incomplete")
     total, seen = 0, {}
@@ -83,6 +89,12 @@ def iter_archive_turn_spans(session_dir, recording_id):
                 if not data:
                     break
                 total += len(data)
+                if (
+                    allow_incomplete
+                    and not data.endswith(b"\n")
+                    and len(data) <= MAX_RECORD_BYTES
+                ):
+                    break  # torn tail of an interrupted writer
                 if (
                     len(data) > MAX_RECORD_BYTES
                     or total > MAX_JOURNAL_BYTES
