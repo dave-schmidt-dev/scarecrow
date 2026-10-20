@@ -135,6 +135,43 @@ def test_unavailable_recording_blocks_instead_of_guessing(tmp_path) -> None:
     assert report["status"] == "BLOCKED"
     assert report["reason"] == "archive_spans_unavailable"
     assert "audio_alignment" not in report
+    assert report["ground_truth"]["human_labeled_lines"] == 0
+
+
+def test_unlocatable_recording_still_reports_its_truth_shape(tmp_path) -> None:
+    """An archive-less recording (the 2026-10-12 kind) still counts its truth."""
+    lines = [
+        {"type": "transcript", "source": "mic" if i == 5 else "sys", "text": "x"}
+        for i in range(6)
+    ]
+    (tmp_path / "transcript.jsonl").write_text(
+        "".join(json.dumps(line) + "\n" for line in lines)
+    )
+    append_ops(
+        tmp_path,
+        [
+            *_detects({f"line_{i}": "ls:1" if i < 4 else "ls:2" for i in range(6)}),
+            {"op": "label", "speaker_id": "ls:1", "name": "Remote"},
+            {
+                "op": "assign",
+                "entry_id": "line_5",
+                "speaker_id": "ls:2",
+                "scope": "turn",
+            },
+        ],
+    )
+    report = replay_roster(tmp_path, detector_factory=_detector(_Constant()))
+    assert (report["status"], report["reason"]) == (
+        "BLOCKED",
+        "archive_spans_unavailable",
+    )
+    assert report["ground_truth"] == {
+        "method": "journal fold, human-provenance lines only",
+        "human_labeled_lines": 5,
+        "per_voice_lines": [4, 1],
+        "mic_lines_with_human_truth": 1,
+    }
+    assert "Remote" not in json.dumps(report)
 
 
 async def test_replay_scores_a_real_recording_without_touching_it(tmp_path) -> None:

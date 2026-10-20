@@ -850,6 +850,11 @@ transcript turn and every `stt_gaps.json` dropped interval as exact sample range
 per segment asset, with unplaced extents kept explicit. Schema, loss classes and
 limits (mic turns under AEC stay unlocated): [docs/turn-audio-map.md](docs/turn-audio-map.md).
 `scripts/roster_replay_gate.py` runs the roster attribution replay on that map.
+After Stop, `scarecrow/gap_fill_job.py` re-transcribes those dropped intervals
+from the WAV (bounded, never failing processing) into the separate
+`stt_gap_fills.jsonl` sidecar; text exports show the result marked
+`[recovered]`, and `transcript.jsonl` is never rewritten:
+[docs/stt-gap-fills.md](docs/stt-gap-fills.md).
 
 The C4 preparation receipt under `.logs/imp-c/C4-1-preparation-receipt.json`
 records affected Python checks and 31 targeted headless Swift methods, including
