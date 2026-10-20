@@ -58,8 +58,8 @@ final class FakePriorContextService: ScarecrowPriorContextService {
 final class ScarecrowPriorContextTests: XCTestCase {
     private func defaults(suggest: Bool? = nil) -> UserDefaults {
         let suite = "scarecrow.tests.priorContext.\(UUID().uuidString)"
-        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
         let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { ScarecrowTestSuite.remove(defaults, suite: suite) }
         if let suggest { defaults.set(suggest, forKey: ScarecrowPriorContextPreference.key) }
         return defaults
     }
