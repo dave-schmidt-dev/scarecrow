@@ -19,11 +19,13 @@ Rich transcript attribution is a planned consumer. Library Mixed playback reads
 
 ## Where the data comes from
 
-No new file is written. The map joins what a recording already persists:
+The map joins the archive records and, when eligible, the typed AEC near-input
+support asset and its bounded provenance sidecar:
 
 | Source | Holds |
 | --- | --- |
-| `archive_spans.json` | every audio asset (`audio`, `audio_segN`, `audio_sys`, `audio_sys_segN`): rate, layout, written frames, clock contexts |
+| `archive_spans.json` | raw assets (`audio`, `audio_segN`, `audio_sys`, `audio_sys_segN`) and the separately typed `aec_near_input` support asset: rate, layout, acknowledged frames, clock contexts and terminal status |
+| `aec_near_input.provenance.jsonl` (or `_segN`) | Callback extent and overflow evidence, input-to-16 kHz resampled extents, epoch/mute/carry/drop events, successful APM frame tickets and writer acknowledgements; its SHA-256 is bound into the support registry row |
 | `archive_turn_spans.jsonl` | one row per transcript line: `turn_id` (`line-<raw line index>`), the SHA-256 of that line's bytes, and the span map frozen when the turn was drained |
 | `transcript.jsonl` | the turns themselves (source, `elapsed`) and `segment_boundary` markers; only read, so every digest binding its bytes stays valid |
 | `stt_gaps.json` (schema v2) | live-STT dropped windows with their archive ranges |
@@ -81,11 +83,25 @@ gaps:                [{source, bucket, start_s, duration_s, bounds, located,
 
 ## Known limits
 
-1. **Microphone turns under echo cancellation are unlocated.** The cleaned mic
-   buffer carries no span map, and its alignment to the raw mic file is
-   unproven, so the map does not guess one. Mic turns are located when AEC is
-   not in the path (raw-only capture). System-audio turns are located.
-2. Recordings made before host-clock stamping carry no monotonic bounds, so
+1. **AEC microphone turns use a typed support asset.** At an exact integer
+   aggregate-input-rate / 16 kHz ratio, the recorder archives the detached
+   mono 16 kHz near signal after deterministic resampling and before APM. Each
+   successful cleaned/STT frame maps only through its own support-writer ticket
+   and acknowledged offset. This is replay input, not cleaned output and not a
+   claim about positions in the raw Mic archive. Fractional/unsupported rates
+   preserve transcription but leave AEC turns unlocated. System-audio turns
+   continue to use the raw system archive.
+2. The AEC sidecar records callback extents before DSP queue admission.
+   Provenance-ledger queue overflow or missing callback provenance latches the
+   support asset unavailable. A recorded `dsp_queue_drop` alone retains successful
+   frames mapped through their individual acknowledged writer tickets; its
+   missing resampled-output count remains unknown. PortAudio overflow likewise
+   records an unknown missing input length. The exact integer rate ratio does
+   not estimate output for dropped input. Epochs, muted-zero frames, resampler
+   tails and 160-sample carry are recorded without padding. A terminal ledger,
+   writer, digest or registry failure prevents qualification. These source and
+   synthetic contracts do not establish physical hardware qualification.
+3. Recordings made before host-clock stamping carry no monotonic bounds, so
    their located spans are `partial` availability in the registry sense; the
    map still places their frames. Newer recordings stamp every raw callback
    (see "Host-clock alignment" below), so their writer acknowledgements are
@@ -94,10 +110,10 @@ gaps:                [{source, bucket, start_s, duration_s, bounds, located,
    re-anchors the clock, and any span map that crosses a routing clock epoch
    (offset authority is single-epoch). An audible chunk after a gap (pause,
    dropped or failed write) keeps no bounds, as it keeps no archive position.
-3. Frames the writer had not acknowledged when a turn was drained appear as
+4. Frames the writer had not acknowledged when a turn was drained appear as
    `unlocated` (`evidence_kind: archive_reservation`), making a turn
    `partial` rather than `exact`.
-4. A dropped interval's frames can already be absent from the file
+5. A dropped interval's frames can already be absent from the file
    (`archive_write_gap`) in which case there is nothing to cut.
 
 ## Host-clock alignment
