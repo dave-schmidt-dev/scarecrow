@@ -40,6 +40,75 @@ class OwnerTapRouting:
         self._filter_attempted = False
         self._baseline_restored = False
 
+    def host_gate_open(self) -> bool:
+        """Whether the owner's own config opens the host routing gate."""
+        try:
+            return self.owner._default_cfg().ROUTING_HOST_GATE_OPEN is True
+        except Exception:
+            return False
+
+    def supports_bundle_routing(self) -> bool:
+        """Whether the bound API reports a host that can filter by bundle id."""
+        try:
+            return self.adapter.api.supports_bundle_routing() is True
+        except Exception:
+            return False
+
+    def install_production_inventory(self) -> bool:
+        """Replace the provider-less default with the production observers.
+
+        Called once from ``bind_runtime`` so the picker can list apps before any
+        recording. It attaches observers with ``start(refresh=False)`` and makes no
+        HAL query. Nothing is installed while the host gate is closed, on a host
+        before macOS 26, for a fixture adapter, or over an injected provider.
+        Returns whether the production inventory is now installed.
+        """
+        with self._lock:
+            if self._production_inventory:
+                return True
+            owner = self.owner
+            if (
+                self._closed
+                or self.adapter.fixture_only
+                or owner._app_inventory.has_provider
+                or not self.host_gate_open()
+                or not self.supports_bundle_routing()
+            ):
+                return False
+            inventory = self._build_production_inventory()
+            if inventory is None:
+                return False
+            old_inventory, owner._app_inventory = owner._app_inventory, inventory
+            self._production_inventory = True
+        old_inventory.close()
+        return True
+
+    def _build_production_inventory(self):
+        """Build and start the one production cache, or ``None`` on failure."""
+        from scarecrow.audio_app_inventory import (
+            subscribe_process_list,
+            subscribe_workspace,
+        )
+        from scarecrow.tap_routing_binding import (
+            observed_inventory,
+            strict_process_observations,
+        )
+
+        inventory = observed_inventory(
+            provider=strict_process_observations,
+            process_subscribe=subscribe_process_list,
+            workspace_subscribe=subscribe_workspace,
+            on_change=self.request_refresh,
+        )
+        try:
+            inventory.start(refresh=False)
+            if inventory._started:
+                return inventory
+        except Exception:
+            pass
+        inventory.close()
+        return None
+
     def bind_existing(self, handle, resource_current) -> None:
         """Borrow identity without taking the AEC's destruction ownership."""
         from scarecrow.audio_tap import existing_tap_binding
@@ -220,10 +289,8 @@ class OwnerTapRouting:
         try:
             if not self.adapter.fixture_only:
                 # No real query until an admitted owner explicitly holds a live
-                # qualification and requests a filtered transition. Only
-                # ``qualify`` (the M2 producer, ``qualify_same_tap``) sets that
-                # capability, and only with the host gate open; it is cleared on
-                # every tap teardown. Default All mode stays independent.
+                # qualification (``tap_route_qualification``) and requests a
+                # filtered transition; default all mode stays independent.
                 if (
                     getattr(self.owner, "_qualified_app_audio_route", None)
                     != "same-tap"
@@ -326,51 +393,53 @@ class OwnerTapRouting:
             with self._lock:
                 self._busy = False
 
-    def _prepare_inventory(self, token):
-        """Attach real observers only within current COMMAND admission."""
+    def _admitted(self, token) -> bool:
+        """Whether ``token`` is the current, unexpired COMMAND lease."""
         runtime = self.owner._capture_controls_runtime
-        lease = runtime.lifecycle.active
+        lease = runtime.lifecycle.active if runtime is not None else None
+        return (
+            lease is not None
+            and lease.token is token
+            and not lease.expired
+            and runtime.lifecycle.accepting
+            and token.kind is OperationKind.COMMAND
+            and self.owner._monotonic() < token.deadline
+        )
+
+    def _prepare_inventory(self, token):
+        """Refresh the production cache installed at bind, under admission."""
+        if not self._admitted(token) or not self._production_inventory:
+            return False
+        inventory = self.owner._app_inventory
+        if not inventory._started:
+            return False
+        inventory.refresh()
+        return inventory.snapshot()["availability"] == "available"
+
+    def refresh_idle_inventory(self) -> bool:
+        """Refresh a not-available production cache for an admitted idle command.
+
+        Runs inside the calling command's own COMMAND lease, so the picker lists
+        running apps before any recording. Observer callbacks only invalidate;
+        this is the sole idle query. Returns whether a refresh ran.
+        """
+        with self._lock:
+            if (
+                self._closed
+                or not self._production_inventory
+                or getattr(self.owner, "_recording", False)
+            ):
+                return False
+        inventory = self.owner._app_inventory
+        token = getattr(self.owner, "current_operation_token", None)
         if (
-            lease is None
-            or lease.token is not token
-            or lease.expired
-            or not runtime.lifecycle.accepting
-            or token.kind is not OperationKind.COMMAND
-            or self.owner._monotonic() >= token.deadline
+            token is None
+            or inventory.snapshot()["availability"] == "available"
+            or not self._admitted(token)
         ):
             return False
-        if not self._production_inventory:
-            from scarecrow.audio_app_inventory import (
-                subscribe_process_list,
-                subscribe_workspace,
-            )
-            from scarecrow.tap_routing_binding import (
-                observed_inventory,
-                strict_process_observations,
-            )
-
-            inventory = observed_inventory(
-                provider=strict_process_observations,
-                process_subscribe=subscribe_process_list,
-                workspace_subscribe=subscribe_workspace,
-                on_change=self.request_refresh,
-            )
-            try:
-                inventory.start(refresh=False)
-                if not inventory._started:
-                    inventory.close()
-                    return False
-            except Exception:
-                inventory.close()
-                return False
-            old_inventory = self.owner._app_inventory
-            self.owner._app_inventory = inventory
-            self._production_inventory = True
-            old_inventory.close()
-        if not self.owner._app_inventory._started:
-            return False
-        self.owner._app_inventory.refresh()
-        return self.owner._app_inventory.snapshot()["availability"] == "available"
+        inventory.refresh()
+        return True
 
     def admit_boundary(self, token, preferences):
         from scarecrow.routing_activation import admit_owner_boundary
@@ -387,11 +456,7 @@ class OwnerTapRouting:
         """
         from scarecrow.tap_routing import TapRoutingFixture
 
-        gate = False
-        try:
-            gate = self.owner._default_cfg().ROUTING_HOST_GATE_OPEN is True
-        except Exception:
-            gate = False
+        gate = self.host_gate_open()
         # A fixture may exercise readback and PCM causality, never publish an
         # applied production state, even when a test supplies an open config.
         gate = gate and not self.adapter.fixture_only

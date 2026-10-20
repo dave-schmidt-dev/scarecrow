@@ -29,6 +29,7 @@ class CaptureExecutor:
     bind_runtime = CaptureControlsMixin.bind_runtime
     capture_preferences = CaptureControlsMixin.capture_preferences
     capture_inventory = CaptureControlsMixin.capture_inventory
+    refresh_capture_inventory = CaptureControlsMixin.refresh_capture_inventory
     update_capture_preferences = CaptureControlsMixin.update_capture_preferences
     capture_controls_snapshot = CaptureControlsMixin.capture_controls_snapshot
     app_routing_available = CaptureControlsMixin.app_routing_available

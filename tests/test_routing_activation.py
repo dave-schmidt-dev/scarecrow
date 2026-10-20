@@ -346,14 +346,22 @@ def production_owner(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "scarecrow.tap_routing_binding.strict_process_observations", observe
     )
-    old = AudioAppInventory(lambda: [AppObservation("com.example.app", 111)])
-    old.refresh()
+    from scarecrow.config import Config
+
+    # The production inventory installs at bind on a gate-open host that
+    # supports bundle routing (the synthetic API reports macOS 26). The gate is
+    # then closed again so tests opt into the open gate themselves.
+    cfg = Config()
+    cfg.ROUTING_HOST_GATE_OPEN = True
+    old = AudioAppInventory()
     owner = HeadlessCaptureExecutor(
+        cfg=cfg,
         preferences_store=CapturePreferencesStore(tmp_path / "prefs.json"),
         app_inventory=old,
         routing_binding=adapter,
     )
     runtime = RuntimeCoordinator(capture=owner)
+    cfg.ROUTING_HOST_GATE_OPEN = False
     handle = binding.resource
     owner._recording, owner._session, owner._capture_generation = (
         True,
@@ -397,17 +405,21 @@ def production_update(rig, mode="include"):
 
 
 @pytest.mark.parametrize("qualified,mode", [(False, "include"), (True, "all")])
-def test_nonfixture_unqualified_or_fresh_all_never_starts_inventory_or_hal(
+def test_nonfixture_unqualified_or_fresh_all_never_queries_hal(
     production_owner, qualified, mode
 ):
     rig = production_owner
+    inventory = rig.owner._app_inventory
+    assert (
+        inventory is not rig.old and rig.old.snapshot()["availability"] != "available"
+    )
     if qualified:
         rig.owner._qualified_app_audio_route = "same-tap"
-    previous = rig.old.snapshot()
+    previous = inventory.snapshot()
     result = production_update(rig, mode)
     assert result.ok and rig.owner._tap_routing.diagnostic()["state"] == "unavailable"
-    assert not rig.api.calls and not rig.callbacks and not rig.observations
-    assert rig.owner._app_inventory is rig.old and rig.old.snapshot() == previous
+    assert not rig.api.calls and not rig.observations
+    assert rig.owner._app_inventory is inventory and inventory.snapshot() == previous
 
 
 def test_nonfixture_refresh_is_requested_without_io_and_scheduled_once(
@@ -415,9 +427,11 @@ def test_nonfixture_refresh_is_requested_without_io_and_scheduled_once(
 ):
     rig = production_owner
     rig.owner._qualified_app_audio_route = "same-tap"
-    assert production_update(rig).ok
     controller = rig.owner._tap_routing
-    assert controller._production_inventory and rig.owner._app_inventory is not rig.old
+    # Observers attached at bind with no query; the update's reconcile refreshes.
+    assert controller._production_inventory and len(rig.callbacks) == 2
+    assert not rig.observations
+    assert production_update(rig).ok
     assert len(rig.observations) == 1 and len(rig.api.calls) == 3
     for callback in rig.callbacks:
         callback()
@@ -429,41 +443,6 @@ def test_nonfixture_refresh_is_requested_without_io_and_scheduled_once(
     assert len(rig.observations) == 2 and len(rig.api.calls) == 6
     controller.flush_requested()
     assert len(rig.observations) == 2 and len(rig.api.calls) == 6
-
-
-@pytest.mark.parametrize("failure", ["subscribe", "start"])
-def test_nonfixture_failed_replacement_start_closes_new_and_keeps_old(
-    production_owner, monkeypatch, failure
-):
-    from types import SimpleNamespace
-
-    rig = production_owner
-    rig.owner._qualified_app_audio_route = "same-tap"
-    previous = rig.old.snapshot()
-    closed = []
-
-    def failed(*args, **kwargs):
-        raise RuntimeError("injected start failure")
-
-    if failure == "subscribe":
-        monkeypatch.setattr("scarecrow.audio_app_inventory.subscribe_workspace", failed)
-    else:
-        monkeypatch.setattr(
-            "scarecrow.tap_routing_binding.observed_inventory",
-            lambda **kw: SimpleNamespace(
-                start=failed, close=lambda: closed.append(True)
-            ),
-        )
-    assert production_update(rig).ok
-    assert rig.owner._app_inventory is rig.old
-    assert rig.old._started and rig.old.snapshot() == previous
-    assert not rig.owner._tap_routing._production_inventory
-    assert not rig.api.calls and not rig.observations
-    assert (rig.cleanup if failure == "subscribe" else closed) == [True]
-    requested = rig.owner._tap_routing._requested
-    for callback in rig.callbacks:
-        callback()
-    assert rig.owner._tap_routing._requested == requested
 
 
 @pytest.mark.parametrize("change", ["inventory", "preferences", "session", "resource"])

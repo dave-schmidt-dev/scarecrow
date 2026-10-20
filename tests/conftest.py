@@ -105,6 +105,30 @@ def _isolated_capture_preferences(tmp_path, monkeypatch):
     monkeypatch.setattr(CapturePreferencesStore, "__init__", isolated_init)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_inventory_observers(monkeypatch):
+    """Fail any test that would attach real HAL or NSWorkspace app observers.
+
+    The owner installs the production inventory at bind on a gate-open macOS 26+
+    host. Tests that open the gate must inject their own subscribers (by
+    patching these names) or an inventory provider; reaching the real ones
+    would register listeners on the developer's machine.
+    """
+    touched: list[str] = []
+
+    def guard(name):
+        def refuse(*_args, **_kwargs):
+            touched.append(name)
+            raise RuntimeError(f"real {name} reached from a test")
+
+        return refuse
+
+    for name in ("subscribe_process_list", "subscribe_workspace"):
+        monkeypatch.setattr(f"scarecrow.audio_app_inventory.{name}", guard(name))
+    yield
+    assert not touched, f"real app-inventory observers attached: {touched}"
+
+
 @pytest.fixture
 def short_socket_dir():
     """A private directory short enough for AF_UNIX socket paths (104 bytes).

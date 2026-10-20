@@ -731,7 +731,11 @@ Start waits for acknowledged app preferences; pending or unknown choices remain
 visible rather than being discarded by a new recording. An empty **Only selected**
 list deliberately excludes system audio and is presented as microphone-only.
 Snapshots carry `app_routing_available`, true only with the host routing gate
-open and an app inventory provider. When it is false, Audio offers All alone; a
+open, an app inventory provider and a macOS 26+ host (bundle routing). When the
+gate is open on such a host, the recorder installs the production app inventory
+when its runtime binds (observers only, no query); the list itself is refreshed
+inside an idle `capture_snapshot` or `capture_inventory` command when the cache is
+not available, and observer callbacks only invalidate it. When it is false, Audio offers All alone; a
 saved Only/Except (which would only fence system audio off) shows MIC ONLY with
 a one-click **Use all apps**. The saved preference file is never rewritten
 without that click.

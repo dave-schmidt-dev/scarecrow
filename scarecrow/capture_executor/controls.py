@@ -58,7 +58,9 @@ class CaptureControlsMixin:
             if self._capture_controls_runtime not in (None, runtime):
                 raise RuntimeError("capture executor already has a runtime authority")
             self._capture_controls_runtime = runtime
-            # Attaching injected observers does not query hardware or the provider.
+            # A gate-open macOS 26+ host gets the production observers now, so the
+            # picker can list apps before recording. Attaching queries nothing.
+            self._tap_routing.install_production_inventory()
             self._app_inventory.start(refresh=False)
         cfg = getattr(self, "_cfg", None)
         default_cfg = getattr(self, "_default_cfg", None)
@@ -77,14 +79,17 @@ class CaptureControlsMixin:
     def app_routing_available(self) -> bool:
         """Whether Only/Except selections can ever filter system audio here.
 
-        False when the host gate is closed or no app inventory provider exists.
-        A saved include/exclude then only fences system audio off, so clients
-        offer All alone. Persisted intent is reported, never rewritten.
+        False when the host gate is closed, no app inventory provider exists, or
+        the host is older than macOS 26 (no bundle routing). A saved include/
+        exclude then only fences system audio off, so clients offer All alone.
+        Persisted intent is reported, never rewritten.
         """
-        gate = False
-        with suppress(AttributeError, RuntimeError):
-            gate = self._default_cfg().ROUTING_HOST_GATE_OPEN is True
-        return gate and self._app_inventory.has_provider
+        routing = self._tap_routing
+        return (
+            routing.host_gate_open()
+            and self._app_inventory.has_provider
+            and routing.supports_bundle_routing()
+        )
 
     def capture_preferences(self) -> dict[str, object]:
         """Return persisted intent, surfacing corrupt/read-denied stores."""
@@ -92,12 +97,25 @@ class CaptureControlsMixin:
         return self._preferences_store.snapshot().to_dict()
 
     def capture_inventory(self, expected_revision=None) -> dict[str, object]:
+        """Read the observation cache, first refreshing it when idle and admitted."""
+        CaptureControlsMixin.refresh_capture_inventory(self)
+        return CaptureControlsMixin._read_inventory(self, expected_revision)
+
+    def _read_inventory(self, expected_revision=None) -> dict[str, object]:
         """Read the observation cache without loading audio hardware."""
         if expected_revision is not None and (
             type(expected_revision) is not int or expected_revision < 0
         ):
             raise ValueError("inventory expected_revision must be nonnegative integer")
         return self._app_inventory.snapshot(expected_revision=expected_revision)
+
+    def refresh_capture_inventory(self) -> bool:
+        """Refresh the production app cache inside the calling command's admission.
+
+        Idle only (recording refreshes run on the poll path), only when the cache
+        is not available; a no-op without it. Returns whether a refresh ran.
+        """
+        return self._tap_routing.refresh_idle_inventory()
 
     def update_capture_preferences(
         self, changes: Mapping[str, object], expected_revision: int
@@ -321,6 +339,8 @@ class CaptureControlsMixin:
         self, *, routing_details_version=None
     ) -> dict[str, object]:
         """Reconcile from the resource owner, never presentation-side guesses."""
+        # Before any owner lock: the idle refresh queries the HAL.
+        CaptureControlsMixin.refresh_capture_inventory(self)
         with self._controls_lock, getattr(self, "_lock", self._controls_lock):
             desired = self.capture_preferences()
             cfg = getattr(self, "_cfg", None)
@@ -367,7 +387,7 @@ class CaptureControlsMixin:
             result = {
                 "preferences": desired,
                 "app_routing_available": self.app_routing_available(),
-                "inventory": self.capture_inventory(),
+                "inventory": CaptureControlsMixin._read_inventory(self),
                 "recording": bool(getattr(self, "_recording", False)),
                 "paused": bool(getattr(self, "_paused", False)),
                 "capture_generation": getattr(self, "_capture_generation", None),

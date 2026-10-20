@@ -258,6 +258,31 @@ Original spec:
 
 ### M3: Production inventory at startup (fixes the bootstrap deadlock)
 
+**Status (2026-10-20): implemented; the gate stays closed.**
+
+- `OwnerTapRouting.install_production_inventory` runs from `bind_runtime` and builds
+  the one production inventory through `_build_production_inventory` (observers
+  attached with `start(refresh=False)`, no HAL query). It installs only when the
+  host gate is open, the bound API reports `supports_bundle_routing()`, the adapter is
+  not a fixture, and the owner's inventory has no injected provider; a failed attach
+  keeps the provider-less default (filters stay hidden). The lazy swap in
+  `_prepare_inventory` is gone: it now only refreshes the installed cache under
+  COMMAND admission.
+- `app_routing_available()` requires gate, provider and `supports_bundle_routing()`.
+- Idle refresh: `refresh_capture_inventory` (registered on the base executor) runs
+  inside the calling `capture_snapshot` or `capture_inventory` command's own COMMAND
+  lease, only when idle and the cache is not available. No new wire command and no
+  dispatch from observer callbacks, which still only invalidate and mark work.
+- Wire surface unchanged (`runtime_protocol.py` and `native_bridge/framing.py` not
+  edited; the wire-surface check matches).
+- Tests: `tests/test_production_inventory_bind.py` (new), extended
+  `tests/test_capture_routing_availability.py`; `tests/test_routing_activation.py`
+  fixture now installs at bind. `tests/conftest.py` fails any test that reaches the
+  real HAL or NSWorkspace observers.
+- Known limit: while recording in All mode nothing refreshes the inventory (the old
+  reconcile skips All), so the list can go stale mid-recording until the next filter
+  change; out of M3's idle-only scope.
+
 - **Install point:** in `CaptureControlsMixin.bind_runtime` (`controls.py:35`), when
   the gate is open and `LazyCoreAudioTapAPI().supports_bundle_routing()`, install the
   production `observed_inventory(strict_process_observations, subscribe_process_list,
