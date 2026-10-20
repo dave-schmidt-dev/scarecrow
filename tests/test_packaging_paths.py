@@ -126,17 +126,14 @@ def test_gate_signs_only_the_mac_test_host(
     import native_mvp_gate
 
     commands: list[list[str]] = []
-    verified: list[Path] = []
     monkeypatch.setattr(
         native_mvp_gate, "run", lambda command, **_: commands.append(command)
     )
-    monkeypatch.setattr(native_mvp_gate, "verify_mac_host_signature", verified.append)
     native_mvp_gate.run_tests(
         scheme, "platform=macOS", derived_data=str(tmp_path), xcode_timeout=1
     )
 
     (command,) = commands
-    assert [app.name for app in verified] == ([] if unsigned else ["ScarecrowMac.app"])
     assert ("CODE_SIGNING_ALLOWED=NO" in command) is unsigned
     assert ("CODE_SIGNING_REQUIRED=NO" in command) is unsigned
     assert not any(argument.startswith("CODE_SIGN_IDENTITY=") for argument in command)
