@@ -5,9 +5,10 @@ The replay gate cuts every located turn's audio out of the archive through
 copy of the session (the recording itself is only read), and scores how well
 the replayed clusters reproduce the speakers a human assigned.
 
-Ground truth is the journal folded over its human operations only (labels,
-merges, assignments, undo); automatic ``detect`` operations never count.
-Lines whose folded speaker is still the source default carry no human truth.
+Ground truth is the journal folded whole, keeping only lines of human
+provenance (assigned, moved by a ``following`` assign, in a speaker a person
+named or merged into, or a roster fold's human entries); a line that merely
+carries an automatic detection or a source default is not truth.
 
 The embedder is injected (``embedder_factory``) so the gate is testable with
 synthetic voices; the CLI ``scripts/roster_replay_gate.py`` uses the real one.
@@ -28,10 +29,10 @@ import numpy as np
 from scarecrow.audio_util import finalize_audio
 from scarecrow.live_speaker_labels import (
     append_ops,
-    default_speaker_id,
     fold,
     read_ops,
 )
+from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.turn_audio_map import TurnAudioMap, build_turn_audio_map
 
 GATE = "participants-mode install gate 3b: roster attribution replay"
@@ -43,19 +44,41 @@ DEGENERATE_SHARE = 0.95
 # Journal ops that configure the closed-set roster; replayed as given. The
 # replay re-derives every ``detect`` and ``bind`` itself.
 SETUP_OPS = frozenset({"roster", "participant_metadata"})
-HUMAN_OPS = frozenset({"label", "assign", "merge", "undo"})
 LOCATED = ("exact", "partial")
 
 
 def human_truth(ops, pairs: list[tuple[str, str]]) -> dict[str, str]:
-    """Entry id to speaker id for lines a human assigned (placeholders dropped)."""
-    human = [op for op in ops if op.get("op") in HUMAN_OPS]
-    state = fold(human, pairs)
-    source = dict(pairs)
+    """Entry id to speaker id for lines of human provenance in the journal.
+
+    The journal is folded whole (detections included, as the live session saw
+    it) and only lines a person vouched for are kept: assigned or
+    ``following``-moved by an assign, or sitting in a speaker the person named
+    or merged into; in roster mode, the fold's own ``human_entries``. Lines
+    that merely carry a detection or a source default are not truth. Split
+    parts are not whole lines and are left out.
+    """
+    from scarecrow.live_speaker_changes import canonicalizer, reconciled_ops
+    from scarecrow.live_speaker_fold import FoldRun, entry_pairs
+
+    active = reconciled_ops(ops)
+    run = FoldRun(active, entry_pairs(pairs), canonicalizer(active))
+    for op in active:
+        run.apply(op)
+    state = run.finish()
+    wanted = {entry for entry, _source in pairs}
+    if state.roster:
+        vouched = set(state.human_entries)
+    else:
+        named = {sid for sid, info in state.speakers.items() if info.get("human")}
+        vouched = (
+            {e for e, sid in state.assignments.items() if sid in named}
+            | run.human_assigned
+            | run.following_protected
+        )
     return {
         entry: speaker
         for entry, speaker in state.assignments.items()
-        if speaker != default_speaker_id(source.get(entry, "mic"))
+        if entry in vouched and entry in wanted
     }
 
 
@@ -160,7 +183,7 @@ def replay_roster(
         "journal_complete": audio_map.journal_complete,
     }
     report["ground_truth"] = {
-        "method": "fold over human journal ops only",
+        "method": "journal fold, human-provenance lines only",
         **coverage,
     }
     by_entry = {t["entry_id"]: t for t in audio_map.turns}
@@ -172,7 +195,12 @@ def replay_roster(
     scratch_parent = Path(scratch_root) if scratch_root else None
     work = Path(tempfile.mkdtemp(prefix="roster-replay-", dir=scratch_parent))
     try:
-        _seed_scratch(session, work, ops)
+        try:
+            _seed_scratch(session, work, ops)
+        except (OSError, ValueError, RecordingDocumentError) as exc:
+            report["reason"] = "roster_setup_rejected"
+            report["detail"] = type(exc).__name__
+            return report
         detector = detector_factory(len(candidates) + 8)
         detector.begin(work)
         submitted = 0

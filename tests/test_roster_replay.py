@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from unittest.mock import patch
 
 from scarecrow.live_speaker_detection import LiveSpeakerDetector
@@ -56,14 +57,49 @@ def test_score_is_cluster_purity_over_the_common_lines() -> None:
     assert score_attribution({}, {})["purity"] is None
 
 
-def test_human_truth_ignores_automatic_detections_and_placeholders() -> None:
-    pairs = [("line_0", "sys"), ("line_1", "sys"), ("line_2", "mic")]
-    ops = [
-        {"op": "label", "speaker_id": "ann", "name": "Ann"},
-        {"op": "assign", "entry_id": "line_1", "speaker_id": "ann", "scope": "turn"},
-        {"op": "detect", "entry_id": "line_0", "speaker_id": "bob", "confidence": 0.9},
+def _detects(assignments: dict[str, str]) -> list[dict]:
+    return [
+        {"op": "detect", "entry_id": e, "speaker_id": s, "confidence": 0.9}
+        for e, s in assignments.items()
     ]
-    assert human_truth(ops, pairs) == {"line_1": "ann"}
+
+
+SIX = [(f"line_{i}", "sys") for i in range(6)]
+
+
+def test_detections_and_defaults_alone_are_not_human_truth() -> None:
+    ops = _detects({f"line_{i}": "ls:1" if i < 3 else "ls:2" for i in range(6)})
+    assert human_truth(ops, SIX) == {}
+
+
+def test_a_following_assign_vouches_only_for_lines_it_moved() -> None:
+    # Detections first, then a human "following" correction of line_0, then
+    # more detected lines: the later lines must not become truth (the 666-of-667
+    # shape comes from counting every line that merely sits on a default).
+    ops = [
+        *_detects({"line_0": "ls:1", "line_1": "ls:1", "line_2": "ls:2"}),
+        {
+            "op": "assign",
+            "entry_id": "line_0",
+            "speaker_id": "ls:2",
+            "scope": "following",
+        },
+        *_detects({"line_3": "ls:2", "line_4": "ls:1", "line_5": "ls:2"}),
+    ]
+    truth = human_truth(ops, SIX)
+    assert set(truth) == {"line_0", "line_1"}  # line_1 sat on the corrected speaker
+    assert truth["line_0"] == truth["line_1"]
+
+
+def test_naming_a_speaker_vouches_for_its_lines_and_a_turn_assign_for_one() -> None:
+    ops = [
+        *_detects({f"line_{i}": "ls:1" if i < 3 else "ls:2" for i in range(6)}),
+        {"op": "label", "speaker_id": "ls:2", "name": "Bob"},
+        {"op": "assign", "entry_id": "line_0", "speaker_id": "ls:2", "scope": "turn"},
+    ]
+    truth = human_truth(ops, SIX)
+    assert set(truth) == {"line_0", "line_3", "line_4", "line_5"}
+    assert set(truth.values()) == {"ls:2"}
 
 
 def test_status_names_every_degenerate_or_unprovable_case() -> None:
@@ -108,7 +144,9 @@ async def test_replay_scores_a_real_recording_without_touching_it(tmp_path) -> N
         with patch("scarecrow.transcriber.client.stt_pcm", side_effect=_stt):
             feeder = _SysFeeder(owner)
             for amplitude, sign in ((10000, 1), (11000, -1), (12000, 1), (13000, -1)):
-                feeder.burst(amplitude, sign)
+                feeder.burst(
+                    amplitude, sign, loud_chunks=20
+                )  # roster mode wants 1.5 s+
                 assert await wait_for_event(owner, _text_event(amplitude))
             session = owner.session.session_dir
             owner.stop()
@@ -117,22 +155,14 @@ async def test_replay_scores_a_real_recording_without_touching_it(tmp_path) -> N
     entries = [t["entry_id"] for t in turns if t["source"] == "sys"]
     assert len(entries) == 4
     voices = ["ls:1", "ls:2", "ls:1", "ls:2"]
-    # The live detector created two speakers; the human then assigned each turn.
+    roster_copy = tmp_path / "roster-copy"
+    shutil.copytree(session, roster_copy)
+
+    # Open set: the live detector made two speakers; the human assigned each turn.
     append_ops(
         session,
         [
-            {
-                "op": "detect",
-                "entry_id": entries[0],
-                "speaker_id": "ls:1",
-                "confidence": 0.9,
-            },
-            {
-                "op": "detect",
-                "entry_id": entries[1],
-                "speaker_id": "ls:2",
-                "confidence": 0.9,
-            },
+            *_detects({entries[0]: "ls:1", entries[1]: "ls:2"}),
             *(
                 {"op": "assign", "entry_id": e, "speaker_id": v, "scope": "turn"}
                 for e, v in zip(entries, voices, strict=True)
@@ -156,3 +186,43 @@ async def test_replay_scores_a_real_recording_without_touching_it(tmp_path) -> N
     assert before == after  # the recording itself is never written
     text = json.dumps(good)
     assert "ls:" not in text and str(session) not in text
+
+    # Closed set (participants mode): a roster op, then human member assigns.
+    members = [
+        {"id": "ls:1", "name": "Ann", "home": "sys"},
+        {"id": "ls:2", "name": "Bob", "home": "sys"},
+    ]
+    append_ops(
+        roster_copy,
+        [
+            {"op": "roster", "members": members},
+            *(
+                {"op": "assign", "entry_id": e, "speaker_id": v, "scope": "turn"}
+                for e, v in zip(entries, voices, strict=True)
+            ),
+        ],
+    )
+    closed = replay_roster(
+        roster_copy,
+        detector_factory=_detector(MarkerEmbedder()),
+        recording_id=session.name,
+    )
+    assert closed["status"] == "PASS", closed
+    assert closed["replay"]["turns_submitted"] == 4
+    assert closed["replay"]["clusters"] == 2 and closed["replay"]["purity"] == 1.0
+    assert "Ann" not in json.dumps(closed)
+
+    # A roster the scratch journal rejects blocks with a reason instead of crashing.
+    (roster_copy / "speaker_ops.jsonl").write_text(
+        json.dumps({"op": "roster", "members": members, "op_id": "x", "ts": 1.0})
+        + "\n"
+        + json.dumps({"op": "roster", "members": members, "op_id": "y", "ts": 2.0})
+        + "\n"
+    )
+    rejected = replay_roster(
+        roster_copy,
+        detector_factory=_detector(MarkerEmbedder()),
+        recording_id=session.name,
+    )
+    assert rejected["status"] == "BLOCKED"
+    assert rejected["reason"] == "roster_setup_rejected"

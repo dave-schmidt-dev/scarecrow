@@ -16,7 +16,7 @@ import json
 import sys
 from pathlib import Path
 
-from scarecrow.live_speaker_detection import LiveSpeakerDetector
+from scarecrow.live_speaker_detection import LiveSpeakerDetector, load_owner_library
 from scarecrow.roster_replay import replay_roster
 
 EXIT = {"PASS": 0, "FAIL": 1}
@@ -27,13 +27,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("recording", type=Path)
     parser.add_argument("--out", type=Path, help="also write the report here")
     parser.add_argument("--timeout", type=float, default=1800.0)
+    parser.add_argument(
+        "--use-owner-library",
+        action="store_true",
+        help="match roster members against the enrolled voice library "
+        "(read only); without it the gate scores clustering and binding order only",
+    )
     args = parser.parse_args(argv)
 
     def detector(queue_size: int) -> LiveSpeakerDetector:
-        # No owner library: the gate scores clustering and roster binding only,
-        # and must not read the user's enrolled voices.
+        # The enrolled voices are only read on explicit request.
         return LiveSpeakerDetector(
-            library_loader=lambda: None,
+            library_loader=load_owner_library
+            if args.use_owner_library
+            else (lambda: None),
             queue_size=queue_size,
             stop_timeout=30.0,
         )

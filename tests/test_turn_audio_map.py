@@ -46,11 +46,17 @@ class _SysFeeder:
         self.owner, self.rng = owner, np.random.default_rng(seed)
         self.fed: list[np.ndarray] = []  # every sys frame fed, in order
 
-    def burst(self, amplitude: int, sign: int = 1) -> np.ndarray:
+    def burst(
+        self,
+        amplitude: int,
+        sign: int = 1,
+        loud_chunks: int = CHUNKS_LOUD,
+        quiet_chunks: int = CHUNKS_QUIET,
+    ) -> np.ndarray:
         aec = self.owner.aec_capture
         frames = int(aec._handle.sample_rate) // 10
         start = sum(len(c) for c in self.fed)
-        for level in [amplitude] * CHUNKS_LOUD + [0] * CHUNKS_QUIET:
+        for level in [amplitude] * loud_chunks + [0] * quiet_chunks:
             pcm = np.zeros((frames, 2), np.float32)
             if level:
                 # One-signed noise: the sign is the synthetic voice's identity.
@@ -99,12 +105,15 @@ async def test_rotation_drop_and_mic_limit_on_the_real_pipeline(tmp_path):
             owner._default_cfg().SEGMENT_DURATION_SECONDS = 3600  # no more rotations
             # A transcriber that frees up for the drain check and is busy again
             # at submit refuses the already-drained window (a real drop).
-            reaps = iter(range(10**6))
-            with patch.object(
-                owner._batch._impl,
-                "_reap_source_future",
-                lambda source: next(reaps) % 2 == 0,
-            ):
+            impl = owner._batch._impl
+            real_reap, sys_reaps = impl._reap_source_future, iter(range(10**6))
+
+            def reap(source):
+                if source != "sys":  # only the system source is refused
+                    return real_reap(source)
+                return next(sys_reaps) % 2 == 0
+
+            with patch.object(impl, "_reap_source_future", reap):
                 refused = feeder.burst(11000)
                 assert await _until(owner, lambda: owner._batch.snapshot.dropped[0])
             third = feeder.burst(12000)
@@ -185,6 +194,27 @@ async def test_rotation_drop_and_mic_limit_on_the_real_pipeline(tmp_path):
     for t in audio_map.turns:  # every surviving row is unchanged
         if t["turn_id"] != missing[0]["turn_id"]:
             assert by_id[t["turn_id"]] == t
+
+
+async def test_stop_time_tail_turn_is_located_and_keeps_the_journal_complete(tmp_path):
+    """Audio still buffered at Stop is transcribed by the final tail job.
+
+    Its turn must reach the journal with its exact span map (a turn without
+    one marks the whole journal incomplete for strict readers).
+    """
+    async with native_pipeline(
+        sys_audio=True, with_runtime=True, recordings_dir=tmp_path
+    ) as owner:
+        with patch("scarecrow.transcriber.client.stt_pcm", side_effect=_stt):
+            tail = _SysFeeder(owner).burst(9000, quiet_chunks=0)  # no VAD boundary
+            session = owner.session.session_dir
+            owner.stop()
+    audio_map = build_turn_audio_map(session)
+    assert audio_map.journal_complete
+    (turn,) = [t for t in audio_map.turns if t["source"] == "sys"]
+    assert turn["status"] == "exact", turn
+    (item,) = turn["ranges"]
+    assert np.array_equal(audio_map.read_range(item)[:, 0], tail)
 
 
 async def test_raw_mic_turns_are_exact_when_aec_is_not_in_the_path(tmp_path):

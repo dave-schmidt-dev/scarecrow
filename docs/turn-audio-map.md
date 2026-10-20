@@ -97,10 +97,22 @@ gaps:                [{source, bucket, start_s, duration_s, bounds, located,
 ## Roster replay gate
 
 `uv run python scripts/roster_replay_gate.py <recording-dir>` cuts each located
-turn, resamples to 16 kHz, runs the live speaker detector in a scratch copy
-(the recording is never written) and scores cluster purity against the speakers
-a human assigned (journal folded over human operations only). The report is
-counts only: `PASS`, `FAIL`, `INCONCLUSIVE` (ground truth is one voice, so no
-multi-speaker claim is possible), or `BLOCKED` (audio or truth cannot be
-established). It needs the speech-stack embedder; the logic is tested with
-synthetic voices.
+turn, resamples to 16 kHz, replays the live speaker detector in a scratch copy
+(the recording is never written; only the journal's `roster` and
+`participant_metadata` setup ops are seeded, so a participants-mode recording
+replays in closed-set mode) and scores cluster purity against the speakers a
+human vouched for.
+
+- **Ground truth** is the journal folded whole, keeping lines of human
+  provenance only: assigned or moved by a `following` assign, in a speaker a
+  person named or merged into, or (roster mode) the fold's `human_entries`.
+  A line that merely carries an automatic detection or a source default is not
+  truth.
+- **Verdict** (counts only): `PASS` / `FAIL` (purity at least 0.9), `INCONCLUSIVE`
+  (one voice holds 95% of the truth, so no multi-speaker claim is possible),
+  `BLOCKED` (map unavailable, roster setup rejected, nothing scorable, or the
+  detector did not drain).
+- Without `--use-owner-library` the gate does not read the enrolled voices, so
+  roster members bind in first-unbound order: it scores clustering, not
+  matching against enrolled voices.
+- It needs the speech-stack embedder; the logic is tested with synthetic voices.
