@@ -263,3 +263,11 @@ def test_stop_marks_sidecar_idle_and_drops_call_mode_gain(tmp_path) -> None:
     owner.stop()
     assert json.loads(path.read_text())["state"] == "idle"
     assert owner._default_cfg().MIC_CALL_MODE_GAIN == 1.0
+
+
+def test_system_capture_age_comes_from_ingest_progress(tmp_path) -> None:
+    path = tmp_path / "capture_health.json"
+    owner = _Owner(path)
+    system = SimpleNamespace(_held_peak=0.2, capture_progress={"last_frame_at": 998.0})
+    _observe(owner, _source(0.1), system)
+    assert json.loads(path.read_text())["sys"]["seconds_since_callback"] == 2.0

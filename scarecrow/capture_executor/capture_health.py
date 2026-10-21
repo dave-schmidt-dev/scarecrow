@@ -56,6 +56,11 @@ def _peak(resource: object | None) -> float | None:
 
 def _since(resource: object | None, now: float) -> float | None:
     stamp = getattr(resource, "_last_callback_time", None)
+    if stamp is None:
+        # System capture has no callback stamp; its ingest progress does.
+        progress = getattr(resource, "capture_progress", None)
+        if isinstance(progress, dict):
+            stamp = progress.get("last_frame_at")
     if not isinstance(stamp, (int, float)) or stamp <= 0:
         return None
     return round(max(0.0, now - float(stamp)), 2)
