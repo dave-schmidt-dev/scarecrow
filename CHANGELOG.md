@@ -157,6 +157,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Fixed
 - Live mic lines spoken before echo cancellation took over keep their real start time. The line was stamped at the moment of the switch, and the next line could be stamped at the very start of the recording.
+- Mic speech from the first seconds of a recording is no longer lost when echo cancellation starts mid-poll. The raw fallback audio was discarded before it could be transcribed (one owner test lost its first 26 seconds).
+- The raw mic audio handed over when echo cancellation takes over is queued behind a running mic transcription instead of being skipped.
 - `scripts/capture_status.py` keeps reporting while a recording is paused and reports Not recording after Stop, instead of calling a paused recording gone.
 - The built-in microphone records your voice during a FaceTime, Teams or Zoom call. The call app's voice processing made the mic about 32 dB quieter for every other app, so the Mic meter stayed still and no mic lines were transcribed. Scarecrow now detects this mode live, boosts the mic to its normal level while it lasts, and shows a Capture warning. The original audio file is kept unboosted.
 - In a live session, the Participants pane header shows the time of the note its rows edit, not an older selected note.
