@@ -132,7 +132,10 @@ def test_legacy_recovery_notice_routes_to_filter_and_requires_new_run_confirmati
     assert "model.recoverProcessing(sessionID: row.canonicalDirectoryName)" in screens
     assert 'case recovery = "Needs recovery"' in recordings
     assert "case .recovery: matchesFilter = row.needsRecovery" in recordings
-    assert "case .legacyReprocess, .legacyUnavailable: true" in row_types
+    assert (
+        "case .legacyReprocess, .legacyUnavailable, .noRecoverableAudio: true"
+        in row_types
+    )
     assert 'Button("Reprocess as a new run")' in detail
     assert "does not resume that old decision" in detail
     assert 'Button("Review recovery options")' in library

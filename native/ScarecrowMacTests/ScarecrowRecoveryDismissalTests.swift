@@ -18,7 +18,7 @@ final class ScarecrowRecoveryDismissalTests: XCTestCase {
 
     override func tearDown() {
         if let root { try? FileManager.default.removeItem(at: root) }
-        if let suite { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        if let suite, let defaults { ScarecrowTestSuite.remove(defaults, suite: suite) }
     }
 
     private func row(_ name: String, _ state: ScarecrowMacRecordingRow.ProcessingState = .interruptedRecordingManual,
