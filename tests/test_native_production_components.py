@@ -61,7 +61,7 @@ def test_default_server_composes_production_components_from_launcher_roots(
     monkeypatch.setattr(
         bridge_server,
         "ScarecrowHeadlessCaptureOwner",
-        lambda: capture_requests.append(True),
+        lambda **kwargs: capture_requests.append(kwargs),
     )
     monkeypatch.setattr(
         bridge_server.RuntimeCoordinator, "recover_postprocessing", lambda self: None
@@ -76,7 +76,13 @@ def test_default_server_composes_production_components_from_launcher_roots(
         )
         assert runtime.component_settings_store.project == project
         assert runtime.component_settings_store.root == state
-        assert capture_requests == [True]
+        assert capture_requests == [
+            {
+                "health_path": Path(__file__).resolve().parents[1]
+                / ".logs"
+                / "capture_health.json"
+            }
+        ]
     finally:
         server.runtime.shutdown()
 
@@ -236,7 +242,9 @@ def test_default_runtime_verify_command_binds_receipt_to_pinned_summary(
     monkeypatch.setenv(
         "SCARECROW_COMPONENT_STATE_ROOT", str(project / ".state" / "components")
     )
-    monkeypatch.setattr(bridge_server, "ScarecrowHeadlessCaptureOwner", lambda: None)
+    monkeypatch.setattr(
+        bridge_server, "ScarecrowHeadlessCaptureOwner", lambda **_kwargs: None
+    )
     monkeypatch.setattr(RuntimeCoordinator, "recover_postprocessing", lambda self: None)
     asset_path = tmp_path / "admitted.gguf"
     asset_path.write_bytes(_gguf_bytes("admitted"))
