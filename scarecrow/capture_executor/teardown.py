@@ -401,6 +401,10 @@ class TeardownMixin:
             mic, system = self._stt_source(), self._sys_capture
             self._recording = False
             self._stop_event.set()
+            # Like stop: the poll loop is ending, so discard itself resets
+            # call-mode gain and marks the health sidecar idle.
+            self._clear_mic_call_mode()
+        self._publish_capture_idle()
         deadline = self._terminal_deadline()
         self._join_terminal_workers(deadline)
         self._teardown_sources(deadline, retire=False)

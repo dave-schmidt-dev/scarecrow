@@ -265,6 +265,17 @@ def test_stop_marks_sidecar_idle_and_drops_call_mode_gain(tmp_path) -> None:
     assert owner._default_cfg().MIC_CALL_MODE_GAIN == 1.0
 
 
+def test_discard_marks_sidecar_idle_and_drops_call_mode_gain(tmp_path) -> None:
+    owner, path = _production_owner(tmp_path)
+    owner._paused = True
+    owner.poll()
+    owner._mic_call_mode = True
+    owner._default_cfg().MIC_CALL_MODE_GAIN = 40.0
+    owner.discard()
+    assert json.loads(path.read_text())["state"] == "idle"
+    assert owner._default_cfg().MIC_CALL_MODE_GAIN == 1.0
+
+
 def test_system_capture_age_comes_from_ingest_progress(tmp_path) -> None:
     path = tmp_path / "capture_health.json"
     owner = _Owner(path)
