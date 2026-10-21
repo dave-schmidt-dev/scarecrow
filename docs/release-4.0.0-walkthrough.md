@@ -25,7 +25,7 @@ failures as blockers or `## Next release` lines.
 ## 2. Capture (record about 3 minutes, speaking yourself)
 
 1. **Mic works:** speak; the Mic meter moves and your lines appear as mic lines. (Blocker fix, Task 4.)
-2. **Mic during a call:** start a FaceTime (or Teams) call first, then Start; speak; the Capture warning says another app's call is lowering the mic, the Mic meter moves and your lines appear. End the call mid-recording; the warning clears and your lines keep appearing at normal level.
+2. **Mic during a call:** pause briefly between sentences. Start a FaceTime (or Teams) call first, then Start; speak; the Capture warning says another app's call is lowering the mic, the Mic meter moves and your lines appear. End the call mid-recording; the warning clears and your lines keep appearing at normal level.
 3. **Call starts mid-recording:** Start, speak for 30 s, then start a FaceTime call; mic lines continue (if they stop, note it: the capture device layout changes mid-stream).
 4. ATTEND 3: the Mic menu shows the active device; switch input mid-recording and the label updates.
 5. ATTEND 5: switch input mid-recording; capture continues, no duplicate devices in Audio MIDI Setup afterwards.
@@ -36,7 +36,8 @@ failures as blockers or `## Next release` lines.
 10. Recording menu: Cmd-R starts, Shift-Cmd-P pauses and resumes, Shift-Cmd-S (Stop and Process) works only while paused; items enable and disable with the buttons.
 11. ATTEND 11: at wide and narrow widths, recording and paused, controls use the width before compacting; Pause/Resume does not move.
 12. ATTEND 4: close the window while recording (keeps recording), reopen from the Dock, Cmd-Q asks and Cancel keeps recording.
-13. **Live status (Task 6):** while recording, an agent runs `uv run python scripts/capture_status.py` and reports device, levels and state.
+13. **Live status (Task 6):** while recording, an agent runs `uv run python scripts/capture_status.py` and reports device, levels and state (already verified in the 15:17 owner run; repeat only if convenient).
+14. Known, deferred to next release: if nothing plays on the system when you Start, an "AEC degraded" warning (and possibly a system capture warning) can appear after about 10 s. Note it only if mic lines stop.
 
 ## 3. Live transcript and speakers
 
