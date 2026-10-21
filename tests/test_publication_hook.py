@@ -26,7 +26,7 @@ def _publication_fixture(tmp_path: Path) -> tuple[Path, Path]:
         '#!/usr/bin/env bash\ncat >"$CALL_LOG.stdin"\necho sensitive >>"$CALL_LOG"\n'
     )
     (root / "scripts/run_test_suite.sh").write_text(
-        '#!/usr/bin/env bash\necho python >>"$CALL_LOG"\n'
+        '#!/usr/bin/env bash\necho python >>"$CALL_LOG"\nexit "${PY_RC:-0}"\n'
     )
     (root / ".venv/bin/python").write_text(
         '#!/usr/bin/env bash\necho "native:${@: -1}" >>"$CALL_LOG"\n'
@@ -115,7 +115,8 @@ def test_publication_hook_first_push_propagates_injected_swift_gate_failure(
     ).strip()
     refs = f"refs/heads/main {after} refs/heads/main {'0' * 40}\n"
     result = _run_publication_fixture(root, log, refs, FAIL_MODE="ios")
-    assert result.returncode != 0
+    assert result.returncode == 1
+    # A failing lane never stops the gate: later lanes still run.
     assert log.read_text().splitlines() == [
         "sensitive",
         "python",
@@ -123,7 +124,61 @@ def test_publication_hook_first_push_propagates_injected_swift_gate_failure(
         "native:cleanup",
         "native:shared",
         "native:ios",
+        "native:mac",
+        "native:companion",
     ]
+    assert "failed native lanes: ios" in result.stderr
+    assert "FAILED legs: native" in result.stderr
+
+
+def _first_push_refs(root: Path) -> str:
+    after = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    return f"refs/heads/main {after} refs/heads/main {'0' * 40}\n"
+
+
+def test_publication_hook_runs_every_leg_after_python_test_failures(
+    tmp_path: Path,
+) -> None:
+    root, log = _publication_fixture(tmp_path)
+    refs = _first_push_refs(root)
+    result = _run_publication_fixture(root, log, refs, PY_RC="1", FAIL_MODE="companion")
+    assert result.returncode == 1
+    assert log.read_text().splitlines() == [
+        "sensitive",
+        "python",
+        "lock",
+        "native:cleanup",
+        "native:shared",
+        "native:ios",
+        "native:mac",
+        "native:companion",
+    ]
+    assert "FAILED legs: python companion" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "expected_rc", "expected_calls"),
+    [
+        ({"PY_RC": "2"}, 2, ["sensitive", "python"]),
+        (
+            {"FAIL_MODE": "cleanup"},
+            2,
+            ["sensitive", "python", "lock", "native:cleanup"],
+        ),
+    ],
+)
+def test_publication_hook_stops_early_on_preflight_failures(
+    tmp_path: Path,
+    extra_env: dict[str, str],
+    expected_rc: int,
+    expected_calls: list[str],
+) -> None:
+    root, log = _publication_fixture(tmp_path)
+    result = _run_publication_fixture(root, log, _first_push_refs(root), **extra_env)
+    assert result.returncode == expected_rc
+    assert log.read_text().splitlines() == expected_calls
 
 
 @pytest.mark.parametrize(

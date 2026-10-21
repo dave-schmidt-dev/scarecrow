@@ -104,9 +104,21 @@ else
   done <"$paths_file"
 fi
 
+# A test failure never stops the gate: every leg runs and all failures are
+# reported together. Only environment, preflight, signal and cleanup
+# failures stop early.
+failed_legs=()
+
 # The Python suite needs no Apple lock, so it runs before the lock wait.
 progress "running isolated Python suite"
-bash "$ROOT/scripts/run_test_suite.sh"
+python_rc=0
+bash "$ROOT/scripts/run_test_suite.sh" || python_rc=$?
+if [[ "$python_rc" -eq 1 ]]; then
+  failed_legs+=(python)
+elif [[ "$python_rc" -ne 0 ]]; then
+  echo "publication gate: Python suite stopped before running tests (exit $python_rc)" >&2
+  exit "$python_rc"
+fi
 
 # Every serialized lane runs under one exclusive lock acquisition. Taking
 # the lock once per lane re-queued this push behind other agents' UI runs
@@ -121,13 +133,40 @@ if [[ ! -x "$ui_lock" ]]; then
   exit 2
 fi
 progress "waiting once for the exclusive Apple native gate lock: ${lanes[*]}"
+# Exit 1 lists failed lanes on stderr; a cleanup failure (exit 2) or a signal
+# stops at once.
+native_rc=0
 # shellcheck disable=SC2016  # the inner script expands its own arguments
 "$ui_lock" --label "Scarecrow publication gate" -- \
-  bash -c 'set -euo pipefail; py=$1; gate=$2; shift 2
-    for lane; do "$py" "$gate" --inside-ui-lock "$lane"; done' \
-  _ "$PYTHON" "$ROOT/scripts/native_mvp_gate.py" "${lanes[@]}"
+  bash -c 'set -uo pipefail; py=$1; gate=$2; shift 2; failed=()
+    for lane; do
+      rc=0; "$py" "$gate" --inside-ui-lock "$lane" || rc=$?
+      [[ "$rc" -eq 0 ]] && continue
+      [[ "$rc" -ge 128 ]] && exit "$rc"
+      [[ "$lane" == cleanup ]] && exit 2
+      failed+=("$lane")
+    done
+    [[ "${#failed[@]}" -eq 0 ]] && exit 0
+    echo "[publication-gate] failed native lanes: ${failed[*]}" >&2
+    exit 1' \
+  _ "$PYTHON" "$ROOT/scripts/native_mvp_gate.py" "${lanes[@]}" || native_rc=$?
+if [[ "$native_rc" -eq 1 ]]; then
+  failed_legs+=(native)
+elif [[ "$native_rc" -ne 0 ]]; then
+  exit "$native_rc"
+fi
 if [[ "$companion" -eq 1 ]]; then
-  "$PYTHON" "$ROOT/scripts/native_mvp_gate.py" companion
+  companion_rc=0
+  "$PYTHON" "$ROOT/scripts/native_mvp_gate.py" companion || companion_rc=$?
+  if [[ "$companion_rc" -ge 128 ]]; then
+    exit "$companion_rc"
+  elif [[ "$companion_rc" -ne 0 ]]; then
+    failed_legs+=(companion)
+  fi
 fi
 
+if [[ "${#failed_legs[@]}" -gt 0 ]]; then
+  echo "publication gate: FAILED legs: ${failed_legs[*]}" >&2
+  exit 1
+fi
 progress "pass"

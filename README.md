@@ -1364,6 +1364,7 @@ The hooks enforce these repo rules:
 - run `ruff` and `vulture` on pre-commit
 - run the sensitive-content provenance/path gate across every commit and path in the push range
 - run the full Python suite and only the native lanes selected by changed paths on pre-push
+- run every pre-push leg even after a test failure and report all failed legs together; only environment, preflight, cleanup and signal failures stop early
 
 Both hooks are headless and never require a screen-seizing run or its receipt;
 those belong to [milestone verification](#milestone-verification). The native
