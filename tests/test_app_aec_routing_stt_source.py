@@ -157,6 +157,27 @@ async def test_discard_raw_flushes_pending_buffer_on_handoff() -> None:
         )
 
 
+async def test_handoff_tail_is_stamped_at_its_window_start_and_advances_it() -> None:
+    # Owner recording 2026-10-21_13-50-29: the tail submitted at elapsed 28
+    # began at the window start (0), and leaving the window at 0 stamped the
+    # next 30 s AEC batch at 0 as well.
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        raw = owner._audio_recorder
+        impl = owner._batch._impl
+        impl._batch_window_start = 3
+        owner._elapsed = 28
+        assert owner._stt_source() is raw
+        raw._stream.feed(np.full((48000, 1), 16384, dtype=np.int16))
+        _native_aec_observation(owner, stale=False)
+        owner._stt_source()
+        with patch.object(impl, "_submit", wraps=impl._submit) as submit:
+            owner._discard_raw_if_aec_alive()
+        assert submit.call_count == 1
+        source, _audio, stamp, _spans = submit.call_args.args
+        assert (source, stamp) == ("mic", 3)
+        assert impl._batch_window_start == 28
+
+
 async def test_discard_raw_flush_clears_flag_when_buffer_empty() -> None:
     async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
         assert owner._stt_source() is owner._audio_recorder

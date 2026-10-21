@@ -49,8 +49,22 @@ class BatchCoordinator:
         self._impl._pause_drain(mic, sys_cap, elapsed)
 
     def submit(
-        self, source: str, audio: Any, elapsed: int, span_map: Any = None
+        self,
+        source: str,
+        audio: Any,
+        elapsed: int,
+        span_map: Any = None,
+        *,
+        window_boundary: bool = False,
     ) -> bool:
+        """Submit *audio*; ``window_boundary`` stamps a mic tail from its window.
+
+        With ``window_boundary`` the audio is the tail of the current mic
+        window (a raw-to-AEC handoff): it is stamped at the window start and
+        the window advances to *elapsed*. Otherwise *elapsed* is the stamp.
+        """
+        if window_boundary and source == "mic":
+            return self._impl._submit_mic_handoff(audio, elapsed, span_map)
         return self._impl._submit(source, audio, elapsed, span_map)
 
     def reap(self) -> None:

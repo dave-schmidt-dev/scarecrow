@@ -54,6 +54,23 @@ class _CallbacksMixin:
         key its boundary-drain submit."""
         return self._window_policy.swap(source, elapsed)
 
+    def _submit_mic_handoff(self, audio, elapsed: int, span_map=None) -> bool:
+        """Submit the raw tail at a raw-to-AEC handoff as a window boundary.
+
+        The tail began at the mic window start, not at the handoff poll, so it
+        is stamped from the window (merging any earlier low-floor streak) and
+        the window then advances to *elapsed*. Submitting it at *elapsed*
+        without advancing mis-stamped this line and left the next AEC window
+        starting at the stale origin (owner recording 2026-10-21_13-50-29).
+        """
+        merged = self._merge_low_floor_pending(audio)
+        if merged is None:
+            return False
+        merged_audio, batch_elapsed = merged
+        self._swap_window("mic", elapsed)
+        spans = span_map if merged_audio is audio else None
+        return self._submit("mic", merged_audio, batch_elapsed, spans)
+
     def _record_loss(self, bucket: str, samples: int = 0) -> None:
         """Record daemon-reported loss without exposing the mutable ledger.
 

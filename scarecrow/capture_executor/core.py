@@ -454,7 +454,13 @@ class HeadlessCaptureExecutor(
             drain = raw.drain_buffer_with_spans()
             self._pending_raw_flush = False
             if drain is not None and len(drain.audio) > 0:
-                batch.submit("mic", drain.audio, self._elapsed, drain.span_map)
+                batch.submit(
+                    "mic",
+                    drain.audio,
+                    self._elapsed,
+                    drain.span_map,
+                    window_boundary=True,
+                )
             return
         raw.drain_buffer()
 
