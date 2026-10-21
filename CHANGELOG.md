@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- `scripts/capture_status.py` reads live capture state during a recording without touching it: mic device, levels, mute and gain, call-mode compensation, alerts and the last transcript lines. Capture also warns when an unmuted mic stays near-silent for 30 seconds while other audio plays.
 - Generated summaries can retain exact source links for facts, tasks and quotes, with quiet navigation in both directions. Connected items name the earlier recording and exact summary version; changed or deleted transcript ranges stay explicit, and human edits do not silently inherit generated links. Unsupported generations remain useful without claiming source proof.
 - Optional local catalog references: add names, aliases and exact metadata in Recording defaults, then accept, reject or undo suggestions beside the live summary or in recording details. Settings default off and apply to future recordings. Markdown, text and JSON exports can include accepted current references with verified source identity; no model, discovery or URL fetching is used.
 - Transcript lines offer Remove line through keyboard or hover controls with the existing verified seal, Undo and approved summary-regeneration behavior. Connected-recording suggestions, links and settings now use the real capability-gated native bridge.

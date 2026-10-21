@@ -1,0 +1,214 @@
+"""Live capture health sidecar and its read-only reader (TASKS LIVE-STATUS)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from scarecrow.capture_executor import capture_health as ch
+from scarecrow.capture_executor.capture_health import CaptureHealthMixin
+from scarecrow.capture_executor.monitoring import MonitoringMixin
+from scarecrow.config import Config
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_reader():
+    spec = importlib.util.spec_from_file_location(
+        "capture_status_under_test", ROOT / "scripts" / "capture_status.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _Owner(CaptureHealthMixin):
+    _liveness_event = MonitoringMixin._liveness_event
+
+    def __init__(self, path: Path | None, session_dir: Path | None = None) -> None:
+        self._health_path = path
+        self._cfg = Config(MIC_GAIN=1.0)
+        self._liveness_alerts: set[str] = set()
+        self._paused = False
+        self._elapsed = 12
+        self._session = SimpleNamespace(session_dir=session_dir)
+        self.now = 1000.0
+        self.statuses: list[str] = []
+
+    def _monotonic(self) -> float:
+        return self.now
+
+    def _default_cfg(self) -> Config:
+        return self._cfg
+
+    def _runtime_status(self, message, *, warning=False, error=False) -> None:
+        self.statuses.append(message)
+
+
+def _source(peak: float, last_callback: float = 999.5):
+    return SimpleNamespace(peak_level=peak, _last_callback_time=last_callback)
+
+
+def _observe(owner, mic, system, *, mic_muted=False, sys_muted=False):
+    owner._observe_capture_health(
+        mic, system, None, mic_muted=mic_muted, sys_muted=sys_muted
+    )
+
+
+def test_sidecar_publishes_window_peak_on_interval(tmp_path) -> None:
+    path = tmp_path / ".logs" / "capture_health.json"
+    owner = _Owner(path, tmp_path / "rec")
+    _observe(owner, _source(0.1), _source(0.2))
+    first = json.loads(path.read_text())
+    assert first["state"] == "recording"
+    assert first["mic"]["window_peak_dbfs"] == -20.0
+    assert first["mic"]["seconds_since_callback"] == 0.5
+    assert first["session_dir"] == str(tmp_path / "rec")
+
+    owner.now += 1.0
+    _observe(owner, _source(0.5), _source(0.2))  # louder, but not due yet
+    assert json.loads(path.read_text()) == first
+    owner.now += ch.HEALTH_INTERVAL_SECONDS
+    _observe(owner, _source(0.01), _source(0.2))
+    later = json.loads(path.read_text())
+    assert later["mic"]["window_peak_dbfs"] == pytest.approx(-6.0, abs=0.1)
+    assert not list(path.parent.glob(".*.tmp")), "atomic replace leaves no temp"
+
+
+def test_muted_mic_reports_muted_not_level(tmp_path) -> None:
+    path = tmp_path / "capture_health.json"
+    owner = _Owner(path)
+    _observe(owner, _source(0.0), _source(0.2), mic_muted=True)
+    health = json.loads(path.read_text())
+    assert health["mic"]["muted"] is True
+    assert health["mic"]["window_peak_dbfs"] is None
+
+
+def test_no_path_writes_nothing(tmp_path) -> None:
+    owner = _Owner(None)
+    _observe(owner, _source(0.1), _source(0.2))
+    owner._publish_capture_idle()
+    assert not list(tmp_path.iterdir())
+
+
+def test_idle_written_once_after_recording(tmp_path) -> None:
+    path = tmp_path / "capture_health.json"
+    owner = _Owner(path)
+    owner._publish_capture_idle()
+    assert not path.exists(), "never recorded: no idle file"
+    _observe(owner, _source(0.1), _source(0.2))
+    owner._publish_capture_idle()
+    assert json.loads(path.read_text())["state"] == "idle"
+
+
+def test_low_mic_warns_after_30s_with_system_audio_and_clears(tmp_path) -> None:
+    owner = _Owner(None)
+    quiet, playing = _source(0.0005), _source(0.2)
+    for _ in range(7):  # 30 s at 5 s steps
+        _observe(owner, quiet, playing)
+        owner.now += 5.0
+    assert any("Microphone level is very low" in s for s in owner.statuses)
+    assert "mic:level_low" in owner._liveness_alerts
+    _observe(owner, _source(0.05), playing)
+    assert "mic:level_low" not in owner._liveness_alerts
+
+
+@pytest.mark.parametrize(
+    ("mic_muted", "sys_peak"), [(True, 0.2), (False, 0.0), (False, 0.001)]
+)
+def test_low_mic_never_fires_when_muted_or_nothing_plays(
+    tmp_path, mic_muted, sys_peak
+) -> None:
+    owner = _Owner(None)
+    for _ in range(10):
+        _observe(owner, _source(0.0005), _source(sys_peak), mic_muted=mic_muted)
+        owner.now += 5.0
+    assert owner.statuses == []
+
+
+def _fresh_sidecar(path: Path, session_dir: Path, *, age: float = 1.0) -> None:
+    stamp = datetime.now(UTC) - timedelta(seconds=age)
+    path.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "updated_at": stamp.isoformat(timespec="seconds"),
+                "state": "recording",
+                "session_dir": str(session_dir),
+                "elapsed": 30,
+                "mic": {"uid": "BuiltInMicrophoneDevice", "window_peak_dbfs": -30.0},
+                "sys": {"window_peak_dbfs": -20.0},
+                "alerts": [],
+            }
+        )
+    )
+
+
+def _session(tmp_path: Path) -> Path:
+    session = tmp_path / "rec"
+    session.mkdir()
+    lines = [
+        {"type": "transcript", "source": "mic", "text": f"line {i}"} for i in range(8)
+    ]
+    (session / "transcript.jsonl").write_text(
+        "".join(json.dumps(e) + "\n" for e in lines)
+    )
+    return session
+
+
+def _snapshot(directory: Path) -> dict:
+    return {
+        p.relative_to(directory): (p.read_bytes(), os.stat(p).st_mtime_ns)
+        for p in sorted(directory.rglob("*"))
+        if p.is_file()
+    }
+
+
+def test_reader_reports_live_recording_read_only(tmp_path, monkeypatch, capsys) -> None:
+    reader = _load_reader()
+    session = _session(tmp_path)
+    sidecar = tmp_path / "capture_health.json"
+    _fresh_sidecar(sidecar, session)
+    monkeypatch.setattr(reader, "session_is_live", lambda _d: True)
+    before = _snapshot(tmp_path)
+    assert reader.main(["--path", str(sidecar), "--lines", "3"]) == 0
+    out = capsys.readouterr().out
+    assert "State: recording" in out and "BuiltInMicrophoneDevice" in out
+    assert "[mic] line 7" in out and "[mic] line 4" not in out
+    assert _snapshot(tmp_path) == before, "reader must not write or touch files"
+
+
+def test_reader_exits_2_when_stale_idle_missing_or_owner_gone(
+    tmp_path, monkeypatch
+) -> None:
+    reader = _load_reader()
+    session = _session(tmp_path)
+    sidecar = tmp_path / "capture_health.json"
+    monkeypatch.setattr(reader, "session_is_live", lambda _d: True)
+    assert reader.main(["--path", str(sidecar)]) == 2  # missing
+    _fresh_sidecar(sidecar, session, age=60)
+    assert reader.main(["--path", str(sidecar)]) == 2  # stale
+    _fresh_sidecar(sidecar, session)
+    monkeypatch.setattr(reader, "session_is_live", lambda _d: False)
+    assert reader.main(["--path", str(sidecar)]) == 2  # owner gone
+    sidecar.write_text(json.dumps({"state": "idle", "updated_at": "x"}))
+    assert reader.main(["--path", str(sidecar)]) == 2
+
+
+def test_reader_exits_1_on_corrupt_sidecar(tmp_path) -> None:
+    reader = _load_reader()
+    sidecar = tmp_path / "capture_health.json"
+    sidecar.write_text("{not json")
+    assert reader.main(["--path", str(sidecar)]) == 1
+
+
+def test_production_bridge_publishes_to_project_logs() -> None:
+    assert ch.default_health_path() == ROOT / ".logs" / "capture_health.json"
+    source = (ROOT / "scarecrow" / "native_bridge" / "server.py").read_text()
+    assert "health_path=default_health_path()" in source

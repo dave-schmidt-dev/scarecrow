@@ -218,15 +218,26 @@ class MonitoringMixin:
                 or self._paused
                 or (active is not None and active.token.kind is OperationKind.ROTATION)
             ):
-                if not self._recording:
+                idle = not self._recording
+                if idle:
                     self._clear_mic_call_mode()
                 self._reset_liveness()
-                return
+                held = True
+            else:
+                held = idle = False
             mic = self._audio_recorder
             system = self._sys_capture
             aec = self._aec_capture
             mic_muted = self._mic_muted
             sys_muted = self._sys_muted
+        if held:
+            if idle:
+                self._publish_capture_idle()
+            else:  # paused or rotating: keep the sidecar fresh, levels muted
+                self._observe_capture_health(
+                    mic, system, aec, mic_muted=True, sys_muted=True
+                )
+            return
         warning = getattr(mic, "_last_warning", None)
         if isinstance(warning, str) and warning:
             self._runtime_status(warning, warning=True)
@@ -236,6 +247,9 @@ class MonitoringMixin:
         self._raw_mic_healthy = raw_healthy
         self._check_mic_silence(mic, active=raw_healthy is True and not mic_muted)
         self._check_mic_call_mode(mic, aec)
+        self._observe_capture_health(
+            mic, system, aec, mic_muted=mic_muted, sys_muted=sys_muted
+        )
         self._check_drop_counts("mic", mic)
         self._check_drop_counts("aec", aec)
         policy_suppressed = (

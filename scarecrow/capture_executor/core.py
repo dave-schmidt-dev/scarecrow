@@ -10,6 +10,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scarecrow.aec_recovery import (
@@ -23,6 +24,7 @@ from scarecrow.runtime_protocol import (
 
 from .aec_recovery import AecRecoveryMixin
 from .base import CaptureExecutor
+from .capture_health import CaptureHealthMixin
 from .capture_signals import CaptureSignalsMixin
 from .controls import CaptureControlsMixin
 from .devices import DeviceControlMixin
@@ -50,6 +52,7 @@ class HeadlessCaptureExecutor(
     DeviceControlMixin,
     MonitoringMixin,
     CaptureSignalsMixin,
+    CaptureHealthMixin,
     LiveSummaryCaptureMixin,
     RotationMixin,
     TopologyMixin,
@@ -106,6 +109,7 @@ class HeadlessCaptureExecutor(
         input_switcher: Callable[[int], object] | None = None,
         factories: CaptureFactories | None = None,
         monotonic_clock: Callable[[], float] = time.monotonic,
+        health_path: Path | None = None,
     ) -> None:
         CaptureExecutor.__init__(
             self, preferences_store=preferences_store, app_inventory=app_inventory
@@ -134,6 +138,8 @@ class HeadlessCaptureExecutor(
         self._device_provider = device_provider or self._factories.device_provider
         self._input_switcher = input_switcher or self._prepare_input_switch
         self._monotonic = monotonic_clock
+        # Live status sidecar (capture_health.py); the production bridge sets it.
+        self._health_path = health_path
 
         self._runtime: RuntimeCoordinator | None = None
         self._address_book = None  # injected by bind_runtime (native path only)

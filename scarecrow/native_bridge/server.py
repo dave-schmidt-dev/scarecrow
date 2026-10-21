@@ -11,6 +11,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import TracebackType
 
+from scarecrow.capture_executor.capture_health import default_health_path
 from scarecrow.decision_runtime import DurableDecisionAdapter
 from scarecrow.native_runtime import RuntimeCoordinator, ScarecrowHeadlessCaptureOwner
 from scarecrow.native_runtime.component_configuration import (
@@ -114,7 +115,9 @@ class NativeBridgeServer(ConnectionMixin):
             # would make a successful START response lie about recording.
             readiness, settings, processing_owner = production_component_configuration()
             self.runtime = RuntimeCoordinator(
-                capture=ScarecrowHeadlessCaptureOwner(),
+                capture=ScarecrowHeadlessCaptureOwner(
+                    health_path=default_health_path()
+                ),
                 decision_adapter=DurableDecisionAdapter(),
                 event_sink=self._on_runtime_event,
                 owner_id="native-bridge",
