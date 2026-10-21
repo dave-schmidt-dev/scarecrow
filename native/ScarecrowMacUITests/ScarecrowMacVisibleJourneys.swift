@@ -52,8 +52,8 @@ extension ScarecrowMacRootFlowUITests {
         revealRoutingControl(only, downward: true)
         only.click()
         let music = appElement("scarecrow.audio.app.test.synthetic.music")
-        waitFor(music, exists: true)
         revealRoutingControl(music, downward: true)
+        waitFor(music, exists: true)
         music.click()
         waitForAudit {
             let route = $0["capture_routing"] as? [String: Any]
@@ -135,13 +135,49 @@ extension ScarecrowMacRootFlowUITests {
                                      message: "Follow brings the newest late row inside the viewport")
         assertTranscriptIsAtBottom(viewport)
 
-        pressApp("capture-actions.menu")
-        pressApp("capture-actions.participants")
+        // AX may expose only the native menu cell's ink. Probe inside the
+        // required 44pt target but outside that ink with actual pointer clicks.
+        let menu = appElement("capture-actions.menu")
+        let menuParticipants = appMenuItem(title: "Participants")
         let editor = appElement("scarecrow.annotation-pane.editor")
-        waitFor(editor, exists: true)
         let firstName = appElement("scarecrow.participants.name.1")
+        for offset in [CGVector(dx: -21, dy: 0), CGVector(dx: 21, dy: 0),
+                       CGVector(dx: 0, dy: -21), CGVector(dx: 0, dy: 21)] {
+            waitFor(editor, exists: false)
+            clickCaptureEdge(menu, offset: offset)
+            waitFor(menuParticipants, exists: true)
+            XCTAssertTrue(menuParticipants.isHittable, "Each 44pt menu edge must open Capture actions")
+            menuParticipants.click()
+            waitFor(editor, exists: true)
+            waitFor(firstName, exists: true)
+            XCTAssertTrue(firstName.isHittable, "Every menu edge must reach the canonical Participants editor")
+            pressApp("scarecrow.annotation-pane.close")
+            waitFor(editor, exists: false)
+            waitFor(menuParticipants, exists: false)
+        }
+
+        // The fixture starts at 720pt with its summary expanded. Collapsing
+        // through the real control gives the full Participants label room.
+        pressApp("scarecrow.liveSummary.toggle")
+        attach("capture-follow.summary-collapsed")
+        // The narrow Task title also has a 64pt-wide primary button target.
+        let task = appElement("annotation-task")
+        for offset in [CGVector(dx: -31, dy: 0), CGVector(dx: 31, dy: 0),
+                       CGVector(dx: 0, dy: -21), CGVector(dx: 0, dy: 21)] {
+            clickCaptureEdge(task, offset: offset)
+            waitFor(editor, exists: true)
+            XCTAssertEqual(editor.label, "Task editor", "The edge must open Task, not an adjacent action")
+            XCTAssertTrue(editor.isHittable, "Each 64x44pt Task edge must reach its editor")
+            pressApp("scarecrow.annotation-pane.close")
+            waitFor(editor, exists: false)
+        }
+        let participants = appElement("annotation-speakers")
+        waitFor(participants, exists: true)
+        XCTAssertTrue(participants.isHittable, "The full Participants route must fit")
+        pressApp("annotation-speakers")
+        waitFor(editor, exists: true)
         waitFor(firstName, exists: true)
-        XCTAssertTrue(firstName.isHittable, "Capture actions opens the canonical Participants editor")
+        XCTAssertTrue(firstName.isHittable, "Participants opens the canonical editor")
         attach("capture-follow.participants-editor")
 
         pressApp("scarecrow.annotation-pane.close")
@@ -153,13 +189,26 @@ extension ScarecrowMacRootFlowUITests {
             return proof?["idle_request_id"] as? String == idleRequestID
                 && proof?["idle_entered"] as? Bool == true
         }
-        pressApp("capture-actions.menu")
-        pressApp("capture-actions.participants")
+        waitFor(participants, exists: true)
+        XCTAssertTrue(participants.isHittable, "The full idle Participants route must fit")
+        pressApp("annotation-speakers")
         waitFor(editor, exists: true)
         waitFor(firstName, exists: true)
-        XCTAssertTrue(firstName.isHittable, "Capture actions opens the idle Participants editor")
+        XCTAssertTrue(firstName.isHittable, "Participants opens the idle editor")
         attach("capture-follow.participants-idle-editor")
         try writeReceipt(completed: true)
+    }
+
+    /// All coordinates belong to the owned synthetic fixture; never AXPress.
+    private func clickCaptureEdge(_ item: XCUIElement, offset: CGVector) {
+        require(item, "Capture hit-target probe")
+        let ink = item.frame
+        let point = CGPoint(x: ink.midX + offset.dx, y: ink.midY + offset.dy)
+        XCTAssertTrue(ownedFixtureWindow().frame.contains(point), "Probe must stay inside the fixture")
+        print("CAPTURE_HIT_TARGET_PROBE", "id=\(item.identifier)", "ink=\(ink)",
+              "offset=\(offset)", "outsideInk=\(!ink.contains(point))")
+        item.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            .withOffset(offset).click()
     }
 
     func testRootLegacyRecoverySuccess() throws {

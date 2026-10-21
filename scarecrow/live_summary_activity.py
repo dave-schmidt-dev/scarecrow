@@ -177,7 +177,7 @@ class LiveSummaryActivityMixin(LiveSummaryPublicationMixin):
             return
         names, canonical = self._name_index()
         display = _substitute_names(
-            sections, names, canonical, include_attribution=True
+            sections, names, canonical, include_attribution=True, content_first=True
         )
         self._display_source = dict(sections) if sections is not None else None
         self._status = status

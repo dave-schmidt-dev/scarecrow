@@ -953,7 +953,7 @@ can set the next recording's type; writing Context or other annotations still
 requires an active or paused recording. Once recording starts, its type stays fixed
 through live summary passes and final corrections.
 
-Live summary items keep speaker attribution separately from their wording. Adjacent items with the same attribution appear under one speaker label unless a time marker separates them; VoiceOver and full-text output retain each complete item.
+Live summary overviews and key points show the content without redundant speaker-label prefixes or headings. Names that are part of the content, quoted authorship, task owners and stored speaker IDs remain intact. Other summary sections keep speaker attribution separately from their wording: adjacent items with the same attribution share one label unless a time marker separates them. Capture controls try complete action labels against the available width before using compact menus or moving actions to another row.
 
 Display punctuation operates on closed transcript windows instead of resubmitting a growing prefix. It seals the unchanged trailing window after six seconds of quiet; source transcript text remains unchanged.
 

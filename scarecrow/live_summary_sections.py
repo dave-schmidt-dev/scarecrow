@@ -291,8 +291,9 @@ def _substitute_names(
     canonical: Callable[[str], str],
     *,
     include_attribution: bool = False,
+    content_first: bool = False,
 ) -> dict[str, object]:
-    """Apply name substitution and optionally attach structured item attribution."""
+    """Render names; publication may hide overview/key-point attribution only."""
     if not isinstance(sections, Mapping):
         return dict(_EMPTY_SECTIONS)
     # This local import keeps the marker parser beside speaker-label rules
@@ -301,12 +302,14 @@ def _substitute_names(
 
     result: dict[str, object] = {}
     for key, value in sections.items():
+        hide_labels = content_first and key in {"overview", "key_points"}
         if isinstance(value, str):
             result[key] = _display_attributed_text(
                 value,
                 names,
                 canonical,
                 include_attribution=False,
+                content_first=hide_labels,
             )[0]
         elif isinstance(value, list):
             out: list[object] = []
@@ -318,16 +321,20 @@ def _substitute_names(
                             names,
                             canonical,
                             include_attribution=False,
+                            content_first=hide_labels,
                         )[0]
                     )
                 elif isinstance(item, dict):
                     new_item = dict(item)
+                    if hide_labels:
+                        new_item.pop("attribution", None)
                     if isinstance(new_item.get("text"), str):
                         display_text, attribution = _display_attributed_text(
                             new_item["text"],
                             names,
                             canonical,
                             include_attribution=include_attribution,
+                            content_first=hide_labels,
                         )
                         new_item["text"] = display_text
                         if include_attribution:

@@ -161,15 +161,6 @@ public struct ScarecrowMacContentView: View {
             sidebarWidth: resolvedSidebarWidth + 1)
     }
 
-    /// The capture controls use the width left after the sidebar and the
-    /// live summary; other destinations never reserve the panel.
-    var captureLayout: CaptureLayout {
-        Self.captureLayout(
-            windowWidth: captureContentWidth,
-            sidebarWidth: resolvedSidebarWidth + 1,
-            panelWidth: (selection ?? .capture) == .capture ? effectiveLiveSummaryWidth : 0)
-    }
-
     /// `loadsLibraryAtLaunch` is the app's own window: it reads the library on
     /// appear so an interrupted recording raises the recovery banner.
     public init(model: ScarecrowLocalRecorderViewModel, recordingsDirectory: URL? = nil,
@@ -240,9 +231,8 @@ public struct ScarecrowMacContentView: View {
                 .animation(ScarecrowDesign.Motion.sidebar(reduceMotion: reduceMotion), value: resolvedSidebarWidth)
             }
             // Keep every destination inside the hosting window's proposal.
-            // Without this boundary, a fixed annotation pane or editor can
-            // expand the root's fitting width and make `captureLayout` select
-            // its wide branch against a width the user cannot actually see.
+            // Intrinsic control/editor widths must not expand this proposal
+            // beyond the content the user can actually see.
             .frame(
                 width: proposedWidth,
                 height: geometry.size.height,

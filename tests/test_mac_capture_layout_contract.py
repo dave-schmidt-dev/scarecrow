@@ -29,55 +29,69 @@ def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
     assert "captureUtilityStrip" in primary_row
     assert "recordingRail" in primary_row
     assert "audioControlStrip" not in primary_row
-    # Only the wide branch composes the full rail; the stacked rows compose the
-    # ring and the paused actions directly.
-    assert primary_row.count("recordingRail") == 1
-    stacked_start = primary_row.index(
-        "if captureLayout.controlsComposition == .stacked"
+    # The ring uses a state-independent metrics row; annotation fitting cannot
+    # push it around when Process/Discard appear.
+    assert primary_row.index("recordingRail") < primary_row.index("captureUtilityStrip")
+    assert "captureLayout.controlsComposition" not in primary_row
+    assert primary_row.index("captureAnnotationStrip") < primary_row.index(
+        "recordingRail"
     )
-    stacked_end = primary_row.index("} else {", stacked_start)
-    stacked = primary_row[stacked_start:stacked_end]
-    horizontal = primary_row[stacked_end:]
-    ring = 'recordingControl(accessibilityIdentifier: "scarecrow.captureRing")'
-    # Stacked, the ring stays top-right beside the metrics in either width
-    # fallback, and the paused actions ride the annotation strip's row below.
-    assert "ViewThatFits(in: .horizontal)" in stacked
-    assert "captureUtilityStrip" not in stacked
-    assert stacked.count(ring) == 2
-    assert stacked.index("captureMetricsStrip") < stacked.index(ring)
-    assert stacked.index(ring) < stacked.index("captureAnnotationStrip")
-    assert stacked.index("captureAnnotationStrip") < stacked.index(
-        "recordingTerminalActions"
+    assert "captureMetricsStrip\n                    .fixedSize" in primary_row
+    assert primary_row.index("recordingTerminalActions") < primary_row.index(
+        "recordingRail"
     )
-    # Both width choices keep the annotations; while recording the actions
-    # group is omitted rather than left as a gap.
-    assert stacked.count("captureAnnotationStrip") == 2
-    assert "if model.canResume || model.runtimeState == .processing" in stacked
-    # The narrow fallback keeps the metrics, then the ring right-aligned alone.
-    fallback = stacked[stacked.index("ViewThatFits(in: .horizontal)") :]
-    assert "Spacer(minLength: 0)" in fallback
-    assert fallback.index("captureMetricsStrip") < fallback.index(ring)
-    # The horizontal branch still uses the utility strip and its one divider.
-    assert "captureUtilityStrip" in horizontal
-    assert horizontal.count("Divider().frame(height: 52)") == 1
-    assert primary_row.count("Divider().frame(height: 52)") == 1
-    # The rail is the terminal actions followed by the fixed ring, and the
-    # actions group carries its own accessibility container.
     rail_start = capture.index("    private var recordingRail: some View")
-    rail_end = capture.index("    private var recordingTerminalActions", rail_start)
+    rail_end = capture.index("    var recordingTerminalActions", rail_start)
     rail = capture[rail_start:rail_end]
-    assert rail.index("recordingTerminalActions") < rail.index(ring)
+    ring = 'recordingControl(accessibilityIdentifier: "scarecrow.captureRing")'
+    assert "ViewThatFits(in: .horizontal)" in rail
+    assert rail.count(ring) == 2
+    assert rail.index("captureMetricsStrip") < rail.index(ring)
+    assert "recordingTerminalActions" not in rail
+    assert "Spacer(minLength: 0)" in rail
     assert 'accessibilityIdentifier("recording-rail")' in rail
     actions_end = capture.index("    private var captureRingAction", rail_end)
     actions = capture[rail_end:actions_end]
     assert ".accessibilityElement(children: .contain)" in actions
     assert 'accessibilityIdentifier("recording-actions")' in actions
-    # Every rail reference keeps the fixed ring footprint.
-    rail_groups = re.findall(
-        r"recordingRail\s*\n\s*\.fixedSize\(horizontal: true, vertical: false\)",
-        primary_row,
+    assert 'Button("Process") { model.stop() }' in actions
+    assert "model.stopWithoutSummary()" in actions
+    assert "model.skipProcessing()" in actions
+
+    utility = source[
+        source.index("    var captureUtilityStrip:") : source.index(
+            "    var captureMetricsStrip:"
+        )
+    ]
+    # Flat choices test full labels with actions before compact/menu controls,
+    # then move terminal actions below only if neither complete row fits.
+    assert utility.count("ViewThatFits(in: .horizontal)") == 1
+    assert (
+        utility.index("captureAnnotationRow(compact: false)")
+        < utility.index("captureAnnotationRow(compact: true)")
+        < utility.index("captureStackedAnnotations(menuOnly: false)")
     )
-    assert len(rail_groups) == primary_row.count("recordingRail")
+    assert utility.index("captureStackedAnnotations(menuOnly: false)") < utility.index(
+        "captureStackedAnnotations(menuOnly: true)"
+    )
+    assert "captureActionsMenu(includesAnnotations: true)" in utility
+    assert "annotationButtons(includesParticipants: !compact)" in utility
+    assert "if model.canResume || model.runtimeState == .processing" in utility
+    assert utility.count("recordingTerminalActions") == 2
+    assert ".fixedSize(horizontal: true, vertical: false)" in utility
+    buttons = source[
+        source.index("    private func annotationButtons(") : source.index(
+            "    var audioControlStrip:"
+        )
+    ]
+    assert "includesParticipants || $0 != .speakers" in buttons
+    assert "if !includesParticipants" in buttons
+    assert 'accessibilityIdentifier("annotation-\\(category.rawValue)")' in buttons
+    assert 'accessibilityIdentifier("capture-actions.participants")' in buttons
+    assert 'accessibilityIdentifier("capture-actions.menu")' in buttons
+    assert "openAnnotationPane(category)" in buttons
+    assert "openAnnotationPane(.speakers)" in buttons
+    assert ".fixedSize(horizontal: true, vertical: false)" in buttons
     audio_gate = capture[
         capture.index("if model.canStop ||") : capture.index("audioControlStrip")
     ]
@@ -101,16 +115,11 @@ def test_capture_uses_adaptive_controls_without_dock_clearance() -> None:
 
 
 def test_pane_open_capture_has_width_driven_reachable_compositions() -> None:
-    """A pane cannot force either its editor or paused actions off-screen.
-
-    XCTest exercises the policy at 1150pt and 720pt. This contract verifies
-    the policy controls the actual capture branches rather than existing as an
-    unused width helper beside a fixed HStack.
-    """
+    """Fitting uses the real workspace proposal while preserving its reading floor."""
     source = mac_source()
     capture = capture_section(source)
 
-    layout_start = source.index("    public struct CaptureLayout")
+    layout_start = source.index("    static let captureAnnotationButtonMinimumWidth")
     layout_end = source.index("    /// The stored width resolved", layout_start)
     layout = source[layout_start:layout_end]
     screen_start = capture.index("    var captureScreen: some View")
@@ -140,23 +149,18 @@ def test_pane_open_capture_has_width_driven_reachable_compositions() -> None:
     assert "max(0, windowProposal)" in source
     assert "windowWidth: captureContentWidth" in source
     assert "sidebarWidth: resolvedSidebarWidth + 1" in source
-    assert "workspaceWidth = max(0, windowWidth - sidebarWidth)" in layout
-    assert "workspaceWidth < horizontalCaptureControlsMinimumWidth" in layout
-    assert "paneComposition" not in layout
+    assert (
+        "windowWidth - sidebarWidth - 1 - liveSummaryHandleWidth - captureMinimumWidth"
+        in layout
+    )
+    assert "CaptureLayout" not in source
+    assert "controlsComposition" not in source
+    assert "horizontalCaptureControlsMinimumWidth" not in source
     assert "captureWorkspace" in screen
     assert "annotationPaneView" not in screen
-    assert "captureLayout.controlsComposition == .stacked" in controls
-    assert "Spacer(minLength: 0)" in controls
-    # The wide branch composes the full rail; the stacked metrics row and its
-    # fallback compose the ring directly, and every rendered composition keeps
-    # a single Start ring.
+    assert "captureLayout.controlsComposition" not in controls
     assert controls.count("recordingRail") == 1
-    assert (
-        controls.count(
-            'recordingControl(accessibilityIdentifier: "scarecrow.captureRing")'
-        )
-        == 2
-    )
+    assert controls.count("captureUtilityStrip") == 1
     assert ".animation(" not in screen
 
     detail_start = source.index("    private func annotationDetail")
@@ -448,7 +452,12 @@ def test_idle_capture_control_labels_do_not_use_caption_type() -> None:
     assert "systemGainControl" not in source
     assert "flushControl" not in source
 
-    assert "ViewThatFits(in: .horizontal)" in utility
+    metrics = utility[utility.index("    var captureMetricsStrip:") :]
+    metrics = metrics[: metrics.index("    private var captureLevelMeters")]
+    assert metrics.count("ViewThatFits(in: .horizontal)") == 1
+    assert metrics.count("captureLevelMeters") == 2
+    assert metrics.count("captureSessionMetrics") == 2
+    assert metrics.index("HStack(") < metrics.index("VStack(")
     assert "VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s)" in utility
 
     design = DESIGN_SOURCE.read_text()
@@ -616,7 +625,7 @@ def test_annotation_editor_is_a_popover_not_a_bottom_pane() -> None:
     utility_start = source.index("    var captureUtilityStrip: some View")
     utility_end = source.index("    var audioControlStrip", utility_start)
     utility = source[utility_start:utility_end]
-    strip_start = source.index("    var captureAnnotationStrip: some View")
+    strip_start = source.index("    private func annotationButtons(")
     strip = source[strip_start:utility_end]
 
     presenter = ".popover(isPresented: annotationPopoverBinding, arrowEdge: .bottom)"

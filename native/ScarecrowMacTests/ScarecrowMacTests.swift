@@ -3082,21 +3082,11 @@ final class ScarecrowCaptureSidebarCollapseTests: XCTestCase {
         XCTAssertEqual(
             ScarecrowMacContentView.captureContentWidth(windowProposal: ownerWindowWidth),
             ownerWindowWidth)
-        XCTAssertEqual(
-            ScarecrowMacContentView.captureLayout(
-                windowWidth: ownerWindowWidth, sidebarWidth: 209
-            ).controlsComposition,
-            .horizontal)
 
         let minimumWindowWidth: CGFloat = 720
         XCTAssertEqual(
             ScarecrowMacContentView.captureContentWidth(windowProposal: minimumWindowWidth),
             minimumWindowWidth)
-        XCTAssertEqual(
-            ScarecrowMacContentView.captureLayout(
-                windowWidth: minimumWindowWidth, sidebarWidth: 0
-            ).controlsComposition,
-            .stacked)
     }
 
     func testParticipantsShowNoNoteSyntaxToTheOwner() {
@@ -3106,21 +3096,6 @@ final class ScarecrowCaptureSidebarCollapseTests: XCTestCase {
         for copy in [speakers.prompt, speakers.purpose, ScarecrowParticipantRow.sidesHelp] {
             XCTAssertFalse(copy.contains("mic:") || copy.contains("sys:"), copy)
         }
-    }
-
-    func testCaptureControlsUseOnlyAvailableWidth() {
-        XCTAssertEqual(
-            ScarecrowMacContentView.captureLayout(
-                windowWidth: 1150, sidebarWidth: 209).controlsComposition,
-            .horizontal)
-        XCTAssertEqual(
-            ScarecrowMacContentView.captureLayout(
-                windowWidth: 720, sidebarWidth: 0).controlsComposition,
-            .stacked)
-        XCTAssertEqual(
-            ScarecrowMacContentView.captureLayout(
-                windowWidth: 1400, sidebarWidth: 209).controlsComposition,
-            .horizontal)
     }
 
     func testSidebarToggleSwitchesBetweenRailAndLabeledWidthNeverHiding() {

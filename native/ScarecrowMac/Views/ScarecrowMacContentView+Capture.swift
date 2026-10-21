@@ -328,66 +328,25 @@ extension ScarecrowMacContentView {
         return nil
     }
 
-    /// The wide row keeps the ring in its familiar trailing position. Stacked,
-    /// the ring stays top-right on the metrics row whatever the runtime state,
-    /// and the paused terminal actions sit beside the annotation strip on the
-    /// row below. Each row's own fallback stacks its pair only when the width
-    /// cannot hold both, so the ring never moves when the actions appear.
-    @ViewBuilder
+    /// Fit the complete labeled row first. The fallback retains the same
+    /// trailing ring on the metrics row, so paused actions cannot move it.
     private var captureControlRow: some View {
-        Group {
-            if captureLayout.controlsComposition == .stacked {
-                VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
-                            captureMetricsStrip
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                            captureMetricsStrip
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            HStack(spacing: ScarecrowDesign.Spacing.m) {
-                                Spacer(minLength: 0)
-                                recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                        }
-                    }
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
-                            captureAnnotationStrip
-                            Spacer(minLength: 0)
-                            // An empty group adds no row and no gap while recording.
-                            if model.canResume || model.runtimeState == .processing {
-                                recordingTerminalActions
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                        }
-                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                            captureAnnotationStrip
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            if model.canResume || model.runtimeState == .processing {
-                                HStack(spacing: ScarecrowDesign.Spacing.m) {
-                                    Spacer(minLength: 0)
-                                    recordingTerminalActions
-                                        .fixedSize(horizontal: true, vertical: false)
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
-                    captureUtilityStrip
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .layoutPriority(2)
-                    Divider().frame(height: 52)
-                    recordingRail
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
+                captureMetricsStrip
+                    .fixedSize(horizontal: true, vertical: false)
+                captureAnnotationStrip
+                Spacer(minLength: 0)
+                if model.canResume || model.runtimeState == .processing {
+                    recordingTerminalActions
                         .fixedSize(horizontal: true, vertical: false)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                recordingRail
+                captureUtilityStrip
             }
         }
         .popover(isPresented: annotationPopoverBinding, arrowEdge: .bottom) {
@@ -396,22 +355,33 @@ extension ScarecrowMacContentView {
                     .frame(width: 380)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var recordingRail: some View {
-        HStack(spacing: ScarecrowDesign.Spacing.m) {
-            recordingTerminalActions
-            recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
+                captureMetricsStrip
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                captureMetricsStrip
+                HStack(spacing: ScarecrowDesign.Spacing.m) {
+                    Spacer(minLength: 0)
+                    recordingControl(accessibilityIdentifier: "scarecrow.captureRing")
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("recording-rail")
     }
 
-    /// Terminal actions belong to the paused state. Keeping them as one group
-    /// before the ring lets the right-aligned rail grow leftward, so its fixed
-    /// 92-point ring never shifts when they appear.
+    /// Terminal actions use the annotation row, leaving the ring footprint fixed.
     @ViewBuilder
-    private var recordingTerminalActions: some View {
+    var recordingTerminalActions: some View {
         HStack(spacing: ScarecrowDesign.Spacing.m) {
             if model.canResume {
                 Button("Process") { model.stop() }

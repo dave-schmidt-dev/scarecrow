@@ -2,7 +2,10 @@
 
 import json
 import threading
+from copy import deepcopy
 from pathlib import Path
+
+import pytest
 
 from scarecrow.live_summary_activity import LiveSummaryActivityMixin
 from scarecrow.live_summary_annotations import LiveSummaryAnnotationMixin
@@ -189,13 +192,17 @@ def test_duplicate_leading_ids_are_removed_instead_of_becoming_body_names():
     )
 
 
-def test_publish_normalizes_overview_and_emits_safe_item_attribution(tmp_path: Path):
+@pytest.mark.parametrize("meeting_type", ["absent", None, "general", "class", "work"])
+def test_publish_content_first_keeps_named_subjects_and_stored_ids(
+    tmp_path: Path, meeting_type
+):
     class Publisher(LiveSummaryActivityMixin):
         def __init__(self):
             self._lock = threading.RLock()
             self._session_dir = tmp_path
             self._clock = lambda: 10.0
-            self._emit_callback = lambda _payload: None
+            self.events = []
+            self._emit_callback = self.events.append
             self._warnings = set()
             self._summary_gaps = []
             self._overlays = {}
@@ -231,39 +238,44 @@ def test_publish_normalizes_overview_and_emits_safe_item_attribution(tmp_path: P
                 "t": 4.0,
             },
             {"id": "item-5", "text": "[S:missing] Unmapped item.", "t": 5.0},
+            {
+                "id": "item-6",
+                "text": "[S:a]: A key distinction is confidentiality.",
+                "attribution": {"speaker_ids": ["a"], "label": "Avery", "body": "old"},
+            },
+            {"id": "item-7", "text": "Avery: The exam is Friday."},
         ],
         "decisions": [],
         "action_items": [],
         "open_questions": [],
     }
     publisher = Publisher()
+    if meeting_type != "absent":
+        publisher._meeting_type = meeting_type
+    before = json.dumps(sections, sort_keys=True)
     publisher._publish(sections, sections, "running")
 
     published = json.loads((tmp_path / "live_summary.json").read_text())
     display = published["sections"]
     assert display["overview"] == "Avery opens class."
-    single, joint, possessive, canonical_possessive, unmapped = display["key_points"]
+    single, joint, possessive, canonical_possessive, unmapped, point, legacy = display[
+        "key_points"
+    ]
     assert single["text"] == "Avery opens class."
-    assert single["attribution"] == {
-        "speaker_ids": ["a"],
-        "label": "Avery",
-        "body": "opens class.",
-    }
-    assert joint["text"] == "Avery, Blake: Avery spoke with Blake."
-    assert joint["attribution"] == {
-        "speaker_ids": ["a", "b"],
-        "label": "Avery, Blake",
-        "body": "Avery spoke with Blake.",
-    }
+    assert "attribution" not in single
+    assert joint["text"] == "Avery spoke with Blake."
+    assert "attribution" not in joint
     assert possessive["text"] == "Avery's class meets Friday."
     assert "attribution" not in possessive
     assert canonical_possessive["text"] == "Avery's class begins Monday."
     assert "attribution" not in canonical_possessive
     assert unmapped["text"] == "[S:missing] Unmapped item."
     assert "attribution" not in unmapped
-    assert published["stored_state"]["key_points"][0]["text"] == (
-        "[S:a]: Avery opens class."
-    )
+    assert point == {"id": "item-6", "text": "A key distinction is confidentiality."}
+    assert legacy == {"id": "item-7", "text": "The exam is Friday."}
+    assert publisher.events[-1]["sections"] == display
+    assert json.dumps(sections, sort_keys=True) == before
+    assert json.dumps(published["stored_state"], sort_keys=True) == before
 
 
 def test_lowercase_common_words_matching_speaker_names_remain_attributed_bodies():
@@ -300,3 +312,123 @@ def test_substitute_names_keeps_legacy_default_without_attribution_metadata():
     [item] = result["key_points"]
     assert item["text"] == "Avery opens class."
     assert "attribution" not in item
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "[S:a]: A key distinction is confidentiality.",
+            "A key distinction is confidentiality.",
+        ),
+        (
+            "Avery: A key distinction is confidentiality.",
+            "A key distinction is confidentiality.",
+        ),
+        ("[S:a], [S:b]: The exam is Friday.", "The exam is Friday."),
+        ("[S:a] opens class.", "Avery opens class."),
+        ("Avery opens class.", "Avery opens class."),
+        ("[S:a]: Avery opens class.", "Avery opens class."),
+        ("[S:a]: Blake asks Avery a question.", "Blake asks Avery a question."),
+        ("[S:a]'s class starts Monday.", "Avery's class starts Monday."),
+        ("[S:a]: Avery's class starts Monday.", "Avery's class starts Monday."),
+        ("[S:a]: Avery and Blake open class.", "Avery and Blake open class."),
+        ('[S:a]: "Read chapter four."', 'Avery: "Read chapter four."'),
+        (
+            "Avery: \u2018Read chapter four.\u2019",
+            "Avery: \u2018Read chapter four.\u2019",
+        ),
+        ('[S:a]: said "Read chapter four."', 'Avery: said "Read chapter four."'),
+        ("[S:a]: 'Read chapter four.'", "Avery: 'Read chapter four.'"),
+        ("[S:a]: > Read chapter four.", "Avery: > Read chapter four."),
+        ("[S:a]: Review Avery's notes.", "Review Avery's notes."),
+        ("[S:missing]: The exam is Friday.", "[S:missing]: The exam is Friday."),
+        ("Unknown: The exam is Friday.", "Unknown: The exam is Friday."),
+    ],
+)
+def test_content_first_strips_only_known_separable_labels(text, expected):
+    source = {"overview": text, "key_points": [{"id": "p", "text": text, "t": 2}]}
+    original = deepcopy(source)
+    display = _substitute_names(
+        source,
+        {"a": "Avery", "b": "Blake"},
+        lambda identity: identity,
+        include_attribution=True,
+        content_first=True,
+    )
+    assert display["overview"] == expected
+    assert display["key_points"] == [{"id": "p", "text": expected, "t": 2}]
+    strings = _substitute_names(
+        {"key_points": [text]},
+        {"a": "Avery", "b": "Blake"},
+        lambda identity: identity,
+        content_first=True,
+    )
+    assert strings["key_points"] == [expected]
+    assert source == original
+
+
+def test_content_first_preserves_ambiguous_labels_and_other_section_owners():
+    names = {"a": "Avery", "b": "Avery"}
+    source = {
+        "key_points": [
+            {"text": "Avery: Review notes.", "attribution": {"label": "old"}}
+        ],
+        "overview": "Avery: Review notes.",
+        "action_items": [{"text": "[S:a]: Submit homework."}],
+        "decisions": [{"text": "[S:a]: Friday agreed."}],
+        "open_questions": [{"text": "[S:a]: Which chapter?"}],
+    }
+    legacy = _substitute_names(
+        source, names, lambda identity: identity, include_attribution=True
+    )
+    display = _substitute_names(
+        source,
+        names,
+        lambda identity: identity,
+        include_attribution=True,
+        content_first=True,
+    )
+    assert display["overview"] == "Avery: Review notes."
+    assert display["key_points"] == [{"text": "Avery: Review notes."}]
+    for section in ("action_items", "decisions", "open_questions"):
+        assert display[section] == legacy[section]
+        assert display[section][0]["attribution"]["speaker_ids"] == ["a"]
+    assert "attribution" in source["key_points"][0]
+
+
+def test_content_first_alias_rename_and_rebase_preserve_canonical_source():
+    def canonical(identity):
+        return "a" if identity == "old" else identity
+
+    text = LiveSummaryAnnotationMixin._attribute_names(
+        "A key distinction.", ["a"], AVERY
+    )
+    source = {
+        "overview": text,
+        "key_points": [
+            {
+                "id": "p",
+                "text": "[S:old]: A key distinction.",
+                "source_links": ["entry-1"],
+            },
+            {"id": "q", "text": "[S:old]'s notes are due."},
+        ],
+    }
+    before = json.dumps(source, sort_keys=True)
+    for name in ("Avery", "Renamed"):
+        display = _substitute_names(
+            source,
+            {"a": name},
+            canonical,
+            include_attribution=True,
+            content_first=True,
+        )
+        assert display["overview"] == "A key distinction."
+        assert display["key_points"][0] == {
+            "id": "p",
+            "text": "A key distinction.",
+            "source_links": ["entry-1"],
+        }
+        assert display["key_points"][1]["text"] == f"{name}'s notes are due."
+    assert json.dumps(source, sort_keys=True) == before

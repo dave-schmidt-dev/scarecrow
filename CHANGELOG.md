@@ -155,6 +155,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Live summary overview and key points omit redundant speaker labels and headings while preserving named subjects, quoted authorship, task owners and stored speaker identities.
+- Capture uses the available row width for full annotation labels, including Participants, before falling back to the secondary menu. Pause/Resume stays in place when paused actions appear.
 - Recorder notices, transient busy/timeouts, degraded connection presentation and non-undoable acknowledgement now use typed kinds or allowlisted error codes, so changing display copy cannot change those decisions. Restart status uses the configured attempt limit, and unknown diagnostic kinds receive generic unavailable copy.
 - Skip or Discard requested between pipeline completion and gap filling, or while connected-recording context is saved, reaches its control handler before processing reports success. A Discard that supersedes Skip during release is retained through final control consumption.
 - A local summarizer is no longer refused as "not owned by this user" when the Mac is under very heavy load. The check now looks up the listener on its port directly instead of scanning every running process; a listener it cannot prove is yours is still refused.

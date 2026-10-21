@@ -462,17 +462,6 @@ final class ScarecrowLiveSummaryTests: XCTestCase {
 
     // MARK: - Layout
 
-    func testCaptureLayoutSubtractsTheLiveSummaryWidth() {
-        let withoutPanel = ScarecrowMacContentView.captureLayout(windowWidth: 1200, sidebarWidth: 200)
-        let withPanel = ScarecrowMacContentView.captureLayout(
-            windowWidth: 1200, sidebarWidth: 200, panelWidth: 400)
-        XCTAssertEqual(withoutPanel.controlsComposition, .horizontal)
-        XCTAssertEqual(withPanel.controlsComposition, .stacked)
-        XCTAssertEqual(
-            withoutPanel,
-            ScarecrowMacContentView.captureLayout(windowWidth: 1200, sidebarWidth: 200, panelWidth: 0))
-    }
-
     func testStoredPanelNeverStarvesCapture() {
         let sidebarWidths = [
             ScarecrowMacContentView.sidebarRailWidth + 1,

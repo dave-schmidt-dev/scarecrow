@@ -135,11 +135,238 @@ final class ScarecrowCaptureControlsLayoutTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(rect.height, minimum - 0.5, "Sidebar toggle \(rect)")
     }
 
+    func testScreenshotAndWideWidthsUseFullLabelsWithoutMovingPausedRing() async throws {
+        enableAccessibility()
+        for width in [CGFloat(867), CGFloat(1150), CGFloat(1600)] {
+            let mounted = try mount(windowWidth: width, summaryWidth: 320, collapsed: true)
+            mounted.model.runtimeState = .recording
+            await drain(mounted.host)
+            let live = try await controlFrame("scarecrow.captureRing", in: mounted.host)
+            for state in [ScarecrowBridgeRuntimeState.recording, .paused] {
+                mounted.model.runtimeState = state
+                await drain(mounted.host)
+                let ring = try await controlFrame("scarecrow.captureRing", in: mounted.host)
+                XCTAssertEqual(ring.midX, live.midX, accuracy: 1)
+                XCTAssertEqual(ring.midY, live.midY, accuracy: 1)
+                let participants = try await controlFrame("annotation-speakers", in: mounted.host)
+                let context = try await controlFrame("annotation-context", in: mounted.host)
+                XCTAssertEqual(participants.midY, context.midY, accuracy: 1)
+                XCTAssertLessThanOrEqual(participants.maxX, mounted.host.bounds.maxX)
+                XCTAssertFalse(accessibilityElements(mounted.host).contains {
+                    axValue($0, "accessibilityIdentifier") as? String == "capture-actions.menu"
+                }, "Full labels fit at \(width)pt in \(state)")
+                if state == .paused {
+                    let process = try await controlFrame("process", in: mounted.host)
+                    XCTAssertEqual(process.midY, context.midY, accuracy: 1)
+                    XCTAssertGreaterThanOrEqual(process.minX, participants.maxX)
+                    XCTAssertLessThanOrEqual(process.maxX, mounted.host.bounds.maxX)
+                }
+            }
+        }
+    }
+
+    func testNarrowSummaryWorkspaceUsesMenuAndKeepsPausedActionsInside() async throws {
+        enableAccessibility()
+        // 780 - 65 sidebar - 328 summary - 24 padding = 363pt for controls.
+        let mounted = try mount(windowWidth: 780, summaryWidth: 320, collapsed: false)
+        mounted.model.runtimeState = .recording
+        await drain(mounted.host)
+        let live = try await controlFrame("scarecrow.captureRing", in: mounted.host)
+        for state in [ScarecrowBridgeRuntimeState.recording, .paused] {
+            mounted.model.runtimeState = state
+            await drain(mounted.host)
+            let ring = try await controlFrame("scarecrow.captureRing", in: mounted.host)
+            XCTAssertEqual(ring.midX, live.midX, accuracy: 1)
+            XCTAssertEqual(ring.midY, live.midY, accuracy: 1)
+            let menu = try await controlFrame("capture-actions.menu", in: mounted.host)
+            let context = try await controlFrame("annotation-context", in: mounted.host)
+            XCTAssertEqual(menu.midY, context.midY, accuracy: 1)
+            XCTAssertFalse(accessibilityElements(mounted.host).contains {
+                axValue($0, "accessibilityIdentifier") as? String == "annotation-speakers"
+            })
+            if state == .paused {
+                let process = try await controlFrame("process", in: mounted.host)
+                XCTAssertLessThanOrEqual(process.maxX, mounted.host.bounds.maxX)
+                XCTAssertGreaterThanOrEqual(process.minX, context.minX)
+                XCTAssertGreaterThan(abs(process.midY - context.midY), 1,
+                                     "Terminal actions move below instead of overflowing")
+            }
+        }
+    }
+
+    func testExtraLargeMinimumWorkspaceUsesTheCompleteSecondaryMenu() async throws {
+        enableAccessibility()
+        let mounted = try mount(windowWidth: 760, summaryWidth: 320, collapsed: false,
+                                textSize: .extraLarge)
+        mounted.model.runtimeState = .recording
+        await drain(mounted.host)
+        let menu = try await controlFrame("capture-actions.menu", in: mounted.host)
+        recordControlGeometry(in: mounted.host)
+        // The native menu cell's AX ink bounds cannot establish its hit area.
+        // Keep glyph containment here; the registered capture-follow UI journey
+        // requires actual center +/-21pt clicks across the 44pt target.
+        let menuGlyphWidth = ("…" as NSString).size(withAttributes: [
+            .font: ScarecrowFont.system(.headline, design: .default, weight: .medium)
+                .nsFont(scale: ScarecrowMacTextSize.extraLarge.scaleFactor),
+        ]).width
+        XCTAssertGreaterThanOrEqual(menu.width, ceil(menuGlyphWidth) - 1)
+        // The native run exposes four primary labels at this actual proposal;
+        // test their full text and containment instead of demanding they hide.
+        for category in ScarecrowMacAnnotationCategory.allCases where category != .speakers {
+            let rect = try await controlFrame("annotation-\(category.rawValue)", in: mounted.host)
+            let titleWidth = (category.title as NSString).size(withAttributes: [
+                .font: ScarecrowFont.system(.body, design: .default, weight: .semibold)
+                    .nsFont(scale: ScarecrowMacTextSize.extraLarge.scaleFactor),
+            ]).width
+            // AX reports the visible icon/title union, not the 64pt VStack.
+            // Keep the complete-title guarantee here; capture-follow probes
+            // the narrow Task button at +/-31pt x and +/-21pt y separately.
+            XCTAssertGreaterThanOrEqual(rect.width, ceil(titleWidth) - 1,
+                                        "The complete \(category.title) title must fit")
+            XCTAssertGreaterThanOrEqual(rect.height, ScarecrowDesign.Metrics.minimumHitTarget - 1)
+            XCTAssertFalse(rect.intersects(menu), "The fitted label must not overlap its menu")
+        }
+    }
+
+    func test720PointExpandedSummaryFitsAllMetricsAtDefaultAndExtraLarge() async throws {
+        enableAccessibility()
+        for textSize in [ScarecrowMacTextSize.defaultChoice, .extraLarge] {
+            let mounted = try mount(windowWidth: 720, summaryWidth: 320, collapsed: false,
+                                    textSize: textSize)
+            mounted.model.sessionName = "Class"
+            mounted.model.runtimeState = .recording
+            await drain(mounted.host)
+            let live = try await controlFrame("scarecrow.captureRing", in: mounted.host)
+            for state in [ScarecrowBridgeRuntimeState.recording, .paused] {
+                mounted.model.runtimeState = state
+                await drain(mounted.host)
+                let page = try await controlFrame(
+                    ScarecrowDesign.Destination.capture.pageIdentifier, in: mounted.host)
+                XCTAssertGreaterThanOrEqual(page.width, ScarecrowMacContentView.captureMinimumWidth)
+                let summaryElement = await element(["scarecrow.liveSummary.panel"], in: mounted.host)
+                let summary = try XCTUnwrap(summaryElement, "The summary must stay expanded")
+                let summaryRect = try XCTUnwrap(frame(of: summary, in: mounted.host))
+                XCTAssertGreaterThanOrEqual(summaryRect.width,
+                                            ScarecrowMacContentView.liveSummaryMinimumWidth)
+                let padded = page.insetBy(dx: 12, dy: 0)
+                var frames: [String: CGRect] = [:]
+                for id in ["meter-mic-level", "meter-mic-toggle", "meter-system-level", "meter-system-toggle",
+                           "scarecrow.capture.name", "capture-elapsed", "word-count",
+                           "scarecrow.captureRing"] {
+                    let rect = try await controlFrame(id, in: mounted.host)
+                    XCTAssertGreaterThanOrEqual(rect.minX, padded.minX - 1, "\(textSize) \(state) \(id)")
+                    XCTAssertLessThanOrEqual(rect.maxX, padded.maxX + 1, "\(textSize) \(state) \(id)")
+                    frames[id] = rect
+                }
+                let mic = try XCTUnwrap(frames["meter-mic-level"])
+                let system = try XCTUnwrap(frames["meter-system-level"])
+                let expectedGaugeWidth = ScarecrowMacLevelMeterBehavior.gaugeWidth
+                    * ScarecrowMacLevelMeterBehavior.gaugeScale(textScale: textSize.scaleFactor)
+                XCTAssertGreaterThanOrEqual(mic.width, expectedGaugeWidth - 1)
+                XCTAssertGreaterThanOrEqual(system.width, expectedGaugeWidth - 1)
+                let elapsed = try XCTUnwrap(frames["capture-elapsed"])
+                let words = try XCTUnwrap(frames["word-count"])
+                let name = try XCTUnwrap(frames["scarecrow.capture.name"])
+                let meters = mic.union(system)
+                let status = elapsed.union(words).union(name)
+                if mounted.host.isFlipped {
+                    XCTAssertGreaterThanOrEqual(status.minY, meters.maxY)
+                } else {
+                    XCTAssertLessThanOrEqual(status.maxY, meters.minY)
+                }
+                let ring = try XCTUnwrap(frames["scarecrow.captureRing"])
+                // AX includes the 2pt circle stroke centered on the 92pt content.
+                // Keep outer-frame containment above and verify the content size.
+                let content = ring.insetBy(dx: 1, dy: 1)
+                XCTAssertEqual(content.width, 92, accuracy: 1)
+                XCTAssertEqual(content.height, 92, accuracy: 1)
+                XCTAssertEqual(ring.midX, live.midX, accuracy: 1)
+                XCTAssertEqual(ring.midY, live.midY, accuracy: 1)
+                XCTAssertFalse(ring.intersects(meters.union(status)))
+            }
+        }
+    }
+
+    /// Bounded synthetic-fixture evidence: AX labels and native view owners can
+    /// have different frames, so do not infer a hit target from the first leaf.
+    private func recordControlGeometry(in host: NSView) {
+        let identifiers = Set(["capture-actions.menu", "scarecrow.captureRing", "meter-mic",
+                               "meter-mic-level", "meter-system-level", "annotation-context",
+                               "annotation-task", "annotation-notes", "annotation-name"])
+        let elements = accessibilityElements(host)
+        for object in elements {
+            guard let id = axValue(object, "accessibilityIdentifier") as? String,
+                  identifiers.contains(id) else { continue }
+            let role = axValue(object, "accessibilityRole") as? String ?? "none"
+            let rect = frame(of: object, in: host).map(String.init(describing:)) ?? "none"
+            print("CAPTURE_CONTROL_GEOMETRY", "id=\(id)", "type=\(type(of: object))",
+                  "role=\(role)", "frame=\(rect)")
+            // Native Menu accessibility can belong to NSCell rather than
+            // NSView. Its controlView owns the bounds missing from the AX leaf.
+            let owner = (object as? NSCell)?.controlView ?? (object as? NSView)
+            if id == "capture-actions.menu", let cell = object as? NSCell {
+                XCTAssertNotNil(cell.controlView, "The native menu cell must expose its actual control")
+            }
+            if let cell = object as? NSCell, let owner, owner.window === host.window {
+                let native = host.convert(owner.bounds, from: owner)
+                if id == "capture-actions.menu" {
+                    let minimum = ScarecrowDesign.Metrics.minimumHitTarget
+                    XCTAssertGreaterThanOrEqual(native.width, minimum,
+                                                "The actual native menu control must be at least 44pt wide")
+                    XCTAssertGreaterThanOrEqual(native.height, minimum,
+                                                "The actual native menu control must be at least 44pt tall")
+                }
+                print("CAPTURE_CONTROL_CELL_VIEW", "id=\(id)", "type=\(type(of: owner))",
+                      "bounds=\(owner.bounds)", "frame=\(native)", "cellSize=\(cell.cellSize)",
+                      "drawingRect=\(cell.drawingRect(forBounds: owner.bounds))")
+                if id == "capture-actions.menu", let name = elements.first(where: {
+                    axValue($0, "accessibilityIdentifier") as? String == "annotation-name"
+                }), let nameRect = frame(of: name, in: host) {
+                    // Compare a source-derived slot, never move the pointer to
+                    // it without confirming the controlView's actual bounds.
+                    let minimum = CGFloat(ScarecrowDesign.Metrics.minimumHitTarget)
+                    let slot = CGRect(
+                        x: nameRect.midX + max(64, nameRect.width) / 2 + CGFloat(ScarecrowDesign.Spacing.s),
+                        y: nameRect.midY - minimum / 2, width: minimum, height: minimum)
+                    print("CAPTURE_MENU_SLOT_GEOMETRY", "nameInk=\(nameRect)", "slot=\(slot)",
+                          "nativeCenterDelta=\(CGPoint(x: native.midX - slot.midX, y: native.midY - slot.midY))")
+                }
+            }
+            var ancestor = owner?.superview
+            for depth in 0..<4 {
+                guard let view = ancestor else { break }
+                print("CAPTURE_CONTROL_OWNER", "id=\(id)", "depth=\(depth)",
+                      "type=\(type(of: view))", "frame=\(host.convert(view.bounds, from: view))")
+                ancestor = view.superview
+            }
+        }
+    }
+
+    private func controlFrame(_ identifier: String, in host: NSView) async throws -> CGRect {
+        let match = await element([identifier], in: host)
+        let control = try XCTUnwrap(match, "Missing \(identifier)")
+        let rect = try XCTUnwrap(frame(of: control, in: host))
+        XCTAssertFalse(rect.isEmpty, "Empty \(identifier)")
+        XCTAssertGreaterThanOrEqual(rect.minX, host.bounds.minX - 1)
+        XCTAssertLessThanOrEqual(rect.maxX, host.bounds.maxX + 1)
+        let pageID = ScarecrowDesign.Destination.capture.pageIdentifier
+        let pageElement = await element([pageID], in: host)
+        let page = try XCTUnwrap(pageElement, "Capture surface must render")
+        let surface = try XCTUnwrap(frame(of: page, in: host))
+        XCTAssertGreaterThanOrEqual(rect.minX, surface.minX - 1)
+        XCTAssertLessThanOrEqual(rect.maxX, surface.maxX + 1,
+                                 "\(identifier) must not spill into the summary panel")
+        return rect
+    }
+
     // MARK: Harness
 
-    private func mount(windowWidth: CGFloat, summaryWidth: Double, collapsed: Bool) throws -> Mounted {
+    private func mount(windowWidth: CGFloat, summaryWidth: Double, collapsed: Bool,
+                       textSize: ScarecrowMacTextSize = .large) throws -> Mounted {
         let suite = "ScarecrowCaptureControlsLayout.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(textSize.rawValue, forKey: ScarecrowMacTextSize.userDefaultsKey)
+        defaults.set(64, forKey: "ScarecrowMacSidebarWidth")
         defaults.set(summaryWidth, forKey: "ScarecrowMacLiveSummaryWidth")
         defaults.set(collapsed, forKey: "ScarecrowMacLiveSummaryCollapsed")
         let directory = FileManager.default.temporaryDirectory

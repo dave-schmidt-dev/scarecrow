@@ -244,7 +244,11 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
         "        }\n        .popover(isPresented: annotationPopoverBinding"
         in capture_control
     )
-    assert capture_control.count("captureAnnotationStrip") == 2
+    assert capture_control.count("captureAnnotationStrip") == 1
+    assert "captureAnnotationRow(compact: false)" in utility
+    assert "captureAnnotationRow(compact: true)" in utility
+    assert "annotationButtons(includesParticipants: true)" in annotation_strip
+    assert "includesParticipants || $0 != .speakers" in annotation_strip
     assert "captureUtilityStrip" in capture_control
     assert presenter not in utility
     assert ".popover(" not in annotation_strip
@@ -254,12 +258,13 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
         in utility
     )
     assert "openAnnotationPane(category)" in utility
-    actions_menu_start = utility.index("            Menu {")
-    actions_menu_end = utility.index(
-        "\n        }\n        .fixedSize(horizontal: true, vertical: false)",
-        actions_menu_start,
-    )
-    actions_menu = utility[actions_menu_start:actions_menu_end]
+    actions_menu_start = utility.index("    private func captureActionsMenu(")
+    actions_menu = utility[actions_menu_start:]
+    assert "captureActionsMenu(includesAnnotations: false)" in annotation_strip
+    assert "captureActionsMenu(includesAnnotations: true)" in utility
+    assert "if includesAnnotations" in actions_menu
+    assert "openAnnotationPane(category)" in actions_menu
+    assert 'accessibilityIdentifier("annotation-\\(category.rawValue)")' in actions_menu
     assert 'Label("Participants", systemImage:' in actions_menu
     assert "openAnnotationPane(.speakers)" in actions_menu
     assert 'accessibilityIdentifier("capture-actions.participants")' in actions_menu
@@ -267,7 +272,10 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
     assert 'accessibilityIdentifier("capture-actions.menu")' in actions_menu
     assert ".disabled(model.isAnnotationMutationInFlight)" in actions_menu
     assert 'accessibilityIdentifier("annotation-\\(category.rawValue)")' in utility
-    assert '"annotation-speakers"' not in utility
+    buttons = annotation_strip[
+        : annotation_strip.index("    private func captureActionsMenu(")
+    ]
+    assert ".disabled(model.isAnnotationMutationInFlight)" in buttons
     floor_start = source.index("static let captureAnnotationButtonMinimumWidth")
     floor_end = source.index("static let liveSummaryRailWidth", floor_start)
     capture_floor = source[floor_start:floor_end]

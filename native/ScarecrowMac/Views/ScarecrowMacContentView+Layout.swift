@@ -148,48 +148,91 @@ extension ScarecrowMacContentView {
         }
     }
 
+    /// Flat candidates let the outer proposal test complete, untruncated labels
+    /// before compacting. Nested fit containers would measure their first ideal
+    /// candidate and could move actions down before trying the available width.
     var captureUtilityStrip: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: ScarecrowDesign.Spacing.s) {
-                captureMetricsStrip
-                Spacer(minLength: 0)
-                captureAnnotationStrip
-            }
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                captureMetricsStrip
-                captureAnnotationStrip
-            }
+            captureAnnotationRow(compact: false)
+            captureAnnotationRow(compact: true)
+            captureStackedAnnotations(menuOnly: false)
+            captureStackedAnnotations(menuOnly: true)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    var captureMetricsStrip: some View {
-        HStack(spacing: ScarecrowDesign.Spacing.xl) {
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                levelGauge(
-                    "Mic", symbol: "mic.fill", mutedSymbol: "mic.slash.fill",
-                    identifier: "meter-mic", muted: model.micMuted,
-                    gain: model.micGain, source: "mic")
-                levelGauge(
-                    "System", symbol: "speaker.wave.2.fill", mutedSymbol: "speaker.slash.fill",
-                    identifier: "meter-system", muted: model.systemMuted,
-                    gain: model.systemGain, source: "sys")
+    private func captureStackedAnnotations(menuOnly: Bool) -> some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+            if menuOnly {
+                captureActionsMenu(includesAnnotations: true)
+            } else {
+                annotationButtons(includesParticipants: false)
             }
-            Divider().frame(height: 48)
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                if !model.effectiveSessionName.isEmpty {
-                    Text(model.effectiveSessionName)
-                        .scarecrowFont(.system(.headline, design: .default, weight: .semibold))
-                        .foregroundStyle(Color.scarecrowTextPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .accessibilityIdentifier("scarecrow.capture.name")
+            if model.canResume || model.runtimeState == .processing {
+                HStack(spacing: ScarecrowDesign.Spacing.m) {
+                    Spacer(minLength: 0)
+                    recordingTerminalActions
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                ScarecrowMacCaptureElapsedView(telemetry: model.telemetry)
-                ScarecrowMacCaptureWordCountView(telemetry: model.telemetry)
+            }
+        }
+    }
+
+    private func captureAnnotationRow(compact: Bool) -> some View {
+        HStack(alignment: .center, spacing: ScarecrowDesign.Spacing.m) {
+            annotationButtons(includesParticipants: !compact)
+            Spacer(minLength: 0)
+            if model.canResume || model.runtimeState == .processing {
+                recordingTerminalActions
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+    }
+
+    /// Keep both full-size meters and status visible when their combined
+    /// horizontal minimum exceeds the padded Capture proposal.
+    var captureMetricsStrip: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: ScarecrowDesign.Spacing.xl) {
+                captureLevelMeters
+                Divider().frame(height: 48)
+                captureSessionMetrics
+            }
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                captureLevelMeters
+                captureSessionMetrics
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var captureLevelMeters: some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
+            levelGauge(
+                "Mic", symbol: "mic.fill", mutedSymbol: "mic.slash.fill",
+                identifier: "meter-mic", muted: model.micMuted,
+                gain: model.micGain, source: "mic")
+            levelGauge(
+                "System", symbol: "speaker.wave.2.fill", mutedSymbol: "speaker.slash.fill",
+                identifier: "meter-system", muted: model.systemMuted,
+                gain: model.systemGain, source: "sys")
+        }
+    }
+
+    private var captureSessionMetrics: some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+            if !model.effectiveSessionName.isEmpty {
+                Text(model.effectiveSessionName)
+                    .scarecrowFont(.system(.headline, design: .default, weight: .semibold))
+                    .foregroundStyle(Color.scarecrowTextPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .accessibilityIdentifier("scarecrow.capture.name")
+            }
+            ScarecrowMacCaptureElapsedView(telemetry: model.telemetry)
+            ScarecrowMacCaptureWordCountView(telemetry: model.telemetry)
+        }
     }
 
     private struct ScarecrowMacCaptureElapsedView: View {
@@ -216,8 +259,12 @@ extension ScarecrowMacContentView {
     }
 
     var captureAnnotationStrip: some View {
+        annotationButtons(includesParticipants: true)
+    }
+
+    private func annotationButtons(includesParticipants: Bool) -> some View {
         HStack(spacing: ScarecrowDesign.Spacing.s) {
-            ForEach(ScarecrowMacAnnotationCategory.allCases.filter { $0 != .speakers }) { category in
+            ForEach(ScarecrowMacAnnotationCategory.allCases.filter { includesParticipants || $0 != .speakers }) { category in
                 Button {
                     openAnnotationPane(category)
                 } label: {
@@ -225,6 +272,7 @@ extension ScarecrowMacContentView {
                         Image(systemName: category.symbolName)
                             .scarecrowFont(.system(.headline, design: .default, weight: .medium))
                         Text(category.title)
+                            .fixedSize(horizontal: true, vertical: false)
                             .scarecrowFont(.system(.body, design: .default, weight: .semibold))
                     }
                     .frame(
@@ -236,28 +284,46 @@ extension ScarecrowMacContentView {
                 .accessibilityIdentifier("annotation-\(category.rawValue)")
                 .disabled(model.isAnnotationMutationInFlight)
             }
-            Menu {
-                Button {
-                    openAnnotationPane(.speakers)
-                } label: {
-                    Label("Participants", systemImage: ScarecrowMacAnnotationCategory.speakers.symbolName)
-                }
-                .accessibilityIdentifier("capture-actions.participants")
-            } label: {
-                Image(systemName: "ellipsis")
-                    .scarecrowFont(.system(.headline, design: .default, weight: .medium))
-                    .frame(
-                        minWidth: ScarecrowDesign.Metrics.minimumHitTarget,
-                        minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
-                    .contentShape(Rectangle())
+            if !includesParticipants {
+                captureActionsMenu(includesAnnotations: false)
             }
-            .menuStyle(.borderlessButton)
-            .disabled(model.isAnnotationMutationInFlight)
-            .help("Capture actions")
-            .accessibilityLabel("Capture actions")
-            .accessibilityIdentifier("capture-actions.menu")
         }
         .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func captureActionsMenu(includesAnnotations: Bool) -> some View {
+        Menu {
+            if includesAnnotations {
+                ForEach(ScarecrowMacAnnotationCategory.allCases.filter { $0 != .speakers }) { category in
+                    Button {
+                        openAnnotationPane(category)
+                    } label: {
+                        Label(category.title, systemImage: category.symbolName)
+                    }
+                    .accessibilityIdentifier("annotation-\(category.rawValue)")
+                }
+            }
+            Button {
+                openAnnotationPane(.speakers)
+            } label: {
+                Label("Participants", systemImage: ScarecrowMacAnnotationCategory.speakers.symbolName)
+            }
+            .accessibilityIdentifier("capture-actions.participants")
+        } label: {
+            Image(systemName: "ellipsis")
+                .scarecrowFont(.system(.headline, design: .default, weight: .medium))
+                .frame(
+                    minWidth: ScarecrowDesign.Metrics.minimumHitTarget,
+                    minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .disabled(model.isAnnotationMutationInFlight)
+        .help("Capture actions")
+        .accessibilityLabel("Capture actions")
+        .accessibilityIdentifier("capture-actions.menu")
     }
 
     var audioControlStrip: some View {
@@ -281,17 +347,6 @@ extension ScarecrowMacContentView {
     static let sidebarLabelThreshold: CGFloat = 150
     static let sidebarMaxWidth: CGFloat = 220
 
-    public struct CaptureLayout: Equatable, Sendable {
-        public enum ControlsComposition: Equatable, Sendable {
-            case horizontal
-            case stacked
-        }
-
-        public let controlsComposition: ControlsComposition
-    }
-
-    static let horizontalCaptureControlsMinimumWidth: CGFloat = 840
-
     /// One annotation category's minimum width at the original Capture floor.
     static let captureAnnotationButtonMinimumWidth: CGFloat = 64
 
@@ -310,29 +365,6 @@ extension ScarecrowMacContentView {
     static let liveSummaryMinimumWidth: CGFloat = 260
     static let liveSummaryMaximumWidth: CGFloat = 520
     static let liveSummaryDefaultWidth: CGFloat = 320
-
-    public static func captureLayout(
-        windowWidth: CGFloat,
-        sidebarWidth: CGFloat
-    ) -> CaptureLayout {
-        captureLayout(windowWidth: windowWidth, sidebarWidth: sidebarWidth, panelWidth: 0)
-    }
-
-    public static func captureLayout(
-        windowWidth: CGFloat,
-        sidebarWidth: CGFloat,
-        panelWidth: CGFloat
-    ) -> CaptureLayout {
-        let workspaceWidth = max(0, windowWidth - sidebarWidth)
-        return captureLayout(workspaceWidth: max(0, workspaceWidth - panelWidth))
-    }
-
-    private static func captureLayout(workspaceWidth: CGFloat) -> CaptureLayout {
-        CaptureLayout(
-            controlsComposition: workspaceWidth < horizontalCaptureControlsMinimumWidth
-                ? .stacked
-                : .horizontal)
-    }
 
     /// Resolves the persisted summary width against the room Capture can
     /// spare. The summary shows its rail when collapsed or when even the

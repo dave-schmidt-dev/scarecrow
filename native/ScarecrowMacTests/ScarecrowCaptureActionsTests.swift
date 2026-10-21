@@ -5,16 +5,23 @@ import XCTest
 @_spi(Testing) import ScarecrowShared
 @testable import ScarecrowMac
 
-/// A mounted Capture strip keeps Participants in the secondary menu in both
-/// staging and live recording states, while opening the canonical editor.
+/// Full labels and the compact menu both open the canonical Participants editor.
 @MainActor
 final class ScarecrowCaptureActionsTests: XCTestCase {
     func testParticipantsIsOnlyInCaptureActionsBeforeRecording() async throws {
-        try await assertParticipantsReachable(in: .idle)
+        try await assertParticipantsReachable(in: .idle, compact: true)
     }
 
     func testParticipantsIsOnlyInCaptureActionsDuringRecording() async throws {
-        try await assertParticipantsReachable(in: .recording)
+        try await assertParticipantsReachable(in: .recording, compact: true)
+    }
+
+    func testParticipantsFullLabelOpensEditorDuringRecording() async throws {
+        try await assertParticipantsReachable(in: .recording, compact: false)
+    }
+
+    func testParticipantsFullLabelOpensEditorWhilePaused() async throws {
+        try await assertParticipantsReachable(in: .paused, compact: false)
     }
 
     func testContextPopoverIsObservableInMountedRecordingFixture() async throws {
@@ -59,11 +66,11 @@ final class ScarecrowCaptureActionsTests: XCTestCase {
     }
 
     private func assertParticipantsReachable(
-        in state: ScarecrowBridgeRuntimeState
+        in state: ScarecrowBridgeRuntimeState, compact: Bool
     ) async throws {
         enableAccessibility()
 
-        let mounted = try mount(state: state)
+        let mounted = try mount(state: state, compact: compact)
         await drain(mounted.host)
         try await assertOrderedFixtureReady(in: mounted.host)
         let menuStateBeforePress = recorderState(mounted.model)
@@ -76,14 +83,23 @@ final class ScarecrowCaptureActionsTests: XCTestCase {
 
         let initial = accessibilityElements(mounted.host)
         let identifiers = initial.compactMap { axValue($0, "accessibilityIdentifier") as? String }
-        XCTAssertFalse(identifiers.contains("annotation-speakers"),
-                       "Participants must not remain a primary strip button in \(state)")
+        XCTAssertEqual(identifiers.contains("annotation-speakers"), !compact,
+                       "Participants uses its full label whenever the row fits")
+        XCTAssertEqual(identifiers.contains("capture-actions.menu"), compact,
+                       "The menu is reserved for widths without room for the full label")
         for category in ["context", "task", "notes", "name"] {
             XCTAssertTrue(identifiers.contains("annotation-\(category)"),
                           "The primary \(category) annotation remains available in \(state)")
         }
 
-        let didSelectParticipants = try await selectParticipantsThroughNativeMenu(in: mounted.host)
+        let didSelectParticipants: Bool
+        if compact {
+            didSelectParticipants = try await selectParticipantsThroughNativeMenu(in: mounted.host)
+        } else {
+            let direct = await element("annotation-speakers", in: mounted.host)
+            didSelectParticipants = try performAccessibilityPress(on: XCTUnwrap(direct))
+            XCTAssertTrue(didSelectParticipants, "The full Participants label must dispatch its editor")
+        }
         await drain(mounted.host)
         let menuStateAfterPress = recorderState(mounted.model)
         XCTAssertEqual(mounted.model.runtimeState, state,
@@ -101,20 +117,25 @@ final class ScarecrowCaptureActionsTests: XCTestCase {
                action: "Participants menu dispatch") {
             throw XCTSkip(reason)
         }
-        if editor == nil, state == .recording {
+        if editor == nil, state == .recording || state == .paused {
             let context = await element("annotation-context", in: mounted.host)
             let button = try XCTUnwrap(context, "The primary Context button must remain accessible")
             let contextStateBeforePress = recorderState(mounted.model)
             let didPressContext = try performAccessibilityPress(on: button)
             XCTAssertTrue(didPressContext,
-                          "The recording fixture must press Context to calibrate popover visibility: " +
+                          "The active fixture must press Context to calibrate popover visibility: " +
                               contextStateBeforePress)
             let contextEditor = await element("scarecrow.annotation-pane", in: mounted.host, timeout: 3)
             let contextStateAfterPress = recorderState(mounted.model)
-            XCTAssertEqual(mounted.model.runtimeState, .recording,
-                           "Recording runtime after Context calibration press: \(contextStateAfterPress)")
+            XCTAssertEqual(mounted.model.runtimeState, state,
+                           "Active runtime after Context calibration press: \(contextStateAfterPress)")
             XCTAssertTrue(mounted.root.canEditAnnotation(.context),
                           "The existing Context route must remain enabled after calibration press: \(contextStateAfterPress)")
+            print("CAPTURE_POPOVER_CALIBRATION", "state=\(state)",
+                  "ordered=\(ScarecrowHostingAccessibility.orderedRootFixturesEnabled)",
+                  "participantsVisible=\(editor != nil)", "contextVisible=\(contextEditor != nil)",
+                  "visible=\(mounted.host.window?.isVisible ?? false)",
+                  "key=\(mounted.host.window?.isKeyWindow ?? false)")
             if let reason = ScarecrowHostingAccessibility.headlessPopoverLimitation(
                 missingControl: contextEditor == nil,
                 actionSucceeded: didPressContext,
@@ -150,9 +171,12 @@ final class ScarecrowCaptureActionsTests: XCTestCase {
         let host: NSView
     }
 
-    private func mount(state: ScarecrowBridgeRuntimeState) throws -> Mounted {
+    private func mount(state: ScarecrowBridgeRuntimeState, compact: Bool = false) throws -> Mounted {
         let suite = "ScarecrowCaptureActions.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(320, forKey: "ScarecrowMacLiveSummaryWidth")
+        defaults.set(!compact, forKey: "ScarecrowMacLiveSummaryCollapsed")
+        defaults.set(64, forKey: "ScarecrowMacSidebarWidth")
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(suite, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -179,7 +203,7 @@ final class ScarecrowCaptureActionsTests: XCTestCase {
             recordingsModel: recordings,
             initialDestination: .capture)
         let host = NSHostingView(rootView: AnyView(root.defaultAppStorage(defaults)))
-        host.frame = NSRect(x: 0, y: 0, width: 1280, height: 800)
+        host.frame = NSRect(x: 0, y: 0, width: compact ? 780 : 867, height: 800)
         host.appearance = NSAppearance(named: .darkAqua)
         let ordered = ScarecrowHostingAccessibility.orderedRootFixturesEnabled
         let styleMask: NSWindow.StyleMask = ordered ? [.titled, .closable] : [.borderless]

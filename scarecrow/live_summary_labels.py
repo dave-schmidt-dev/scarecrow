@@ -31,6 +31,10 @@ _REDUNDANT_SPEAKER_WORDS = re.compile(
     r"^(?:the|this) speaker(?!\s+(?:of|who|that|whose)\b)(?:\s+|$)", re.IGNORECASE
 )
 _CANONICAL_POSSESSIVE_SUFFIX = re.compile(r"^['\u2019]s\b")
+# Quoted passages keep their authors. Apostrophes inside words are not quotes.
+_QUOTED_BODY = re.compile(
+    r"[\"\u201c\u201d\u00ab\u00bb`]|(?:^|\s)(?:['\u2018](?=\S)|>)"
+)
 
 
 def _leading_display_label(text: str, speaker_names) -> tuple[str, str] | None:
@@ -109,10 +113,24 @@ def _display_attributed_text(
     canonical: Callable[[str], str],
     *,
     include_attribution: bool,
+    content_first: bool = False,
 ) -> tuple[str, dict[str, object] | None]:
-    """Render structured leading IDs and optionally expose safe item metadata."""
+    """Render IDs, optionally hiding separable labels without rewriting bodies."""
+    if content_first:
+        include_attribution = False
     parsed = _normalize_leading_speaker_markers(text)
     if parsed is None:
+        if content_first:
+            leading = _leading_display_label(text, names)
+            if leading is not None:
+                label, body = leading
+                identities = _speaker_label_ids(label, names)
+                if (
+                    len({str(canonical(identity)) for identity in identities}) == 1
+                    and label.casefold() not in {"unknown", "unidentified"}
+                    and not _QUOTED_BODY.search(body)
+                ):
+                    return _replace_placeholders(body, names, canonical), None
         return _replace_placeholders(text, names, canonical), None
 
     normalized, raw_ids, separator, body = parsed
@@ -133,6 +151,16 @@ def _display_attributed_text(
         )
     ):
         return _replace_placeholders(normalized, names, canonical), None
+
+    # Only an explicit colon separates a decorative label from content.
+    # Preserve the original body, including named and possessive subjects.
+    if (
+        content_first
+        and separator == ": "
+        and body.strip()
+        and not _QUOTED_BODY.search(body)
+    ):
+        return _replace_placeholders(body, names, canonical), None
 
     label = ", ".join(labels)
     if len(identities) == 1:

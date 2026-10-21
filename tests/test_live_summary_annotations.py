@@ -146,7 +146,11 @@ def test_speaker_reassignment_rebases_with_the_changed_entry_evidence(tmp_path):
     assert scheduler._stored_state["key_points"][0]["text"] == (
         "[S:ls:sys]: The guest answers the host's question."
     )
-    assert events[-1]["sections"]["key_points"][0]["text"].startswith("Matt:")
+    assert events[-1]["sections"]["key_points"][0] == {
+        "id": "point-1",
+        "text": "The guest answers the host's question.",
+        "t": 1.0,
+    }
 
 
 def test_pass_a_prompt_uses_context_and_fold_names_but_not_tasks(tmp_path):
@@ -316,18 +320,13 @@ def test_context_rebase_rewrites_history_with_renameable_ids_and_keeps_task_over
     )
     assert "The note establishes" not in events[-1]["sections"]["overview"]
     assert events[-1]["sections"]["overview"] == (
-        "AP, Matt: An interview about a recent convention."
+        "An interview about a recent convention."
     )
     assert events[-1]["sections"]["key_points"] == [
         {
             "id": "point-1",
-            "text": "Matt: The guest discusses attending the convention.",
+            "text": "The guest discusses attending the convention.",
             "t": 17.0,
-            "attribution": {
-                "speaker_ids": ["ls:sys"],
-                "label": "Matt",
-                "body": "The guest discusses attending the convention.",
-            },
         }
     ]
     assert events[-1]["sections"]["action_items"][0]["text"] == ("Send the follow-up")
@@ -363,9 +362,16 @@ def test_context_rebase_rewrites_history_with_renameable_ids_and_keeps_task_over
         == 2
     )
     assert events[-1]["sections"]["overview"] == (
-        "Alex, Matt: An interview about a recent convention."
+        "An interview about a recent convention."
     )
-    assert events[-1]["sections"]["key_points"][0]["text"].startswith("Matt:")
+    assert events[-1]["sections"]["key_points"][0] == {
+        "id": "point-1",
+        "text": "The guest discusses attending the convention.",
+        "t": 17.0,
+    }
+    assert scheduler._stored_state["key_points"][0]["text"] == (
+        "[S:ls:sys]: The guest discusses attending the convention."
+    )
     assert scheduler._stored_state["overview"].startswith("[S:ls:mic]")
     assert scheduler._stored_state["key_points"][0]["t"] == 17.0
     assert events[-1]["sections"]["action_items"][0]["text"] == ("Send the follow-up")
@@ -462,9 +468,7 @@ def test_stale_context_rebase_is_discarded_after_context_edit(tmp_path):
     assert scheduler._stored_state["overview"] == (
         "[S:ls:mic]: Current context-aware overview"
     )
-    assert events[-1]["sections"]["overview"] == (
-        "Alex: Current context-aware overview"
-    )
+    assert events[-1]["sections"]["overview"] == ("Current context-aware overview")
     assert "New context" in current_child.prompts[0][1]
     assert '"ls:mic": "Alex"' in current_child.prompts[0][1]
 
@@ -568,7 +572,12 @@ def test_context_rebase_chunks_long_history_and_keeps_live_append(tmp_path):
     )
     assert scheduler._stored_state["key_points"][-1]["text"] == ("Newly appended point")
     assert scheduler._stored_state["overview"].endswith("New live topic")
-    assert events[-1]["sections"]["overview"].startswith("AP:")
+    assert scheduler._stored_state["overview"] == (
+        "[S:ls:mic]: An interview with two participants. New live topic"
+    )
+    assert events[-1]["sections"]["overview"] == (
+        "An interview with two participants. New live topic"
+    )
     assert events[-1]["sections"]["key_points"][-1]["text"] == ("Newly appended point")
 
 
@@ -718,7 +727,9 @@ def test_long_overview_rebase_covers_all_segments_and_preserves_live_suffix(tmp_
     assert [item["t"] for item in scheduler._stored_state["key_points"][:12]] == [
         float(index) for index in range(12)
     ]
-    assert events[-1]["sections"]["overview"].startswith("AP, Matt:")
+    prefix = "[S:ls:mic], [S:ls:sys]: "
+    assert final.startswith(prefix)
+    assert events[-1]["sections"]["overview"] == final.removeprefix(prefix)
 
 
 def test_compose_does_not_repeat_an_echoed_overview_sentence():
