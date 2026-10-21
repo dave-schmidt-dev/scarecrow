@@ -7,7 +7,9 @@ stuck writer. This module catches sources that keep running but lose audio:
   microphone access, a dead interface), which a real microphone never does
   because it always has a noise floor;
 * counted drops (input overflows, a full AEC queue) that used to reach only a
-  log line, or the user once per recorder.
+  log line, or the user once per recorder;
+* another app's call voice processing quieting the built-in mic by about
+  32 dB, which is compensated live (``scarecrow/mic_call_mode.py``).
 
 System audio is deliberately not checked for silence: a process tap delivers
 exact zeros whenever nothing is playing, so silence there is normal.
@@ -15,7 +17,12 @@ exact zeros whenever nothing is playing, so silence there is normal.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
+
+from scarecrow import mic_call_mode
+
+log = logging.getLogger(__name__)
 
 _DROP_LABELS = {
     "input_overflow": "input overflow",
@@ -59,6 +66,67 @@ class CaptureSignalsMixin:
             else None,
             warning=True,
         )
+
+    def _check_mic_call_mode(self, mic: object | None, aec: object | None) -> None:
+        """Apply or clear the call-mode make-up gain from a live device reading."""
+        if mic is None and aec is None:
+            self._clear_mic_call_mode()
+            return
+        state = mic_call_mode.read_call_mode(self._call_mode_mic_uid(mic, aec))
+        if state is None:  # failed read: keep the last known state
+            return
+        if state == bool(getattr(self, "_mic_call_mode", False)):
+            return
+        self._mic_call_mode = state
+        self._default_cfg().MIC_CALL_MODE_GAIN = (
+            mic_call_mode.CALL_MODE_GAIN if state else 1.0
+        )
+        log.warning(
+            "mic_call_mode %s: built-in mic %s; make-up gain %+.0f dB",
+            "on" if state else "off",
+            "in call voice-processing mode" if state else "back to normal",
+            mic_call_mode.CALL_MODE_GAIN_DB if state else 0.0,
+        )
+        # "call:" is no capture source, so per-source resets (mute, rebuild)
+        # never clear and re-post this while the call goes on.
+        self._liveness_event(
+            "call:mode",
+            (
+                "Another app's call is lowering the built-in microphone. "
+                "Scarecrow is boosting it to compensate; a headset mic gives "
+                "better quality."
+            )
+            if state
+            else None,
+            warning=True,
+        )
+
+    def _clear_mic_call_mode(self) -> None:
+        """Drop the make-up gain at a capture boundary; the next poll re-reads."""
+        if getattr(self, "_mic_call_mode", False):
+            self._mic_call_mode = False
+            self._default_cfg().MIC_CALL_MODE_GAIN = 1.0
+            self._liveness_alerts.discard("call:mode")
+
+    def _call_mode_mic_uid(self, mic: object | None, aec: object | None) -> str | None:
+        """CoreAudio UID of the mic being captured, cached per raw recorder."""
+        uid = getattr(aec, "_mic_uid", None) if aec is not None else None
+        if isinstance(uid, str) and uid:
+            return uid
+        cached = getattr(self, "_call_mode_uid_cache", None)
+        if cached is not None and cached[0] is mic:
+            return cached[1]
+        uid = None
+        try:
+            import sounddevice as sd
+
+            index = getattr(mic, "_opened_device_id", None)
+            name = None if index is None else sd.query_devices(index).get("name")
+            uid = self._selected_mic_uid(name)
+        except Exception:
+            log.debug("Could not resolve the recording mic UID", exc_info=True)
+        self._call_mode_uid_cache = (mic, uid)
+        return uid
 
     def _check_drop_counts(self, source: str, resource: object | None) -> None:
         """Report new drops at most once per window, with the running total."""

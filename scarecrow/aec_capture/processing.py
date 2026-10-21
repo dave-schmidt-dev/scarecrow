@@ -159,6 +159,11 @@ class ProcessingMixin:
             mic_block = np.ascontiguousarray(
                 indata[:, :mic_channels].mean(axis=1), dtype=np.float32
             )
+            # Before APM: its noise suppression treats a call-mode-quiet mic
+            # (about -63 dBFS) as noise. See scarecrow/mic_call_mode.py.
+            level = float(getattr(self._cfg, "MIC_CALL_MODE_GAIN", 1.0))
+            if level != 1.0:
+                mic_block = np.clip(mic_block * level, -1.0, 1.0).astype(np.float32)
         else:
             # Keep the near stream frame-for-frame with the live far stream
             # while muted.  An empty near block lets the far resampler/carry

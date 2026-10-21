@@ -249,6 +249,9 @@ class Config:
     # Mic VAD — tuned via multi-session WER sweep (2026-04-05)
     # See benchmarks/vad_sweep_2026-04-05.md for full results
     MIC_GAIN: float = 1.0  # input gain multiplier (1.0 = no change)
+    # Make-up gain while another app's call voice processing quiets the
+    # built-in mic (scarecrow/mic_call_mode.py); set live by the capture monitor.
+    MIC_CALL_MODE_GAIN: float = 1.0
     VAD_SILENCE_THRESHOLD: float = 0.003  # RMS below this counts as silence
     VAD_MIN_SILENCE_MS: int = 1250  # consecutive silence before triggering drain
     VAD_MAX_BUFFER_SECONDS: int = 30  # hard drain if no silence found by this point

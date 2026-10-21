@@ -25,16 +25,18 @@ failures as blockers or `## Next release` lines.
 ## 2. Capture (record about 3 minutes, speaking yourself)
 
 1. **Mic works:** speak; the Mic meter moves and your lines appear as mic lines. (Blocker fix, Task 4.)
-2. ATTEND 3: the Mic menu shows the active device; switch input mid-recording and the label updates.
-3. ATTEND 5: switch input mid-recording; capture continues, no duplicate devices in Audio MIDI Setup afterwards.
-4. Change the macOS default input, then Start; the recording uses the new default with no "selected microphone missing" warning.
-5. ATTEND 8: open Audio, click **Use all apps** once, record with system audio; the system track has sound; app filtering shows as unavailable.
-6. Mute the mic for 15 s; a silence warning appears; unmute and the meter returns.
-7. ATTEND 2: meters stay responsive and do not flood the view.
-8. Recording menu: Cmd-R starts, Shift-Cmd-P pauses and resumes, Shift-Cmd-S stops; items enable and disable with the buttons.
-9. ATTEND 11: at wide and narrow widths, recording and paused, controls use the width before compacting; Pause/Resume does not move.
-10. ATTEND 4: close the window while recording (keeps recording), reopen from the Dock, Cmd-Q asks and Cancel keeps recording.
-11. **Live status (Task 6):** while recording, an agent runs `uv run python scripts/capture_status.py` and reports device, levels and state.
+2. **Mic during a call:** start a FaceTime (or Teams) call first, then Start; speak; the Capture warning says another app's call is lowering the mic, the Mic meter moves and your lines appear. End the call mid-recording; the warning clears and your lines keep appearing at normal level.
+3. **Call starts mid-recording:** Start, speak for 30 s, then start a FaceTime call; mic lines continue (if they stop, note it: the capture device layout changes mid-stream).
+4. ATTEND 3: the Mic menu shows the active device; switch input mid-recording and the label updates.
+5. ATTEND 5: switch input mid-recording; capture continues, no duplicate devices in Audio MIDI Setup afterwards.
+6. Change the macOS default input, then Start; the recording uses the new default with no "selected microphone missing" warning.
+7. ATTEND 8: open Audio, click **Use all apps** once, record with system audio; the system track has sound; app filtering shows as unavailable.
+8. Mute the mic for 15 s; a silence warning appears; unmute and the meter returns.
+9. ATTEND 2: meters stay responsive and do not flood the view.
+10. Recording menu: Cmd-R starts, Shift-Cmd-P pauses and resumes, Shift-Cmd-S stops; items enable and disable with the buttons.
+11. ATTEND 11: at wide and narrow widths, recording and paused, controls use the width before compacting; Pause/Resume does not move.
+12. ATTEND 4: close the window while recording (keeps recording), reopen from the Dock, Cmd-Q asks and Cancel keeps recording.
+13. **Live status (Task 6):** while recording, an agent runs `uv run python scripts/capture_status.py` and reports device, levels and state.
 
 ## 3. Live transcript and speakers
 

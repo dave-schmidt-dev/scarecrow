@@ -218,6 +218,8 @@ class MonitoringMixin:
                 or self._paused
                 or (active is not None and active.token.kind is OperationKind.ROTATION)
             ):
+                if not self._recording:
+                    self._clear_mic_call_mode()
                 self._reset_liveness()
                 return
             mic = self._audio_recorder
@@ -233,6 +235,7 @@ class MonitoringMixin:
         raw_healthy = self._progress_health("mic", mic, muted=mic_muted)
         self._raw_mic_healthy = raw_healthy
         self._check_mic_silence(mic, active=raw_healthy is True and not mic_muted)
+        self._check_mic_call_mode(mic, aec)
         self._check_drop_counts("mic", mic)
         self._check_drop_counts("aec", aec)
         policy_suppressed = (

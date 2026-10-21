@@ -33,6 +33,7 @@ ELEMENT_MAIN: int = 0
 PROP_DEVICE_UID: int = int.from_bytes(b"uid ", "big")
 PROP_DEVICE_NAME: int = int.from_bytes(b"lnam", "big")
 PROP_STREAMS: int = int.from_bytes(b"stm#", "big")
+PROP_STREAM_CONFIGURATION: int = int.from_bytes(b"slay", "big")
 PROP_NOMINAL_SAMPLE_RATE: int = int.from_bytes(b"nsrt", "big")
 PROP_BUFFER_FRAME_SIZE: int = int.from_bytes(b"fsiz", "big")
 PROP_TAP_FORMAT: int = int.from_bytes(b"tfmt", "big")
@@ -281,6 +282,38 @@ def has_input_streams(device_id: int) -> bool:
         device_id, ctypes.byref(prop), 0, None, ctypes.byref(size)
     )
     return status == 0 and size.value > 0
+
+
+def input_channel_count(device_id: int) -> int | None:
+    """Total input channels the device exposes now, or None on a failed read.
+
+    Reads ``kAudioDevicePropertyStreamConfiguration`` (an AudioBufferList), so
+    a live layout change (macOS voice processing switching the built-in mic to
+    its raw array) shows up without reopening any stream.
+    """
+    prop = AudioObjectPropertyAddress(PROP_STREAM_CONFIGURATION, SCOPE_INPUT, 0)
+    size = ctypes.c_uint32(0)
+    if _ca.AudioObjectGetPropertyDataSize(
+        device_id, ctypes.byref(prop), 0, None, ctypes.byref(size)
+    ):
+        return None
+    if size.value < 4:
+        return None
+    buf = (ctypes.c_ubyte * size.value)()
+    if _ca.AudioObjectGetPropertyData(
+        device_id, ctypes.byref(prop), 0, None, ctypes.byref(size), buf
+    ):
+        return None
+    # AudioBufferList: UInt32 mNumberBuffers, then AudioBuffer entries
+    # {UInt32 mNumberChannels, UInt32 mDataByteSize, void *mData} at offset 8.
+    count = ctypes.c_uint32.from_buffer(buf, 0).value
+    entry = 8 + ctypes.sizeof(ctypes.c_void_p)
+    if 8 + count * entry > size.value:
+        return None
+    return sum(
+        ctypes.c_uint32.from_buffer(buf, 8 + index * entry).value
+        for index in range(count)
+    )
 
 
 # ---------------------------------------------------------------------------

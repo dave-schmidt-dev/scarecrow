@@ -211,7 +211,10 @@ class AudioRecorder(
                 if raw.any():
                     self._last_signal_at = now
                 # data_copy: post-gain audio for transcription and peak meter.
-                gain = self._cfg.MIC_GAIN
+                # Call-mode make-up gain restores the device's normal level
+                # (mic_call_mode.py), so it also feeds the VAD level below.
+                level = float(getattr(self._cfg, "MIC_CALL_MODE_GAIN", 1.0))
+                gain = self._cfg.MIC_GAIN * level
                 if gain != 1.0:
                     data_copy = np.clip(
                         raw.astype(np.int32) * gain, -32768, 32767
@@ -245,8 +248,10 @@ class AudioRecorder(
                 self._peak_level = peak
                 if peak > self._held_peak:
                     self._held_peak = peak
-                # Compute RMS for VAD (pre-gain, matches FLAC replay level)
-                rms = float(np.sqrt(np.mean((raw.astype(np.float32) / 32768.0) ** 2)))
+                # RMS for VAD: pre-user-gain, at the device's normal level
+                rms = level * float(
+                    np.sqrt(np.mean((raw.astype(np.float32) / 32768.0) ** 2))
+                )
                 # Buffer for batch transcription (post-gain, as Parakeet hears)
                 self._buffer_chunk(data_copy, rms, len(raw), queued, ticket)
 

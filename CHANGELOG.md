@@ -155,6 +155,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- The built-in microphone records your voice during a FaceTime, Teams or Zoom call. The call app's voice processing made the mic about 32 dB quieter for every other app, so the Mic meter stayed still and no mic lines were transcribed. Scarecrow now detects this mode live, boosts the mic to its normal level while it lasts, and shows a Capture warning. The original audio file is kept unboosted.
 - In a live session, the Participants pane header shows the time of the note its rows edit, not an older selected note.
 - Live summary overview and key points omit redundant speaker labels and headings while preserving named subjects, quoted authorship, task owners and stored speaker identities.
 - Capture uses the available row width for full annotation labels, including Participants, before falling back to the secondary menu. Pause/Resume stays in place when paused actions appear.
