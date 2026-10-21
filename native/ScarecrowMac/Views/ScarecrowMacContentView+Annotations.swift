@@ -39,8 +39,11 @@ extension ScarecrowMacContentView {
                     .scarecrowFont(ScarecrowFont.label)
                     .foregroundStyle(Color.scarecrowTextPrimary)
 
-                if let selected {
-                    Text(formatElapsed(selected.elapsed))
+                // Participants shows the note the rows edit, not an older selected one.
+                if let shown = Self.annotationDeleteTarget(
+                    selected: selected, saved: model.savedAnnotations, canAnnotate: model.canAnnotate
+                ) {
+                    Text(formatElapsed(shown.elapsed))
                         .scarecrowFont(ScarecrowFont.eyebrow)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                         .accessibilityIdentifier("scarecrow.annotation-pane.metadata")

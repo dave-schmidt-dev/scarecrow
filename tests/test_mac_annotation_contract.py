@@ -107,6 +107,14 @@ def test_annotation_pane_is_persistent_and_has_the_required_controls() -> None:
     delete = annotation[annotation.index("    func deleteSelectedAnnotation(") :]
     delete = delete[: delete.index("    func resetAnnotationPaneForSessionBoundary(")]
     assert "guard let annotation = Self.annotationDeleteTarget(" in delete
+    # The pane header's time belongs to that same note, not an older selected one.
+    detail = annotation[annotation.index("    private func annotationDetail(") :]
+    detail = detail[
+        : detail.index('.accessibilityIdentifier("scarecrow.annotation-pane.metadata")')
+    ]
+    assert "if let shown = Self.annotationDeleteTarget(" in detail
+    assert "Text(formatElapsed(shown.elapsed))" in detail
+    assert "formatElapsed(selected.elapsed)" not in detail
     target = annotation[annotation.index("    static func annotationDeleteTarget(") :]
     target = target[: target.index("    func deleteSelectedAnnotation(")]
     assert "ScarecrowParticipantRows.editTarget(" in target
