@@ -84,6 +84,10 @@ class RotationMixin:
             if _should_rotate:
                 self._rotate_segment(now_elapsed)
             self._monitor_capture_liveness()
+        else:
+            # Paused or lease-fenced: liveness checks wait, but the health
+            # sidecar must stay fresh so readers can tell held from gone.
+            self._observe_capture_held()
         # Publish before recovery: replacement/restart may wait on lifecycle
         # work or device resources, but the poll cadence must remain visible.
         self._runtime_meter()

@@ -228,3 +228,38 @@ def test_health_read_never_decays_the_owner_meter(tmp_path) -> None:
         _observe(owner, recorder, None)
         owner.now += ch.HEALTH_INTERVAL_SECONDS
     assert recorder.peak_level == 0.5
+
+
+def _production_owner(tmp_path: Path):
+    from scarecrow.native_runtime import (
+        RuntimeCoordinator,
+        ScarecrowHeadlessCaptureOwner,
+    )
+    from tests._native_runtime_support import _HeadlessResource
+
+    path = tmp_path / "capture_health.json"
+    owner = ScarecrowHeadlessCaptureOwner(sys_audio=False, health_path=path)
+    RuntimeCoordinator(capture=owner, event_sink=lambda _event: None)
+    owner._recording = True
+    owner._audio_recorder = _HeadlessResource()
+    return owner, path
+
+
+def test_poll_keeps_sidecar_fresh_while_paused(tmp_path) -> None:
+    owner, path = _production_owner(tmp_path)
+    owner._paused = True
+    owner.poll()
+    health = json.loads(path.read_text())
+    assert health["state"] == "paused"
+    assert health["mic"]["muted"] is True
+
+
+def test_stop_marks_sidecar_idle_and_drops_call_mode_gain(tmp_path) -> None:
+    owner, path = _production_owner(tmp_path)
+    owner._paused = True
+    owner.poll()
+    owner._mic_call_mode = True
+    owner._default_cfg().MIC_CALL_MODE_GAIN = 40.0
+    owner.stop()
+    assert json.loads(path.read_text())["state"] == "idle"
+    assert owner._default_cfg().MIC_CALL_MODE_GAIN == 1.0

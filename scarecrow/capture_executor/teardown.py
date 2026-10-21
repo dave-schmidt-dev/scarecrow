@@ -241,6 +241,10 @@ class TeardownMixin:
             self._elapsed = elapsed
             self._stop_event.set()
             self._tap_routing.clear_qualification()
+            # The poll loop ends with the stop event, so the stop path itself
+            # resets call-mode gain and marks the health sidecar idle.
+            self._clear_mic_call_mode()
+        self._publish_capture_idle()
         deadline = self._terminal_deadline()
         self._join_terminal_workers(deadline)
         return self._stop_locked(session, batch, mic, system, elapsed, deadline)

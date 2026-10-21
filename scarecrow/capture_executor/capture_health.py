@@ -186,6 +186,16 @@ class CaptureHealthMixin:
             "alerts": sorted(getattr(self, "_liveness_alerts", ())),
         }
 
+    def _observe_capture_held(self) -> None:
+        """Publish a muted-level sample while paused or lease-fenced."""
+        with self._lock:
+            if not self._recording:
+                return
+            mic = self._audio_recorder
+            system = self._sys_capture
+            aec = self._aec_capture
+        self._observe_capture_health(mic, system, aec, mic_muted=True, sys_muted=True)
+
     def _publish_capture_idle(self) -> None:
         """Mark the sidecar idle once after a recording ends."""
         if getattr(self, "_health_published_at", None) is None:
