@@ -259,18 +259,26 @@ def test_live_summary_marker_renders_and_tracks_placeholder_bind_undo(tmp_path):
     sections = {
         "overview": f"[S:{placeholder}]: Panelists compare options",
         "key_points": [],
-        "decisions": [],
+        "decisions": [f"[S:{placeholder}]: Follow up tomorrow"],
         "action_items": [],
         "open_questions": [],
     }
     try:
         wait_for(lambda: len(scheduler._entries) == 2)
 
-        def rendered():
+        def rendered(speaker_name):
             scheduler._publish(sections, sections, "ok")
-            return sidecar(directory)["sections"]["overview"]
+            document = sidecar(directory)
+            assert document["stored_state"] == sections
+            assert document["sections"]["decisions"] == [
+                f"{speaker_name}: Follow up tomorrow"
+            ]
+            return document["sections"]["overview"]
 
-        assert rendered() == "Speaker 1: Panelists compare options"
+        names, canonical = scheduler._name_index()
+        assert names[placeholder] == "Speaker 1"
+        assert canonical(placeholder) == placeholder
+        assert rendered("Speaker 1") == "Panelists compare options"
         bound = append_op(
             directory,
             {
@@ -286,7 +294,7 @@ def test_live_summary_marker_renders_and_tracks_placeholder_bind_undo(tmp_path):
         scheduler._seed_speaker_ops(directory)
         names, canonical = scheduler._name_index()
         assert names["ls:2"] == "Blake" and canonical(placeholder) == "ls:2"
-        assert rendered() == "Blake: Panelists compare options"
+        assert rendered("Blake") == "Panelists compare options"
 
         append_op(
             directory,
@@ -298,7 +306,7 @@ def test_live_summary_marker_renders_and_tracks_placeholder_bind_undo(tmp_path):
         assert (
             names[placeholder] == "Speaker 1" and canonical(placeholder) == placeholder
         )
-        assert rendered() == "Speaker 1: Panelists compare options"
+        assert rendered("Speaker 1") == "Panelists compare options"
 
         append_op(
             directory,
@@ -315,6 +323,6 @@ def test_live_summary_marker_renders_and_tracks_placeholder_bind_undo(tmp_path):
         assert (
             names[placeholder] == "Speaker 1" and canonical(placeholder) == placeholder
         )
-        assert rendered() == "Speaker 1: Panelists compare options"
+        assert rendered("Speaker 1") == "Panelists compare options"
     finally:
         scheduler.end()

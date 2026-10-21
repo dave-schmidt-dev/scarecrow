@@ -593,9 +593,12 @@ def test_name_index_admits_only_high_tier_automatic_and_human_names(tmp_path):
     assert names == {"ls:1": "Alice", "ls:4": "Human Label"}
 
 
-def test_automatic_library_speaker_appears_by_name(tmp_path):
+def test_automatic_library_speaker_keeps_attribution_with_content_first_display(
+    tmp_path,
+):
     marked = batch("")
     marked["key_points"] = ["[S:ls:1] Ship Friday.", "[S:ls:mic] Stripped."]
+    marked["decisions"] = ["[S:ls:1] Confirm Friday."]
     child = FakeChild([json.dumps(marked)])
     scheduler, _, _, _, events = bound(tmp_path, child)
     scheduler._entries = [("line_0", "mic")]
@@ -607,8 +610,20 @@ def test_automatic_library_speaker_appears_by_name(tmp_path):
     assert "[S:ls:1] new words" in prompt and "Alice" in prompt
     points = [item["text"] for item in scheduler._stored_state["key_points"]]
     assert points == ["[S:ls:1]: Ship Friday.", "Stripped."]
+    assert scheduler._stored_state["decisions"][0]["text"] == (
+        "[S:ls:1]: Confirm Friday."
+    )
+    names, canonical = scheduler._name_index()
+    assert names == {"ls:1": "Alice"} and canonical("ls:1") == "ls:1"
+    displayed = events[-1]["sections"]
+    assert [item["text"] for item in displayed["key_points"]] == [
+        "Ship Friday.",
+        "Stripped.",
+    ]
+    assert all("attribution" not in item for item in displayed["key_points"])
+    assert displayed["decisions"][0]["text"] == "Alice: Confirm Friday."
     shown = json.dumps(events[-1])
-    assert "Alice: Ship Friday." in shown and "[S:" not in shown
+    assert "[S:" not in shown
     assert "invalid_output" not in scheduler._warnings
 
 

@@ -380,22 +380,26 @@ def test_label_op_rebases_existing_summary_attribution(tmp_path: Path) -> None:
         append_event(directory, transcript_event(words(75)))
         wait_for(lambda: events)
         assert events[0]["sections"]["overview"] == overview
+        assert sidecar(directory)["stored_state"]["overview"] == overview
+        prior_revision = events[-1]["revision"]
+        attributed_overview = f"[S:ls:mic]: {overview}"
         model_calls = len(child.prompts)
         append_op(directory, {"op": "label", "speaker_id": "ls:mic", "name": "Alice"})
         wait_for(
             lambda: (
                 len(child.prompts) >= model_calls + 1
-                and events[-1]["sections"]["overview"].startswith("Alice:")
+                and events[-1]["revision"] > prior_revision
+                and sidecar(directory)["stored_state"]["overview"]
+                == attributed_overview
             )
         )
         assert len(child.prompts) == model_calls + 1  # rebase existing attribution
-        assert events[-1]["sections"]["overview"] == (
-            "Alice: Talked with the speaker about the plan"
-        )
+        assert events[-1]["sections"]["overview"] == overview
+        names, canonical = scheduler._name_index()
+        assert names["ls:mic"] == "Alice" and canonical("ls:mic") == "ls:mic"
+        assert scheduler._stored_state["overview"] == attributed_overview
         document = sidecar(directory)
-        assert document["stored_state"]["overview"] == (
-            "[S:ls:mic]: Talked with the speaker about the plan"
-        )
+        assert document["stored_state"]["overview"] == attributed_overview
     finally:
         scheduler.end()
 

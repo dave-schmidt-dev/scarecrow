@@ -409,9 +409,22 @@ def test_bind_after_pass_a_rederives_stored_attribution(tmp_path):
     start(scheduler, directory, events)
     try:
         wait_for(lambda: events)
-        assert events[-1]["sections"]["overview"] == "B: Opened the plan"
+        assert events[-1]["sections"]["overview"] == "Opened the plan"
+        assert sidecar(directory)["stored_state"]["overview"] == (
+            f"[S:{B}]: Opened the plan"
+        )
+        prior_revision = events[-1]["revision"]
+        model_calls = len(child.prompts)
         _bind(directory, "c:sys:1", C, "line_0")
-        wait_for(lambda: events[-1]["sections"]["overview"] == "C: Opened the plan")
+        wait_for(
+            lambda: (
+                events[-1]["revision"] > prior_revision
+                and sidecar(directory)["stored_state"]["overview"]
+                == f"[S:{C}]: Opened the plan"
+            )
+        )
+        assert events[-1]["sections"]["overview"] == "Opened the plan"
+        assert len(child.prompts) == model_calls + 1
         assert len(rebase_prompts(child)) == 1
         (moved,) = moved_rows(rebase_prompts(child)[0])
         assert (moved["entry_id"], moved["speaker_id"]) == ("line_0", C)
@@ -478,8 +491,21 @@ def test_roster_after_pass_a_refreshes_names_and_rederives(tmp_path):
     start(scheduler, directory, events)
     try:
         wait_for(lambda: events)
+        assert sidecar(directory)["stored_state"]["overview"] == "Opened the plan"
+        prior_revision = events[-1]["revision"]
+        model_calls = len(child.prompts)
         append_op(directory, roster_op_from_names(NAMES, []))
-        wait_for(lambda: events[-1]["sections"]["overview"].startswith("C:"))
+        wait_for(
+            lambda: (
+                events[-1]["revision"] > prior_revision
+                and sidecar(directory)["stored_state"]["overview"]
+                == f"[S:{C}]: Opened the plan"
+            )
+        )
+        assert events[-1]["sections"]["overview"] == "Opened the plan"
+        names, canonical = scheduler._name_index()
+        assert names == {A: "A", B: "B", C: "C"} and canonical(C) == C
+        assert len(child.prompts) == model_calls + 1
         assert len(rebase_prompts(child)) == 1
     finally:
         scheduler.end()
@@ -555,9 +581,26 @@ def test_effective_document_path_rederives_after_bind_and_hides_removed_lines(
     try:
         wait_for(lambda: events)
         assert GONE not in pass_a_prompts(child)[0]
+        assert events[-1]["sections"]["overview"] == "Opened the plan"
+        assert sidecar(directory)["stored_state"]["overview"] == (
+            f"[S:{B}]: Opened the plan"
+        )
+        prior_revision = events[-1]["revision"]
+        model_calls = len(child.prompts)
         _bind(directory, "c:sys:1", C, "line_0")
-        wait_for(lambda: events[-1]["sections"]["overview"] == "C: Opened the plan")
+        wait_for(
+            lambda: (
+                events[-1]["revision"] > prior_revision
+                and sidecar(directory)["stored_state"]["overview"]
+                == f"[S:{C}]: Opened the plan"
+            )
+        )
+        assert events[-1]["sections"]["overview"] == "Opened the plan"
+        assert len(child.prompts) == model_calls + 1
         assert len(rebase_prompts(child)) == 1
+        (moved,) = moved_rows(rebase_prompts(child)[0])
+        assert (moved["entry_id"], moved["speaker_id"]) == ("line_0", C)
+        assert GONE not in rebase_prompts(child)[0]
         append_op(directory, {"op": "undo", "target_op_id": removed["op_id"]})
         wait_for(lambda: GONE in pass_a_prompts(child)[-1])  # the line is back
     finally:
