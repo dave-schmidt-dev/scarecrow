@@ -5,11 +5,11 @@ One session at the Mac on the installed release candidate. Supersedes running
 (marked `ATTEND n`). Mark each line pass, or note what you saw; an agent files
 failures as blockers or `## Next release` lines.
 
-- **Version:** Scarecrow 4.0.0 (Mac app 0.6.0, build 44).
+- **Version:** Scarecrow 4.0.0 (Mac app 0.6.0, build 45).
   Major because 3.0.0's documented `mlx` summarizer backend and
   `SCARECROW_SUMMARIZER_MLX_MODEL_ID` setting were removed (an old `mlx`
   setting now uses the GGUF model).
-- **Candidate:** commit `8314f7bd`, installed 2026-10-21 14:16. Sidebar must show `0.6.0 (44)`.
+- **Candidate:** commit `b69f8f33`, installed 2026-10-21 15:45. Sidebar must show `0.6.0 (45)`.
 - **Setup:** a podcast or YouTube video as system audio; speakers on (not
   headphones) unless a line says otherwise.
 - **Agent-only before you start:** headless gates and the one screen-seizing
