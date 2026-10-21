@@ -69,7 +69,14 @@ class _CallbacksMixin:
         merged_audio, batch_elapsed = merged
         self._swap_window("mic", elapsed)
         spans = span_map if merged_audio is audio else None
-        return self._submit("mic", merged_audio, batch_elapsed, spans)
+        # A boundary like pause: the whole fallback window is in this tail, so
+        # it queues behind a running mic job instead of being skipped.
+        previous = self._allow_busy_submit
+        self._allow_busy_submit = True
+        try:
+            return self._submit("mic", merged_audio, batch_elapsed, spans)
+        finally:
+            self._allow_busy_submit = previous
 
     def _record_loss(self, bucket: str, samples: int = 0) -> None:
         """Record daemon-reported loss without exposing the mutable ledger.

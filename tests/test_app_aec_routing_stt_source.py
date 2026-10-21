@@ -179,6 +179,19 @@ async def test_handoff_tail_is_stamped_at_its_window_start_and_advances_it() -> 
         assert impl._batch_window_start == 28
 
 
+async def test_handoff_tail_queues_behind_a_running_mic_job() -> None:
+    async with native_pipeline(sys_audio=True, with_runtime=True) as owner:
+        raw = owner._audio_recorder
+        impl = owner._batch._impl
+        assert owner._stt_source() is raw
+        raw._stream.feed(np.full((48000, 1), 16384, dtype=np.int16))
+        _native_aec_observation(owner, stale=False)
+        owner._stt_source()
+        with patch.object(impl, "_reap_source_future", return_value=False):
+            owner._discard_raw_if_aec_alive()
+        assert impl._loss.inflight_skips == 0
+
+
 async def test_aec_ready_mid_poll_keeps_raw_tail_for_the_handoff() -> None:
     # Owner recording 2026-10-21_15-17-38: AEC came alive after the poll had
     # routed STT to raw, and the discard then threw away 26 s of raw speech.
