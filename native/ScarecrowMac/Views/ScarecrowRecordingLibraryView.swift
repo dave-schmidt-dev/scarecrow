@@ -83,6 +83,8 @@ struct ScarecrowRecordingLibraryView: View {
                                           set: { if let anchor = $0, !detail.isLoading { library.setDetailAnchor(anchor, address: selectedID ?? "") } }),
                    participantBridge: client.bridge,
                    priorContextCapabilities: capabilities,
+                   recoveryEvidence: (library.recordingsDirectory, library.recoveryPlayer),
+                   moveToTrash: { confirmsTrash = $0 },
                    voiceReview: { label in
                     voiceCache.viewModel(capabilities: capabilities, bridge: client.bridge,
                                          recordingID: selectedID ?? "", label: label)
@@ -129,11 +131,17 @@ struct ScarecrowRecordingLibraryView: View {
             if let row = confirmsTrash {
                 Button("Move to Trash", role: .destructive) {
                     confirmsTrash = nil
-                    Task { await trash.trash(row, confirmed: true); library.refresh() }
+                    Task {
+                        await trash.trash(row, confirmed: true)
+                        library.refresh()
+                        if selectedID == row.canonicalDirectoryName, trash.errorMessage == nil {
+                            selectedID = nil; await detail.select(nil)
+                        }
+                    }
                 }
             }
             Button("Cancel", role: .cancel) { confirmsTrash = nil }
-        } message: { Text("The recording can be recovered from Trash. Active or incomplete recordings cannot be moved.") }
+        } message: { Text("The recording can be recovered from Trash. Recordings still being captured cannot be moved.") }
         .confirmationDialog("Restore this recording?", isPresented: Binding(get: { confirmsRestore != nil }, set: { if !$0 { confirmsRestore = nil } }), titleVisibility: .visible) {
             if let pending = confirmsRestore {
                 Button("Restore") { confirmsRestore = nil; Task { await trash.restore(pending, confirmed: true); library.refresh() } }
@@ -207,8 +215,15 @@ struct ScarecrowRecordingLibraryView: View {
                 .disabled(exportPending)
                 .accessibilityIdentifier("scarecrow.recordings.row.\(row.id).open")
                 ScarecrowRowAudioExportStatus(row: row, model: audioExport)
-                ScarecrowLibraryPlaybackControls(row: row, root: library.recordingsDirectory, playback: library.playback)
+                if row.needsRecovery {
+                    ScarecrowRecoveryEvidenceView(row: row, root: library.recordingsDirectory, player: library.recoveryPlayer)
+                } else {
+                    ScarecrowLibraryPlaybackControls(row: row, root: library.recordingsDirectory, playback: library.playback)
+                }
                 Text(row.processingState.libraryLabel).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                if case .noRecoverableAudio(let reason) = row.recoveryDisposition {
+                    Text(reason).scarecrowFont(.caption).foregroundStyle(Color.scarecrowError)
+                }
                 if let phase = row.processingPhase { Text(phase).scarecrowFont(.caption.monospaced()) }
                 if let details = row.details { Text(details).scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary) }
                 if let result = library.searchResults.first(where: { $0.address == row.canonicalDirectoryName }) {

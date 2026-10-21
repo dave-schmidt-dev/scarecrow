@@ -112,7 +112,8 @@ public final class ScarecrowRecordingTrash: ObservableObject {
     }
 
     public func trash(_ row: ScarecrowMacRecordingRow, confirmed: Bool) async {
-        guard confirmed, pendingAddress == nil, row.processingState == .complete else { return }
+        let deadEmptyCapture = row.recoveryDisposition.isNoRecoverableAudio
+        guard confirmed, pendingAddress == nil, row.processingState == .complete || deadEmptyCapture else { return }
         let address = row.canonicalDirectoryName, intent = UUID().uuidString.lowercased()
         pendingAddress = address; errorMessage = nil
         defer { pendingAddress = nil }
@@ -120,7 +121,9 @@ public final class ScarecrowRecordingTrash: ObservableObject {
         do {
             try await ScarecrowRecordingArchiveOperations.freezeAndDrain(root: root, recordingID: address, intentID: intent)
             let document = try await load(address)
-            guard document.sessionID == address, !document.isReadOnly, !document.hasConflict, document.correctionStateAvailable,
+            // A dead, audio-less capture is read-only only because of its marker.
+            guard document.sessionID == address, deadEmptyCapture || !document.isReadOnly, !document.hasConflict,
+                  document.correctionStateAvailable,
                   ScarecrowRecordingExportSelection.hex(document.sourceSHA256) else { throw ScarecrowBridgeClientError.invalidFrame }
             let source = root.appendingPathComponent(address, isDirectory: true)
             let (bookmark, resource) = try await Task.detached {

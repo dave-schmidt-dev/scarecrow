@@ -225,6 +225,19 @@ extension ScarecrowMacContentView {
                 .accessibilityIdentifier("scarecrow.recovery.review-recordings")
             }
             Spacer(minLength: 0)
+            Button {
+                recordings.dismissRecoveryNotice()
+            } label: {
+                Image(systemName: "xmark")
+                    .frame(width: ScarecrowDesign.Metrics.minimumHitTarget,
+                           height: ScarecrowDesign.Metrics.minimumHitTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss until another recording is interrupted")
+            .accessibilityLabel("Dismiss")
+            .accessibilityHint("Hides this notice until another recording is interrupted.")
+            .accessibilityIdentifier("scarecrow.recovery.dismiss")
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.recovery.notice")
@@ -243,7 +256,7 @@ extension ScarecrowMacContentView {
                 }
                 startReadinessCaption
 
-                if let notice = model.legacyRecoveryNotice {
+                if let notice = model.legacyRecoveryNotice, !recordings.isRecoveryNoticeDismissed {
                     legacyRecoveryActionNotice(notice)
                 }
 

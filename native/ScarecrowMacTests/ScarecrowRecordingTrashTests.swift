@@ -95,6 +95,36 @@ extension ScarecrowRecordingTrashTests {
         }
     }
 
+    func testAudiolessInterruptedRecordingMovesToTrashButOtherInterruptedOnesAreRefused() async throws {
+        let fixture = try trashFixture()
+        let readOnly = ScarecrowRecordingDocument(
+            sessionID: "one", sourceSHA256: fixture.document.sourceSHA256, revision: 0, entries: [], isReadOnly: true)
+        func interrupted(_ disposition: ScarecrowMacRecordingRow.RecoveryDisposition) -> ScarecrowMacRecordingRow {
+            .init(id: "one", canonicalDirectoryName: "one", recordedAt: Date(), source: .local, byteCount: nil,
+                  location: .mac, transferBadge: nil, enabledActions: [.trash], audioURL: fixture.row.audioURL,
+                  processingState: .interruptedRecordingManual, recoveryDisposition: disposition)
+        }
+        let backend = NativeTrashFixtureBackend(root: fixture.root)
+        let destination = fixture.root.appendingPathComponent(".synthetic-trash/one", isDirectory: true)
+        let service = ScarecrowRecordingTrash(root: fixture.root, load: { _ in readOnly },
+            send: backend.send, move: { source in
+                try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: source, to: destination)
+                return destination
+            })
+
+        await service.trash(interrupted(.nativeResume), confirmed: true)
+        XCTAssertTrue(backend.commands.isEmpty, "A recoverable interrupted recording is never moved")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.session.path))
+
+        await service.trash(interrupted(.noRecoverableAudio(reason: "none")), confirmed: true)
+        XCTAssertNil(service.errorMessage)
+        XCTAssertEqual(backend.commands.filter { $0 == "recording_trash_move" }.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.session.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.appendingPathComponent("transcript.jsonl").path),
+                      "Moved, not deleted")
+    }
+
     func testFailedSyntheticMoverPreservesSourceAndReleasesOnlyVerifiedFence() async throws {
         let fixture = try trashFixture()
         let backend = NativeTrashFixtureBackend(root: fixture.root)

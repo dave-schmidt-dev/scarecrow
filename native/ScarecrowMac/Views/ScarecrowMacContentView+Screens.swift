@@ -38,7 +38,7 @@ extension ScarecrowMacContentView {
                                 markerDigest: markerDigest)
                         case .nativeResume:
                             model.recoverProcessing(sessionID: row.canonicalDirectoryName)
-                        case .none, .legacyUnavailable, .unavailable:
+                        case .none, .legacyUnavailable, .unavailable, .noRecoverableAudio:
                             break
                         }
                     })

@@ -282,6 +282,11 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
                     : (markerPhase == "awaiting-decision" ? .awaitingDecision : .interrupted)
                 recoveryDisposition = .legacyReprocess(markerDigest: marker.digest)
             }
+        } else if active, markerOwner == "local-capture", markerPhase == nil, !protectedEvidence,
+                  Self.hasNoAudioFiles(in: directory) {
+            processingState = .interruptedRecordingManual
+            recoveryDisposition = .noRecoverableAudio(
+                reason: "This recording stopped before any audio was saved, so there is nothing to recover.")
         } else if active, markerOwner == "local-capture", markerPhase == nil {
             processingState = hasUnsafeAudio ? .interruptedRecordingManual : .interruptedRecording
             recoveryDisposition = .nativeResume
@@ -349,6 +354,7 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             switch recoveryDisposition {
             case .nativeResume: enabledActions = [.recover, .reprocess]
             case .legacyReprocess: enabledActions = [.recover]
+            case .noRecoverableAudio: enabledActions = [.trash]
             case .none, .legacyUnavailable, .unavailable: enabledActions = []
             }
         }

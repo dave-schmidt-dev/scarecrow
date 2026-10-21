@@ -15,7 +15,8 @@ extension ScarecrowMacRecordingsViewModel {
     /// independently refuses any `.active` owner (INV-5). This only explains the
     /// refusal so a disabled control is never silent.
     public static func trashUnavailableReason(_ row: ScarecrowMacRecordingRow) -> String? {
-        if row.enabledActions.contains(.trash) && row.processingState == .complete { return nil }
+        if row.enabledActions.contains(.trash)
+            && (row.processingState == .complete || row.recoveryDisposition.isNoRecoverableAudio) { return nil }
         switch row.processingState {
         case .active:
             return "Recording is in progress. Stop it before moving it to Trash."

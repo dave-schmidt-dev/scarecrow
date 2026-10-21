@@ -19,6 +19,7 @@ from scarecrow.recording_document import (
 )
 from scarecrow.recording_document_store import source_identity, trash_location
 from scarecrow.runtime_protocol import RuntimeResponse
+from scarecrow.session.empty_capture import is_dead_empty_capture
 from scarecrow.session.rename_handoff import RecordingFence
 
 TOKEN_FILE = ".scarecrow-trash-action.json"
@@ -78,7 +79,10 @@ class RootTrashLedger(RecordingFence):
             prior is None or prior.get("state") in self.released
         ):
             document = self.store.load_document(address)
-            if document.is_read_only or document.has_conflict:
+            # A dead capture with no audio is read-only only because of its marker.
+            if document.has_conflict or (
+                document.is_read_only and not is_dead_empty_capture(directory)
+            ):
                 raise DocumentReadOnlyError("protected recording cannot be moved")
         with self.transaction():
             existing = self.read(address)
@@ -116,7 +120,9 @@ class RootTrashLedger(RecordingFence):
                 drain(address)
             with self.lease(address, exclusive=True):
                 marker = directory / ".active"
-                if marker.exists() or marker.is_symlink():
+                if (
+                    marker.exists() or marker.is_symlink()
+                ) and not is_dead_empty_capture(directory):
                     raise DocumentReadOnlyError(
                         "active, unreadable or decision marker protects recording"
                     )

@@ -1,5 +1,6 @@
 import AppKit
 import AVFAudio
+import Combine
 import CryptoKit
 import Darwin
 import Foundation
@@ -28,6 +29,9 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     @Published public private(set) var readingState: ScarecrowLibraryReadingState
     @Published public private(set) var readingStateError: String?
     public let playback = ScarecrowRecordingPlayback()
+    /// Plays interrupted recordings' original audio from read-only copies.
+    public let recoveryPlayer = ScarecrowRecoveryAudioPlayer()
+    private var playbackSink: AnyCancellable?
     private var readingStore: ScarecrowLibraryReadingStateStore
     private var readingSaveTask: Task<Void, Never>?
     private var pendingReadingSave: (state: ScarecrowLibraryReadingState, store: ScarecrowLibraryReadingStateStore)?
@@ -112,6 +116,9 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     @Published public private(set) var automaticTitleUndo: AutomaticTitleUndo?
     private var automaticTitleTasks: [String: (UUID, Task<Void, Never>)] = [:]
     private var metadataStore: ScarecrowMacRecordingMetadataStore
+    @Published public internal(set) var recoveryNoticeDismissal: ScarecrowRecoveryNoticeDismissal
+    var recoveryDismissalStore: ScarecrowRecoveryNoticeDismissalStore
+    private let defaults: UserDefaults
     private var refreshGeneration = 0
     private var metadataSaveSessionID: String?
     /// A request to open one recording, matched by folder name against the catalog rows.
@@ -130,9 +137,14 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     /// Test seam: replaces the disk catalog read.
     var loadRowsOverride: (@MainActor () async throws -> [ScarecrowMacRecordingRow])?
 
-    public init(recordingsDirectory: URL, initialRows: [ScarecrowMacRecordingRow] = []) {
+    public init(recordingsDirectory: URL, initialRows: [ScarecrowMacRecordingRow] = [],
+                defaults: UserDefaults = .standard) {
         let standardized = recordingsDirectory.standardizedFileURL
         self.recordingsDirectory = standardized
+        self.defaults = defaults
+        let dismissals = ScarecrowRecoveryNoticeDismissalStore(defaults: defaults, root: standardized)
+        self.recoveryDismissalStore = dismissals
+        self.recoveryNoticeDismissal = dismissals.load()
         let store = ScarecrowLibraryReadingStateStore(root: standardized)
         self.readingStore = store
         let restored = store.load()
@@ -142,6 +154,11 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         self.rows = initialRows
         self.catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: standardized)
         self.metadataStore = ScarecrowMacRecordingMetadataStore(recordingsDirectory: standardized)
+        let ordinary = playback, recovery = recoveryPlayer
+        recovery.willPlay = { ordinary.stop() }
+        playbackSink = ordinary.$recordingID.dropFirst().sink { id in
+            if id != nil { MainActor.assumeIsolated { recovery.stop() } }
+        }
     }
 
     public func configureSearch(client: ScarecrowRecordingDocumentClient) {
@@ -233,8 +250,10 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         rows = []
         let standardized = recordingsDirectory.standardizedFileURL
         self.recordingsDirectory = standardized
-        readingSaveTask?.cancel(); playback.stop()
+        readingSaveTask?.cancel(); playback.stop(); recoveryPlayer.stop()
         readingStore = ScarecrowLibraryReadingStateStore(root: standardized)
+        recoveryDismissalStore = .init(defaults: defaults, root: standardized)
+        recoveryNoticeDismissal = recoveryDismissalStore.load()
         readingState = readingStore.load(); query = readingState.query
         filter = Filter(rawValue: readingState.filter) ?? .all
         catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: standardized)

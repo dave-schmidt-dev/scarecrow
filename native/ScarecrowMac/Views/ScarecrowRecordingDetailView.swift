@@ -11,6 +11,10 @@ struct ScarecrowRecordingDetailView: View {
     var voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)?
     var readingAnchor: Binding<String?>?
     var participantBridge: (any ScarecrowBridgeServing)?
+    /// Where interrupted recordings are read and played from; nil hides that evidence.
+    var recoveryEvidence: (root: URL, player: ScarecrowRecoveryAudioPlayer)?
+    /// Asks the library to confirm moving a recording to Trash.
+    var moveToTrash: ((ScarecrowMacRecordingRow) -> Void)?
     var priorContextCapabilities: Set<String> = []
     @State private var richSummaryAnchor: String?
     @State private var richTranscriptAnchor: String?
@@ -29,7 +33,11 @@ struct ScarecrowRecordingDetailView: View {
          recover: @escaping (ScarecrowMacRecordingRow) -> Void, editing: Bool = false, runtimeState: ScarecrowBridgeRuntimeState = .idle,
          readingAnchor: Binding<String?>? = nil, participantBridge: (any ScarecrowBridgeServing)? = nil,
          priorContextCapabilities: Set<String> = [],
+         recoveryEvidence: (root: URL, player: ScarecrowRecoveryAudioPlayer)? = nil,
+         moveToTrash: ((ScarecrowMacRecordingRow) -> Void)? = nil,
          voiceReview: ((String) -> ScarecrowVoiceReviewViewModel?)? = nil) {
+        self.recoveryEvidence = recoveryEvidence
+        self.moveToTrash = moveToTrash
         self.readingAnchor = readingAnchor
         self.participantBridge = participantBridge
         self.priorContextCapabilities = priorContextCapabilities
@@ -78,6 +86,17 @@ struct ScarecrowRecordingDetailView: View {
                 }
                 if row.processingState != .complete {
                     Text(Self.recoveryContext(for: row))
+                    if row.needsRecovery, let recoveryEvidence {
+                        ScarecrowRecoveryEvidenceView(
+                            row: row, root: recoveryEvidence.root, player: recoveryEvidence.player,
+                            showsTranscriptLines: true)
+                    }
+                    if row.recoveryDisposition.isNoRecoverableAudio, let moveToTrash {
+                        Button("Move to Trash…") { moveToTrash(row) }
+                            .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .destructive))
+                            .help("The recording can be recovered from Trash.")
+                            .accessibilityIdentifier("scarecrow.recording.recovery.trash")
+                    }
                     if row.enabledActions.contains(.recover) {
                         Button(Self.recoveryLabel(for: row)) {
                             if case .legacyReprocess = row.recoveryDisposition {
@@ -244,7 +263,7 @@ struct ScarecrowRecordingDetailView: View {
             return "Review the original recording before choosing whether to start processing again."
         }
         switch row.recoveryDisposition {
-        case .legacyUnavailable(let reason), .unavailable(let reason): return reason
+        case .legacyUnavailable(let reason), .unavailable(let reason), .noRecoverableAudio(let reason): return reason
         case .none, .nativeResume, .legacyReprocess: break
         }
         return "This recording is read-only while active, processing, or awaiting recovery."

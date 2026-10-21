@@ -43,6 +43,13 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
         case legacyReprocess(markerDigest: String)
         case legacyUnavailable(reason: String)
         case unavailable(reason: String)
+        /// A dead capture that never wrote audio: nothing to process, only Move to Trash.
+        case noRecoverableAudio(reason: String)
+
+        public var isNoRecoverableAudio: Bool {
+            if case .noRecoverableAudio = self { return true }
+            return false
+        }
     }
 
     public struct Artifact: Identifiable, Equatable, Sendable {
@@ -85,7 +92,7 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
     /// Legacy recordings awaiting review, and native captures cut off mid-recording.
     public var needsRecovery: Bool {
         switch recoveryDisposition {
-        case .legacyReprocess, .legacyUnavailable: true
+        case .legacyReprocess, .legacyUnavailable, .noRecoverableAudio: true
         case .nativeResume: [.interruptedRecording, .interruptedRecordingManual].contains(processingState)
         case .none, .unavailable: false
         }
@@ -133,13 +140,21 @@ extension ScarecrowLegacyRecoveryNotice {
     public static func catalogNotice(for rows: [ScarecrowMacRecordingRow]) -> ScarecrowLegacyRecoveryNotice? {
         let remaining = rows.filter(\.needsRecovery)
         guard !remaining.isEmpty else { return nil }
-        let legacy = remaining.filter { $0.recoveryDisposition != .nativeResume }
+        let empty = remaining.filter(\.recoveryDisposition.isNoRecoverableAudio)
+        let legacy = remaining.filter {
+            $0.recoveryDisposition != .nativeResume && !$0.recoveryDisposition.isNoRecoverableAudio
+        }
         var sentences: [String] = []
-        let interrupted = remaining.count - legacy.count
+        let interrupted = remaining.count - legacy.count - empty.count
         if interrupted > 0 {
             sentences.append(interrupted == 1
                 ? "1 recording was interrupted before it finished. Open Recordings and choose Recover to process it."
                 : "\(interrupted) recordings were interrupted before they finished. Open Recordings and choose Recover to process them.")
+        }
+        if !empty.isEmpty {
+            sentences.append(empty.count == 1
+                ? "1 interrupted recording has no audio to recover. Open Recordings to move it to Trash."
+                : "\(empty.count) interrupted recordings have no audio to recover. Open Recordings to move them to Trash.")
         }
         if !legacy.isEmpty {
             let count = legacy.count
