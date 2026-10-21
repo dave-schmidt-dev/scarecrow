@@ -437,6 +437,11 @@ class HeadlessCaptureExecutor(
         raw = self._audio_recorder
         if (
             self._mic_muted
+            # Act only on this poll's routing decision: AEC can come alive
+            # between _stt_source and here, and discarding then would drop
+            # the whole raw fallback window before its handoff flush
+            # (owner recording 2026-10-21_15-17-38 lost its first 26 s).
+            or self._stt_source_kind != "aec"
             or aec is None
             or not aec.is_alive
             or not aec.has_received_callback
