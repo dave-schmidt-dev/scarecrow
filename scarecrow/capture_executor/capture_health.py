@@ -45,7 +45,9 @@ def _dbfs(peak: float | None) -> float | None:
 
 
 def _peak(resource: object | None) -> float | None:
-    value = getattr(resource, "peak_level", None)
+    # ``peak_level`` decays on every read and belongs to the meter; peek at the
+    # held peak instead so this monitor never drains what the owner sees.
+    value = getattr(resource, "_held_peak", None)
     try:
         return None if value is None else float(value)
     except (TypeError, ValueError):

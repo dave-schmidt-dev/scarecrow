@@ -52,7 +52,7 @@ class _Owner(CaptureHealthMixin):
 
 
 def _source(peak: float, last_callback: float = 999.5):
-    return SimpleNamespace(peak_level=peak, _last_callback_time=last_callback)
+    return SimpleNamespace(_held_peak=peak, _last_callback_time=last_callback)
 
 
 def _observe(owner, mic, system, *, mic_muted=False, sys_muted=False):
@@ -212,3 +212,19 @@ def test_production_bridge_publishes_to_project_logs() -> None:
     assert ch.default_health_path() == ROOT / ".logs" / "capture_health.json"
     source = (ROOT / "scarecrow" / "native_bridge" / "server.py").read_text()
     assert "health_path=default_health_path()" in source
+
+
+def test_health_read_never_decays_the_owner_meter(tmp_path) -> None:
+    from scarecrow.recorder import AudioRecorder
+
+    recorder = AudioRecorder.__new__(AudioRecorder)
+    import threading
+
+    recorder._lock = threading.Lock()
+    recorder._held_peak = 0.5
+    recorder._peak_decay = 0.1
+    owner = _Owner(tmp_path / "capture_health.json")
+    for _ in range(3):
+        _observe(owner, recorder, None)
+        owner.now += ch.HEALTH_INTERVAL_SECONDS
+    assert recorder.peak_level == 0.5
