@@ -141,7 +141,7 @@ struct ScarecrowRecordingLibraryView: View {
                 }
             }
             Button("Cancel", role: .cancel) { confirmsTrash = nil }
-        } message: { Text("The recording can be recovered from Trash. Recordings still being captured cannot be moved.") }
+        } message: { Text(ScarecrowMacRecordingsViewModel.trashConfirmationMessage(for: confirmsTrash)) }
         .confirmationDialog("Restore this recording?", isPresented: Binding(get: { confirmsRestore != nil }, set: { if !$0 { confirmsRestore = nil } }), titleVisibility: .visible) {
             if let pending = confirmsRestore {
                 Button("Restore") { confirmsRestore = nil; Task { await trash.restore(pending, confirmed: true); library.refresh() } }

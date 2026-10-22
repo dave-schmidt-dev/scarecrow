@@ -19,7 +19,10 @@ from scarecrow.recording_document import (
 )
 from scarecrow.recording_document_store import source_identity, trash_location
 from scarecrow.runtime_protocol import RuntimeResponse
-from scarecrow.session.empty_capture import is_dead_empty_capture
+from scarecrow.session.empty_capture import (
+    is_dead_empty_capture,
+    is_dead_interrupted_capture,
+)
 from scarecrow.session.rename_handoff import RecordingFence
 
 TOKEN_FILE = ".scarecrow-trash-action.json"
@@ -57,8 +60,24 @@ class RootTrashLedger(RecordingFence):
         bookmark,
         resource_identity,
         expected_source_sha256,
+        interrupted_unrecovered=False,
     ):
-        """Freeze before draining and issue one ticket only after source validation."""
+        """Freeze before draining and issue one ticket only after source validation.
+
+        ``interrupted_unrecovered`` is native's explicit, typed statement that the
+        owner confirmed moving an interrupted, never-recovered recording to
+        Trash. Only then is a dead phaseless ``local-capture`` marker with audio
+        admitted; live, phased, foreign-owner or evidence-bearing sessions and
+        every other marker still refuse.
+        """
+        if not isinstance(interrupted_unrecovered, bool):
+            raise DocumentValidationError("interrupted_unrecovered must be boolean")
+
+        def marker_waived(path):
+            return is_dead_empty_capture(path) or (
+                interrupted_unrecovered and is_dead_interrupted_capture(path)
+            )
+
         _identifier(intent_id)
         try:
             if str(uuid.UUID(intent_id)) != intent_id:
@@ -79,9 +98,9 @@ class RootTrashLedger(RecordingFence):
             prior is None or prior.get("state") in self.released
         ):
             document = self.store.load_document(address)
-            # A dead capture with no audio is read-only only because of its marker.
+            # A dead capture is read-only only because of its marker.
             if document.has_conflict or (
-                document.is_read_only and not is_dead_empty_capture(directory)
+                document.is_read_only and not marker_waived(directory)
             ):
                 raise DocumentReadOnlyError("protected recording cannot be moved")
         with self.transaction():
@@ -113,6 +132,8 @@ class RootTrashLedger(RecordingFence):
                 "resource_identity": resource_identity,
                 "detail": "draining owners",
             }
+            if interrupted_unrecovered:
+                record["interrupted_unrecovered"] = True
             self.write(record)
         try:
             drain = getattr(self.store, "trash_drain", None)
@@ -120,9 +141,9 @@ class RootTrashLedger(RecordingFence):
                 drain(address)
             with self.lease(address, exclusive=True):
                 marker = directory / ".active"
-                if (
-                    marker.exists() or marker.is_symlink()
-                ) and not is_dead_empty_capture(directory):
+                if (marker.exists() or marker.is_symlink()) and not marker_waived(
+                    directory
+                ):
                     raise DocumentReadOnlyError(
                         "active, unreadable or decision marker protects recording"
                     )
@@ -465,7 +486,7 @@ def trash_response(store, command, state):
                 "bookmark": str,
                 "resource_identity": str,
             },
-            {},
+            {"interrupted_unrecovered": bool},
         ),
         "status": ({}, {"intent_id": str}),
         "move": ({"intent_id": str, "movement_ticket": str}, {}),

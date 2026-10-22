@@ -177,4 +177,68 @@ final class ScarecrowRecoveryDismissalTests: XCTestCase {
                       recoveryDisposition: .noRecoverableAudio(reason: "none"))
         XCTAssertNil(ScarecrowMacRecordingsViewModel.trashUnavailableReason(empty))
     }
+
+    // MARK: Interrupted with audio
+
+    func testDeadCaptureWithAudioIsTrashableWithoutLosingRecovery() throws {
+        let name = "2026-10-22_08-00-00"
+        _ = try session(name, files: ["transcript.jsonl": header, "audio_mic.wav.incomplete": Data("x".utf8),
+                                      "audio_sys.wav.incomplete": Data("y".utf8)])
+        let row = try load(name)
+
+        XCTAssertEqual(row.processingState, .interruptedRecordingManual)
+        XCTAssertEqual(row.recoveryDisposition, .nativeResume)
+        XCTAssertEqual(row.enabledActions, [.recover, .reprocess, .trash], "Recover stays; Trash is added")
+        XCTAssertTrue(row.isInterruptedUnrecoveredCapture)
+        XCTAssertNil(ScarecrowMacRecordingsViewModel.trashUnavailableReason(row))
+    }
+
+    func testTrashIsNotOfferedWhenTheProofIsMissingOrTheOwnerIsLive() throws {
+        let live = #"{"owner":"local-capture","pid":\#(ProcessInfo.processInfo.processIdentifier)}"#
+        let cases: [(String, [String: Data], String?)] = [
+            ("2026-10-22_08-01-00", ["transcript.jsonl": header, "audio.wav": Data("x".utf8),
+                                     ".native-pipeline.json": Data("{}".utf8)],
+             #"{"owner":"local-capture"}"#),
+            ("2026-10-22_08-02-00", ["audio.wav": Data("x".utf8)], #"{"owner":"local-capture"}"#),
+            ("2026-10-22_08-03-00", ["transcript.jsonl": header, "audio.wav": Data("x".utf8)], live),
+            ("2026-10-22_08-04-00", ["transcript.jsonl": header, "audio.wav": Data("x".utf8)],
+             #"{"owner":"local-capture","phase":"recorded"}"#),
+            ("2026-10-22_08-05-00", ["transcript.jsonl": header, "audio.wav": Data("x".utf8)], "{not json"),
+        ]
+        for (name, files, marker) in cases {
+            _ = try session(name, files: files, marker: marker)
+            let row = try load(name)
+            XCTAssertFalse(row.isInterruptedUnrecoveredCapture, name)
+            XCTAssertFalse(row.enabledActions.contains(.trash), name)
+            XCTAssertNotNil(ScarecrowMacRecordingsViewModel.trashUnavailableReason(row), name)
+        }
+    }
+
+    func testActiveAndProcessingRowsKeepTheirTrashRefusal() {
+        for state in [ScarecrowMacRecordingRow.ProcessingState.active, .processing, .awaitingDecision] {
+            let granted = ScarecrowMacRecordingRow(
+                id: "x", canonicalDirectoryName: "x", recordedAt: Date(timeIntervalSince1970: 0), source: .local,
+                byteCount: nil, location: .mac, transferBadge: nil, enabledActions: [.trash],
+                audioURL: URL(fileURLWithPath: "/synthetic/x/audio.wav"), processingState: state,
+                recoveryDisposition: .nativeResume)
+            XCTAssertFalse(granted.isInterruptedUnrecoveredCapture, "\(state)")
+            XCTAssertNotNil(ScarecrowMacRecordingsViewModel.trashUnavailableReason(granted), "\(state)")
+        }
+    }
+
+    func testConfirmationNamesAnUnrecoveredInterruptedRecordingAndRestoreFromTrash() {
+        let interrupted = ScarecrowMacRecordingRow(
+            id: "x", canonicalDirectoryName: "x", recordedAt: Date(timeIntervalSince1970: 0), source: .local,
+            byteCount: nil, location: .mac, transferBadge: nil, enabledActions: [.recover, .reprocess, .trash],
+            audioURL: URL(fileURLWithPath: "/synthetic/x/audio.wav"), processingState: .interruptedRecordingManual,
+            recoveryDisposition: .nativeResume)
+        let message = ScarecrowMacRecordingsViewModel.trashConfirmationMessage(for: interrupted)
+        XCTAssertTrue(message.contains("interrupted recording that was never recovered"), message)
+        XCTAssertTrue(message.contains("restore it from Trash"), message)
+        let complete = row("2026-10-18_09-00-00", .complete, .none)
+        XCTAssertEqual(ScarecrowMacRecordingsViewModel.trashConfirmationMessage(for: complete),
+                       "The recording can be recovered from Trash. Recordings still being captured cannot be moved.")
+        XCTAssertEqual(ScarecrowMacRecordingsViewModel.trashConfirmationMessage(for: nil),
+                       ScarecrowMacRecordingsViewModel.trashConfirmationMessage(for: complete))
+    }
 }

@@ -125,6 +125,62 @@ extension ScarecrowRecordingTrashTests {
                       "Moved, not deleted")
     }
 
+    func testInterruptedRecordingWithAudioMovesWithTheExplicitSignalAndOthersStayRefused() async throws {
+        let fixture = try trashFixture()
+        let readOnly = ScarecrowRecordingDocument(
+            sessionID: "one", sourceSHA256: fixture.document.sourceSHA256, revision: 0, entries: [], isReadOnly: true)
+        func interrupted(_ actions: Set<ScarecrowMacRecordingRow.Action>, _ state: ScarecrowMacRecordingRow.ProcessingState,
+                         phase: String? = nil) -> ScarecrowMacRecordingRow {
+            .init(id: "one", canonicalDirectoryName: "one", recordedAt: Date(), source: .local, byteCount: nil,
+                  location: .mac, transferBadge: nil, enabledActions: actions, audioURL: fixture.row.audioURL,
+                  processingState: state, processingPhase: phase, recoveryDisposition: .nativeResume)
+        }
+        let backend = NativeTrashFixtureBackend(root: fixture.root)
+        let destination = fixture.root.appendingPathComponent(".synthetic-trash/one", isDirectory: true)
+        let service = ScarecrowRecordingTrash(root: fixture.root, load: { _ in readOnly },
+            send: backend.send, move: { source in
+                try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: source, to: destination)
+                return destination
+            })
+
+        for refused in [interrupted([.recover, .reprocess], .interruptedRecordingManual),
+                        interrupted([.recover, .reprocess, .trash], .interrupted),
+                        interrupted([.recover, .reprocess, .trash], .processing),
+                        interrupted([.recover, .reprocess, .trash], .interruptedRecording, phase: "recorded")] {
+            await service.trash(refused, confirmed: true)
+            XCTAssertTrue(backend.commands.isEmpty, "Only a dead, phaseless, trash-granted capture may move")
+        }
+        await service.trash(interrupted([.recover, .reprocess, .trash], .interruptedRecordingManual), confirmed: false)
+        XCTAssertTrue(backend.commands.isEmpty, "Needs the owner's confirmation")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.session.path))
+
+        await service.trash(interrupted([.recover, .reprocess, .trash], .interruptedRecordingManual), confirmed: true)
+        XCTAssertNil(service.errorMessage)
+        XCTAssertEqual(backend.preparePayloads.count, 1)
+        XCTAssertEqual(backend.preparePayloads.first?["interrupted_unrecovered"] as? Bool, true)
+        XCTAssertEqual(backend.commands.filter { $0 == "recording_trash_move" }.count, 1)
+        XCTAssertEqual(backend.nativeStates, ["moving", "trashed"], "Same journal proof as a complete recording")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.session.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.appendingPathComponent("audio.wav").path),
+                      "Moved with its audio, not deleted")
+    }
+
+    func testCompleteRecordingNeverSendsTheInterruptedSignal() async throws {
+        let fixture = try trashFixture()
+        let backend = NativeTrashFixtureBackend(root: fixture.root)
+        let destination = fixture.root.appendingPathComponent(".synthetic-trash/one", isDirectory: true)
+        let service = ScarecrowRecordingTrash(root: fixture.root, load: { _ in fixture.document },
+            send: backend.send, move: { source in
+                try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: source, to: destination)
+                return destination
+            })
+        await service.trash(fixture.row, confirmed: true)
+        XCTAssertEqual(backend.preparePayloads.count, 1)
+        XCTAssertNil(backend.preparePayloads.first?["interrupted_unrecovered"])
+    }
+
     func testFailedSyntheticMoverPreservesSourceAndReleasesOnlyVerifiedFence() async throws {
         let fixture = try trashFixture()
         let backend = NativeTrashFixtureBackend(root: fixture.root)
@@ -278,6 +334,7 @@ private final class NativeTrashFixtureBackend {
     let root: URL
     var current: [String: Any] = [:]
     var commands: [String] = []
+    var preparePayloads: [[String: Any]] = []
     var nativeStates: [String] = []
     var dropResult = false
     var dropRestoreAck = false
@@ -300,6 +357,7 @@ private final class NativeTrashFixtureBackend {
         var reply: [String: Any]
         switch name {
         case "recording_trash_prepare":
+            preparePayloads.append(payload)
             let address = try XCTUnwrap(payload["address"] as? String)
             let identity = try ScarecrowTrashRecoveryLocator.sourceIdentity(root.appendingPathComponent(address))
             current = payload

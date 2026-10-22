@@ -113,7 +113,9 @@ public final class ScarecrowRecordingTrash: ObservableObject {
 
     public func trash(_ row: ScarecrowMacRecordingRow, confirmed: Bool) async {
         let deadEmptyCapture = row.recoveryDisposition.isNoRecoverableAudio
-        guard confirmed, pendingAddress == nil, row.processingState == .complete || deadEmptyCapture else { return }
+        let interruptedCapture = row.isInterruptedUnrecoveredCapture
+        guard confirmed, pendingAddress == nil,
+              row.processingState == .complete || deadEmptyCapture || interruptedCapture else { return }
         let address = row.canonicalDirectoryName, intent = UUID().uuidString.lowercased()
         pendingAddress = address; errorMessage = nil
         defer { pendingAddress = nil }
@@ -121,17 +123,19 @@ public final class ScarecrowRecordingTrash: ObservableObject {
         do {
             try await ScarecrowRecordingArchiveOperations.freezeAndDrain(root: root, recordingID: address, intentID: intent)
             let document = try await load(address)
-            // A dead, audio-less capture is read-only only because of its marker.
-            guard document.sessionID == address, deadEmptyCapture || !document.isReadOnly, !document.hasConflict,
+            // A dead capture is read-only only because of its marker; the backend re-proves it.
+            guard document.sessionID == address, deadEmptyCapture || interruptedCapture || !document.isReadOnly, !document.hasConflict,
                   document.correctionStateAvailable,
                   ScarecrowRecordingExportSelection.hex(document.sourceSHA256) else { throw ScarecrowBridgeClientError.invalidFrame }
             let source = root.appendingPathComponent(address, isDirectory: true)
             let (bookmark, resource) = try await Task.detached {
                 (try ScarecrowTrashRecoveryLocator.bookmark(source), try ScarecrowTrashRecoveryLocator.resourceIdentity(source))
             }.value
-            let raw = try await request("recording_trash_prepare", ["address": address, "intent_id": intent,
+            var prepare: [String: Any] = ["address": address, "intent_id": intent,
                 "native_handles_drained": true, "bookmark": bookmark.base64EncodedString(),
-                "resource_identity": resource, "expected_source_sha256": document.sourceSHA256])
+                "resource_identity": resource, "expected_source_sha256": document.sourceSHA256]
+            if interruptedCapture { prepare["interrupted_unrecovered"] = true }
+            let raw = try await request("recording_trash_prepare", prepare)
             var record = try self.record(raw, expectedAddress: address)
             guard record.id == intent, raw["state"] as? String == "prepared", record.resourceIdentity == resource,
                   record.bookmark == bookmark, raw["expected_source_sha256"] as? String == document.sourceSHA256 else {

@@ -89,6 +89,15 @@ public struct ScarecrowMacRecordingRow: Identifiable, Equatable, Sendable {
 
     public var name: String { displayTitle ?? canonicalDirectoryName }
 
+    /// A dead native capture, cut off mid-recording, that still has audio and was never
+    /// recovered. The catalog grants `.trash` to exactly this shape, and Move to Trash
+    /// sends the backend an explicit `interrupted_unrecovered` signal for it.
+    public var isInterruptedUnrecoveredCapture: Bool {
+        enabledActions.contains(.trash) && processingPhase == nil
+            && recoveryDisposition == .nativeResume
+            && [.interruptedRecording, .interruptedRecordingManual].contains(processingState)
+    }
+
     /// Legacy recordings awaiting review, and native captures cut off mid-recording.
     public var needsRecovery: Bool {
         switch recoveryDisposition {

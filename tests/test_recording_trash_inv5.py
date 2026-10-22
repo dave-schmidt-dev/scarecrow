@@ -219,3 +219,170 @@ def test_symlinked_marker_keeps_its_protection(tmp_path):
     (directory / ".active").symlink_to(real)
     with pytest.raises(DocumentReadOnlyError):
         prepare(ledger, directory)
+
+
+def _interrupted_with_audio(tmp_path, marker=None):
+    """A killed recorder whose tracks were never closed: audio, marker, no Recover."""
+    ledger, directory = _empty_capture(
+        tmp_path, _dead_capture_marker() if marker is None else marker
+    )
+    (directory / "audio_mic.wav.incomplete").write_bytes(b"never closed mic")
+    (directory / "audio_sys.wav.incomplete").write_bytes(b"never closed system")
+    return ledger, directory
+
+
+def test_interrupted_recording_with_audio_refuses_without_the_explicit_signal(
+    tmp_path,
+):
+    marker = _dead_capture_marker()
+    ledger, directory = _interrupted_with_audio(tmp_path, marker)
+    with pytest.raises(DocumentReadOnlyError):
+        prepare(ledger, directory)
+    with pytest.raises(DocumentReadOnlyError):
+        prepare(ledger, directory, interrupted_unrecovered=False)
+    assert not (directory / TOKEN_FILE).exists()
+    assert (directory / ".active").read_bytes() == marker
+
+
+def test_interrupted_recording_with_audio_prepares_and_moves_with_the_signal(
+    tmp_path,
+):
+    """The full prepare, move, result ledger runs and keeps marker and audio."""
+    from tests.test_recording_trash_admission import begin, result
+
+    marker = _dead_capture_marker()
+    ledger, directory = _interrupted_with_audio(tmp_path, marker)
+    record = prepare(ledger, directory, interrupted_unrecovered=True)
+    assert record["state"] == "prepared"
+    assert record["interrupted_unrecovered"] is True
+    assert (directory / TOKEN_FILE).exists()
+    assert begin(ledger, record)["state"] == "moving"
+    trash = tmp_path.parent / (tmp_path.name + "-trash")
+    trash.mkdir()
+    destination = trash / directory.name
+    directory.rename(destination)
+    receipt = result(ledger, record, "trashed", destination)
+    assert receipt["state"] == "trashed"
+    assert (destination / ".active").read_bytes() == marker
+    assert (
+        destination / "audio_mic.wav.incomplete"
+    ).read_bytes() == b"never closed mic"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [".native-pipeline.json", ".native-processing-control.json", "iphone_events.jsonl"],
+)
+def test_signal_does_not_waive_protected_recovery_evidence(tmp_path, name):
+    ledger, directory = _interrupted_with_audio(tmp_path)
+    (directory / name).write_bytes(b"x")
+    with pytest.raises(DocumentReadOnlyError):
+        prepare(ledger, directory, interrupted_unrecovered=True)
+    assert not (directory / TOKEN_FILE).exists()
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        _dead_capture_marker(phase="recorded"),
+        _dead_capture_marker(phase="awaiting-decision"),
+        _dead_capture_marker(owner="native-import-supervisor"),
+        _dead_capture_marker(owner=None),
+        b"{not json",
+        b"[]",
+        b"",
+    ],
+)
+def test_signal_does_not_waive_other_markers(tmp_path, marker):
+    ledger, directory = _interrupted_with_audio(tmp_path, marker)
+    with pytest.raises(DocumentReadOnlyError):
+        prepare(ledger, directory, interrupted_unrecovered=True)
+    assert not (directory / TOKEN_FILE).exists()
+    assert (directory / ".active").read_bytes() == marker
+
+
+def test_signal_does_not_waive_a_live_owner(tmp_path):
+    import psutil
+
+    marker = _dead_capture_marker(
+        pid=os.getpid(), create_time=psutil.Process().create_time()
+    )
+    ledger, directory = _interrupted_with_audio(tmp_path, marker)
+    with pytest.raises(DocumentReadOnlyError):
+        prepare(ledger, directory, interrupted_unrecovered=True)
+    assert not (directory / TOKEN_FILE).exists()
+
+
+def test_signal_does_not_waive_symlinks(tmp_path):
+    ledger, directory = _interrupted_with_audio(tmp_path)
+    real = tmp_path / "elsewhere.json"
+    real.write_bytes(_dead_capture_marker())
+    (directory / ".active").unlink()
+    (directory / ".active").symlink_to(real)
+    with pytest.raises(DocumentReadOnlyError):
+        prepare(ledger, directory, interrupted_unrecovered=True)
+    assert not (directory / TOKEN_FILE).exists()
+
+
+def test_signal_does_not_waive_a_symlinked_track(tmp_path):
+    ledger, directory = _interrupted_with_audio(tmp_path)
+    real = tmp_path / "elsewhere.wav"
+    real.write_bytes(b"outside")
+    (directory / "audio_extra.wav").symlink_to(real)
+    with pytest.raises(DocumentReadOnlyError):
+        prepare(ledger, directory, interrupted_unrecovered=True)
+    assert not (directory / TOKEN_FILE).exists()
+
+
+def test_signal_must_be_boolean_and_never_escapes_the_address_checks(tmp_path):
+    from scarecrow.recording_document import DocumentValidationError
+
+    ledger, directory = _interrupted_with_audio(tmp_path)
+    with pytest.raises(DocumentValidationError):
+        prepare(ledger, directory, interrupted_unrecovered="yes")
+    with pytest.raises(DocumentValidationError):
+        prepare(ledger, directory, address="../recording", interrupted_unrecovered=True)
+
+
+def test_bridge_trash_prepare_accepts_interrupted_audio_only_with_the_signal(
+    tmp_path,
+):
+    """The Mac library's real frame carries the typed signal end to end."""
+    from scarecrow.native_bridge import BRIDGE_PROTOCOL, BRIDGE_VERSION
+    from scarecrow.native_runtime import RuntimeCoordinator
+
+    _, directory = _interrupted_with_audio(tmp_path)
+    info = directory.stat()
+
+    def frame(request_id, **extra):
+        return {
+            "protocol": BRIDGE_PROTOCOL,
+            "version": BRIDGE_VERSION,
+            "type": "command",
+            "command": "recording_trash_prepare",
+            "request_id": request_id,
+            "recording_document_epoch": "epoch-1",
+            "payload": {
+                "address": directory.name,
+                "intent_id": str(uuid.uuid4()),
+                "native_handles_drained": True,
+                "bookmark": "c3ludGhldGlj",
+                "resource_identity": f"{info.st_dev}:{info.st_ino}",
+                "expected_source_sha256": hashlib.sha256(
+                    (directory / "transcript.jsonl").read_bytes()
+                ).hexdigest(),
+                **extra,
+            },
+        }
+
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    try:
+        refused = runtime.dispatch(RuntimeCommand.from_message(frame("t-1")))
+        assert refused.ok is False and not (directory / TOKEN_FILE).exists()
+        allowed = runtime.dispatch(
+            RuntimeCommand.from_message(frame("t-2", interrupted_unrecovered=True))
+        )
+    finally:
+        runtime.shutdown()
+    assert allowed.ok is True, allowed.error
+    assert (directory / ".active").exists()

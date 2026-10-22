@@ -241,6 +241,9 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         }
         let processingState: ScarecrowMacRecordingRow.ProcessingState
         let recoveryDisposition: ScarecrowMacRecordingRow.RecoveryDisposition
+        // A dead, phaseless local capture that still has audio may move to Trash
+        // (recoverable) without being recovered; the backend re-proves every fact.
+        var interruptedCaptureMayTrash = false
         let markerOwner = marker?.fields["owner"] as? String
         let markerOwnerSupportsLegacyReprocess = marker.map {
             !$0.fields.keys.contains("owner") || $0.fields["owner"] is NSNull
@@ -290,6 +293,8 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         } else if active, markerOwner == "local-capture", markerPhase == nil {
             processingState = hasUnsafeAudio ? .interruptedRecordingManual : .interruptedRecording
             recoveryDisposition = .nativeResume
+            interruptedCaptureMayTrash = !protectedEvidence
+                && isRegularFile(directory.appendingPathComponent("transcript.jsonl"))
         } else if active, markerOwner == "local-capture", markerPhase == "recorded" {
             let pipelineURL = directory.appendingPathComponent(".native-pipeline.json")
             let controlURL = directory.appendingPathComponent(".native-processing-control.json")
@@ -352,7 +357,8 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             enabledActions = resolved.enabledActions
         } else {
             switch recoveryDisposition {
-            case .nativeResume: enabledActions = [.recover, .reprocess]
+            case .nativeResume:
+                enabledActions = interruptedCaptureMayTrash ? [.recover, .reprocess, .trash] : [.recover, .reprocess]
             case .legacyReprocess: enabledActions = [.recover]
             case .noRecoverableAudio: enabledActions = [.trash]
             case .none, .legacyUnavailable, .unavailable: enabledActions = []
