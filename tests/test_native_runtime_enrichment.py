@@ -250,6 +250,32 @@ def test_large_valid_metadata_remains_readable_within_frame_budget(tmp_path):
     runtime.shutdown()
 
 
+def test_off_mode_live_marker_reads_are_empty_and_accept_conflicts(tmp_path):
+    runtime, capture, _executor = make_live(tmp_path, enabled=False)
+    capture.line()
+    assert runtime.enrichment.settings.mode == "off"
+    assert runtime.enrichment.job is None
+    assert (capture.session.session_dir / ".active").exists()
+    for action in ("snapshot", "read"):
+        response = _call(runtime, action)
+        assert response.ok, response.error
+        assert response.payload["items"] == []
+        assert response.payload["total"] == 0
+    binding = _call(runtime).payload
+    conflict = _call(
+        runtime,
+        "accept",
+        **_bindings(binding),
+        reference_id="ref-1",
+        expected_decision_revision=0,
+        command_id="off-live-accept",
+    )
+    assert not conflict.ok
+    assert conflict.error == "recording source is unavailable"
+    assert conflict.error_code.value == "stale"
+    runtime.shutdown()
+
+
 def test_live_snapshot_and_decision_are_independent_of_protected_transcript(tmp_path):
     runtime, capture, executor = make_live(tmp_path)
     capture.line()

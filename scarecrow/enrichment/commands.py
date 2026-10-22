@@ -185,7 +185,17 @@ def _target(runtime, p, action):
             "recording is currently active",
             "recording awaits post-processing decision",
         }
-        if doc.has_conflict or (doc.is_read_only and not (owned_live and marker_only)):
+        # Mode off admits no job. A marker-only read is an empty catalog, not a
+        # missing source. Mutations and every other read-only reason still conflict.
+        allow_idle_read = (
+            action in _READS
+            and marker_only
+            and not doc.has_conflict
+            and service.settings.mode == "off"
+        )
+        if not allow_idle_read and (
+            doc.has_conflict or (doc.is_read_only and not (owned_live and marker_only))
+        ):
             raise EnrichmentConflictError("recording source is unavailable")
         doc, _ = overlay_document(doc, directory)
         projection_digest = compute_entry_digest(
