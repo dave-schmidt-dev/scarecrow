@@ -221,10 +221,37 @@ def test_intent_is_found_past_the_listing_bound(tmp_path):
     folder = tmp_path / ".trash-intents"
     folder.mkdir(exist_ok=True)
     for index in range(300):
-        (folder / f"{index:064d}.json").write_bytes(b"retained")
+        address = f"retained-{index:03d}"
+        (folder / f"{index:064d}.json").write_text(
+            json.dumps({"address": address, "intent_id": str(uuid.uuid4())})
+        )
     record = prepare(ledger, directory)
+    listing = ledger.status()
+    assert listing["has_more"] is True
+    # The unfinished intent leads the bounded listing native shows as pending.
+    assert listing["intents"][0]["intent_id"] == record["intent_id"]
     assert begin(ledger, record)["state"] == "moving"
-    assert ledger.status()["has_more"] is True
+
+
+def test_listing_puts_unfinished_intents_before_retained_receipts(
+    tmp_path, monkeypatch
+):
+    ledger, _, directory = setup(tmp_path)
+    folder = tmp_path / ".trash-intents"
+    folder.mkdir(exist_ok=True)
+    for index in range(3):
+        address = f"retained-{index}"
+        key = hashlib.sha256(address.encode()).hexdigest()
+        (folder / f"{key}.json").write_text(
+            json.dumps(
+                {"address": address, "intent_id": str(uuid.uuid4()), "state": "trashed"}
+            )
+        )
+    record = prepare(ledger, directory)
+    monkeypatch.setattr(type(ledger), "listing_limit", 1)
+    listing = ledger.status()
+    assert [row["intent_id"] for row in listing["intents"]] == [record["intent_id"]]
+    assert listing["has_more"] is True
 
 
 def test_fake_move_ack_retains_receipt_and_tombstone(tmp_path):

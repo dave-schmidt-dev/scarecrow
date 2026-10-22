@@ -346,6 +346,9 @@ class RecordingFence:
 
     directory = ".trash-intents"
     released = frozenset({"current", "cancelled", "failed", "restored"})
+    # Native shows these as pending recovery; a listing must never drop one.
+    unfinished = frozenset({"preparing", "prepared", "moving", "recovery", "restoring"})
+    listing_limit = 256
 
     def __init__(self, root: Path | str):
         self.root = Path(root).resolve()
@@ -495,12 +498,12 @@ class RecordingFence:
                 "has_more": False,
             }
         rows, unreadable = [], []
-        # A listing is bounded; a lookup by intent scans every row, since
-        # terminal receipts are retained and a new intent can sort past 256.
-        limit = 256 if intent_id is None else None
+        # Terminal receipts are retained, so the ledger outgrows any read cap:
+        # scan every row, then bound only the listing, unfinished intents first
+        # (owner library 2026-10-22 hid a prepared intent behind 1607 receipts).
         with self.directory_fd() as directory:
             names = sorted(n for n in os.listdir(directory) if n.endswith(".json"))
-            for name in names[:limit]:
+            for name in names:
                 fd = None
                 try:
                     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
@@ -525,11 +528,19 @@ class RecordingFence:
                 finally:
                     if fd is not None:
                         os.close(fd)
+        if intent_id is not None:
+            return {
+                "schema": 1,
+                "intents": rows,
+                "unreadable_intents": unreadable,
+                "has_more": False,
+            }
+        rows.sort(key=lambda row: row.get("state") not in self.unfinished)
         return {
             "schema": 1,
-            "intents": rows,
-            "unreadable_intents": unreadable,
-            "has_more": limit is not None and len(names) > limit,
+            "intents": rows[: self.listing_limit],
+            "unreadable_intents": unreadable[: self.listing_limit],
+            "has_more": len(rows) + len(unreadable) > self.listing_limit,
         }
 
     def _find(self, intent_id):
