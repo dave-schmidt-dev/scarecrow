@@ -214,6 +214,19 @@ def test_movement_ticket_is_one_use_and_actual_journal_required(tmp_path):
         begin(ledger, record)
 
 
+def test_intent_is_found_past_the_listing_bound(tmp_path):
+    # Owner library 2026-10-22: 1607 retained intents hid a new one from the
+    # first 256 sorted names, so Trash failed with "unknown Trash intent".
+    ledger, _, directory = setup(tmp_path)
+    folder = tmp_path / ".trash-intents"
+    folder.mkdir(exist_ok=True)
+    for index in range(300):
+        (folder / f"{index:064d}.json").write_bytes(b"retained")
+    record = prepare(ledger, directory)
+    assert begin(ledger, record)["state"] == "moving"
+    assert ledger.status()["has_more"] is True
+
+
 def test_fake_move_ack_retains_receipt_and_tombstone(tmp_path):
     ledger, store, directory = setup(tmp_path)
     record = prepare(ledger, directory)

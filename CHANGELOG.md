@@ -156,6 +156,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Move to Trash no longer fails with "unknown Trash intent" in a library with more than 256 past Trash records.
 - Live mic lines spoken before echo cancellation took over keep their real start time. The line was stamped at the moment of the switch, and the next line could be stamped at the very start of the recording.
 - Mic speech from the first seconds of a recording is no longer lost when echo cancellation starts mid-poll. The raw fallback audio was discarded before it could be transcribed (one owner test lost its first 26 seconds).
 - The raw mic audio handed over when echo cancellation takes over is queued behind a running mic transcription instead of being skipped.

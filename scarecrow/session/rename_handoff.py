@@ -495,9 +495,12 @@ class RecordingFence:
                 "has_more": False,
             }
         rows, unreadable = [], []
+        # A listing is bounded; a lookup by intent scans every row, since
+        # terminal receipts are retained and a new intent can sort past 256.
+        limit = 256 if intent_id is None else None
         with self.directory_fd() as directory:
             names = sorted(n for n in os.listdir(directory) if n.endswith(".json"))
-            for name in names[:256]:
+            for name in names[:limit]:
                 fd = None
                 try:
                     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
@@ -526,7 +529,7 @@ class RecordingFence:
             "schema": 1,
             "intents": rows,
             "unreadable_intents": unreadable,
-            "has_more": len(names) > 256,
+            "has_more": limit is not None and len(names) > limit,
         }
 
     def _find(self, intent_id):
