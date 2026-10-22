@@ -54,6 +54,10 @@ extension ScarecrowLocalRecorderViewModel {
             recorderCommandFailure = .init(command: command, error: typed, notice: notice)
         } else if notice?.kind == .transientRecorderBusy(command: nil) {
             recorderCommandFailure = .init(command: nil, error: typed, notice: notice)
+        } else if typed.recorderErrorCode == .transcriptionGap {
+            // A live-transcription gap has no command. Keep the code so a later
+            // transcript can clear this banner without matching its text.
+            recorderCommandFailure = .init(command: nil, error: typed, notice: notice)
         } else {
             recorderCommandFailure = nil
         }

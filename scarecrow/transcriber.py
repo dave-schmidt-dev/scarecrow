@@ -20,6 +20,7 @@ from speech_stack import client
 from scarecrow import config as _config_module
 from scarecrow.config import Config
 from scarecrow.runtime import ModelManager
+from scarecrow.runtime_protocol import RuntimeErrorCode
 
 from .transcript_words import (
     WordSpan,
@@ -131,6 +132,9 @@ _SPLIT_UNAVAILABLE_MESSAGE = (
 
 BatchCallback = Callable[[str, int], None]
 ErrorCallback = Callable[[str, str], None]
+# (source, message, stable machine code). Optional so existing on_error
+# bindings, which take only (source, message), stay valid.
+CodedErrorCallback = Callable[[str, str, str], None]
 BusyCallback = Callable[[str], None]
 # Non-fatal warning surfacing (e.g. a speech daemon without token timings).
 WarningCallback = Callable[[str], None]
@@ -183,6 +187,10 @@ class TranscriberBindings:
     # sample count so the coordinator can total dropped seconds. A drop that
     # is only logged is a silent drop (INV-1).
     on_loss: LossCallback | None = None
+    # Set only for a failure that carries a stable machine code. When bound,
+    # it replaces on_error for that failure so the code is not dropped and
+    # the warning is not emitted twice.
+    on_coded_error: CodedErrorCallback | None = None
 
 
 class Transcriber:
@@ -542,7 +550,9 @@ class Transcriber:
             self._bindings.on_loss(source, bucket, len(audio))
         self._emit_error(
             "batch",
-            "Batch transcription failed after retries. Audio is still recording.",
+            "Live transcription missed some audio. Recording continues; "
+            "missed audio is retried after Stop.",
+            code=RuntimeErrorCode.TRANSCRIPTION_GAP.value,
         )
         return None
 
@@ -555,7 +565,13 @@ class Transcriber:
         """Number of consecutive batch transcription failures."""
         return self._consecutive_failures
 
-    def _emit_error(self, source: str, message: str) -> None:
+    def _emit_error(
+        self, source: str, message: str, *, code: str | None = None
+    ) -> None:
         log.error("%s: %s", source, message)
+        coded = self._bindings.on_coded_error
+        if code is not None and coded is not None:
+            coded(source, message, code)
+            return
         if self._bindings.on_error is not None:
             self._bindings.on_error(source, message)

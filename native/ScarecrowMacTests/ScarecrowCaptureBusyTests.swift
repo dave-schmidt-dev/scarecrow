@@ -284,6 +284,51 @@ final class ScarecrowCaptureBusyTests: XCTestCase {
                        "A validation-coded warning must not be cleared as transient busy state")
     }
 
+    func testTranscriptClearsOnlyTheTranscriptionGapWarning() {
+        let copy = "Live transcription missed some audio. Recording continues; missed audio is retried after Stop."
+        let model = CaptureFakeBridge.model(CaptureFakeBridge())
+        model.apply(event: .init(
+            name: "warning", state: .recording, text: copy, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            errorCode: ScarecrowRecorderErrorCode.transcriptionGap.rawValue))
+        XCTAssertEqual(model.errorMessage, copy)
+        XCTAssertEqual(model.recorderCommandFailure?.error.recorderErrorCode, .transcriptionGap)
+
+        model.apply(event: .init(
+            name: "transcript", state: .recording, text: "[NOTE] flagged", source: "event",
+            micLevel: nil, systemLevel: nil, elapsed: 3, decision: nil))
+        XCTAssertEqual(model.errorMessage, copy, "A saved annotation is not proof that speech resumed")
+
+        model.apply(event: .init(
+            name: "transcript", state: .recording, text: "back", source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: 4, decision: nil))
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNil(model.recorderCommandFailure)
+        XCTAssertEqual(model.transcriptLines.last?.text, "back")
+    }
+
+    func testTranscriptKeepsAnyOtherWarning() {
+        let copy = "Live transcription missed some audio. Recording continues; missed audio is retried after Stop."
+        let model = CaptureFakeBridge.model(CaptureFakeBridge())
+        model.apply(event: .init(
+            name: "warning", state: .recording, text: copy, source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil,
+            errorCode: "capture_failure"))
+        model.apply(event: .init(
+            name: "transcript", state: .recording, text: "still recording", source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: 5, decision: nil))
+        XCTAssertEqual(model.errorMessage, copy, "A different code is not the transcription gap")
+
+        let other = CaptureFakeBridge.model(CaptureFakeBridge())
+        other.apply(event: .init(
+            name: "warning", state: .recording, text: "AEC degraded", source: nil,
+            micLevel: nil, systemLevel: nil, elapsed: nil, decision: nil))
+        other.apply(event: .init(
+            name: "transcript", state: .recording, text: "hello", source: "mic",
+            micLevel: nil, systemLevel: nil, elapsed: 6, decision: nil))
+        XCTAssertEqual(other.errorMessage, "AEC degraded")
+    }
+
     func testSecondBusyDoesNotLoopAndManualInventoryDoesNotRetry() async {
         let bridge = CaptureFakeBridge()
         let model = CaptureFakeBridge.model(bridge)

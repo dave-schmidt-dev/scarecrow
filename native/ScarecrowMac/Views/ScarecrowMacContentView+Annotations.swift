@@ -162,6 +162,18 @@ extension ScarecrowMacContentView {
                                 .allowsHitTesting(false)
                         }
                     }
+                    // A visible field boundary keeps the editor and its placeholder apart from the
+                    // help text above, which uses the same font and color.
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius, style: .continuous)
+                            .fill(Color.scarecrowSurface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius, style: .continuous)
+                                    .strokeBorder(Color.scarecrowControlBorder)
+                            )
+                    )
                     .disabled(!editable || model.isAnnotationMutationInFlight)
                     .accessibilityLabel("\(category.title) editor")
                     .accessibilityIdentifier("scarecrow.annotation-pane.editor")

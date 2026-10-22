@@ -282,3 +282,67 @@ def test_system_capture_age_comes_from_ingest_progress(tmp_path) -> None:
     system = SimpleNamespace(_held_peak=0.2, capture_progress={"last_frame_at": 998.0})
     _observe(owner, _source(0.1), system)
     assert json.loads(path.read_text())["sys"]["seconds_since_callback"] == 2.0
+
+
+def test_batch_exhaustion_emits_transcription_gap_warning(tmp_path: Path) -> None:
+    """A live batch that exhausts retries stays a WARNING and carries transcription_gap.
+
+    The Mac client reads the payload key ``code`` as ``event.errorCode``. The
+    timeline warning record stays; the event is not downgraded to a status.
+    """
+    from unittest.mock import MagicMock, patch
+
+    import numpy as np
+
+    from scarecrow.capture_executor.core import HeadlessCaptureExecutor
+    from scarecrow.native_runtime import RuntimeCoordinator
+    from scarecrow.runtime_protocol import EventName, RuntimeErrorCode
+    from scarecrow.transcriber import Transcriber
+
+    transcriber = Transcriber()
+    transcriber._ready = True
+    transcriber._model_manager = MagicMock()
+    owner = HeadlessCaptureExecutor(transcriber=transcriber)
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    owner._runtime = runtime
+    timeline: list[dict] = []
+
+    def _keep(event: dict) -> bool:
+        timeline.append(dict(event))
+        return True
+
+    owner._recording = True
+    owner._session = MagicMock()
+    owner._session.append_event.side_effect = _keep
+    batch = owner._build_batch()
+    try:
+        with (
+            patch.object(
+                transcriber, "_transcribe_parakeet", side_effect=RuntimeError("boom")
+            ),
+            patch("scarecrow.transcriber.time.sleep"),
+        ):
+            assert (
+                transcriber.transcribe_batch(
+                    np.zeros(1600, dtype=np.float32), batch_elapsed=1
+                )
+                is None
+            )
+        events = runtime.drain_events()
+    finally:
+        batch.shutdown(wait=True)
+        runtime.shutdown()
+
+    warnings = [
+        event
+        for event in events
+        if event.name is EventName.WARNING and "missed some audio" in str(event.payload)
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].payload["code"] == RuntimeErrorCode.TRANSCRIPTION_GAP.value
+    assert not any(
+        event.name is EventName.STATUS and "missed some audio" in str(event.payload)
+        for event in events
+    )
+    assert timeline and timeline[-1]["type"] == "warning"
+    assert "missed some audio" in timeline[-1]["text"]

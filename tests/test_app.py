@@ -136,7 +136,8 @@ async def test_transcriber_error_surfaces_in_ui(caplog):
         events = owner._runtime.drain_events()
         assert any(
             e.name is EventName.WARNING
-            and "Batch transcription failed" in str(e.payload)
+            and "missed some audio" in str(e.payload)
+            and e.payload.get("code") == "transcription_gap"
             for e in events
         )
         assert any(

@@ -290,6 +290,8 @@ extension ScarecrowLocalRecorderViewModel {
             if let text = event.text {
                 let lane = ScarecrowTranscriptLane(source: event.source)
                 guard !isDuplicateSavedAnnotation(lane: lane, text: text) else { return }
+                // Saved annotations also arrive as transcript events; only speech proves recovery.
+                if lane != .event { clearRecoveredTranscriptionGap() }
                 recordUnobservedTranscriptEvent(timestamp: event.timestamp)
                 latestTranscriptEventTimestamp = event.timestamp
                 appendTranscriptLine(
@@ -411,6 +413,14 @@ extension ScarecrowLocalRecorderViewModel {
             if legacyRecoveryNotice != notice { legacyRecoveryNotice = notice }
             setRecorderNotice(.legacyRecovery(notice))
         }
+    }
+
+    /// A later transcript means live transcription resumed. Clear only the
+    /// transcription-gap banner; every other error stays until Stop.
+    private func clearRecoveredTranscriptionGap() {
+        guard recorderCommandFailure?.error.recorderErrorCode == .transcriptionGap else { return }
+        recorderCommandFailure = nil
+        errorMessage = nil
     }
 
     func isDuplicateSavedAnnotation(lane: ScarecrowTranscriptLane, text: String) -> Bool {

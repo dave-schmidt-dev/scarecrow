@@ -497,3 +497,13 @@ def test_annotation_mutations_show_progress_and_disable_every_mutation_control()
     )
     assert annotation.count(".disabled(model.isAnnotationMutationInFlight)") >= 3
     assert "|| model.isAnnotationMutationInFlight" in annotation
+
+
+def test_multiline_annotation_editor_draws_a_field_boundary() -> None:
+    """The editor and its placeholder must stand apart from same-styled help text."""
+    annotation = annotation_section(mac_source())
+    start = annotation.index("ScarecrowAnnotationTextEditor(")
+    editor = compact_swift(annotation[start : annotation.index(".disabled(", start)])
+
+    assert ".fill(Color.scarecrowSurface)" in editor
+    assert ".strokeBorder(Color.scarecrowControlBorder)" in editor

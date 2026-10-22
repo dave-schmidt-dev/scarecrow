@@ -222,7 +222,10 @@ class TestTypedErrorsSurface:
         assert result is None
         assert mock_pcm.call_count == calls
         assert t.consecutive_failures == (1 if counts else 0)
-        assert errors and "after retries" in errors[0][1]
+        assert errors and errors[0][1] == (
+            "Live transcription missed some audio. Recording continues; "
+            "missed audio is retried after Stop."
+        )
         # Every discarded batch is accounted, never only logged (INV-1).
         assert losses == [("mic", bucket, 16000)]
 
@@ -393,7 +396,10 @@ class TestBackendSwitchGate:
 
         assert result is None
         assert t.consecutive_failures == 1
-        assert errors and "after retries" in errors[0][1]
+        assert errors and errors[0][1] == (
+            "Live transcription missed some audio. Recording continues; "
+            "missed audio is retried after Stop."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -422,7 +428,10 @@ def test_daemon_stt_failure_is_surfaced() -> None:
         result = t.transcribe_batch(np.zeros(16000, dtype=np.float32), batch_elapsed=30)
 
     assert result is None
-    assert errors and "after retries" in errors[0][1]
+    assert errors and errors[0][1] == (
+        "Live transcription missed some audio. Recording continues; "
+        "missed audio is retried after Stop."
+    )
 
 
 class TestContractConstants:

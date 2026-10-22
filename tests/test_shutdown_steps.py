@@ -340,7 +340,8 @@ async def test_flush_audio_generic_exception_surfaces_via_show_error() -> None:
             assert rpc.call_count >= 1 and transcriber.consecutive_failures == 1
             assert batch.snapshot.loss.failed_drops == 1
             assert any(
-                "Batch transcription failed" in str(event.payload)
+                "missed some audio" in str(event.payload)
+                and event.payload.get("code") == "transcription_gap"
                 for event in owner._runtime.drain_events()
             )
             owner.stop()

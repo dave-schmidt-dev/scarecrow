@@ -74,6 +74,7 @@ public enum ScarecrowRecorderErrorCode: String, Equatable, Sendable {
     case shuttingDown = "shutting_down"
     case stale
     case timeout
+    case transcriptionGap = "transcription_gap"
     case unavailable
 }
 

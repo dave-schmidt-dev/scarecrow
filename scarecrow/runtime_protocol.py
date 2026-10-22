@@ -268,6 +268,7 @@ class RuntimeErrorCode(StrEnum):
     SHUTTING_DOWN = "shutting_down"
     UNAVAILABLE = "unavailable"
     STALE = "stale"
+    TRANSCRIPTION_GAP = "transcription_gap"
 
 
 def _bounded_text(value: object, *, field_name: str = "text") -> str:

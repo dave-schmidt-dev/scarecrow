@@ -88,7 +88,11 @@ def test_batch_transcription_error_emits_callback() -> None:
         t.transcribe_batch(np.zeros(16000, dtype=np.float32), batch_elapsed=30)
 
     assert errors == [
-        ("batch", "Batch transcription failed after retries. Audio is still recording.")
+        (
+            "batch",
+            "Live transcription missed some audio. Recording continues; "
+            "missed audio is retried after Stop.",
+        )
     ]
 
 
@@ -218,7 +222,10 @@ def test_transcribe_batch_exhausts_retries() -> None:
     assert result is None
     assert t.consecutive_failures == 1
     assert len(errors) == 1
-    assert "after retries" in errors[0][1]
+    assert errors[0][1] == (
+        "Live transcription missed some audio. Recording continues; "
+        "missed audio is retried after Stop."
+    )
 
 
 def test_transcribe_batch_resets_failures_on_success() -> None:

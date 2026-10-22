@@ -435,6 +435,9 @@ class MonitoringMixin:
                 on_loss=lambda source, bucket, samples: batch.record_loss(
                     bucket, samples
                 ),
+                on_coded_error=lambda source, message, code: self._runtime_status(
+                    f"{source}: {message}", warning=True, code=code
+                ),
                 on_error=lambda source, message: self._runtime_status(
                     f"{source}: {message}", warning=True
                 ),

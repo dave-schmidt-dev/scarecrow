@@ -310,13 +310,23 @@ class HeadlessCaptureExecutor(
             return self._post_processing_pending
 
     def _runtime_status(
-        self, message: str, *, warning: bool = False, error: bool = False
+        self,
+        message: str,
+        *,
+        warning: bool = False,
+        error: bool = False,
+        code: str | None = None,
     ) -> None:
         if warning:
             self._append_timeline_event("warning", text=message)
         runtime = self._runtime
         if runtime is not None:
-            runtime.emit_status(message, warning=warning, error=error)
+            # Event payloads carry the machine code as ``code``. The Mac
+            # client decodes that field as ``event.errorCode``.
+            fields: dict[str, object] = {}
+            if code is not None:
+                fields["code"] = code
+            runtime.emit_status(message, warning=warning, error=error, **fields)
 
     def begin_archive_model_job(self, worker) -> bool:
         """Use the existing post-session worker slot without a capture marker."""
