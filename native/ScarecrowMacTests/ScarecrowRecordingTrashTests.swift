@@ -101,7 +101,9 @@ extension ScarecrowRecordingTrashTests {
             sessionID: "one", sourceSHA256: fixture.document.sourceSHA256, revision: 0, entries: [], isReadOnly: true)
         func interrupted(_ disposition: ScarecrowMacRecordingRow.RecoveryDisposition) -> ScarecrowMacRecordingRow {
             .init(id: "one", canonicalDirectoryName: "one", recordedAt: Date(), source: .local, byteCount: nil,
-                  location: .mac, transferBadge: nil, enabledActions: [.trash], audioURL: fixture.row.audioURL,
+                  location: .mac, transferBadge: nil,
+                  enabledActions: disposition == .nativeResume ? [.recover, .reprocess] : [.trash],
+                  audioURL: fixture.row.audioURL,
                   processingState: .interruptedRecordingManual, recoveryDisposition: disposition)
         }
         let backend = NativeTrashFixtureBackend(root: fixture.root)
@@ -114,7 +116,7 @@ extension ScarecrowRecordingTrashTests {
             })
 
         await service.trash(interrupted(.nativeResume), confirmed: true)
-        XCTAssertTrue(backend.commands.isEmpty, "A recoverable interrupted recording is never moved")
+        XCTAssertTrue(backend.commands.isEmpty, "Without the catalog's Trash grant, a recoverable interrupted recording is never moved")
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.session.path))
 
         await service.trash(interrupted(.noRecoverableAudio(reason: "none")), confirmed: true)
