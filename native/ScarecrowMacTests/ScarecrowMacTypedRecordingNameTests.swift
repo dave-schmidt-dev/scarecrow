@@ -1,0 +1,60 @@
+import Foundation
+import XCTest
+@testable import ScarecrowMac
+
+final class ScarecrowMacTypedRecordingNameTests: XCTestCase {
+    private func project(_ lines: [String]) -> String? {
+        ScarecrowMacTypedRecordingName.project(Data((lines.joined(separator: "\n") + "\n").utf8))
+    }
+
+    func testLatestActiveNameWins() {
+        XCTAssertEqual(project([
+            #"{"type": "session_start", "timestamp": "2026-10-22T18:44:54"}"#,
+            #"{"type": "transcript", "elapsed": 11, "text": "a note about the name"}"#,
+            #"{"type": "note", "tag": "NAME", "text": "Draft", "annotation_id": "a"}"#,
+            #"{"type": "note", "tag": "NOTE", "text": "not a name", "annotation_id": "b"}"#,
+            #"{"type": "note", "tag": "NAME", "text": " ITN540 ", "annotation_id": "c"}"#,
+        ]), "ITN540")
+    }
+
+    func testUpdatesAndDeletesFollowTheAnnotationHistory() {
+        XCTAssertEqual(project([
+            #"{"type": "note", "tag": "NAME", "text": "ITN54", "annotation_id": "a"}"#,
+            #"{"type": "annotation_update", "annotation_id": "a", "operation_id": "op1", "text": "ITN540"}"#,
+        ]), "ITN540")
+        XCTAssertEqual(project([
+            #"{"type": "note", "tag": "NAME", "text": "Kept", "annotation_id": "a"}"#,
+            #"{"type": "note", "tag": "NAME", "text": "Removed", "annotation_id": "b"}"#,
+            #"{"type": "annotation_delete", "annotation_id": "b", "operation_id": "op2"}"#,
+        ]), "Kept")
+        XCTAssertNil(project([
+            #"{"type": "note", "tag": "NAME", "text": "Removed", "annotation_id": "a"}"#,
+            #"{"type": "annotation_delete", "annotation_id": "a", "operation_id": "op"}"#,
+        ]))
+    }
+
+    func testInvalidHistoryEventsAndDuplicatesAreIgnored() {
+        XCTAssertEqual(project([
+            #"{"type": "note", "tag": "NAME", "text": "First", "annotation_id": "a"}"#,
+            #"{"type": "note", "tag": "NAME", "text": "Replayed", "annotation_id": "a"}"#,
+            #"{"type": "annotation_update", "annotation_id": "a", "text": "No operation id"}"#,
+            #"{"type": "annotation_update", "annotation_id": "a", "operation_id": "op", "text": "   "}"#,
+            #"{"type": "annotation_delete", "annotation_id": "missing", "operation_id": "op"}"#,
+            "not json note",
+        ]), "First")
+        XCTAssertNil(project([#"{"type": "note", "tag": "NAME", "text": "   "}"#]))
+        XCTAssertNil(project([#"{"type": "note", "tag": "NAME", "text": "Bad id", "annotation_id": 7}"#]))
+        XCTAssertEqual(project([#"{"type": "note", "tag": "name", "text": "Legacy"}"#]), "Legacy")
+    }
+
+    func testReadsTheTypedNameFromTheSessionTranscript() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = root.appendingPathComponent("2026-10-22_18-44-54")
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        try Data((#"{"type": "note", "tag": "NAME", "text": "ITN540", "annotation_id": "a"}"# + "\n").utf8)
+            .write(to: session.appendingPathComponent("transcript.jsonl"))
+        XCTAssertEqual(ScarecrowMacTypedRecordingName.read(session: session), "ITN540")
+        XCTAssertNil(ScarecrowMacTypedRecordingName.read(session: root.appendingPathComponent("missing")))
+    }
+}

@@ -367,7 +367,7 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         return .init(
             id: name,
             canonicalDirectoryName: name,
-            displayTitle: metadata?.displayTitle,
+            displayTitle: metadata?.displayTitle ?? ScarecrowMacTypedRecordingName.read(session: directory),
             details: metadata?.details,
             recordedAt: recordedAt,
             source: .local,
