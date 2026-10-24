@@ -44,6 +44,16 @@ def _summary_source_pin_status(marker) -> tuple[bool, bool]:
     return True, True
 
 
+def _journal_has_records(session_dir: Path) -> bool:
+    """A decision journal is evidence only once it holds a request or receipt."""
+    journal = session_dir / DurableDecisionAdapter.JOURNAL_DIR
+    if journal.is_symlink() or (journal.exists() and not journal.is_dir()):
+        return True
+    return journal.is_dir() and any(
+        p.is_symlink() or not p.is_dir() for p in journal.rglob("*")
+    )
+
+
 class PostprocessingMixin:
     """Post-processing handoff, decision recovery, and processing-control file I/O."""
 
@@ -439,7 +449,7 @@ class PostprocessingMixin:
             marker = read_active_marker(child)
             checkpoint_exists = (child / ".native-pipeline.json").exists()
             control_exists = (child / PROCESSING_CONTROL_FILENAME).exists()
-            decisions_exist = (child / DurableDecisionAdapter.JOURNAL_DIR).exists()
+            decisions_exist = _journal_has_records(child)
             summary_pin_present, pending_summary_pin = _summary_source_pin_status(
                 marker
             )
@@ -523,7 +533,7 @@ class PostprocessingMixin:
                 marker = read_active_marker(child)
                 checkpoint_exists = (child / ".native-pipeline.json").exists()
                 control_exists = (child / PROCESSING_CONTROL_FILENAME).exists()
-                decisions_exist = (child / DurableDecisionAdapter.JOURNAL_DIR).exists()
+                decisions_exist = _journal_has_records(child)
                 if marker is None:
                     if not (checkpoint_exists or control_exists or decisions_exist):
                         continue
@@ -602,29 +612,13 @@ class PostprocessingMixin:
                 )
                 return "protected"
             marker_adopted = True
-            if not pinned_summary_source:
-                try:
-                    DurableDecisionAdapter._atomic_write(
-                        checkpoint_path,
-                        {
-                            "version": 1,
-                            "completed": [],
-                            "n_segments": wav_layout[0],
-                            "sys_audio_enabled": wav_layout[1],
-                            "skip_summary": False,
-                        },
-                    )
-                except OSError:
-                    self._recovery_warning = (
-                        "Interrupted recording could not create a recovery checkpoint; "
-                        f"manual recovery required: {session_dir.name}"
-                    )
-                    return "protected"
+            # No v1 checkpoint here: summary admission refuses v1, so an
+            # unpinned interrupted capture admits v2 from its closed WAVs.
         else:
             recovered_session = Session.open_existing(session_dir)
         try:
             if not checkpoint_path.exists():
-                if pinned_summary_source:
+                if pinned_summary_source or marker_adopted:
                     if control_path.exists():
                         control = json.loads(control_path.read_text(encoding="utf-8"))
                         segments = int(control["n_segments"])

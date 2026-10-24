@@ -94,8 +94,8 @@ def test_recover_salvages_killed_writer_wavs_and_resumes(recordings, sys_extra) 
     assert owner.recover_postprocessing(session.session_dir.name) == "resumable"
 
     directory = session.session_dir
-    checkpoint = json.loads((directory / ".native-pipeline.json").read_text())
-    assert (checkpoint["n_segments"], checkpoint["sys_audio_enabled"]) == (1, True)
+    assert not (directory / ".native-pipeline.json").exists()
+    assert (owner._segment, owner._sys_audio) == (1, True)
     assert durable_wav_capture_layout(directory) == (1, True)
     assert not list(directory.glob("*.incomplete"))
     for path, channels in ((session.audio_path, 1), (session.audio_sys_path, 2)):

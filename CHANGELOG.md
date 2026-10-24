@@ -159,6 +159,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - References no longer shows "recording source is unavailable" while recording when References is turned off.
 - When the speech service falls behind during a recording, the "missed some audio" warning now clears once live transcription resumes, instead of staying red until Stop. It no longer says "failed after retries".
 - The Context, Notes and Task text boxes now have a visible border, so they no longer blend into the help text above them.
+- Recovering a recording that was interrupted before Stop now processes it instead of stopping at Check recording with "legacy pipeline checkpoint requires explicit admission".
 - An interrupted or recovered recording now shows the Name typed during Capture in the Library instead of only its date.
 - An interrupted recording that still has audio (Recordings > Needs recovery) can now be moved to the macOS Trash from the row button, context menu or details, after a confirmation that says it was never recovered and can be restored from Trash; live, processing and evidence-bearing recordings stay protected.
 - Move to Trash no longer fails with "unknown Trash intent" in a library with more than 256 past Trash records, and an unfinished Trash move always shows as pending instead of hiding its recording.

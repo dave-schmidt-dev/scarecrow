@@ -477,7 +477,7 @@ def test_malformed_pinned_source_with_empty_decision_journal_stays_protected(
     assert session.transcript_path.read_bytes() == transcript_before
 
 
-def test_recover_interrupted_recording_creates_checkpoint_only_for_closed_wavs(
+def test_recover_interrupted_recording_adopts_closed_wavs_without_v1_checkpoint(
     tmp_path, monkeypatch
 ) -> None:
     from scarecrow import config as config_module
@@ -493,16 +493,9 @@ def test_recover_interrupted_recording_creates_checkpoint_only_for_closed_wavs(
 
     assert owner.recover_postprocessing(session.session_dir.name) == "resumable"
 
-    checkpoint = json.loads(
-        (session.session_dir / ".native-pipeline.json").read_text(encoding="utf-8")
-    )
-    assert checkpoint == {
-        "version": 1,
-        "completed": [],
-        "n_segments": 1,
-        "sys_audio_enabled": True,
-        "skip_summary": False,
-    }
+    # Summary admission refuses v1, so recovery must not synthesize one.
+    assert not (session.session_dir / ".native-pipeline.json").exists()
+    assert (owner._segment, owner._sys_audio) == (1, True)
     assert session.transcript_path.read_text(encoding="utf-8") == transcript_before
     assert session.audio_path.exists() and session.audio_sys_path.exists()
 
