@@ -19,10 +19,7 @@ from scarecrow.recording_document import (
 )
 from scarecrow.recording_document_store import source_identity, trash_location
 from scarecrow.runtime_protocol import RuntimeResponse
-from scarecrow.session.empty_capture import (
-    is_dead_empty_capture,
-    is_dead_interrupted_capture,
-)
+from scarecrow.session.empty_capture import trash_may_waive_marker
 from scarecrow.session.rename_handoff import RecordingFence
 
 TOKEN_FILE = ".scarecrow-trash-action.json"
@@ -73,11 +70,6 @@ class RootTrashLedger(RecordingFence):
         if not isinstance(interrupted_unrecovered, bool):
             raise DocumentValidationError("interrupted_unrecovered must be boolean")
 
-        def marker_waived(path):
-            return is_dead_empty_capture(path) or (
-                interrupted_unrecovered and is_dead_interrupted_capture(path)
-            )
-
         _identifier(intent_id)
         try:
             if str(uuid.UUID(intent_id)) != intent_id:
@@ -100,7 +92,8 @@ class RootTrashLedger(RecordingFence):
             document = self.store.load_document(address)
             # A dead capture is read-only only because of its marker.
             if document.has_conflict or (
-                document.is_read_only and not marker_waived(directory)
+                document.is_read_only
+                and not trash_may_waive_marker(directory, interrupted_unrecovered)
             ):
                 raise DocumentReadOnlyError("protected recording cannot be moved")
         with self.transaction():
@@ -141,9 +134,9 @@ class RootTrashLedger(RecordingFence):
                 drain(address)
             with self.lease(address, exclusive=True):
                 marker = directory / ".active"
-                if (marker.exists() or marker.is_symlink()) and not marker_waived(
-                    directory
-                ):
+                if (
+                    marker.exists() or marker.is_symlink()
+                ) and not trash_may_waive_marker(directory, interrupted_unrecovered):
                     raise DocumentReadOnlyError(
                         "active, unreadable or decision marker protects recording"
                     )

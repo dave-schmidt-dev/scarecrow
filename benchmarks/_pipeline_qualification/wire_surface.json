@@ -1017,6 +1017,10 @@
               "timeout"
             ],
             [
+              "TRANSCRIPTION_GAP",
+              "transcription_gap"
+            ],
+            [
               "UNAVAILABLE",
               "unavailable"
             ]

@@ -89,3 +89,14 @@ def is_dead_interrupted_capture(session_dir: Path) -> bool:
     files, including never-closed ``.incomplete`` tracks, are allowed.
     """
     return _dead_local_capture(Path(session_dir)) is not None
+
+
+def trash_may_waive_marker(session_dir: Path, interrupted_unrecovered: bool) -> bool:
+    """Whether only a dead marker keeps this recording from moving to Trash.
+
+    A dead capture with no audio always qualifies. A dead, phaseless capture
+    with audio qualifies only on native's explicit ``interrupted_unrecovered``.
+    """
+    return is_dead_empty_capture(session_dir) or (
+        interrupted_unrecovered and is_dead_interrupted_capture(session_dir)
+    )

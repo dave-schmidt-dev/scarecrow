@@ -159,7 +159,7 @@ async def test_flush_sys_failure_surfaces_warning() -> None:
             if e.name is EventName.WARNING
         ]
         assert warnings and any(
-            "GPU OOM" in w or "transcription failed" in w.lower() for w in warnings
+            "GPU OOM" in w or "missed some audio" in w.lower() for w in warnings
         )
 
 
@@ -213,7 +213,7 @@ async def test_flush_final_batch_handles_transcription_error() -> None:
         ]
         assert (
             len(errors) == 1
-            and "transcription failed" in errors[0].payload["message"].lower()
+            and "missed some audio" in errors[0].payload["message"].lower()
         )
 
 
@@ -229,5 +229,5 @@ async def test_flush_final_batch_handles_sys_transcription_error() -> None:
         ]
         assert (
             len(errors) == 1
-            and "transcription failed" in errors[0].payload["message"].lower()
+            and "missed some audio" in errors[0].payload["message"].lower()
         )
