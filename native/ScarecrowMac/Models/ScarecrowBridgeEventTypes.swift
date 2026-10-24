@@ -34,6 +34,7 @@ public struct ScarecrowBridgeDecisionRequest: Equatable, Sendable, Identifiable 
     public let notice: String?
     public let suggestion: ScarecrowBridgeDecisionSuggestion?
     public let prefill: String?
+    public let speakerEvidence: ScarecrowSpeakerDecisionEvidence?
 
     public init(
         id: String,
@@ -45,7 +46,8 @@ public struct ScarecrowBridgeDecisionRequest: Equatable, Sendable, Identifiable 
         substitutions: [ScarecrowReviewSubstitution] = [],
         notice: String? = nil,
         suggestion: ScarecrowBridgeDecisionSuggestion? = nil,
-        prefill: String? = nil
+        prefill: String? = nil,
+        speakerEvidence: ScarecrowSpeakerDecisionEvidence? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -57,6 +59,7 @@ public struct ScarecrowBridgeDecisionRequest: Equatable, Sendable, Identifiable 
         self.notice = notice
         self.suggestion = suggestion
         self.prefill = prefill
+        self.speakerEvidence = speakerEvidence
     }
 
     /// The one after-Stop review of the summary and its tasks.

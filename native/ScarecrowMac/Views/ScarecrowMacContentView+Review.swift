@@ -38,6 +38,9 @@ extension ScarecrowMacContentView {
                 Text("\(request.kind.uppercased()) DECISION").scarecrowFont(ScarecrowFont.eyebrow).foregroundStyle(Color.scarecrowAccent)
                 inlineMarkdown(request.prompt).foregroundStyle(Color.scarecrowTextPrimary)
                 if request.kind.caseInsensitiveCompare("speaker") == .orderedSame {
+                    if let evidence = request.speakerEvidence {
+                        ScarecrowSpeakerDecisionEvidenceView(evidence: evidence)
+                    }
                     if let suggestion = request.suggestion {
                         HStack {
                             Text(suggestion.displayLabel)

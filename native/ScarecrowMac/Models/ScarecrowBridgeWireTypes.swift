@@ -457,7 +457,9 @@ public enum ScarecrowBridgeFrameParser {
                 substitutions: ScarecrowReviewSubstitution.decodeList(context?["substitutions"]),
                 notice: context?["notice"] as? String,
                 suggestion: suggestion,
-                prefill: prefill)
+                prefill: prefill,
+                speakerEvidence: kind.caseInsensitiveCompare("speaker") == .orderedSame
+                    ? ScarecrowSpeakerDecisionEvidence.decode(context) : nil)
         } else {
             decision = nil
         }
