@@ -195,6 +195,8 @@ def _build_prompt(
     elapsed_seconds = 0
     has_speaker_labels = False
     has_auto_speakers = False
+    speakers: set[str] = set()
+    has_unlabeled_speech = False
 
     for event in events:
         event_type = event.get("type", "")
@@ -220,9 +222,11 @@ def _build_prompt(
             if speaker:
                 content_parts.append(f"[{speaker}]: {text}")
                 has_speaker_labels = True
+                speakers.add(str(speaker))
                 has_auto_speakers = has_auto_speakers or bool(event.get("speaker_auto"))
             else:
                 content_parts.append(text)
+                has_unlabeled_speech = True
 
         elif event_type == "note":
             tag = event.get("tag", "NOTE").upper()
@@ -273,7 +277,14 @@ def _build_prompt(
 
     system_prompt = _scale_prompt(transcript_words, template)
 
-    if has_speaker_labels:
+    if has_speaker_labels and len(speakers) == 1 and not has_unlabeled_speech:
+        # Naming the only speaker on every point adds noise, not information.
+        system_prompt += (
+            "\n\nSpeaker attribution: Every labeled line is the same single "
+            "speaker. Name them at most once; do not attribute or prefix each "
+            "point with their name."
+        )
+    elif has_speaker_labels:
         system_prompt += (
             "\n\nSpeaker attribution: The transcript uses speaker labels from "
             "automatic diarization. Attribute statements and commitments to "

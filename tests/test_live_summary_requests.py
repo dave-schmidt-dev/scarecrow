@@ -571,6 +571,24 @@ def test_unmapped_marker_output_is_accepted_end_to_end(tmp_path):
     assert "invalid_output" not in scheduler._warnings
 
 
+def test_single_voice_recording_asks_for_no_attribution(tmp_path):
+    child = FakeChild([json.dumps(batch("Lab 4 is due Friday."))])
+    scheduler, _, _, _, _ = bound(tmp_path, child)
+    scheduler._entries = [("line_0", "sys"), ("line_1", "sys")]
+    scheduler._speaker_ops = [
+        _detect("ls:1", "DrBoyce"),
+        {**_detect("ls:1", "DrBoyce"), "entry_id": "line_1"},
+    ]
+    scheduler._pending_lines = [
+        _Line("line_0", "sys", "lab four is due", 1),
+        _Line("line_1", "sys", "on friday", 2),
+    ]
+    scheduler._refresh_once(scheduler._generation)
+    system, prompt = child.prompts[0]
+    assert system == PASS_A_SYSTEM_UNATTRIBUTED
+    assert "[S:" not in prompt and "DrBoyce" not in prompt
+
+
 def _detect(speaker_id, name=None, **extra):
     op = {"op": "detect", "entry_id": "line_0", "speaker_id": speaker_id}
     op.update(confidence=1.0, **extra)
@@ -601,7 +619,8 @@ def test_automatic_library_speaker_keeps_attribution_with_content_first_display(
     marked["decisions"] = ["[S:ls:1] Confirm Friday."]
     child = FakeChild([json.dumps(marked)])
     scheduler, _, _, _, events = bound(tmp_path, child)
-    scheduler._entries = [("line_0", "mic")]
+    # A second, unnamed voice keeps attribution meaningful.
+    scheduler._entries = [("line_0", "mic"), ("line_1", "sys")]
     scheduler._speaker_ops = [_detect("ls:1", "Alice")]
     scheduler._pending_lines = [_Line("line_0", "mic", "new words", 4)]
     scheduler._refresh_once(scheduler._generation)

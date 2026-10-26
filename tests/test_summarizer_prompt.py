@@ -200,6 +200,17 @@ def test_build_prompt_speaker_labels_inline() -> None:
     assert "Speaker attribution" in system_prompt
 
 
+def test_build_prompt_single_speaker_is_named_at_most_once() -> None:
+    """One labeled voice gets no per-point attribution instruction."""
+    events = [
+        _make_event("transcript", text="Lab four is due Friday", speaker="DrBoyce"),
+        _make_event("transcript", text="Bring questions", speaker="DrBoyce"),
+    ]
+    system_prompt, _user_content, _ = _build_prompt(events)
+    assert "same single speaker" in system_prompt
+    assert "Attribute statements" not in system_prompt
+
+
 def test_build_prompt_mixed_speaker_and_unlabeled() -> None:
     """Events without speaker field appear without prefix."""
     events = [

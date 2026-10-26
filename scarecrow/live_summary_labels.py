@@ -161,6 +161,17 @@ def _display_attributed_text(
         and not _QUOTED_BODY.search(body)
     ):
         return _replace_placeholders(body, names, canonical), None
+    # A body that opens its own sentence already has a subject; the leading
+    # name only decorates it ("[S:a] Students asked..."). A lowercase body
+    # needs the name as its subject ("[S:a] asked...") and keeps it.
+    if (
+        content_first
+        and separator == " "
+        and body[:1].isupper()
+        and not re.match(r"I\b", body)
+        and not _QUOTED_BODY.search(body)
+    ):
+        return _replace_placeholders(body, names, canonical), None
 
     label = ", ".join(labels)
     if len(identities) == 1:

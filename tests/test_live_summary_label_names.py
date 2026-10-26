@@ -327,6 +327,7 @@ def test_substitute_names_keeps_legacy_default_without_attribution_metadata():
         ),
         ("[S:a], [S:b]: The exam is Friday.", "The exam is Friday."),
         ("[S:a] opens class.", "Avery opens class."),
+        ("[S:a] Students asked about Lab 4.", "Students asked about Lab 4."),
         ("Avery opens class.", "Avery opens class."),
         ("[S:a]: Avery opens class.", "Avery opens class."),
         ("[S:a]: Blake asks Avery a question.", "Blake asks Avery a question."),

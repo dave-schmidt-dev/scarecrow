@@ -624,6 +624,10 @@ class LiveSummaryRequestMixin:
                 for identity, name in global_speaker_names.items()
                 if identity in selected_identities
             }
+            # One voice in the whole recording: attribution says nothing, and
+            # a name on every item reads as noise, so the model gets no names.
+            single_voice = len(set(speaker_ids.values()) | selected_identities) <= 1
+            prompt_names = {} if single_voice else speaker_names
             contexts = _context_revisions(annotation_revisions(self._annotation_events))
             context_notes = [
                 {"annotation_id": identity, "text": note.get("text", "")}
@@ -635,13 +639,13 @@ class LiveSummaryRequestMixin:
         context = {"overview": recent_context(state), **{key: [] for key in _LIST_KEYS}}
         request = Request(
             self._meeting_system_prompt(
-                PASS_A_SYSTEM if speaker_names else PASS_A_SYSTEM_UNATTRIBUTED
+                PASS_A_SYSTEM if prompt_names else PASS_A_SYSTEM_UNATTRIBUTED
             ),
             _build_pass_a_prompt(
                 context,
                 selected,
                 selected_speaker_ids,
-                speaker_names,
+                prompt_names,
                 context_notes,
             ),
             output_schema(),
@@ -650,8 +654,8 @@ class LiveSummaryRequestMixin:
         parsed, category = diagnose_output(
             raw,
             metadata=getattr(child, "last_completion_metadata", {}),
-            speaker_ids=set(speaker_names),
-            speaker_names=speaker_names,
+            speaker_ids=set(prompt_names),
+            speaker_names=prompt_names,
         )
         with self._lock:
             if not self._valid_generation(generation):
