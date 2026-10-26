@@ -244,6 +244,7 @@ def test_native_selection_regressions_execute(tmp_path):
         "native/ScarecrowMac/Models/ScarecrowLiveSummaryAssembly.swift",
         "native/ScarecrowMac/Models/ScarecrowSpeakerTurn.swift",
         "native/ScarecrowMac/Models/ScarecrowTranscriptFormat.swift",
+        "native/ScarecrowMac/Models/ScarecrowSpeakerDecisionEvidence.swift",
         "native/ScarecrowMac/Models/ScarecrowBridgeEventTypes.swift",
         "native/ScarecrowMac/Models/ScarecrowBridgeWireTypes.swift",
         "native/ScarecrowMac/Models/ScarecrowEnrichmentTypes.swift",
