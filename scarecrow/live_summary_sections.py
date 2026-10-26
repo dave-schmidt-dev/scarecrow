@@ -373,6 +373,16 @@ class _Line:
     elapsed: float = field(default=0.0)
 
 
+def key_point_cap(lines: Sequence[_Line]) -> int:
+    """Scale one update's key-point allowance to how much was said.
+
+    A short batch rarely holds more than one new idea; a fixed allowance of
+    three becomes a quota and turns the summary into a paraphrase.
+    """
+    words = sum(len(line.text.split()) for line in lines)
+    return 1 if words < 150 else 2 if words < 300 else 3
+
+
 def _build_pass_a_prompt(
     state: Mapping[str, object] | None,
     lines: Sequence[_Line],
@@ -407,6 +417,8 @@ def _build_pass_a_prompt(
         "Active CONTEXT notes (background only; do not summarize as note content):\n"
         f"{contexts}\n\n"
         f"New transcript lines:\n{transcript}\n\n"
+        f"Return at most {key_point_cap(lines)} key_points for these lines, and "
+        "none when they only continue or illustrate an existing point. "
         "Return only NEW items as JSON."
     )
 
@@ -427,6 +439,7 @@ __all__ = [
     "_substitute_names",
     "append_new_items",
     "format_stamp",
+    "key_point_cap",
     "normalize_item",
     "parse_sections",
     "parse_stamp_prefix",

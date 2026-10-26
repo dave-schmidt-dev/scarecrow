@@ -157,7 +157,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
-- When only one person speaks in a recording, live and after-Stop summaries no longer put that person's name in front of every point. A live point that already has its own subject ("Students asked about Lab 4") no longer shows a speaker name in front of it.
+- When fewer than two speakers are named, the live summary no longer puts a name in front of every point; the after-Stop summary does the same when one speaker is labeled. A live point that already has its own subject ("Students asked about Lab 4") no longer shows a speaker name in front of it.
+- The live summary no longer reads like a line-by-line copy of the transcript. Each update now adds key points in proportion to how much was said: one for a short stretch, up to three for a long one. Decisions, actions and questions are never cut to fit.
 - References no longer shows "recording source is unavailable" while recording when References is turned off.
 - When the speech service falls behind during a recording, the "missed some audio" warning now clears once live transcription resumes, instead of staying red until Stop. It no longer says "failed after retries".
 - The Context, Notes and Task text boxes now have a visible border, so they no longer blend into the help text above them.

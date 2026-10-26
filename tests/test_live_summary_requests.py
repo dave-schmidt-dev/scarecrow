@@ -1,6 +1,7 @@
 """Bounded jobs, strict contracts and finite poison/transport handling."""
 
 import json
+import logging
 
 import pytest
 
@@ -32,6 +33,7 @@ from scarecrow.live_summary_sections import (
     PASS_A_SYSTEM_UNATTRIBUTED,
     _build_pass_a_prompt,
     _Line,
+    key_point_cap,
 )
 from tests.test_live_summary import FakeChild, batch, sections
 from tests.test_live_summary_activity import bound
@@ -571,13 +573,14 @@ def test_unmapped_marker_output_is_accepted_end_to_end(tmp_path):
     assert "invalid_output" not in scheduler._warnings
 
 
-def test_single_voice_recording_asks_for_no_attribution(tmp_path):
+def test_one_named_speaker_asks_for_no_attribution(tmp_path):
+    # A class: one named lecturer plus a few lines diarized to an unnamed voice.
     child = FakeChild([json.dumps(batch("Lab 4 is due Friday."))])
     scheduler, _, _, _, _ = bound(tmp_path, child)
     scheduler._entries = [("line_0", "sys"), ("line_1", "sys")]
     scheduler._speaker_ops = [
         _detect("ls:1", "DrBoyce"),
-        {**_detect("ls:1", "DrBoyce"), "entry_id": "line_1"},
+        {**_detect("ls:3"), "entry_id": "line_1"},
     ]
     scheduler._pending_lines = [
         _Line("line_0", "sys", "lab four is due", 1),
@@ -587,6 +590,32 @@ def test_single_voice_recording_asks_for_no_attribution(tmp_path):
     system, prompt = child.prompts[0]
     assert system == PASS_A_SYSTEM_UNATTRIBUTED
     assert "[S:" not in prompt and "DrBoyce" not in prompt
+
+
+@pytest.mark.parametrize(
+    ("words", "cap"), [(1, 1), (149, 1), (150, 2), (299, 2), (300, 3), (900, 3)]
+)
+def test_key_point_cap_scales_with_words(words, cap):
+    assert key_point_cap([_Line("a", "sys", "w " * words, 1)]) == cap
+
+
+def test_short_update_keeps_one_key_point(tmp_path, caplog):
+    reply = batch("")
+    reply["key_points"] = ["First point.", "Second point.", "Third point."]
+    reply["action_items"] = ["Submit lab 4.", "Read chapter 6."]
+    child = FakeChild([json.dumps(reply)])
+    scheduler, _, _, _, _ = bound(tmp_path, child)
+    scheduler._entries = [("line_0", "sys")]
+    scheduler._pending_lines = [_Line("line_0", "sys", "short lecture line", 4)]
+    with caplog.at_level(logging.DEBUG, logger="scarecrow.live_summary_requests"):
+        scheduler._refresh_once(scheduler._generation)
+    assert "Return at most 1 key_points" in child.prompts[0][1]
+    stored = scheduler._stored_state
+    assert [item["text"] for item in stored["key_points"]] == ["First point."]
+    # Commitments are never trimmed to fit the allowance.
+    assert len(stored["action_items"]) == 2
+    assert "kept 1 of 3 key points" in caplog.text
+    assert "Second point" not in caplog.text
 
 
 def _detect(speaker_id, name=None, **extra):
@@ -619,10 +648,14 @@ def test_automatic_library_speaker_keeps_attribution_with_content_first_display(
     marked["decisions"] = ["[S:ls:1] Confirm Friday."]
     child = FakeChild([json.dumps(marked)])
     scheduler, _, _, _, events = bound(tmp_path, child)
-    # A second, unnamed voice keeps attribution meaningful.
+    # A second named voice keeps attribution meaningful.
     scheduler._entries = [("line_0", "mic"), ("line_1", "sys")]
-    scheduler._speaker_ops = [_detect("ls:1", "Alice")]
-    scheduler._pending_lines = [_Line("line_0", "mic", "new words", 4)]
+    scheduler._speaker_ops = [
+        _detect("ls:1", "Alice"),
+        {**_detect("ls:2", "Blake"), "entry_id": "line_1"},
+    ]
+    # Long enough to allow two key points.
+    scheduler._pending_lines = [_Line("line_0", "mic", "new words " * 80, 4)]
     scheduler._refresh_once(scheduler._generation)
     system, prompt = child.prompts[0]
     assert system == PASS_A_SYSTEM
@@ -633,7 +666,8 @@ def test_automatic_library_speaker_keeps_attribution_with_content_first_display(
         "[S:ls:1]: Confirm Friday."
     )
     names, canonical = scheduler._name_index()
-    assert names == {"ls:1": "Alice"} and canonical("ls:1") == "ls:1"
+    assert names == {"ls:1": "Alice", "ls:2": "Blake"}
+    assert canonical("ls:1") == "ls:1"
     displayed = events[-1]["sections"]
     assert [item["text"] for item in displayed["key_points"]] == [
         "Ship Friday.",

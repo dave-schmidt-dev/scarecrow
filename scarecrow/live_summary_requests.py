@@ -599,6 +599,7 @@ class LiveSummaryRequestMixin:
             PASS_A_SYSTEM_UNATTRIBUTED,
             _build_pass_a_prompt,
             append_new_items,
+            key_point_cap,
         )
 
         with self._lock:
@@ -624,10 +625,9 @@ class LiveSummaryRequestMixin:
                 for identity, name in global_speaker_names.items()
                 if identity in selected_identities
             }
-            # One voice in the whole recording: attribution says nothing, and
-            # a name on every item reads as noise, so the model gets no names.
-            single_voice = len(set(speaker_ids.values()) | selected_identities) <= 1
-            prompt_names = {} if single_voice else speaker_names
+            # With fewer than two named speakers attribution tells no one apart,
+            # and a name on every item reads as noise, so the model gets none.
+            prompt_names = speaker_names if len(global_speaker_names) > 1 else {}
             contexts = _context_revisions(annotation_revisions(self._annotation_events))
             context_notes = [
                 {"annotation_id": identity, "text": note.get("text", "")}
@@ -673,6 +673,13 @@ class LiveSummaryRequestMixin:
                 append_reject_record(self._session_dir, category, raw, OUTPUT_BYTES)
                 self._record_rejection(anchor, category, selected)
                 return False
+            cap = key_point_cap(selected)
+            points = parsed.get("key_points")
+            if isinstance(points, list) and len(points) > cap:
+                log.debug(
+                    "Live summary Pass A kept %d of %d key points", cap, len(points)
+                )
+                parsed = {**parsed, "key_points": points[:cap]}
             current_selected = [
                 line
                 for line in self._pending_lines
