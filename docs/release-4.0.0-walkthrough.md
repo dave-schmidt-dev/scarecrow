@@ -5,11 +5,11 @@ One session at the Mac on the installed release candidate. Supersedes running
 (marked `ATTEND n`). Mark each line pass, or note what you saw; an agent files
 failures as blockers or `## Next release` lines.
 
-- **Version:** Scarecrow 4.0.0 (Mac app 0.6.0, build 48).
+- **Version:** Scarecrow 4.0.0 (Mac app 0.6.0, build 49).
   Major because 3.0.0's documented `mlx` summarizer backend and
   `SCARECROW_SUMMARIZER_MLX_MODEL_ID` setting were removed (an old `mlx`
   setting now uses the GGUF model).
-- **Candidate:** app source at commit `0fee0bbf`, installed 2026-10-26 19:49 (later commits change only tests and docs). Sidebar must show `0.6.0 (48)`.
+- **Candidate:** commit `a8fd506f`, installed 2026-10-27 19:38. Sidebar must show `0.6.0 (49)`.
 - **Setup:** a podcast or YouTube video as system audio; speakers on (not
   headphones) unless a line says otherwise.
 - **Agent-only before you start:** headless gates and the one screen-seizing
@@ -51,6 +51,7 @@ failures as blockers or `## Next release` lines.
 
 1. ATTEND 11 / CLASS-SUMMARY-NAMES: Overview and Key points have no "Name:" prefixes; quotes and task owners keep names.
 2. Rename a speaker mid-call; summary names follow after the next refresh.
+   While recording, change Context → Meeting type to Class; the next refresh and the after-Stop summary use it.
 3. With only one named speaker, points are not each prefixed or attributed to that name.
 4. Key points do not repeat the transcript line by line: a short update adds at most one point, and a continuing thought adds none.
 5. ATTEND 12 / FEAT-PRIOR-CONTEXT: link an earlier recording; suggestions appear, only confirmed links feed the summary, a denial persists, removing a link works.
