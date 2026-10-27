@@ -171,8 +171,9 @@ def test_structural_budgets_fail_closed() -> None:
         # plus the review_timed_out parameter and field on the same finish event,
         # plus 14 planned archive component-job hooks in core; its independent
         # implementation is bounded to 500 lines above like archive_operations;
-        # plus the approved, exactly eight-line prior-context dispatch hook.
-        <= 1840
+        # plus the approved, exactly eight-line prior-context dispatch hook,
+        # plus the mid-recording meeting_type branch and its null capture stub.
+        <= 1853
     )
     assert (
         len((ROOT / "scarecrow/batching.py").read_text(encoding="utf-8").splitlines())

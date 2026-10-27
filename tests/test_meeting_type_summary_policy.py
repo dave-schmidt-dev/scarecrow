@@ -303,3 +303,24 @@ def test_targeted_correction_uses_and_freezes_parent_recording_type(
     )
     assert policy in system
     assert "MUTATED CURRENT POLICY" not in system
+
+
+def test_generation_inputs_use_changed_meeting_type_from_events(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "changed-type"
+    root.mkdir()
+    store, session, job = synthetic(root, segments=False)
+    events = [
+        {"type": "session_start", "schema_version": 1, "meeting_type": "general"},
+        {"type": "transcript", "text": "First synthetic segment.", "source": "sys"},
+        {"type": "meeting_type", "meeting_type": "class", "elapsed": 10},
+    ]
+    (session / "transcript.jsonl").write_text(
+        "".join(json.dumps(e) + "\n" for e in events), encoding="utf-8"
+    )
+    admission = _admission(store, job, admission_id="class-after-change")
+    value = admission.to_dict()
+    assert value["meeting_type"] == "class"
+    policy = summary_policy("class")
+    assert any(policy in prompt["system"] for prompt in admission_prompts(value))

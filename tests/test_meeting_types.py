@@ -150,3 +150,50 @@ def test_invalid_runtime_type_fails_before_session_factory_or_config() -> None:
     with pytest.raises(ValueError, match="meeting_type"):
         MonitoringMixin._make_session(owner, {"meeting_type": "seminar"})
     assert not called
+
+
+def test_meeting_type_from_events_latest_valid_event_wins() -> None:
+    events: list[object] = [
+        {"type": "session_start", "meeting_type": "general"},
+        {"type": "note", "text": "a note"},
+        {"type": "meeting_type", "meeting_type": "class"},
+        {"type": "transcript", "text": "hello"},
+        {"type": "meeting_type", "meeting_type": "work"},
+    ]
+    assert meeting_type_from_events(events) == "work"
+
+    # Invalid meeting_type events are ignored; last valid still wins
+    events.append({"type": "meeting_type", "meeting_type": "bogus"})
+    events.append({"type": "meeting_type", "meeting_type": None})
+    events.append({"type": "meeting_type", "meeting_type": 42})
+    assert meeting_type_from_events(events) == "work"
+
+    # Can change back to general
+    events.append({"type": "meeting_type", "meeting_type": "general"})
+    assert meeting_type_from_events(events) == "general"
+
+
+def test_runtime_meeting_type_command_validation() -> None:
+    cmd = RuntimeCommand.from_message(
+        {"command": "meeting_type", "payload": {"meeting_type": "work"}}
+    )
+    assert cmd.name is CommandName.MEETING_TYPE
+    assert cmd.payload["meeting_type"] == "work"
+
+    cmd_class = RuntimeCommand.from_message(
+        {"command": "meeting_type", "payload": {"meeting_type": "class"}}
+    )
+    assert cmd_class.payload["meeting_type"] == "class"
+
+    with pytest.raises(ValueError, match="meeting_type"):
+        RuntimeCommand.from_message(
+            {"command": "meeting_type", "payload": {"meeting_type": "invalid"}}
+        )
+
+    with pytest.raises(ValueError, match="meeting_type"):
+        RuntimeCommand.from_message({"command": "meeting_type", "payload": {}})
+
+    with pytest.raises(ValueError, match="meeting_type"):
+        RuntimeCommand.from_message(
+            {"command": "meeting_type", "payload": {"meeting_type": 123}}
+        )

@@ -51,7 +51,11 @@ from scarecrow.live_summary_sections import (
 )
 from scarecrow.live_transcript_format import LiveTranscriptFormatMixin
 from scarecrow.live_transcript_projection import project_document
-from scarecrow.meeting_types import meeting_type_from_events, summary_policy
+from scarecrow.meeting_types import (
+    MEETING_TYPES,
+    meeting_type_from_events,
+    summary_policy,
+)
 
 log = logging.getLogger(__name__)
 
@@ -355,6 +359,12 @@ class LiveSummaryScheduler(
                 elif event_type in _ANNOTATION_TYPES:
                     self._annotation_events.append(event)
                     self._annotation_dirty = True
+                elif event_type == "meeting_type":
+                    raw_type = event.get("meeting_type")
+                    if isinstance(raw_type, str):
+                        normalized = raw_type.strip().lower()
+                        if normalized in MEETING_TYPES:
+                            self._meeting_type = normalized
             self._line_index = line_index
 
     def _poll_speaker_ops(self) -> None:

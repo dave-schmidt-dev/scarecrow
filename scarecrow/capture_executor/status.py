@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from scarecrow.annotations import active_annotations, project_annotations
+from scarecrow.meeting_types import normalize_meeting_type
 
 from .primitives import (
     ANNOTATION_TAGS,
@@ -73,6 +74,23 @@ class StatusMixin:
             self._annotation_history.append(event)
             self._annotation_revision += 1
             self._refresh_active_annotations(session)
+        return event
+
+    def set_meeting_type(self, meeting_type: str) -> object:
+        """Persist a runtime meeting type change in canonical JSONL."""
+        normalized = normalize_meeting_type(meeting_type, strict=True)
+        with self._lock:
+            session = self._session
+            if not self._recording or session is None:
+                raise RuntimeError("capture is not active")
+            event = {
+                "type": "meeting_type",
+                "meeting_type": normalized,
+                "elapsed": int(self.elapsed),
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+            session.append_event(event)
+            session.force_flush()
         return event
 
     def update_annotation(

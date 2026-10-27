@@ -624,6 +624,10 @@
               "live_summary_snapshot"
             ],
             [
+              "MEETING_TYPE",
+              "meeting_type"
+            ],
+            [
               "MUTE",
               "mute"
             ],

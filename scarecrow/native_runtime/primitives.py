@@ -107,6 +107,9 @@ class NullCaptureOwner(CaptureControlsMixin):
     def force_flush(self) -> object:
         return None
 
+    def set_meeting_type(self, meeting_type: str) -> object:
+        return {"meeting_type": meeting_type}
+
     def set_muted(self, source: str, muted: bool) -> object:
         return {"source": source, "muted": muted}
 

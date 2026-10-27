@@ -410,6 +410,16 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin):
                 "result": result,
                 **roster,
             }
+        if name is CommandName.MEETING_TYPE:
+            # RuntimeCommand already validated the value strictly.
+            self._require_state(
+                {RuntimeState.RECORDING, RuntimeState.PAUSED}, name.value
+            )
+            meeting_type = payload["meeting_type"]
+            result = self._call_capture_with("set_meeting_type", meeting_type)
+            with self._lock:
+                self._active_payload["meeting_type"] = meeting_type
+            return {"meeting_type": meeting_type, "result": result}
         if name is CommandName.SPEAKER_RECALL:
             self._require_state(
                 {RuntimeState.RECORDING, RuntimeState.PAUSED}, "recall speakers"

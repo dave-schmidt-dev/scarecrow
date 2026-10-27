@@ -44,6 +44,7 @@ class CaptureExecutor:
         stop: Callable[..., object] | None = None,
         discard: Callable[..., object] | None = None,
         append_annotation: Callable[..., object] | None = None,
+        set_meeting_type: Callable[..., object] | None = None,
         force_flush: Callable[..., object] | None = None,
         set_muted: Callable[..., object] | None = None,
         set_gain: Callable[..., object] | None = None,
@@ -83,6 +84,7 @@ class CaptureExecutor:
             "stop": stop,
             "discard": discard or stop,
             "append_annotation": append_annotation,
+            "set_meeting_type": set_meeting_type,
             "force_flush": force_flush,
             "set_muted": set_muted,
             "set_gain": set_gain,
@@ -455,6 +457,12 @@ class CaptureExecutor:
         if callback is None:
             raise RuntimeError("force flush is unavailable")
         return self._invoke_operation_callback("force_flush")
+
+    def set_meeting_type(self, meeting_type: str) -> object:
+        callback = self._operation_callbacks["set_meeting_type"]
+        if callback is None:
+            raise RuntimeError("meeting type control is unavailable")
+        return self._invoke_operation_callback("set_meeting_type", meeting_type)
 
     def set_muted(self, source: str, muted: bool) -> object:
         callback = self._operation_callbacks["set_muted"]

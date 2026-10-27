@@ -30,11 +30,13 @@ struct ScarecrowPriorContextBanner: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .layoutPriority(1)
                 Button("Connect") { Task { await model.connect() } }
+                    .fixedSize()
                     .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
                     .focusable(false)
                     .disabled(model.isDeciding)
                     .accessibilityIdentifier("scarecrow.priorContext.banner.connect")
                 Button("Not related") { Task { await model.notRelated() } }
+                    .fixedSize()
                     .buttonStyle(ScarecrowMacActionButtonStyle())
                     .focusable(false)
                     .disabled(model.isDeciding)

@@ -398,7 +398,7 @@ def test_annotation_pane_stays_closed_without_an_active_session() -> None:
         )
     ]
     assert "let canStage = model.canStageMeetingType" in context_picker_body
-    assert "enabled: canStage" in context_picker_body
+    assert "enabled: canStage || isRecording" in context_picker_body
     assert "model.stageMeetingType(type)" in context_picker_body
     assert "model.createAnnotation" not in context_picker_body
     assert "model.updateAnnotation" not in context_picker_body

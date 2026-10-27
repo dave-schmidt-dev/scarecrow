@@ -208,6 +208,49 @@ extension ScarecrowLocalRecorderViewModel {
         }
     }
 
+    /// Changes the meeting type for the active recording or stages it for the next one.
+    public func changeMeetingType(_ type: ScarecrowMeetingType) {
+        if canStageMeetingType {
+            stageMeetingType(type)
+        } else if canAnnotate {
+            changeRecordingMeetingType(type)
+        }
+    }
+
+    /// Changes the meeting type for the active recording.
+    public func changeRecordingMeetingType(
+        _ type: ScarecrowMeetingType,
+        onSuccess: (@MainActor () -> Void)? = nil,
+        onFailure: (@MainActor () -> Void)? = nil
+    ) {
+        guard canAnnotate else { return }
+        guard (recordingMeetingType ?? .general) != type else { return }
+        let requestEpoch = annotationEpoch
+        command(
+            "meeting_type",
+            payload: [
+                "meeting_type": type.rawValue,
+            ],
+            reportFailure: false,
+            onFailure: { [weak self] in
+                guard let self, requestEpoch == self.annotationEpoch else { return }
+                self.annotationNoticeIsError = true
+                self.annotationNotice = "Couldn’t update meeting type. Check the recorder and try again."
+                onFailure?()
+            },
+            onSuccess: { [weak self] in
+                guard let self, requestEpoch == self.annotationEpoch else { return }
+                self.recordingMeetingType = type
+                self.showAnnotationSuccessNotice("Meeting type updated.")
+                onSuccess?()
+            }
+        )
+    }
+
+    public func setRecordingMeetingType(_ type: ScarecrowMeetingType) {
+        changeRecordingMeetingType(type)
+    }
+
     private func beginAnnotationMutation(label: String) -> Bool {
         guard !isAnnotationMutationInFlight else { return false }
         isAnnotationMutationInFlight = true
@@ -279,7 +322,7 @@ extension ScarecrowLocalRecorderViewModel {
     private static let diagnosticCommandNames: Set<String> = [
         "annotations", "annotation_create", "annotation_delete", "annotation_update",
         "context", "discard", "discard_processing", "flush", "gain", "input_devices",
-        "mute", "note", "pause", "recover", "resume", "skip_processing", "speaker",
+        "meeting_type", "mute", "note", "pause", "recover", "resume", "skip_processing", "speaker",
         "speaker_recall", "start", "stop", "stop_without_summary", "switch_input", "task",
     ]
 

@@ -55,6 +55,7 @@ class CommandName(StrEnum):
     NOTE = "note"
     CONTEXT = "context"
     TASK = "task"
+    MEETING_TYPE = "meeting_type"
     SPEAKER = "speaker"
     ANNOTATION_UPDATE = "annotation_update"
     ANNOTATION_DELETE = "annotation_delete"
@@ -377,9 +378,17 @@ class RuntimeCommand:
     version: int = RUNTIME_VERSION
 
     def __post_init__(self) -> None:
-        """Reject invalid meeting types before a START command reaches capture."""
+        """Reject invalid meeting types before a START or MEETING_TYPE
+        command reaches capture.
+        """
         if self.name is CommandName.START and "mic_speaker_defaults" in self.payload:
             normalize_mic_speaker_defaults(self.payload["mic_speaker_defaults"])
+        if self.name is CommandName.MEETING_TYPE:
+            value = self.payload.get("meeting_type")
+            if not isinstance(value, str):
+                raise ValueError("meeting_type must be one of: general, class, work")
+            normalize_meeting_type(value, strict=True)
+            return
         if self.name is not CommandName.START or "meeting_type" not in self.payload:
             return
         value = self.payload["meeting_type"]

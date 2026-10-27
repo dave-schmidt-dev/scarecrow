@@ -236,6 +236,20 @@ final class ScarecrowPriorContextTests: XCTestCase {
         XCTAssertFalse((window.firstResponder as? NSView)?.isDescendant(of: banner) ?? false)
     }
 
+    /// The flexible title must not squeeze the decision buttons to unlabeled slivers.
+    func testBannerButtonsKeepTheirLabelsBesideALongTitle() async {
+        let service = FakePriorContextService()
+        service.candidates = [candidate("a", "IT530 Session with a long synthetic title that needs two lines")]
+        let model = capture(service)
+        await model.refresh(token: 1)
+        XCTAssertNotNil(model.suggestion)
+        let banner = NSHostingView(rootView: ScarecrowPriorContextBanner(model: model).frame(width: 620))
+        banner.layoutSubtreeIfNeeded()
+        let height = banner.fittingSize.height
+        XCTAssertGreaterThan(height, 0)
+        XCTAssertLessThanOrEqual(height, 90, "The buttons wrapped their labels into a tall banner")
+    }
+
     func testRemoveIsADenialWithUndoAndIsNotResuggested() async {
         let service = FakePriorContextService()
         let linked = candidate("a")

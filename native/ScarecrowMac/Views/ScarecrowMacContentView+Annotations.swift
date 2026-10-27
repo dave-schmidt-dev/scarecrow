@@ -359,20 +359,27 @@ extension ScarecrowMacContentView {
 
     private var contextMeetingTypeSection: some View {
         let canStage = model.canStageMeetingType
-        let selection = canStage ? model.nextMeetingType : model.recordingMeetingType
+        let isRecording = model.canAnnotate
+        let selection: ScarecrowMeetingType? = canStage
+            ? model.nextMeetingType
+            : (isRecording ? (model.recordingMeetingType ?? .general) : model.recordingMeetingType)
         return VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             Text(canStage ? "Meeting type for the next recording" : "Meeting type for this recording")
                 .scarecrowFont(ScarecrowFont.label)
                 .foregroundStyle(Color.scarecrowTextPrimary)
             ScarecrowMeetingTypePicker(
                 selection: selection,
-                enabled: canStage,
+                enabled: canStage || isRecording,
                 identifierPrefix: "scarecrow.annotation-pane.meetingType",
                 accessibilityLabel: canStage
                     ? "Meeting type for next recording"
                     : "Meeting type for this recording"
             ) { type in
-                model.stageMeetingType(type)
+                if canStage {
+                    model.stageMeetingType(type)
+                } else if isRecording {
+                    model.changeRecordingMeetingType(type)
+                }
             }
             if let selection {
                 Text(selection.summaryFocusHint)

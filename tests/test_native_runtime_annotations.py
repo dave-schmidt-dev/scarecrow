@@ -452,3 +452,61 @@ def test_annotation_validation_and_invalid_state_are_typed() -> None:
         runtime.dispatch(command("note", "oversized", text=oversized)).error_code.value
         == "invalid_command"
     )
+
+
+def test_meeting_type_command_lifecycle_and_persistence(tmp_path) -> None:
+    session = _HeadlessSession(tmp_path)
+    owner = ScarecrowHeadlessCaptureOwner(
+        transcriber=_HeadlessTranscriber(),
+        session_factory=lambda **_kwargs: session,
+        recorder_factory=lambda **_kwargs: _HeadlessResource(),
+        aec_factory=lambda **_kwargs: _HeadlessResource(),
+        batch_factory=lambda **_kwargs: _HeadlessBatch(),
+        sys_audio=False,
+    )
+    runtime = RuntimeCoordinator(capture=owner)
+
+    # 1. Rejected when idle (outside recording)
+    idle_resp = runtime.dispatch(command("meeting_type", meeting_type="class"))
+    assert not idle_resp.ok
+    assert idle_resp.error_code == RuntimeErrorCode.INVALID_STATE
+
+    # Start recording
+    assert runtime.dispatch(command("start", surface="native")).ok
+
+    # 2. Rejects bad meeting_type value
+    bad_resp = runtime.dispatch(
+        {"command": "meeting_type", "payload": {"meeting_type": "invalid"}}
+    )
+    assert not bad_resp.ok
+    assert bad_resp.error_code == RuntimeErrorCode.INVALID_COMMAND
+
+    # 3. Accepted while recording
+    rec_resp = runtime.dispatch(command("meeting_type", meeting_type="class"))
+    assert rec_resp.ok
+    assert rec_resp.payload["meeting_type"] == "class"
+
+    mt_events = [e for e in session.events if e.get("type") == "meeting_type"]
+    assert len(mt_events) == 1
+    assert mt_events[0]["meeting_type"] == "class"
+    assert isinstance(mt_events[0]["elapsed"], int)
+    assert "T" in mt_events[0]["timestamp"]
+
+    # 4. Accepted while paused
+    assert runtime.dispatch(command("pause")).ok
+    paused_resp = runtime.dispatch(command("meeting_type", meeting_type="work"))
+    assert paused_resp.ok
+    assert paused_resp.payload["meeting_type"] == "work"
+
+    mt_events = [e for e in session.events if e.get("type") == "meeting_type"]
+    assert len(mt_events) == 2
+    assert mt_events[1]["meeting_type"] == "work"
+
+    # 5. Rejected after stop (processing/stopped state)
+    assert runtime.dispatch(command("stop")).ok
+    stopped_resp = runtime.dispatch(command("meeting_type", meeting_type="general"))
+    assert not stopped_resp.ok
+    assert stopped_resp.error_code in {
+        RuntimeErrorCode.INVALID_STATE,
+        RuntimeErrorCode.BUSY,
+    }

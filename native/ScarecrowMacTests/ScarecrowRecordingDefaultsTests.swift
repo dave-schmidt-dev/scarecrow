@@ -219,4 +219,70 @@ final class ScarecrowRecordingDefaultsRetryTests: XCTestCase {
             #"mic:"Manual Choice" sys:"Room Guest""#,
             "An explicit mic row still overrides the saved default")
     }
+
+    func testChangingMeetingTypeWhileRecordingSendsBridgeCommandAndUpdatesModel() async throws {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true)
+        )
+        bridge.emitConnection(.connected)
+
+        // 1. Before Start: choosing a type only stages it for the next recording
+        XCTAssertTrue(model.canStageMeetingType)
+        XCTAssertNil(model.recordingMeetingType)
+        model.changeMeetingType(.work)
+        XCTAssertEqual(model.stagedMeetingType, .work)
+        XCTAssertEqual(model.nextMeetingType, .work)
+        XCTAssertNil(model.recordingMeetingType)
+        XCTAssertTrue(bridge.commands.isEmpty, "Staging before Start must not send bridge commands")
+
+        // 2. Start recording
+        bridge.beforeCommandReturns = { command in
+            if command == "start" {
+                bridge.emit(.init(
+                    name: "meter", state: .recording, text: nil, source: nil,
+                    micLevel: 0.1, systemLevel: 0.1, elapsed: 1, decision: nil))
+            }
+        }
+        model.start()
+        await waitUntil { model.canAnnotate }
+        XCTAssertEqual(model.recordingMeetingType, .work)
+
+        // 3. While recording: choosing Class sends meeting_type command with payload class and updates recordingMeetingType
+        model.changeMeetingType(.classSession)
+        await waitUntil {
+            bridge.commands.contains { $0.name == "meeting_type" } && model.recordingMeetingType == .classSession
+        }
+        let mtCommand = try XCTUnwrap(bridge.commands.first { $0.name == "meeting_type" })
+        XCTAssertEqual(mtCommand.payload["meeting_type"], "class")
+        XCTAssertEqual(model.recordingMeetingType, .classSession)
+    }
+
+    func testChangingMeetingTypeFailureKeepsOldValueAndSurfacesError() async throws {
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true)
+        )
+        bridge.emitConnection(.connected)
+        bridge.beforeCommandReturns = { command in
+            if command == "start" {
+                bridge.emit(.init(
+                    name: "meter", state: .recording, text: nil, source: nil,
+                    micLevel: 0.1, systemLevel: 0.1, elapsed: 1, decision: nil))
+            }
+        }
+        model.start()
+        await waitUntil { model.canAnnotate }
+        model.recordingMeetingType = .general
+
+        bridge.commandErrors["meeting_type"] = ScarecrowBridgeClientError.commandFailed("synthetic refusal")
+        model.changeMeetingType(.classSession)
+        await waitUntil { model.annotationNoticeIsError }
+
+        XCTAssertEqual(model.recordingMeetingType, .general, "Failure must keep old meeting type")
+        XCTAssertTrue(model.annotationNoticeIsError)
+        XCTAssertNotNil(model.annotationNotice)
+    }
 }

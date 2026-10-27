@@ -82,6 +82,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - One-pass allowlisted summary templates, exact stored-request inspection (paged, digest-bound cursors) and a context plan that rejects overflow, chunks oversized input losslessly and synthesizes hierarchically without truncation; the Mac detail version list shows exact requests.
 
 ### Changed
+- The meeting type can be changed during a recording from Context; the live summary and the after-Stop summary use the latest choice.
 - In Recording detail, Escape now cancels an edit and puts the text back even after it was saved as a draft, instead of telling you to finish and use Undo. An open edit is also finished when you pick another recording, switch to another window or app, or stop typing for a minute. There is one Saved status and one Undo button, in the header; the two extra Undo buttons lower on the page are gone. Undo works while an edit is open (it cancels that edit) and, after a summary or task edit, puts the previous summary back.
 - The summary in Recording detail now shows formatted, section by section. Clicking a section edits just that section; the rest of the summary stays as it was.
 - Tasks in Recording detail are now rows instead of one text box. Each row has a done checkbox, an owner you can pick from the recording's participants and speakers (or type), the task text, and buttons to remove it or add a row below. Return adds a new row. Edits save and finish the same way as summary edits, and Undo puts the previous tasks back.
@@ -157,6 +158,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- The earlier-recording suggestion during Capture shows its Connect and Not related labels again; a long title had squeezed both buttons to unlabeled bars.
 - When fewer than two speakers are named, the live summary no longer puts a name in front of every point; the after-Stop summary does the same when one speaker is labeled. A live point that already has its own subject ("Students asked about Lab 4") no longer shows a speaker name in front of it.
 - The live summary no longer reads like a line-by-line copy of the transcript. Each update now adds key points in proportion to how much was said: one for a short stretch, up to three for a long one. Decisions, actions and questions are never cut to fit.
 - References no longer shows "recording source is unavailable" while recording when References is turned off.

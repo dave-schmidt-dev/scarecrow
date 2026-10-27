@@ -15,6 +15,17 @@ from scarecrow.live_summary_context import (
 )
 from scarecrow.live_summary_requests import parse_output
 from scarecrow.live_summary_sections import _replace_placeholders, _substitute_names
+from tests._live_summary_scheduler_rig import (
+    FakeChild,
+    append_event,
+    batch,
+    make_session,
+    scheduler_for,
+    start,
+    transcript_event,
+    wait_for,
+    words,
+)
 
 AVERY = {"a": "Avery"}
 
@@ -433,3 +444,40 @@ def test_content_first_alias_rename_and_rebase_preserve_canonical_source():
         }
         assert display["key_points"][1]["text"] == f"{name}'s notes are due."
     assert json.dumps(source, sort_keys=True) == before
+
+
+def test_live_summary_tailing_updates_meeting_type_for_prompt(tmp_path: Path) -> None:
+    directory = make_session(tmp_path)
+    append_event(directory, {"type": "session_start", "meeting_type": "general"})
+    summary = json.dumps(batch("first"))
+    child = FakeChild([summary, summary, summary])
+    scheduler, _ = scheduler_for(child, refresh_interval=0.1)
+    events: list = []
+    start(scheduler, directory, events)
+    try:
+        append_event(directory, transcript_event(words(75)))
+        wait_for(lambda: events)
+        assert scheduler._meeting_type == "general"
+        assert len(child.prompts) == 1
+        system_prompt_0, _ = child.prompts[0]
+        assert "Meeting type summary priorities:" not in system_prompt_0
+
+        # Append meeting_type event
+        append_event(
+            directory,
+            {
+                "type": "meeting_type",
+                "meeting_type": "class",
+                "elapsed": 12,
+                "timestamp": "2026-10-27T19:00:00",
+            },
+        )
+        append_event(directory, transcript_event(words(75)))
+        wait_for(lambda: len(events) >= 2)
+        assert scheduler._meeting_type == "class"
+        assert len(child.prompts) >= 2
+        system_prompt_1, _ = child.prompts[1]
+        assert "Meeting type summary priorities:" in system_prompt_1
+        assert "tests, exams, quizzes" in system_prompt_1
+    finally:
+        scheduler.end()

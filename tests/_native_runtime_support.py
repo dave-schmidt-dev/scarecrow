@@ -45,6 +45,10 @@ class FakeCapture:
         self.calls.append(("discard", None))
         return "discarded"
 
+    def set_meeting_type(self, meeting_type: str) -> object:
+        self.calls.append(("set_meeting_type", meeting_type))
+        return {"meeting_type": meeting_type}
+
 
 class _HeadlessSession:
     def __init__(self, tmp_path) -> None:
