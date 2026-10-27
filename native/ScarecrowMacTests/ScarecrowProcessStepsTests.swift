@@ -238,10 +238,8 @@ final class ScarecrowProcessStepsTests: XCTestCase {
         XCTAssertEqual(ScarecrowProcessStepRow.mark(for: .running, reduceMotion: true), .still)
 
         let running = [StepWire.model(.diarize, .running, elapsed: 8.0)]
-        let moving = mount(ScarecrowProcessStepsView(steps: running, reduceMotion: false))
-        await drain(moving)
-        XCTAssertNotNil(try StepPixels(moving).bounds(of: StepPixels.ink(.scarecrowAccent)),
-                        "The running step shows its approved motif")
+        let movingDrawn = try await accentAppears { ScarecrowProcessStepsView(steps: running, reduceMotion: false) }
+        XCTAssertTrue(movingDrawn, "The running step shows its approved motif")
         let still = mount(ScarecrowProcessStepsView(steps: running, reduceMotion: true))
         await drain(still)
         let pixels = try StepPixels(still)
@@ -289,6 +287,19 @@ final class ScarecrowProcessStepsTests: XCTestCase {
             window.close()
         }
         return host
+    }
+
+    /// The moving motif follows the wall clock and fades out between cycles, so one frame can
+    /// land in the fade. Mount fresh frames until one draws it, within one cycle and a margin.
+    private func accentAppears(_ view: () -> ScarecrowProcessStepsView) async throws -> Bool {
+        let deadline = Date().addingTimeInterval((ScarecrowMotif.waitSearch.cycleMilliseconds ?? 4_800) / 1_000 + 1.5)
+        repeat {
+            let host = mount(view())
+            await drain(host)
+            if try StepPixels(host).bounds(of: StepPixels.ink(.scarecrowAccent)) != nil { return true }
+            try? await Task.sleep(for: .milliseconds(300))
+        } while Date() < deadline
+        return false
     }
 
     /// SwiftUI needs AppKit run-loop turns, not just Task yields, to build and draw.

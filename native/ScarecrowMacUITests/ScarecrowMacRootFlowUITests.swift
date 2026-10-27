@@ -363,8 +363,9 @@ final class ScarecrowMacRootFlowUITests: XCTestCase {
         }
         logSettingsScrollState("after-settings-navigation")
         attach("help.settings.after-navigation")
+        // Hittable is not enough: a field clipped at the window edge takes no click focus.
         for scroll in 0..<6 {
-            if path.exists && path.isHittable { break }
+            if path.exists && path.isHittable && settingsScroll.frame.contains(path.frame) { break }
             let deltaY: CGFloat = path.frame.midY > settingsScroll.frame.midY ? -180 : 180
             logSettingsScrollState("before-scroll-\(scroll + 1)")
             print("ROOT_HELP_SETTINGS_SCROLL_DIRECTION", scroll + 1, "deltaY=\(deltaY)")

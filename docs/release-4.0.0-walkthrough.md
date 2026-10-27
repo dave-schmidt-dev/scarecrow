@@ -5,16 +5,16 @@ One session at the Mac on the installed release candidate. Supersedes running
 (marked `ATTEND n`). Mark each line pass, or note what you saw; an agent files
 failures as blockers or `## Next release` lines.
 
-- **Version:** Scarecrow 4.0.0 (Mac app 0.6.0, build 45).
+- **Version:** Scarecrow 4.0.0 (Mac app 0.6.0, build 48).
   Major because 3.0.0's documented `mlx` summarizer backend and
   `SCARECROW_SUMMARIZER_MLX_MODEL_ID` setting were removed (an old `mlx`
   setting now uses the GGUF model).
-- **Candidate:** commit `b69f8f33`, installed 2026-10-21 15:45. Sidebar must show `0.6.0 (45)`.
+- **Candidate:** app source at commit `0fee0bbf`, installed 2026-10-26 19:49 (later commits change only tests and docs). Sidebar must show `0.6.0 (48)`.
 - **Setup:** a podcast or YouTube video as system audio; speakers on (not
   headphones) unless a line says otherwise.
 - **Agent-only before you start:** headless gates and the one screen-seizing
   `native_mvp_gate.py mac-ui` run on the candidate (covers GUI-CAPTURE-POINTER,
-  GUI-ROUTING-ROW, Help focus).
+  GUI-ROUTING-ROW, Help focus; its fixture now scrolls the path field fully into view).
 
 ## 1. Launch
 
@@ -51,15 +51,18 @@ failures as blockers or `## Next release` lines.
 
 1. ATTEND 11 / CLASS-SUMMARY-NAMES: Overview and Key points have no "Name:" prefixes; quotes and task owners keep names.
 2. Rename a speaker mid-call; summary names follow after the next refresh.
-3. ATTEND 12 / FEAT-PRIOR-CONTEXT: link an earlier recording; suggestions appear, only confirmed links feed the summary, a denial persists, removing a link works.
+3. With only one named speaker, points are not each prefixed or attributed to that name.
+4. Key points do not repeat the transcript line by line: a short update adds at most one point, and a continuing thought adds none.
+5. ATTEND 12 / FEAT-PRIOR-CONTEXT: link an earlier recording; suggestions appear, only confirmed links feed the summary, a denial persists, removing a link works.
 
 ## 5. Stop and Process
 
 1. Process shows steps (i of n, elapsed, motifs); repeat with Reduce Motion on (ATTEND 12 / FEAT-LOADING-ANIMATION).
 2. To stop: Pause, then press Process (or Shift-Cmd-S). Pause mid-sentence and Process; the recording opens fully and the last line is present.
 3. Press Skip then Discard during processing; the final state is Discarded with nothing half-processed.
-4. ATTEND 9: after summary review, Accept returns to Capture with Start ready; the recording and Summary appear in Recordings.
-5. ATTEND 10: summary does not stall (at most 3 batch retries).
+4. When Process asks you to name a speaker, the panel shows their talk time, source (Mic or System) and up to three of their lines.
+5. ATTEND 9: after summary review, Accept returns to Capture with Start ready; the recording and Summary appear in Recordings.
+6. ATTEND 10: summary does not stall (at most 3 batch retries).
 
 ## 6. Recordings library and playback
 
