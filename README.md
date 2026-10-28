@@ -1712,6 +1712,11 @@ model generation remain separate qualification work. `summary_requests/<id>.admi
 transcript, context, guidance and settings before worker launch; `<id>.jsonl` records
 actual calls. Completed checkpoint steps carry verified version/manifest/summary
 references, never a raw `summary.md` path. Recovery reuses those bytes and identity.
+After completed speaker stages, additive legacy name mappings can require a new
+immutable admission before generation. This transition retains the pinned model,
+context and guidance, refuses unrelated edits, and checkpoints the successor before
+using it. Earlier admissions and published summaries remain unchanged; recovery
+resumes the successor instead of repeatedly selecting the stale version.
 
 Summary and task review publish children, with the task mutator receiving only a
 disposable draft and frozen projected transcript. Markdown/HTML/PDF share the same

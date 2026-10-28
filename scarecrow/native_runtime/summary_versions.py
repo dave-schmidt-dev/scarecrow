@@ -59,6 +59,7 @@ from .summary_admission import (
 )
 from .summary_pages import summary_list_page, summary_request_page
 from .summary_regeneration import dispatch_summary_regeneration
+from .summary_successor import finalize_speaker_admission
 
 SUMMARY_COMMANDS = frozenset(
     {
@@ -459,6 +460,7 @@ def _run_native_pipeline(
             mark_completed("speaker_review")
 
     def resumable_summarize() -> Path | None:
+        nonlocal summary_admission
         check_processing_control()
         if "summarize" in completed:
             try:
@@ -467,6 +469,14 @@ def _run_native_pipeline(
                 raise NativePipelineIncompleteError(
                     "verified summary checkpoint missing"
                 ) from exc
+        if "speaker_review" in completed and not checkpoint.get(
+            "speaker_inputs_finalized"
+        ):
+            summary_admission = finalize_speaker_admission(
+                document_store, session_dir.name, summary_admission
+            )
+            checkpoint["speaker_inputs_finalized"] = True
+            write_checkpoint()
         result = summarize()
         check_processing_control()
         if result is not None:

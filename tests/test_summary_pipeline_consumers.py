@@ -100,6 +100,230 @@ def test_actual_pipeline_protects_originals_selects_task_child_and_resumes(
     assert not list(session.glob(".*.tmp"))
 
 
+def test_pipeline_re_admits_after_speaker_review_without_rereading_guidance(
+    tmp_path, monkeypatch
+):
+    store, session, job = synthetic(tmp_path)
+    (session / "speakers_segments.json").write_text(json.dumps({"segments": {}}))
+    admission = prepare_pipeline_admission(
+        store,
+        Session(session),
+        job,
+        context="frozen synthetic context",
+        task_guidance="frozen synthetic guidance",
+        context_budget=4096,
+    )
+    owner = ExistingOwner(FakeCompletion())
+    monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *a, **k: True)
+
+    def review_speakers(_directory, *_args, **_kwargs):
+        (session / "speakers_segments.json").write_text(
+            json.dumps({"segments": {"1": {"SPEAKER_00": "Reviewed Name"}}})
+        )
+        return True
+
+    monkeypatch.setattr(
+        "scarecrow.speaker_review.review_speakers_with_decisions", review_speakers
+    )
+    result = run(store, session, job, owner, admission)
+    checkpoint = json.loads((session / ".native-pipeline.json").read_text())
+    successor = load_admission(store, session.name, checkpoint["admission"])
+    assert successor.to_dict()["admission_id"] != admission.to_dict()["admission_id"]
+    assert successor.to_dict()["context"] == admission.to_dict()["context"]
+    assert successor.to_dict()["task_guidance"] == admission.to_dict()["task_guidance"]
+    assert successor.to_dict().get("prior_context") == admission.to_dict().get(
+        "prior_context"
+    )
+    assert checkpoint["speaker_inputs_finalized"] is True
+    assert read_summary_version(session, checkpoint["summary_version"]["version_id"])
+    current = store.load_document(session.name)
+    assert store.snapshot_for_job(
+        session.name, current.revision
+    ).selected_summary_version_id
+    calls = len(owner.llm.calls)
+    assert (
+        run(store, session, job, owner, admission).summary_path == result.summary_path
+    )
+    assert len(owner.llm.calls) == calls
+
+
+def test_failed_pre_speaker_admission_recovers_with_successor(tmp_path, monkeypatch):
+    store, session, job = synthetic(tmp_path)
+    (session / "speakers_segments.json").write_text(json.dumps({"segments": {}}))
+    admission = prepare_pipeline_admission(
+        store,
+        Session(session),
+        job,
+        context="frozen recovery context",
+        task_guidance="frozen recovery guidance",
+        context_budget=4096,
+    )
+    (session / "speakers_segments.json").write_text(
+        json.dumps({"segments": {"1": {"SPEAKER_00": "Reviewed Name"}}})
+    )
+    owner = ExistingOwner(FakeCompletion())
+    first = generate_summary_version(
+        store, admission, owner=owner, select=True, pdf_adapter=fake_pdf
+    )
+    assert first.selection == "unselected"
+    old_version = read_summary_version(session, admission.to_dict()["admission_id"])
+    checkpoint_path = session / ".native-pipeline.json"
+    checkpoint = json.loads(checkpoint_path.read_text())
+    checkpoint["completed"] = ["diarize", "speaker_review"]
+    checkpoint_path.write_text(json.dumps(checkpoint))
+    monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *a, **k: False)
+
+    result = run(store, session, job, owner, admission)
+    updated = json.loads(checkpoint_path.read_text())
+    successor = load_admission(store, session.name, updated["admission"])
+    assert successor.to_dict()["admission_id"] != admission.to_dict()["admission_id"]
+    assert read_summary_version(session, old_version.version_id) == old_version
+    assert (
+        updated["summary_version"]["version_id"] == successor.to_dict()["admission_id"]
+    )
+    current = store.load_document(session.name)
+    assert store.snapshot_for_job(
+        session.name, current.revision
+    ).selected_summary_version_id
+    calls = len(owner.llm.calls)
+    assert (
+        run(store, session, job, owner, admission).summary_path == result.summary_path
+    )
+    assert len(owner.llm.calls) == calls
+
+
+@pytest.mark.parametrize(
+    "journal",
+    [
+        json.dumps({"op": "snapshot", "op_id": "changed-after-admission"}) + "\n",
+        '{"op":"invalid"}\n',
+    ],
+)
+def test_successor_rejects_journal_change_with_speaker_mapping(tmp_path, journal):
+    from scarecrow.live_speaker_labels import JOURNAL_FILENAME
+    from scarecrow.native_runtime.summary_successor import finalize_speaker_admission
+
+    store, session, job = synthetic(tmp_path)
+    (session / "speakers_segments.json").write_text(json.dumps({"segments": {}}))
+    admission = prepare_pipeline_admission(
+        store, Session(session), job, context_budget=4096
+    )
+    checkpoint_path = session / ".native-pipeline.json"
+    checkpoint = json.loads(checkpoint_path.read_text())
+    checkpoint["completed"] = ["diarize", "speaker_review"]
+    checkpoint_path.write_text(json.dumps(checkpoint))
+    (session / "speakers_segments.json").write_text(
+        json.dumps({"segments": {"1": {"SPEAKER_00": "Reviewed Name"}}})
+    )
+    (session / JOURNAL_FILENAME).write_text(journal)
+
+    with pytest.raises(ValueError, match="summary_input_changed_after_speaker_review"):
+        finalize_speaker_admission(store, session.name, admission)
+
+
+def test_successor_persistence_crash_reuses_same_admission_and_generation(
+    tmp_path, monkeypatch
+):
+    store, session, job = synthetic(tmp_path)
+    (session / "speakers_segments.json").write_text(json.dumps({"segments": {}}))
+    admission = prepare_pipeline_admission(
+        store, Session(session), job, context_budget=4096
+    )
+    monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *a, **k: True)
+    monkeypatch.setattr(
+        "scarecrow.speaker_review.review_speakers_with_decisions",
+        lambda *_args, **_kwargs: (
+            (session / "speakers_segments.json").write_text(
+                json.dumps({"segments": {"1": {"SPEAKER_00": "Reviewed Name"}}})
+            )
+            or True
+        ),
+    )
+
+    import scarecrow.native_runtime.summary_versions as summary_runtime
+
+    write_checkpoint = summary_runtime.atomic_json
+
+    def crash_after_successor_persist(path, value):
+        if value.get("speaker_inputs_finalized"):
+            raise OSError("simulated checkpoint replacement crash")
+        write_checkpoint(path, value)
+
+    monkeypatch.setattr(summary_runtime, "atomic_json", crash_after_successor_persist)
+    owner = ExistingOwner(FakeCompletion())
+    with pytest.raises(OSError, match="simulated checkpoint replacement crash"):
+        run(store, session, job, owner, admission)
+    assert owner.llm.calls == []
+    persisted = sorted(
+        path.name for path in (session / "summary_requests").glob("*.admission.json")
+    )
+    assert len(persisted) == 2
+    original_name = admission.to_dict()["admission_id"] + ".admission.json"
+    successor_name = next(name for name in persisted if name != original_name)
+
+    monkeypatch.setattr(summary_runtime, "atomic_json", write_checkpoint)
+    result = run(store, session, job, owner, admission)
+    checkpoint = json.loads((session / ".native-pipeline.json").read_text())
+    assert checkpoint["admission"]["admission_id"] + ".admission.json" == successor_name
+    generated = read_summary_version(
+        session, checkpoint["summary_version"]["version_id"]
+    )
+    assert generated.version_id == checkpoint["summary_version"]["version_id"]
+    assert (
+        store.load_document(session.name).summary_selection["version_id"]
+        == checkpoint["review_version"]["version_id"]
+    )
+    assert len(owner.llm.calls) == 1
+    assert len(list((session / "summary_requests").glob("*.admission.json"))) == 2
+    assert run(store, session, job, owner, None).summary_path == result.summary_path
+    assert len(owner.llm.calls) == 1
+
+
+def test_saved_successor_checkpoint_resumes_from_original_caller_admission(
+    tmp_path, monkeypatch
+):
+    store, session, job = synthetic(tmp_path)
+    (session / "speakers_segments.json").write_text(json.dumps({"segments": {}}))
+    admission = prepare_pipeline_admission(
+        store, Session(session), job, context_budget=4096
+    )
+    monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *a, **k: True)
+
+    def review_speakers(_directory, *_args, **_kwargs):
+        (session / "speakers_segments.json").write_text(
+            json.dumps({"segments": {"1": {"SPEAKER_00": "Reviewed Name"}}})
+        )
+
+    monkeypatch.setattr(
+        "scarecrow.speaker_review.review_speakers_with_decisions", review_speakers
+    )
+    import scarecrow.native_runtime.summary_versions as summary_runtime
+
+    owner = ExistingOwner(FakeCompletion())
+    generate = summary_runtime.generate_summary_version
+
+    def stop_before_generation(*_args, **_kwargs):
+        raise OSError("simulated stop after finalized checkpoint")
+
+    monkeypatch.setattr(
+        summary_runtime,
+        "generate_summary_version",
+        stop_before_generation,
+    )
+    with pytest.raises(OSError, match="stop after finalized checkpoint"):
+        run(store, session, job, owner, admission)
+    saved = json.loads((session / ".native-pipeline.json").read_text())
+    successor_id = saved["admission"]["admission_id"]
+    assert saved["speaker_inputs_finalized"] is True
+    assert owner.llm.calls == []
+
+    monkeypatch.setattr(summary_runtime, "generate_summary_version", generate)
+    run(store, session, job, owner, admission)
+    resumed = json.loads((session / ".native-pipeline.json").read_text())
+    assert resumed["admission"]["admission_id"] == successor_id
+    assert len(owner.llm.calls) == 1
+
+
 def test_selection_conflict_preserves_good_unselected_bundle(tmp_path, monkeypatch):
     store, session, job = synthetic(tmp_path)
     admission = prepare_pipeline_admission(

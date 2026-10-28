@@ -291,6 +291,8 @@ def _admit_generation(
         value["live_draft"] = live_draft
     if prior_context:
         value["prior_context"] = prior_context
+    if connected_sources and rich_context is not None:
+        value["rich_context"] = rich_context
     if meeting_type != "general":
         value["meeting_type"] = meeting_type
     from scarecrow.rich_transcript.source_prompts import prepare_spec
