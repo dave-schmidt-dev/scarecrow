@@ -232,7 +232,15 @@ def _resolve_archive_transcript(doc, session, result):
 
     if public_lines(resolved) != public_lines(result["effective_transcript"]):
         if result.get("selected_summary_version_id"):
-            result["selected_summary_stale"] = True
+            from .recording_live_publication import _summary_saw
+
+            if not _summary_saw(
+                doc.summary_selection,
+                session,
+                result,
+                resolved_transcript=resolved,
+            ):
+                result["selected_summary_stale"] = True
         result["effective_transcript"] = resolved
 
 

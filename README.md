@@ -1717,6 +1717,10 @@ immutable admission before generation. This transition retains the pinned model,
 context and guidance, refuses unrelated edits, and checkpoints the successor before
 using it. Earlier admissions and published summaries remain unchanged; recovery
 resumes the successor instead of repeatedly selecting the stale version.
+Finalization carries an in-memory proof of the current selection across its owned
+marker release. Speaker publication rechecks the source, revision, selected version
+and frozen events before preserving currency. Native snapshot status also checks
+the selected admission’s frozen resolved transcript rows before marking it stale.
 
 Summary and task review publish children, with the task mutator receiving only a
 disposable draft and frozen projected transcript. Markdown/HTML/PDF share the same

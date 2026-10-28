@@ -22,6 +22,7 @@ from .recording_document_projection import (
     scope_key,
 )
 from .recording_live_publication import (
+    SelectedSummaryReleaseProof,
     hide_removed_lines,
     keep_selected_summary_current,
     set_roster_names,
@@ -360,7 +361,13 @@ def _live_publication_names(ops: list[dict], entries) -> tuple[dict, int]:
     return _human_names(live_entry_names(ops, entries))
 
 
-def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
+def publish_live_speakers(
+    store,
+    recording_id: str,
+    *,
+    session_dir: Path,
+    selection_proof: SelectedSummaryReleaseProof | None = None,
+):
     """Publish the live journal into the recording document in one mutation.
 
     Runs only after the ``.active`` marker is released; a read-only or
@@ -469,13 +476,16 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
             corrections[PARTICIPANTS_KEY] = metadata_correction(
                 doc.participant_metadata
             )
-        if not (added or removed or named or participants_changed):
-            return None
+        changed = bool(added or removed or named or participants_changed)
         if added:
             corrections[VOICE_KEY] = metadata_correction(
                 {"assignments": dict(value["assignments"]), "entries": entries}
             )
-        keep_selected_summary_current(corrections, doc, session)
+        currency_changed = keep_selected_summary_current(
+            corrections, doc, session, release_proof=selection_proof
+        )
+        if not (changed or currency_changed):
+            return None
         return publish_metadata(
             store,
             session,
@@ -487,7 +497,12 @@ def publish_live_speakers(store, recording_id: str, *, session_dir: Path):
         )
 
 
-def publish_live_speakers_after_release(session_dir: Path, store=None) -> None:
+def publish_live_speakers_after_release(
+    session_dir: Path,
+    store=None,
+    *,
+    selection_proof: SelectedSummaryReleaseProof | None = None,
+) -> None:
     """Best-effort publication after a proven marker release; never raises."""
     try:
         session_dir = Path(session_dir)
@@ -498,6 +513,11 @@ def publish_live_speakers_after_release(session_dir: Path, store=None) -> None:
             from .recording_document_store import RecordingDocumentStore
 
             store = RecordingDocumentStore(session_dir.parent)
-        publish_live_speakers(store, session_dir.name, session_dir=session_dir)
+        publish_live_speakers(
+            store,
+            session_dir.name,
+            session_dir=session_dir,
+            selection_proof=selection_proof,
+        )
     except Exception as exc:
         log.warning("live speaker publication failed for %s: %s", session_dir, exc)

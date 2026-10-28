@@ -19,10 +19,10 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Collection, Iterable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .recording_document import compute_digest
+from .recording_document import compute_digest, compute_entry_digest
 from .recording_document_projection import (
     METADATA_KEYS,
     ROSTER_NAMES_KEY,
@@ -37,6 +37,19 @@ log = logging.getLogger(__name__)
 # The names map is stored in every history snapshot that changes it; at about 25
 # bytes a line this stays far below the document history budget.
 ROSTER_NAME_MAX_ENTRIES = 4000
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedSummaryReleaseProof:
+    """Selection identity proven current immediately before marker release."""
+
+    recording_id: str
+    revision: int
+    source_sha256: str
+    version_id: str
+    manifest_digest: str
+    selection_digest: str
+    input_digest: str
 
 
 def hide_removed_lines(
@@ -124,12 +137,18 @@ def _prompt_view(events: Iterable[dict]) -> list[dict]:
     return [{k: v for k, v in e.items() if not k.startswith("_")} for e in events]
 
 
-def _summary_saw(selected: Mapping, session: Path, projection: dict) -> bool:
-    """True when the selected version's frozen events equal today's summary events."""
+def _summary_saw(
+    selected: Mapping,
+    session: Path,
+    projection: dict,
+    *,
+    resolved_transcript: list[dict] | None = None,
+) -> bool:
+    """Compare frozen prompt events and, when given, resolved archive rows."""
     try:
         from .summarizer.generation import summary_events
         from .summarizer.requests import safe_id
-        from .summarizer.stored_snapshot import admission_events
+        from .summarizer.stored_snapshot import admission_events, expand_snapshot
         from .summarizer.versions import _read_regular
 
         path = session / "summary_versions" / safe_id(selected["version_id"])
@@ -138,15 +157,93 @@ def _summary_saw(selected: Mapping, session: Path, projection: dict) -> bool:
             return False
         transcript = (session / "transcript.jsonl").read_bytes()
         now = summary_events(transcript, projection, session)
-        frozen = admission_events(json.loads(raw))
-        return _prompt_view(frozen) == _prompt_view(now)
+        frozen_input = json.loads(raw)
+        if _prompt_view(admission_events(frozen_input)) != _prompt_view(now):
+            return False
+        if resolved_transcript is not None:
+            frozen_snapshot = expand_snapshot(frozen_input["snapshot"])
+
+            def public_rows(events):
+                return [
+                    (e["entry_id"], e["text"], e.get("speaker"), e["elapsed"])
+                    for e in events
+                ]
+
+            if public_rows(frozen_snapshot["effective_transcript"]) != public_rows(
+                resolved_transcript
+            ):
+                return False
+        return True
     except Exception:
         log.warning("selected summary comparison unavailable", exc_info=True)
         return False
 
 
+def capture_selected_summary_release_proof(store, recording_id: str, session_dir: Path):
+    """Capture current selected-summary identity while the recording is active.
+
+    The proof is intentionally in-memory and limited to the owner-controlled
+    marker-release handoff. Publication still rechecks revision, source,
+    selection identity and frozen prompt events before using it.
+    """
+    session = Path(session_dir)
+    marker = session / ".active"
+    try:
+        if marker.is_symlink() or not marker.is_file():
+            return None
+        address = store.validate_address(recording_id)
+        if address != session.resolve():
+            return None
+        with store.session_lock(recording_id):
+            if marker.is_symlink() or not marker.is_file():
+                return None
+            doc = store.load_document(recording_id)
+            projection = project_recording_document(doc)
+            selected = doc.summary_selection
+            current_digest = selected.get(
+                "current_input_digest", selected.get("input_digest")
+            )
+            if (
+                not selected
+                or current_digest != projection["input_digest"]
+                or not _summary_saw(selected, session, projection)
+            ):
+                return None
+            return SelectedSummaryReleaseProof(
+                recording_id=recording_id,
+                revision=doc.revision,
+                source_sha256=doc.source_sha256,
+                version_id=selected["version_id"],
+                manifest_digest=selected["manifest_digest"],
+                selection_digest=compute_entry_digest(selected),
+                input_digest=projection["input_digest"],
+            )
+    except Exception as exc:
+        log.warning("pre-release summary currency proof unavailable: %s", exc)
+        return None
+
+
+def _release_proof_matches(proof, doc, selected: Mapping) -> bool:
+    """Require the exact selected identity and document guards from release."""
+    return (
+        isinstance(proof, SelectedSummaryReleaseProof)
+        and proof.recording_id == doc.session_id
+        and proof.revision == doc.revision
+        and proof.source_sha256 == doc.source_sha256
+        and proof.version_id == selected.get("version_id")
+        and proof.manifest_digest == selected.get("manifest_digest")
+        and proof.selection_digest == compute_entry_digest(selected)
+        and proof.input_digest
+        == selected.get("current_input_digest", selected.get("input_digest"))
+    )
+
+
 def keep_selected_summary_current(
-    corrections: dict[str, dict], doc, session: Path
+    corrections: dict[str, dict],
+    doc,
+    session: Path,
+    *,
+    release_proof: SelectedSummaryReleaseProof | None = None,
 ) -> bool:
     """Carry the selected summary's currency across this publication.
 
@@ -164,10 +261,14 @@ def keep_selected_summary_current(
     if not selected:
         return False
     before = project_recording_document(doc)["input_digest"]
-    if selected.get("current_input_digest", selected.get("input_digest")) != before:
+    current_digest = selected.get("current_input_digest", selected.get("input_digest"))
+    proof_matches = _release_proof_matches(release_proof, doc, selected)
+    if current_digest != before and not proof_matches:
         return False
     after = project_recording_document(_published_view(doc, corrections))
-    if after["input_digest"] == before or not _summary_saw(selected, session, after):
+    if after["input_digest"] == current_digest:
+        return False
+    if not _summary_saw(selected, session, after):
         return False
     corrections[SUMMARY_KEY] = metadata_correction(
         {**selected, "current_input_digest": after["input_digest"]}

@@ -13,6 +13,7 @@ from scarecrow.atomic_io import atomic_write_bytes
 from scarecrow.capture_resources import ResourceState
 from scarecrow.decision_runtime import DurableDecisionAdapter
 from scarecrow.processing_steps import SUMMARY_SKIPPED, ProcessingSteps
+from scarecrow.recording_live_publication import capture_selected_summary_release_proof
 from scarecrow.runtime_protocol import (
     PROCESSING_CONTROL_FILENAME,
     DecisionRequest,
@@ -64,6 +65,13 @@ class PostprocessingMixin:
         self._check_terminal_commit()
         session = self._session
         released = session is not None and self.post_processing_pending
+        runtime = getattr(self, "_runtime", None)
+        document_store = getattr(runtime, "document_store", None)
+        selection_proof = None
+        if released and document_store is not None:
+            selection_proof = capture_selected_summary_release_proof(
+                document_store, session.session_dir.name, session.session_dir
+            )
         try:
             if released:
                 session.release_active_marker()
@@ -81,7 +89,7 @@ class PostprocessingMixin:
         with self._lock:
             self._post_processing_pending = False
         if released:
-            enrichment = getattr(getattr(self, "_runtime", None), "enrichment", None)
+            enrichment = getattr(runtime, "enrichment", None)
             if enrichment is not None:
                 enrichment.after_release(session.session_dir.name, session=session)
             # Recovery and legacy reprocess also complete here; publication is
@@ -92,13 +100,14 @@ class PostprocessingMixin:
 
             publish_live_speakers_after_release(
                 session.session_dir,
-                getattr(getattr(self, "_runtime", None), "document_store", None),
+                document_store,
+                selection_proof=selection_proof,
             )
             from scarecrow.prior_context.signature import write_after_release
 
             write_after_release(
                 session.session_dir,
-                getattr(getattr(self, "_runtime", None), "document_store", None),
+                document_store,
             )
 
     def begin_postprocessing(self, on_complete: Callable[..., object]) -> bool:
