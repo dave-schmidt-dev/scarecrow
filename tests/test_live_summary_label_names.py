@@ -340,6 +340,22 @@ def test_substitute_names_keeps_legacy_default_without_attribution_metadata():
         ("[S:a] opens class.", "Avery opens class."),
         ("[S:a] Students asked about Lab 4.", "Students asked about Lab 4."),
         ("Avery opens class.", "Avery opens class."),
+        ("Avery The wildcard selects columns.", "The wildcard selects columns."),
+        (
+            "Avery After every import, verify the count.",
+            "After every import, verify the count.",
+        ),
+        ("Avery There are three export options.", "There are three export options."),
+        ("Avery and Blake open class.", "Avery and Blake open class."),
+        ("Avery's class starts Monday.", "Avery's class starts Monday."),
+        ('Avery The query is "SELECT".', 'Avery The query is "SELECT".'),
+        ("Avery SQL queries select columns.", "SQL queries select columns."),
+        (
+            "Avery Categorical columns have distinct values.",
+            "Categorical columns have distinct values.",
+        ),
+        ("Avery Multiplication uses an asterisk.", "Multiplication uses an asterisk."),
+        ("Avery I completed the course.", "Avery I completed the course."),
         ("[S:a]: Avery opens class.", "Avery opens class."),
         ("[S:a]: Blake asks Avery a question.", "Blake asks Avery a question."),
         ("[S:a]'s class starts Monday.", "Avery's class starts Monday."),
@@ -377,6 +393,16 @@ def test_content_first_strips_only_known_separable_labels(text, expected):
         content_first=True,
     )
     assert strings["key_points"] == [expected]
+    assert source == original
+
+
+def test_plain_full_name_subject_is_kept_without_rewriting_stored_text():
+    source = {"key_points": [{"text": "Avery Johnson teaches SQL."}]}
+    original = deepcopy(source)
+    display = _substitute_names(
+        source, {"a": "Avery Johnson"}, lambda identity: identity, content_first=True
+    )
+    assert display == original
     assert source == original
 
 

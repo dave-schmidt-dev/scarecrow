@@ -957,6 +957,8 @@ Live summary overviews and key points show the content without redundant speaker
 
 Display punctuation operates on closed transcript windows instead of resubmitting a growing prefix. It seals the unchanged trailing window after six seconds of quiet; source transcript text remains unchanged. A missed update triggers up to three sequential snapshot requests. Snapshot admission resolves the capture owner’s active session to its library recording name before taking the ordinary file guard; the handler still rejects a caller naming another session. If recovery finishes without restoring the cache, the notice says punctuation is unavailable rather than continuing to claim it is refreshing; a later valid snapshot can still restore formatting.
 
+Live summary overview and key-point publication hides known speaker labels before a capitalized sentence, including an unmarked name followed by whitespace. This is the same display heuristic used for whitespace-separated speaker markers; it is not semantic sentence parsing. Quoted bodies, possessives, lowercase named subjects and action owners keep attribution. Canonical stored summary text remains intact.
+
 Every reachable Mac action now uses the app's own warm action-button treatment,
 including artifact sharing, recorder recovery, audio controls, processing
 decisions, and annotation save/delete actions. Nonzero stack and grid spacing

@@ -37,7 +37,9 @@ _QUOTED_BODY = re.compile(
 )
 
 
-def _leading_display_label(text: str, speaker_names) -> tuple[str, str] | None:
+def _leading_display_label(
+    text: str, speaker_names, *, plain_sentence: bool = False
+) -> tuple[str, str] | None:
     """Recognize only a leading label matching an explicit roster display name."""
     for name in dict.fromkeys(str(name) for name in speaker_names.values() if name):
         match = re.match(
@@ -47,6 +49,15 @@ def _leading_display_label(text: str, speaker_names) -> tuple[str, str] | None:
         )
         if match is not None:
             return name, match.group("body")
+        if plain_sentence:
+            # Match the existing whitespace-marker sentence rule for display.
+            # Lowercase predicates and possessive/compound subjects keep names.
+            match = re.match(
+                r"^\s*" + re.escape(name) + r"\s+(?P<body>[A-Z].*)$",
+                text,
+            )
+            if match is not None and not re.match(r"I\b", match.group("body")):
+                return name, match.group("body")
     return None
 
 
@@ -121,7 +132,7 @@ def _display_attributed_text(
     parsed = _normalize_leading_speaker_markers(text)
     if parsed is None:
         if content_first:
-            leading = _leading_display_label(text, names)
+            leading = _leading_display_label(text, names, plain_sentence=True)
             if leading is not None:
                 label, body = leading
                 identities = _speaker_label_ids(label, names)
