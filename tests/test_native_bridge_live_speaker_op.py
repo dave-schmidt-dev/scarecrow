@@ -27,6 +27,7 @@ from scarecrow.native_bridge import (
 )
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.runtime_protocol import RuntimeState
+from scarecrow.session.rename_handoff import RecordingFence
 from tests._native_bridge_support import bridge_socket_path, recv_frame, recv_until
 
 
@@ -212,6 +213,80 @@ def test_read_only_snapshots_are_served_while_command_lease_is_busy(
     assert snap["ok"] is True, snap
     assert summary["command"] == "live_summary_snapshot"
     assert summary["ok"] is True, summary
+
+
+def test_mac_session_path_snapshot_emits_punctuation_through_root_guard(
+    tmp_path: Path,
+) -> None:
+    """Use the Mac's actual absolute session payload, not an empty shortcut."""
+    with _bridge_client(tmp_path) as (_runtime, client):
+        session = tmp_path / "live_session"
+        cache = {
+            "session_id": str(session),
+            "sequence": 3,
+            "snapshot": True,
+            "windows": [
+                {
+                    "window_id": "a" * 64,
+                    "members": [
+                        {
+                            "entry_id": "line_1",
+                            "parent_id": "line_1",
+                            "source": "sys",
+                            "speaker_id": "ls:sys",
+                            "raw": "hello world",
+                        }
+                    ],
+                    "texts": ["Hello world."],
+                }
+            ],
+            "removed": [],
+            "warnings": [],
+        }
+        (session / "live_transcript_format.json").write_text(json.dumps(cache))
+        client.sendall(
+            encode_frame(
+                {
+                    "protocol": BRIDGE_PROTOCOL,
+                    "version": BRIDGE_VERSION,
+                    "type": "command",
+                    "command": "live_summary_snapshot",
+                    "request_id": "format-recover",
+                    "payload": {"session_id": str(session)},
+                }
+            )
+        )
+        events = []
+        while True:
+            frame = recv_frame(client)
+            if frame.get("request_id") == "format-recover":
+                reply = frame
+                break
+            events.append(frame)
+        assert reply["ok"] is True, reply
+        assert any(
+            frame.get("event") == "transcript_format" and frame["payload"] == cache
+            for frame in events
+        )
+        foreign = _send(
+            client,
+            "foreign-format",
+            {"session_id": str(tmp_path / "other")},
+            command="live_summary_snapshot",
+        )
+        assert foreign["ok"] is False
+        fence = RecordingFence(tmp_path)
+        ledger = fence.read("live_session")
+        assert ledger is not None, "Recovery must retain the ordinary root guard"
+        ledger["state"] = "preparing"
+        fence.write(ledger)
+        fenced = _send(
+            client,
+            "fenced-format",
+            {"session_id": str(session)},
+            command="live_summary_snapshot",
+        )
+        assert fenced["ok"] is False
 
 
 def test_busy_rejection_reply_carries_the_wire_command_name(tmp_path: Path) -> None:

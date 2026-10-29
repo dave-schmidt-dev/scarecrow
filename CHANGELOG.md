@@ -158,6 +158,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Punctuation recovery accepts the Mac app’s active-session snapshot request by resolving its full session path to the current library recording before applying the file guard.
 - The punctuation status stops saying “refreshing” after its recovery attempts finish. Snapshot requests now wait for the previous response, and failed recovery keeps original text with an unavailable notice.
 - Moving a recording to Trash stops its interrupted-audio preview immediately. Leaving the library also stops that preview, so audio cannot continue after its controls disappear.
 - Processing can finish after speaker confirmation adds legacy name mappings. The summary uses a new, guarded immutable input while retaining any earlier generated version; source changes and unrelated edits still stop selection. A matching summary also keeps its current status when processing releases the recording and publishes speaker names.

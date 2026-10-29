@@ -7,6 +7,7 @@ import json
 import threading
 import time
 from concurrent.futures import Future
+from pathlib import Path
 
 from scarecrow.archive_model_worker import drain_child
 from scarecrow.capture_executor import RuntimeCommandError
@@ -372,6 +373,13 @@ class ArchiveOperationsMixin:
         """Resolve one command against its frozen target before root admission."""
         if command.name.value.startswith("recording_trash_"):
             return None
+        if command.name is CommandName.LIVE_SUMMARY_SNAPSHOT:
+            active = self._capture_session_id()
+            store = getattr(self, "document_store", None)
+            if active and store is not None:
+                session = Path(active)
+                if session.parent == store.recordings_root:
+                    return session.name
         for key in ("recording_id", "session_id", "address"):
             value = command.payload.get(key)
             if isinstance(value, str) and value:
