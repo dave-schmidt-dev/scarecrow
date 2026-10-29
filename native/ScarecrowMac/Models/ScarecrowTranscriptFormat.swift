@@ -121,8 +121,9 @@ public struct ScarecrowTranscriptFormat: Equatable, Sendable {
 
 extension ScarecrowLocalRecorderViewModel {
     public var transcriptFormatWarning: String? {
-        transcriptFormatHasGap ? "Punctuation is refreshing; original text remains available." :
-            (transcriptFormatWarnings.isEmpty ? nil : "Punctuation is unavailable for some text; original text remains available.")
+        transcriptFormatHasGap && (transcriptFormatRecoveryAttempts < 3 || transcriptFormatRecoveryTask != nil)
+            ? "Punctuation is refreshing; original text remains available." :
+            (transcriptFormatHasGap || !transcriptFormatWarnings.isEmpty ? "Punctuation is unavailable for some text; original text remains available." : nil)
     }
 
     public func applyTranscriptFormat(_ incoming: ScarecrowTranscriptFormat) {
@@ -178,8 +179,11 @@ extension ScarecrowLocalRecorderViewModel {
         transcriptFormatRecoveryTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: UInt64(attempt) * 250_000_000) } catch { return }
             guard let self, self.annotationSessionID == session, self.transcriptFormatHasGap else { return }
+            _ = try? await self.bridge.sendDocumentCommand(
+                name: "live_summary_snapshot", payload: ["session_id": session], requestID: UUID().uuidString)
+            guard !Task.isCancelled, self.annotationSessionID == session, self.transcriptFormatHasGap else { return }
             self.transcriptFormatRecoveryTask = nil
-            self.requestLiveSummarySnapshot(force: true)
+            if attempt == 3 { self.transcriptFormatWarnings = ["transcript_format_unavailable"] }
             self.scheduleTranscriptFormatRecovery(session: session)
         }
     }

@@ -117,6 +117,24 @@ final class ScarecrowTranscriptFormattingTests: XCTestCase {
         XCTAssertNil(model.transcriptFormatSession)
     }
 
+    func testExhaustedRecoveryStopsClaimingToRefreshAndLateSnapshotStillRecovers() async throws {
+        let model = model(), turns = [turn("a")]
+        model.applyTranscriptFormat(try .decode(payload(turns, texts: ["Hello world."], sequence: 2)))
+        XCTAssertTrue(model.transcriptFormatWarning?.contains("refreshing") == true)
+        let deadline = Date().addingTimeInterval(5)
+        while model.transcriptFormatRecoveryTask != nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(model.transcriptFormatRecoveryAttempts, 3)
+        XCTAssertNil(model.transcriptFormatRecoveryTask)
+        XCTAssertTrue(model.transcriptFormatHasGap, "Missing deltas must remain unsafe to apply")
+        XCTAssertTrue(model.transcriptFormatWarning?.contains("unavailable") == true)
+        model.applyTranscriptFormat(try .decode(payload(turns, texts: ["Hello world."], sequence: 2, snapshot: true)))
+        XCTAssertNil(model.transcriptFormatWarning)
+        XCTAssertFalse(model.transcriptFormatHasGap)
+        XCTAssertEqual(model.transcriptFormatRecoveryAttempts, 0)
+    }
+
     func testSuccessiveDeltasBoundWholeRawMemberCacheAndRetainGoodStateOnCapacity() throws {
         let model = model()
         let raw = String(repeating: "word ", count: 140) // Distinct raw and formatted strings both consume capacity.
