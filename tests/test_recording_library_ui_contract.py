@@ -8,6 +8,17 @@ ROOT = Path(__file__).resolve().parents[1]
 MAC = ROOT / "native" / "ScarecrowMac"
 
 
+def test_confirmed_trash_stops_preview_before_awaiting_file_movement():
+    library = (MAC / "Views/ScarecrowRecordingLibraryView.swift").read_text()
+    action = library.split('Button("Move to Trash", role: .destructive) {', 1)[1]
+    assert action.index("library.stopPlayback(for: row.id)") < action.index(
+        "await trash.trash(row, confirmed: true)"
+    )
+    leaving = library.split(".onDisappear {", 1)[1].split("}", 1)[0]
+    assert "library.playback.stop()" in leaving
+    assert "library.recoveryPlayer.stop()" in leaving
+
+
 def test_library_composes_archive_client_without_capture_subscription_mutation():
     screens = (MAC / "Views/ScarecrowMacContentView+Screens.swift").read_text()
     library = (MAC / "Views/ScarecrowRecordingLibraryView.swift").read_text()

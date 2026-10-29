@@ -202,6 +202,26 @@ final class ScarecrowRecoveryEvidenceTests: XCTestCase {
         XCTAssertEqual(try snapshotOf(session), snapshot)
     }
 
+    @MainActor
+    func testTrashStopsMatchingPreviewAndRejectsLatePreparation() async throws {
+        let session = root.appendingPathComponent("session")
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        try wav(seconds: 2).write(to: session.appendingPathComponent("audio.wav"))
+        let source = try XCTUnwrap(ScarecrowRecoveryEvidence.read(session: session).sources.first)
+        let library = ScarecrowMacRecordingsViewModel(recordingsDirectory: root)
+        library.recoveryPlayer.play(source, recordingID: "session")
+        library.stopPlayback(for: "another-recording")
+        XCTAssertEqual(library.recoveryPlayer.recordingID, "session", "Deleting another row leaves this preview alone")
+        library.stopPlayback(for: "session")
+        XCTAssertEqual(library.recoveryPlayer.phase, .idle)
+        XCTAssertNil(library.recoveryPlayer.recordingID)
+        // A cancelled copy may finish after Trash. Its generation must never restart audio.
+        let until = Date().addingTimeInterval(0.25)
+        while Date() < until { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(library.recoveryPlayer.phase, .idle)
+        XCTAssertNil(library.recoveryPlayer.recordingID)
+    }
+
     private func snapshotOf(_ directory: URL) throws -> [String: [AnyHashable]] {
         var result: [String: [AnyHashable]] = [:]
         for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) {

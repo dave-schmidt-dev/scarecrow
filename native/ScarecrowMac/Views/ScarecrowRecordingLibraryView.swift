@@ -130,6 +130,7 @@ struct ScarecrowRecordingLibraryView: View {
         .confirmationDialog("Move recording to Trash?", isPresented: Binding(get: { confirmsTrash != nil }, set: { if !$0 { confirmsTrash = nil } }), titleVisibility: .visible) {
             if let row = confirmsTrash {
                 Button("Move to Trash", role: .destructive) {
+                    library.stopPlayback(for: row.id)
                     confirmsTrash = nil
                     Task {
                         await trash.trash(row, confirmed: true)
@@ -168,7 +169,7 @@ struct ScarecrowRecordingLibraryView: View {
         .onChange(of: detail.selectedTab) { _, tab in
             if let selectedID { library.setDetailTab(tab, address: selectedID) }
         }
-        .onDisappear { library.playback.stop(); library.flushReadingState() }
+        .onDisappear { library.playback.stop(); library.recoveryPlayer.stop(); library.flushReadingState() }
         .onChange(of: library.openRequest) { _, _ in consumeOpenRequest() }
         .onChange(of: runtimeState) { _, _ in if autoRefresh { library.refresh() } }
         .onChange(of: library.recordingsDirectory) { _, directory in

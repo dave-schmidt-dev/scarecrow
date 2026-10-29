@@ -37,6 +37,11 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
     private var pendingReadingSave: (state: ScarecrowLibraryReadingState, store: ScarecrowLibraryReadingStateStore)?
     public var matchingCount: Int { visibleRows.count }
     public var selectedRecording: String? { readingState.selection }
+    /// Stop this recording's audio before its library controls disappear or Trash begins.
+    public func stopPlayback(for recordingID: String) {
+        if playback.recordingID == recordingID { playback.stop() }
+        if recoveryPlayer.recordingID == recordingID { recoveryPlayer.stop() }
+    }
     public func selectRecording(_ address: String?) {
         guard address != nil || (!isRefreshing && !visibleRows.isEmpty) else { return }
         playback.stop()
@@ -97,6 +102,9 @@ public final class ScarecrowMacRecordingsViewModel: ObservableObject {
         }
     }
     private func retainExistingReadingState() {
+        if let id = recoveryPlayer.recordingID, !rows.contains(where: { $0.id == id }) {
+            recoveryPlayer.stop()
+        }
         let before = readingState
         readingState.retainExisting(Set(rows.map(\.canonicalDirectoryName)))
         if before != readingState { playback.stop(); persistReadingState() }

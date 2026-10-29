@@ -1475,7 +1475,9 @@ pending boundaries; final B6 integration remains pending.
 Recordings supports title/corrected-transcript search, lifecycle filters, a count
 matching the query, retained selection and reading position, and Transcript/Summary
 detail. Playback and Share Audio consume every ordered segment of the selected
-Mic or System channel. Seeking uses measured audio durations; unknown duration
+Mic or System channel. Confirmed Trash stops that recording's playback, including
+interrupted-audio previews; leaving the library also stops both players.
+Seeking uses measured audio durations; unknown duration
 or unavailable inventory does not invent a global clock. A recording with both
 sources also shows Mixed: one Mic file and one System file on one timeline with
 the same scrubber, the later source shifted by the offset in

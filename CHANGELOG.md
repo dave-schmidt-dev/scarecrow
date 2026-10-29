@@ -158,6 +158,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Moving a recording to Trash stops its interrupted-audio preview immediately. Leaving the library also stops that preview, so audio cannot continue after its controls disappear.
 - Processing can finish after speaker confirmation adds legacy name mappings. The summary uses a new, guarded immutable input while retaining any earlier generated version; source changes and unrelated edits still stop selection. A matching summary also keeps its current status when processing releases the recording and publishes speaker names.
 - The earlier-recording suggestion during Capture shows its Connect and Not related labels again; a long title had squeezed both buttons to unlabeled bars.
 - When fewer than two speakers are named, the live summary no longer puts a name in front of every point; the after-Stop summary does the same when one speaker is labeled. A live point that already has its own subject ("Students asked about Lab 4") no longer shows a speaker name in front of it.
