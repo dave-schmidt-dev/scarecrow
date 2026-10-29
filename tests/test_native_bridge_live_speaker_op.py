@@ -219,7 +219,7 @@ def test_mac_session_path_snapshot_emits_punctuation_through_root_guard(
     tmp_path: Path,
 ) -> None:
     """Use the Mac's actual absolute session payload, not an empty shortcut."""
-    with _bridge_client(tmp_path) as (_runtime, client):
+    with _bridge_client(tmp_path) as (runtime, client):
         session = tmp_path / "live_session"
         cache = {
             "session_id": str(session),
@@ -275,6 +275,15 @@ def test_mac_session_path_snapshot_emits_punctuation_through_root_guard(
             command="live_summary_snapshot",
         )
         assert foreign["ok"] is False
+        runtime.capture.session_id = str(tmp_path.parent / "outside-library")
+        outside = _send(
+            client,
+            "outside-root-format",
+            {"session_id": runtime.capture.session_id},
+            command="live_summary_snapshot",
+        )
+        assert outside["ok"] is False
+        runtime.capture.session_id = str(session)
         fence = RecordingFence(tmp_path)
         ledger = fence.read("live_session")
         assert ledger is not None, "Recovery must retain the ordinary root guard"
@@ -287,6 +296,10 @@ def test_mac_session_path_snapshot_emits_punctuation_through_root_guard(
             command="live_summary_snapshot",
         )
         assert fenced["ok"] is False
+        empty_fenced = _send(
+            client, "fenced-active-format", {}, command="live_summary_snapshot"
+        )
+        assert empty_fenced["ok"] is False
 
 
 def test_busy_rejection_reply_carries_the_wire_command_name(tmp_path: Path) -> None:
