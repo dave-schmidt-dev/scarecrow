@@ -243,9 +243,16 @@ class RosterRun:
                 }
         labels, provisional = self.human_labels, self.provisional_ids
         configured_id = self.canon("ls:mic")
+        configured_assignment_visible = any(
+            entry_id not in hidden and assignments[entry_id] == configured_id
+            for entry_id, _ in entry_list
+        )
         if (
             self.source_default_names.get("mic")
-            and not any(member["home"] in ("mic", "any") for member in members)
+            and (
+                not any(member["home"] in ("mic", "any") for member in members)
+                or configured_assignment_visible
+            )
             and configured_id not in {member["id"] for member in members}
         ):
             existing = speakers.get(configured_id)

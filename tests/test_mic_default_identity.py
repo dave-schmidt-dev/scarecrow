@@ -295,6 +295,120 @@ def test_configured_identity_is_an_explicit_assignment_target_and_undo_restores_
         )
 
 
+@pytest.mark.parametrize("new_home", ["mic", "any"])
+def test_configured_identity_pin_survives_mic_or_any_roster_addition(
+    tmp_path, new_home
+):
+    session = _session(tmp_path)
+    entries = _append_turns(session)
+    mic_id, sys_id = entries[0].entry_id, entries[1].entry_id
+    roster = roster_op_from_names([("Room Guest", "sys")], [])
+    append_op(session.session_dir, roster, entries=speaker_entries(entries))
+    assigned = append_op(
+        session.session_dir,
+        {
+            "op": "assign",
+            "entry_id": sys_id,
+            "speaker_id": "ls:mic",
+            "scope": "turn",
+        },
+        entries=speaker_entries(entries),
+    )
+    ops, _ = read_ops(session.session_dir)
+
+    # A live fold has already seen the explicit pin when Participants changes.
+    defaults = {"mic": "Dave"}
+    resumed_view = JournalView(ops, defaults)
+    before_roster = resumed_view.state(speaker_entries(entries))
+    assert before_roster.speakers["ls:mic"]["configured"] is True
+
+    added_roster = roster_op_from_names([("Room Guest", "sys"), ("Bea", new_home)], ops)
+    append_op(session.session_dir, added_roster, entries=speaker_entries(entries))
+    ops, _ = read_ops(session.session_dir)
+    assert not resumed_view.extend(ops)
+    resumed_view = JournalView(ops, defaults)
+    after_roster = resumed_view.state(speaker_entries(entries))
+    assert after_roster == fold(
+        ops, speaker_entries(entries), source_default_names=defaults
+    )
+    assert after_roster.assignments[sys_id] == "ls:mic"
+    assert after_roster.speakers["ls:mic"]["configured"] is True
+    assert after_roster.roster_prior["mic"] != "ls:mic"
+    assert after_roster.assignments[mic_id] != "ls:mic"
+
+    # A later detect resumes after the roster rebuild and remains equal to a full fold.
+    member_id = added_roster["members"][1]["id"]
+    append_op(
+        session.session_dir,
+        {
+            "op": "detect",
+            "entry_id": sys_id,
+            "speaker_id": member_id,
+            "confidence": 0.99,
+        },
+        entries=speaker_entries(entries),
+    )
+    ops, _ = read_ops(session.session_dir)
+    assert resumed_view.extend(ops)
+    resumed = resumed_view.state(speaker_entries(entries))
+    assert resumed_view.resumes == 1
+    assert resumed == fold(ops, speaker_entries(entries), source_default_names=defaults)
+
+    corrected = session_fold(session.session_dir, ops, speaker_entries(entries))
+    assert corrected.assignments[sys_id] == "ls:mic"
+    assert sys_id in corrected.human_entries
+    corrected_view = live_journal_view(ops, entries, session_dir=session.session_dir)
+    assert corrected_view.names[sys_id] == ("Dave", False)
+    assert corrected_view.names[mic_id][0] != "Dave"
+    assert corrected_view.names[mic_id][1] is True
+    assert sys_id in corrected_view.configured_entries
+
+    session.finalize()
+    session.release_active_marker()
+    store = RecordingDocumentStore(tmp_path)
+    assert (
+        publish_live_speakers(store, "meeting", session_dir=session.session_dir)
+        is not None
+    )
+    published = store.load_document("meeting").entry_voice_overrides
+    assert published[sys_id]["provenance"] == "human"
+    published_snapshot = effective_snapshot_for_document(
+        store.load_document("meeting"), session.session_dir
+    ).to_dict()
+    published_sys_line = next(
+        line
+        for line in published_snapshot["effective_transcript"]
+        if line["entry_id"] == sys_id
+    )
+    assert published_sys_line["speaker"] == "Dave"
+    assert published_sys_line.get("speaker_auto") is not True
+
+    append_op(
+        session.session_dir,
+        {"op": "undo", "target_op_id": assigned["op_id"]},
+        entries=speaker_entries(entries),
+    )
+    ops, _ = read_ops(session.session_dir)
+    restored = session_fold(session.session_dir, ops, speaker_entries(entries))
+    assert restored.assignments[sys_id] == member_id
+    assert sys_id not in restored.human_entries
+
+    # The generic source placeholder is not a configured assignment target.
+    with pytest.raises(ValueError, match="roster member"):
+        from scarecrow.live_speaker_roster import check_admission
+
+        check_admission(
+            {
+                "op": "assign",
+                "entry_id": sys_id,
+                "speaker_id": "ls:sys",
+                "scope": "turn",
+            },
+            restored,
+            ops,
+        )
+
+
 def test_effective_snapshot_and_export_derive_default_without_publishing_an_override(
     tmp_path,
 ):
