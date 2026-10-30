@@ -143,6 +143,26 @@ final class ScarecrowParticipantsModeTests: XCTestCase {
         XCTAssertEqual(snapshot.colorIndexes, ["ls:1": 0, "ls:2": 1, "ls:3": 2])
     }
 
+    func testConfiguredMicIdentityIsAssignableBesideSystemOnlyRoster() throws {
+        var payload = Self.snapshotPayload(sessionID: sessionID)
+        payload["roster"] = [["id": "ls:1", "name": "Jordan", "home": "sys", "color_index": 0]]
+        payload["roster_prior"] = ["mic": "ls:mic", "sys": "ls:1"]
+        payload["speakers"] = [
+            ["id": "ls:1", "name": "Jordan", "human": false, "color_index": 0,
+             "default": false, "provisional": false, "roster": true],
+            ["id": "ls:mic", "name": "Dave", "human": false, "color_index": 1,
+             "default": true, "configured": true, "provisional": false, "roster": false],
+            ["id": "ls:sys", "name": "System speaker", "human": false, "color_index": 2,
+             "default": true, "configured": false, "provisional": false, "roster": false],
+        ]
+
+        let snapshot = try ScarecrowLiveSpeakers.decode(payload)
+
+        XCTAssertEqual(snapshot.roster.map(\.id), ["ls:1"], "The fallback does not join Participants")
+        XCTAssertEqual(snapshot.pickerSpeakers.map(\.id), ["ls:1", "ls:mic"])
+        XCTAssertEqual(snapshot.pickerSpeakers.last?.name, "Dave")
+    }
+
     func testSnapshotWithoutRosterKeysDecodesAsOpenSet() throws {
         let snapshot = try ScarecrowLiveSpeakers.decode([
             "session_id": sessionID,

@@ -57,7 +57,15 @@ gate_test: tests/test_speaker_review_live_multi_segment.py::test_live_multi_segm
 threshold: 3
 rationale: pyannote renumbers SPEAKER_xx independently per clustering unit (segment, and any pre-chunk), so treating a bare label as a stable identity conflates unrelated speakers — producing wrong names in summaries and, worse, admitting a wrong-person embedding into the voice-fingerprint library (F9/F9b; Tasks 12 + 10b). Prevents the biometric-provenance corruption class. Added 2026-07-17 (Tier B plan, warp review CR-7).
 
-Live speaker labels (Mac 0.4.0) keep this invariant: journal ids are opaque, session-scoped `ls:<n>` values and `SPEAKER_xx` is rejected; human `assign`, `label` and `merge` ops always take precedence over automatic `detect` ops; and live names reach the recording document only after the `.active` marker is released, as human-provenance overrides (INV-5, INV-11).
+Live speaker labels (Mac 0.4.0) keep this invariant: journal ids are opaque, session-scoped `ls:<n>` values and `SPEAKER_xx` is rejected; human `assign`, `label` and `merge` ops always take precedence over automatic `detect` ops; and live names reach the recording document only after the `.active` marker is released. Only human-confirmed names receive human-provenance overrides (INV-5, INV-11).
+
+A microphone default identity is separate configured attribution, frozen only for
+new sessions in `session_start.mic_speaker_default_identity`. It is never a human
+label, verified voiceprint, or implicit voice-library admission. Old sessions and
+the legacy `mic_speaker_defaults` preference retain their original semantics.
+Explicit participant choices and human corrections take precedence; configured
+Mic attribution never supplies an automatic System identity. Live, saved, and
+exported views must preserve that distinction, including after Undo.
 
 Live line splits (Mac 0.5.0) keep this invariant: a `split` op only divides one journal entry into session-scoped `<entry>~k` sub-entries, a human assign, unsplit or confirmed speaker on the parent always suppresses an automatic split, and split sub-entries are never published to the recording document. In roster mode, a voice-wide human bind protects only its picked seed entry; later automatically detected entries of that cluster remain eligible for automatic splitting. The live summary sidecar `<session>/live_summary.json` is a separate, replaceable preview: it never modifies transcript, audio or summary artifacts (INV-11), and post-stop summarization stays authoritative. The post-stop summary may read that sidecar as a live notes draft (Mac 0.5.1); the draft is bound into the immutable summary admission and request messages, is never part of `input_digest`, and an admission without a draft is byte-identical to the same admission built without draft support. A run with several requests carries the draft only in its synthesis prompt (audit C11).
 

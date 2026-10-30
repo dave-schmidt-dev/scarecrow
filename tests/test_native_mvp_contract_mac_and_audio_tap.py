@@ -452,3 +452,63 @@ def test_inv10_retirement_and_nearby_documentation() -> None:
     )
     legacy_digest = hashlib.sha256(canonical_legacy_json.encode("utf-8")).hexdigest()
     assert len(legacy_digest) == 64
+
+
+def test_speaker_assignment_choices_are_direct_scrollable_buttons() -> None:
+    assignment = (
+        ROOT
+        / "native"
+        / "ScarecrowMac"
+        / "Views"
+        / "ScarecrowSpeakerPopover+Assignment.swift"
+    ).read_text()
+    popover = (
+        ROOT / "native" / "ScarecrowMac" / "Views" / "ScarecrowSpeakerPopover.swift"
+    ).read_text()
+
+    assert "ScrollView(.vertical)" in assignment
+    assert "ForEach(speakers)" in assignment
+    assert "Button {" in assignment
+    assert "await viewModel.assignTurn(to: speaker.id)" in assignment
+    assert (
+        'accessibilityIdentifier("scarecrow.speakerPopover.assign.\\(speaker.id)")'
+        in assignment
+    )
+    assert "rosterMaximumWidth * textScale" in assignment
+    assert "Button(viewModel.assignmentDisplayName(for: speaker))" in popover
+    assert "if !viewModel.assignableSpeakers.isEmpty" in popover
+    assert (
+        'Self.isNumberedVoice($0.id) || ($0.id == "ls:mic" && $0.isConfigured)'
+        in assignment
+    )
+    assert "filteredCurrentMatches" in assignment
+
+
+def test_configured_mic_choice_in_roster_mode_is_not_a_roster_member() -> None:
+    roster = (
+        ROOT
+        / "native"
+        / "ScarecrowMac"
+        / "Views"
+        / "ScarecrowSpeakerPopover+Roster.swift"
+    ).read_text()
+    popover = (
+        ROOT / "native" / "ScarecrowMac" / "Views" / "ScarecrowSpeakerPopover.swift"
+    ).read_text()
+
+    assert "if let micSpeaker = viewModel.configuredMicSpeaker" in roster
+    assert "let isCurrent = micSpeaker.id == viewModel.speakerID" in roster
+    assert (
+        'accessibilityIdentifier("scarecrow.speakerPopover.assign.\\(micSpeaker.id)")'
+        in roster
+    )
+    assignment = (
+        ROOT
+        / "native"
+        / "ScarecrowMac"
+        / "Views"
+        / "ScarecrowSpeakerPopover+Assignment.swift"
+    ).read_text()
+    assert 'otherSpeakers.first { $0.id == "ls:mic" && $0.isConfigured }' in assignment
+    assert "return members + [configuredMicSpeaker]" in assignment
+    assert "rosterMembers.map" not in popover

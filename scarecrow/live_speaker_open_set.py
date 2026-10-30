@@ -37,7 +37,9 @@ from scarecrow.live_speaker_roster_detection import (
     hidden_entries,
     is_removed,
 )
-from scarecrow.mic_speaker_defaults import select_high_library_name
+from scarecrow.mic_speaker_defaults import (
+    select_high_library_name,
+)
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.speaker_library.primitives import EMBEDDING_MODEL_ID
 
@@ -48,10 +50,12 @@ log = logging.getLogger("scarecrow.live_speaker_detection")
 MAX_CLUSTERS_PER_SOURCE = 16
 
 
-def _uses_roster_mode(members, source: str, mic_defaults: tuple[str, ...]) -> bool:
+def _uses_roster_mode(
+    members, source: str, mic_defaults: tuple[str, ...], mic_identity=None
+) -> bool:
     """Keep a Mic-only soft preference from borrowing a SYS-only closed roster."""
     source_has_member = any(member["home"] in (source, "any") for member in members)
-    if source == "mic" and mic_defaults and not source_has_member:
+    if source == "mic" and (mic_defaults or mic_identity) and not source_has_member:
         return False
     return bool(members)
 
@@ -82,6 +86,7 @@ class _Session:
     covered: set[str] = field(default_factory=set)  # those with a detect op
     lost: Counter = field(default_factory=Counter)  # work lost to invalidation
     mic_speaker_defaults: tuple[str, ...] = ()
+    mic_speaker_default_identity: str | None = None
 
 
 class OpenSetDetection:
@@ -230,7 +235,10 @@ class OpenSetDetection:
                     op["promotion"] = True
                 roster_members = list(facts.members)
                 open_source = bool(roster_members) and not _uses_roster_mode(
-                    roster_members, source, state.mic_speaker_defaults
+                    roster_members,
+                    source,
+                    state.mic_speaker_defaults,
+                    state.mic_speaker_default_identity,
                 )
                 if open_source:
                     op["open_source"] = True

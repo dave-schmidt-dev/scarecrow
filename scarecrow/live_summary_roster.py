@@ -45,6 +45,7 @@ class LiveSummaryRosterMixin:
             and (
                 info.get("human") is True
                 or info.get("placeholder") is True
+                or info.get("configured") is True
                 or _is_automatic_library_name(info)
             )
         }

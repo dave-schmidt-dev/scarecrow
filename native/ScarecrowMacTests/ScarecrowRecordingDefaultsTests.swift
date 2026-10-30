@@ -36,6 +36,31 @@ final class ScarecrowRecordingDefaultsTests: XCTestCase {
         XCTAssertEqual(store.micSpeakers, [])
     }
 
+    func testMicDefaultIdentityIsSeparateCanonicalSettingAndCanBeCleared() throws {
+        let (defaults, suite) = try makeDefaults()
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
+        let store = ScarecrowRecordingDefaults(defaults: defaults)
+
+        XCTAssertNil(store.micSpeakerDefaultIdentity)
+        try store.saveMicSpeakerDefaultIdentity("  Dave   Schmidt ")
+
+        XCTAssertEqual(store.micSpeakerDefaultIdentity, "Dave Schmidt")
+        XCTAssertEqual(defaults.string(forKey: ScarecrowRecordingDefaults.micSpeakerDefaultIdentityKey),
+                       "Dave Schmidt")
+        XCTAssertEqual(store.micSpeakers, [], "The identity does not rewrite the legacy soft preference")
+        XCTAssertEqual(
+            ScarecrowRecordingDefaults.micSpeakerDefaultIdentityForStart(
+                defaultIdentity: store.micSpeakerDefaultIdentity, staged: nil,
+                wasExplicitlyStaged: false),
+            "Dave Schmidt")
+
+        XCTAssertThrowsError(try store.saveMicSpeakerDefaultIdentity("bad\u{0001}name"))
+        XCTAssertEqual(store.micSpeakerDefaultIdentity, "Dave Schmidt")
+        try store.saveMicSpeakerDefaultIdentity(nil)
+        XCTAssertNil(defaults.object(forKey: ScarecrowRecordingDefaults.micSpeakerDefaultIdentityKey))
+        XCTAssertNil(store.micSpeakerDefaultIdentity)
+    }
+
     func testStoredMeetingTypeRoundTripsAndUnknownValuesUseGeneral() throws {
         let (defaults, suite) = try makeDefaults()
         defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
@@ -110,6 +135,10 @@ final class ScarecrowRecordingDefaultsTests: XCTestCase {
                 defaultMicSpeakers: ["Ada"], staged: staged, wasExplicitlyStaged: true),
             ["Ada"])
         XCTAssertEqual(staged, #"sys:"Room Guest""#, "The staged annotation remains unchanged")
+        XCTAssertEqual(
+            ScarecrowRecordingDefaults.micSpeakerDefaultIdentityForStart(
+                defaultIdentity: "Dave", staged: staged, wasExplicitlyStaged: true),
+            "Dave")
     }
 
     func testManualMicRowsSuppressDefaultWhileSystemRowsStayInManualStage() {
@@ -137,6 +166,16 @@ final class ScarecrowRecordingDefaultsTests: XCTestCase {
         XCTAssertEqual(ScarecrowRecordingDefaults.micSpeakerDefaultsForStart(
             defaultMicSpeakers: ["Ada"], staged: nil, wasExplicitlyStaged: false), ["Ada"],
             "An untouched stage uses the saved preference")
+        XCTAssertNil(ScarecrowRecordingDefaults.micSpeakerDefaultIdentityForStart(
+            defaultIdentity: "Dave", staged: nil, wasExplicitlyStaged: true),
+            "An explicit empty stage suppresses the source identity")
+        XCTAssertNil(ScarecrowRecordingDefaults.micSpeakerDefaultIdentityForStart(
+            defaultIdentity: "Dave", staged: "Manual Speaker", wasExplicitlyStaged: true),
+            "An explicit Any row suppresses the source identity")
+        XCTAssertNil(ScarecrowRecordingDefaults.micSpeakerDefaultIdentityForStart(
+            defaultIdentity: "Dave", staged: #"sys:"Room Guest" Manual Speaker"#,
+            wasExplicitlyStaged: true),
+            "A bare row beside System participants suppresses the source identity")
     }
 
     func testMicPreferenceLimitIsIndependentOfStagedSystemRows() {
@@ -218,6 +257,34 @@ final class ScarecrowRecordingDefaultsRetryTests: XCTestCase {
             bridge.commands.filter { $0.name == "speaker" }.last?.payload["text"],
             #"mic:"Manual Choice" sys:"Room Guest""#,
             "An explicit mic row still overrides the saved default")
+    }
+
+    func testStartCapturesMicIdentityOnceEvenIfSettingChangesDuringCapture() async throws {
+        let suite = "ScarecrowMicIdentityFrozenSession.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
+        let store = ScarecrowRecordingDefaults(defaults: defaults)
+        try store.saveMicSpeakerDefaultIdentity("Dave")
+
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge,
+            microphonePermission: FakeMicrophonePermission(granted: true),
+            recordingDefaults: defaults)
+        bridge.emitConnection(.connected)
+        bridge.beforeCommandReturns = { command in
+            if command == "start" {
+                bridge.emit(.init(name: "meter", state: .recording, text: nil, source: nil,
+                                  micLevel: 0.1, systemLevel: 0.1, elapsed: 1, decision: nil))
+            }
+        }
+
+        model.start()
+        await waitUntil { bridge.commands.contains { $0.name == "start" } && !model.isStarting }
+        try model.saveDefaultMicSpeakerIdentity("Updated Dave")
+
+        XCTAssertEqual(bridge.commands.first { $0.name == "start" }?.payload["mic_speaker_default_identity"], "Dave")
+        XCTAssertEqual(model.defaultMicSpeakerIdentity, "Updated Dave")
     }
 
     func testChangingMeetingTypeWhileRecordingSendsBridgeCommandAndUpdatesModel() async throws {

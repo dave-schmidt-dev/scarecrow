@@ -120,6 +120,44 @@ def test_owner_and_placeholder_speakers_are_not_participants(tmp_path):
     assert [p.name for p in result.profile.participants] == ["ana"]
 
 
+@pytest.mark.parametrize("with_legacy", [False, True], ids=["new-only", "combined"])
+def test_configured_mic_owner_does_not_create_prior_similarity(tmp_path, with_legacy):
+    owners = (" DAVE ",) if with_legacy else ()
+    related = make_recording(
+        tmp_path,
+        "2026-10-20_10-00-00_related",
+        title="Quarterly vendor review",
+        lines=[("Dave", "orchard lantern cobalt")],
+        owners=owners,
+    )
+    current = make_recording(
+        tmp_path,
+        "2026-10-21_10-00-00_current",
+        title="Quarterly vendor review",
+        lines=[("Dave", "marble river violet")],
+        owners=owners,
+    )
+    for path in (related, current):
+        events = [
+            json.loads(line)
+            for line in (path / "transcript.jsonl").read_text().splitlines()
+        ]
+        events[0]["mic_speaker_default_identity"] = " DAVE "
+        path.joinpath("transcript.jsonl").write_text(
+            "".join(json.dumps(event) + "\n" for event in events)
+        )
+
+    store = store_for(tmp_path)
+    related_profile = signature_for(store, related).profile
+    current_profile = signature_for(store, current).profile
+    assert not related_profile.participants
+    assert not current_profile.participants
+    match = score(current_profile, related_profile)
+    assert match.score == pytest.approx(0.25)
+    assert match.families == ("title",)
+    assert not match.suggested
+
+
 def test_removed_lines_are_excluded(tmp_path):
     path = make_recording(
         tmp_path,

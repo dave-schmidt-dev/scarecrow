@@ -28,6 +28,26 @@ extension ScarecrowSpeakerPopover {
                 .accessibilityValue(isCurrent ? "Selected" : "")
                 .accessibilityIdentifier("scarecrow.speakerPopover.member.\(member.id)")
             }
+            if let micSpeaker = viewModel.configuredMicSpeaker {
+                Text("DEFAULT MIC")
+                    .scarecrowFont(ScarecrowFont.label)
+                    .foregroundStyle(Color.scarecrowTextSecondary)
+                let isCurrent = micSpeaker.id == viewModel.speakerID
+                Button {
+                    Task { await viewModel.assignTurn(to: micSpeaker.id) }
+                } label: {
+                    ScarecrowSpeakerRosterMemberLabel(
+                        name: viewModel.assignmentDisplayName(for: micSpeaker),
+                        colorIndex: micSpeaker.colorIndex,
+                        isCurrent: isCurrent)
+                }
+                .buttonStyle(.plain)
+                .disabled(!viewModel.assignableSpeakers.contains(where: { $0.id == micSpeaker.id }))
+                .help("Assign this turn to the configured Mic identity")
+                .accessibilityLabel(viewModel.assignmentDisplayName(for: micSpeaker))
+                .accessibilityValue(isCurrent ? "Selected configured Mic identity" : "Configured Mic identity")
+                .accessibilityIdentifier("scarecrow.speakerPopover.assign.\(micSpeaker.id)")
+            }
             if !viewModel.turn.id.isEmpty {
                 HStack(spacing: ScarecrowDesign.Spacing.s) {
                     TextField("Add person", text: $viewModel.addPersonText)

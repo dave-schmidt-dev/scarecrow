@@ -28,7 +28,9 @@ def finite_elapsed(value) -> float:
     return float(value) if math.isfinite(value) and value >= 0 else 0.0
 
 
-def project_document(document, ops: Sequence) -> Projection:
+def project_document(
+    document, ops: Sequence, *, session_dir=None, source_default_names=None
+) -> Projection:
     """Project corrected text, deletion and valid word splits exactly once.
 
     Corrected entries with no retained word timings deliberately fall back to
@@ -59,7 +61,19 @@ def project_document(document, ops: Sequence) -> Projection:
         )
 
     effective_ops = [op for op in ops if valid_split(op)]
-    state = fold(effective_ops, [(entry.entry_id, entry.source) for entry in entries])
+    if source_default_names is None and session_dir is not None:
+        from scarecrow.mic_speaker_defaults import (
+            read_session_mic_speaker_default_identity,
+        )
+
+        identity = read_session_mic_speaker_default_identity(session_dir)
+        if identity:
+            source_default_names = {"mic": identity}
+    state = fold(
+        effective_ops,
+        [(entry.entry_id, entry.source) for entry in entries],
+        source_default_names=source_default_names,
+    )
     lines, speakers, parents = [], {}, {}
     hidden = frozenset(state.excluded)  # lines the owner removed; undo restores
     for entry in entries:

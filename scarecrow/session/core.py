@@ -14,7 +14,10 @@ from typing import TYPE_CHECKING
 
 from scarecrow.atomic_io import full_fsync
 from scarecrow.meeting_types import normalize_meeting_type
-from scarecrow.mic_speaker_defaults import normalize_mic_speaker_defaults
+from scarecrow.mic_speaker_defaults import (
+    normalize_mic_speaker_default_identity,
+    normalize_mic_speaker_defaults,
+)
 
 from . import audio_layout
 from .active_marker import (
@@ -40,12 +43,18 @@ class Session(SessionMarkerMixin, RenameMixin):
         name: str | None = None,
         meeting_type: str | None = None,
         mic_speaker_defaults: list[str] | None = None,
+        mic_speaker_default_identity: str | None = None,
     ) -> None:
         normalized_meeting_type = normalize_meeting_type(meeting_type, strict=True)
         normalized_mic_defaults = (
             normalize_mic_speaker_defaults(mic_speaker_defaults)
             if mic_speaker_defaults is not None
             else []
+        )
+        normalized_mic_identity = (
+            normalize_mic_speaker_default_identity(mic_speaker_default_identity)
+            if mic_speaker_default_identity is not None
+            else None
         )
         if base_dir is None:
             if cfg is not None:
@@ -120,6 +129,8 @@ class Session(SessionMarkerMixin, RenameMixin):
             start_event["meeting_type"] = normalized_meeting_type
         if normalized_mic_defaults:
             start_event["mic_speaker_defaults"] = normalized_mic_defaults
+        if normalized_mic_identity is not None:
+            start_event["mic_speaker_default_identity"] = normalized_mic_identity
         self.append_event(start_event)
         with contextlib.suppress(OSError):
             marker = {

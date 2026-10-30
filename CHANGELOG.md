@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- A separate default microphone speaker setting supplies a name before voice recognition is available. It applies only to new recordings, keeps System speakers independent, and preserves explicit speaker corrections.
 - Post-recording gap recovery and microphone speaker detection now use the gain captured with each audio span. Original audio remains unchanged; older recordings keep their original levels.
 - The speaker naming panel now shows how long the speaker talked, on which source (Mic or System), and up to three of their transcript lines, so you can tell who they are without playing audio.
 - `scripts/capture_status.py` reads live capture state during a recording without touching it: mic device, levels, mute and gain, call-mode compensation, alerts and the last transcript lines. Capture also warns when an unmuted mic stays near-silent for 30 seconds while other audio plays.
@@ -159,6 +160,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Live speaker assignment now offers directly clickable names, including for confirmed voices. Same-name identities are distinguished instead of appearing as identical choices; global Merge remains separate.
 - Live summary display also removes plain known-speaker prefixes before capitalized point text, using the same rule as speaker markers. Quoted text, possessives, lowercase named subjects and action owners retain their names; stored text stays unchanged.
 - Punctuation recovery accepts the Mac app’s active-session snapshot request by resolving its full session path to the current library recording before applying the file guard.
 - The punctuation status stops saying “refreshing” after its recovery attempts finish. Snapshot requests now wait for the previous response, and failed recovery keeps original text with an unavailable notice.

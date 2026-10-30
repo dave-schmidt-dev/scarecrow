@@ -19,6 +19,7 @@ from scarecrow.live_speaker_detection import (
 from scarecrow.live_speaker_labels import append_op, fold, read_ops, validate_op
 from scarecrow.mic_speaker_defaults import (
     normalize_mic_speaker_defaults,
+    read_session_mic_speaker_default_identity,
     read_session_mic_speaker_defaults,
 )
 from scarecrow.runtime_protocol import CommandName, RuntimeCommand
@@ -114,17 +115,41 @@ def test_detector_reads_only_bounded_first_session_start_row(tmp_path) -> None:
         encoding="utf-8",
     )
     assert read_session_mic_speaker_defaults(tmp_path) == ("Alice",)
+    assert read_session_mic_speaker_default_identity(tmp_path) is None
+
+    transcript.write_text(
+        json.dumps(
+            {
+                "type": "session_start",
+                "mic_speaker_defaults": ["Alice"],
+                "mic_speaker_default_identity": "Dave",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert read_session_mic_speaker_defaults(tmp_path) == ("Alice",)
+    assert read_session_mic_speaker_default_identity(tmp_path) == "Dave"
 
     transcript.write_text(
         json.dumps({"type": "session_start"}) + "\n", encoding="utf-8"
     )
     assert read_session_mic_speaker_defaults(tmp_path) == ()
+    assert read_session_mic_speaker_default_identity(tmp_path) is None
+
+    transcript.write_text(
+        json.dumps({"type": "session_start", "mic_speaker_default_identity": "\u0001"})
+        + "\n",
+        encoding="utf-8",
+    )
+    assert read_session_mic_speaker_default_identity(tmp_path) is None
 
 
 def test_detector_start_read_rejects_oversize_symlink_and_fifo(tmp_path) -> None:
     transcript = tmp_path / "transcript.jsonl"
     transcript.write_bytes(b"x" * 16_385 + b"\n")
     assert read_session_mic_speaker_defaults(tmp_path) == ()
+    assert read_session_mic_speaker_default_identity(tmp_path) is None
 
     real = tmp_path / "real.jsonl"
     real.write_text(
@@ -134,10 +159,12 @@ def test_detector_start_read_rejects_oversize_symlink_and_fifo(tmp_path) -> None
     transcript.unlink()
     transcript.symlink_to(real)
     assert read_session_mic_speaker_defaults(tmp_path) == ()
+    assert read_session_mic_speaker_default_identity(tmp_path) is None
 
     transcript.unlink()
     os.mkfifo(transcript)
     assert read_session_mic_speaker_defaults(tmp_path) == ()
+    assert read_session_mic_speaker_default_identity(tmp_path) is None
 
 
 @dataclass

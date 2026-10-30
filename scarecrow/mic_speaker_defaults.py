@@ -27,6 +27,18 @@ def canonical_speaker_name(value: object) -> str | None:
     return display.casefold()
 
 
+def is_generic_speaker_name(value: object) -> bool:
+    """Whether a diarization placeholder can yield to a configured Mic name."""
+    if not isinstance(value, str):
+        return False
+    normalized = " ".join(value.split()).casefold()
+    return normalized in {
+        "unidentified",
+        "mic speaker",
+        "system speaker",
+    } or normalized.startswith("speaker ")
+
+
 def normalize_mic_speaker_defaults(value: object) -> list[str]:
     """Validate a strict JSON name list and preserve first-seen display names."""
     if not isinstance(value, list):
@@ -49,39 +61,70 @@ def normalize_mic_speaker_defaults(value: object) -> list[str]:
     return result
 
 
-def read_session_mic_speaker_defaults(session_dir: Path) -> tuple[str, ...]:
-    """Read a bounded, regular first transcript row; fail closed for old data."""
+def normalize_mic_speaker_default_identity(value: object) -> str:
+    """Validate one explicit name used for the microphone's source fallback."""
+    key = canonical_speaker_name(value)
+    if key is None:
+        raise ValueError("mic_speaker_default_identity must be one valid name")
+    return " ".join(unicodedata.normalize("NFKC", value).split())
+
+
+def _read_session_start_event(session_dir: Path) -> dict | None:
+    """Read the bounded, regular first transcript row without following links."""
     path = session_dir / "transcript.jsonl"
     nofollow = getattr(os, "O_NOFOLLOW", None)
     if nofollow is None:
-        return ()
+        return None
     try:
         descriptor = os.open(
             path, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0)
         )
     except OSError:
-        return ()
+        return None
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            return ()
+            return None
         with os.fdopen(descriptor, "rb", closefd=False) as transcript:
             line = transcript.readline(MAX_SESSION_START_BYTES + 1)
     except (OSError, ValueError):
-        return ()
+        return None
     finally:
         os.close(descriptor)
 
     if len(line) > MAX_SESSION_START_BYTES or not line.endswith(b"\n"):
-        return ()
+        return None
     try:
         event = json.loads(line)
-        if not isinstance(event, dict) or event.get("type") != "session_start":
-            return ()
-        if "mic_speaker_defaults" not in event:
-            return ()
-        return tuple(normalize_mic_speaker_defaults(event["mic_speaker_defaults"]))
+        if isinstance(event, dict) and event.get("type") == "session_start":
+            return event
     except (UnicodeError, ValueError):
+        pass
+    return None
+
+
+def read_session_mic_speaker_defaults(session_dir: Path) -> tuple[str, ...]:
+    """Read saved Mic preferences from the bounded first transcript row."""
+    event = _read_session_start_event(session_dir)
+    if event is None or "mic_speaker_defaults" not in event:
         return ()
+    try:
+        return tuple(normalize_mic_speaker_defaults(event["mic_speaker_defaults"]))
+    except ValueError:
+        return ()
+
+
+def read_session_mic_speaker_default_identity(session_dir: Path) -> str | None:
+    """Read only the new session-start identity; legacy preferences stay soft."""
+    event = _read_session_start_event(session_dir)
+    if event is None:
+        return None
+    value = event.get("mic_speaker_default_identity")
+    if value is None:
+        return None
+    try:
+        return normalize_mic_speaker_default_identity(value)
+    except ValueError:
+        return None
 
 
 def select_high_library_name(matches, preferred_names=()) -> str | None:

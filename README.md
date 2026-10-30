@@ -282,6 +282,25 @@ Use **Add person** in a speaker popup to add the line's voice to Participants. T
 
 Each speaker badge has its own color from an eight-color palette.
 
+Speaker popups show directly clickable names for assigning the selected original
+turn. Global Merge remains a separate action. Distinct identities with the same
+name show a voice number (or Mic for the configured microphone identity); the
+name alone never makes these assignment choices the same target.
+
+In Settings, Recording defaults includes a separate **Default voice at the microphone**
+name. It supplies the Mic label for new recordings even before voice recognition
+is available; a recognized other voice or an explicit speaker correction can take
+precedence. Clearing it restores automatic naming. Explicit Mic participants or
+an explicitly cleared Participants list override it for that recording, while a
+System-only list leaves the Mic default available. Settings changes do not alter
+an active recording. The legacy **Default mic speakers** voice-match preferences
+retain their existing meaning; older recordings are not reinterpreted.
+
+The new name is frozen in `session_start.mic_speaker_default_identity`. It is
+configured attribution, not proof of voice identity or a human correction, and
+does not train or merge voiceprints. Manual assignments and Undo retain their
+existing authority. System audio continues to use its own speaker identification.
+
 ### Live summary and display punctuation in Capture (Mac 0.5.2)
 
 While recording, a resizable panel on the right of Capture shows a running summary with Overview, Key points, Decisions, Action items and Open questions. Drag its edge to resize it (260 to 520 points) or collapse it to a rail; both choices persist. It refreshes about every 30 seconds once there are new words, after 75 new words, and right away when you change Context, Notes or Tasks. Speaker names, your notes and your tasks are folded in.

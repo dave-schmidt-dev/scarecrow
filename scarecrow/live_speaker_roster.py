@@ -255,7 +255,10 @@ def check_admission(
     elif members and kind in _OPEN_SET_ONLY:
         raise ValueError(f"{kind} is not allowed while a roster is active")
     elif members and kind == "assign" and op["speaker_id"] not in members:
-        raise ValueError("assign requires a roster member while a roster is active")
+        target = str(op["speaker_id"])
+        speaker = state.speakers.get(target, {})
+        if target != "ls:mic" or speaker.get("configured") is not True:
+            raise ValueError("assign requires a roster member while a roster is active")
 
 
 def excluded_entries(
@@ -384,6 +387,8 @@ def fold_roster(
     old_names: Mapping[str, str],
     canon: Callable[[str], str],
     excluded: Sequence[str],
+    *,
+    source_default_names: Mapping[str, str] | None = None,
 ) -> RosterFold:
     """Resolve every entry to a roster member (see the module docstring).
 
@@ -394,6 +399,7 @@ def fold_roster(
     by_name = {member["name"].casefold(): member["id"] for member in members}
     member_for = member_resolver(active, members, canon)
     entry_source = dict(entry_list)
+    source_default_names = dict(source_default_names or {})
 
     detected: dict[str, str] = {}
     open_detected_entries: set[str] = set()
@@ -427,13 +433,19 @@ def fold_roster(
                 cluster_of[entry_id] = str(op["cluster"])
         elif kind == "assign":
             raw_speaker = op.get("speaker_id", "")
-            if not is_placeholder_id(raw_speaker):
+            if raw_speaker == "ls:mic" and source_default_names.get("mic"):
+                pinned[entry_id] = member_for(raw_speaker) or canon("ls:mic")
+            elif not is_placeholder_id(raw_speaker):
                 member = member_for(raw_speaker)
                 if member is not None:
                     pinned[entry_id] = member
     bound = effective_bindings(active, member_for)
 
     prior = source_priors(members)
+    if "mic" in source_default_names and not any(
+        member["home"] in ("mic", "any") for member in members
+    ):
+        prior["mic"] = canon("ls:mic")
     hidden = set(excluded)
     previous: dict[str, str] = {}
     assignments: dict[str, str] = {}
@@ -490,13 +502,6 @@ def fold_roster(
                 "roster": False,
                 "placeholder": True,
             }
-    open_speakers = dict.fromkeys(
-        assignments[entry_id]
-        for entry_id, _ in entry_list
-        if entry_id in open_detected_entries
-        and entry_id in assignments
-        and entry_id not in hidden
-    )
     human_labels = {
         canon(str(op.get("speaker_id", ""))) for op in active if op.get("op") == "label"
     }
@@ -505,6 +510,33 @@ def fold_roster(
         for op in active
         if op.get("op") == "detect" and op.get("provisional") is True
     }
+    configured_id = canon("ls:mic")
+    if (
+        source_default_names.get("mic")
+        and not any(member["home"] in ("mic", "any") for member in members)
+        and configured_id not in {member["id"] for member in members}
+    ):
+        existing = speakers.get(configured_id)
+        if existing is not None:
+            existing["configured"] = True
+        else:
+            speakers[configured_id] = {
+                "name": old_names.get(configured_id, source_default_names["mic"]),
+                "human": configured_id in human_labels,
+                "color_index": len(speakers),
+                "default": configured_id not in old_names,
+                "configured": True,
+                "provisional": configured_id in provisional_ids
+                and configured_id not in human_labels,
+                "roster": False,
+            }
+    open_speakers = dict.fromkeys(
+        assignments[entry_id]
+        for entry_id, _ in entry_list
+        if entry_id in open_detected_entries
+        and entry_id in assignments
+        and entry_id not in hidden
+    )
     for speaker_id in open_speakers:
         if (
             speaker_id in speakers

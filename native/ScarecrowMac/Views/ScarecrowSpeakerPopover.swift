@@ -86,13 +86,6 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
         return otherSpeakers.filter { $0.id != speakerID && Self.isNumberedVoice($0.id) && !$0.isProvisional }
     }
 
-    /// A concrete turn can be corrected to any known numbered voice, including a pending candidate.
-    public var assignableSpeakers: [ScarecrowLiveSpeaker] {
-        guard !turn.id.isEmpty else { return [] }
-        if isRosterMode { return rosterMembers.filter { $0.id != turn.speakerID } }
-        return otherSpeakers.filter { $0.id != speakerID && Self.isNumberedVoice($0.id) }
-    }
-
     public var canUndo: Bool {
         guard let id = lastHumanOpID else { return false }
         return !id.isEmpty
@@ -272,7 +265,7 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
             || lowered.range(of: #"^speaker\s+[0-9]+$"#, options: .regularExpression) != nil
     }
 
-    private static func isNumberedVoice(_ id: String) -> Bool {
+    static func isNumberedVoice(_ id: String) -> Bool {
         guard id.hasPrefix("ls:"), let number = Int(id.dropFirst(3)) else { return false }
         return number > 0
     }
@@ -446,13 +439,16 @@ public struct ScarecrowSpeakerPopover: View {
                 }
             }
         }
+        if !viewModel.assignableSpeakers.isEmpty {
+            assignmentSection
+        }
         if viewModel.canMergeSpeakerGlobally {
             Divider()
             // Merge
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
                 Menu {
                     ForEach(viewModel.mergeTargets) { speaker in
-                        Button(speaker.name) {
+                        Button(viewModel.assignmentDisplayName(for: speaker)) {
                             Task { await viewModel.merge(into: speaker.id) }
                         }
                     }
@@ -464,26 +460,6 @@ public struct ScarecrowSpeakerPopover: View {
                 .accessibilityIdentifier("scarecrow.speakerPopover.merge")
             }
         }
-        if !viewModel.canMergeSpeakerGlobally {
-            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
-                Text("ASSIGN THIS TURN")
-                    .scarecrowFont(ScarecrowFont.label)
-                    .foregroundStyle(Color.scarecrowTextSecondary)
-                Menu {
-                    ForEach(viewModel.assignableSpeakers) { speaker in
-                        Button(speaker.isProvisional ? "\(speaker.name) (pending)" : speaker.name) {
-                            Task { await viewModel.assignTurn(to: speaker.id) }
-                        }
-                    }
-                } label: {
-                    Text("Assign this turn to…")
-                        .scarecrowFont(ScarecrowFont.label)
-                }
-                .disabled(viewModel.assignableSpeakers.isEmpty)
-                .accessibilityIdentifier("scarecrow.speakerPopover.assign")
-            }
-        }
-
         Divider()
 
         // Split

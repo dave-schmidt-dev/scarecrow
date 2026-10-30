@@ -11,7 +11,10 @@ from pathlib import Path
 from scarecrow.aec_capture import EchoCancelledCapture
 from scarecrow.capture_lifecycle import OperationKind
 from scarecrow.meeting_types import normalize_meeting_type
-from scarecrow.mic_speaker_defaults import normalize_mic_speaker_defaults
+from scarecrow.mic_speaker_defaults import (
+    normalize_mic_speaker_default_identity,
+    normalize_mic_speaker_defaults,
+)
 
 from .primitives import log
 
@@ -457,6 +460,13 @@ class MonitoringMixin:
             if "mic_speaker_defaults" in payload
             else []
         )
+        mic_speaker_default_identity = (
+            normalize_mic_speaker_default_identity(
+                payload["mic_speaker_default_identity"]
+            )
+            if "mic_speaker_default_identity" in payload
+            else None
+        )
         meeting_type = "general"
         if "meeting_type" in payload:
             value = payload["meeting_type"]
@@ -479,6 +489,10 @@ class MonitoringMixin:
             session_kwargs["meeting_type"] = meeting_type
         if mic_speaker_defaults:
             session_kwargs["mic_speaker_defaults"] = mic_speaker_defaults
+        if mic_speaker_default_identity is not None:
+            session_kwargs["mic_speaker_default_identity"] = (
+                mic_speaker_default_identity
+            )
         return self._session_factory(**session_kwargs)
 
     def _make_recorder(self, session):

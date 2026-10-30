@@ -473,7 +473,9 @@ class LiveSummaryScheduler(
                     if handle.read(1) != b"\n":
                         raise ValueError("incomplete transcript tail")
             document = self._document_provider(directory)
-            projection = project_document(document, list(self._speaker_ops))
+            projection = project_document(
+                document, list(self._speaker_ops), session_dir=directory
+            )
             if signature_for() != signature:
                 raise ValueError("effective snapshot changed while reading")
         except Exception:
@@ -544,7 +546,13 @@ class LiveSummaryScheduler(
 
     def _fold(self, ops, entries) -> LiveSpeakerState:
         try:
-            return fold(ops, entries)
+            with self._lock:
+                session_dir = self._session_dir
+            if session_dir is None:
+                return fold(ops, entries)
+            from scarecrow.live_speaker_journal_view import session_fold
+
+            return session_fold(session_dir, ops, entries)
         except Exception:
             log.warning("Live summary speaker fold failed", exc_info=True)
             return LiveSpeakerState(speakers={}, assignments={})

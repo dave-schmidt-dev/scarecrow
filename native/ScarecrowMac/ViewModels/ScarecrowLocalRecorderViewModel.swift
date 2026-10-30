@@ -191,6 +191,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     @Published public var sessionName = ""
     /// Saved defaults applied only to a new recording started from Capture.
     @Published public internal(set) var defaultMicSpeakers: [String] = []
+    @Published public internal(set) var defaultMicSpeakerIdentity: String?
     @Published public internal(set) var defaultMeetingType: ScarecrowMeetingType = .general
     /// A per-recording choice staged before Start; nil means use the saved default.
     @Published public internal(set) var stagedMeetingType: ScarecrowMeetingType?
@@ -309,6 +310,7 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
         let recordingDefaultsStore = ScarecrowRecordingDefaults(defaults: recordingDefaults)
         self.recordingDefaultsStore = recordingDefaultsStore
         _defaultMicSpeakers = Published(initialValue: recordingDefaultsStore.micSpeakers)
+        _defaultMicSpeakerIdentity = Published(initialValue: recordingDefaultsStore.micSpeakerDefaultIdentity)
         _defaultMeetingType = Published(initialValue: recordingDefaultsStore.meetingType)
         microphonePermissionState = microphonePermission.recordingPermission
         captureControls.host = self
@@ -323,6 +325,12 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     public func saveDefaultMicSpeakers(_ names: [String]) throws {
         try recordingDefaultsStore.saveMicSpeakers(names)
         defaultMicSpeakers = recordingDefaultsStore.micSpeakers
+    }
+
+    /// Persists the identity used as a new recording's microphone source fallback.
+    public func saveDefaultMicSpeakerIdentity(_ name: String?) throws {
+        try recordingDefaultsStore.saveMicSpeakerDefaultIdentity(name)
+        defaultMicSpeakerIdentity = recordingDefaultsStore.micSpeakerDefaultIdentity
     }
 
     /// Persists the meeting type for future explicit starts.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import replace
+from pathlib import Path
 
 from .recording_document import compute_entry_digest
 from .recording_document_history import state_at
@@ -147,14 +148,23 @@ def _resolve_archive_transcript(doc, session, result):
         validate_op,
     )
     from .live_transcript_projection import project_document
+    from .mic_speaker_defaults import (
+        is_generic_speaker_name,
+        read_session_mic_speaker_default_identity,
+    )
     from .recording_document import RecordingDocumentError, _read_file_safe
     from .recording_document_projection import project_events
 
+    session = Path(session)
     path = session / JOURNAL_FILENAME
-    if not path.exists() and not path.is_symlink():
+    configured_identity = read_session_mic_speaker_default_identity(session)
+    journal_exists = path.exists() or path.is_symlink()
+    if not journal_exists and configured_identity is None:
         return
     try:
-        raw = _read_file_safe(path, max_bytes=2 * 1024 * 1024)
+        raw = (
+            _read_file_safe(path, max_bytes=2 * 1024 * 1024) if journal_exists else b""
+        )
         ops = []
         for line in raw.splitlines():
             if line.strip():
@@ -166,17 +176,26 @@ def _resolve_archive_transcript(doc, session, result):
         # refuses unknown visibility rather than publishing a guessed projection.
         result["archive_export_unavailable"] = "speaker_journal_invalid"
         return
-    if not ops:
+    if not ops and configured_identity is None:
         return
     from .recording_document import compute_digest
 
-    result["archive_journal_digest"] = compute_digest(raw)
-    result["projection_digest"] = compute_entry_digest(
-        {
-            "document_projection_digest": result["projection_digest"],
-            "archive_journal_digest": result["archive_journal_digest"],
-        }
-    )
+    if journal_exists:
+        result["archive_journal_digest"] = compute_digest(raw)
+        result["projection_digest"] = compute_entry_digest(
+            {
+                "document_projection_digest": result["projection_digest"],
+                "archive_journal_digest": result["archive_journal_digest"],
+            }
+        )
+    if configured_identity is not None:
+        result["projection_digest"] = compute_entry_digest(
+            {
+                "projection_digest": result["projection_digest"],
+                "configured_mic_default": configured_identity,
+            }
+        )
+    source_defaults = {"mic": configured_identity} if configured_identity else None
     projected = project_events(
         [
             {"type": "transcript", "_source_entry_digest": e.source_digest}
@@ -190,6 +209,13 @@ def _resolve_archive_transcript(doc, session, result):
         for event in projected
         if event.get("_human_voice_override")
     }
+    automatic_voice_entries = {
+        event["_source_entry_digest"]
+        for event in projected
+        if event.get("speaker_auto") is True
+        and isinstance(event.get("speaker"), str)
+        and not is_generic_speaker_name(event["speaker"])
+    }
     by_id = {e.entry_id: e for e in doc.entries}
     ops = [
         op
@@ -202,8 +228,12 @@ def _resolve_archive_transcript(doc, session, result):
         doc,
         entries=[replace(e, words=None) if e.is_modified else e for e in doc.entries],
     )
-    transcript = project_document(working, ops)
-    state = fold(ops, speaker_entries(working.entries))
+    transcript = project_document(working, ops, source_default_names=source_defaults)
+    state = fold(
+        ops,
+        speaker_entries(working.entries),
+        source_default_names=source_defaults,
+    )
     values = {entry["entry_id"]: entry for entry in result["entries"]}
     resolved = []
     for line in transcript.lines:
@@ -218,11 +248,33 @@ def _resolve_archive_transcript(doc, session, result):
         if line.entry_id != parent_id:
             entry["parent_entry_id"] = parent_id
         info = state.speakers.get(transcript.speakers[line.entry_id], {})
-        known = not (
+        known = info.get("configured") is True or not (
             info.get("default") or info.get("placeholder") or info.get("provisional")
         )
-        if parent["source_digest"] not in protected and info.get("name") and known:
+        source_digest = parent["source_digest"]
+        configured_human = info.get("configured") is True and (
+            info.get("human") is True or line.entry_id in state.human_entries
+        )
+        if (
+            source_digest not in protected
+            and info.get("name")
+            and known
+            and (
+                info.get("configured") is not True
+                or source_digest not in automatic_voice_entries
+                or configured_human
+            )
+        ):
             entry["speaker"] = info["name"]
+            if info.get("configured") is True:
+                if configured_human:
+                    entry.pop("speaker_auto", None)
+                else:
+                    entry["speaker_auto"] = True
+        elif (
+            info.get("configured") is True and source_digest in automatic_voice_entries
+        ):
+            entry["speaker_auto"] = True
         resolved.append(entry)
 
     def public_lines(entries):
@@ -230,17 +282,23 @@ def _resolve_archive_transcript(doc, session, result):
             (v["entry_id"], v["text"], v.get("speaker"), v["elapsed"]) for v in entries
         ]
 
-    if public_lines(resolved) != public_lines(result["effective_transcript"]):
-        if result.get("selected_summary_version_id"):
-            from .recording_live_publication import _summary_saw
+    original_transcript = result["effective_transcript"]
+    public_changed = public_lines(resolved) != public_lines(original_transcript)
+    speaker_auto_changed = len(resolved) == len(original_transcript) and any(
+        current.get("speaker_auto") != updated.get("speaker_auto")
+        for current, updated in zip(original_transcript, resolved, strict=True)
+    )
+    if public_changed and result.get("selected_summary_version_id"):
+        from .recording_live_publication import _summary_saw
 
-            if not _summary_saw(
-                doc.summary_selection,
-                session,
-                result,
-                resolved_transcript=resolved,
-            ):
-                result["selected_summary_stale"] = True
+        if not _summary_saw(
+            doc.summary_selection,
+            session,
+            result,
+            resolved_transcript=resolved,
+        ):
+            result["selected_summary_stale"] = True
+    if public_changed or speaker_auto_changed:
         result["effective_transcript"] = resolved
 
 

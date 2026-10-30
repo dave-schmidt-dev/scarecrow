@@ -128,10 +128,14 @@ def _section(text: str, heading: str) -> str:
 def _owner_names(events) -> set[str]:
     for event in events:
         if event.get("type") == "session_start":
+            owners = set()
             values = event.get("mic_speaker_defaults")
             if isinstance(values, list):
-                return {normalize_name(str(v)) for v in values if isinstance(v, str)}
-            break
+                owners.update(normalize_name(v) for v in values if isinstance(v, str))
+            identity = event.get("mic_speaker_default_identity")
+            if isinstance(identity, str):
+                owners.add(normalize_name(identity))
+            return owners
     return set()
 
 

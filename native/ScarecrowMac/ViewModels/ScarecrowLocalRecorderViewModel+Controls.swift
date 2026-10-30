@@ -86,6 +86,7 @@ extension ScarecrowLocalRecorderViewModel {
     public func start() {
         guard canStart else { return }
         let micSpeakerSnapshot = defaultMicSpeakers
+        let micIdentitySnapshot = defaultMicSpeakerIdentity
         let meetingTypeSnapshot = nextMeetingType
         var payload = sessionName.isEmpty ? [:] : ["session_name": sessionName]
         if meetingTypeSnapshot != .general {
@@ -96,12 +97,14 @@ extension ScarecrowLocalRecorderViewModel {
         requestMicrophonePermission(
             startPayload: payload,
             defaultMicSpeakers: micSpeakerSnapshot,
+            defaultMicSpeakerIdentity: micIdentitySnapshot,
             meetingType: meetingTypeSnapshot)
     }
 
     private func requestMicrophonePermission(
         startPayload: [String: String]?,
         defaultMicSpeakers: [String]? = nil,
+        defaultMicSpeakerIdentity: String? = nil,
         meetingType: ScarecrowMeetingType? = nil
     ) {
         isRequestingMicrophonePermission = true
@@ -156,6 +159,13 @@ extension ScarecrowLocalRecorderViewModel {
                     errorMessage = error.localizedDescription
                     return
                 }
+            }
+            if let micIdentity = ScarecrowRecordingDefaults.micSpeakerDefaultIdentityForStart(
+                defaultIdentity: defaultMicSpeakerIdentity,
+                staged: stagedParticipants,
+                wasExplicitlyStaged: participantsWereExplicitlyStaged
+            ) {
+                startCommandPayload["mic_speaker_default_identity"] = micIdentity
             }
             let previousRecordingMeetingType = recordingMeetingType
             if let meetingType {

@@ -44,11 +44,13 @@ class RosterRun:
         members: Sequence[Mapping[str, str]],
         active: Sequence[Mapping[str, object]],
         canon: Callable[[str], str],
+        source_default_names: Mapping[str, str] | None = None,
     ) -> None:
         self.members = list(members)
         self.canon = canon
         self.by_name = {m["name"].casefold(): m["id"] for m in members}
         self.member_for = member_resolver(active, members, canon)
+        self.source_default_names = dict(source_default_names or {})
         self.detected: dict[str, str] = {}
         self.placeholder_detected: dict[str, str] = {}
         self.placeholder_order: dict[str, int] = {}
@@ -66,11 +68,14 @@ class RosterRun:
                 self.apply_detect(op)
             elif kind == "assign":
                 raw_speaker = op.get("speaker_id", "")
-                member = (
-                    None
-                    if is_placeholder_id(raw_speaker)
-                    else self.member_for(raw_speaker)
-                )
+                if raw_speaker == "ls:mic" and self.source_default_names.get("mic"):
+                    member = self.member_for(raw_speaker) or self.canon("ls:mic")
+                else:
+                    member = (
+                        None
+                        if is_placeholder_id(raw_speaker)
+                        else self.member_for(raw_speaker)
+                    )
                 if member is not None:
                     self.pinned[str(op.get("entry_id", ""))] = member
             elif kind == "label":
@@ -79,6 +84,10 @@ class RosterRun:
                 self.picked_entries.add(str(op.get("entry_id", "")))
         self.bound = effective_bindings(active, self.member_for)
         self.prior = source_priors(members)
+        if "mic" in self.source_default_names and not any(
+            member["home"] in ("mic", "any") for member in members
+        ):
+            self.prior["mic"] = self.canon("ls:mic")
         self.roster = tuple({**m, "color_index": i} for i, m in enumerate(members))
         self._assignments: dict[str, str] = {}
         self._resolved = False
@@ -232,12 +241,34 @@ class RosterRun:
                     "roster": False,
                     "placeholder": True,
                 }
+        labels, provisional = self.human_labels, self.provisional_ids
+        configured_id = self.canon("ls:mic")
+        if (
+            self.source_default_names.get("mic")
+            and not any(member["home"] in ("mic", "any") for member in members)
+            and configured_id not in {member["id"] for member in members}
+        ):
+            existing = speakers.get(configured_id)
+            if existing is not None:
+                existing["configured"] = True
+            else:
+                speakers[configured_id] = {
+                    "name": old_names.get(
+                        configured_id, self.source_default_names["mic"]
+                    ),
+                    "human": configured_id in labels,
+                    "color_index": len(speakers),
+                    "default": configured_id not in old_names,
+                    "configured": True,
+                    "provisional": configured_id in provisional
+                    and configured_id not in labels,
+                    "roster": False,
+                }
         open_speakers = dict.fromkeys(
             assignments[entry_id]
             for entry_id, _ in entry_list
             if entry_id in open_entries and entry_id not in hidden
         )
-        labels, provisional = self.human_labels, self.provisional_ids
         for speaker_id in open_speakers:
             if (
                 speaker_id in speakers

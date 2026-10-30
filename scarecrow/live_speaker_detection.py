@@ -57,7 +57,10 @@ from scarecrow.live_speaker_roster_detection import (
 )
 from scarecrow.live_speaker_roster_split_detection import emit_roster_midline_split
 from scarecrow.live_speaker_split import sub_entry_ids
-from scarecrow.mic_speaker_defaults import read_session_mic_speaker_defaults
+from scarecrow.mic_speaker_defaults import (
+    read_session_mic_speaker_default_identity,
+    read_session_mic_speaker_defaults,
+)
 from scarecrow.recording_document import RecordingDocumentError
 
 log = logging.getLogger(__name__)
@@ -129,6 +132,9 @@ class LiveSpeakerDetector(OpenSetDetection):
             path,
             queue.Queue(self._queue_size),
             mic_speaker_defaults=read_session_mic_speaker_defaults(path),
+            mic_speaker_default_identity=read_session_mic_speaker_default_identity(
+                path
+            ),
         )
         thread = threading.Thread(
             target=self._run, args=(state,), name="live-speaker", daemon=True
@@ -286,7 +292,12 @@ class LiveSpeakerDetector(OpenSetDetection):
         state.embedder = embedder
         duration = len(audio) / rate
         members = list(read_facts(state.session_dir).members)
-        roster = _uses_roster_mode(members, source, state.mic_speaker_defaults)
+        roster = _uses_roster_mode(
+            members,
+            source,
+            state.mic_speaker_defaults,
+            state.mic_speaker_default_identity,
+        )
         splittable = self._split_enabled and words is not None and len(words) >= 2
         if splittable and SPLIT_MIN_LINE_SECONDS <= duration < DETECTION_PCM_SECONDS:
             try:

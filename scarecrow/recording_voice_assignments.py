@@ -283,9 +283,10 @@ class LiveJournalView(NamedTuple):
     names: dict[str, tuple[str, bool]]
     excluded: frozenset[str]
     attendees: tuple[str, ...]  # roster member names in roster order; () is open-set
+    configured_entries: frozenset[str] = frozenset()
 
 
-def live_journal_view(ops: list[dict], entries) -> LiveJournalView:
+def live_journal_view(ops: list[dict], entries, *, session_dir=None) -> LiveJournalView:
     """Fold live journal ops into per-entry names, removed lines and attendees.
 
     Names are ``{entry_id: (name, automatic)}``. ``automatic`` is True for names
@@ -303,8 +304,18 @@ def live_journal_view(ops: list[dict], entries) -> LiveJournalView:
     from .live_speaker_changes import active_ops, canonicalizer
     from .live_speaker_labels import fold, speaker_entries
     from .live_speaker_split import sub_entry_ids
+    from .mic_speaker_defaults import read_session_mic_speaker_default_identity
 
-    state = fold(ops, speaker_entries(entries))
+    configured_session = (
+        session_dir is not None
+        and read_session_mic_speaker_default_identity(session_dir) is not None
+    )
+    if session_dir is None:
+        state = fold(ops, speaker_entries(entries))
+    else:
+        from .live_speaker_journal_view import session_fold
+
+        state = session_fold(session_dir, ops, speaker_entries(entries))
     hidden = frozenset(state.excluded)
     # The persisted transcript keeps only one entry per source line. Keep split
     # parents and derived children out of both open-set and roster overrides.
@@ -313,6 +324,12 @@ def live_journal_view(ops: list[dict], entries) -> LiveJournalView:
         skipped.update(sub_entry_ids(parent, at_words))
     if state.roster:
         picked = state.human_entries
+        configured = frozenset(
+            entry_id
+            for entry_id, member in state.assignments.items()
+            if entry_id not in skipped
+            and state.speakers.get(member, {}).get("configured") is True
+        )
         roster_names = {
             entry_id: (
                 str(state.speakers[member]["name"]),
@@ -323,27 +340,42 @@ def live_journal_view(ops: list[dict], entries) -> LiveJournalView:
             if entry_id not in skipped and member in state.speakers
         }
         attendees = tuple(str(member["name"]) for member in state.roster)
-        return LiveJournalView(roster_names, hidden, attendees)
-    effective = active_ops(ops)
-    canon = canonicalizer(effective)
-    assigned = {
-        canon(str(op["speaker_id"])) for op in effective if op.get("op") == "assign"
-    }
+        return LiveJournalView(roster_names, hidden, attendees, configured)
+    assigned = set()
+    if not configured_session:
+        effective = active_ops(ops)
+        canon = canonicalizer(effective)
+        assigned = {
+            canon(str(op["speaker_id"])) for op in effective if op.get("op") == "assign"
+        }
     names: dict[str, tuple[str, bool]] = {}
+    configured: set[str] = set()
     for entry_id, speaker_id in state.assignments.items():
         if entry_id in skipped or "~" in entry_id:
             continue
         info = state.speakers.get(speaker_id)
-        if info is None or info.get("default") or info.get("provisional"):
+        if (
+            info is None
+            or (info.get("default") and not info.get("configured"))
+            or info.get("provisional")
+        ):
             continue
-        human = bool(info["human"]) or speaker_id in assigned
+        if info.get("configured") is True:
+            configured.add(entry_id)
+        human = (
+            bool(info["human"])
+            or entry_id in state.human_entries
+            or (not configured_session and speaker_id in assigned)
+        )
         names[entry_id] = (str(info["name"]), not human)
-    return LiveJournalView(names, hidden, ())
+    return LiveJournalView(names, hidden, (), frozenset(configured))
 
 
-def live_entry_names(ops: list[dict], entries) -> dict[str, tuple[str, bool]]:
+def live_entry_names(
+    ops: list[dict], entries, *, session_dir=None
+) -> dict[str, tuple[str, bool]]:
     """``{entry_id: (name, automatic)}`` per entry; see :func:`live_journal_view`."""
-    return live_journal_view(ops, entries).names
+    return live_journal_view(ops, entries, session_dir=session_dir).names
 
 
 def _human_names(names: dict[str, tuple[str, bool]]) -> tuple[dict, int]:
@@ -410,7 +442,7 @@ def publish_live_speakers(
             log.info("live speaker publication refused: %s", doc.conflict_reason)
             return None
         transcript = [e for e in doc.entries if e.entry_type == "transcript"]
-        view = live_journal_view(ops, transcript)
+        view = live_journal_view(ops, transcript, session_dir=session_dir)
         names = view.names
         corrections = state_at(
             doc.history_checkpoint, doc.base_revision, doc.history, doc.revision
@@ -422,6 +454,10 @@ def publish_live_speakers(
         by_id = {e.entry_id: e for e in transcript}
         added = 0
         for entry_id, (name, automatic_name) in names.items():
+            if entry_id in view.configured_entries and automatic_name:
+                # The session-start setting supplies a fallback display identity;
+                # it is not evidence to persist as a detected or human decision.
+                continue
             if entries.get(entry_id, {}).get("provenance") == "human":
                 continue
             entry = by_id[entry_id]

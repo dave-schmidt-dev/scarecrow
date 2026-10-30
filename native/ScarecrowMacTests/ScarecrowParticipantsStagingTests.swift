@@ -499,6 +499,27 @@ final class ScarecrowParticipantsStagingTests: XCTestCase {
         XCTAssertFalse(model.participantsRosterUnavailable)
     }
 
+    func testMicIdentityStartSnapshotDoesNotAdoptASettingSavedDuringPermissionPrompt() async throws {
+        let suite = "ScarecrowMicIdentityStartSnapshot.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { ScarecrowTestSuite.remove(defaults, suite: suite) }
+        let permission = DeferredRecordingPermission()
+        let bridge = FakeBridge()
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge, microphonePermission: permission, recordingDefaults: defaults)
+        bridge.emitConnection(.connected)
+
+        model.start()
+        await waitUntil { permission.didRequest }
+        try model.saveDefaultMicSpeakerIdentity("Later Dave")
+        permission.allow()
+        await waitUntil { bridge.commands.contains { $0.name == "start" } }
+
+        XCTAssertNil(bridge.commands.first { $0.name == "start" }?.payload["mic_speaker_default_identity"],
+                     "A preference saved after Start cannot change the frozen session field")
+        XCTAssertEqual(model.defaultMicSpeakerIdentity, "Later Dave")
+    }
+
     // MARK: Copy
 
     func testParticipantsCopyReplacesSpeakersEverywhereOwnerFacing() {

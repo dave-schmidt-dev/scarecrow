@@ -58,8 +58,11 @@ class JournalFacts:
 class JournalView:
     """One session's derived journal facts and resumable fold."""
 
-    def __init__(self, ops: Sequence[Mapping[str, object]]) -> None:
+    def __init__(
+        self, ops: Sequence[Mapping[str, object]], source_default_names=None
+    ) -> None:
         self.ops = list(ops)
+        self.source_default_names = dict(source_default_names or {})
         self._committed = 0
         while self._committed < len(self.ops) and isinstance(
             self.ops[self._committed], JournalOp
@@ -160,7 +163,13 @@ class JournalView:
 
     def _fold(self, entries: Sequence[object]) -> LiveSpeakerState:
         self.folds += 1
-        state, run = fold_active(list(self.active), self.canon, entries, resumable=True)
+        state, run = fold_active(
+            list(self.active),
+            self.canon,
+            entries,
+            resumable=True,
+            source_default_names=self.source_default_names,
+        )
         self._entry_ids = {eid for eid, _ in entry_pairs(entries)}
         self._run, self._run_ops = run, len(self.active)
         self._run_input = list(entries)
@@ -177,7 +186,11 @@ def journal_view(
     key = str(Path(session_dir).absolute())
     view = _VIEWS.pop(key, None)
     if view is None or not view.extend(ops):
-        view = JournalView(ops)
+        from .mic_speaker_defaults import read_session_mic_speaker_default_identity
+
+        default_identity = read_session_mic_speaker_default_identity(Path(session_dir))
+        defaults = {"mic": default_identity} if default_identity else None
+        view = JournalView(ops, defaults)
     _VIEWS[key] = view
     while len(_VIEWS) > _MAX_VIEWS:
         _VIEWS.popitem(last=False)

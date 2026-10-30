@@ -49,8 +49,8 @@ class LiveSpeakerState:
     notices: int = 0
     splits: dict[str, tuple[int, ...]] = field(default_factory=dict)
     # Closed-set roster (empty tuple = open-set): members in roster order with
-    # ``color_index``, the per-source fallback member ids, and the entries whose
-    # speaker is human provenance (roster mode only; see live_speaker_roster).
+    # ``color_index``, the per-source fallback member ids, and entries with
+    # explicit human assignments when a configured source identity is active.
     roster: tuple[dict[str, object], ...] = ()
     roster_prior: dict[str, str] = field(default_factory=dict)
     human_entries: frozenset[str] = frozenset()
@@ -112,9 +112,11 @@ class FoldRun:
         canon,
         *,
         resumable: bool = False,
+        source_default_names: Mapping[str, str] | None = None,
     ) -> None:
         self.active_ops = active_ops
         self.canon = canon
+        self.source_default_names = dict(source_default_names or {})
         self.members = active_members(active_ops)
         # Lookahead sets: a later unsplit or ``following`` assign protects a line
         # from an earlier split, so they are read from every active op up front.
@@ -255,6 +257,16 @@ class FoldRun:
                 continue
             if promotion and tid in self.following_protected:
                 continue
+            src = self.entry_src.get(tid, "mic")
+            has_name = t_spk in self.human_labels or t_spk in self.detect_names
+            if (
+                src in self.source_default_names
+                and assignments[tid] == self.canon(default_speaker_id(src))
+                and (t_spk in self.provisional_ids or not has_name)
+            ):
+                # The configured identity is a display fallback until a named,
+                # confirmed detection or a human correction supplies evidence.
+                continue
             # A source default or sticky carry-over is only a placeholder, so any
             # detection replaces it, even into a named speaker. A detected turn is
             # evidence: naming its speaker keeps it there.
@@ -262,7 +274,6 @@ class FoldRun:
                 assignments[tid] not in self.confirmed_so_far
                 and (promotion or t_spk not in self.confirmed_so_far)
             ):
-                src = self.entry_src.get(tid, "mic")
                 self.carry.before_write(tid, src, carries=not promotion)
                 assignments[tid] = t_spk
                 self._dirty.add(tid)
@@ -347,15 +358,23 @@ class FoldRun:
 
     def _speakers(self, spk_order: Sequence[str]) -> dict[str, dict[str, object]]:
         labels, names = self.human_labels, self.detect_names
+        configured_ids = {
+            self.canon(default_speaker_id(source)): name
+            for source, name in self.source_default_names.items()
+        }
+        ordered_ids = list(dict.fromkeys([*spk_order, *configured_ids]))
         return {
             sid: {
-                "name": labels.get(sid, names.get(sid, _default_name(sid))),
+                "name": labels.get(
+                    sid, names.get(sid, configured_ids.get(sid, _default_name(sid)))
+                ),
                 "human": sid in self.human_confirmed,
                 "color_index": idx,
                 "default": sid not in labels and sid not in names,
+                **({"configured": True} if sid in configured_ids else {}),
                 "provisional": sid in self.provisional_ids and sid not in labels,
             }
-            for idx, sid in enumerate(spk_order)
+            for idx, sid in enumerate(ordered_ids)
         }
 
     def finish(self) -> LiveSpeakerState:
@@ -368,7 +387,12 @@ class FoldRun:
         final = {eid: canon(self.assignments[eid]) for eid, _ in self._real_entries()}
         excluded = excluded_entries(self.active_ops, self.splits)
         if self.members and self.resumable:
-            self._roster = RosterRun(self.members, self.active_ops, canon)
+            self._roster = RosterRun(
+                self.members,
+                self.active_ops,
+                canon,
+                self.source_default_names,
+            )
             self._keep(final, {}, excluded)
             return self._roster_state()
         if self.members:
@@ -380,6 +404,7 @@ class FoldRun:
                 {**self.detect_names, **self.human_labels},
                 canon,
                 excluded,
+                source_default_names=self.source_default_names,
             )
             return LiveSpeakerState(
                 speakers=resolved.speakers,
@@ -404,6 +429,11 @@ class FoldRun:
                 speakers=self._speakers(list(spk_order)),
                 assignments=final,
                 splits=self.splits,
+                human_entries=(
+                    frozenset(self.human_assigned)
+                    if self.source_default_names
+                    else frozenset()
+                ),
                 excluded=excluded,
             )
         self._keep(final, op_speakers, excluded)
@@ -458,6 +488,11 @@ class FoldRun:
                 order=self._order,
             ),
             splits=dict(self.splits),
+            human_entries=(
+                frozenset(self.human_assigned)
+                if self.source_default_names
+                else frozenset()
+            ),
             excluded=self._excluded,
         )
 
@@ -546,17 +581,32 @@ class FoldRun:
 def fold(
     ops: Sequence[Mapping[str, object]],
     entries: Sequence[object],
+    *,
+    source_default_names: Mapping[str, str] | None = None,
 ) -> LiveSpeakerState:
     """Pure reconciliation fold of journal ops over transcript entries."""
     from .live_speaker_changes import canonicalizer, reconciled_ops
 
     active_ops = reconciled_ops(ops)
-    return fold_active(active_ops, canonicalizer(active_ops), entries)
+    return fold_active(
+        active_ops,
+        canonicalizer(active_ops),
+        entries,
+        source_default_names=source_default_names,
+    )
 
 
-def fold_active(active_ops, canon, entries, *, resumable=False):
+def fold_active(
+    active_ops, canon, entries, *, resumable=False, source_default_names=None
+):
     """``fold`` of already reconciled ops; returns the run when ``resumable``."""
-    run = FoldRun(active_ops, entry_pairs(entries), canon, resumable=resumable)
+    run = FoldRun(
+        active_ops,
+        entry_pairs(entries),
+        canon,
+        resumable=resumable,
+        source_default_names=source_default_names,
+    )
     for op in active_ops:
         run.apply(op)
     state = run.finish()

@@ -80,9 +80,15 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
     event speaker. A missing or unusable journal is a no-op.
     """
     from scarecrow.live_speaker_labels import JOURNAL_FILENAME, read_ops
+    from scarecrow.mic_speaker_defaults import (
+        is_generic_speaker_name,
+        read_session_mic_speaker_default_identity,
+    )
     from scarecrow.recording_voice_assignments import live_journal_view
 
-    if not (session / JOURNAL_FILENAME).is_file():
+    if not (
+        session / JOURNAL_FILENAME
+    ).is_file() and not read_session_mic_speaker_default_identity(session):
         return events
     try:
         ops, _skipped = read_ops(session)
@@ -94,11 +100,17 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
             )
             for v in projection["entries"]
         ]
-        view = live_journal_view(ops, entries) if ops else None
+        view = (
+            live_journal_view(ops, entries, session_dir=session)
+            if ops or read_session_mic_speaker_default_identity(session)
+            else None
+        )
     except Exception:
         log.warning("live speaker names unavailable for summary", exc_info=True)
         return events
-    if view is None or not (view.names or view.excluded or view.attendees):
+    if view is None or not (
+        view.names or view.excluded or view.attendees or view.configured_entries
+    ):
         return events
     entry_ids = {
         v["source_digest"]: v["entry_id"]
@@ -119,6 +131,23 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
         keep = not is_line or event.get("_human_voice_override")
         if hit is None or keep:
             result.append(event)
+        elif entry_id in view.configured_entries:
+            current = event.get("speaker")
+            if (
+                hit[1]
+                and isinstance(current, str)
+                and not is_generic_speaker_name(current)
+            ):
+                result.append(event)
+            else:
+                result.append(
+                    {
+                        **{k: v for k, v in event.items() if k != "speaker_auto"},
+                        "speaker": hit[0],
+                        **({"speaker_auto": True} if hit[1] else {}),
+                        **({"_human_voice_override": True} if not hit[1] else {}),
+                    }
+                )
         elif view.attendees and hit[0] in view.attendees:
             result.append(
                 {

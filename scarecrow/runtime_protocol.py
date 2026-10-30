@@ -14,7 +14,10 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from scarecrow.meeting_types import normalize_meeting_type
-from scarecrow.mic_speaker_defaults import normalize_mic_speaker_defaults
+from scarecrow.mic_speaker_defaults import (
+    normalize_mic_speaker_default_identity,
+    normalize_mic_speaker_defaults,
+)
 
 RUNTIME_PROTOCOL = "scarecrow.native.runtime"
 RUNTIME_VERSION = 1
@@ -383,6 +386,13 @@ class RuntimeCommand:
         """
         if self.name is CommandName.START and "mic_speaker_defaults" in self.payload:
             normalize_mic_speaker_defaults(self.payload["mic_speaker_defaults"])
+        if (
+            self.name is CommandName.START
+            and "mic_speaker_default_identity" in self.payload
+        ):
+            normalize_mic_speaker_default_identity(
+                self.payload["mic_speaker_default_identity"]
+            )
         if self.name is CommandName.MEETING_TYPE:
             value = self.payload.get("meeting_type")
             if not isinstance(value, str):

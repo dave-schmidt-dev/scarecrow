@@ -21,12 +21,14 @@ public enum ScarecrowMeetingType: String, CaseIterable, Identifiable, Sendable {
 /// Local preferences applied only when the owner explicitly starts a fresh recording.
 public struct ScarecrowRecordingDefaults {
     public static let micSpeakersKey = "ScarecrowDefaultMicSpeakers"
+    public static let micSpeakerDefaultIdentityKey = "ScarecrowDefaultMicSpeakerIdentity"
     public static let meetingTypeKey = "ScarecrowDefaultMeetingType"
     public static let automaticTitlesKey = "ScarecrowAutomaticRecordingTitles"
 
     public enum StoreError: LocalizedError, Equatable {
         case unavailable
         case tooManyMicSpeakers
+        case invalidMicSpeakerDefaultIdentity
 
         public var errorDescription: String? {
             switch self {
@@ -34,6 +36,8 @@ public struct ScarecrowRecordingDefaults {
                 return "Recording defaults are unavailable in this test or preview."
             case .tooManyMicSpeakers:
                 return "A default can include at most \(ScarecrowParticipantRows.maximumRows) mic speakers."
+            case .invalidMicSpeakerDefaultIdentity:
+                return "Enter one mic speaker name with at most \(ScarecrowParticipantRows.maximumNameLength) characters."
             }
         }
     }
@@ -62,6 +66,34 @@ public struct ScarecrowRecordingDefaults {
     public var micSpeakers: [String] {
         guard let note = defaults?.string(forKey: Self.micSpeakersKey) else { return [] }
         return Self.safeMicNames(in: note)
+    }
+
+    /// One explicit name used as the microphone's fallback for new recordings.
+    public var micSpeakerDefaultIdentity: String? {
+        guard let value = defaults?.string(forKey: Self.micSpeakerDefaultIdentityKey) else { return nil }
+        return Self.safeDisplayName(value)
+    }
+
+    private static func safeDisplayName(_ value: String) -> String? {
+        let normalized = value.precomposedStringWithCompatibilityMapping
+        guard !normalized.unicodeScalars.contains(where: {
+            $0.properties.generalCategory == .control
+        }) else { return nil }
+        let display = normalized.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return !display.isEmpty && display.unicodeScalars.count <= ScarecrowParticipantRows.maximumNameLength
+            ? display : nil
+    }
+
+    public func saveMicSpeakerDefaultIdentity(_ name: String?) throws {
+        guard let defaults else { throw StoreError.unavailable }
+        guard let name else {
+            defaults.removeObject(forKey: Self.micSpeakerDefaultIdentityKey)
+            return
+        }
+        guard let display = Self.safeDisplayName(name) else {
+            throw StoreError.invalidMicSpeakerDefaultIdentity
+        }
+        defaults.set(display, forKey: Self.micSpeakerDefaultIdentityKey)
     }
 
     public var meetingType: ScarecrowMeetingType {
@@ -107,5 +139,14 @@ public struct ScarecrowRecordingDefaults {
         let (mic, system, bare) = ScarecrowParticipantRows.scan(staged ?? "")
         guard mic.isEmpty, bare.isEmpty, !system.isEmpty else { return [] }
         return defaultMicSpeakers
+    }
+
+    static func micSpeakerDefaultIdentityForStart(
+        defaultIdentity: String?, staged: String?, wasExplicitlyStaged: Bool
+    ) -> String? {
+        guard let defaultIdentity, let display = Self.safeDisplayName(defaultIdentity) else { return nil }
+        guard wasExplicitlyStaged else { return display }
+        let (mic, system, bare) = ScarecrowParticipantRows.scan(staged ?? "")
+        return mic.isEmpty && bare.isEmpty && !system.isEmpty ? display : nil
     }
 }

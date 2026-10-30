@@ -8,6 +8,8 @@ public struct ScarecrowLiveSpeaker: Equatable, Sendable, Identifiable {
     public let isHuman: Bool
     public let colorIndex: Int
     public let isDefault: Bool
+    /// True when this is the configured per-session microphone source fallback.
+    public let isConfigured: Bool
     public let isProvisional: Bool
     /// True for an unmatched voice retained as a placeholder in roster mode.
     public let isPlaceholder: Bool
@@ -17,13 +19,14 @@ public struct ScarecrowLiveSpeaker: Equatable, Sendable, Identifiable {
     public init(
         id: String, name: String, isHuman: Bool, colorIndex: Int,
         isDefault: Bool = false, isProvisional: Bool = false, isRoster: Bool = false,
-        isPlaceholder: Bool = false
+        isPlaceholder: Bool = false, isConfigured: Bool = false
     ) {
         self.id = id
         self.name = name
         self.isHuman = isHuman
         self.colorIndex = colorIndex
         self.isDefault = isDefault
+        self.isConfigured = isConfigured
         self.isProvisional = isProvisional
         self.isPlaceholder = isPlaceholder
         self.isRoster = isRoster
@@ -39,7 +42,8 @@ public struct ScarecrowLiveSpeaker: Equatable, Sendable, Identifiable {
         return ScarecrowLiveSpeaker(id: id, name: name, isHuman: human, colorIndex: colorIndex,
             isDefault: dict["default"] as? Bool ?? false, isProvisional: dict["provisional"] as? Bool ?? false,
             isRoster: dict["roster"] as? Bool ?? false,
-            isPlaceholder: dict["placeholder"] as? Bool ?? false)
+            isPlaceholder: dict["placeholder"] as? Bool ?? false,
+            isConfigured: dict["configured"] as? Bool ?? false)
     }
 }
 
@@ -168,9 +172,11 @@ public struct ScarecrowLiveSpeakers: Equatable, Sendable {
     /// True while the owner's participants close the set of speakers.
     public var isRosterActive: Bool { !roster.isEmpty }
 
-    /// The speakers a picker offers: only the declared members while a roster is active.
+    /// The speakers a picker offers, keeping a configured Mic fallback separate from roster members.
     public var pickerSpeakers: [ScarecrowLiveSpeaker] {
-        isRosterActive ? roster.map(\.asSpeaker) : speakers
+        guard isRosterActive else { return speakers }
+        let configuredMic = speakers.filter { $0.id == "ls:mic" && $0.isConfigured }
+        return roster.map(\.asSpeaker) + configuredMic
     }
 
     /// Badge color index per speaker id; a roster member's own index wins.
