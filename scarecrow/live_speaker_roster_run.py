@@ -20,6 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from itertools import islice
 
 from .live_speaker_assignments import MAX_LOG, TrackedAssignments
+from .live_speaker_names import configured_mic_id
 from .live_speaker_roster import (
     RosterFold,
     effective_bindings,
@@ -51,6 +52,13 @@ class RosterRun:
         self.by_name = {m["name"].casefold(): m["id"] for m in members}
         self.member_for = member_resolver(active, members, canon)
         self.source_default_names = dict(source_default_names or {})
+        for op in active:
+            if (
+                "mic" in self.source_default_names
+                and op.get("op") == "label"
+                and canon(str(op.get("speaker_id"))) == canon("ls:mic")
+            ):
+                self.source_default_names["mic"] = str(op["name"])
         self.detected: dict[str, str] = {}
         self.placeholder_detected: dict[str, str] = {}
         self.placeholder_order: dict[str, int] = {}
@@ -69,7 +77,9 @@ class RosterRun:
             elif kind == "assign":
                 raw_speaker = op.get("speaker_id", "")
                 if raw_speaker == "ls:mic" and self.source_default_names.get("mic"):
-                    member = self.member_for(raw_speaker) or self.canon("ls:mic")
+                    member = self.member_for(raw_speaker) or configured_mic_id(
+                        members, self.source_default_names, self.canon
+                    )
                 else:
                     member = (
                         None
@@ -87,7 +97,9 @@ class RosterRun:
         if "mic" in self.source_default_names and not any(
             member["home"] in ("mic", "any") for member in members
         ):
-            self.prior["mic"] = self.canon("ls:mic")
+            self.prior["mic"] = configured_mic_id(
+                members, self.source_default_names, self.canon
+            )
         self.roster = tuple({**m, "color_index": i} for i, m in enumerate(members))
         self._assignments: dict[str, str] = {}
         self._resolved = False
@@ -242,7 +254,9 @@ class RosterRun:
                     "placeholder": True,
                 }
         labels, provisional = self.human_labels, self.provisional_ids
-        configured_id = self.canon("ls:mic")
+        configured_id = configured_mic_id(
+            members, self.source_default_names, self.canon
+        )
         configured_assignment_visible = any(
             entry_id not in hidden and assignments[entry_id] == configured_id
             for entry_id, _ in entry_list

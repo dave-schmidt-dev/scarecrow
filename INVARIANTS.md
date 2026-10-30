@@ -67,6 +67,12 @@ Explicit participant choices and human corrections take precedence; configured
 Mic attribution never supplies an automatic System identity. Live, saved, and
 exported views must preserve that distinction, including after Undo.
 
+New live journal writes cannot create duplicate normalized person names. Named
+automatic evidence reuses an existing session identity; it cannot override a
+human-separated voice, which instead remains unnamed when the name is taken.
+Manual naming and Undo reject new collisions atomically. This is session name
+resolution, not voiceprint merging or retrospective journal rewriting.
+
 Live line splits (Mac 0.5.0) keep this invariant: a `split` op only divides one journal entry into session-scoped `<entry>~k` sub-entries, a human assign, unsplit or confirmed speaker on the parent always suppresses an automatic split, and split sub-entries are never published to the recording document. In roster mode, a voice-wide human bind protects only its picked seed entry; later automatically detected entries of that cluster remain eligible for automatic splitting. The live summary sidecar `<session>/live_summary.json` is a separate, replaceable preview: it never modifies transcript, audio or summary artifacts (INV-11), and post-stop summarization stays authoritative. The post-stop summary may read that sidecar as a live notes draft (Mac 0.5.1); the draft is bound into the immutable summary admission and request messages, is never part of `input_digest`, and an admission without a draft is byte-identical to the same admission built without draft support. A run with several requests carries the draft only in its synthesis prompt (audit C11).
 
 ### INV-8 — The speaker library never persists non-finite numeric values (NaN/Infinity); `save()` validates and raises on any non-finite threshold or embedding component, and the mutators (`set_thresholds`, `admit`) reject non-finite input.

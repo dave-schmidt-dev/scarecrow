@@ -283,9 +283,14 @@ Use **Add person** in a speaker popup to add the line's voice to Participants. T
 Each speaker badge has its own color from an eight-color palette.
 
 Speaker popups show directly clickable names for assigning the selected original
-turn. Global Merge remains a separate action. Distinct identities with the same
-name show a voice number (or Mic for the configured microphone identity); the
-name alone never makes these assignment choices the same target.
+turn. Global Merge remains a separate action. New named detections reuse the
+existing session speaker, including the configured microphone identity. Manual
+naming refuses duplicate names and directs you to assign the existing speaker;
+case, Unicode compatibility forms, and repeated whitespace compare equally.
+Human-separated voices remain separate and unnamed if recognition offers a name
+already in use. Undo cannot reintroduce a name collision. Historical duplicates
+retain their voice-number labels until explicitly corrected; journals and
+voiceprint files are not rewritten or merged automatically.
 
 In Settings, Recording defaults includes a separate **Default voice at the microphone**
 name. It supplies the Mic label for new recordings even before voice recognition

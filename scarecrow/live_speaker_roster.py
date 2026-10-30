@@ -46,7 +46,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple
 
+from .live_speaker_names import configured_mic_id
 from .live_speaker_split import split_parent
+from .mic_speaker_defaults import canonical_speaker_name
 
 MAX_ROSTER_MEMBERS = 12
 HOMES = ("mic", "sys", "any")
@@ -129,7 +131,7 @@ def validate_roster_fields(
                 }
             )
         if len({m["id"] for m in clean}) != len(clean) or len(
-            {m["name"].casefold() for m in clean}
+            {canonical_speaker_name(m["name"]) for m in clean}
         ) != len(clean):
             raise ValueError("roster member ids and names must be unique")
         res["members"] = clean
@@ -400,6 +402,8 @@ def fold_roster(
     member_for = member_resolver(active, members, canon)
     entry_source = dict(entry_list)
     source_default_names = dict(source_default_names or {})
+    if "mic" in source_default_names and canon("ls:mic") in old_names:
+        source_default_names["mic"] = old_names[canon("ls:mic")]
 
     detected: dict[str, str] = {}
     open_detected_entries: set[str] = set()
@@ -434,7 +438,9 @@ def fold_roster(
         elif kind == "assign":
             raw_speaker = op.get("speaker_id", "")
             if raw_speaker == "ls:mic" and source_default_names.get("mic"):
-                pinned[entry_id] = member_for(raw_speaker) or canon("ls:mic")
+                pinned[entry_id] = member_for(raw_speaker) or configured_mic_id(
+                    members, source_default_names, canon
+                )
             elif not is_placeholder_id(raw_speaker):
                 member = member_for(raw_speaker)
                 if member is not None:
@@ -445,7 +451,7 @@ def fold_roster(
     if "mic" in source_default_names and not any(
         member["home"] in ("mic", "any") for member in members
     ):
-        prior["mic"] = canon("ls:mic")
+        prior["mic"] = configured_mic_id(members, source_default_names, canon)
     hidden = set(excluded)
     previous: dict[str, str] = {}
     assignments: dict[str, str] = {}
@@ -510,7 +516,7 @@ def fold_roster(
         for op in active
         if op.get("op") == "detect" and op.get("provisional") is True
     }
-    configured_id = canon("ls:mic")
+    configured_id = configured_mic_id(members, source_default_names, canon)
     configured_assignment_visible = any(
         entry_id not in hidden and assignments[entry_id] == configured_id
         for entry_id, _ in entry_list

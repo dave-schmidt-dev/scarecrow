@@ -31,6 +31,11 @@ from .live_speaker_journal_reads import read_journal
 from .live_speaker_metadata_ops import OP_KEYS as METADATA_OP_KEYS
 from .live_speaker_metadata_ops import snapshot as snapshot
 from .live_speaker_metadata_ops import validate_metadata_op
+from .live_speaker_names import (
+    named_speaker,
+    reuse_named_detection,
+    validate_name_transition,
+)
 from .live_speaker_roster import (
     ROSTER_OPS,
     check_admission,
@@ -196,6 +201,13 @@ def validate_current(op, ops, entries, *, session_dir=None):
             raise ValueError("speaker target is unknown or no longer canonical")
         if kind == "label" and state.speakers[target].get("provisional") is True:
             raise ValueError("provisional speakers cannot be renamed globally")
+        if kind == "label":
+            existing = named_speaker(state, op["name"], excluding=target)
+            if existing is not None:
+                raise ValueError(
+                    f"{state.speakers[existing]['name']} already exists. "
+                    "Assign this turn to the existing speaker instead."
+                )
     elif kind == "merge":
         source, target = op["from_speaker_id"], op["into_speaker_id"]
         if (
@@ -222,6 +234,12 @@ def validate_current(op, ops, entries, *, session_dir=None):
     elif kind == "undo":
         if not any(o.get("op_id") == op["target_op_id"] for o in ops):
             raise ValueError("undo target is unknown")
+        future = (
+            journal_view.session_fold(session_dir, [*ops, op], entries)
+            if session_dir is not None
+            else fold([*ops, op], entries)
+        )
+        validate_name_transition(state, future)
     elif kind == "detect":
         if canon(op["speaker_id"]) != op["speaker_id"]:
             raise ValueError("detection target is no longer canonical")
@@ -280,9 +298,17 @@ def _prepare_append_op(
             "speaker_id": item["speaker_id"],
             "confidence": 0.0,
         }
-        validate_current(item, [*projected, probe], entries)
+        validate_current(item, [*projected, probe], entries, session_dir=session_dir)
     else:
-        validate_current(item, projected, entries, session_dir=session_dir)
+        state = validate_current(item, projected, entries, session_dir=session_dir)
+        if item["op"] == "detect" and item.get("name"):
+            facts = journal_view.journal_facts(session_dir, projected)
+            human_targets = {
+                facts.canon(str(op["speaker_id"]))
+                for op in facts.human
+                if op.get("op") == "assign"
+            }
+            reuse_named_detection(item, state, human_targets)
     return item
 
 
@@ -357,6 +383,7 @@ def append_op(
             entries,
             source_entries,
             ts=validated["ts"],
+            session_dir=session_dir,
         )
         written.append(label)
     _write_ops(transaction, written)

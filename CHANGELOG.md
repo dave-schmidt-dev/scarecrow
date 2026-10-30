@@ -160,6 +160,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Prevent duplicate named speakers within a session: recognized voices reuse existing names, manual naming and Undo reject collisions, and the configured microphone owner shares an existing roster identity. Human speaker corrections remain authoritative.
 - Live speaker assignment now offers directly clickable names, including for confirmed voices. Same-name identities are distinguished instead of appearing as identical choices; global Merge remains separate.
 - Live summary display also removes plain known-speaker prefixes before capitalized point text, using the same rule as speaker markers. Quoted text, possessives, lowercase named subjects and action owners retain their names; stored text stays unchanged.
 - Punctuation recovery accepts the Mac app’s active-session snapshot request by resolving its full session path to the current library recording before applying the file guard.
