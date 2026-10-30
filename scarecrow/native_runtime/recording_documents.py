@@ -32,11 +32,12 @@ from scarecrow.session.rename_handoff import AddressBook
 
 from .archive_executor import ArchiveExecutor
 from .live_publication import LivePublisher
+from .recording_speaker_corrections import RecordingSpeakerCorrectionsMixin
 
 log = logging.getLogger("scarecrow.native_runtime.recording_documents")
 
 
-class RecordingDocumentsMixin:
+class RecordingDocumentsMixin(RecordingSpeakerCorrectionsMixin):
     """Bounded library/archive operations independent of live capture lifecycle."""
 
     def _init_recording_documents(
@@ -145,9 +146,10 @@ class RecordingDocumentsMixin:
                         "version_id": str,
                     },
                 )
+            speaker_response = self._dispatch_recording_speaker_correction(command)
+            if speaker_response is not None:
+                return speaker_response
             if name in {
-                CommandName.RECORDING_VOICE_READ,
-                CommandName.RECORDING_VOICE_ASSIGN,
                 CommandName.RECORDING_SNAPSHOT,
                 CommandName.RECORDING_SUMMARY_SELECT,
             }:
@@ -155,13 +157,11 @@ class RecordingDocumentsMixin:
                     "recording_id",
                     payload.get("session_id", payload.get("address", "")),
                 )
-                if name is CommandName.RECORDING_VOICE_READ:
-                    result = self.document_store.recording_voice_read(recording_id)
-                elif name is CommandName.RECORDING_SNAPSHOT:
+                if name is CommandName.RECORDING_SNAPSHOT:
                     result = self.document_store.snapshot_for_job(
                         recording_id, payload.get("expected_revision")
                     ).to_dict()
-                elif name is CommandName.RECORDING_SUMMARY_SELECT:
+                else:
                     result = self.document_store.select_summary_version(
                         recording_id,
                         payload.get("version_id"),
@@ -169,36 +169,6 @@ class RecordingDocumentsMixin:
                         payload.get("mutation_id"),
                         payload.get("expected_source_sha256"),
                     ).to_dict()
-                else:
-                    required = (
-                        "run_id",
-                        "segment_id",
-                        "source",
-                        "cluster_label",
-                        "name",
-                        "expected_revision",
-                        "expected_source_sha256",
-                        "mutation_id",
-                    )
-                    if any(key not in payload for key in required):
-                        raise DocumentValidationError(
-                            "missing voice assignment guards or scope"
-                        )
-                    kwargs = {k: payload[k] for k in required}
-                    for key in (
-                        "remember",
-                        "entry_id",
-                        "confirm_whole_entry",
-                        "library_person_id",
-                    ):
-                        if key in payload:
-                            kwargs[key] = payload[key]
-                    result = self.document_store.recording_voice_assign(
-                        recording_id, **kwargs
-                    ).to_dict()
-                    self.speaker_summary_refresh.request(
-                        recording_id, result["revision"]
-                    )
                 if len(json.dumps(result).encode()) > DEFAULT_PAGE_BYTES:
                     raise DocumentCapacityError(
                         "canonical payload exceeds frame budget"
@@ -395,34 +365,15 @@ class RecordingDocumentsMixin:
                         payload=result,
                         command=name.value,
                     )
-                if "participant_metadata" in payload:
-                    if edits or "speaker_split" in payload:
-                        raise DocumentValidationError(
-                            "participant metadata is a separate transaction"
-                        )
-                    receipt = self.document_store.update_participants(
-                        session_id,
-                        payload["participant_metadata"],
-                        mutation_id=mutation_id,
-                        expected_revision=exp_rev_int,
-                        expected_source_sha256=exp_hash_str,
-                    )
-                elif "speaker_split" in payload:
-                    if edits:
-                        raise DocumentValidationError(
-                            "speaker split is a separate transaction"
-                        )
-                    split = payload["speaker_split"]
-                    validate_fields(split, {"items": list})
-                    receipt = self.document_store.save_speaker_splits(
-                        session_id,
-                        items=split["items"],
-                        expected_revision=exp_rev_int,
-                        expected_source_sha256=exp_hash_str,
-                        mutation_id=mutation_id,
-                    )
-                    self.speaker_summary_refresh.request(session_id, receipt.revision)
-                else:
+                receipt = self._save_recording_speaker_correction(
+                    session_id,
+                    payload,
+                    edits,
+                    mutation_id,
+                    exp_rev_int,
+                    exp_hash_str,
+                )
+                if receipt is None:
                     receipt = self.document_store.apply_edits(
                         session_id,
                         edits=edits,

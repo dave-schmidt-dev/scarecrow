@@ -14,6 +14,9 @@ from __future__ import annotations
 import pytest
 
 from scarecrow.native_bridge import BRIDGE_PROTOCOL, BRIDGE_VERSION
+from scarecrow.native_bridge.recording_document_transport import (
+    negotiate_document_version,
+)
 from scarecrow.runtime_protocol import RuntimeCommand
 from scripts import check_sensitive_content as gate
 from tests._bridge_golden import (
@@ -30,6 +33,16 @@ from tests._bridge_golden import (
 
 _ENVELOPE = {"protocol", "version", "type", "command", "request_id", "payload"}
 _COMMANDS = [name for name in FIXTURES if name != HELLO]
+
+
+def test_hello_golden_frame_negotiates_v4_and_v3_remains_supported():
+    fixture = load_fixture(HELLO)
+    exchange = fixture["exchanges"][0]
+    assert exchange["request"]["recording_document_versions"] == [1, 2, 3, 4]
+    assert exchange["reply"]["recording_document_version"] == 4
+    assert (
+        negotiate_document_version({"recording_document_versions": [1, 2, 3]})[0] == 3
+    )
 
 
 def test_fixture_set_is_exactly_the_golden_list():

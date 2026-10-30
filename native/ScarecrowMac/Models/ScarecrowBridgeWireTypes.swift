@@ -3,6 +3,28 @@ import Darwin
 import Foundation
 import ScarecrowShared
 
+enum ScarecrowPriorContextSeriesValidation {
+    static let maxTitleCharacters = 200
+    static let maxStartPayloadBytes = 32 * 1024
+
+    static func validAddress(_ value: String) -> Bool {
+        let nonPrintableCategories: Set<Unicode.GeneralCategory> = [
+            .control, .format, .surrogate, .privateUse, .unassigned,
+            .lineSeparator, .paragraphSeparator,
+        ]
+        return !value.isEmpty
+            && value.unicodeScalars.count <= 255
+            && !value.hasPrefix(".")
+            && !value.contains("/")
+            && !value.contains("\\")
+            && value.unicodeScalars.allSatisfy { scalar in
+                scalar.value == 0x20
+                    || (!CharacterSet.whitespacesAndNewlines.contains(scalar)
+                        && !nonPrintableCategories.contains(scalar.properties.generalCategory))
+            }
+    }
+}
+
 public enum ScarecrowBridgeConnectionState: Equatable, Sendable {
     case disconnected
     case connecting

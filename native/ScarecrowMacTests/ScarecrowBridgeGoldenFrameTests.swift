@@ -177,7 +177,7 @@ final class ScarecrowBridgeGoldenFrameTests: XCTestCase {
         let ack = try GoldenFrames.replyData(exchange.reply)
         XCTAssertTrue(ScarecrowBridgeFrameParser.validatesHelloAcknowledgement(ack))
         let negotiation = try XCTUnwrap(ScarecrowBridgeFrameParser.documentNegotiation(from: ack))
-        XCTAssertEqual(negotiation.version, 3)
+        XCTAssertEqual(negotiation.version, 4)
         XCTAssertEqual(negotiation.epoch, GoldenFrames.epoch)
         let capabilities = ScarecrowBridgeFrameParser.capabilities(fromHelloAcknowledgement: ack)
         XCTAssertTrue(capabilities.isSuperset(of: ["capture_snapshot", "capture_preferences_update",

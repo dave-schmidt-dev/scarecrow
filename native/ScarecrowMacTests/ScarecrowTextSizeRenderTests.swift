@@ -95,6 +95,7 @@ final class ScarecrowTextSizeRenderTests: XCTestCase {
     }
 
     func testPersistedChoiceReachesActualRootAndSurvivesRemount() async throws {
+        ScarecrowHostingAccessibility.enable(for: self)
         let suite = "ScarecrowTextSize.\(UUID().uuidString)"
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { ScarecrowTestSuite.remove(preferences, suite: suite) }
@@ -120,7 +121,10 @@ final class ScarecrowTextSizeRenderTests: XCTestCase {
             window.isReleasedWhenClosed = false
             window.contentView = host
             defer { window.close(); model.disconnect() }
-            await Task.yield()
+            await ScarecrowHostingAccessibility.drain(host)
+            let materializedPath = await ScarecrowHostingAccessibility.scrollUntilElement(
+                "models.gguf.path", in: host, scrollViewIdentifier: "scarecrow.page.settings")
+            XCTAssertNotNil(materializedPath, "The actual Settings scroll view must materialize the Models path field")
             settle(host)
             let field = try XCTUnwrap(descendants(host).compactMap { $0 as? NSTextField }.first {
                 $0.accessibilityIdentifier() == "models.gguf.path"

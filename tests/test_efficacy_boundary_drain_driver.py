@@ -202,11 +202,11 @@ def test_source_agnostic_driver_captures_sys_via_pause_route() -> None:
 
     coordinator, submissions = _build_full_gated_coordinator(cfg)
     mock_sys = _mock_sys_capture()
-    sys_audio = np.full(4000, 0.5, dtype=np.float32)
-    # Empty chunk_energies bypasses the sys speech-ratio gate entirely (see
-    # _sys_gate_helper's "no gate data" no-op convention), keeping this test
-    # focused on capture plumbing rather than VAD gate tuning.
-    mock_sys.drain_buffer_with_energies.return_value = (sys_audio, [])
+    sys_audio = _loud_clip(seconds=0.25)
+    chunk_energies = [
+        float(np.sqrt(np.mean(chunk**2))) for chunk in np.array_split(sys_audio, 4)
+    ]
+    mock_sys.drain_buffer_with_energies.return_value = (sys_audio, chunk_energies)
 
     _replay_clip_with_injected_drain(
         audio,

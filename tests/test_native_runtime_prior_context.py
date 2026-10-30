@@ -12,6 +12,7 @@ import psutil
 
 from scarecrow.native_runtime import RuntimeCoordinator
 from scarecrow.native_runtime import prior_context as prior_context_runtime
+from scarecrow.prior_context import commands as prior_context_commands
 from scarecrow.prior_context.identity import recording_key
 from scarecrow.prior_context.store import (
     CONFIRMED,
@@ -321,6 +322,9 @@ def test_series_materialization_reads_only_the_bounded_start_line(
         def annotation_snapshot(self):
             return {"session_id": str(current), "annotations": [], "revision": 1}
 
+        def stop(self):
+            return None
+
     read_limits = []
     real_open = Path.open
 
@@ -361,7 +365,7 @@ def test_series_materialization_reads_only_the_bounded_start_line(
         assert result.payload["complete"] is True
         assert read_limits
         assert all(
-            limit == prior_context_runtime.MAX_SESSION_START_EVENT_BYTES + 1
+            limit == prior_context_commands.MAX_SESSION_START_EVENT_BYTES + 1
             for limit in read_limits
         )
     finally:

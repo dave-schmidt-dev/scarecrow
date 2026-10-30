@@ -11,16 +11,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from scarecrow.diarizer.speakers_note import speakers_note_homes
-from scarecrow.prior_context import library, series_materialization
-from scarecrow.prior_context import series as series_store
-from scarecrow.prior_context.identity import MAX_START_LINE_BYTES, recording_key
-from scarecrow.prior_context.series_registry import (
-    SeriesStoreError,
-    create_series,
-    read_registry,
-    set_default,
-    set_enabled,
-)
+from scarecrow.prior_context import commands as prior_context_commands
+from scarecrow.prior_context import library
+from scarecrow.prior_context.commands import PriorContextCommandError as _CommandError
+from scarecrow.prior_context.identity import recording_key
+from scarecrow.prior_context.series_registry import SeriesStoreError
 from scarecrow.prior_context.signature import (
     compute as compute_signature,
 )
@@ -53,31 +48,7 @@ from scarecrow.runtime_protocol import (
     RuntimeState,
 )
 
-from .prior_context_validation import PriorContextCommandError as _CommandError
-from .prior_context_validation import validate_payload as _validate_payload
-
 _LIVE_STATES = frozenset({RuntimeState.RECORDING, RuntimeState.PAUSED})
-MAX_SESSION_START_EVENT_BYTES = MAX_START_LINE_BYTES
-
-
-def _session_start_event(session_dir: Path) -> dict | None:
-    """Read only the bounded first session-start line for frozen settings."""
-    path = Path(session_dir) / "transcript.jsonl"
-    try:
-        if path.is_symlink():
-            return None
-        with path.open("rb") as handle:
-            raw = handle.readline(MAX_SESSION_START_EVENT_BYTES + 1)
-        if len(raw) > MAX_SESSION_START_EVENT_BYTES:
-            return None
-        event = json.loads(raw)
-    except (OSError, ValueError):
-        return None
-    return (
-        event
-        if isinstance(event, dict) and event.get("type") == "session_start"
-        else None
-    )
 
 
 @dataclass(frozen=True)
@@ -95,18 +66,12 @@ def dispatch_prior_context_command(runtime, command) -> RuntimeResponse:
     explicit-address commands already carry the usual archive/trash fences.
     """
     try:
-        payload = _validate_series_payload(command.payload)
+        payload = prior_context_commands.validate_payload(command.payload)
         store = getattr(runtime, "document_store", None)
         if store is None:
             raise _CommandError(RuntimeErrorCode.UNAVAILABLE, "unavailable")
-        if payload["action"] in {
-            "series_list",
-            "series_create",
-            "series_default",
-            "series_enable",
-            "series_stage",
-        }:
-            result = _run_series_library_action(store, payload)
+        if payload["action"] in prior_context_commands.LIBRARY_ACTIONS:
+            result = prior_context_commands.run_library_action(store, payload)
             return RuntimeResponse(
                 command.request_id,
                 True,
@@ -134,8 +99,8 @@ def dispatch_prior_context_command(runtime, command) -> RuntimeResponse:
                     RuntimeErrorCode.UNAVAILABLE, "unavailable", "recording changed"
                 )
             result = (
-                _run_series_live_action(runtime, store, target, links, payload)
-                if payload["action"] in {"series_browse", "series_materialize"}
+                prior_context_commands.run_live_action(store, target, links, payload)
+                if payload["action"] in prior_context_commands.LIVE_ACTIONS
                 else _run_action(runtime, store, target, links, payload)
             )
         if (
@@ -219,170 +184,6 @@ def _failure(runtime, command, code: RuntimeErrorCode, message: str):
         error=message,
         command=CommandName.PRIOR_CONTEXT.value,
     )
-
-
-_SERIES_ACTIONS = frozenset(
-    {
-        "series_list",
-        "series_create",
-        "series_default",
-        "series_enable",
-        "series_stage",
-        "series_browse",
-        "series_materialize",
-    }
-)
-
-
-def _validate_series_payload(payload: object) -> dict:
-    """Validate series and manual-browse requests without relaxing old actions."""
-    if isinstance(payload, dict) and payload.get("action") in _SERIES_ACTIONS:
-        action = payload["action"]
-        fields = {
-            "series_list": {"action"},
-            "series_create": {"action", "name", "expected_revision"},
-            "series_default": {"action", "series_id", "expected_revision"},
-            "series_enable": {"action", "series_id", "enabled", "expected_revision"},
-            "series_stage": {"action", "series_id", "expected_revision"},
-            "series_browse": {"action", "address", "limit"},
-            "series_materialize": {"action", "start_token"},
-        }[action]
-        optional = {"address", "limit"} if action == "series_browse" else set()
-        if set(payload) - fields or fields - optional - set(payload):
-            raise _CommandError(RuntimeErrorCode.INVALID_COMMAND, "invalid_request")
-        if action in {
-            "series_create",
-            "series_default",
-            "series_enable",
-            "series_stage",
-        }:
-            revision = payload.get("expected_revision")
-            if type(revision) is not int or revision < 0:
-                raise _CommandError(
-                    RuntimeErrorCode.INVALID_COMMAND, "invalid_revision"
-                )
-        if action == "series_create" and (
-            not isinstance(payload.get("name"), str) or len(payload["name"]) > 80
-        ):
-            raise _CommandError(RuntimeErrorCode.INVALID_COMMAND, "invalid_name")
-        if action in {"series_default", "series_enable", "series_stage"}:
-            series_id = payload.get("series_id")
-            if action == "series_default" and series_id is None:
-                pass
-            elif not series_store.valid_series_id(series_id):
-                raise _CommandError(
-                    RuntimeErrorCode.INVALID_COMMAND, "invalid_series_id"
-                )
-        if action == "series_enable" and type(payload.get("enabled")) is not bool:
-            raise _CommandError(RuntimeErrorCode.INVALID_COMMAND, "invalid_enabled")
-        if action == "series_browse":
-            if (
-                type(payload.get("limit", 20)) is not int
-                or not 1 <= payload.get("limit", 20) <= library.MANUAL_LIMIT
-            ):
-                raise _CommandError(RuntimeErrorCode.INVALID_COMMAND, "invalid_limit")
-            if "address" in payload and (
-                type(payload["address"]) is not str or not payload["address"]
-            ):
-                raise _CommandError(RuntimeErrorCode.INVALID_COMMAND, "invalid_address")
-        if action == "series_materialize" and (
-            not isinstance(payload.get("start_token"), str)
-            or len(payload["start_token"]) != 32
-            or any(char not in "0123456789abcdef" for char in payload["start_token"])
-        ):
-            raise _CommandError(RuntimeErrorCode.INVALID_COMMAND, "invalid_start_token")
-        return dict(payload)
-    return _validate_payload(payload)
-
-
-def _registry_payload(registry) -> dict:
-    """Project registry state without member paths or transcript content."""
-    return {
-        "status": registry.status,
-        "revision": registry.revision,
-        "default_series_id": registry.default_series_id,
-        "series": [
-            {
-                "series_id": item.series_id,
-                "name": item.name,
-                "enabled": item.enabled,
-                "member_count": len(item.members),
-            }
-            for item in registry.series
-        ],
-    }
-
-
-def _run_series_library_action(store, payload: Mapping[str, object]) -> dict:
-    """Serve lock-checked library settings and bounded pre-Start staging."""
-    action = payload["action"]
-    root = Path(store.recordings_root)
-    if action == "series_list":
-        return _registry_payload(read_registry(root))
-    if action == "series_create":
-        registry = create_series(root, payload["name"], payload["expected_revision"])
-        return _registry_payload(registry)
-    if action == "series_default":
-        registry = set_default(root, payload["series_id"], payload["expected_revision"])
-        return _registry_payload(registry)
-    if action == "series_enable":
-        registry = set_enabled(
-            root, payload["series_id"], payload["enabled"], payload["expected_revision"]
-        )
-        return _registry_payload(registry)
-    if action == "series_stage":
-        result = series_store.stage(
-            root,
-            payload["series_id"],
-            payload["expected_revision"],
-            store=store,
-        )
-        return {
-            "series_id": payload["series_id"],
-            "revision": result.registry_revision,
-            "members": [item.to_dict() for item in result.members],
-            "complete": result.complete,
-            "pending": result.pending,
-            "ineligible": result.ineligible,
-        }
-    raise _CommandError(RuntimeErrorCode.INVALID_COMMAND, "invalid_action")
-
-
-def _run_series_live_action(runtime, store, target, links, payload) -> dict:
-    """Resolve a frozen Start snapshot on the archive lane and rebase prompts."""
-    if payload["action"] == "series_browse":
-        result = library.browse(
-            store,
-            target.session_dir,
-            exclude=links.decided_keys(),
-            limit=payload.get("limit", 20),
-        )
-        return {
-            "recording_key": target.recording_key,
-            "candidates": [
-                {
-                    "target_key": item.key,
-                    "title": item.signature.title,
-                    "date": item.signature.date,
-                    "address": item.address,
-                    "score": 0.0,
-                    "families": [],
-                }
-                for item in result.suggestions
-            ],
-            "complete": result.complete,
-            "diagnostics": result.diagnostics,
-        }
-    start = _session_start_event(target.session_dir) or {}
-    frozen = start.get("prior_context_series")
-    if not isinstance(frozen, Mapping) or frozen.get("start_token") != payload.get(
-        "start_token"
-    ):
-        raise _CommandError(RuntimeErrorCode.STALE, "start_selection_changed")
-    result = series_materialization.resolve_frozen_members(
-        store, target.session_dir, frozen
-    )
-    return {"recording_key": target.recording_key, **result}
 
 
 @contextmanager

@@ -217,12 +217,12 @@ def test_v3_socket_negotiation_fences_stale_epoch(tmp_path):
                 {
                     "type": "hello",
                     "versions": [1],
-                    "recording_document_versions": [1, 2, 3, 4],
+                    "recording_document_versions": [1, 2, 3],
                 }
             )
         )
         ack = recv_frame(peer)
-        assert ack["recording_document_version"] == 4
+        assert ack["recording_document_version"] == 3
         peer.sendall(
             encode_frame(
                 {

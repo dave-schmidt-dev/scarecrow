@@ -161,9 +161,7 @@ def test_rebuild_rejects_before_scan_and_cli_is_visible(
     def forbidden_scan(*args: object) -> None:
         pytest.fail("rebuild scanned before validating target")
 
-    monkeypatch.setattr(
-        calibration_collect, "collect_labeled_embeddings", forbidden_scan
-    )
+    monkeypatch.setattr(calibration_collect, "collect_labeled_samples", forbidden_scan)
     args = ["--recordings-dir", str(tmp_path)]
     assert _cmd_rebuild(args) == 1
     assert _cmd_rebuild([*args, "--dry-run"]) == 1
@@ -225,12 +223,24 @@ def test_external_replacement_during_rebuild_is_retained(
     SpeakerLibrary.load(path).save()
     raw = b'{"version":2,"opaque_identity":"synthetic"}'
 
-    def replace_during_scan(*args: object) -> tuple[list, int]:
+    def replace_during_scan(
+        _recordings_dir: Path, *, exclusion_cache=None
+    ) -> tuple[list, int]:
         path.write_bytes(raw)
-        return [("synthetic-session", "sys", 1, "Synthetic", _vec(1))], 1
+        sample = calibration_collect.LabeledEmbedding(
+            session_name="synthetic-session",
+            channel="sys",
+            source="sys",
+            segment=1,
+            run_id=None,
+            cluster_label="SPEAKER_00",
+            name="Synthetic",
+            embedding=_vec(1),
+        )
+        return [sample], 1
 
     monkeypatch.setattr(
-        calibration_collect, "collect_labeled_embeddings", replace_during_scan
+        calibration_collect, "collect_labeled_samples", replace_during_scan
     )
     assert _cmd_rebuild(["--recordings-dir", str(tmp_path)]) == 1
     assert path.read_bytes() == raw

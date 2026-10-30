@@ -113,6 +113,7 @@ def test_structural_budgets_fail_closed() -> None:
     independent_lines = 0
     for module in (
         "recording_documents",
+        "recording_speaker_corrections",
         "archive_executor",
         "components",
         "component_configuration",
@@ -131,14 +132,21 @@ def test_structural_budgets_fail_closed() -> None:
         "recording_autoname",
         "recording_trash",
         "live_publication",
-        "live_speakers",
         "live_summary_handler",
         "voice_inference",
         "voice_management",
+        "speaker_summary_refresh",
     ):
         lines = python_source.code_line_count(f"scarecrow/native_runtime/{module}")
         assert lines <= 500, module
         independent_lines += lines
+    # Saved-name guards remain part of the same bounded speaker command owner.
+    live_speaker_lines = sum(
+        python_source.code_line_count(f"scarecrow/native_runtime/{module}")
+        for module in ("live_speakers", "live_speaker_suggestion_ops")
+    )
+    assert live_speaker_lines <= 500, "live speaker command capability group"
+    independent_lines += live_speaker_lines
     prior_context_lines = sum(
         python_source.code_line_count(f"scarecrow/native_runtime/{module}")
         for module in ("prior_context", "prior_context_validation")

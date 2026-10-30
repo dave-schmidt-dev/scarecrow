@@ -1,5 +1,5 @@
 {
-  "description": "ScarecrowBridgeFrameParser.hello() and the worker's hello_ack (document schema 3).",
+  "description": "ScarecrowBridgeFrameParser.hello() and the worker's hello_ack (document schema 4).",
   "exchanges": [
     {
       "reply": {
@@ -33,7 +33,7 @@
         ],
         "protocol": "scarecrow.native.bridge",
         "recording_document_epoch": "0123456789abcdef0123456789abcdef",
-        "recording_document_version": 3,
+        "recording_document_version": 4,
         "type": "hello_ack",
         "version": 1
       },
@@ -45,7 +45,8 @@
         "recording_document_versions": [
           1,
           2,
-          3
+          3,
+          4
         ],
         "type": "hello",
         "versions": [

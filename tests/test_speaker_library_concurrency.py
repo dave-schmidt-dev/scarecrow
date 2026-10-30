@@ -262,7 +262,7 @@ def _write_labeled_session(
 ) -> None:
     """Write minimal diarization + embeddings + provenance sidecars.
 
-    Just enough for :func:`scarecrow.speaker_bootstrap.collect_labeled_embeddings`
+    Just enough for :func:`scarecrow.speaker_bootstrap.collect_labeled_samples`
     (and therefore ``_cmd_rebuild``) to pick up one labeled cluster for
     *speaker_name*.
 
@@ -450,10 +450,10 @@ def test_rebuild_does_not_lose_concurrent_admit(tmp_path: Path, monkeypatch) -> 
     lib_path = tmp_path / "known_speakers.json"
 
     barrier = threading.Barrier(2)
-    real_collect = sb.collect_labeled_embeddings
+    real_collect = sb.calibration_collect.collect_labeled_samples
 
-    def _rendezvousing_collect(recordings_dir: Path):
-        result = real_collect(recordings_dir)
+    def _rendezvousing_collect(recordings_dir: Path, *, exclusion_cache=None):
+        result = real_collect(recordings_dir, exclusion_cache=exclusion_cache)
         # rebuild is inside `with _library_lock(...)` by this point --
         # release the admitter thread so its commit() contends for the same
         # lock while rebuild is still holding it.
@@ -461,7 +461,7 @@ def test_rebuild_does_not_lose_concurrent_admit(tmp_path: Path, monkeypatch) -> 
         return result
 
     monkeypatch.setattr(
-        sb.calibration_collect, "collect_labeled_embeddings", _rendezvousing_collect
+        sb.calibration_collect, "collect_labeled_samples", _rendezvousing_collect
     )
 
     errors: list[BaseException] = []

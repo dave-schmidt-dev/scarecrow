@@ -482,14 +482,16 @@ def test_reference_eviction_pruning_and_rename_reconfirmation(tmp_path):
     assert lib.rename_identity(key, "Renamed") == key
     result = lib.admit("Renamed", np.array(samples[0]["embedding"]), meta())
     assert result.reason == "duplicate" and len(lib._speakers[key]) == 1
-    for n in range(2, 8):
+    from scarecrow.speaker_library.primitives import MAX_SAMPLES_PER_PERSON
+
+    for n in range(2, MAX_SAMPLES_PER_PERSON + 3):
         assert lib.admit(key, vector(n), meta(str(n))).ok
-    assert len(lib._speakers[key]) == 5
+    assert len(lib._speakers[key]) == MAX_SAMPLES_PER_PERSON
     lib.save()
     sample_id = lib._speakers[key][0]["sample_id"]
     assert lib.commit(lambda fresh: fresh.evict(key, sample_id))
-    assert len(lib._speakers[key]) == 4
-    assert lib.commit(lambda fresh: fresh.prune(key)) == 4
+    assert len(lib._speakers[key]) == MAX_SAMPLES_PER_PERSON - 1
+    assert lib.commit(lambda fresh: fresh.prune(key)) == MAX_SAMPLES_PER_PERSON - 1
     assert lib.resolve_identity("Renamed") == key  # Identity outlives its references.
     final = SpeakerLibrary.load(path)
     assert final._speakers[key] == []
