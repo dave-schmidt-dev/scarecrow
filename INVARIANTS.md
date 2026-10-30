@@ -195,3 +195,5 @@ Gate: tests/test_summary_templates.py, tests/test_summary_context_plan.py, tests
 - Model-list probes carry no transcript. Every generation attempt freezes an immutable request snapshot (adapter, origin, model, context, body digest, unsupported settings) before sending. No file is imported into a server store.
 
 Gate: tests/test_local_model_connections.py, tests/test_service_summarizer.py, tests/test_service_job_snapshots.py, tests/test_service_endpoint_peer_auth.py, native ScarecrowModelConnectionTests.
+
+Speaker correction summary refresh is admitted only after a durable voice receipt. It reuses the guarded archive generation and selection path; failures cannot roll back a voice correction or overwrite the previous selected summary. Superseded work is cancelled and capture retains priority. Regression: `tests/test_speaker_summary_refresh.py`.

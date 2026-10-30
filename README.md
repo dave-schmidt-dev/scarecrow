@@ -1836,3 +1836,5 @@ imported into server stores.
 Gate: tests/test_local_model_connections.py, tests/test_service_summarizer.py,
 tests/test_service_job_snapshots.py, tests/test_service_endpoint_peer_auth.py, native
 ScarecrowModelConnectionTests.
+
+Saved speaker corrections automatically refresh an existing summary through the local archive model owner. Rapid corrections are combined and generation waits while capture is busy. Previous summary versions remain available; a failed refresh keeps the speaker edit and reports that Regenerate summary can retry.

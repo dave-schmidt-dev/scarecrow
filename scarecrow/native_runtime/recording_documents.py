@@ -54,6 +54,9 @@ class RecordingDocumentsMixin:
         self.live_publisher = LivePublisher(
             lambda **event: self.emit_recording_live(**event)
         )
+        from .speaker_summary_refresh import SpeakerSummaryRefresh
+
+        self.speaker_summary_refresh = SpeakerSummaryRefresh(self)
 
     def build_address_book(self) -> AddressBook:
         """Fenced rename handoff bound to this runtime's store and live stream."""
@@ -75,6 +78,7 @@ class RecordingDocumentsMixin:
     def fence_recording_documents(self) -> None:
         """Stop admission and publication before capture durable close."""
         self._archive_shutting_down = True
+        self.speaker_summary_refresh.close()
         if not self.document_store.close():
             log.warning("Publication already in flight; reconcile its durable receipt")
 
@@ -191,6 +195,9 @@ class RecordingDocumentsMixin:
                     result = self.document_store.recording_voice_assign(
                         recording_id, **kwargs
                     ).to_dict()
+                    self.speaker_summary_refresh.request(
+                        recording_id, result["revision"]
+                    )
                 if len(json.dumps(result).encode()) > DEFAULT_PAGE_BYTES:
                     raise DocumentCapacityError(
                         "canonical payload exceeds frame budget"
@@ -217,6 +224,17 @@ class RecordingDocumentsMixin:
                 effective = effective_snapshot_for_document(
                     doc, self.document_store.validate_address(session_id)
                 )
+                if (
+                    cursor == 0
+                    and doc.history
+                    and doc.history[-1].action
+                    in {"assign_voice", "publish_live_speakers"}
+                    and (
+                        not effective.selected_summary_version_id
+                        or effective.to_dict().get("selected_summary_stale")
+                    )
+                ):
+                    self.speaker_summary_refresh.request(session_id, doc.revision)
                 from scarecrow.recording_recovered_intervals import (
                     read_recording_recovered_intervals,
                 )
@@ -411,6 +429,7 @@ class RecordingDocumentsMixin:
                 target_rev = payload.get("target_revision")
                 exp_rev_int = int(expected_rev) if expected_rev is not None else None
                 tgt_rev_int = int(target_rev) if target_rev is not None else None
+                before_voices = self.document_store.recording_voice_read(session_id)
                 receipt = self.document_store.undo(
                     session_id,
                     mutation_id=mutation_id,
@@ -421,6 +440,12 @@ class RecordingDocumentsMixin:
                         "acknowledge_nonundoable", False
                     ),
                 )
+                after_voices = self.document_store.recording_voice_read(session_id)
+                if any(
+                    before_voices[key] != after_voices[key]
+                    for key in ("effective_mapping", "entry_overrides")
+                ):
+                    self.speaker_summary_refresh.request(session_id, receipt.revision)
                 return RuntimeResponse(
                     request_id=command.request_id,
                     ok=True,

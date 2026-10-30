@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- Saved speaker corrections and speaker undo automatically refresh the summary. Rapid corrections are combined, superseded generations are cancelled, and failures preserve the correction and previous summary with a retry message.
 - A separate default microphone speaker setting supplies a name before voice recognition is available. It applies only to new recordings, keeps System speakers independent, and preserves explicit speaker corrections.
 - Post-recording gap recovery and microphone speaker detection now use the gain captured with each audio span. Original audio remains unchanged; older recordings keep their original levels.
 - The speaker naming panel now shows how long the speaker talked, on which source (Mic or System), and up to three of their transcript lines, so you can tell who they are without playing audio.
