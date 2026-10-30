@@ -176,14 +176,14 @@
             "exchanges": [
               {
                 "reply": {
-                  "decoded_sha256": "b6835added4240f68084b5148ad612fea1f2ebe540ea3bf16d9138d1e1986a5b",
+                  "decoded_sha256": "f4e1f1be6ebb1d769d1a946ba30da63dd53633cd139e2c37e0115efb6d09d607",
                   "encoded_bytes": 688,
-                  "encoded_sha256": "5abb1f80aafeff21659014f25d002831dc9a5d739967326d9324374631c7d2c4"
+                  "encoded_sha256": "8e704965ca2a9d3f58625220b42b7045d47552622508b2987b0f45120dccd291"
                 },
                 "request": {
-                  "decoded_sha256": "ba98d615bc28fb4374c83b1e810cd518e5268d6bba72b54ddb6197d8cc28f5d3",
-                  "encoded_bytes": 149,
-                  "encoded_sha256": "cd02d961fc008833a874352c0e1a46b0ed8d362f8c992fc652f9a88cb9a13cd8"
+                  "decoded_sha256": "9b62db015460b7f7c4d8d0ac0fa5ba3e2cc1a4883006b6c0e710fd714ec232e0",
+                  "encoded_bytes": 151,
+                  "encoded_sha256": "5cb39a37bbfc0d6b2c529b13d5efd4fef493c177b8b77b1be2cc117c300a5e28"
                 }
               }
             ]
