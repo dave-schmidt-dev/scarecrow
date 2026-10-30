@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import stat
 import unicodedata
 from pathlib import Path
@@ -32,11 +33,15 @@ def is_generic_speaker_name(value: object) -> bool:
     if not isinstance(value, str):
         return False
     normalized = " ".join(value.split()).casefold()
-    return normalized in {
-        "unidentified",
-        "mic speaker",
-        "system speaker",
-    } or normalized.startswith("speaker ")
+    return (
+        normalized
+        in {
+            "unidentified",
+            "mic speaker",
+            "system speaker",
+        }
+        or re.fullmatch(r"speaker [0-9]+", normalized) is not None
+    )
 
 
 def normalize_mic_speaker_defaults(value: object) -> list[str]:

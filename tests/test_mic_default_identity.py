@@ -421,7 +421,12 @@ def test_human_assignment_to_configured_identity_overrides_auto_mapping(tmp_path
 
 @pytest.mark.parametrize(
     ("mapped_name", "expected_name"),
-    [("Speaker 1", "Dave"), ("Mic speaker", "Dave"), ("Bea", "Bea")],
+    [
+        ("Speaker 1", "Dave"),
+        ("Mic speaker", "Dave"),
+        ("Bea", "Bea"),
+        ("Speaker Johnson", "Speaker Johnson"),
+    ],
 )
 def test_generic_auto_names_yield_to_configured_identity_in_snapshot_and_summary(
     tmp_path, mapped_name, expected_name
