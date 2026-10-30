@@ -1,0 +1,111 @@
+# Voice reference management
+
+Status: 2026-10-30. Reference storage and matching are implemented. The complete
+native management workflow below is planned, not shipped.
+
+## What is active
+
+The local voice library is `~/recordings/known_speakers.json`. It stores speaker
+embeddings, not playable audio. Adding references does not fine-tune the speaker
+model. The embedding model remains `pyannote/wespeaker-voxceleb-resnet34-LM`.
+
+The schema-1 matcher normalizes embeddings and takes the highest cosine score
+across each person's references. The default high and low thresholds are 0.70
+and 0.55; these scores are not probabilities. Different live recognition paths
+can impose additional requirements. More references can improve coverage but
+can also increase wrong-person matches, so count alone is not a quality measure.
+
+The per-person storage ceiling is 64 references. This is a resource bound, not an
+enrollment target. Legacy admission evicts the most redundant older reference
+only at that ceiling; schema-2 exact-reference admission refuses when full.
+Writers must use `SpeakerLibrary.commit` to reload, mutate and atomically save
+under the library lock. Do not replace a newer library with a stale snapshot.
+An older running backend must be refreshed before publishing a library that
+exceeds its previous five-reference limit.
+
+Schema-2 migration and qualification are separate features. Do not describe the
+schema-1 excerpt imports as schema-2 qualified references or migrate implicitly.
+See the README's schema-2 contract.
+
+## Duration and provenance
+
+Distinguish three quantities:
+
+- **Stored reference count:** number of embedding vectors for a person.
+- **Exact excerpt duration:** measured source audio used to create a reference,
+  with source identity, timestamps and extraction provenance retained.
+- **Legacy cluster duration:** cumulative speaking time attached to an older
+  cluster embedding. It does not establish a clean contiguous excerpt duration
+  or show that every second contributed equally to that vector.
+
+Use 60 seconds of clean reference speech as the current collection target,
+with separate calls represented where available. This is not an accuracy
+guarantee, a model-specific optimum, or a reason to discard other useful audio.
+Retain full clean turns rather than cutting them into arbitrary tiny samples.
+Do not count overlapping people, silence, duplicate excerpts or unresolved
+speaker labels toward clean coverage. Existing metadata-only durations must not
+be represented as audited speech-only measurements.
+
+The target is informed by [NIST SRE24 enrollment conditions, section 2.3](https://www.nist.gov/system/files/documents/2024/06/11/NIST_2024_Speaker_Recognition_Evaluation_Plan.pdf),
+which evaluate 10, 30 and 60 seconds of speech with one- and three-segment
+enrollment. NIST specifies evaluation conditions, not a universal optimum.
+[WeSpeaker's model guidance](https://github.com/wenet-e2e/wespeaker/blob/master/docs/pretrained.md)
+notes that LM models can perform better on longer audio, for example over three
+seconds; it does not prescribe reference count or total enrollment duration.
+The earlier five- and ten-reference recommendations have no validated basis.
+
+## Current local enrollment procedure
+
+MacWhisper labels and Scarecrow corrections can identify source excerpts. They
+do not automatically synchronize with the library. The imports performed so
+far were explicit local maintenance operations, not a shipped MacWhisper import
+feature. A named speaker alone does not prove every labeled turn is correct.
+
+1. Preserve source recordings and labels. Select exact source/channel/time ranges
+   and exclude overlap or uncertain attribution. Merge adjacent fragments only
+   when the intervening audio belongs to that same speaker.
+2. Reserve evaluation calls or separated episodes before choosing references
+   or inspecting their scores. Never enroll evaluation excerpts accidentally.
+3. Decode locally, check sample boundaries and audio quality, and extract finite
+   256-dimensional embeddings with the compatible cached model. Retain only
+   necessary provenance and vectors; avoid copying sensitive audio/transcripts.
+4. Compare the existing and proposed libraries on the same test excerpts. Check
+   correct suggestions, rejections and wrong-person matches. Flag reference
+   conflicts for review instead of silently relabeling or importing them.
+5. Preserve existing references unless removal is explicitly intended. Back up
+   the current library privately, guard against concurrent changes, commit
+   through its canonical owner, and verify the saved result and retained entries.
+
+A full recording from a different call is a stronger evaluation than nearby
+clips. If an existing legacy cluster came from the evaluation call, disclose
+that overlap: the test is not independent of the existing library. A small
+known-speaker test also cannot establish unknown-speaker rejection performance.
+
+Offline checks establish import and matching behavior on those fixtures. They
+do not establish live diarization accuracy, overlap handling or recognition in
+a fresh meeting. Fresh-call verification remains outstanding for this rollout.
+The present collection still needs additional reviewed coverage for two people;
+that reflects the selection performed, not all available labeled speech.
+
+Personal inventory, exact recording provenance and validation receipts remain
+in local ignored records. Do not publish voiceprints or sensitive call details
+in source documentation. Label Studio corrections remain useful evaluation
+data; no further manual labeling is required unless an ambiguity needs review.
+
+## Planned native management tools
+
+Scarecrow should own the complete workflow as one product:
+
+1. People: names, aliases, merge/delete and “do not remember this speaker.”
+2. References: source recording, timestamp, exact duration, segment-only
+   playback, removal and clear distinction from legacy cluster references.
+3. Enrollment: corrected Scarecrow speech and labeled MacWhisper imports,
+   including source preservation, quality checks and overlap exclusions.
+4. Validation: separate test clips, conflicting-reference warnings and a
+   before/after preview before applying a library change.
+5. Coverage: actual reference evidence and gaps, without treating a storage
+   ceiling or collection target as proof of recognition quality.
+
+Changes need canonical library ownership, reversible operations, provenance,
+automated coverage and an owner walkthrough. The local `TASKS.md` entry
+“Integrated voiceprint management” tracks this work for the next release.
