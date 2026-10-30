@@ -151,7 +151,11 @@ def test_release_hook_enqueues_only_after_marker_removal(tmp_path, monkeypatch):
     import scarecrow.prior_context.signature as signature
     import scarecrow.recording_voice_assignments as voices
 
-    monkeypatch.setattr(voices, "publish_live_speakers_after_release", lambda *_: None)
+    monkeypatch.setattr(
+        voices,
+        "publish_live_speakers_after_release",
+        lambda *_, selection_proof=None: None,
+    )
     monkeypatch.setattr(signature, "write_after_release", lambda *_: None)
     order = []
     service = runtime.enrichment

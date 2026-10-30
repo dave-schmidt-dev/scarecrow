@@ -52,22 +52,15 @@ def _execute(runtime, parsed) -> RuntimeResponse:
     if not is_read_only_snapshot(parsed):
         return runtime.dispatch_archive_command(parsed)
     try:
-        payload = runtime._dispatch_validated(parsed)
+        result = {"payload": runtime._dispatch_validated(parsed)}
     except RuntimeCommandError as exc:
-        return RuntimeResponse(
-            parsed.request_id,
-            False,
-            runtime.state,
-            error_code=exc.code,
-            error=str(exc),
-            command=parsed.name.value,
-        )
+        result = {"error_code": exc.code, "error": str(exc)}
     return RuntimeResponse(
         parsed.request_id,
-        True,
+        "payload" in result,
         runtime.state,
-        payload=payload,
         command=parsed.name.value,
+        **result,
     )
 
 

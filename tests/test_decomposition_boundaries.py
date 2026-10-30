@@ -145,6 +145,12 @@ def test_structural_budgets_fail_closed() -> None:
     )
     assert prior_context_lines <= 500, "prior-context command capability group"
     independent_lines += prior_context_lines
+    # Speaker-stage re-admission is an independent immutable-admission capability.
+    successor_lines = python_source.code_line_count(
+        "scarecrow/native_runtime/summary_successor"
+    )
+    assert successor_lines <= 155, "speaker-stage summary admission capability"
+    independent_lines += successor_lines
     router = python_source.module_tree("scarecrow/native_runtime/command_router")
     command_router = next(
         node

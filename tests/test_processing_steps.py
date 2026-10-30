@@ -411,6 +411,7 @@ def native_owner(tmp_path, monkeypatch):
         f"{admit}.persist_summary_job_snapshot": lambda *_a: None,
         f"{admit}.qualify_summary_job": lambda j, *_a, **_k: j,
         f"{versions}.prepare_pipeline_admission": lambda *_a, **_k: admission,
+        f"{versions}.finalize_speaker_admission": lambda _store, _id, pinned: pinned,
         f"{versions}.SummaryJob": SimpleNamespace(from_payload=lambda _p: job),
         f"{versions}.persist_admission": lambda *_a: {"admission_id": "a1"},
         f"{versions}.generate_summary_version": lambda *_a, **_k: generated,
