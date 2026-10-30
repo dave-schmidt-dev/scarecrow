@@ -32,9 +32,12 @@ instead of publishing; one already pending before it keeps its earlier handling.
 The job reads `build_turn_audio_map(session).gaps`, which already places each
 interval on the archive (`audio`, `audio_seg2`, ... with frames at that file's
 own rate), so a window that straddles a segment rotation is a list of ranges in
-two assets. The ranges are cut with `cut_turn_pcm` (exact frames, resampled to
-16 kHz mono) and, when no frames are missing, joined into one stream so a word
-at the rotation seam is not split. Per interval:
+two assets. The ranges are cut with `cut_turn_pcm(..., apply_gain=True)` (exact
+frames with callback-captured gain correction applied before 16 kHz mono resampling)
+and, when no frames are missing, joined into one stream so a word at the rotation
+seam is not split. Eligible raw mic audio is boosted to match live STT signal levels;
+AEC support and system audio are never boosted. Legacy recordings without
+`capture_gain.json` remain unboosted raw PCM without inferring unity. Per interval:
 
 | Condition | Result |
 | --- | --- |

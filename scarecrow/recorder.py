@@ -15,6 +15,7 @@ import numpy as np
 
 from scarecrow import config
 from scarecrow.audio_util import ChunkBuffer
+from scarecrow.capture_gain import CaptureGainAccumulator, WriterQueueItem
 from scarecrow.config import Config
 from scarecrow.recorder_clock import RecorderSourceClockMixin
 from scarecrow.recorder_stream import RecorderStreamClosure
@@ -125,6 +126,7 @@ class AudioRecorder(
         self._clock = None
         self._archive_registry = None
         self._written_frames = 0
+        self._gain_accumulator = CaptureGainAccumulator()
 
     # -- backward-compat accessors ---------------------------------------
     # tests/test_recorder.py, tests/test_app_vad_events.py reach into these
@@ -195,7 +197,7 @@ class AudioRecorder(
                 queued = True
                 try:
                     self._write_queue.put_nowait(
-                        ("silence", silence, ticket) if ticket else ("silence", silence)
+                        WriterQueueItem("silence", silence, ticket, gain=1.0)
                     )
                 except queue.Full:
                     queued = False
@@ -229,7 +231,7 @@ class AudioRecorder(
                 queued = True
                 try:
                     self._write_queue.put_nowait(
-                        ("audio", raw, ticket) if ticket else ("audio", raw)
+                        WriterQueueItem("audio", raw, ticket, gain=gain)
                     )
                 except queue.Full:
                     queued = False
@@ -285,6 +287,7 @@ class AudioRecorder(
         if self._archive_registry is not None:
             self._archive_registry.register(self._clock_context)
         self._written_frames = 0
+        self._gain_accumulator = CaptureGainAccumulator()
         self._archive_start_failed = self._archive_terminal_published = False
 
         try:
@@ -544,6 +547,7 @@ class AudioRecorder(
                     self._written_frames,
                     complete,
                     alignment=self._clock.alignment if self._clock else None,
+                    capture_gain=self._gain_accumulator if complete else None,
                 )
                 self._archive_terminal_published = True
                 if complete and self._incomplete_marker_path is not None:

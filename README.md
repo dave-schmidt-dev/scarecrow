@@ -900,6 +900,19 @@ usable audio. B must resolve the registry and exact source map before extraction
 legacy assets without producer metadata remain unknown. Conversion cannot turn
 an unverified derivative into the canonical raw asset or clear failure markers.
 
+Raw microphone WAV files preserve unboosted PCM before `MIC_GAIN * MIC_CALL_MODE_GAIN`,
+ensuring lossless replay of original device levels while live transcription receives
+boosted audio. Callback-captured effective gain is recorded in a separate optional
+sidecar (`capture_gain.json`, schema `scarecrow.capture_gain.v1`), bound to exact archive
+registry asset identities and writer-confirmed frames. Eligible downstream consumers
+(gap-fill re-transcription in `scarecrow/gap_fill_job.py` via `cut_turn_pcm(..., apply_gain=True)`
+and microphone diarization preparation in `scarecrow/diarizer/diar_pipeline.py`) apply
+this gain correction exactly once before resampling. Replay and playback retain raw
+unboosted semantics by default (`apply_gain=False`). System audio and echo-cancelled
+support assets are never boosted. Legacy recordings lacking gain metadata remain
+unknown and unboosted without inferring unity or current config; invalid or
+mismatched metadata fails closed.
+
 When AEC is active and the aggregate input rate is an exact integer multiple of
 16 kHz, the recording also keeps a typed `aec_near_input` support asset: the
 detached mono 16 kHz near signal after deterministic resampling and before APM.

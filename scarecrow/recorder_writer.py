@@ -104,9 +104,10 @@ class RecorderWriterMixin:
             item[1],
             log or logging.getLogger(__name__),
             item[2] if len(item) > 2 else None,
+            gain=getattr(item, "gain", None),
         )
 
-    def _write_chunk(self, data, log, ticket=None):
+    def _write_chunk(self, data, log, ticket=None, gain=None):
         from scarecrow.system_audio_writer import _is_soundfile_write_error
 
         sink = self._sound_file
@@ -123,6 +124,8 @@ class RecorderWriterMixin:
         ok = error is None and sink is not None and measured and frames == len(data)
         if after is not None:
             self._written_frames = after
+        if ok and frames > 0 and getattr(self, "_gain_accumulator", None) is not None:
+            self._gain_accumulator.record_frames(before, frames, gain)
         if ticket is not None:
             ticket.clock.acknowledge(ticket, before, frames, ok)
         elif self._clock is not None:

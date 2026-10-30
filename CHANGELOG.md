@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Added
+- Post-recording gap recovery and microphone speaker detection now use the gain captured with each audio span. Original audio remains unchanged; older recordings keep their original levels.
 - The speaker naming panel now shows how long the speaker talked, on which source (Mic or System), and up to three of their transcript lines, so you can tell who they are without playing audio.
 - `scripts/capture_status.py` reads live capture state during a recording without touching it: mic device, levels, mute and gain, call-mode compensation, alerts and the last transcript lines. Capture also warns when an unmuted mic stays near-silent for 30 seconds while other audio plays.
 - Generated summaries can retain exact source links for facts, tasks and quotes, with quiet navigation in both directions. Connected items name the earlier recording and exact summary version; changed or deleted transcript ranges stay explicit, and human edits do not silently inherit generated links. Unsupported generations remain useful without claiming source proof.

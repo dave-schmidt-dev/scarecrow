@@ -145,9 +145,12 @@ def _pcm_pieces(audio_map, gap: dict) -> list[np.ndarray]:
     from scarecrow.roster_replay import cut_turn_pcm
 
     if gap["unlocated"]:
-        pieces = [cut_turn_pcm(audio_map, {"ranges": [r]}) for r in gap["ranges"]]
+        pieces = [
+            cut_turn_pcm(audio_map, {"ranges": [r]}, apply_gain=True)
+            for r in gap["ranges"]
+        ]
     else:
-        pieces = [cut_turn_pcm(audio_map, {"ranges": gap["ranges"]})]
+        pieces = [cut_turn_pcm(audio_map, {"ranges": gap["ranges"]}, apply_gain=True)]
     return [p for p in pieces if p is not None and len(p)]
 
 

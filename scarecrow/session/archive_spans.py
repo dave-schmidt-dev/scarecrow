@@ -385,6 +385,7 @@ class ArchiveRegistry:
         self._failed_context_assets = set()
         self._terminal_assets = set()
         self._alignment = {}
+        self._gain = {}
 
     def _publish(self):
         atomic_json(
@@ -615,7 +616,7 @@ class ArchiveRegistry:
         with self.session._mutation_lock:
             return context.audio_asset_id in self._failed_context_assets
 
-    def terminal(self, context, frames, complete, *, alignment=None):
+    def terminal(self, context, frames, complete, *, alignment=None, capture_gain=None):
         """Publish an asset's terminal state; a complete one also records its
         host-clock ``alignment`` (``ArchiveAlignment``) in the sidecar."""
         with self.session._mutation_lock:
@@ -643,6 +644,8 @@ class ArchiveRegistry:
                 raise
             if complete and alignment is not None:
                 self._publish_alignment(asset, alignment)
+            if complete and capture_gain is not None:
+                self._publish_capture_gain(asset, capture_gain)
             self._publish_mixed()
 
     def _publish_mixed(self):
@@ -683,4 +686,23 @@ class ArchiveRegistry:
             self._alignment.pop(stem, None)
             logging.getLogger(__name__).warning(
                 "Archive alignment sidecar not written for %s", stem, exc_info=True
+            )
+
+    def _publish_capture_gain(self, asset, capture_gain):
+        """Best effort: a failed sidecar leaves this asset without gain metadata,
+        never the registry or audio unavailable."""
+        from scarecrow.capture_gain import publish_capture_gain
+
+        stem = asset["audio_asset_id"]
+        try:
+            self._gain[stem] = capture_gain.snapshot(asset)
+            publish_capture_gain(
+                self.session.session_dir,
+                self.recording_id,
+                self._gain.values(),
+            )
+        except Exception:
+            self._gain.pop(stem, None)
+            logging.getLogger(__name__).warning(
+                "Capture gain sidecar not written for %s", stem, exc_info=True
             )

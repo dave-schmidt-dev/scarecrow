@@ -29,6 +29,7 @@ support asset and its bounded provenance sidecar:
 | `archive_turn_spans.jsonl` | one row per transcript line: `turn_id` (`line-<raw line index>`), the SHA-256 of that line's bytes, and the span map frozen when the turn was drained |
 | `transcript.jsonl` | the turns themselves (source, `elapsed`) and `segment_boundary` markers; only read, so every digest binding its bytes stays valid |
 | `stt_gaps.json` (schema v2) | live-STT dropped windows with their archive ranges |
+| `capture_gain.json` | optional callback-captured gain sidecar for raw microphone archive assets, with coalesced gain spans bound to confirmed written frames |
 
 A recording missing the registry or journal (older, imported, interrupted
 before the journal started) yields `available: false` with a `reason`; no
@@ -45,6 +46,39 @@ longer than the audio whenever capture dropped frames or paused.
 
 `read_range` / `read_turn` return the exact frames and refuse a range outside
 the registered extent. `end` of a range is at most the asset's `written_frames`.
+
+## Capture gain sidecar (`capture_gain.json`)
+
+Raw microphone archive files preserve audio before `MIC_GAIN * MIC_CALL_MODE_GAIN`.
+Live STT receives boosted audio, while the raw archive retains original signal levels.
+`capture_gain.json` (schema `scarecrow.capture_gain.v1`) records callback-captured
+effective gain spans bound to confirmed written frames for each completed mic asset.
+
+- **Eligible migrated consumers**:
+  - `scarecrow/gap_fill_job.py`: invokes `cut_turn_pcm(..., apply_gain=True)` to
+    match live STT levels before 16 kHz resampling.
+  - `scarecrow/diarizer/diar_pipeline.py`: prepares temporary boosted mono WAVs
+    in `_prepare_mono_audio` for mic assets with authorized gain spans.
+- **Default playback and replay**:
+  - `cut_turn_pcm` defaults to `apply_gain=False`, keeping raw archive playback
+    and verification semantics unchanged.
+  - Replay gates, player pipelines, and exports remain raw PCM.
+- **Fail-closed & compatibility**:
+  - System audio and AEC support assets are never boosted.
+  - Recordings missing `capture_gain.json` stay unknown (unboosted); unity or
+    current config is never inferred.
+  - Malformed, non-finite, or registry-mismatched metadata refuses boosting.
+  - Sidecar entries bind the full terminal registry asset digest, including capture
+    contexts and extent; a new epoch with the same frame count cannot reuse them.
+  - No client upgrade order is required: old readers ignore the optional sidecar,
+    and new readers accept old recordings without it. The strict v1 span schemas
+    and speech-stack client protocol are unchanged.
+  - Roll back the application code to restore previous raw-read behavior; retain
+    the optional sidecar and original audio as recovery evidence. No data migration
+    or metadata backfill is performed.
+  - Headless coverage: `test_capture_gain.py` and `test_capture_gain_integration.py`
+    exercise callback-to-writer-to-gap-fill gain changes and temporary diarization.
+    Fresh call-mode hardware recording and owner listening remain milestone checks.
 
 ## Schema `scarecrow.turn_audio_map.v1` (`to_dict()`)
 

@@ -17,6 +17,7 @@ Output is counts only: no names, text, speaker ids or session path.
 
 from __future__ import annotations
 
+import logging
 import shutil
 import tempfile
 import time
@@ -106,15 +107,45 @@ def score_attribution(truth: Mapping[str, str], replay: Mapping[str, str]) -> di
     }
 
 
-def cut_turn_pcm(audio_map: TurnAudioMap, turn: dict) -> np.ndarray | None:
-    """A turn's located audio as mono float32 at the STT rate, else None."""
+def cut_turn_pcm(
+    audio_map: TurnAudioMap, turn: dict, *, apply_gain: bool = False
+) -> np.ndarray | None:
+    """A turn's located audio as mono float32 at the STT rate, else None.
+
+    When ``apply_gain`` is True, applies callback-captured gain correction exactly
+    once before resampling for eligible raw mic audio, leaving AEC support and
+    system audio unboosted. When False (the default), returns raw archive PCM.
+    """
+    gain_entries = None
+    if apply_gain and getattr(audio_map, "available", False):
+        session_dir = getattr(audio_map, "session_dir", None)
+        if session_dir is not None:
+            try:
+                from scarecrow.capture_gain import load_capture_gain
+
+                gain_entries = load_capture_gain(
+                    session_dir, getattr(audio_map, "_registry", None)
+                )
+            except (OSError, ValueError, TypeError, KeyError):
+                logging.getLogger(__name__).warning(
+                    "Capture gain unavailable; using raw PCM"
+                )
+                gain_entries = None
+
     chunks = []
     for item in turn["ranges"]:
         data = audio_map.read_range(item)
+        if apply_gain and gain_entries is not None:
+            from scarecrow.capture_gain import apply_capture_gain_to_range
+
+            data = apply_capture_gain_to_range(
+                data, item, capture_gain_entries=gain_entries
+            )
         mono = data[:, 0] if data.shape[1] == 1 else data.mean(axis=1)
+        mono_f = np.asarray(mono, np.float32) / 32768.0
         chunks.append(
             finalize_audio(
-                [np.asarray(mono, np.float32) / 32768.0],
+                [mono_f],
                 item["sample_rate"],
                 STT_RATE,
                 input_format="float32",

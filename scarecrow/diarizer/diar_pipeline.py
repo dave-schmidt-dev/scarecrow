@@ -11,18 +11,60 @@ import numpy as np
 log = logging.getLogger("scarecrow.diarizer")
 
 
-def _prepare_mono_audio(audio_path: Path, tmp_dir: Path) -> Path:
-    """Convert stereo audio to mono WAV in a temp directory.
+def _prepare_mono_audio(
+    audio_path: Path,
+    tmp_dir: Path,
+) -> Path:
+    """Convert stereo audio to mono WAV in a temp directory, applying gain for mic.
 
-    Returns the original path if already mono.
+    Returns the original path if already mono and no gain adjustment is needed.
     """
     import soundfile as sf
 
     info = sf.info(str(audio_path))
-    if info.channels <= 1:
+    stem = audio_path.stem
+    gain_entry = None
+    is_mic = "_sys" not in stem and not stem.startswith("aec_near_input")
+    if is_mic:
+        sdir = audio_path.parent
+        try:
+            from scarecrow.capture_gain import load_capture_gain
+            from scarecrow.session.archive_spans import (
+                canonical_asset_id,
+                load_archive_spans,
+                resolve_archive_asset,
+            )
+
+            reg_path = sdir / "archive_spans.json"
+            if reg_path.exists():
+                from scarecrow.poststop_speaker_reconciliation import (
+                    archive_recording_id,
+                )
+
+                recording_id = archive_recording_id(sdir, sdir.name)
+                registry = load_archive_spans(sdir, recording_id)
+                resolved = resolve_archive_asset(sdir, registry, stem)
+                if audio_path.is_symlink() or resolved != audio_path:
+                    raise ValueError("unbound gain input")
+                gain_map = load_capture_gain(sdir, registry)
+                if gain_map:
+                    gain_entry = gain_map.get(canonical_asset_id(stem))
+        except (OSError, ValueError, TypeError, KeyError):
+            log.warning("Capture gain unavailable; using raw PCM")
+            gain_entry = None
+
+    needs_gain = gain_entry is not None and any(
+        s["gain"] != 1.0 for s in gain_entry.get("spans", [])
+    )
+    if not needs_gain and info.channels <= 1:
         return audio_path
 
     data, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+    if needs_gain and gain_entry is not None:
+        from scarecrow.capture_gain import apply_gain_to_samples
+
+        data = apply_gain_to_samples(data, 0, len(data), gain_entry.get("spans"))
+
     if data.shape[1] > 1:
         data = data.mean(axis=1, keepdims=True)
 
