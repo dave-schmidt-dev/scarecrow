@@ -118,6 +118,7 @@ final class ScarecrowRecordingRenderTests: XCTestCase {
     }
 
     func testTwoPeopleDecisionBoundsCandidateScrollAndKeepsControlsReachable() async throws {
+        ScarecrowHostingAccessibility.enable(for: self)
         let candidates = (0..<32).map { index in
             let text = "BEGIN_CANDIDATE_\(index) "
                 + String(repeating: "source words remain available for careful speaker assignment. ", count: 12)
