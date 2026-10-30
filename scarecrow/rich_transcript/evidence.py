@@ -112,6 +112,7 @@ class AdmissionEvidence:
         if len(entries) > MAX_EVIDENCE_ENTRIES or len(events) > MAX_EVIDENCE_ENTRIES:
             raise CitationError("source_entries_capacity")
         by_source = set()
+        by_source_range = {}
         by_sidecar = set()
         for event in events:
             kind, text = event.get("type"), event.get("text")
@@ -123,6 +124,14 @@ class AdmissionEvidence:
             )
             if type(source) is str and source:
                 by_source.add((source, kind, text))
+                source_range = event.get("_source_range")
+                parent_id = event.get("_sidecar_entry_id")
+                if isinstance(source_range, dict) and isinstance(parent_id, str):
+                    start, end = source_range.get("start"), source_range.get("end")
+                    if type(start) is int and type(end) is int and 0 <= start < end:
+                        by_source_range.setdefault(
+                            (source, parent_id, kind), []
+                        ).append((start, end, text))
             if type(sidecar) is str and sidecar:
                 by_sidecar.add((sidecar, kind, text))
         seen = set()
@@ -147,11 +156,24 @@ class AdmissionEvidence:
                 ):
                     raise CitationError("source_text_capacity")
             # Never resolve by text alone: source identity and text must agree.
-            matched = (entry_id, entry["entry_type"], entry["text"]) in by_sidecar or (
-                entry.get("source_digest"),
-                entry["entry_type"],
-                entry["text"],
-            ) in by_source
+            ranged_match = any(
+                end <= len(entry["original_text"])
+                and entry["original_text"][start:end] == text
+                and entry["text"] == entry["original_text"]
+                for start, end, text in by_source_range.get(
+                    (entry.get("source_digest"), entry_id, entry["entry_type"]), ()
+                )
+            )
+            matched = (
+                ranged_match
+                or (entry_id, entry["entry_type"], entry["text"]) in by_sidecar
+                or (
+                    entry.get("source_digest"),
+                    entry["entry_type"],
+                    entry["text"],
+                )
+                in by_source
+            )
             if matched:
                 visible[entry_id] = entry
         return visible

@@ -33,9 +33,21 @@ def run_calibration(
     Returns:
         :class:`CalibrationReport` summarising the calibration run.
     """
-    labeled, n_scanned = calibration_collect.collect_labeled_embeddings(recordings_dir)
+    from scarecrow.recording_speaker_splits import MixedClusterExclusionCache
+
+    exclusion_cache = MixedClusterExclusionCache()
+    labeled, n_scanned = calibration_collect.collect_labeled_embeddings(
+        recordings_dir, exclusion_cache=exclusion_cache
+    )
     report = compute_calibration(labeled)
     report.n_sessions_scanned = n_scanned
+    if exclusion_cache.unverifiable_sessions:
+        count = len(exclusion_cache.unverifiable_sessions)
+        recording = "recording" if count == 1 else "recordings"
+        report.warnings.append(
+            f"Skipped speaker data from {count} {recording} because correction "
+            "metadata could not be verified; those samples were excluded."
+        )
 
     _print_calibration_report(report)
 

@@ -212,7 +212,7 @@ public enum ScarecrowBridgeFrameParser {
     static let liveSpeakerDeltasCapability = "live_speaker_deltas_v1"
 
     public static func hello(ownerToken: String? = nil) throws -> Data {
-        var frame: [String: Any] = ["protocol": protocolName, "type": "hello", "versions": [version], "recording_document_versions": [1, 2, 3],
+        var frame: [String: Any] = ["protocol": protocolName, "type": "hello", "versions": [version], "recording_document_versions": [1, 2, 3, 4],
                                     "capabilities": [liveSpeakerDeltasCapability]]
         if let ownerToken { frame["owner_token"] = ownerToken }
         return try encode(frame)
@@ -226,7 +226,7 @@ public enum ScarecrowBridgeFrameParser {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
         guard object["capabilities"] == nil || object["capabilities"] is [String] else { return false }
         if object["recording_document_version"] != nil || object["recording_document_epoch"] != nil {
-            guard let documentVersion = recordingWireInteger(object["recording_document_version"]), [1, 2, 3].contains(documentVersion),
+            guard let documentVersion = recordingWireInteger(object["recording_document_version"]), [1, 2, 3, 4].contains(documentVersion),
                   let epoch = object["recording_document_epoch"] as? String, epoch.count == 32,
                   epoch.allSatisfy({ "0123456789abcdef".contains($0) }) else { return false }
         }
@@ -242,7 +242,7 @@ public enum ScarecrowBridgeFrameParser {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         if object["recording_document_version"] == nil { return (2, "") }
         guard let version = recordingWireInteger(object["recording_document_version"]),
-              [1, 2, 3].contains(version),
+              [1, 2, 3, 4].contains(version),
               let epoch = object["recording_document_epoch"] as? String,
               epoch.count == 32, epoch.allSatisfy({ "0123456789abcdef".contains($0) }) else { return nil }
         return (version, epoch)
@@ -273,6 +273,9 @@ public enum ScarecrowBridgeFrameParser {
             }
             typedPayload["mic_speaker_defaults"] = names
         }
+        if name == "start", let encodedSeries = payload["prior_context_series"] {
+            typedPayload["prior_context_series"] = try seriesStartPayload(encodedSeries)
+        }
         if name == "capture_snapshot" {
             typedPayload = try ScarecrowCaptureWire.snapshotPayload(payload)
         }
@@ -289,14 +292,68 @@ public enum ScarecrowBridgeFrameParser {
         ])
     }
 
+    private static func seriesStartPayload(_ encoded: String) throws -> [String: Any] {
+        let memberKeys: Set<String> = [
+            "recording_key", "address_hint", "date_hint", "title", "verified",
+        ]
+        guard encoded.utf8.count <= ScarecrowPriorContextSeriesValidation.maxStartPayloadBytes,
+              let data = encoded.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(object.keys) == ["series_id", "registry_revision", "start_token", "members"],
+              let seriesID = object["series_id"] as? String,
+              seriesID.range(of: #"^[0-9a-f]{32}$"#, options: .regularExpression) != nil,
+              seriesRevision(object["registry_revision"]) != nil,
+              let token = object["start_token"] as? String,
+              token.range(of: #"^[0-9a-f]{32}$"#, options: .regularExpression) != nil,
+              let members = object["members"] as? [[String: Any]], members.count <= 3 else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        var seen = Set<String>()
+        for member in members {
+            guard Set(member.keys) == memberKeys,
+                  let key = member["recording_key"] as? String,
+                  key.range(of: #"^rk:[0-9a-f]{64}$"#, options: .regularExpression) != nil,
+                  seen.insert(key).inserted,
+                  let address = member["address_hint"] as? String,
+                  ScarecrowPriorContextSeriesValidation.validAddress(address),
+                  let date = member["date_hint"] as? String,
+                  date.unicodeScalars.count <= 40,
+                  let title = member["title"] as? String,
+                  title.unicodeScalars.count
+                    <= ScarecrowPriorContextSeriesValidation.maxTitleCharacters,
+                  let verified = member["verified"] as? NSNumber,
+                  CFGetTypeID(verified) == CFBooleanGetTypeID() else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
+        }
+        return object
+    }
+
+    private static func seriesRevision(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite,
+              number.doubleValue.rounded() == number.doubleValue,
+              number.doubleValue >= 0,
+              number.doubleValue < 9_007_199_254_740_992 else { return nil }
+        return number.intValue
+    }
+
     public static func documentCommand(_ name: String, payload: [String: Any], requestID: String,
                                        negotiation: (version: Int, epoch: String)? = nil) throws -> Data {
-        let isFeature = payload["participant_metadata"] != nil || payload["op"] as? String == "participant_metadata"
+        let hasParticipantMetadata = payload["participant_metadata"] != nil || payload["op"] as? String == "participant_metadata"
             || payload["participant_metadata_context"] as? Bool == true
-        if isFeature && negotiation?.version != 3 { throw ScarecrowBridgeClientError.unsupportedDocuments }
+        let hasSpeakerSplit = payload["speaker_split"] != nil
+        if hasParticipantMetadata && (negotiation?.version ?? 0) < 3 {
+            throw ScarecrowBridgeClientError.unsupportedDocuments
+        }
+        if hasSpeakerSplit && (negotiation?.version ?? 0) < 4 {
+            throw ScarecrowBridgeClientError.unsupportedDocuments
+        }
         var object: [String: Any] = ["protocol": protocolName, "version": version, "type": "command",
                                       "command": name, "request_id": requestID, "payload": payload]
-        if let negotiation, negotiation.version == 3, name.hasPrefix("recording_") || isFeature {
+        if let negotiation, negotiation.version >= 3,
+           (name.hasPrefix("recording_") || hasParticipantMetadata || hasSpeakerSplit) {
             object["recording_document_epoch"] = negotiation.epoch
         }
         return try encode(object)

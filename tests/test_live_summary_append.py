@@ -96,7 +96,7 @@ def test_append_dedupes_and_extends_overview() -> None:
         json.loads(
             answer(
                 overview_add="Budget review.",
-                key_points=["Budget is $40k", "budget is $40K."],
+                key_points=["Budget is $40k", "The budget is $40k."],
             )
         ),
         12.0,
@@ -144,8 +144,8 @@ def test_ordinary_refresh_sends_only_new_stamped_lines(tmp_path: Path) -> None:
     directory = make_session(tmp_path)
     child = FakeChild(
         [
-            answer(overview_add="Kickoff.", key_points=["FIRST_POINT"]),
-            answer(key_points=["SECOND_POINT", "first_point"]),
+            answer(overview_add="Kickoff.", key_points=["First point."]),
+            answer(key_points=["Second point.", "The first point."]),
         ]
     )
     scheduler, _ = scheduler_for(child)
@@ -154,6 +154,7 @@ def test_ordinary_refresh_sends_only_new_stamped_lines(tmp_path: Path) -> None:
     try:
         append_event(directory, line("EARLY " + words(75), 12.0))
         wait_for(lambda: events)
+        initial_id = sidecar(directory)["sections"]["key_points"][0]["id"]
         append_event(directory, line("LATER " + words(75), 95.0))
         wait_for(lambda: len(events) == 2)
         prompts = pass_a_prompts(child)
@@ -161,16 +162,18 @@ def test_ordinary_refresh_sends_only_new_stamped_lines(tmp_path: Path) -> None:
         assert "EARLY" not in prompts[1]  # earlier lines are not resent
         assert "[1:35] LATER" in prompts[1]
         assert "[S:" not in prompts[1]
-        assert "- [0:12] FIRST_POINT" in prompts[1]  # read-only summary
+        assert "- [0:12] First point." in prompts[1]  # read-only summary
         document = sidecar(directory)
         assert document["schema"] == 2
         assert [
             {k: v for k, v in i.items() if k != "id"}
             for i in document["sections"]["key_points"]
         ] == [
-            {"text": "FIRST_POINT", "t": 12.0},
-            {"text": "SECOND_POINT", "t": 95.0},
+            {"text": "First point.", "t": 12.0},
+            {"text": "Second point.", "t": 95.0},
         ]
+        assert document["sections"]["key_points"][0]["id"] == initial_id
+        assert document["stored_state"]["key_points"][0]["id"] == initial_id
         for key in ("key_points", "decisions", "action_items", "open_questions"):
             for item in document["sections"][key] + document["stored_state"][key]:
                 assert set(item) == {"id", "text", "t"}

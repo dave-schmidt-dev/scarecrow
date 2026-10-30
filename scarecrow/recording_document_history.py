@@ -344,9 +344,16 @@ def build_history_payload(
     receipts = [r.to_dict() for r in doc.receipts]
     if receipt is not None:
         receipts = [*receipts[-MAX_MUTATION_RECEIPTS + 1 :], receipt.to_dict()]
-    from .recording_document_metadata import FEATURE_KEYS
+    from .recording_document_metadata import FEATURE_KEYS, V4_FEATURE_KEYS
 
-    version = max(doc.document_version, 3 if FEATURE_KEYS & corrections.keys() else 2)
+    feature_version = (
+        4
+        if V4_FEATURE_KEYS & corrections.keys()
+        else 3
+        if FEATURE_KEYS & corrections.keys()
+        else 2
+    )
+    version = max(doc.document_version, feature_version)
     return {
         "version": version,
         "history_version": 2,

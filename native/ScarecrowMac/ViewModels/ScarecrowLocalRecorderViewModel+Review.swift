@@ -21,11 +21,38 @@ extension ScarecrowLocalRecorderViewModel {
     public static let taskCorrectionFailedCopy =
         "The last task correction could not be applied. The tasks are unchanged. "
         + "Type \u{201C}No tasks needed\u{201D} to clear them, or leave this empty and accept to keep them."
+    public static let speakerSplitCorrectionFailedCopy =
+        "The last speaker correction could not be applied. Your assignments are unchanged. Review the names and word boundary, then try again."
 
     /// The failure notice for a pending one-shot decision; the review page shows its own.
     public var pendingDecisionNotice: String? {
         guard let request = pendingDecision, !request.isReview, request.hasFailedCorrection else { return nil }
+        if request.kind.caseInsensitiveCompare("speaker") == .orderedSame { return Self.speakerSplitCorrectionFailedCopy }
         return Self.taskCorrectionFailedCopy
+    }
+
+    /// Sends the structured after-Stop two-person answer with the request's source guards.
+    public func submitSpeakerSplitDecision(_ split: ScarecrowSpeakerSplitDecision) {
+        guard reviewSubmission == nil, let request = pendingDecision,
+              request.kind.caseInsensitiveCompare("speaker") == .orderedSame,
+              let evidence = request.speakerEvidence, evidence.supportsTwoPeople,
+              evidence.expectedRevision == split.expectedRevision,
+              evidence.expectedSourceSHA256 == split.expectedSourceSHA256,
+              let value = split.wireValue else { return }
+        let requestID = request.id
+        reviewSubmission = .accept
+        Task {
+            do {
+                try await bridge.sendDecision(request, value: value, accepted: true, note: nil)
+                guard pendingDecision?.id == requestID else { return }
+                pendingDecision = nil
+                decisionText = ""
+                errorMessage = nil
+            } catch {
+                if pendingDecision?.id == requestID { reviewSubmission = nil }
+                record(error)
+            }
+        }
     }
 
     /// The draft of the review on screen; nil when no review is pending.

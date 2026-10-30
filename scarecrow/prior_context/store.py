@@ -215,6 +215,40 @@ def _encode(link_set: LinkSet) -> bytes:
     ).encode("utf-8")
 
 
+def _write_decision(
+    session_dir: Path, link: Link, *, preserve_terminal: bool
+) -> tuple[LinkSet, bool]:
+    """Write under the canonical lock; return the updated set and write flag."""
+    with _lock_for(session_dir):
+        status, _ = _read_raw(session_dir)
+        if status == "unknown":
+            raise PriorContextStoreError("unknown_schema")
+        current = read_links(session_dir)
+        if current.recording_key is None:
+            raise PriorContextStoreError("no_recording_identity")
+        if link.target_key == current.recording_key:
+            raise PriorContextStoreError("self_link")
+        existing = current.get(link.target_key)
+        if (
+            preserve_terminal
+            and existing is not None
+            and existing.state in (DENIED, REMOVED)
+        ):
+            return current, False
+        normalized = _parse_link(link.to_dict())
+        assert normalized is not None  # validated by the public caller
+        links = [x for x in current.links if x.target_key != link.target_key]
+        links.append(normalized)
+        if len(links) > MAX_LINKS:
+            raise PriorContextStoreError("capacity")
+        result = LinkSet(current.recording_key, tuple(links))
+        data = _encode(result)
+        if len(data) > MAX_BYTES:
+            raise PriorContextStoreError("capacity")
+        atomic_write_bytes(session_dir / FILENAME, data, mode=0o600)
+        return result, True
+
+
 def record_decision(session_dir: Path | str, link: Link) -> LinkSet:
     """Record or replace the decision about ``link.target_key``.
 
@@ -237,24 +271,17 @@ def record_decision(session_dir: Path | str, link: Link) -> LinkSet:
     session_dir = Path(session_dir)
     if not is_recording_key(link.target_key) or link.state not in STATES:
         raise PriorContextStoreError("invalid_link")
-    with _lock_for(session_dir):
-        status, _ = _read_raw(session_dir)
-        if status == "unknown":
-            raise PriorContextStoreError("unknown_schema")
-        current = read_links(session_dir)
-        if current.recording_key is None:
-            raise PriorContextStoreError("no_recording_identity")
-        if link.target_key == current.recording_key:
-            raise PriorContextStoreError("self_link")
-        normalized = _parse_link(link.to_dict())
-        assert normalized is not None  # validated above
-        links = [x for x in current.links if x.target_key != link.target_key]
-        links.append(normalized)
-        if len(links) > MAX_LINKS:
-            raise PriorContextStoreError("capacity")
-        result = LinkSet(current.recording_key, tuple(links))
-        data = _encode(result)
-        if len(data) > MAX_BYTES:
-            raise PriorContextStoreError("capacity")
-        atomic_write_bytes(session_dir / FILENAME, data, mode=0o600)
-        return result
+    return _write_decision(session_dir, link, preserve_terminal=False)[0]
+
+
+def record_automatic_confirmation(session_dir: Path | str, link: Link) -> bool:
+    """Confirm a link unless a user denied or removed it, atomically.
+
+    The earlier state check and sidecar write share the same per-recording
+    lock, so a concurrent explicit denial or removal cannot be overwritten by
+    background series resolution.
+    """
+    session_dir = Path(session_dir)
+    if not is_recording_key(link.target_key) or link.state != CONFIRMED:
+        raise PriorContextStoreError("invalid_automatic_confirmation")
+    return _write_decision(session_dir, link, preserve_terminal=True)[1]

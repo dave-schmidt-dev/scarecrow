@@ -501,3 +501,35 @@ class TestLabelLoop:
         assert result.flat_speakers_json == {"SPEAKER_00": "NotDave"}
         assert result.segments_provenance["1"]["SPEAKER_00"] == "NotDave"
         assert len(result.admitted_samples) == 1
+
+    def test_unverifiable_corrections_skip_admission_with_visible_warning(
+        self, tmp_path: Path
+    ) -> None:
+        from scarecrow.recording_document import RECORDING_DOCUMENT_FILENAME
+
+        session_dir = tmp_path / "2026-01-12_10-00-00"
+        session_dir.mkdir()
+        _write_label_fixture(
+            session_dir, channel="sys", labels_per_seg=[["SPEAKER_00"]]
+        )
+        (session_dir / "transcript.jsonl").write_text(
+            json.dumps({"type": "transcript", "text": "synthetic transcript"}) + "\n",
+            encoding="utf-8",
+        )
+        (session_dir / RECORDING_DOCUMENT_FILENAME).write_text(
+            "not a valid document", encoding="utf-8"
+        )
+        output = _CapturedOutput()
+
+        result = label_session(
+            session_dir,
+            _make_library(tmp_path),
+            input_fn=_ScriptedInput(["Mira"]),
+            output_fn=output,
+        )
+
+        assert result.admitted_samples == []
+        assert any(
+            "skipped speaker data from 1 recording" in line for line in output.lines
+        )
+        assert not any(session_dir.name in line for line in output.lines)

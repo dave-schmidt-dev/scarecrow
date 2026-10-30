@@ -312,6 +312,56 @@ public final class ScarecrowRecordingDocumentClient {
         return receipt
     }
 
+    /// Applies source-bound speaker ranges through the registered document feature.
+    /// The ranges never travel as ordinary transcript child edits.
+    public func applySpeakerSplits(
+        sessionID: String,
+        mutationID: String = UUID().uuidString,
+        expectedRevision: Int,
+        expectedSourceSHA256: String,
+        items: [ScarecrowRecordingSpeakerSplitItem]
+    ) async throws -> ScarecrowRecordingMutationReceipt {
+        guard !items.isEmpty, Set(items.map(\.entryID)).count == items.count else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        let dictionaries = items.map(\.toDictionary)
+        let expectedIntent = try ScarecrowRecordingIntent.digest([
+            "action": "speaker_split", "recording_id": sessionID, "items": dictionaries,
+            "expected_revision": expectedRevision, "source_sha256": expectedSourceSHA256,
+        ])
+        let requestID = UUID().uuidString
+        let response: ScarecrowRecordingDocumentResponse
+        do {
+            response = try await bridge.sendDocumentCommand(name: "recording_edit", payload: [
+                "session_id": sessionID, "expected_revision": expectedRevision,
+                "expected_source_sha256": expectedSourceSHA256, "mutation_id": mutationID,
+                "speaker_split": ["items": dictionaries],
+            ], requestID: requestID)
+        } catch {
+            if let failure = error as? ScarecrowBridgeClientError, case .commandFailed = failure { throw error }
+            if let reconciled = await reconcileMutation(sessionID: sessionID, mutationID: mutationID),
+               reconciled.revision == expectedRevision + 1,
+               reconciled.sourceSHA256 == expectedSourceSHA256,
+               reconciled.requestDigest == expectedIntent {
+                return reconciled
+            }
+            throw error
+        }
+        guard response.requestID == requestID, response.command == "recording_edit" else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        guard response.ok else {
+            throw ScarecrowBridgeClientError.commandFailed(response.error ?? "Speaker correction failed", code: response.errorCode)
+        }
+        guard let receipt = ScarecrowRecordingMutationReceipt.fromPayload(response.payloadDictionary),
+              receipt.mutationID == mutationID, receipt.sessionID == sessionID, receipt.ok,
+              receipt.action == "speaker_split", receipt.revision == expectedRevision + 1,
+              receipt.sourceSHA256 == expectedSourceSHA256, receipt.requestDigest == expectedIntent else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        return receipt
+    }
+
     /// Undo to a prior revision by recording an additive reversal.
     /// Reconciles the same mutationID if a timeout leaves the outcome uncertain.
     public func undo(

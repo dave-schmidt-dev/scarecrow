@@ -18,7 +18,7 @@ from .transcript_words import normalize_words
 
 DOCUMENT_VERSION = 2
 FEATURE_DOCUMENT_VERSION = 3
-SUPPORTED_DOCUMENT_VERSIONS = (1, 2, 3)
+SUPPORTED_DOCUMENT_VERSIONS = (1, 2, 3, 4)
 RECORDING_DOCUMENT_FILENAME = "recording_document.json"
 RECORDING_DOCUMENT_LOCK_FILENAME = ".recording_document.lock"
 
@@ -713,12 +713,12 @@ class RecordingDocument:
             "document_version": self.document_version,
             **(
                 {"feature_metadata": self.feature_metadata}
-                if self.document_version == 3
+                if self.document_version >= 3
                 else {}
             ),
             **(
                 {"participant_metadata": self.participant_metadata}
-                if self.document_version == 3
+                if self.document_version >= 3
                 else {}
             ),
             "session_id": self.session_id,

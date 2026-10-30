@@ -8,7 +8,7 @@ from collections.abc import Mapping
 
 from .framing import BridgeProtocolError
 
-SUPPORTED_DOCUMENT_VERSIONS = (1, 2, 3)
+SUPPORTED_DOCUMENT_VERSIONS = (1, 2, 3, 4)
 READ_COMMANDS = {"recording_document", "recording_read", "recording_search"}
 
 
@@ -39,19 +39,22 @@ def request_feature_error(frame, selected, epoch, runtime):
     is_feature = (
         "participant_metadata" in payload
         or "human_draft" in payload
+        or "speaker_split" in payload
         or payload.get("op") == "participant_metadata"
         or payload.get("participant_metadata_context") is True
     )
     if (
-        selected == 3
+        selected >= 3
         and (str(command).startswith("recording_") or is_feature)
         and frame.get("recording_document_epoch") != epoch
     ):
         return "stale or missing recording document connection epoch"
+    if "speaker_split" in payload and selected < 4:
+        return "saved speaker splits require recording document schema 4"
     if is_feature and selected < 3:
-        return "participant metadata requires recording document schema 3"
+        return "recording metadata requires document schema 3"
     if (
-        selected < 3
+        selected < 4
         and str(command).startswith("recording_")
         and command not in READ_COMMANDS
     ):
@@ -64,7 +67,11 @@ def request_feature_error(frame, selected, epoch, runtime):
                 doc = store.load_document(address)
             except Exception:
                 return None  # Runtime supplies the typed error for invalid addresses.
-            if doc.document_version > selected:
+            if (
+                doc is not None
+                and type(getattr(doc, "document_version", None)) is int
+                and doc.document_version > selected
+            ):
                 return "unsupported correction document; original source is read-only"
     return None
 
@@ -75,7 +82,7 @@ def compatible_response(message, selected, runtime=None):
     payload = result.get("payload")
     if not isinstance(payload, dict):
         return result
-    if result.get("command") == "recording_search" and selected < 3:
+    if result.get("command") == "recording_search" and selected < 4:
         items = payload.get("results", [])
         kept = [
             item
@@ -104,8 +111,8 @@ def compatible_response(message, selected, runtime=None):
         correction_state_available=False,
         history_complete=False,
         conflict_reason=(
-            "correction-state-unavailable: unsupported document schema 3; "
-            "original source only"
+            "correction-state-unavailable: unsupported document schema "
+            f"{payload.get('document_version')}; original source only"
         ),
         history=[],
         receipts=[],

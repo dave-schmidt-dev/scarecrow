@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import time
 
 from .recording_document import (
@@ -72,6 +73,48 @@ def undo_request_intent(
             "acknowledge_nonundoable": acknowledge_nonundoable,
         }
     )
+
+
+def _preserve_mixed_cluster_exclusions(current: dict, target: dict) -> dict:
+    """Keep safety exclusions while Undo restores historical speaker ranges."""
+    from .recording_document_split_metadata import HUMAN_SPEAKER_SPLITS_KEY
+
+    current_wrapper = current.get(HUMAN_SPEAKER_SPLITS_KEY)
+    current_value = (
+        current_wrapper.get("value", {}) if isinstance(current_wrapper, dict) else {}
+    )
+    current_exclusions = current_value.get("mixed_exclusions", [])
+    if not current_exclusions:
+        return target
+
+    target_wrapper = target.get(HUMAN_SPEAKER_SPLITS_KEY)
+    target_value = (
+        target_wrapper.get("value", {}) if isinstance(target_wrapper, dict) else {}
+    )
+    scope_fields = (
+        "recording_id",
+        "source_sha256",
+        "run_id",
+        "segment_id",
+        "source",
+        "cluster_label",
+    )
+    exclusions = []
+    seen = set()
+    for scope in [*target_value.get("mixed_exclusions", []), *current_exclusions]:
+        identity = tuple(scope[field] for field in scope_fields)
+        if identity not in seen:
+            exclusions.append(copy.deepcopy(scope))
+            seen.add(identity)
+
+    wrapper = copy.deepcopy(current_wrapper)
+    wrapper["value"] = {
+        "version": 1,
+        "splits": copy.deepcopy(target_value.get("splits", {})),
+        "mixed_exclusions": exclusions,
+    }
+    target[HUMAN_SPEAKER_SPLITS_KEY] = wrapper
+    return target
 
 
 def build_corrections(
@@ -358,6 +401,12 @@ class RecordingMutationsMixin:
 
             target_snapshot = state_at(
                 doc.history_checkpoint, doc.base_revision, doc.history, target_rev
+            )
+            current_snapshot = state_at(
+                doc.history_checkpoint, doc.base_revision, doc.history, doc.revision
+            )
+            target_snapshot = _preserve_mixed_cluster_exclusions(
+                current_snapshot, target_snapshot
             )
 
             new_revision = doc.revision + 1

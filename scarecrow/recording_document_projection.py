@@ -11,7 +11,7 @@ from .recording_document import (
     RecordingDocument,
     compute_entry_digest,
 )
-from .recording_document_metadata import FEATURE_KEYS
+from .recording_document_metadata import ALL_FEATURE_KEYS
 from .recording_document_metadata import (
     validate_projection_metadata as validate_projection_metadata,
 )
@@ -20,7 +20,7 @@ VOICE_KEY = "__recording_voices_v1__"
 SUMMARY_KEY = "__selected_summary_v1__"
 ROSTER_NAMES_KEY = "__recording_roster_names_v1__"
 
-METADATA_KEYS = frozenset({VOICE_KEY, SUMMARY_KEY, ROSTER_NAMES_KEY}) | FEATURE_KEYS
+METADATA_KEYS = frozenset({VOICE_KEY, SUMMARY_KEY, ROSTER_NAMES_KEY}) | ALL_FEATURE_KEYS
 
 
 def scope_key(
@@ -97,6 +97,9 @@ def project_recording_document(doc: RecordingDocument) -> dict:
     transcript = [
         v for v in fields if v["entry_type"] == "transcript" and not v["is_deleted"]
     ]
+    from .recording_speaker_splits import project_speaker_parts, split_value
+
+    effective_transcript = project_speaker_parts(doc, transcript)
     annotations = [
         v for v in fields if v["entry_type"] == "note" and not v["is_deleted"]
     ]
@@ -105,7 +108,9 @@ def project_recording_document(doc: RecordingDocument) -> dict:
         "source_digest": doc.source_sha256,
         "voice_evidence_digest": compute_entry_digest(doc.voice_evidence),
         "checkpoint_digest": compute_entry_digest(doc.history_checkpoint),
-        "effective_transcript_digest": compute_entry_digest({"entries": transcript}),
+        "effective_transcript_digest": compute_entry_digest(
+            {"entries": effective_transcript}
+        ),
         "annotations_digest": compute_entry_digest({"entries": annotations}),
         "mapping_digest": compute_entry_digest(
             {
@@ -130,10 +135,10 @@ def project_recording_document(doc: RecordingDocument) -> dict:
     selected = doc.summary_selection
     result = {
         "schema_version": 1,
-        "document_schema_version": 3 if doc.document_version == 3 else 2,
+        "document_schema_version": doc.document_version,
         **(
             {"participant_metadata": doc.participant_metadata}
-            if doc.document_version == 3
+            if doc.document_version >= 3
             else {}
         ),
         "recording_id": doc.session_id,
@@ -142,7 +147,7 @@ def project_recording_document(doc: RecordingDocument) -> dict:
         "source_prefix": doc.source_sha256,
         "checkpoint": doc.history_checkpoint,
         "entries": fields,
-        "effective_transcript": transcript,
+        "effective_transcript": effective_transcript,
         "annotations": annotations,
         "effective_mapping": mapping,
         "visibility": visibility,
@@ -157,6 +162,7 @@ def project_recording_document(doc: RecordingDocument) -> dict:
             != input_digest
         ),
         "history_metadata": doc.history_metadata(),
+        "mixed_exclusions": split_value(doc).get("mixed_exclusions", []),
     }
     result["projection_digest"] = compute_entry_digest(
         {
@@ -212,14 +218,21 @@ def reference_quarantined(sample: dict, corrected_origins: list[dict]) -> bool:
 
 def project_events(events: list[dict], projection: dict) -> list[dict]:
     """Apply anchored effective fields to consumer events, preserving raw source."""
-    by_digest = {
-        v["source_digest"]: v for v in projection["entries"] if v["source_digest"]
-    }
+    by_digest: dict[str, list[dict]] = {}
+    for entry in projection["entries"]:
+        if entry["source_digest"]:
+            by_digest.setdefault(entry["source_digest"], []).append(entry)
+    by_line_index = {v["line_index"]: v for v in projection["entries"]}
     by_annotation = {
         v["annotation_id"]: v
         for v in projection["entries"]
         if v.get("annotation_id") and v["entry_type"] == "note"
     }
+    parts_by_parent: dict[str, list[dict]] = {}
+    for part in projection.get("effective_transcript", []):
+        parent_id = part.get("parent_entry_id")
+        if isinstance(parent_id, str):
+            parts_by_parent.setdefault(parent_id, []).append(part)
     # Resolve append-only annotation history before effective archive corrections.
     from .annotations import project_annotations
 
@@ -237,13 +250,43 @@ def project_events(events: list[dict], projection: dict) -> list[dict]:
     for event in project_annotations(anchored):
         raw = {k: v for k, v in event.items() if not k.startswith("_")}
         digest = event.get("_source_entry_digest", compute_entry_digest(raw))
-        value = by_digest.get(digest)
+        line_index = event.get("_raw_line_index")
+        value = by_line_index.get(line_index) if type(line_index) is int else None
+        if value is not None and value.get("source_digest") != digest:
+            value = None
+        if value is None:
+            candidates = by_digest.get(digest, [])
+            value = candidates[0] if len(candidates) == 1 else None
         if value is None and event.get("type") == "note":
             value = by_annotation.get(event.get("annotation_id"))
         output = dict(event)
         output["_source_entry_digest"] = digest
         if value:
             if value["is_deleted"]:
+                continue
+            parts = parts_by_parent.get(value["entry_id"], [])
+            if parts:
+                for part in parts:
+                    child = dict(output)
+                    child.update(
+                        entry_id=part["entry_id"],
+                        parent_entry_id=value["entry_id"],
+                        text=part["text"],
+                        speaker=part["speaker"],
+                        _source_entry_digest=value["source_digest"],
+                        _sidecar_entry_id=value["entry_id"],
+                        _source_range={
+                            "start": part["source_start"],
+                            "end": part["source_end"],
+                        },
+                        _recording_projection_digest=projection["projection_digest"],
+                        _human_voice_override=True,
+                    )
+                    child.pop("words", None)
+                    child.pop("audio_start_s", None)
+                    child.pop("audio_end_s", None)
+                    child.pop("speaker_auto", None)
+                    result.append(child)
                 continue
             output["text"] = value["text"]
             if value.get("speaker") is not None:

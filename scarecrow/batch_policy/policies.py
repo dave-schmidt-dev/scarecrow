@@ -6,8 +6,10 @@ the drain mixins share.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from numbers import Real
 from typing import Any
 
 log = logging.getLogger("scarecrow.batch_policy")
@@ -97,6 +99,17 @@ class BatchSpeechProfile:
 
 
 @dataclass(frozen=True, slots=True)
+class SysGateEvaluation:
+    """Detailed sys gate decision with content-free diagnostic reasons."""
+
+    profile: BatchSpeechProfile | None
+    accepted: bool
+    rejection_reason: str | None
+    threshold: float
+    noise_floor: float
+
+
+@dataclass(frozen=True, slots=True)
 class BatchMicDrainEnergySummary:
     """Content-free measurements for one silence-bounded mic drain."""
 
@@ -112,6 +125,13 @@ class BatchMicDrainEnergySummary:
 class BatchGatePolicy:
     """Evaluate VAD and absolute-energy gates without owning capture state."""
 
+    _SYS_EMPTY_NOISE_FLOOR = 0.0008
+    _SYS_NOISE_MULTIPLIER = 2.5
+    _SYS_ABSOLUTE_SILENCE_FLOOR = 0.0010
+    # Fixed synthetic 100 ms fixtures separate the music-like proxy (<2) from
+    # labeled quiet speech (>2); this is not a physical-audio qualification.
+    _SYS_STATIONARY_RATIO = 2.0
+
     @staticmethod
     def profile(
         energies: list[float], *, threshold: float, minimum_ratio: float
@@ -123,13 +143,121 @@ class BatchGatePolicy:
         mean = sum(energies) / len(energies)
         return BatchSpeechProfile(ratio, mean, ratio >= minimum_ratio)
 
-    def system_accepts(self, energies: list[float], cfg: Any) -> bool:
-        profile = self.profile(
-            energies,
-            threshold=cfg.SYS_VAD_SILENCE_THRESHOLD,
-            minimum_ratio=cfg.SYS_VAD_MIN_SPEECH_RATIO,
+    @staticmethod
+    def estimate_noise_floor(energies: Sequence[object]) -> float:
+        """Estimate baseline noise floor from the 10th percentile of valid energies."""
+        valid = [
+            float(e)
+            for e in energies
+            if isinstance(e, Real)
+            and not isinstance(e, bool)
+            and math.isfinite(float(e))
+            and e >= 0.0
+        ]
+        if not valid:
+            return BatchGatePolicy._SYS_EMPTY_NOISE_FLOOR
+        sorted_e = sorted(valid)
+        return float(sorted_e[len(sorted_e) // 10])
+
+    @classmethod
+    def system_threshold(
+        cls,
+        energies: Sequence[object] | None,
+        cfg: Any,
+    ) -> float:
+        """Bounded noise-relative threshold for system audio."""
+        base_threshold = getattr(cfg, "SYS_VAD_SILENCE_THRESHOLD", 0.002)
+        max_threshold = getattr(cfg, "SYS_VAD_MAX_THRESHOLD", 0.010)
+        if energies is None or len(energies) == 0:
+            return base_threshold
+        noise = cls.estimate_noise_floor(energies)
+        return max(
+            base_threshold,
+            min(max_threshold, noise * cls._SYS_NOISE_MULTIPLIER),
         )
-        return profile is None or profile.accepted
+
+    def system_profile(
+        self,
+        energies: Sequence[object] | None,
+        cfg: Any,
+        *,
+        threshold: float | None = None,
+        gain: float | None = None,
+        refresh_compat: bool = False,
+    ) -> SysGateEvaluation:
+        """Evaluate sys admission, optionally preserving the PM-8 refresh gate.
+
+        ``gain`` is validated as capture configuration, but does not scale
+        pre-gain energy measurements. Refresh compatibility retains the old
+        boundary and speech-ratio decision for valid metadata; malformed
+        energies and gain still fail closed.
+        """
+        if energies is None or len(energies) == 0:
+            return SysGateEvaluation(None, False, "malformed_empty", 0.0, 0.0)
+        if gain is None:
+            gain = getattr(cfg, "SYS_GAIN", 1.0)
+        if (
+            not isinstance(gain, Real)
+            or isinstance(gain, bool)
+            or not math.isfinite(float(gain))
+            or gain <= 0.0
+        ):
+            return SysGateEvaluation(None, False, "invalid_gain", 0.0, 0.0)
+        for e in energies:
+            if (
+                not isinstance(e, Real)
+                or isinstance(e, bool)
+                or not math.isfinite(float(e))
+                or e < 0.0
+            ):
+                return SysGateEvaluation(
+                    None, False, "malformed_non_finite_or_negative", 0.0, 0.0
+                )
+        energies = tuple(float(e) for e in energies)
+        max_e = max(energies)
+        if max_e == 0.0:
+            return SysGateEvaluation(None, False, "all_zero", 0.0, 0.0)
+
+        if not refresh_compat and max_e < self._SYS_ABSOLUTE_SILENCE_FLOOR:
+            return SysGateEvaluation(None, False, "below_silence_floor", 0.0, max_e)
+
+        max_stationary = getattr(cfg, "SYS_VAD_MAX_STATIONARY_ENERGY", 0.010)
+        min_e = min(energies)
+        if not refresh_compat and max_e < max_stationary:
+            ratio = max_e / (min_e + 1e-6)
+            if ratio < self._SYS_STATIONARY_RATIO:
+                return SysGateEvaluation(None, False, "stationary_noise", 0.0, min_e)
+
+        noise_floor = self.estimate_noise_floor(energies)
+        if threshold is not None:
+            effective_threshold = threshold
+        elif refresh_compat:
+            effective_threshold = getattr(
+                cfg, "SYS_VAD_REFRESH_SILENCE_THRESHOLD", 0.01
+            )
+        else:
+            effective_threshold = self.system_threshold(energies, cfg)
+        if (
+            not isinstance(effective_threshold, Real)
+            or isinstance(effective_threshold, bool)
+            or not math.isfinite(float(effective_threshold))
+            or effective_threshold < 0.0
+        ):
+            return SysGateEvaluation(None, False, "invalid_threshold", 0.0, noise_floor)
+        effective_threshold = float(effective_threshold)
+        min_ratio = getattr(cfg, "SYS_VAD_MIN_SPEECH_RATIO", 0.05)
+        prof = self.profile(
+            energies, threshold=effective_threshold, minimum_ratio=min_ratio
+        )
+        if prof is None or not prof.accepted:
+            return SysGateEvaluation(
+                prof, False, "low_speech_ratio", effective_threshold, noise_floor
+            )
+
+        return SysGateEvaluation(prof, True, None, effective_threshold, noise_floor)
+
+    def system_accepts(self, energies: Sequence[object] | None, cfg: Any) -> bool:
+        return self.system_profile(energies, cfg).accepted
 
     def mic_profile(self, energies: list[float], cfg: Any) -> BatchSpeechProfile | None:
         return self.profile(

@@ -23,6 +23,7 @@ from .sidecars import (
     _extract_segment_cluster_samples,
     _get_centroid_embedding,
     _load_diar_sidecar,
+    _load_emb_sidecar,
 )
 
 # ---------------------------------------------------------------------------
@@ -335,6 +336,13 @@ def label_session(
     # Admit to library + build provenance
     # ------------------------------------------------------------------
 
+    from scarecrow.recording_speaker_splits import (
+        MixedClusterExclusionCache,
+        cluster_is_mixed_excluded,
+    )
+
+    exclusion_cache = MixedClusterExclusionCache()
+
     def _do_admissions(fresh: SpeakerLibrary) -> None:
         for seg, label in all_pairs:
             name = decisions.get((seg, label))
@@ -347,6 +355,26 @@ def label_session(
 
             info = seg_cluster_info[seg][label]
             channel = info.get("channel", "sys")
+            emb_sidecar = _load_emb_sidecar(session_dir, channel, seg)
+            run_id = (
+                emb_sidecar.get("run_id") if isinstance(emb_sidecar, dict) else None
+            )
+            if cluster_is_mixed_excluded(
+                session_dir,
+                run_id,
+                seg,
+                channel,
+                label,
+                cache=exclusion_cache,
+            ):
+                log.info(
+                    "Skipping excluded mixed cluster %s seg%d %s %s",
+                    session_dir.name,
+                    seg,
+                    channel,
+                    label,
+                )
+                continue
             seg_str = str(seg)
 
             # Record in provenance
@@ -442,6 +470,13 @@ def label_session(
 
     if flat_mappings:
         save_speaker_overrides(session_dir, flat_mappings)
+
+    if exclusion_cache.unverifiable_sessions:
+        output_fn(
+            "  Warning: skipped speaker data from 1 recording because "
+            "correction metadata could not be verified; those samples were "
+            "excluded."
+        )
 
     result.quit_requested = quit_requested
     return result

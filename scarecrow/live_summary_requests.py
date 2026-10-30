@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 from collections.abc import Mapping, Sequence
@@ -27,6 +26,7 @@ from scarecrow.live_summary_sections import (
     _PLACEHOLDER,
     _Line,
     _render_stored_summary,
+    item_ids,
     speaker_name_map,
 )
 
@@ -387,25 +387,6 @@ def select_batch(lines: Sequence[_Line], failures: int = 0) -> list[_Line]:
         selected.append(line)
         used += cost
     return selected
-
-
-def item_ids(sections: Mapping, namespace: str) -> dict:
-    """Add persistent IDs to stamped items without modifying their text/time."""
-    result = dict(sections)
-    for key in _LIST_KEYS:
-        result[key] = []
-        for index, item in enumerate(sections.get(key, []) or []):
-            if not isinstance(item, dict):
-                continue
-            copy = dict(item)
-            token = json.dumps(
-                [namespace, key, index, copy.get("t"), copy.get("text")],
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            copy.setdefault("id", hashlib.sha256(token.encode()).hexdigest()[:24])
-            result[key].append(copy)
-    return result
 
 
 def bounded_seed(sections: Mapping, budget: int = 12000) -> dict:

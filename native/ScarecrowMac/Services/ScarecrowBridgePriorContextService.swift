@@ -1,13 +1,36 @@
 import CoreFoundation
 import Foundation
 
+enum ScarecrowPriorContextSeriesValidation {
+    static let maxTitleCharacters = 200
+    static let maxStartPayloadBytes = 32 * 1024
+
+    static func validAddress(_ value: String) -> Bool {
+        let nonPrintableCategories: Set<Unicode.GeneralCategory> = [
+            .control, .format, .surrogate, .privateUse, .unassigned,
+            .lineSeparator, .paragraphSeparator,
+        ]
+        return !value.isEmpty
+            && value.unicodeScalars.count <= 255
+            && !value.hasPrefix(".")
+            && !value.contains("/")
+            && !value.contains("\\")
+            && value.unicodeScalars.allSatisfy { scalar in
+                scalar.value == 0x20
+                    || (!CharacterSet.whitespacesAndNewlines.contains(scalar)
+                        && !nonPrintableCategories.contains(scalar.properties.generalCategory))
+            }
+    }
+}
+
 /// Bridge adapter for the capability-gated `prior_context` request/response command.
 @MainActor
 public final class ScarecrowBridgePriorContextService: ScarecrowPriorContextService {
     public static let capability = ScarecrowBridgeFrameParser.priorContextCapability
     private static let responseLimit = 64 * 1024
     private static let recordingKeyPattern = #"^rk:[0-9a-f]{64}$"#
-    private static let targetFamilies: Set<String> = ["participants", "title", "transcript"]
+    private static let seriesIDPattern = #"^[0-9a-f]{32}$"#
+    private static let targetFamilies: Set<String> = ["participants", "title", "context", "transcript"]
 
     private let bridge: any ScarecrowBridgeServing
     public var isSupported: Bool
@@ -22,13 +45,17 @@ public final class ScarecrowBridgePriorContextService: ScarecrowPriorContextServ
         var fields: [String: Any] = ["limit": limit]
         if let address { fields["address"] = address }
         let payload = try await send("suggest", fields: fields)
-        try requireKeys(payload, ["recording_key", "suggestions", "complete"])
+        try requireKeys(payload, ["recording_key", "suggestions", "complete"], optional: ["diagnostics"])
         guard let recordingKey = validKey(payload["recording_key"]),
               let raw = payload["suggestions"] as? [[String: Any]], raw.count <= 3,
               let complete = strictBoolean(payload["complete"]) else { throw invalidPayload() }
         let suggestions = try raw.map(decodeCandidate)
         guard Set(suggestions.map(\.targetKey)).count == suggestions.count else { throw invalidPayload() }
-        return .init(recordingKey: recordingKey, suggestions: suggestions, complete: complete)
+        let diagnostics = try decodeDiagnostics(payload["diagnostics"])
+        return .init(recordingKey: recordingKey, suggestions: suggestions, complete: complete,
+                     reason: diagnostics.reason, eligibleCount: diagnostics.eligible,
+                     lowScoreCount: diagnostics.lowScore, bestScore: diagnostics.bestScore,
+                     bestFamilies: diagnostics.bestFamilies)
     }
 
     public func decide(address: String?, expectedRecordingKey: String,
@@ -79,6 +106,85 @@ public final class ScarecrowBridgePriorContextService: ScarecrowPriorContextServ
             expectedTargetKey: targetKey, expectedState: .removed)
     }
 
+    public func listSeries() async throws -> ScarecrowPriorContextSeriesCatalog {
+        try decodeCatalog(await send("series_list", fields: [:]))
+    }
+
+    public func createSeries(name: String, expectedRevision: Int) async throws -> ScarecrowPriorContextSeriesCatalog {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.count <= 80 else { throw invalidPayload() }
+        return try decodeCatalog(await send("series_create", fields: [
+            "name": clean, "expected_revision": expectedRevision,
+        ]))
+    }
+
+    public func setDefaultSeries(_ seriesID: String?, expectedRevision: Int) async throws -> ScarecrowPriorContextSeriesCatalog {
+        guard seriesID == nil || validSeriesID(seriesID) != nil else { throw invalidPayload() }
+        var fields: [String: Any] = ["expected_revision": expectedRevision]
+        fields["series_id"] = (seriesID as Any?) ?? NSNull()
+        return try decodeCatalog(await send("series_default", fields: fields))
+    }
+
+    public func setSeriesEnabled(_ enabled: Bool, seriesID: String, expectedRevision: Int) async throws -> ScarecrowPriorContextSeriesCatalog {
+        guard validSeriesID(seriesID) != nil else { throw invalidPayload() }
+        return try decodeCatalog(await send("series_enable", fields: [
+            "series_id": seriesID, "enabled": enabled, "expected_revision": expectedRevision,
+        ]))
+    }
+
+    public func stageSeries(seriesID: String, expectedRevision: Int) async throws -> ScarecrowPriorContextSeriesStage {
+        guard validSeriesID(seriesID) != nil else { throw invalidPayload() }
+        let payload = try await send("series_stage", fields: [
+            "series_id": seriesID, "expected_revision": expectedRevision,
+        ])
+        try requireKeys(payload, ["series_id", "revision", "members", "complete", "pending", "ineligible"])
+        guard let returnedID = validSeriesID(payload["series_id"]), returnedID == seriesID,
+              let revision = strictInteger(payload["revision"]),
+              let rawMembers = payload["members"] as? [[String: Any]], rawMembers.count <= 3,
+              let complete = strictBoolean(payload["complete"]),
+              let pending = strictInteger(payload["pending"]), pending >= 0,
+              let ineligible = strictInteger(payload["ineligible"]), ineligible >= 0 else {
+            throw invalidPayload()
+        }
+        let members = try rawMembers.map(decodeStagedMember)
+        guard Set(members.map(\.targetKey)).count == members.count else { throw invalidPayload() }
+        return .init(seriesID: seriesID, revision: revision, members: members,
+                     complete: complete, pending: pending, ineligible: ineligible)
+    }
+
+    public func browse(address: String?, limit: Int) async throws -> ScarecrowPriorContextBrowse {
+        guard (1...20).contains(limit), address.map(validAddress) ?? true else { throw invalidPayload() }
+        var fields: [String: Any] = ["limit": limit]
+        if let address { fields["address"] = address }
+        let payload = try await send("series_browse", fields: fields)
+        try requireKeys(payload, ["recording_key", "candidates", "complete", "diagnostics"])
+        guard let recordingKey = validKey(payload["recording_key"]),
+              let raw = payload["candidates"] as? [[String: Any]], raw.count <= 20,
+              let complete = strictBoolean(payload["complete"]) else { throw invalidPayload() }
+        let diagnostics = try decodeDiagnostics(payload["diagnostics"])
+        let candidates = try raw.map(decodeCandidate)
+        guard Set(candidates.map(\.targetKey)).count == candidates.count else { throw invalidPayload() }
+        return .init(recordingKey: recordingKey, candidates: candidates, complete: complete,
+                     reason: diagnostics.reason, eligibleCount: diagnostics.eligible)
+    }
+
+    public func materializeSeries(startToken: String) async throws -> ScarecrowPriorContextMaterialization {
+        guard startToken.range(of: #"^[0-9a-f]{32}$"#, options: .regularExpression) != nil else {
+            throw invalidPayload()
+        }
+        let payload = try await send("series_materialize", fields: ["start_token": startToken])
+        try requireKeys(payload, ["recording_key", "complete", "linked", "pending", "unavailable"])
+        guard let recordingKey = validKey(payload["recording_key"]),
+              let complete = strictBoolean(payload["complete"]),
+              let linked = strictInteger(payload["linked"]), linked >= 0,
+              let pending = strictInteger(payload["pending"]), pending >= 0,
+              let unavailable = strictInteger(payload["unavailable"]), unavailable >= 0 else {
+            throw invalidPayload()
+        }
+        return .init(recordingKey: recordingKey, complete: complete, linked: linked,
+                     pending: pending, unavailable: unavailable)
+    }
+
     private func send(_ action: String, fields: [String: Any]) async throws -> [String: Any] {
         guard isSupported else {
             throw ScarecrowBridgeClientError.commandFailed(
@@ -119,10 +225,93 @@ public final class ScarecrowBridgePriorContextService: ScarecrowPriorContextServ
               let date = boundedString(raw["date"], limit: 32),
               let address = boundedString(raw["address"], limit: 512),
               let score = strictNumber(raw["score"]), (0...1).contains(score),
-              let families = raw["families"] as? [String], families.count <= 3,
+              let families = raw["families"] as? [String], families.count <= 4,
               families.allSatisfy({ Self.targetFamilies.contains($0) }) else { throw invalidPayload() }
         return .init(targetKey: targetKey, title: title, date: date, address: address,
                      score: score, families: families)
+    }
+
+    private func decodeStagedMember(_ raw: [String: Any]) throws -> ScarecrowPriorContextStagedMember {
+        try requireKeys(raw, ["recording_key", "address_hint", "date_hint", "title", "verified"])
+        guard let key = validKey(raw["recording_key"]),
+              let address = raw["address_hint"] as? String,
+              ScarecrowPriorContextSeriesValidation.validAddress(address),
+              let date = boundedString(raw["date_hint"], limit: 160),
+              let title = raw["title"] as? String,
+              title.unicodeScalars.count <= ScarecrowPriorContextSeriesValidation.maxTitleCharacters,
+              let verified = strictBoolean(raw["verified"]),
+              !address.isEmpty else { throw invalidPayload() }
+        return .init(targetKey: key, address: address, date: String(date.prefix(10)),
+                     title: title, verified: verified)
+    }
+
+    private func decodeCatalog(_ payload: [String: Any]) throws -> ScarecrowPriorContextSeriesCatalog {
+        try requireKeys(payload, ["status", "revision", "default_series_id", "series"])
+        guard let status = payload["status"] as? String,
+              ["absent", "ok", "corrupt", "unknown_schema"].contains(status),
+              let revision = strictInteger(payload["revision"]), revision >= 0,
+              let raw = payload["series"] as? [[String: Any]], raw.count <= 64 else {
+            throw invalidPayload()
+        }
+        let defaultID: String?
+        if payload["default_series_id"] is NSNull {
+            defaultID = nil
+        } else if let value = validSeriesID(payload["default_series_id"]) {
+            defaultID = value
+        } else {
+            throw invalidPayload()
+        }
+        var seen = Set<String>()
+        let rows = try raw.map { row -> ScarecrowPriorContextSeries in
+            try requireKeys(row, ["series_id", "name", "enabled", "member_count"])
+            guard let id = validSeriesID(row["series_id"]), seen.insert(id).inserted,
+                  let name = boundedString(row["name"], limit: 320), !name.isEmpty,
+                  let enabled = strictBoolean(row["enabled"]),
+                  let count = strictInteger(row["member_count"]), count >= 0 else {
+                throw invalidPayload()
+            }
+            return .init(id: id, name: name, enabled: enabled, memberCount: count)
+        }
+        guard defaultID == nil || rows.contains(where: { $0.id == defaultID && $0.enabled }) else {
+            throw invalidPayload()
+        }
+        return .init(status: status, revision: revision, defaultSeriesID: defaultID, series: rows)
+    }
+
+    private func decodeDiagnostics(_ raw: Any?) throws -> (reason: String, eligible: Int, lowScore: Int, bestScore: Double, bestFamilies: [String]) {
+        guard let raw else { return ("unknown", 0, 0, 0, []) }
+        guard let value = raw as? [String: Any],
+              let reason = boundedString(value["reason"], limit: 64),
+              let eligible = strictInteger(value["eligible"]), eligible >= 0 else {
+            throw invalidPayload()
+        }
+        let lowScore: Int
+        if let raw = value["low_score"] {
+            guard let decoded = strictInteger(raw) else { throw invalidPayload() }
+            lowScore = decoded
+        } else {
+            lowScore = 0
+        }
+        let bestScore: Double
+        if let raw = value["best_score"] {
+            guard let decoded = strictNumber(raw) else { throw invalidPayload() }
+            bestScore = decoded
+        } else {
+            bestScore = 0
+        }
+        let bestFamilies: [String]
+        if let raw = value["best_families"] {
+            guard let decoded = raw as? [String] else { throw invalidPayload() }
+            bestFamilies = decoded
+        } else {
+            bestFamilies = []
+        }
+        guard lowScore >= 0, (0...1).contains(bestScore), bestFamilies.count <= 4,
+              Set(bestFamilies).count == bestFamilies.count,
+              bestFamilies.allSatisfy(Self.targetFamilies.contains) else {
+            throw invalidPayload()
+        }
+        return (reason, eligible, lowScore, bestScore, bestFamilies)
     }
 
     private func decodeLink(_ raw: [String: Any]) throws -> ScarecrowPriorContextLink {
@@ -140,8 +329,11 @@ public final class ScarecrowBridgePriorContextService: ScarecrowPriorContextServ
                      address: address, available: available, decidedAt: decidedAt)
     }
 
-    private func requireKeys(_ object: [String: Any], _ expected: [String]) throws {
-        guard Set(object.keys) == Set(expected) else { throw invalidPayload() }
+    private func requireKeys(_ object: [String: Any], _ expected: [String], optional: Set<String> = []) throws {
+        guard Set(object.keys).isSuperset(of: Set(expected)),
+              Set(object.keys).subtracting(Set(expected)).isSubset(of: optional) else {
+            throw invalidPayload()
+        }
     }
 
     private func validKey(_ value: Any?) -> String? {
@@ -151,13 +343,19 @@ public final class ScarecrowBridgePriorContextService: ScarecrowPriorContextServ
         return key
     }
 
+    private func validSeriesID(_ value: Any?) -> String? {
+        guard let value = value as? String,
+              value.range(of: Self.seriesIDPattern, options: .regularExpression) != nil else { return nil }
+        return value
+    }
+
     private func validAddress(_ value: String) -> Bool {
         !value.isEmpty && value.utf8.count <= 512
     }
 
     private func validCandidate(_ candidate: ScarecrowPriorContextCandidate) -> Bool {
         candidate.score.isFinite && (0...1).contains(candidate.score)
-            && candidate.families.count <= 3
+            && candidate.families.count <= 4
             && Set(candidate.families).count == candidate.families.count
             && candidate.families.allSatisfy(Self.targetFamilies.contains)
     }
@@ -176,6 +374,13 @@ public final class ScarecrowBridgePriorContextService: ScarecrowPriorContextServ
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
               number.doubleValue.isFinite else { return nil }
         return number.doubleValue
+    }
+
+    private func strictInteger(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite, number.doubleValue.rounded() == number.doubleValue,
+              number.doubleValue >= Double(Int.min), number.doubleValue <= Double(Int.max) else { return nil }
+        return number.intValue
     }
 
     private static func isTimestamp(_ value: String) -> Bool {

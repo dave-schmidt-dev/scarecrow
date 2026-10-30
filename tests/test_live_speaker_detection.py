@@ -509,7 +509,7 @@ def test_change_word_indexes_snaps_one_change_to_nearest_gap():
     a, b = unit(0), unit(1)
     words = ((0.0, 0.9, "a"), (1.0, 1.9, "b"), (2.0, 2.9, "c"), (3.0, 4.0, "d"))
     vectors = [a, a, a, a, b, b]
-    assert find_change_times(vectors, 5.25, similarity=0.45) == [3.0]
+    assert find_change_times(vectors, 5.25, similarity=0.45) == [3.375]
     assert snap_to_word_gaps([3.0], words) == [3]
     assert change_word_indexes(vectors, words, 5.25, similarity=0.45) == [3]
 

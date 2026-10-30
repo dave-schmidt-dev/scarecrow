@@ -381,23 +381,33 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
         let featureVersion = recordingWireInteger(payload["document_version"] ?? 2)
         guard let featureVersion, featureVersion > 0 else { return nil }
         let participantMetadata: ScarecrowParticipantMetadataEnvelope?
-        if featureVersion == 3, let raw = payload["participant_metadata"] as? [String: Any], !raw.isEmpty {
+        if featureVersion >= 3, let raw = payload["participant_metadata"] as? [String: Any], !raw.isEmpty {
             guard let decoded = ScarecrowParticipantMetadataEnvelope.decode(raw) else { return nil }
             participantMetadata = decoded
-        } else { participantMetadata = nil }
+        } else {
+            guard featureVersion <= 4 else { return nil }
+            participantMetadata = nil
+        }
         var featureData = Data()
-        if featureVersion == 3, let features = payload["feature_metadata"] {
+        if [3, 4].contains(featureVersion), let features = payload["feature_metadata"] {
             guard let features = features as? [String: Any],
-                  Set(features.keys).isSubset(of: ["__human_drafts_v1__", "__automatic_provenance_v1__"]) else { return nil }
+                  Set(features.keys).isSubset(of: featureVersion == 4
+                    ? ["__human_drafts_v1__", "__automatic_provenance_v1__", "__human_speaker_splits_v1__"]
+                    : ["__human_drafts_v1__", "__automatic_provenance_v1__"]) else { return nil }
             for (key, raw) in features {
                 guard let wrapper = raw as? [String: Any],
                       Set(wrapper.keys) == Set(["text", "is_deleted", "line_index", "source_digest", "metadata_version", "value"]),
                       wrapper["text"] as? String == "", recordingWireBoolean(wrapper["is_deleted"]) == false,
                       recordingWireInteger(wrapper["line_index"]) == -1, wrapper["source_digest"] as? String == "",
                       recordingWireInteger(wrapper["metadata_version"]) == 1,
-                      let value = wrapper["value"] as? [String: Any], recordingWireInteger(value["version"]) == 1,
-                      Set(value.keys) == Set(["version", key == "__human_drafts_v1__" ? "drafts" : "entries"]),
-                      value[key == "__human_drafts_v1__" ? "drafts" : "entries"] is [String: Any] else { return nil }
+                      let value = wrapper["value"] as? [String: Any], recordingWireInteger(value["version"]) == 1 else { return nil }
+                if key == "__human_speaker_splits_v1__" {
+                    guard Set(value.keys) == Set(["version", "splits", "mixed_exclusions"]),
+                          value["splits"] is [String: Any], value["mixed_exclusions"] is [Any] else { return nil }
+                } else {
+                    let collection = key == "__human_drafts_v1__" ? "drafts" : "entries"
+                    guard Set(value.keys) == Set(["version", collection]), value[collection] is [String: Any] else { return nil }
+                }
             }
             guard let data = try? JSONSerialization.data(withJSONObject: features, options: [.sortedKeys]), data.count <= 128 * 1024 else { return nil }
             featureData = data
@@ -411,7 +421,7 @@ public struct ScarecrowRecordingDocument: Equatable, Sendable {
             metadata = decoded
         } else { metadata = nil }
         let supportedVersion = metadata == nil ? 1 : 2
-        let unknownHistory = ![1, 2, 3].contains(featureVersion) || historyVersions.contains { recordingWireInteger($0) != supportedVersion && recordingWireInteger($0) != 1 }
+        let unknownHistory = ![1, 2, 3, 4].contains(featureVersion) || historyVersions.contains { recordingWireInteger($0) != supportedVersion && recordingWireInteger($0) != 1 }
         let history = unknownHistory ? [] : rawHistory.compactMap(ScarecrowRecordingHistoryEntry.fromDictionary)
         let receipts = rawReceipts.compactMap(ScarecrowRecordingMutationReceipt.fromPayload)
         guard decodedEntries.count == rawEntries.count, (unknownHistory || history.count == rawHistory.count),

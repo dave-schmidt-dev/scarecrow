@@ -313,7 +313,7 @@ extension ScarecrowMacContentView {
                     onOpenRecording: openFailedRecording)
             }
             .overlay(alignment: .topLeading) {
-                if model.supportsPriorContext {
+                if model.shouldShowPriorContextBanner {
                     ScarecrowPriorContextBanner(model: model.priorContextModel)
                         .frame(maxWidth: 620, alignment: .leading)
                         .padding(.leading, ScarecrowDesign.Spacing.m)

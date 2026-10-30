@@ -128,6 +128,7 @@ class RecordingDocumentsMixin:
                         "expected_source_sha256": str,
                         "edits": list,
                         "human_draft": dict,
+                        "speaker_split": dict,
                         "participant_metadata": dict,
                         "participant_metadata_context": bool,
                         "acknowledge_nonundoable": bool,
@@ -344,7 +345,10 @@ class RecordingDocumentsMixin:
                 if "human_draft" in payload:
                     draft = dict(payload["human_draft"])
                     operation = draft.pop("operation", None)
-                    if edits or "participant_metadata" in payload:
+                    if edits or any(
+                        key in payload
+                        for key in ("participant_metadata", "speaker_split")
+                    ):
                         raise DocumentValidationError(
                             "human draft is a separate transaction"
                         )
@@ -392,7 +396,7 @@ class RecordingDocumentsMixin:
                         command=name.value,
                     )
                 if "participant_metadata" in payload:
-                    if edits:
+                    if edits or "speaker_split" in payload:
                         raise DocumentValidationError(
                             "participant metadata is a separate transaction"
                         )
@@ -403,6 +407,21 @@ class RecordingDocumentsMixin:
                         expected_revision=exp_rev_int,
                         expected_source_sha256=exp_hash_str,
                     )
+                elif "speaker_split" in payload:
+                    if edits:
+                        raise DocumentValidationError(
+                            "speaker split is a separate transaction"
+                        )
+                    split = payload["speaker_split"]
+                    validate_fields(split, {"items": list})
+                    receipt = self.document_store.save_speaker_splits(
+                        session_id,
+                        items=split["items"],
+                        expected_revision=exp_rev_int,
+                        expected_source_sha256=exp_hash_str,
+                        mutation_id=mutation_id,
+                    )
+                    self.speaker_summary_refresh.request(session_id, receipt.revision)
                 else:
                     receipt = self.document_store.apply_edits(
                         session_id,

@@ -117,6 +117,85 @@ final class ScarecrowRecordingRenderTests: XCTestCase {
         }
     }
 
+    func testTwoPeopleDecisionBoundsCandidateScrollAndKeepsControlsReachable() async throws {
+        let candidates = (0..<32).map { index in
+            let text = "BEGIN_CANDIDATE_\(index) "
+                + String(repeating: "source words remain available for careful speaker assignment. ", count: 12)
+                + "END_CANDIDATE_\(index)"
+            let words = ScarecrowSpeakerSplitCandidate.words(in: text)
+            return ScarecrowSpeakerSplitCandidate(entryID: "candidate-\(index)",
+                sourceDigest: String(repeating: "a", count: 64), text: text, words: words)
+        }
+        let evidence = ScarecrowSpeakerDecisionEvidence(talkSeconds: nil, source: nil, samples: [],
+            expectedRevision: 1, expectedSourceSHA256: String(repeating: "b", count: 64),
+            splitCandidates: candidates)
+        let request = ScarecrowBridgeDecisionRequest(id: "two-people-layout", kind: "speaker",
+            prompt: "Assign the two speakers.", options: [], notice: ScarecrowBridgeDecisionRequest.correctionFailedNotice,
+            speakerEvidence: evidence)
+        let retryEvidence = ScarecrowSpeakerDecisionEvidence(talkSeconds: nil, source: nil, samples: [],
+            expectedRevision: 2, expectedSourceSHA256: evidence.expectedSourceSHA256,
+            splitCandidates: candidates)
+        let retryRequest = ScarecrowBridgeDecisionRequest(id: "two-people-layout-retry", kind: "speaker",
+            prompt: "Assign the two speakers again.", options: [],
+            notice: ScarecrowBridgeDecisionRequest.correctionFailedNotice, speakerEvidence: retryEvidence)
+        XCTAssertEqual(ScarecrowTwoPeopleDecisionSection.bindingKey(for: request),
+                       ScarecrowTwoPeopleDecisionSection.bindingKey(for: retryRequest),
+                       "Revision-only retries must preserve the owner's current assignments")
+        let changedSourceEvidence = ScarecrowSpeakerDecisionEvidence(talkSeconds: nil, source: nil, samples: [],
+            expectedRevision: 2, expectedSourceSHA256: String(repeating: "c", count: 64),
+            splitCandidates: candidates)
+        let changedSourceRequest = ScarecrowBridgeDecisionRequest(id: "two-people-layout-changed", kind: "speaker",
+            prompt: "Assign the two speakers.", options: [], speakerEvidence: changedSourceEvidence)
+        XCTAssertNotEqual(ScarecrowTwoPeopleDecisionSection.bindingKey(for: request),
+                          ScarecrowTwoPeopleDecisionSection.bindingKey(for: changedSourceRequest),
+                          "A changed source must reset choices bound to the previous source")
+        let model = ScarecrowLocalRecorderViewModel(bridge: RenderDocumentBridge(),
+            microphonePermission: CaptureFakePermission())
+        let host = NSHostingView(rootView: ScarecrowTwoPeopleDecisionSection(model: model, request: request))
+        host.frame = NSRect(x: 0, y: 0, width: 640, height: 760)
+        let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+
+        host.layoutSubtreeIfNeeded()
+        await ScarecrowHostingAccessibility.drain(host)
+        XCTAssertTrue(ScarecrowHostingAccessibility.text(in: host)
+            .contains(ScarecrowLocalRecorderViewModel.speakerSplitCorrectionFailedCopy),
+            "A failed correction notice remains visible while the editor is collapsed")
+        let disclosureElement = await ScarecrowHostingAccessibility.element("scarecrow.speaker.two-people", in: host)
+        let disclosure = try XCTUnwrap(disclosureElement)
+        XCTAssertEqual(ScarecrowHostingAccessibility.performPress(disclosure), true)
+        await ScarecrowHostingAccessibility.drain(host)
+
+        let scroll = try XCTUnwrap(ScarecrowHostingAccessibility.mountedScrollView(in: host,
+            identifier: "scarecrow.speaker.two-people.candidates"))
+        let scrollFrame = try XCTUnwrap(ScarecrowHostingAccessibility.frame(of: scroll, in: host))
+        XCTAssertGreaterThan(scrollFrame.height, 0)
+        XCTAssertLessThanOrEqual(scrollFrame.height, 241, "Candidate growth must stay inside the bounded scroll area")
+        let document = try XCTUnwrap(scroll.documentView)
+        XCTAssertGreaterThan(document.bounds.height, scrollFrame.height,
+                             "All candidates must extend inside the bounded scroll document")
+
+        for identifier in ["scarecrow.speaker.first-person", "scarecrow.speaker.second-person",
+                           "scarecrow.speaker.two-people.apply"] {
+            let controlElement = await ScarecrowHostingAccessibility.element(identifier, in: host)
+            let control = try XCTUnwrap(controlElement)
+            let frame = try XCTUnwrap(ScarecrowHostingAccessibility.frame(of: control, in: host))
+            XCTAssertFalse(scrollFrame.intersects(frame), "\(identifier) must remain outside candidate scrolling")
+        }
+
+        let clip = scroll.contentView
+        let maximumY = max(document.bounds.minY, document.bounds.maxY - clip.bounds.height)
+        let bottomY = document.isFlipped ? maximumY : document.bounds.minY
+        clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: bottomY))
+        scroll.reflectScrolledClipView(clip)
+        await ScarecrowHostingAccessibility.drain(host)
+        let accessibleText = ScarecrowHostingAccessibility.text(in: host)
+        XCTAssertTrue(accessibleText.contains("BEGIN_CANDIDATE_31"))
+        XCTAssertTrue(accessibleText.contains("END_CANDIDATE_31"), "The complete candidate text must remain inspectable")
+    }
+
     func testSummaryProvenanceAndBodyIdentityAtNormalAndNarrowWidths() async throws {
         let supplied = ProcessInfo.processInfo.environment["SCARECROW_RECORDINGS_RENDER_DIR"]
         let directory = supplied.map { URL(fileURLWithPath: $0, isDirectory: true) }

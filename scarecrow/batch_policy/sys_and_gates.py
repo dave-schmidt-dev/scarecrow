@@ -5,6 +5,7 @@ energy-floor) shared by the force-flush/boundary call sites.
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -21,6 +22,60 @@ class _SysDrainGatesMixin:
     Sys soft-drain plus the two binary near-silence gate helpers (sys ratio-based, mic
     abs-energy-floor) shared by the force-flush/boundary call sites.
     """
+
+    _SYS_GATE_STATUS_INTERVAL_SECONDS = 60.0
+    _SYS_GATE_STATUS_REASONS = frozenset({"stationary_noise", "low_speech_ratio"})
+
+    def _ensure_sys_stage_counters(self) -> None:
+        if not hasattr(self, "_sys_stage_counters"):
+            self._sys_stage_counters = {
+                "drained": 0,
+                "gate_evaluated": 0,
+                "gate_accepted": 0,
+                "gate_rejected": 0,
+                "submitted": 0,
+                "submit_rejected": 0,
+                "flush_suppressed": 0,
+            }
+            self._sys_rejection_reasons = {}
+        if not hasattr(self, "_sys_last_gate_status_at"):
+            self._sys_last_gate_status_at: float | None = None
+        if not hasattr(self, "_sys_energy_snapshot_missing_logged"):
+            self._sys_energy_snapshot_missing_logged = False
+
+    def _surface_sys_gate_rejection(self, reason: str) -> None:
+        """Rate-limit notices to above-floor speech-gate rejections."""
+        if reason not in self._SYS_GATE_STATUS_REASONS:
+            return
+        on_status = self._bindings.on_status
+        if on_status is None:
+            return
+        now = time.monotonic()
+        last = self._sys_last_gate_status_at
+        if last is not None and now - last < self._SYS_GATE_STATUS_INTERVAL_SECONDS:
+            return
+        self._sys_last_gate_status_at = now
+        rejected = sum(
+            self._sys_rejection_reasons.get(item, 0)
+            for item in self._SYS_GATE_STATUS_REASONS
+        )
+        unit = "window" if rejected == 1 else "windows"
+        on_status(
+            f"System audio speech gate filtered {rejected} signal {unit}; "
+            "check the system input if speech is missing."
+        )
+
+    @property
+    def sys_stage_counters(self) -> dict[str, int]:
+        """Content-free sys admission and pipeline stage counters."""
+        self._ensure_sys_stage_counters()
+        return dict(self._sys_stage_counters)
+
+    @property
+    def sys_rejection_reasons(self) -> dict[str, int]:
+        """Content-free counts of sys gate rejection reasons."""
+        self._ensure_sys_stage_counters()
+        return dict(self._sys_rejection_reasons)
 
     def _soft_drain_sys(
         self,
@@ -44,20 +99,39 @@ class _SysDrainGatesMixin:
         elapsed: int,
         *,
         allow_busy: bool = False,
+        refresh_compat: bool = False,
     ) -> bool:
-        """Shared drain_to_silence + speech-ratio-gate + submit tail for sys.
+        """Shared sys drain, gate and submit tail.
 
-        Factored out of ``_soft_drain_sys`` (behavior-preserving — same
-        body, unchanged) so ``drain_sys_before_teardown`` (A.2) can reuse
-        the identical VAD policy without duplicating it. Assumes the caller
-        has already confirmed the sys future slot is free (via
-        ``_reap_source_future("sys")``) — this method does not check it.
+        Routine drains use the bounded noise-relative boundary and gate.
+        Device refresh sets ``refresh_compat`` to preserve the prior PM-8
+        boundary and ratio gate for valid energy metadata. Malformed energies
+        and gain remain fail-closed. The caller has already checked the sys
+        future slot; this method does not reap it.
         """
+        self._ensure_sys_stage_counters()
         cfg = self._bindings.cfg
+        if refresh_compat:
+            threshold = getattr(cfg, "SYS_VAD_REFRESH_SILENCE_THRESHOLD", 0.010)
+        else:
+            snapshot_method = getattr(
+                type(sys_cap), "transcription_energies_snapshot", None
+            )
+            if callable(snapshot_method):
+                energies = snapshot_method(sys_cap)
+            else:
+                energies = None
+                if not self._sys_energy_snapshot_missing_logged:
+                    log.debug(
+                        "System capture lacks an energy snapshot seam; "
+                        "using the configured base silence threshold"
+                    )
+                    self._sys_energy_snapshot_missing_logged = True
+            threshold = self._gate_policy.system_threshold(energies, cfg)
         result = silence_drain(
             self._spans,
             sys_cap,
-            silence_threshold=cfg.SYS_VAD_SILENCE_THRESHOLD,
+            silence_threshold=threshold,
             min_silence_ms=cfg.SYS_VAD_MIN_SILENCE_MS,
             max_buffer_seconds=cfg.SYS_VAD_MAX_BUFFER_SECONDS,
             min_buffer_seconds=cfg.SYS_VAD_MIN_BUFFER_SECONDS,
@@ -68,22 +142,31 @@ class _SysDrainGatesMixin:
         if len(audio) == 0:
             return False
 
-        profile = self._gate_policy.profile(
+        self._sys_stage_counters["drained"] += 1
+        self._sys_stage_counters["gate_evaluated"] += 1
+
+        eval_result = self._gate_policy.system_profile(
             chunk_energies,
-            threshold=cfg.SYS_VAD_SILENCE_THRESHOLD,
-            minimum_ratio=cfg.SYS_VAD_MIN_SPEECH_RATIO,
+            cfg,
+            threshold=threshold,
+            gain=getattr(cfg, "SYS_GAIN", 1.0),
+            refresh_compat=refresh_compat,
         )
-        if profile is not None and not profile.accepted:
-            max_e = max(chunk_energies)
-            log.debug(
-                "Skipping low-speech sys buffer (%.0f%% < %.0f%%, "
-                "%d chunks, max_rms=%.6f, floor=%.6f)",
-                profile.speech_ratio * 100,
-                cfg.SYS_VAD_MIN_SPEECH_RATIO * 100,
-                len(chunk_energies),
-                max_e,
-                cfg.SYS_VAD_SILENCE_THRESHOLD * 0.5,
+        if not eval_result.accepted:
+            self._sys_stage_counters["gate_rejected"] += 1
+            reason = eval_result.rejection_reason or "low_speech"
+            self._sys_rejection_reasons[reason] = (
+                self._sys_rejection_reasons.get(reason, 0) + 1
             )
+            log.debug(
+                "Skipping low-speech sys buffer (%s, %d chunks, "
+                "threshold=%.6f, stage_counters=%s)",
+                reason,
+                len(chunk_energies),
+                threshold,
+                dict(self._sys_stage_counters),
+            )
+            self._surface_sys_gate_rejection(reason)
             # The audio was destructively removed from the buffer; the next
             # accepted buffer must NOT inherit this suppressed window's start
             # as its timestamp.  Advance the window-start now so a later
@@ -95,9 +178,13 @@ class _SysDrainGatesMixin:
             self._mark_window_advance("sys", "low_speech")
             return True
 
+        self._sys_stage_counters["gate_accepted"] += 1
         batch_elapsed = self._sys_batch_window_start
         self._sys_batch_window_start = elapsed
-        self._submit_drain("sys", audio, batch_elapsed, allow_busy=allow_busy)
+        if self._submit_drain("sys", audio, batch_elapsed, allow_busy=allow_busy):
+            self._sys_stage_counters["submitted"] += 1
+        else:
+            self._sys_stage_counters["submit_rejected"] += 1
         return True
 
     def _sys_gate_helper(
@@ -128,31 +215,33 @@ class _SysDrainGatesMixin:
         event — the aggregate is what makes repeated calls non-spammy,
         not a throttle on the calls themselves.
 
-        Empty ``chunk_energies`` passes through unfiltered rather than
-        suppressing or crashing — defensive only (a real capture always
-        returns one energy per chunk; see ``drain_buffer_with_energies``),
-        mirroring the ``if chunk_energies:`` no-op convention
-        ``_drain_sys_gate_and_submit``/``_soft_drain_mic`` already use
-        elsewhere in this file for the same "no gate data" case.
+        Empty or malformed energy metadata fails closed. A real capture
+        returns one energy per chunk; empty metadata cannot qualify audio.
         """
         if len(audio) == 0:
             return None
-        if not chunk_energies:
-            return audio
+        self._ensure_sys_stage_counters()
         cfg = self._bindings.cfg
-        profile = self._gate_policy.profile(
+        eval_result = self._gate_policy.system_profile(
             chunk_energies,
-            threshold=cfg.SYS_VAD_SILENCE_THRESHOLD,
-            minimum_ratio=cfg.SYS_VAD_MIN_SPEECH_RATIO,
+            cfg,
+            gain=getattr(cfg, "SYS_GAIN", 1.0),
         )
-        if profile is not None and not profile.accepted:
+        self._sys_stage_counters["gate_evaluated"] += 1
+        if not eval_result.accepted:
+            self._sys_stage_counters["gate_rejected"] += 1
             self._sys_suppressed_count += 1
+            self._sys_stage_counters["flush_suppressed"] += 1
+            reason = eval_result.rejection_reason or "flush_suppressed"
+            self._sys_rejection_reasons[reason] = (
+                self._sys_rejection_reasons.get(reason, 0) + 1
+            )
             log.debug(
                 "Suppressing near-silence sys force-flush buffer "
-                "(%.0f%% < %.0f%%, total suppressed=%d)",
-                profile.speech_ratio * 100,
-                cfg.SYS_VAD_MIN_SPEECH_RATIO * 100,
+                "(%s, total suppressed=%d, stage_counters=%s)",
+                reason,
                 self._sys_suppressed_count,
+                dict(self._sys_stage_counters),
             )
             if self._bindings.on_status is not None:
                 self._bindings.on_status(
@@ -164,6 +253,7 @@ class _SysDrainGatesMixin:
             self._sys_batch_window_start = elapsed
             self._mark_window_advance("sys", "flush_suppressed")
             return None
+        self._sys_stage_counters["gate_accepted"] += 1
         return audio
 
     def _mic_abs_floor_gate_helper(
@@ -304,7 +394,7 @@ class _SysDrainGatesMixin:
                 )
             return
 
-        self._drain_sys_gate_and_submit(sys_cap, elapsed)
+        self._drain_sys_gate_and_submit(sys_cap, elapsed, refresh_compat=True)
 
         # INV-6 surfacing (A.2 follow-up, review 2026-07-31): the gate above
         # only submits up to a silence boundary (or the max-buffer cap).

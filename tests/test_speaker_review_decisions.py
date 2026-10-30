@@ -24,6 +24,8 @@ from tests._speaker_review_support import (
     _make_session_with_emb,
     _make_unit_vec,
     _ScriptedInput,
+    _write_emb_sidecar,
+    _write_sidecar,
 )
 
 # ---------------------------------------------------------------------------
@@ -292,3 +294,115 @@ def test_decision_timeout_on_first_cluster_completes_without_names(
 
     assert ok is False
     assert load_speaker_overrides(session_dir) is None
+
+
+def test_stale_two_people_retry_direct_name_never_enrolls_mixed_cluster(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A stale split can fall back to naming, while its centroid stays excluded."""
+    from types import SimpleNamespace
+
+    from scarecrow import speaker_review
+    from scarecrow.recording_document_store import RecordingDocumentStore
+    from scarecrow.recording_speaker_splits import cluster_is_mixed_excluded
+
+    session_dir = tmp_path / "synthetic"
+    session_dir.mkdir()
+    event = {
+        "type": "transcript",
+        "elapsed": 1.0,
+        "text": "hello there friend",
+        "source": "sys",
+        "run_id": "run-1",
+        "segment_id": "1",
+        "cluster_label": "cluster-a",
+        "membership_proven": True,
+    }
+    transcript = session_dir / "transcript.jsonl"
+    transcript.write_text(json.dumps(event) + "\n", encoding="utf-8")
+    store = RecordingDocumentStore(tmp_path)
+    store.load_document(session_dir.name)
+    _write_sidecar(
+        session_dir,
+        segments=[{"start": 0.0, "end": 8.0, "speaker": "cluster-a"}],
+    )
+    _write_emb_sidecar(
+        session_dir,
+        labels=["cluster-a"],
+        embeddings=[_make_unit_vec(seed=82).tolist()],
+    )
+    embedding_path = session_dir / "embeddings_sys.json"
+    embedding_sidecar = json.loads(embedding_path.read_text(encoding="utf-8"))
+    embedding_sidecar["run_id"] = "run-1"
+    embedding_path.write_text(json.dumps(embedding_sidecar), encoding="utf-8")
+
+    library = _make_library(tmp_path)
+    vector = _make_unit_vec(seed=82)
+    monkeypatch.setattr(
+        speaker_review,
+        "_get_centroid_embedding",
+        lambda *_args, **_kwargs: vector,
+    )
+    admissions = []
+    monkeypatch.setattr(
+        speaker_review,
+        "_admit_pair",
+        lambda **kwargs: admissions.append(kwargs),
+    )
+    requests = []
+
+    def decision(_kind, _prompt, *, context, **_kwargs):
+        requests.append(context)
+        if len(requests) == 1:
+            current = store.load_document(session_dir.name)
+            store.apply_edits(
+                session_dir.name,
+                edits=[
+                    {"entry_id": "late-note", "entry_type": "note", "text": "later"}
+                ],
+                mutation_id="late-concurrent-edit",
+                expected_revision=current.revision,
+                expected_source_sha256=current.source_sha256,
+            )
+            candidate = context["split_candidates"][0]
+            value = {
+                "action": "two_people",
+                "expected_revision": context["expected_revision"],
+                "expected_source_sha256": context["expected_source_sha256"],
+                "items": [
+                    {
+                        "entry_id": candidate["entry_id"],
+                        "expected_digest": candidate["source_digest"],
+                        "at_words": [2],
+                        "speakers": ["Mira", "Sam"],
+                    }
+                ],
+            }
+        else:
+            value = "Mira"
+        return SimpleNamespace(accepted=True, value=value)
+
+    assert review_speakers_with_decisions(
+        session_dir,
+        1,
+        [event],
+        request_decision=decision,
+        library=library,
+    )
+
+    assert len(requests) == 2
+    assert requests[1]["notice"] == "correction_failed"
+    assert requests[1]["expected_revision"] == 2
+    assert (
+        requests[1]["expected_source_sha256"] == requests[0]["expected_source_sha256"]
+    )
+    assert [row["entry_id"] for row in requests[1]["split_candidates"]] == [
+        row["entry_id"] for row in requests[0]["split_candidates"]
+    ]
+    assert cluster_is_mixed_excluded(session_dir, "run-1", "1", "sys", "cluster-a")
+    assert admissions == []
+    library.save()
+    assert (
+        SpeakerLibrary.load(tmp_path / "known_speakers.json").stats()["total_samples"]
+        == 0
+    )

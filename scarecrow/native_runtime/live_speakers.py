@@ -35,6 +35,15 @@ from scarecrow.live_speaker_roster import (
     roster_op_from_names,
 )
 from scarecrow.live_speaker_roster_detection import roster_pick
+from scarecrow.live_speaker_suggestions import (
+    SUGGESTION_DETECTION_UNAVAILABLE,
+    SUGGESTION_LIBRARY_UNAVAILABLE,
+)
+from scarecrow.native_runtime.live_speaker_suggestion_ops import (
+    _guarded_assignment,
+    _validate_binding_payload,
+    _validate_suggestion_binding,
+)
 from scarecrow.recording_document import RecordingDocumentError, compute_digest
 from scarecrow.runtime_protocol import EventName, RuntimeErrorCode, RuntimeState
 from scarecrow.session.active_marker import session_is_live
@@ -102,6 +111,122 @@ def _new_speaker_name(operation: dict[str, object], create_new: bool) -> str | N
     return name
 
 
+SUGGESTION_QUERY_KEYS = frozenset(
+    {"op", "entry_id", "source", "refresh", "cluster_key", "library_fingerprint"}
+)
+
+
+def _suggestion_query(
+    payload: Mapping[str, object],
+) -> tuple[str, str | None, bool, str | None, str | None]:
+    """Validate one read-only suggestion query; the request fields bind the reply."""
+    if set(payload) - SUGGESTION_QUERY_KEYS:
+        raise ValueError(
+            "suggestions takes entry_id, source, refresh, cluster_key and "
+            "library_fingerprint"
+        )
+    entry_id = payload.get("entry_id")
+    if not isinstance(entry_id, str) or not entry_id or len(entry_id) > 128:
+        raise ValueError("suggestions requires a current entry_id")
+    source = payload.get("source")
+    if source is not None and (
+        not isinstance(source, str) or not source or len(source) > 32
+    ):
+        raise ValueError("source must be a non-empty string")
+    refresh = payload.get("refresh", False)
+    if type(refresh) is not bool:
+        raise ValueError("refresh must be a boolean")
+    for key in ("cluster_key", "library_fingerprint"):
+        value = payload.get(key)
+        if value is not None and (
+            not isinstance(value, str) or not value or len(value) > 128
+        ):
+            raise ValueError(f"{key} must be a bounded string")
+    return (
+        entry_id,
+        source,
+        refresh,
+        payload.get("cluster_key"),
+        payload.get("library_fingerprint"),
+    )
+
+
+def _manual_suggestion_reply(
+    session_id: str, entry_id: str, source: str | None, status: str, reason: str
+) -> dict[str, object]:
+    """A bounded reply with no recognition evidence; manual choices stay live."""
+    return {
+        "session_id": session_id,
+        "entry_id": entry_id,
+        "source": source,
+        "status": status,
+        "cluster_key": None,
+        "library_fingerprint": "none",
+        "suggestions": [],
+        "saved_names": [],
+        "reason": reason,
+    }
+
+
+def _suggestions_reply(
+    coordinator,
+    *,
+    session_id: str,
+    entry_id: str,
+    source: str | None,
+    refresh: bool,
+    expected_cluster_key: str | None,
+    expected_library_fingerprint: str | None,
+) -> dict[str, object]:
+    """Ask the live detector for saved-name evidence without writing the journal."""
+    detector = getattr(coordinator, "live_speaker_detector", None)
+    if detector is None or not callable(getattr(detector, "session_suggestions", None)):
+        return _manual_suggestion_reply(
+            session_id,
+            entry_id,
+            source,
+            SUGGESTION_DETECTION_UNAVAILABLE,
+            "detection_off",
+        )
+    try:
+        result = detector.session_suggestions(
+            entry_id,
+            source,
+            refresh=refresh,
+            expected_cluster_key=expected_cluster_key,
+            expected_library_fingerprint=expected_library_fingerprint,
+        )
+    except (RecordingDocumentError, OSError) as exc:
+        raise RuntimeCommandError(
+            RuntimeErrorCode.UNAVAILABLE,
+            "Saved voice names are unavailable: transcript evidence could not be "
+            "validated; retry after capture settles.",
+        ) from exc
+    except Exception as exc:
+        log.debug("Live speaker suggestions failed", exc_info=True)
+        raise RuntimeCommandError(
+            RuntimeErrorCode.UNAVAILABLE,
+            "Saved voice names are unavailable right now.",
+        ) from exc
+    if not isinstance(result, dict):
+        return _manual_suggestion_reply(
+            session_id,
+            entry_id,
+            source,
+            SUGGESTION_DETECTION_UNAVAILABLE,
+            "detection_off",
+        )
+    reply = {**result, "session_id": session_id}
+    reply.setdefault("entry_id", entry_id)
+    reply.setdefault("source", source)
+    reply.setdefault("status", SUGGESTION_LIBRARY_UNAVAILABLE)
+    reply.setdefault("cluster_key", None)
+    reply.setdefault("library_fingerprint", "none")
+    reply.setdefault("suggestions", [])
+    reply.setdefault("saved_names", [])
+    return reply
+
+
 def handle_live_speaker_op(
     coordinator, payload: Mapping[str, object] | None
 ) -> dict[str, object]:
@@ -112,7 +237,8 @@ def handle_live_speaker_op(
         payload: Command payload dictionary.
 
     Returns:
-        Snapshot dictionary of the current speaker state.
+        Snapshot dictionary of the current speaker state, or the bounded
+        saved-name reply for a read-only ``suggestions`` query.
 
     Raises:
         RuntimeCommandError: If runtime state is invalid or command arguments fail
@@ -159,16 +285,47 @@ def handle_live_speaker_op(
             "op must be a non-empty string",
         )
 
+    if op_type == "suggestions":
+        try:
+            (
+                entry_id,
+                source,
+                refresh,
+                expected_cluster_key,
+                expected_library_fingerprint,
+            ) = _suggestion_query(payload)
+        except ValueError as exc:
+            raise RuntimeCommandError(
+                RuntimeErrorCode.INVALID_COMMAND, str(exc)
+            ) from exc
+        return _suggestions_reply(
+            coordinator,
+            session_id=session_id,
+            entry_id=entry_id,
+            source=source,
+            refresh=refresh,
+            expected_cluster_key=expected_cluster_key,
+            expected_library_fingerprint=expected_library_fingerprint,
+        )
+
     appended_op_id: object = None
     warnings: list[str] = []
     try:
         with journal_transaction(session_path) as transaction:
             entries = _read_session_entries(session_path)
             spoken = speaker_entries(entries)
-            if op_type == "roster" and "note" in payload:
-                payload, warnings = _roster_op_from_note(session_path, payload)
-                op_type = str(payload["op"])
-            operation = dict(payload)
+            if op_type in {"validate_suggestion_binding", "assign_saved_name"}:
+                _validate_binding_payload(payload)
+                operation, validation_only = _guarded_assignment(payload)
+                _validate_suggestion_binding(
+                    coordinator, session_path, payload, entries
+                )
+                op_type = "snapshot" if validation_only else "assign"
+            else:
+                if op_type == "roster" and "note" in payload:
+                    payload, warnings = _roster_op_from_note(session_path, payload)
+                    op_type = str(payload["op"])
+                operation = dict(payload)
             note_digest = compute_digest(last_speakers_note(entries) or "")
             if op_type == "participant_metadata":
                 require_metadata_links(

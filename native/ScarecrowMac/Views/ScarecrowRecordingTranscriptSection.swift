@@ -47,6 +47,7 @@ private struct ScarecrowRecordingTranscriptRow: View {
     @ObservedObject var detail: ScarecrowRecordingDetailViewModel
     let entry: ScarecrowRecordingEntry
     @State private var isHovering = false
+    @State private var editingSpeakers = false
     @FocusState private var removeFocused: Bool
 
     private var showsRemoveLine: Bool { isHovering || removeFocused }
@@ -54,9 +55,10 @@ private struct ScarecrowRecordingTranscriptRow: View {
     var body: some View {
         ScarecrowSessionCard(padding: ScarecrowDesign.Spacing.m) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                let parts = detail.document?.speakerSplitParts(for: entry) ?? []
                 HStack {
                     Text(ScarecrowSpeakerTurnRow.elapsedLabel(entry.elapsed)).scarecrowFont(.caption.monospaced())
-                    if let speaker = entry.speaker {
+                    if parts.isEmpty, let speaker = entry.speaker {
                         Text(speaker).scarecrowFont(.caption.weight(.medium))
                             .foregroundStyle(Color.scarecrowSpeakerColor(forName: speaker))
                             .padding(.horizontal, 6).padding(.vertical, 2)
@@ -67,12 +69,40 @@ private struct ScarecrowRecordingTranscriptRow: View {
                     ScarecrowRichReverseMarks(detail: detail, references: detail.references, entry: entry)
                     if entry.isModified { Text("Corrected").scarecrowFont(.caption) }
                 }
-                ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: entry.text, entry: entry)
+                if parts.isEmpty {
+                    ScarecrowRecordingInlineEditor(detail: detail, kind: "transcript", text: entry.text, entry: entry)
+                } else {
+                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                        ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
+                            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                                Text(part.speaker).scarecrowFont(.caption.weight(.medium))
+                                    .foregroundStyle(Color.scarecrowSpeakerColor(forName: part.speaker))
+                                Text(part.text).textSelection(.enabled)
+                            }
+                            .padding(.leading, ScarecrowDesign.Spacing.s)
+                            .accessibilityIdentifier("scarecrow.recording.splitPart.\(entry.id).\(part.start)")
+                        }
+                    }
+                }
+                if detail.canCorrectSpeakers(entry) {
+                    Button(parts.isEmpty ? "Correct speakers" : "Edit speaker parts") {
+                        editingSpeakers.toggle()
+                    }
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
+                    .disabled(detail.isSaving || detail.isLoading)
+                    .accessibilityIdentifier("scarecrow.recording.correctSpeakers.\(entry.id)")
+                }
+                if editingSpeakers {
+                    ScarecrowSavedSpeakerSplitEditor(detail: detail, entry: entry) {
+                        editingSpeakers = false
+                    }
+                }
             }
         }
         .overlay(alignment: .topTrailing) { removeLineButton }
         .contentShape(Rectangle())
         .onHover { isHovering = $0 }
+        .onAppear { editingSpeakers = detail.draft.speakerSplits[entry.id] != nil }
         .contextMenu {
             Button { removeLine() } label: { Label("Remove line", systemImage: "minus.circle") }
                 .disabled(!detail.canRemoveTranscriptLine(entry))
@@ -98,5 +128,152 @@ private struct ScarecrowRecordingTranscriptRow: View {
 
     private func removeLine() {
         Task { await detail.removeTranscriptLine(entry) }
+    }
+}
+
+private struct ScarecrowSavedSpeakerSplitEditor: View {
+    @ObservedObject var detail: ScarecrowRecordingDetailViewModel
+    let entry: ScarecrowRecordingEntry
+    let onSaved: () -> Void
+    @State private var splitIntoTwo: Bool
+    @State private var boundary: Int
+    @State private var firstSpeaker: String
+    @State private var secondSpeaker: String
+
+    private var words: [String] { ScarecrowSpeakerSplitCandidate.words(in: entry.originalText) }
+
+    init(detail: ScarecrowRecordingDetailViewModel, entry: ScarecrowRecordingEntry, onSaved: @escaping () -> Void) {
+        self.detail = detail; self.entry = entry; self.onSaved = onSaved
+        let parts = detail.document?.speakerSplitParts(for: entry) ?? []
+        let retained = detail.draft.speakerSplits[entry.id]
+        let matchesSource = retained?.sourceDigest == entry.sourceDigest
+            && retained?.sourceSHA256 == detail.document?.sourceSHA256
+        let isSplit = matchesSource ? retained?.boundary != nil
+            : parts.count == 2 && Self.wordsForSplit(entry.originalText).count > 1
+        _splitIntoTwo = State(initialValue: isSplit)
+        _boundary = State(initialValue: isSplit
+            ? (matchesSource ? retained?.boundary : nil)
+                ?? (parts.count == 2 ? Self.boundaryIndex(forScalarEnd: parts[0].end, in: entry.originalText) : nil)
+                ?? max(1, Self.wordsForSplit(entry.originalText).count / 2)
+            : max(1, Self.wordsForSplit(entry.originalText).count / 2))
+        _firstSpeaker = State(initialValue: matchesSource ? retained?.speakers.first ?? "" : parts.first?.speaker ?? entry.speaker ?? "")
+        _secondSpeaker = State(initialValue: matchesSource ? (retained?.speakers.dropFirst().first ?? "") : parts.count > 1 ? parts[1].speaker : "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+            Toggle("Split this entry into two people", isOn: $splitIntoTwo)
+                .disabled(words.count < 2 || detail.isSaving)
+            if splitIntoTwo {
+                if words.count > 1 {
+                    Picker("Boundary", selection: $boundary) {
+                        ForEach(1..<words.count, id: \.self) { index in
+                            Text("After “\(words[index - 1])”").tag(index)
+                        }
+                    }
+                    .accessibilityIdentifier("scarecrow.recording.splitBoundary.\(entry.id)")
+                }
+                TextField("First person", text: $firstSpeaker)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("scarecrow.recording.splitFirstSpeaker.\(entry.id)")
+                TextField("Second person", text: $secondSpeaker)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("scarecrow.recording.splitSecondSpeaker.\(entry.id)")
+            } else {
+                TextField("Speaker name", text: $firstSpeaker)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("scarecrow.recording.speakerName.\(entry.id)")
+            }
+            HStack {
+                Button("Save speaker correction") {
+                    let names = splitIntoTwo ? [firstSpeaker, secondSpeaker] : [firstSpeaker]
+                    Task {
+                        if await detail.correctSpeakers(entry, atWordBoundary: splitIntoTwo ? boundary : nil, speakers: names) {
+                            onSaved()
+                        }
+                    }
+                }
+                .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
+                .disabled(!detail.canCorrectSpeakers(entry) || detail.isSaving || detail.isLoading || !validNames)
+                .accessibilityIdentifier("scarecrow.recording.saveSpeakerCorrection.\(entry.id)")
+                Button("Cancel") {
+                    detail.discardSpeakerSplitDraft(entryID: entry.id)
+                    onSaved()
+                }
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
+                    .disabled(detail.isSaving)
+            }
+        }
+        .padding(ScarecrowDesign.Spacing.s)
+        .background(Color.scarecrowBackground,
+                    in: RoundedRectangle(cornerRadius: CGFloat(ScarecrowDesign.Metrics.cardCornerRadius)))
+        .disabled(detail.isSaving)
+    }
+
+    private var validNames: Bool {
+        let first = firstSpeaker.trimmingCharacters(in: .whitespacesAndNewlines)
+        let second = secondSpeaker.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !first.isEmpty, first.unicodeScalars.count <= 80 else { return false }
+        return !splitIntoTwo || (!second.isEmpty && second.unicodeScalars.count <= 80
+            && first.caseInsensitiveCompare(second) != .orderedSame && words.count > 1)
+    }
+
+    private static func wordsForSplit(_ text: String) -> [String] {
+        ScarecrowSpeakerSplitCandidate.words(in: text)
+    }
+
+    private static func boundaryIndex(forScalarEnd end: Int, in text: String) -> Int? {
+        let scalars = Array(text.unicodeScalars)
+        var index = 0, ends: [Int] = []
+        while index < scalars.count {
+            while index < scalars.count && scalars[index].properties.isWhitespace { index += 1 }
+            let start = index
+            while index < scalars.count && !scalars[index].properties.isWhitespace { index += 1 }
+            if index > start { ends.append(index) }
+        }
+        return ends.firstIndex(of: end).map { $0 + 1 }
+    }
+}
+
+struct ScarecrowRetainedSpeakerSplitDraftNotice: View {
+    @ObservedObject var detail: ScarecrowRecordingDetailViewModel
+
+    private var needsReload: Bool {
+        guard !detail.isSaving, !detail.draft.speakerSplits.isEmpty else { return false }
+        guard let document = detail.document else { return true }
+        return detail.draft.speakerSplits.keys.contains { entryID in
+            guard let entry = document.entries.first(where: { $0.id == entryID }) else { return true }
+            return !detail.canCorrectSpeakers(entry)
+        }
+    }
+
+    var body: some View {
+        if needsReload {
+            DisclosureGroup("Retained speaker correction") {
+                Text("The correction is kept. Reload the recording to verify its source before continuing.")
+                    .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                ForEach(detail.draft.speakerSplits.keys.sorted(), id: \.self) { entryID in
+                    if let draft = detail.draft.speakerSplits[entryID] {
+                        VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                            Text(entryID).scarecrowFont(.caption.monospaced())
+                            Text(draft.speakers.joined(separator: " · ")).scarecrowFont(.caption)
+                            if let boundary = draft.boundary { Text("Boundary after word \(boundary)").scarecrowFont(.caption) }
+                            Button("Discard retained correction") { detail.discardSpeakerSplitDraft(entryID: entryID) }
+                                .buttonStyle(ScarecrowMacActionButtonStyle())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shared label whose wrapping can be measured without seizing the screen.
+struct ScarecrowRecordingHistoryHorizonView: View {
+    let metadata: ScarecrowRecordingHistoryMetadata
+    var body: some View {
+        Text(metadata.statusText).scarecrowFont(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("scarecrow.recording.history.horizon")
     }
 }

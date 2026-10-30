@@ -455,6 +455,11 @@ class MonitoringMixin:
         return batch
 
     def _make_session(self, payload: Mapping[str, object]):
+        from scarecrow.prior_context import series, series_materialization
+
+        series_settings = series.validate_start_settings(
+            payload.get("prior_context_series")
+        )
         mic_speaker_defaults = (
             normalize_mic_speaker_defaults(payload["mic_speaker_defaults"])
             if "mic_speaker_defaults" in payload
@@ -493,7 +498,38 @@ class MonitoringMixin:
             session_kwargs["mic_speaker_default_identity"] = (
                 mic_speaker_default_identity
             )
-        return self._session_factory(**session_kwargs)
+        if series_settings is None:
+            return self._session_factory(**session_kwargs)
+
+        recordings_root = (
+            Path(base_dir) if base_dir is not None else Path(cfg.DEFAULT_RECORDINGS_DIR)
+        )
+        session_kwargs["prior_context_series"] = series_settings
+        with series.start_transaction(recordings_root, series_settings) as transaction:
+            session = self._session_factory(**session_kwargs)
+            try:
+                series_materialization.materialize_verified(
+                    Path(session.session_dir), transaction.members
+                )
+                transaction.add_current(Path(session.session_dir))
+            except BaseException as error:
+                # The caller cannot own a session until this method returns.
+                # Close this failed Start here, keeping its transcript as
+                # recovery evidence and removing liveness only after close.
+                try:
+                    session.finalize()
+                    session.release_active_marker()
+                except Exception as cleanup_error:
+                    error.add_note(
+                        "Failed to close incomplete series Start session: "
+                        f"{cleanup_error!r}"
+                    )
+                    log.exception(
+                        "could not close incomplete series Start session %s",
+                        session.session_dir,
+                    )
+                raise
+            return session
 
     def _make_recorder(self, session):
         cfg = self._default_cfg()

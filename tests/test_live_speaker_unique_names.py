@@ -15,6 +15,7 @@ from scarecrow.live_speaker_labels import (
     speaker_entries,
     validate_op,
 )
+from scarecrow.live_speaker_names import named_speaker
 from scarecrow.live_speaker_roster import roster_op_from_names
 from tests.test_mic_default_identity import _append_turns, _session
 
@@ -220,6 +221,24 @@ def test_manual_separation_is_not_undone_by_a_taken_library_name(tmp_path):
     assert state.assignments["second"] == manual
     assert state.speakers[original]["name"] == "Dave"
     assert state.speakers[manual]["name"] != "Dave"
+
+
+def test_saved_name_selection_reuses_the_normalized_session_identity(tmp_path):
+    """A saved-name choice targets the existing person, never a second same name."""
+    sid = named_voice(tmp_path, name="Dave")
+    append_op(tmp_path, detect("second", "ls:2"), entries=ENTRIES)
+    state = session_fold(tmp_path, read_ops(tmp_path)[0], ENTRIES)
+    assert named_speaker(state, " \uff24\uff21\uff36\uff25 ") == sid
+
+    append_op(
+        tmp_path,
+        {"op": "assign", "entry_id": "second", "speaker_id": sid, "scope": "turn"},
+        entries=ENTRIES,
+    )
+    folded = session_fold(tmp_path, read_ops(tmp_path)[0], ENTRIES)
+    assert folded.assignments["second"] == sid
+    assert sum(info["name"] == "Dave" for info in folded.speakers.values()) == 1
+    assert "ls:2" not in folded.speakers or folded.speakers["ls:2"]["name"] != "Dave"
 
 
 def test_concurrent_named_detections_share_one_identity(tmp_path):

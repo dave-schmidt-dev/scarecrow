@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 @testable import ScarecrowMac
 import SwiftUI
@@ -12,6 +13,9 @@ final class FakePriorContextService: ScarecrowPriorContextService {
         case decide(String?, String, String, ScarecrowPriorContextLink.State)
         case list(String?)
         case remove(String?, String, String)
+        case setSeriesEnabled(Bool, String, Int)
+        case browse(String?, Int)
+        case materialize(String)
     }
 
     var isSupported = true
@@ -23,9 +27,22 @@ final class FakePriorContextService: ScarecrowPriorContextService {
     var holdNextSuggest = false
     var holdNextDecide = false
     var holdNextRemove = false
-    fileprivate var heldSuggest: CheckedContinuation<ScarecrowPriorContextSuggestions, Never>?
+    fileprivate var heldSuggest: CheckedContinuation<ScarecrowPriorContextSuggestions, Error>?
     fileprivate var heldDecide: CheckedContinuation<ScarecrowPriorContextMutation, Error>?
     fileprivate var heldRemove: CheckedContinuation<ScarecrowPriorContextMutation, Error>?
+    var seriesCatalog = ScarecrowPriorContextSeriesCatalog(
+        status: "absent", revision: 0, defaultSeriesID: nil, series: [])
+    var failListSeries = false
+    var stagedSeries: ScarecrowPriorContextSeriesStage?
+    var materializedStartToken: String?
+    var materializedStartTokens: [String] = []
+    var materializationResponses: [ScarecrowPriorContextMaterialization] = []
+    var holdNextSeriesEnabled = false
+    var holdNextBrowse = false
+    var holdNextMaterialization = false
+    fileprivate var heldSeriesEnabled: CheckedContinuation<ScarecrowPriorContextSeriesCatalog, Never>?
+    fileprivate var heldBrowse: CheckedContinuation<ScarecrowPriorContextBrowse, Never>?
+    fileprivate var heldMaterialization: CheckedContinuation<ScarecrowPriorContextMaterialization, Never>?
 
     func suggest(address: String?, limit: Int) async throws -> ScarecrowPriorContextSuggestions {
         calls.append(.suggest(address))
@@ -36,7 +53,7 @@ final class FakePriorContextService: ScarecrowPriorContextService {
             complete: true)
         if holdNextSuggest {
             holdNextSuggest = false
-            return await withCheckedContinuation { heldSuggest = $0 }
+            return try await withCheckedThrowingContinuation { heldSuggest = $0 }
         }
         return response
     }
@@ -79,8 +96,77 @@ final class FakePriorContextService: ScarecrowPriorContextService {
         return .init(recordingKey: recordingKey, link: links[index])
     }
 
+    func listSeries() async throws -> ScarecrowPriorContextSeriesCatalog {
+        if failListSeries { throw ScarecrowBridgeClientError.commandFailed("synthetic series refresh failure") }
+        return seriesCatalog
+    }
+
+    func setSeriesEnabled(_ enabled: Bool, seriesID: String, expectedRevision: Int) async throws -> ScarecrowPriorContextSeriesCatalog {
+        calls.append(.setSeriesEnabled(enabled, seriesID, expectedRevision))
+        if holdNextSeriesEnabled {
+            holdNextSeriesEnabled = false
+            return await withCheckedContinuation { heldSeriesEnabled = $0 }
+        }
+        return seriesCatalog
+    }
+
+    func stageSeries(seriesID: String, expectedRevision: Int) async throws -> ScarecrowPriorContextSeriesStage {
+        guard let stagedSeries, stagedSeries.seriesID == seriesID,
+              stagedSeries.revision == expectedRevision else {
+            throw ScarecrowBridgeClientError.commandFailed("series revision changed", code: "stale")
+        }
+        return stagedSeries
+    }
+
+    func browse(address: String?, limit: Int) async throws -> ScarecrowPriorContextBrowse {
+        calls.append(.browse(address, limit))
+        if holdNextBrowse {
+            holdNextBrowse = false
+            return await withCheckedContinuation { heldBrowse = $0 }
+        }
+        return .init(recordingKey: recordingKey, candidates: [], complete: true,
+                     reason: "no_eligible_candidates", eligibleCount: 0)
+    }
+
+    func materializeSeries(startToken: String) async throws -> ScarecrowPriorContextMaterialization {
+        materializedStartToken = startToken
+        materializedStartTokens.append(startToken)
+        calls.append(.materialize(startToken))
+        if holdNextMaterialization {
+            holdNextMaterialization = false
+            return await withCheckedContinuation { heldMaterialization = $0 }
+        }
+        if !materializationResponses.isEmpty {
+            return materializationResponses.removeFirst()
+        }
+        return .init(recordingKey: recordingKey, complete: true, linked: 1,
+                     pending: 0, unavailable: 0)
+    }
+
+    func completeHeldSeriesEnabled(_ catalog: ScarecrowPriorContextSeriesCatalog) {
+        heldSeriesEnabled?.resume(returning: catalog)
+        heldSeriesEnabled = nil
+    }
+
+    func completeHeldBrowse() {
+        heldBrowse?.resume(returning: .init(recordingKey: recordingKey, candidates: [],
+                                            complete: true, reason: "no_eligible_candidates",
+                                            eligibleCount: 0))
+        heldBrowse = nil
+    }
+
+    func completeHeldMaterialization(_ response: ScarecrowPriorContextMaterialization) {
+        heldMaterialization?.resume(returning: response)
+        heldMaterialization = nil
+    }
+
     func completeHeldSuggest(recordingKey: String, suggestions: [ScarecrowPriorContextCandidate]) {
         heldSuggest?.resume(returning: .init(recordingKey: recordingKey, suggestions: suggestions, complete: true))
+        heldSuggest = nil
+    }
+
+    func failHeldSuggest() {
+        heldSuggest?.resume(throwing: ScarecrowBridgeClientError.commandFailed("synthetic suggest failure"))
         heldSuggest = nil
     }
 
@@ -118,6 +204,22 @@ final class ScarecrowPriorContextTests: XCTestCase {
         return model
     }
 
+    private func preparedSeriesModel(
+        _ service: FakePriorContextService
+    ) async -> (ScarecrowPriorContextSeriesModel, String) {
+        let seriesID = String(repeating: "d", count: 32)
+        service.seriesCatalog = .init(
+            status: "ok", revision: 7, defaultSeriesID: seriesID,
+            series: [.init(id: seriesID, name: "Quarterly review", enabled: true,
+                           memberCount: 1)])
+        service.stagedSeries = .init(
+            seriesID: seriesID, revision: 7, members: [], complete: true,
+            pending: 0, ineligible: 0)
+        let model = ScarecrowPriorContextSeriesModel(service: service, isSupported: true)
+        await model.refresh()
+        return (model, seriesID)
+    }
+
     func testWireShapesDecodeFrozenSchema() throws {
         let json = Data("""
         {"target_key":"rk:\(String(repeating: "a", count: 64))","state":"removed","title":"T",
@@ -130,6 +232,226 @@ final class ScarecrowPriorContextTests: XCTestCase {
         {"target_key":"rk:x","title":"T","date":"","address":"a","score":0.5,"families":["title"]}
         """.utf8))
         XCTAssertEqual(suggestion.families, ["title"])
+    }
+
+    func testRememberedSeriesSelectionFreezesRevisionAndStartToken() async {
+        let service = FakePriorContextService()
+        let seriesID = String(repeating: "d", count: 32)
+        service.seriesCatalog = .init(
+            status: "ok", revision: 7, defaultSeriesID: seriesID,
+            series: [.init(id: seriesID, name: "Quarterly review", enabled: true, memberCount: 2)])
+        let member = ScarecrowPriorContextStagedMember(
+            targetKey: "rk:" + String(repeating: "e", count: 64),
+            address: "2026-10-10_09-00-00_review", date: "2026-10-10",
+            title: "Earlier review", verified: true)
+        service.stagedSeries = .init(
+            seriesID: seriesID, revision: 7, members: [member], complete: true,
+            pending: 0, ineligible: 0)
+        let model = ScarecrowPriorContextSeriesModel(service: service, isSupported: true)
+
+        await model.refresh()
+        XCTAssertFalse(model.requiresPreparation,
+                       "state=\(model.capabilityState), loading=\(model.isLoading), saving=\(model.isSaving), catalog=\(model.catalog.status)/\(model.catalog.revision), selected=\(String(describing: model.selectedSeriesID)), stage=\(String(describing: model.stage))")
+        let settings = model.prepareStartSettings()
+        XCTAssertEqual(settings?["series_id"] as? String, seriesID)
+        XCTAssertEqual(settings?["registry_revision"] as? Int, 7)
+        let token = settings?["start_token"] as? String
+        XCTAssertEqual(token?.count, 32)
+        XCTAssertEqual((settings?["members"] as? [[String: Any]])?.count, 1)
+
+        model.captureStarted()
+        XCTAssertFalse(model.isPreStart)
+        for _ in 0..<10 where service.materializedStartToken == nil { await Task.yield() }
+        XCTAssertEqual(service.materializedStartToken, token)
+    }
+
+    func testFailedSeriesStartRefreshesAndRestagesBeforeRetry() async {
+        let service = FakePriorContextService()
+        let (model, seriesID) = await preparedSeriesModel(service)
+        let oldSettings = model.prepareStartSettings()
+        XCTAssertEqual(oldSettings?["registry_revision"] as? Int, 7)
+
+        let newerMember = ScarecrowPriorContextStagedMember(
+            targetKey: "rk:" + String(repeating: "f", count: 64),
+            address: "2026-10-11_09-00-00_review", date: "2026-10-11",
+            title: "Newer review", verified: true)
+        service.seriesCatalog = .init(
+            status: "ok", revision: 8, defaultSeriesID: seriesID,
+            series: [.init(id: seriesID, name: "Quarterly review", enabled: true,
+                           memberCount: 2)])
+        service.stagedSeries = .init(
+            seriesID: seriesID, revision: 8, members: [newerMember], complete: true,
+            pending: 0, ineligible: 0)
+
+        model.startFailed()
+        XCTAssertTrue(model.requiresPreparation)
+        for _ in 0..<500 where model.requiresPreparation { await Task.yield() }
+
+        XCTAssertFalse(model.requiresPreparation)
+        let retrySettings = model.prepareStartSettings()
+        XCTAssertEqual(retrySettings?["registry_revision"] as? Int, 8)
+        XCTAssertEqual((retrySettings?["members"] as? [[String: Any]])?.first?["recording_key"] as? String,
+                       newerMember.targetKey)
+        XCTAssertNotEqual(retrySettings?["start_token"] as? String,
+                          oldSettings?["start_token"] as? String)
+    }
+
+    func testSeriesChangesInvalidateParentObservation() {
+        let service = FakePriorContextService()
+        let model = ScarecrowPriorContextModel(
+            service: service, isSupported: true, defaults: defaults())
+        var notifications = 0
+        let subscription = model.objectWillChange.sink { _ in notifications += 1 }
+        defer { subscription.cancel() }
+
+        model.seriesModel.setStartsWithoutSeries(true)
+        XCTAssertGreaterThan(notifications, 0)
+        XCTAssertTrue(model.seriesModel.startsWithoutSeries)
+    }
+
+    func testPriorContextBannerIsHiddenDuringProcessingAndAfterStopReview() {
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: CaptureFakeBridge(), microphonePermission: CaptureFakePermission())
+        model.connectionState = .connected
+        model.priorContextCapabilitiesConfirmed = true
+
+        for state in [ScarecrowBridgeRuntimeState.idle, .stopped, .discarded, .recording, .paused] {
+            model.runtimeState = state
+            XCTAssertTrue(model.shouldShowPriorContextBanner, "banner should show for \(state)")
+        }
+        for state in [ScarecrowBridgeRuntimeState.processing, .error] {
+            model.runtimeState = state
+            XCTAssertFalse(model.shouldShowPriorContextBanner, "banner should hide for \(state)")
+        }
+
+        model.runtimeState = .stopped
+        model.pendingDecision = .init(id: "review", kind: "speaker_decision",
+                                      prompt: "Review the speaker", options: ["a"])
+        XCTAssertFalse(model.shouldShowPriorContextBanner)
+        model.pendingDecision = nil
+        model.reviewTimedOut = true
+        XCTAssertFalse(model.shouldShowPriorContextBanner)
+    }
+
+    func testUnavailableSeriesCanBeSkippedForOneStartWithoutStaleInheritance() async {
+        let service = FakePriorContextService()
+        let (model, _) = await preparedSeriesModel(service)
+        XCTAssertNotNil(model.prepareStartSettings())
+
+        service.failListSeries = true
+        await model.refresh()
+        XCTAssertEqual(model.catalog.status, "unavailable")
+        XCTAssertNil(model.selectedSeriesID)
+        XCTAssertNil(model.stage)
+        XCTAssertTrue(model.requiresPreparation)
+
+        model.setStartsWithoutSeries(true)
+        XCTAssertFalse(model.requiresPreparation)
+        XCTAssertNil(model.prepareStartSettings())
+        XCTAssertTrue(model.startsWithoutSeries)
+
+        model.captureStarted()
+        XCTAssertFalse(model.startsWithoutSeries)
+        XCTAssertTrue(service.materializedStartTokens.isEmpty)
+    }
+
+    func testPendingSeriesMaterializationRetriesWithTheFrozenStartToken() async {
+        let service = FakePriorContextService()
+        let (model, seriesID) = await preparedSeriesModel(service)
+        let key = "rk:" + String(repeating: "e", count: 64)
+        service.stagedSeries = .init(
+            seriesID: seriesID, revision: 7,
+            members: [.init(targetKey: key, address: "older-call", date: "2026-10-10",
+                            title: "Earlier review", verified: false)],
+            complete: false, pending: 1, ineligible: 0)
+        await model.refresh()
+        let settings = model.prepareStartSettings()
+        let token = settings?["start_token"] as? String
+        XCTAssertNotNil(token)
+        service.materializationResponses = [
+            .init(recordingKey: service.recordingKey, complete: false,
+                  linked: 0, pending: 1, unavailable: 0),
+            .init(recordingKey: service.recordingKey, complete: true,
+                  linked: 1, pending: 0, unavailable: 0),
+        ]
+
+        model.captureStarted()
+        for _ in 0..<100 where model.isResolving {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(service.materializedStartTokens, [token, token].compactMap { $0 })
+        XCTAssertFalse(model.isResolving)
+        XCTAssertEqual(model.message, "Earlier recordings are linked to this capture.")
+    }
+
+    func testStaleEnableReplyCannotReplaceCatalogOrLeaveSavingStateSet() async {
+        let service = FakePriorContextService()
+        let (model, seriesID) = await preparedSeriesModel(service)
+        service.holdNextSeriesEnabled = true
+        model.setSelectedSeriesEnabled(false)
+        for _ in 0..<100 where service.heldSeriesEnabled == nil { await Task.yield() }
+        XCTAssertNotNil(service.heldSeriesEnabled)
+        XCTAssertTrue(model.isSaving)
+
+        model.contextChanged(isSupported: false, captureIsActive: false)
+        XCTAssertFalse(model.isSaving)
+        let stale = ScarecrowPriorContextSeriesCatalog(
+            status: "ok", revision: 8, defaultSeriesID: seriesID,
+            series: [.init(id: seriesID, name: "Quarterly review", enabled: false,
+                           memberCount: 1)])
+        service.completeHeldSeriesEnabled(stale)
+        for _ in 0..<10 { await Task.yield() }
+
+        XCTAssertEqual(model.catalog.status, "unsupported")
+        XCTAssertFalse(model.isSaving)
+    }
+
+    func testInvalidatedBrowseAndMaterializationClearBusyStateAndIgnoreReplies() async {
+        let browseService = FakePriorContextService()
+        let browseModel = ScarecrowPriorContextSeriesModel(
+            service: browseService, isSupported: false)
+        browseModel.contextChanged(isSupported: true, captureIsActive: true)
+        for _ in 0..<100 where browseModel.capabilityState != .supported {
+            await Task.yield()
+        }
+        browseService.holdNextBrowse = true
+        let browseTask = Task { await browseModel.browseEarlier() }
+        for _ in 0..<100 where browseService.heldBrowse == nil { await Task.yield() }
+        XCTAssertTrue(browseModel.isBrowsing)
+        browseModel.contextChanged(isSupported: false, captureIsActive: false)
+        XCTAssertFalse(browseModel.isBrowsing)
+        browseService.completeHeldBrowse()
+        await browseTask.value
+        XCTAssertFalse(browseModel.isBrowsing)
+        XCTAssertTrue(browseModel.browseCandidates.isEmpty)
+
+        let materializeService = FakePriorContextService()
+        let (materializeModel, _) = await preparedSeriesModel(materializeService)
+        XCTAssertNotNil(materializeModel.prepareStartSettings())
+        materializeService.holdNextMaterialization = true
+        materializeModel.captureStarted()
+        for _ in 0..<100 where materializeService.heldMaterialization == nil {
+            await Task.yield()
+        }
+        XCTAssertTrue(materializeModel.isResolving)
+        materializeModel.contextChanged(isSupported: false, captureIsActive: false)
+        XCTAssertFalse(materializeModel.isResolving)
+        materializeService.completeHeldMaterialization(
+            .init(recordingKey: materializeService.recordingKey, complete: true,
+                  linked: 1, pending: 0, unavailable: 0))
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertFalse(materializeModel.isResolving)
+        XCTAssertNil(materializeModel.message)
+        XCTAssertEqual(materializeModel.catalog.status, "unsupported")
+    }
+
+    func testOldPeerDoesNotReceiveRememberedSeriesStartSettings() {
+        let service = FakePriorContextService()
+        let model = ScarecrowPriorContextSeriesModel(service: service, isSupported: false)
+        XCTAssertEqual(model.capabilityState, .unsupported)
+        XCTAssertNil(model.prepareStartSettings())
+        XCTAssertFalse(model.requiresPreparation)
     }
 
     func testHiddenWithoutCapabilityOrWhenTurnedOff() async {
@@ -331,6 +653,22 @@ final class ScarecrowPriorContextTests: XCTestCase {
         XCTAssertEqual(service.calls.last, .decide(nil, keyB, b.targetKey, .confirmed))
         XCTAssertNil(model.recordingKey)
         XCTAssertNil(model.suggestion)
+    }
+
+    func testStaleSuggestFailureCannotOverwriteNewContextStatus() async {
+        let service = FakePriorContextService()
+        service.holdNextSuggest = true
+        let model = capture(service)
+        let staleSuggest = Task { await model.transcriptGrew() }
+        for _ in 0..<100 where service.heldSuggest == nil { await Task.yield() }
+        XCTAssertNotNil(service.heldSuggest)
+
+        model.contextChanged(isSupported: true, captureIsActive: false)
+        service.failHeldSuggest()
+        await staleSuggest.value
+
+        XCTAssertNil(model.discoveryMessage)
+        XCTAssertNil(model.recordingKey)
     }
 
     func testStaleRemovalAndUndoRepliesCannotRepaintAnotherRecording() async {

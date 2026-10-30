@@ -85,12 +85,31 @@ extension ScarecrowLocalRecorderViewModel {
 
     public func start() {
         guard canStart else { return }
+        guard !priorContextModel.seriesModel.requiresPreparation else {
+            status = "Preparing remembered-recording context…"
+            return
+        }
         let micSpeakerSnapshot = defaultMicSpeakers
         let micIdentitySnapshot = defaultMicSpeakerIdentity
         let meetingTypeSnapshot = nextMeetingType
-        var payload = sessionName.isEmpty ? [:] : ["session_name": sessionName]
+        var payload: [String: String] = sessionName.isEmpty ? [:] : ["session_name": sessionName]
         if meetingTypeSnapshot != .general {
             payload["meeting_type"] = meetingTypeSnapshot.rawValue
+        }
+        if supportsPriorContext,
+           let seriesSettings = priorContextModel.seriesModel.prepareStartSettings() {
+            do {
+                let data = try JSONSerialization.data(
+                    withJSONObject: seriesSettings, options: [.sortedKeys])
+                guard let encoded = String(data: data, encoding: .utf8) else {
+                    throw ScarecrowBridgeClientError.invalidFrame
+                }
+                payload["prior_context_series"] = encoded
+            } catch {
+                priorContextModel.seriesModel.startFailed()
+                errorMessage = "Couldn't prepare remembered series. Refresh before starting."
+                return
+            }
         }
         isStarting = true
         startLifecycleLeaseActive = true
@@ -119,6 +138,7 @@ extension ScarecrowLocalRecorderViewModel {
             refreshMicrophonePermission()
             showsMicrophoneDeniedNotice = !granted
             guard granted else {
+                priorContextModel.seriesModel.startFailed()
                 isStarting = false
                 finishStartLifecycleLease()
                 status = "Microphone access required"
@@ -129,6 +149,7 @@ extension ScarecrowLocalRecorderViewModel {
             guard let startPayload else { return }
             guard connectionState == .connected,
                   [.idle, .stopped, .discarded].contains(runtimeState) else {
+                priorContextModel.seriesModel.startFailed()
                 isStarting = false
                 finishStartLifecycleLease()
                 return
@@ -140,8 +161,23 @@ extension ScarecrowLocalRecorderViewModel {
             // Readiness may have changed while the prompt was up (a routing edit, a legacy
             // check), so the whole Start gate is re-read, not only connection and runtime.
             guard startGateReason == nil else {
+                priorContextModel.seriesModel.startFailed()
                 isStarting = false
                 finishStartLifecycleLease()
+                return
+            }
+            guard !priorContextModel.seriesModel.requiresPreparation else {
+                priorContextModel.seriesModel.startFailed()
+                isStarting = false
+                finishStartLifecycleLease()
+                status = "Refresh remembered series before starting."
+                return
+            }
+            if startPayload["prior_context_series"] != nil && !supportsPriorContext {
+                priorContextModel.seriesModel.startFailed()
+                isStarting = false
+                finishStartLifecycleLease()
+                status = "Recorder series support changed. Reconnect and refresh before starting."
                 return
             }
             var startCommandPayload = startPayload
@@ -154,6 +190,7 @@ extension ScarecrowLocalRecorderViewModel {
                     let encoded = try JSONEncoder().encode(micDefaults)
                     startCommandPayload["mic_speaker_defaults"] = String(decoding: encoded, as: UTF8.self)
                 } catch {
+                    priorContextModel.seriesModel.startFailed()
                     isStarting = false
                     finishStartLifecycleLease()
                     errorMessage = error.localizedDescription
@@ -181,6 +218,7 @@ extension ScarecrowLocalRecorderViewModel {
                     if !Self.activeRuntimeStates.contains(runtimeState) {
                         recordingMeetingType = previousRecordingMeetingType
                     }
+                    priorContextModel.seriesModel.startFailed()
                     finishStartLifecycleLease()
                 },
                 onSuccess: { [weak self] in

@@ -31,6 +31,7 @@ from scarecrow.live_speaker_changes import (
     mono_float,
     select_speech_window,
     unit,
+    validated_word_spans,
 )
 from scarecrow.live_speaker_embedder import (
     MAX_EMBED_FAILURES,
@@ -382,6 +383,8 @@ class LiveSpeakerDetector(OpenSetDetection):
         self, state: _Session, embedder, audio, rate, words, duration
     ) -> list[int]:
         """Word gaps where the windowed voice changes, ``[]`` when it is flat."""
+        if validated_word_spans(words, duration) is None:
+            return []
         width, hop = int(SPLIT_WINDOW_SECONDS * rate), int(SPLIT_HOP_SECONDS * rate)
         count = int((duration - SPLIT_WINDOW_SECONDS) // SPLIT_HOP_SECONDS) + 1
         budget = float(getattr(embedder, "job_timeout", SPLIT_EMBED_BUDGET_SECONDS))

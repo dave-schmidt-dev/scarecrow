@@ -38,6 +38,38 @@ def word_span(word) -> tuple[float, float] | None:
     return start, end
 
 
+def validated_word_spans(words, duration: float | None = None):
+    """Return valid, ordered, non-overlapping word spans or ``None``.
+
+    A split gap must be real: overlapping STT spans cannot define which child
+    owns the samples between the words. When supplied, ``duration`` also
+    fences every word to the line-relative PCM extent.
+    """
+    if isinstance(words, (str, bytes)) or not isinstance(words, Sequence) or not words:
+        return None
+    if duration is not None:
+        if isinstance(duration, bool):
+            return None
+        try:
+            duration = float(duration)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(duration) or duration <= 0:
+            return None
+
+    spans = [word_span(word) for word in words]
+    if any(span is None for span in spans):
+        return None
+    clean = [span for span in spans if span is not None]
+    if any(
+        (duration is not None and end > duration)
+        or (index > 0 and start < clean[index - 1][1])
+        for index, (start, end) in enumerate(clean)
+    ):
+        return None
+    return clean
+
+
 def candidate_groups(words, duration: float) -> list[tuple[int, int]]:
     """Return up to three 0.4-2.0 s word groups separated by 150 ms gaps.
 
@@ -50,16 +82,10 @@ def candidate_groups(words, duration: float) -> list[tuple[int, int]]:
         duration = float(duration)
     except (TypeError, ValueError, OverflowError):
         return []
-    if not math.isfinite(duration) or duration <= 0 or not isinstance(words, Sequence):
+    if not math.isfinite(duration) or duration <= 0:
         return []
-    spans = [word_span(word) for word in words]
-    if not spans or any(span is None for span in spans):
-        return []
-    clean = [span for span in spans if span is not None]
-    if any(
-        end > duration or (index and start < clean[index - 1][0])
-        for index, (start, end) in enumerate(clean)
-    ):
+    clean = validated_word_spans(words, duration)
+    if clean is None:
         return []
 
     bounds = [0]

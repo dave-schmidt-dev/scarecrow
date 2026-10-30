@@ -133,7 +133,7 @@ def frozen_reader(raw: bytes):
     return namespace["parse_sidecar_data"](raw)
 
 
-def session(root: Path, version: int = 4, summary: bool = True):
+def session(root: Path, version: int = 5, summary: bool = True):
     directory = root / "synthetic"
     directory.mkdir()
     source = b'{"type":"transcript","text":"immutable original","elapsed":0}\n'
@@ -154,7 +154,7 @@ def session(root: Path, version: int = 4, summary: bool = True):
     return directory, RecordingDocumentStore(root), overlay, raw
 
 
-@pytest.mark.parametrize("version", [4, 5])
+@pytest.mark.parametrize("version", [5, 6])
 @pytest.mark.parametrize("summary", [False, True])
 def test_frozen_rejection_and_compatible_raw_read(tmp_path, version, summary):
     directory, store, _, raw = session(tmp_path, version, summary)
@@ -305,3 +305,88 @@ def test_frozen_schema1_compatibility_and_current_schema2_corruption(tmp_path):
         with pytest.raises(DocumentCorruptError):
             document_types.parse_sidecar_data(json.dumps(malformed).encode())
     assert hashlib.sha256(FROZEN_READER.encode()).hexdigest() == FROZEN_READER_SHA256
+
+
+def test_undo_split_keeps_exclusion_after_compaction_reopen_and_calibration(
+    tmp_path, monkeypatch
+):
+    from scarecrow.recording_document_projection import project_recording_document
+    from scarecrow.recording_document_split_metadata import HUMAN_SPEAKER_SPLITS_KEY
+    from scarecrow.recording_speaker_splits import cluster_is_mixed_excluded
+    from scarecrow.speaker_bootstrap import calibration_collect
+
+    directory = tmp_path / "synthetic"
+    directory.mkdir()
+    source = (
+        json.dumps(
+            {
+                "type": "transcript",
+                "text": "Mira spoke. Sam replied.",
+                "source": "sys",
+                "run_id": "run-1",
+                "segment_id": "1",
+                "cluster_label": "cluster-a",
+                "membership_proven": True,
+            }
+        )
+        + "\n"
+    ).encode()
+    (directory / "transcript.jsonl").write_bytes(source)
+    store = RecordingDocumentStore(tmp_path)
+    doc = store.load_document(directory.name)
+    entry = doc.entries[0]
+    store.save_speaker_splits(
+        directory.name,
+        items=[
+            {
+                "entry_id": entry.entry_id,
+                "expected_digest": entry.source_digest,
+                "at_words": [2],
+                "speakers": ["Mira", "Sam"],
+            }
+        ],
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+        mutation_id="saved-split",
+    )
+    monkeypatch.setattr("scarecrow.recording_document_history.MAX_HISTORY_ENTRIES", 1)
+    store.undo(
+        directory.name,
+        mutation_id="undo-split-before-enrollment",
+        expected_revision=1,
+        target_revision=0,
+        expected_source_sha256=doc.source_sha256,
+    )
+    undone = store.load_document(directory.name)
+    feature = undone.feature_metadata[HUMAN_SPEAKER_SPLITS_KEY]["value"]
+    assert feature["splits"] == {}
+    assert len(feature["mixed_exclusions"]) == 1
+    assert [
+        row["text"]
+        for row in project_recording_document(undone)["effective_transcript"]
+    ] == ["Mira spoke. Sam replied."]
+
+    store.apply_edits(
+        directory.name,
+        edits=[{"entry_id": "after-undo-note", "entry_type": "note", "text": "note"}],
+        mutation_id="compact-after-undo",
+        expected_revision=undone.revision,
+        expected_source_sha256=undone.source_sha256,
+    )
+    reopened = RecordingDocumentStore(tmp_path).load_document(directory.name)
+    assert reopened.document_version == 4
+    assert reopened.base_revision >= 2
+    assert (
+        reopened.history_checkpoint[HUMAN_SPEAKER_SPLITS_KEY]["value"]["splits"] == {}
+    )
+    assert cluster_is_mixed_excluded(directory, "run-1", "1", "sys", "cluster-a")
+
+    (directory / "embeddings_sys.json").write_text(
+        json.dumps({"run_id": "run-1", "labels": ["cluster-a"], "embeddings": [[1, 0]]})
+    )
+    (directory / "speakers_segments.json").write_text(
+        json.dumps({"segments": {"1": {"cluster-a": "Mira"}}})
+    )
+    collected, _scanned = calibration_collect.collect_labeled_embeddings(tmp_path)
+    assert collected == []
+    assert (directory / "transcript.jsonl").read_bytes() == source

@@ -79,16 +79,59 @@ def review_speakers_with_decisions(
     sim_map: dict[tuple[int, str], float | None] = {}
     provenance: dict[str, dict[str, str]] = {}
     confirmation_remember = {}
+    split_persisted = False
+    exclusion_persisted = False
+    split_store = None
+    from .speaker_review_splits import (
+        decode_two_people_value,
+        is_two_people_attempt,
+        persist_mixed_cluster_exclusion,
+        persist_two_people_decision,
+        prepare_split_review_context,
+    )
+
+    admission_blocked_pairs = set()
+
     for index, pair in enumerate(ctx.pairs):
         segment, label = pair
         info = ctx.seg_cluster_info[segment][label]
         suggestion = _library_suggestion(ctx, pair)
-        result = request_decision(
-            "speaker",
-            f"Name {label} in segment {segment}",
-            request_id=f"speaker-{segment}-{label}",
-            options=("skip",),
-            context={
+        retry_count = 0
+        correction_failed = False
+        split_saved = False
+        excluded_scopes = set()
+        result = None
+        value = None
+        while True:
+            split_context = prepare_split_review_context(
+                session_dir,
+                segment,
+                info.get("channel", "unknown"),
+                label,
+                split_store,
+            )
+            split_store = split_context.store
+            if correction_failed:
+                scope = (
+                    split_context.source_sha256,
+                    split_context.run_id,
+                    split_context.segment_id,
+                    split_context.source,
+                    split_context.cluster_label,
+                )
+                if scope not in excluded_scopes:
+                    if persist_mixed_cluster_exclusion(session_dir, split_context):
+                        excluded_scopes.add(scope)
+                        exclusion_persisted = True
+                    split_context = prepare_split_review_context(
+                        session_dir,
+                        segment,
+                        info.get("channel", "unknown"),
+                        label,
+                        split_context.store,
+                    )
+                    split_store = split_context.store
+            request_context = {
                 "recording_id": session_dir.name,
                 "projection_digest": (ctx.projection or {}).get("projection_digest"),
                 "mapping_digest": (ctx.projection or {}).get("mapping_digest"),
@@ -99,8 +142,36 @@ def review_speakers_with_decisions(
                 "samples": list(info.get("samples", [])),
                 "suggestion": suggestion,
                 "prefill": ctx.prefill.get(pair) or None,
-            },
-        )
+                "expected_revision": split_context.revision,
+                "expected_source_sha256": split_context.source_sha256,
+                "split_candidates": split_context.candidates,
+            }
+            if correction_failed:
+                request_context["notice"] = "correction_failed"
+            request_suffix = f"-retry-{retry_count}" if retry_count else ""
+            result = request_decision(
+                "speaker",
+                f"Name {label} in segment {segment}",
+                request_id=f"speaker-{segment}-{label}{request_suffix}",
+                options=("skip",),
+                context=request_context,
+            )
+            if result is None:
+                break
+            value = result.value
+            if result.accepted and is_two_people_attempt(value):
+                split_value = decode_two_people_value(value)
+                if split_value is not None and persist_two_people_decision(
+                    session_dir, split_context, split_value
+                ):
+                    split_persisted = True
+                    split_saved = True
+                    break
+                correction_failed = True
+                admission_blocked_pairs.add(pair)
+                retry_count += 1
+                continue
+            break
         if result is None:
             # Nobody answered. Keep the names already given and skip the
             # remaining clusters too: each would wait out its own timeout,
@@ -110,7 +181,15 @@ def review_speakers_with_decisions(
                 len(ctx.pairs) - index,
             )
             break
-        value = result.value
+        if split_saved:
+            continue
+        if is_two_people_attempt(value):
+            # A malformed structured choice must never fall through as a speaker name.
+            continue
+        if correction_failed:
+            # A direct-name fallback is allowed, but never enroll a cluster whose
+            # requested mixed-speaker correction needed a retry.
+            admission_blocked_pairs.add(pair)
         if isinstance(value, dict):
             confirmation_remember[pair] = (
                 value.get("remember") is not False and value.get("guessed") is not True
@@ -130,17 +209,29 @@ def review_speakers_with_decisions(
                     else None
                 )
                 provenance.setdefault(str(segment), {})[label] = name
-    if not provenance:
+    if not provenance and not split_persisted and not exclusion_persisted:
         return False
-    _admit_all(
-        ctx,
-        mappings,
-        sim_map,
-        remember=remember,
-        confirmation_remember=confirmation_remember,
-    )
-    save_segment_overrides(session_dir, provenance)
-    _persist_flat(session_dir, provenance, ctx.seg_cluster_info, lambda *_args: None)
+    if provenance:
+        _admit_all(
+            ctx,
+            mappings,
+            sim_map,
+            remember=remember,
+            confirmation_remember=confirmation_remember,
+            admission_blocked_pairs=admission_blocked_pairs,
+        )
+        save_segment_overrides(session_dir, provenance)
+        _persist_flat(
+            session_dir, provenance, ctx.seg_cluster_info, lambda *_args: None
+        )
+    if split_persisted:
+        from .recording_document_projection import (
+            project_events,
+            project_recording_document,
+        )
+
+        current_doc = split_store.load_document(session_dir.name)
+        events[:] = project_events(events, project_recording_document(current_doc))
     return True
 
 

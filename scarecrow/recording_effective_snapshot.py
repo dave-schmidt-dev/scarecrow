@@ -53,7 +53,9 @@ def overlay_document(doc, session):
     if receipt:
         return doc, {**draft, "state": "committed", "receipt": receipt.to_dict()}
     _require_binding(doc, draft, session)
-    result = replace(doc, entries=list(doc.entries), document_version=3)
+    result = replace(
+        doc, entries=list(doc.entries), document_version=max(doc.document_version, 3)
+    )
     if draft["kind"] == "transcript":
         corrections = state_at(
             doc.history_checkpoint, doc.base_revision, doc.history, doc.revision

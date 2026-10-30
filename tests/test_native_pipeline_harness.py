@@ -210,3 +210,38 @@ async def test_native_pause_keeps_aggregate_active_but_rejects_pcm():
         inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE)
         inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
         assert await wait_for_event(owner, is_transcript(), timeout=0.1) is None
+
+
+async def test_native_pipeline_sys_stage_counters_track_delivery():
+    async with native_pipeline(sys_audio=True) as owner:
+        coordinator = owner._batch._impl
+        assert coordinator.sys_stage_counters["submitted"] == 0
+        inject_sys_burst(owner, amplitude=_SYS_AMPLITUDE)
+        sys_event = await wait_for_event(owner, is_transcript("sys"))
+        assert sys_event is not None and sys_event["text"] == _SYS_TEXT
+        assert coordinator.sys_stage_counters["submitted"] >= 1
+        assert coordinator.sys_stage_counters["gate_accepted"] >= 1
+
+
+async def test_quiet_sys_submit_reaches_real_transcriber_callback(monkeypatch):
+    """Quiet PCM reaches the actual Transcriber and native transcript callback.
+
+    The RPC stub returns a fixed marker for any submitted batch; it does not
+    assess recognition accuracy for the synthetic signal.
+    """
+    import tests.native_pipeline_harness as native_harness
+
+    monkeypatch.setattr(
+        native_harness,
+        "_fake_stt",
+        lambda _audio, **_kwargs: {"text": "quiet system callback marker"},
+    )
+    async with native_pipeline(sys_audio=True) as owner:
+        sys_capture = owner.sys_capture
+        inject_sys_burst(owner, amplitude=100)
+        event = await wait_for_event(owner, is_transcript("sys"))
+        assert event is not None
+        assert event["text"] == "quiet system callback marker"
+        assert owner._batch._impl.sys_stage_counters["submitted"] >= 1
+        owner.stop()
+        assert sys_capture.is_durably_closed

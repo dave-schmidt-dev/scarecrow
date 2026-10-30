@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from scarecrow.audio_util import ChunkBuffer
+from scarecrow.batch_policy import BatchGatePolicy
 from scarecrow.batching import BatchCoordinator, BatchCoordinatorBindings
 from scarecrow.config import Config
 from scarecrow.system_audio_terminal import SystemAudioTerminalError
@@ -726,3 +727,74 @@ def test_sys_soundfile_close_exception_is_disk_write_failure(
     assert capture.is_durably_closed is False
     marker = output_path.with_name(output_path.name + ".incomplete")
     assert marker.exists(), "Marker must persist after a failed close"
+
+
+def test_sys_capture_energy_snapshot_is_isolated_and_non_draining(
+    output_path: Path, mock_sf
+) -> None:
+    capture = _make_capture(output_path)
+    cfg = Config()
+    gate = BatchGatePolicy()
+    assert capture.transcription_energies_snapshot() == ()
+    assert gate.system_threshold(
+        capture.transcription_energies_snapshot(), cfg
+    ) == pytest.approx(0.002)
+
+    # Snapshot captures only bounded energy metadata; it never drains PCM.
+    for _ in range(10):
+        _append_buffer_chunks(capture, (np.zeros(1600, dtype=np.int16), 0.0005))
+    for i in range(10):
+        _append_buffer_chunks(
+            capture, (np.full(1600, 100, dtype=np.int16), 0.0040 + i * 0.0002)
+        )
+
+    snapshot = capture.transcription_energies_snapshot()
+    assert len(snapshot) == 20
+    assert snapshot[:10] == pytest.approx((0.0005,) * 10)
+    assert gate.system_threshold(snapshot, cfg) == pytest.approx(0.002)
+    assert capture.buffer_seconds == pytest.approx(20 * 1600 / 48000)
+
+    # A later append cannot mutate an earlier snapshot.
+    _append_buffer_chunks(capture, (np.full(1600, 200, dtype=np.int16), 0.008))
+    assert len(snapshot) == 20
+    assert len(capture.transcription_energies_snapshot()) == 21
+
+
+def test_sys_capture_drain_to_silence_preserves_quiet_speech_and_bounds(
+    output_path: Path, mock_sf
+) -> None:
+    capture = _make_capture(output_path)
+    # Quiet speech chunks around 0.0040 RMS, then silence around 0.0005 RMS.
+    quiet_speech = np.full(4800, 131, dtype=np.int16)  # ~0.004 RMS
+    silence = np.zeros(4800, dtype=np.int16)
+    _append_buffer_chunks(
+        capture,
+        *([(quiet_speech.copy(), 0.0040)] * 10),
+        *([(silence.copy(), 0.0002)] * 6),
+    )
+    # Default silence threshold 0.002 should cleanly find the silence boundary
+    # without cutting into the 0.004 quiet speech
+    result = capture.drain_to_silence(min_silence_ms=400, max_buffer_seconds=30)
+    assert result is not None
+    audio, energies = result
+    assert len(audio) > 0
+    # Drained speech energies are around 0.004
+    assert max(energies) == pytest.approx(0.0040)
+
+
+def test_sys_capture_raw_pcm_bytes_are_unmodified_by_vad_or_gain(
+    output_path: Path, mock_sf
+) -> None:
+    """Archival WAV writer and buffer receive unmodified raw PCM samples."""
+    capture = _make_capture(output_path, sample_rate=48000)
+    capture._gain = 2.0  # Meter/display gain must NOT mutate raw bytes
+    raw_input = np.array([1234, -5678, 9012, -3456], dtype=np.int16)
+    capture.start()
+    capture.ingest_frames(raw_input.astype(np.float32) / 32768.0)
+    capture.stop()
+
+    _, mock_file = mock_sf
+    assert mock_file.write.call_count >= 1
+    written_data = mock_file.write.call_args[0][0]
+    # Written data must match raw_input exactly without gain 2.0 applied
+    assert np.array_equal(written_data[:4], raw_input)

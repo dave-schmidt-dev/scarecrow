@@ -18,7 +18,9 @@ from scarecrow.recording_document_io import (
 from scarecrow.recording_document_metadata import (
     AUTOMATIC_PROVENANCE_KEY,
     HUMAN_DRAFTS_KEY,
+    PARTICIPANTS_KEY,
 )
+from scarecrow.recording_document_split_metadata import HUMAN_SPEAKER_SPLITS_KEY
 from scarecrow.recording_summary_selection import metadata_correction
 
 
@@ -68,6 +70,26 @@ def test_feature_round_trip_and_legacy_closed_schema():
         parse_sidecar_data(json.dumps(envelope(2, corrections)).encode())
 
 
+def test_v4_split_feature_round_trip_and_v3_feature_fence():
+    corrections = {
+        PARTICIPANTS_KEY: metadata_correction(
+            {
+                "version": 1,
+                "note_sha256": "0" * 64,
+                "roster_revision": "synthetic-roster",
+                "participants": [],
+            }
+        ),
+        HUMAN_SPEAKER_SPLITS_KEY: metadata_correction(
+            {"version": 1, "splits": {}, "mixed_exclusions": []}
+        ),
+    }
+    raw = json.dumps(envelope(4, corrections)).encode()
+    assert parse_sidecar_data(raw)[2] == corrections
+    with pytest.raises(DocumentCorruptError, match="schema 4"):
+        parse_sidecar_data(json.dumps(envelope(3, corrections)).encode())
+
+
 @pytest.mark.parametrize("version", [True, False, None, "3", 0, -1])
 def test_malformed_versions_are_not_supported(version):
     with pytest.raises(DocumentCorruptError):
@@ -76,7 +98,7 @@ def test_malformed_versions_are_not_supported(version):
 
 def test_future_version_is_unsupported_not_corrupt():
     with pytest.raises(DocumentUnsupportedVersionError):
-        parse_sidecar_data(json.dumps(envelope(4)).encode())
+        parse_sidecar_data(json.dumps(envelope(5)).encode())
 
 
 def test_upgrade_preserves_verified_predecessor(tmp_path):

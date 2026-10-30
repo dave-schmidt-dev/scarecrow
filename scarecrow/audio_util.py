@@ -232,6 +232,11 @@ class ChunkBuffer:
             self._energies.append(energy)
             self._spans.append(spans)
 
+    def energies_snapshot(self) -> tuple[float, ...]:
+        """Return a lock-safe energy-only snapshot without draining audio."""
+        with self._lock:
+            return tuple(self._energies)
+
     def clear(self) -> None:
         """Discard all buffered audio. Thread-safe."""
         with self._lock:

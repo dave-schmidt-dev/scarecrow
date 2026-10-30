@@ -105,6 +105,27 @@ extension ScarecrowLocalRecorderViewModel {
     /// Hides the notice without restoring anything; the lines stay removed.
     public func dismissRemovedLines() { removedLines = [] }
 
+    /// Reads saved voice names for one turn; never writes the journal or library.
+    public func fetchVoiceSuggestions(
+        _ request: ScarecrowVoiceSuggestionRequest
+    ) async throws -> ScarecrowVoiceSuggestionReply {
+        let requestedSession = annotationSessionID
+        let response = try await bridge.sendDocumentCommand(
+            name: "live_speaker_op", payload: request.encoded(), requestID: UUID().uuidString)
+        guard response.ok else {
+            throw ScarecrowBridgeClientError.commandFailed(
+                response.error ?? "Saved voice names are unavailable right now.",
+                code: response.errorCode)
+        }
+        let reply = try ScarecrowVoiceSuggestionReply.decode(response.payloadDictionary)
+        guard requestedSession == annotationSessionID,
+              requestedSession == nil || reply.sessionID == requestedSession else {
+            throw ScarecrowBridgeClientError.commandFailed(
+                "The recording changed before saved voice names were read.", code: "invalid_state")
+        }
+        return reply
+    }
+
     /// Sends one `live_speaker_op` and adopts the reply snapshot. The UI changes only from snapshots;
     /// the speaker popover awaits this so a failure keeps it open with the error inline.
     @discardableResult
@@ -130,7 +151,7 @@ extension ScarecrowLocalRecorderViewModel {
         // A late reply from another session must not become this session's Undo target.
         guard liveSpeakers == snapshot else { return snapshot }
         switch op {
-        case .label, .assign, .createAssignment, .unsplit, .merge:
+        case .label, .assign, .assignSavedName, .createAssignment, .unsplit, .merge:
             if let opID = snapshot.opID, !opID.isEmpty { lastHumanOpID = opID }
         case let .exclude(entryID, _, _):
             if let opID = snapshot.opID, !opID.isEmpty {
@@ -141,7 +162,7 @@ extension ScarecrowLocalRecorderViewModel {
             }
         case .undo:
             lastHumanOpID = nil
-        case .snapshot, .detect:
+        case .snapshot, .detect, .validateSuggestionBinding:
             break
         }
         return snapshot

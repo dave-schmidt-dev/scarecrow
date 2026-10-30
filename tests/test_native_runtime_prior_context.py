@@ -11,12 +11,14 @@ from pathlib import Path
 import psutil
 
 from scarecrow.native_runtime import RuntimeCoordinator
+from scarecrow.native_runtime import prior_context as prior_context_runtime
 from scarecrow.prior_context.identity import recording_key
 from scarecrow.prior_context.store import (
     CONFIRMED,
     DENIED,
     REMOVED,
     Link,
+    read_links,
     record_decision,
 )
 from scarecrow.runtime_protocol import (
@@ -198,6 +200,170 @@ def test_explicit_completed_recording_supports_list_and_remove(tmp_path):
             )
         )
         assert removed.ok and removed.payload["link"]["state"] == REMOVED
+    finally:
+        runtime.shutdown()
+
+
+def test_manual_browse_and_connect_allow_older_unscored_recordings(tmp_path):
+    current = _live_recording(tmp_path)
+    earlier = make_recording(
+        tmp_path,
+        "2025-01-10_09-00-00_unrelated-title",
+        title="A different archived subject",
+        summary="This is eligible for an explicit owner choice.",
+    )
+    runtime = RuntimeCoordinator(capture=_Capture(current), recordings_root=tmp_path)
+    runtime._state = RuntimeState.RECORDING
+    try:
+        browsed = runtime.dispatch(_command("series_browse", limit=20))
+        assert browsed.ok
+        assert browsed.payload["complete"] is True
+        assert browsed.payload["diagnostics"]["reason"] == "eligible_candidates"
+        assert browsed.payload["candidates"] == [
+            {
+                "target_key": recording_key(earlier),
+                "title": "A different archived subject",
+                "date": "2025-01-10",
+                "address": earlier.name,
+                "score": 0.0,
+                "families": [],
+            }
+        ]
+
+        connected = runtime.dispatch(
+            _command(
+                "decide",
+                expected_recording_key=recording_key(current),
+                target_key=recording_key(earlier),
+                state=CONFIRMED,
+            )
+        )
+        assert connected.ok
+        assert connected.payload["link"]["state"] == CONFIRMED
+        saved = read_links(current).get(recording_key(earlier))
+        assert saved.state == CONFIRMED
+        assert saved.score == 0.0
+    finally:
+        runtime.shutdown()
+
+
+def test_series_materialization_requires_the_frozen_start_token(tmp_path):
+    current = _live_recording(tmp_path)
+    earlier = make_recording(
+        tmp_path,
+        "2025-01-10_09-00-00_remembered-review",
+        title="Remembered review",
+        summary="The earlier decision remains available.",
+        points=("Keep the delivery date",),
+    )
+    events = [
+        json.loads(line)
+        for line in (current / "transcript.jsonl").read_text().splitlines()
+    ]
+    token = "f" * 32
+    events[0]["prior_context_series"] = {
+        "series_id": "a" * 32,
+        "registry_revision": 1,
+        "start_token": token,
+        "members": [
+            {
+                "recording_key": recording_key(earlier),
+                "address_hint": earlier.name,
+                "date_hint": "2025-01-10T09:00:00",
+                "title": "Remembered review",
+                "verified": True,
+            }
+        ],
+    }
+    (current / "transcript.jsonl").write_text(
+        "".join(json.dumps(event) + "\n" for event in events)
+    )
+    runtime = RuntimeCoordinator(capture=_Capture(current), recordings_root=tmp_path)
+    runtime._state = RuntimeState.RECORDING
+    try:
+        stale = runtime.dispatch(_command("series_materialize", start_token="0" * 32))
+        assert not stale.ok
+        assert stale.error_code is RuntimeErrorCode.STALE
+        assert read_links(current).get(recording_key(earlier)) is None
+
+        materialized = runtime.dispatch(
+            _command("series_materialize", start_token=token)
+        )
+        assert materialized.ok
+        assert materialized.payload["complete"] is True
+        assert materialized.payload["linked"] == 1
+        assert read_links(current).get(recording_key(earlier)).state == CONFIRMED
+    finally:
+        runtime.shutdown()
+
+
+def test_series_materialization_reads_only_the_bounded_start_line(
+    tmp_path, monkeypatch
+):
+    current = _live_recording(tmp_path)
+    token = "f" * 32
+    frozen = {
+        "series_id": "a" * 32,
+        "registry_revision": 1,
+        "start_token": token,
+        "members": [],
+    }
+    transcript = current / "transcript.jsonl"
+    start = json.loads(transcript.read_bytes().splitlines()[0])
+    start["prior_context_series"] = frozen
+    transcript.write_bytes(
+        json.dumps(start, separators=(",", ":")).encode()
+        + b"\n"
+        + b"x" * (2 * 1024 * 1024)
+    )
+
+    class SnapshotOnlyCapture:
+        def annotation_snapshot(self):
+            return {"session_id": str(current), "annotations": [], "revision": 1}
+
+    read_limits = []
+    real_open = Path.open
+
+    class BoundedTranscriptReader:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            self.handle.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.handle.__exit__(*args)
+
+        def readline(self, limit=-1):
+            read_limits.append(limit)
+            return self.handle.readline(limit)
+
+        def read(self, *_args, **_kwargs):
+            raise AssertionError("series materialization read beyond the start line")
+
+    def guarded_open(path, *args, **kwargs):
+        handle = real_open(path, *args, **kwargs)
+        return BoundedTranscriptReader(handle) if Path(path) == transcript else handle
+
+    def forbidden_event_scan(_session_dir):
+        raise AssertionError("series materialization scanned the full event log")
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    monkeypatch.setattr(prior_context_runtime, "read_events", forbidden_event_scan)
+    runtime = RuntimeCoordinator(
+        capture=SnapshotOnlyCapture(), recordings_root=tmp_path
+    )
+    runtime._state = RuntimeState.RECORDING
+    try:
+        result = runtime.dispatch(_command("series_materialize", start_token=token))
+        assert result.ok
+        assert result.payload["complete"] is True
+        assert read_limits
+        assert all(
+            limit == prior_context_runtime.MAX_SESSION_START_EVENT_BYTES + 1
+            for limit in read_limits
+        )
     finally:
         runtime.shutdown()
 

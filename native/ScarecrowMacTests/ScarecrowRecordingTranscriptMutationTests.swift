@@ -14,6 +14,8 @@ final class ScarecrowRecordingTranscriptMutationTests: XCTestCase {
             var receipts: [ScarecrowRecordingMutationReceipt] = []
             var selectedVersion: String?
             var summary = "Generated summary"
+            var documentVersion = 3
+            var featureMetadata = Data()
         }
 
         private var stored: [String: Stored] = [:]
@@ -23,13 +25,17 @@ final class ScarecrowRecordingTranscriptMutationTests: XCTestCase {
         private var binding: [String: Any] = [:]
         private var holdNextEdit = false
         private var held: CheckedContinuation<Void, Never>?
+        var failNextSpeakerSplit = false
+        var failNextSpeakerSplitUnsupported = false
         var editCalls: [(String, [ScarecrowRecordingEntryEdit])] = []
+        var speakerSplitCalls: [(String, Int, String, [ScarecrowRecordingSpeakerSplitItem])] = []
         var inlineOperations: [String] = []
         var summarySubmissions: [(String, Int, String, String, String)] = []
 
-        init(_ row: ScarecrowMacRecordingRow, selectedVersion: String? = nil) {
+        init(_ row: ScarecrowMacRecordingRow, selectedVersion: String? = nil,
+             entry: ScarecrowRecordingEntry? = nil) {
             stored[row.canonicalDirectoryName] = Stored(
-                entries: [ScarecrowRecordingDetailTests.entry("Original words")],
+                entries: [entry ?? ScarecrowRecordingDetailTests.entry("Original words")],
                 selectedVersion: selectedVersion)
         }
 
@@ -41,7 +47,8 @@ final class ScarecrowRecordingTranscriptMutationTests: XCTestCase {
         func model() -> ScarecrowRecordingDetailViewModel {
             .init(load: { try self.document($0) }, edit: { try await self.apply($0, $1, $2, $3, $4) },
                   undo: { try await self.undo($0, $1, $2) },
-                  inlineOperation: { try await self.inline($0) })
+                  inlineOperation: { try await self.inline($0) },
+                  speakerSplit: { try await self.applySpeakerSplit($0, $1, $2, $3, $4) })
         }
 
         func holdNext() { holdNextEdit = true }
@@ -77,7 +84,64 @@ final class ScarecrowRecordingTranscriptMutationTests: XCTestCase {
             guard let value = stored[address] else { throw ScarecrowBridgeClientError.unavailable("Unknown recording") }
             return .init(sessionID: address, sourceSHA256: value.source, revision: value.revision,
                 entries: value.entries, receipts: value.receipts, summaryText: value.summary,
-                inputDigest: value.input, selectedSummaryVersionID: value.selectedVersion)
+                inputDigest: value.input, selectedSummaryVersionID: value.selectedVersion,
+                documentVersion: value.documentVersion, featureMetadataData: value.featureMetadata)
+        }
+
+        private func applySpeakerSplit(_ address: String, _ mutationID: String, _ revision: Int,
+                                       _ source: String, _ items: [ScarecrowRecordingSpeakerSplitItem]) async throws -> ScarecrowRecordingMutationReceipt {
+            speakerSplitCalls.append((address, revision, source, items))
+            if failNextSpeakerSplit {
+                failNextSpeakerSplit = false
+                throw ScarecrowBridgeClientError.commandFailed("stale", code: "stale")
+            }
+            if failNextSpeakerSplitUnsupported {
+                failNextSpeakerSplitUnsupported = false
+                throw ScarecrowBridgeClientError.unsupportedDocuments
+            }
+            guard var value = stored[address], value.revision == revision, value.source == source,
+                  let item = items.first, let entry = value.entries.first(where: { $0.id == item.entryID }),
+                  entry.sourceDigest == item.expectedDigest else {
+                throw ScarecrowBridgeClientError.commandFailed("stale", code: "stale")
+            }
+            snapshots[address, default: []].append(value)
+            let requestDigest = try ScarecrowRecordingIntent.digest([
+                "action": "speaker_split", "recording_id": address,
+                "items": items.map(\.toDictionary), "expected_revision": revision, "source_sha256": source,
+            ])
+            let scalars = Array(entry.originalText.unicodeScalars)
+            let parts: [[String: Any]]
+            if let boundary = item.atWords.first {
+                let tokenEnds = Self.wordEnds(in: scalars)
+                guard boundary > 0, boundary < tokenEnds.count else { throw ScarecrowBridgeClientError.invalidFrame }
+                let end = tokenEnds[boundary - 1]
+                parts = [["start": 0, "end": end, "speaker": item.speakers[0]],
+                         ["start": end, "end": scalars.count, "speaker": item.speakers[1]]]
+            } else {
+                parts = [["start": 0, "end": scalars.count, "speaker": item.speakers[0]]]
+            }
+            let feature: [String: Any] = ["text": "", "is_deleted": false, "line_index": -1,
+                "source_digest": "", "metadata_version": 1,
+                "value": ["version": 1, "splits": [entry.id: ["source_digest": entry.sourceDigest, "parts": parts]],
+                          "mixed_exclusions": []]]
+            value.featureMetadata = try JSONSerialization.data(withJSONObject: ["__human_speaker_splits_v1__": feature], options: [.sortedKeys])
+            value.documentVersion = 4; value.revision += 1; value.input = String(repeating: "d", count: 64)
+            let receipt = ScarecrowRecordingMutationReceipt(mutationID: mutationID,
+                revision: value.revision, sourceSHA256: source, timestamp: Date(), action: "speaker_split",
+                requestDigest: requestDigest, sessionID: address)
+            value.receipts.append(receipt); stored[address] = value
+            return receipt
+        }
+
+        private static func wordEnds(in scalars: [Unicode.Scalar]) -> [Int] {
+            var index = 0, ends: [Int] = []
+            while index < scalars.count {
+                while index < scalars.count && scalars[index].properties.isWhitespace { index += 1 }
+                let start = index
+                while index < scalars.count && !scalars[index].properties.isWhitespace { index += 1 }
+                if index > start { ends.append(index) }
+            }
+            return ends
         }
 
         private func apply(_ address: String, _ mutationID: String, _ revision: Int, _ source: String,
@@ -111,6 +175,7 @@ final class ScarecrowRecordingTranscriptMutationTests: XCTestCase {
             snapshots[address] = snapshots[address]?.isEmpty == true ? nil : snapshots[address]
             let intent = try ScarecrowRecordingIntent.undo(revision: revision, source: source)
             previous.revision = revision + 1
+            previous.documentVersion = max(previous.documentVersion, value.documentVersion)
             previous.receipts = value.receipts
             let receipt = ScarecrowRecordingMutationReceipt(mutationID: UUID().uuidString,
                 revision: revision + 1, sourceSHA256: source, timestamp: Date(), action: "undo",
@@ -256,5 +321,66 @@ final class ScarecrowRecordingTranscriptMutationTests: XCTestCase {
             XCTAssertEqual(request.4, "sealed_transcript")
             XCTAssertEqual(model.document?.selectedSummaryVersionID, selectedVersion)
         }
+    }
+
+    func testSavedSpeakerSplitUsesFeatureMutationAndKeepsDraftAcrossRejection() async throws {
+        let row = ScarecrowRecordingDetailTests.row()
+        let entry = ScarecrowRecordingEntry(id: "line_1", lineIndex: 0,
+            sourceDigest: String(repeating: "e", count: 64), entryType: "transcript", source: "sys",
+            elapsed: 12, timestamp: "2026-10-01T09:00:12Z", text: "Original words", originalText: "Original words")
+        let harness = Harness(row, entry: entry), model = harness.model()
+        await model.select(row)
+        XCTAssertTrue(model.canCorrectSpeakers(entry))
+
+        harness.failNextSpeakerSplit = true
+        let firstAttempt = await model.correctSpeakers(entry, atWordBoundary: 1, speakers: ["Avery", "Riley"])
+        XCTAssertFalse(firstAttempt)
+        XCTAssertTrue(harness.editCalls.isEmpty)
+        XCTAssertNil(model.document, "A stale source requires a reload before retry")
+        XCTAssertEqual(model.draft.speakerSplits[entry.id]?.boundary, 1)
+        XCTAssertEqual(model.draft.speakerSplits[entry.id]?.speakers, ["Avery", "Riley"])
+
+        await model.select(row)
+        let retry = await model.correctSpeakers(entry, atWordBoundary: 1, speakers: ["Avery", "Riley"])
+        XCTAssertTrue(retry)
+        XCTAssertEqual(harness.speakerSplitCalls.count, 2)
+        let sent = try XCTUnwrap(harness.speakerSplitCalls.last)
+        XCTAssertEqual(sent.3.first?.atWords, [1])
+        XCTAssertTrue(harness.editCalls.isEmpty)
+        XCTAssertTrue(model.draft.speakerSplits.isEmpty)
+        XCTAssertEqual(model.document?.documentVersion, 4)
+        let refreshedEntry = try XCTUnwrap(model.document?.entries.first)
+        let parts = model.document?.speakerSplitParts(for: refreshedEntry) ?? []
+        XCTAssertEqual(parts.map(\.speaker), ["Avery", "Riley"])
+        XCTAssertEqual(parts.map(\.text).joined(), entry.originalText)
+
+        await model.undo()
+        XCTAssertEqual(model.document?.documentVersion, 4, "Undo keeps the recording on the v4 schema")
+        XCTAssertTrue(model.document?.speakerSplitParts(for: refreshedEntry).isEmpty == true)
+        XCTAssertEqual(model.document?.entries.first?.originalText, entry.originalText)
+    }
+
+    func testUnsupportedSpeakerSplitKeepsDocumentAndDiscardableDraft() async throws {
+        let row = ScarecrowRecordingDetailTests.row()
+        let entry = ScarecrowRecordingEntry(id: "line_1", lineIndex: 0,
+            sourceDigest: String(repeating: "e", count: 64), entryType: "transcript", source: "sys",
+            elapsed: 12, timestamp: "2026-10-01T09:00:12Z", text: "Original words", originalText: "Original words")
+        let harness = Harness(row, entry: entry), model = harness.model()
+        await model.select(row)
+
+        harness.failNextSpeakerSplitUnsupported = true
+        let saved = await model.correctSpeakers(entry, atWordBoundary: 1, speakers: ["Avery", "Riley"])
+
+        XCTAssertFalse(saved)
+        XCTAssertEqual(model.document?.revision, 0)
+        XCTAssertEqual(model.draft.speakerSplits[entry.id]?.boundary, 1)
+        XCTAssertEqual(model.draft.speakerSplits[entry.id]?.speakers, ["Avery", "Riley"])
+        XCTAssertTrue(model.errorMessage?.contains("does not support saved speaker corrections") == true)
+        XCTAssertFalse(model.errorMessage?.contains("reconciliation") == true)
+        XCTAssertFalse(model.canExport, "The uncommitted correction must be discarded before export")
+
+        model.discardSpeakerSplitDraft(entryID: entry.id)
+        XCTAssertNotNil(model.document)
+        XCTAssertTrue(model.canExport, "Discarding the known no-mutation draft restores export")
     }
 }

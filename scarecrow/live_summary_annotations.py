@@ -41,6 +41,7 @@ from scarecrow.live_summary_requests import (
 from scarecrow.live_summary_roster import ATTRIBUTION_MAY_LAG
 from scarecrow.live_summary_sections import (
     _LIST_KEYS,
+    deduplicate_section_items,
     speaker_name_map,
     stamp_sections,
 )
@@ -463,7 +464,7 @@ class LiveSummaryAnnotationMixin:
                     self._annotation_dirty = True
                     continue
 
-                latest = deepcopy(self._stored_state or {})
+                latest = item_ids(deepcopy(self._stored_state or {}), "transcript")
                 baseline_overview = job["overview_source"]
                 latest_overview = str(latest.get("overview", ""))
                 rebased_overview = self._attribute_names(
@@ -487,6 +488,11 @@ class LiveSummaryAnnotationMixin:
                     self._annotation_dirty = True
                     return
                 for section in _LIST_KEYS:
+                    prior_texts = {
+                        item.get("id"): item.get("text")
+                        for item in latest.get(section, [])
+                        if isinstance(item, Mapping) and "id" in item
+                    }
                     updated = []
                     for value in latest.get(section, []) or []:
                         item = dict(value) if isinstance(value, Mapping) else value
@@ -502,7 +508,16 @@ class LiveSummaryAnnotationMixin:
                                 latest_names,
                             )
                         updated.append(item)
-                    latest[section] = updated
+                    modified_ids = {
+                        item["id"]
+                        for item in updated
+                        if isinstance(item, Mapping)
+                        and "id" in item
+                        and item.get("text") != prior_texts.get(item["id"])
+                    }
+                    latest[section] = deduplicate_section_items(
+                        updated, rewritten_ids=modified_ids
+                    )
                 self._stored_state = latest
                 self._context_applied_signature = job["signature"]
                 self._context_applied_evidence_ids = tuple(

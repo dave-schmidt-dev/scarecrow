@@ -83,7 +83,10 @@ def source_rows(spec: dict, snapshot: dict) -> list[dict]:
     rows = []
     for source in spec["sources"]:
         entry = entries[source["entry_id"]]
-        rows.append({**source, "text": entry["text"][source["start"] : source["end"]]})
+        text_key = "original_text" if source.get("projection") == "original" else "text"
+        rows.append(
+            {**source, "text": entry[text_key][source["start"] : source["end"]]}
+        )
     from .connected_sources import model_row
 
     rows.extend(map(model_row, spec.get("connected_sources", ())))
@@ -135,7 +138,7 @@ def prepare_spec(
         for entry in projection["entries"]
         if entry.get("annotation_id")
     }
-    sources, seen, markers = [], set(), []
+    sources, seen, ranges_by_entry, markers = [], set(), {}, []
     for event in events:
         if event.get("type") not in ("transcript", "note"):
             if event.get("type") in ("pause", "resume", "mute", "unmute", "divider"):
@@ -155,33 +158,78 @@ def prepare_spec(
         text = event.get("text", "")
         if not text.strip():
             continue
-        if counts[event.get("_source_entry_digest")] > 1:
+        source_range = event.get("_source_range")
+        parent_id = event.get("_sidecar_entry_id")
+        split_child = isinstance(source_range, dict)
+        if not split_child and counts[event.get("_source_entry_digest")] > 1:
             return {"mode": "uncited", "reason": "ambiguous_source"}
         entry = (
-            by_id.get(event.get("_sidecar_entry_id"))
-            or by_source.get(event.get("_source_entry_digest"))
-            or by_annotation.get(event.get("annotation_id"))
+            by_id.get(parent_id) if split_child and isinstance(parent_id, str) else None
         )
-        if entry is None or entry.get("is_deleted") or entry["text"] != text:
+        if entry is None:
+            entry = (
+                by_id.get(event.get("_sidecar_entry_id"))
+                or by_source.get(event.get("_source_entry_digest"))
+                or by_annotation.get(event.get("annotation_id"))
+            )
+        if entry is None or entry.get("is_deleted"):
             return {"mode": "uncited", "reason": "unsupported_source"}
-        if entry["entry_id"] in seen:
-            return {"mode": "uncited", "reason": "ambiguous_source"}
-        seen.add(entry["entry_id"])
         if len(text.encode()) > MAX_SOURCE_TEXT_BYTES:
             return {"mode": "uncited", "reason": "source_capacity"}
+        if split_child:
+            start, end = source_range.get("start"), source_range.get("end")
+            if (
+                entry.get("entry_type") != "transcript"
+                or entry.get("source_digest") != event.get("_source_entry_digest")
+                or entry.get("text") != entry.get("original_text")
+                or type(start) is not int
+                or type(end) is not int
+                or start < 0
+                or end <= start
+                or end > len(entry["original_text"])
+                or entry["original_text"][start:end] != text
+            ):
+                return {"mode": "uncited", "reason": "unsupported_source"}
+            prior_ranges = ranges_by_entry.setdefault(entry["entry_id"], [])
+            if any(
+                start < old_end and end > old_start
+                for old_start, old_end in prior_ranges
+            ):
+                return {"mode": "uncited", "reason": "ambiguous_source"}
+            prior_ranges.append((start, end))
+            projection_kind, provenance = "original", "original"
+        else:
+            if entry["text"] != text:
+                return {"mode": "uncited", "reason": "unsupported_source"}
+            projection_kind, provenance = "effective", None
+        identity = (
+            (entry["entry_id"], start, end) if split_child else (entry["entry_id"],)
+        )
+        if identity in seen:
+            return {"mode": "uncited", "reason": "ambiguous_source"}
+        seen.add(identity)
         changed = text != entry["original_text"]
         addition = entry.get("is_sidecar_addition", False)
-        if changed and not entry.get("is_modified") and not addition:
+        if (
+            not split_child
+            and changed
+            and not entry.get("is_modified")
+            and not addition
+        ):
             return {"mode": "uncited", "reason": "unsupported_projection"}
-        start = len(text) - len(text.lstrip())
+        if not split_child:
+            start = len(text) - len(text.lstrip())
+            end = len(text.rstrip())
         sources.append(
             {
                 "source_id": "src-" + str(len(sources)),
                 "entry_id": entry["entry_id"],
-                "projection": "effective",
+                "projection": projection_kind,
                 "start": start,
-                "end": len(text.rstrip()),
-                "provenance": "human_addition"
+                "end": end,
+                "provenance": provenance
+                if split_child
+                else "human_addition"
                 if addition
                 else "human_correction"
                 if changed

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 
@@ -137,16 +138,119 @@ def test_live_block_skips_a_recording_without_a_current_signature(tmp_path):
     assert live_prior_block(current) == ""
 
 
+def test_live_block_reports_confirmed_links_deferred_by_shared_deadline(
+    tmp_path, monkeypatch
+):
+    current, first = _library(tmp_path)
+    second = make_recording(
+        tmp_path,
+        "2026-10-11_09-00-00_second-prior",
+        title="Second earlier review",
+        summary="A second cached prior decision.",
+        points=("Keep the approval",),
+    )
+    assert signature_for(store_for(tmp_path), second) is not None
+    _confirm(current, first)
+    _confirm(current, second)
+    clock_value = [0.0]
+
+    def resolve_one_then_exhaust(root, key, address, *, deadline, clock):
+        if key == recording_key(first):
+            return first
+        clock_value[0] = deadline + 0.01
+        return None
+
+    monkeypatch.setattr(live_summary_prior, "resolve", resolve_one_then_exhaust)
+    block, complete, deferred = live_summary_prior._live_prior_block_result(
+        current, deadline_s=1.0, clock=lambda: clock_value[0]
+    )
+
+    assert complete is False
+    assert deferred == 1
+    assert "Freeze the vendor list" in block
+
+
+def test_scheduler_retries_incomplete_prior_context_without_sidecar_change(
+    tmp_path, monkeypatch, caplog
+):
+    current, earlier = _library(tmp_path)
+    _confirm(current, earlier)
+    scheduler, *_ = bound(current)
+    clock_value = [0.0]
+    calls = []
+
+    def staged_result(_directory):
+        calls.append(None)
+        if len(calls) == 1:
+            return "partial prior block", False, 1
+        return "complete prior block", True, 0
+
+    monkeypatch.setattr(live_summary_prior, "monotonic", lambda: clock_value[0])
+    monkeypatch.setattr(live_summary_prior, "_live_prior_block_result", staged_result)
+
+    scheduler._poll_prior_context()
+    assert scheduler._prior_block == "partial prior block"
+    assert scheduler._prior_incomplete is True
+    scheduler._poll_prior_context()
+    assert len(calls) == 1
+
+    clock_value[0] = live_summary_prior.PRIOR_CONTEXT_RETRY_SECONDS
+    scheduler._poll_prior_context()
+    assert len(calls) == 2
+    assert scheduler._prior_block == "complete prior block"
+    assert scheduler._prior_incomplete is False
+    assert "deferred 1 confirmed link(s)" in caplog.text
+
+
+def test_prior_context_banner_actions_remain_nonfocusable():
+    source_path = (
+        Path(__file__).parents[1]
+        / "native/ScarecrowMac/Views/ScarecrowPriorContextBanner.swift"
+    )
+    source = source_path.read_text(encoding="utf-8")
+    suggestion = source.split("private func suggestionRow", 1)[1].split(
+        "private func manualCandidateRow", 1
+    )[0]
+    manual = source.split("private func manualCandidateRow", 1)[1].split(
+        "private var selectionBinding", 1
+    )[0]
+
+    def buttons(section):
+        lines = section.splitlines()
+        starts = [
+            index
+            for index, line in enumerate(lines)
+            if line.lstrip().startswith(("Button(", "Button {"))
+        ]
+        return [
+            "\n".join(
+                lines[
+                    start : starts[offset + 1]
+                    if offset + 1 < len(starts)
+                    else len(lines)
+                ]
+            )
+            for offset, start in enumerate(starts)
+        ]
+
+    suggestion_buttons = buttons(suggestion)
+    manual_buttons = buttons(manual)
+    assert len(suggestion_buttons) == 4
+    assert len(manual_buttons) == 2
+    assert all(".focusable(false)" in button for button in suggestion_buttons)
+    assert all(".focusable(false)" in button for button in manual_buttons)
+
+
 def test_scheduler_appends_block_and_rereads_only_on_sidecar_change(
     tmp_path, monkeypatch
 ):
     current, earlier = _library(tmp_path)
     scheduler, *_ = bound(current)
     calls = []
-    real = live_summary_prior.live_prior_block
+    real = live_summary_prior._live_prior_block_result
     monkeypatch.setattr(
         live_summary_prior,
-        "live_prior_block",
+        "_live_prior_block_result",
         lambda directory: calls.append(directory) or real(directory),
     )
     baseline = scheduler._meeting_system_prompt(PASS_A_SYSTEM)

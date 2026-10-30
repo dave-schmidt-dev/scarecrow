@@ -112,7 +112,8 @@ def test_hello_ack_advertises_every_swift_gated_capability() -> None:
 
 
 @pytest.mark.parametrize(
-    "versions,selected", [(None, 2), ([1], 1), ([1, 2], 2), ([2, 3], 3), ([3, 4], 3)]
+    "versions,selected",
+    [(None, 2), ([1], 1), ([1, 2], 2), ([2, 3], 3), ([3, 4], 4)],
 )
 def test_common_version(versions, selected):
     hello = {} if versions is None else {"recording_document_versions": versions}
@@ -123,7 +124,7 @@ def test_common_version(versions, selected):
 
 @pytest.mark.parametrize(
     "values",
-    [[], [True], [False, 3], ["3"], [3, 3], [0], [256], [4], list(range(1, 10))],
+    [[], [True], [False, 3], ["3"], [3, 3], [0], [256], [5], list(range(1, 10))],
 )
 def test_malformed_or_future_advertisements(values):
     with pytest.raises(BridgeProtocolError):
@@ -173,6 +174,32 @@ def test_legacy_reader_receives_anchored_original_only():
     assert message["payload"]["entries"][0]["text"] == "edited"
 
 
+def test_v3_reader_sees_v4_source_only_without_split_feature_metadata():
+    message = {
+        "command": "recording_read",
+        "payload": {
+            "document_version": 4,
+            "entries": [
+                {
+                    "line_index": 0,
+                    "source_digest": "anchor",
+                    "original_text": "source text",
+                    "text": "first part",
+                    "speaker": "Mira",
+                }
+            ],
+            "feature_metadata": {"__human_speaker_splits_v1__": {"value": {}}},
+            "participant_metadata": {"participants": []},
+        },
+    }
+    response = compatible_response(message, 3)
+    assert response["payload"]["is_read_only"] is True
+    assert response["payload"]["entries"][0]["text"] == "source text"
+    assert "feature_metadata" not in response["payload"]
+    assert "participant_metadata" not in response["payload"]
+    assert message["payload"]["entries"][0]["text"] == "first part"
+
+
 def test_v3_socket_negotiation_fences_stale_epoch(tmp_path):
     runtime = RuntimeCoordinator(capture=_BridgeCapture(), recordings_root=tmp_path)
     server = NativeBridgeServer(
@@ -190,12 +217,12 @@ def test_v3_socket_negotiation_fences_stale_epoch(tmp_path):
                 {
                     "type": "hello",
                     "versions": [1],
-                    "recording_document_versions": [1, 2, 3],
+                    "recording_document_versions": [1, 2, 3, 4],
                 }
             )
         )
         ack = recv_frame(peer)
-        assert ack["recording_document_version"] == 3
+        assert ack["recording_document_version"] == 4
         peer.sendall(
             encode_frame(
                 {
@@ -223,7 +250,11 @@ def test_legacy_reader_cannot_mutate_v3_or_leak_corrected_search():
         load_document=lambda address: SimpleNamespace(document_version=3)
     )
     runtime = SimpleNamespace(document_store=store)
-    frame = {"command": "recording_edit", "payload": {"session_id": "synthetic"}}
+    frame = {
+        "command": "recording_edit",
+        "payload": {"session_id": "synthetic"},
+        "recording_document_epoch": "epoch",
+    }
     assert request_feature_error(frame, 2, "epoch", runtime)
     response = compatible_response(
         {
@@ -244,6 +275,21 @@ def test_legacy_reader_cannot_mutate_v3_or_leak_corrected_search():
     assert (
         response["payload"]["results"] == []
         and response["payload"]["incomplete"] is True
+    )
+
+
+def test_v3_client_cannot_mutate_v4_document():
+    store = SimpleNamespace(
+        load_document=lambda address: SimpleNamespace(document_version=4)
+    )
+    runtime = SimpleNamespace(document_store=store)
+    frame = {
+        "command": "recording_edit",
+        "payload": {"session_id": "synthetic"},
+        "recording_document_epoch": "epoch",
+    }
+    assert "original source is read-only" in request_feature_error(
+        frame, 3, "epoch", runtime
     )
 
 
@@ -278,6 +324,30 @@ def test_legacy_search_filters_only_known_incompatible_versions_without_loading(
     assert response["payload"]["incomplete"] is True
 
 
+def test_v3_search_keeps_v3_corrected_hits_and_filters_only_v4():
+    hits = [
+        {
+            "address": "v3-recording",
+            "document_version": 3,
+            "snippet": "corrected v3 snippet",
+            "is_corrected": True,
+        },
+        {
+            "address": "v4-recording",
+            "document_version": 4,
+            "snippet": "corrected v4 snippet",
+            "is_corrected": True,
+        },
+    ]
+    response = compatible_response(
+        {"command": "recording_search", "payload": {"results": hits}}, 3
+    )
+
+    assert response["payload"]["results"] == [hits[0]]
+    assert response["payload"]["incomplete"] is True
+    assert hits[0]["snippet"] == "corrected v3 snippet"
+
+
 def test_human_draft_requires_schema3_current_epoch_before_dispatch():
     calls = []
     runtime = SimpleNamespace(
@@ -294,7 +364,7 @@ def test_human_draft_requires_schema3_current_epoch_before_dispatch():
         assert request_feature_error(frame, selected, "current", runtime)
     assert request_feature_error(frame, 3, "old-epoch", runtime)
     assert request_feature_error(frame, 3, "current", runtime) is None
-    assert calls == []
+    assert calls == ["synthetic"]
 
 
 # The exact envelope ScarecrowBridgeFrameParser.command sends: ``protocol`` is

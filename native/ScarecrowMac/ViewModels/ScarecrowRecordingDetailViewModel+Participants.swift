@@ -20,7 +20,7 @@ extension ScarecrowRecordingDetailViewModel {
         return rows
     }
     func saveArchiveParticipants(_ rows: ScarecrowParticipantRows, bridge: any ScarecrowBridgeServing) async throws {
-        guard canEdit, !hasDraft, let row, let document, [1, 2, 3].contains(document.documentVersion) else {
+        guard canEdit, !hasDraft, let row, let document, [1, 2, 3, 4].contains(document.documentVersion) else {
             throw ScarecrowBridgeClientError.unsupportedDocuments
         }
         let id = row.canonicalDirectoryName

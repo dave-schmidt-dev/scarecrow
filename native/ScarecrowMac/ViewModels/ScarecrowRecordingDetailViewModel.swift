@@ -7,6 +7,7 @@ import SwiftUI
 final class ScarecrowRecordingDetailViewModel: ObservableObject {
     typealias Load = (String) async throws -> ScarecrowRecordingDocument
     typealias Edit = (String, String, Int, String, [ScarecrowRecordingEntryEdit]) async throws -> ScarecrowRecordingMutationReceipt
+    typealias SpeakerSplit = (String, String, Int, String, [ScarecrowRecordingSpeakerSplitItem]) async throws -> ScarecrowRecordingMutationReceipt
     typealias Undo = (String, Int, String) async throws -> ScarecrowRecordingMutationReceipt
     typealias SummaryList = (String, Int, String) async throws -> ScarecrowSummaryVersionList
     typealias SummaryRead = (ScarecrowSummaryVersionList, String) async throws -> ScarecrowSummaryVersionPreview
@@ -22,6 +23,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
         var baseSHA: String?
         var retryRejected = false
         var pendingEdits: [ScarecrowRecordingEntryEdit] = []
+        var speakerSplits: [String: ScarecrowRecordingSpeakerSplitDraft] = [:]
     }
     private struct PendingSummarySelection {
         let mutationID: String
@@ -90,6 +92,7 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     var namespace = "synthetic"
     var load: Load
     var edit: Edit
+    var speakerSplitOperation: SpeakerSplit?
     var undoOperation: Undo
     private var summaryListOperation: SummaryList?
     private var summaryReadOperation: SummaryRead?
@@ -110,6 +113,8 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             expectedRevision: $2, expectedSourceSHA256: $3, edits: $4, acknowledgeNonundoable: true) }
         edit = { try await client.applyEdits(sessionID: $0, mutationID: $1,
             expectedRevision: $2, expectedSourceSHA256: $3, edits: $4) }
+        speakerSplitOperation = { try await client.applySpeakerSplits(sessionID: $0, mutationID: $1,
+            expectedRevision: $2, expectedSourceSHA256: $3, items: $4) }
         undoOperation = { try await client.undo(sessionID: $0, expectedRevision: $1,
             expectedSourceSHA256: $2) }
         summaryListOperation = { try await client.listSummaryVersions(sessionID: $0,
@@ -127,8 +132,9 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
     init(load: @escaping Load, edit: @escaping Edit, undo: @escaping Undo,
          summaryList: SummaryList? = nil, summaryRead: SummaryRead? = nil,
          summarySelect: SummarySelect? = nil, summaryRequests: SummaryRequests? = nil,
-         inlineOperation: InlineOperation? = nil) {
+         inlineOperation: InlineOperation? = nil, speakerSplit: SpeakerSplit? = nil) {
         self.load = load; self.edit = edit; undoOperation = undo
+        speakerSplitOperation = speakerSplit
         self.inlineOperation = inlineOperation
         summaryListOperation = summaryList; summaryReadOperation = summaryRead
         summarySelectOperation = summarySelect; summaryRequestsOperation = summaryRequests
@@ -140,13 +146,14 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             && document.correctionStateAvailable && document.historyComplete
             && !document.sourceSHA256.isEmpty && !isLoading && !isSaving
             && draft.mutationID == nil && !isSelectingSummaryVersion && !hasPendingSummarySelection
-            && !summarySelectionNeedsReload && inlineDraft == nil
+            && !summarySelectionNeedsReload && inlineDraft == nil && draft.speakerSplits.isEmpty
     }
-    var hasDraft: Bool { inlineDraft != nil || !draft.texts.isEmpty || !draft.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.mutationID != nil }
+    var hasDraft: Bool { inlineDraft != nil || !draft.texts.isEmpty || !draft.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.mutationID != nil || !draft.speakerSplits.isEmpty }
     var canExport: Bool {
         document != nil && document?.hasConflict == false && document?.correctionStateAvailable == true
             && document?.historyComplete == true && !isLoading && !isSaving && draft.mutationID == nil
             && !isSelectingSummaryVersion && !hasPendingSummarySelection && !summarySelectionNeedsReload && inlineDraft == nil
+            && draft.speakerSplits.isEmpty
     }
     var canRetrySave: Bool {
         row?.processingState == .complete && draft.mutationID != nil && !draft.pendingEdits.isEmpty
@@ -204,6 +211,8 @@ final class ScarecrowRecordingDetailViewModel: ObservableObject {
             expectedRevision: $2, expectedSourceSHA256: $3, edits: $4, acknowledgeNonundoable: true) }
         edit = { try await client.applyEdits(sessionID: $0, mutationID: $1,
             expectedRevision: $2, expectedSourceSHA256: $3, edits: $4) }
+        speakerSplitOperation = { try await client.applySpeakerSplits(sessionID: $0, mutationID: $1,
+            expectedRevision: $2, expectedSourceSHA256: $3, items: $4) }
         undoOperation = { try await client.undo(sessionID: $0, expectedRevision: $1, expectedSourceSHA256: $2) }
         summaryListOperation = { try await client.listSummaryVersions(sessionID: $0,
             expectedRevision: $1, expectedInputDigest: $2) }

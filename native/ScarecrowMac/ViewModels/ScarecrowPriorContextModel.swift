@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 // FEAT-PRIOR-CONTEXT P5/P6: connected earlier recordings. Wire shapes follow
@@ -67,11 +68,23 @@ public struct ScarecrowPriorContextSuggestions: Equatable, Sendable {
     public let recordingKey: String
     public let suggestions: [ScarecrowPriorContextCandidate]
     public let complete: Bool
+    public let reason: String
+    public let eligibleCount: Int
+    public let lowScoreCount: Int
+    public let bestScore: Double
+    public let bestFamilies: [String]
 
-    public init(recordingKey: String, suggestions: [ScarecrowPriorContextCandidate], complete: Bool) {
+    public init(recordingKey: String, suggestions: [ScarecrowPriorContextCandidate], complete: Bool,
+                reason: String = "unknown", eligibleCount: Int = 0, lowScoreCount: Int = 0,
+                bestScore: Double = 0, bestFamilies: [String] = []) {
         self.recordingKey = recordingKey
         self.suggestions = suggestions
         self.complete = complete
+        self.reason = reason
+        self.eligibleCount = eligibleCount
+        self.lowScoreCount = lowScoreCount
+        self.bestScore = bestScore
+        self.bestFamilies = bestFamilies
     }
 }
 
@@ -109,6 +122,13 @@ public protocol ScarecrowPriorContextService: AnyObject {
     func list(address: String?) async throws -> ScarecrowPriorContextLinks
     func remove(address: String?, expectedRecordingKey: String,
                 targetKey: String) async throws -> ScarecrowPriorContextMutation
+    func listSeries() async throws -> ScarecrowPriorContextSeriesCatalog
+    func createSeries(name: String, expectedRevision: Int) async throws -> ScarecrowPriorContextSeriesCatalog
+    func setDefaultSeries(_ seriesID: String?, expectedRevision: Int) async throws -> ScarecrowPriorContextSeriesCatalog
+    func setSeriesEnabled(_ enabled: Bool, seriesID: String, expectedRevision: Int) async throws -> ScarecrowPriorContextSeriesCatalog
+    func stageSeries(seriesID: String, expectedRevision: Int) async throws -> ScarecrowPriorContextSeriesStage
+    func browse(address: String?, limit: Int) async throws -> ScarecrowPriorContextBrowse
+    func materializeSeries(startToken: String) async throws -> ScarecrowPriorContextMaterialization
 }
 
 /// The "Suggest connected recordings" preference (default on).
@@ -131,6 +151,7 @@ public final class ScarecrowPriorContextModel: ObservableObject {
     @Published public private(set) var suggestion: ScarecrowPriorContextCandidate?
     @Published public private(set) var isDeciding = false
     @Published public private(set) var errorMessage: String?
+    @Published public private(set) var discoveryMessage: String?
     @Published public private(set) var recordingKey: String?
 
     public var isSupported: Bool {
@@ -141,6 +162,8 @@ public final class ScarecrowPriorContextModel: ObservableObject {
     }
     private let service: ScarecrowPriorContextService
     private let defaults: UserDefaults
+    public let seriesModel: ScarecrowPriorContextSeriesModel
+    private var seriesModelObservation: AnyCancellable?
     private let now: () -> Date
     private var active = false
     private var hiddenKeys: Set<String> = []
@@ -154,7 +177,13 @@ public final class ScarecrowPriorContextModel: ObservableObject {
         self.isSupported = isSupported
         self.defaults = defaults
         self.now = now
+        let seriesModel = ScarecrowPriorContextSeriesModel(service: service, isSupported: isSupported)
+        self.seriesModel = seriesModel
         service.isSupported = isSupported
+        self.seriesModelObservation = seriesModel.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        if isSupported { Task { await seriesModel.refresh() } }
     }
 
     var isEnabled: Bool { isSupported && ScarecrowPriorContextPreference.isEnabled(defaults) }
@@ -163,10 +192,14 @@ public final class ScarecrowPriorContextModel: ObservableObject {
     public func captureStarted() {
         invalidateContext()
         active = true
+        seriesModel.captureStarted()
     }
 
     /// A capture ended or the connection/capability context turned over.
-    public func captureEnded() { invalidateContext() }
+    public func captureEnded() {
+        invalidateContext()
+        seriesModel.captureEnded()
+    }
 
     /// Rebind after a bridge connection or namespace change. The caller may
     /// keep a still-active capture eligible, but no prior identity survives.
@@ -177,6 +210,7 @@ public final class ScarecrowPriorContextModel: ObservableObject {
             self.isSupported = isSupported
         }
         active = isSupported && captureIsActive
+        seriesModel.contextChanged(isSupported: isSupported, captureIsActive: captureIsActive)
     }
 
     /// Name, Context or Participants was successfully saved: debounce a poll.
@@ -209,17 +243,50 @@ public final class ScarecrowPriorContextModel: ObservableObject {
     public func connect() async { await decide(.confirmed) }
     public func notRelated() async { await decide(.denied) }
 
+    /// Refresh the manual candidate list and save a chosen eligible earlier call.
+    public func connectManually(_ candidate: ScarecrowPriorContextCandidate) async {
+        await decideManually(candidate, state: .confirmed)
+    }
+
+    public func notRelatedManually(_ candidate: ScarecrowPriorContextCandidate) async {
+        await decideManually(candidate, state: .denied)
+    }
+
+    private func decideManually(_ candidate: ScarecrowPriorContextCandidate,
+                               state: ScarecrowPriorContextLink.State) async {
+        guard let key = recordingKey, !isDeciding else { return }
+        isDeciding = true
+        errorMessage = nil
+        let token = generation
+        defer { if token == generation { isDeciding = false } }
+        do {
+            let response = try await service.decide(
+                address: nil, expectedRecordingKey: key, candidate: candidate, state: state)
+            guard token == generation, recordingKey == key, response.recordingKey == key else { return }
+            suggestion = nil
+            discoveryMessage = "Connected-recording choice saved."
+        } catch {
+            guard token == generation, recordingKey == key else { return }
+            errorMessage = "Couldn't save. Try again."
+        }
+    }
+
     func refresh(token: Int) async {
         guard active, isEnabled, suggestion == nil, !isDeciding, token == generation else { return }
         let response: ScarecrowPriorContextSuggestions
         do {
             response = try await service.suggest(address: nil, limit: 3)
         } catch {
+            guard active, token == generation else { return }
+            discoveryMessage = isSupported
+                ? "Earlier recordings could not be checked. Try Browse earlier recordings."
+                : "This recorder does not support connected recordings."
             return  // a missed poll is retried on the next save or growth tick
         }
         guard active, token == generation, suggestion == nil else { return }
         guard adoptIdentity(response.recordingKey, token: token) else { return }
         suggestion = response.suggestions.first { !hiddenKeys.contains($0.targetKey) }
+        discoveryMessage = Self.discoveryStatus(response)
     }
 
     private func decide(_ state: ScarecrowPriorContextLink.State) async {
@@ -262,6 +329,19 @@ public final class ScarecrowPriorContextModel: ObservableObject {
         suggestion = nil
         isDeciding = false
         errorMessage = nil
+        discoveryMessage = nil
+    }
+
+    private static func discoveryStatus(_ response: ScarecrowPriorContextSuggestions) -> String? {
+        guard response.suggestions.isEmpty else { return nil }
+        if !response.complete { return "Still checking earlier recordings. Browse results are partial." }
+        switch response.reason {
+        case "no_eligible_candidates": return "No completed earlier recordings are eligible."
+        case "low_score":
+            return "No likely match. The strongest score was \(Int(response.bestScore * 100))% across \(response.bestFamilies.count) signal types."
+        case "no_signature": return "Earlier recordings are eligible, but their summaries are not ready for matching."
+        default: return response.eligibleCount == 0 ? "No eligible earlier recordings were found." : "No likely match. Browse eligible earlier recordings."
+        }
     }
 }
 

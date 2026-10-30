@@ -324,18 +324,21 @@ class Config:
         )
     )
 
-    # System audio VAD — Process Tap values (2026-04-07).
-    # Process Tap level varies with system volume slider, so absolute RMS
-    # thresholds are inherently fragile. These are set high enough to work
-    # at normal listening volumes (~50-75%). TODO: relative energy VAD.
+    # System audio VAD — Process Tap values.
+    # Normal drains use a bounded noise-relative boundary. Device refresh keeps
+    # the PM-8 threshold and ratio gate for valid energies; malformed input
+    # fails closed.
     SYS_GAIN: float = 1.0  # Process Tap signal is well-scaled; no attenuation needed
-    SYS_VAD_SILENCE_THRESHOLD: float = 0.01  # tuned via sweep (2026-04-09)
+    SYS_VAD_SILENCE_THRESHOLD: float = 0.002  # lower bound for normal relative VAD
+    SYS_VAD_MAX_THRESHOLD: float = 0.010  # upper bound for noise-relative threshold
+    SYS_VAD_REFRESH_SILENCE_THRESHOLD: float = 0.010  # preserved PM-8 baseline
     SYS_VAD_MIN_SILENCE_MS: int = 1250  # tuned via sweep (2026-04-09)
     SYS_VAD_MIN_BUFFER_SECONDS: float = 2.0
     SYS_VAD_MAX_BUFFER_SECONDS: int = 5  # hard drain for responsive continuous speech
     SYS_VAD_MIN_SPEECH_RATIO: float = (
         0.05  # reject silence-only buffers (e.g. paused audio)
     )
+    SYS_VAD_MAX_STATIONARY_ENERGY: float = 0.010  # stationary noise ceiling
 
     # Writer thread queue size (bounded to prevent unbounded memory growth)
     # ~12.5 seconds of audio at 48kHz with 1024-sample blocks

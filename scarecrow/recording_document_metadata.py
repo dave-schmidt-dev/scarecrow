@@ -1,6 +1,7 @@
 """Closed correction metadata validation, separated from projection logic."""
 
 from .recording_document import DocumentCorruptError
+from .recording_document_split_metadata import HUMAN_SPEAKER_SPLITS_KEY
 
 VOICE_KEY = "__recording_voices_v1__"
 SUMMARY_KEY = "__selected_summary_v1__"
@@ -8,7 +9,10 @@ ROSTER_NAMES_KEY = "__recording_roster_names_v1__"
 PARTICIPANTS_KEY = "__participants_v1__"
 HUMAN_DRAFTS_KEY = "__human_drafts_v1__"
 AUTOMATIC_PROVENANCE_KEY = "__automatic_provenance_v1__"
+
 FEATURE_KEYS = frozenset({PARTICIPANTS_KEY, HUMAN_DRAFTS_KEY, AUTOMATIC_PROVENANCE_KEY})
+V4_FEATURE_KEYS = frozenset({HUMAN_SPEAKER_SPLITS_KEY})
+ALL_FEATURE_KEYS = FEATURE_KEYS | V4_FEATURE_KEYS
 
 
 def scope_key(run_id, segment_id, source, cluster):
@@ -26,7 +30,7 @@ def validate_projection_metadata(key: str, correction: object) -> None:
         or not isinstance(correction.get("value"), dict)
     ):
         raise DocumentCorruptError("unsupported recording metadata")
-    if key in FEATURE_KEYS:
+    if key in ALL_FEATURE_KEYS:
         if set(correction) != {
             "text",
             "is_deleted",
@@ -46,7 +50,7 @@ def validate_projection_metadata(key: str, correction: object) -> None:
             raise DocumentCorruptError("invalid recording metadata anchor")
     import json
 
-    if key in FEATURE_KEYS and len(json.dumps(correction).encode()) > 128 * 1024:
+    if key in ALL_FEATURE_KEYS and len(json.dumps(correction).encode()) > 128 * 1024:
         raise DocumentCorruptError("recording metadata exceeds bounded wire size")
     value = correction["value"]
     if key == PARTICIPANTS_KEY:
@@ -74,6 +78,11 @@ def validate_projection_metadata(key: str, correction: object) -> None:
             or not isinstance(value["entries"], dict)
         ):
             raise DocumentCorruptError("invalid automatic provenance metadata")
+        return
+    if key == HUMAN_SPEAKER_SPLITS_KEY:
+        from .recording_document_split_metadata import validate_split_metadata
+
+        validate_split_metadata(value)
         return
     if key == ROSTER_NAMES_KEY:
         members, lines = value.get("members"), value.get("entries")
@@ -153,5 +162,5 @@ def feature_metadata(corrections: dict) -> dict:
     return {
         key: value
         for key, value in corrections.items()
-        if key in FEATURE_KEYS and key != PARTICIPANTS_KEY
+        if key in ALL_FEATURE_KEYS and key != PARTICIPANTS_KEY
     }

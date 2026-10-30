@@ -289,6 +289,10 @@ class SystemAudioCapture(
         """
         return self._transcription_buffer.drain_buffer_with_energies()
 
+    def transcription_energies_snapshot(self) -> tuple[float, ...]:
+        """Return buffered RMS values without exposing or draining buffered PCM."""
+        return self._transcription_buffer.energies_snapshot()
+
     def drain_buffer_with_spans(self):
         """Flush-all drain paired atomically with its frozen source span map."""
         drain = self._transcription_buffer.drain_buffer_with_spans()
@@ -296,7 +300,7 @@ class SystemAudioCapture(
 
     def drain_to_silence_with_spans(
         self,
-        silence_threshold: float = 0.01,
+        silence_threshold: float = 0.002,
         min_silence_ms: int = 750,
         max_buffer_seconds: float = 30,
         min_buffer_seconds: float = 0.5,
@@ -312,7 +316,7 @@ class SystemAudioCapture(
 
     def drain_to_silence(
         self,
-        silence_threshold: float = 0.01,
+        silence_threshold: float = 0.002,
         min_silence_ms: int = 750,
         max_buffer_seconds: float = 30,
         min_buffer_seconds: float = 0.5,

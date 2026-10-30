@@ -9,7 +9,7 @@ from itertools import pairwise
 
 from .live_speaker_changes import active_ops, select_speech_window, unit
 from .live_speaker_labels import append_ops, fold, journal_transaction, read_ops
-from .live_speaker_reply_split import word_span
+from .live_speaker_reply_split import validated_word_spans
 from .live_speaker_roster import active_members
 from .live_speaker_roster_detection import (
     ROSTER_CHANGE,
@@ -35,18 +35,10 @@ def _word_spans(
         boundaries = validate_at_words(at_words)
     except ValueError:
         return None
-    if not words or boundaries[-1] >= len(words):
+    spans = validated_word_spans(words, duration)
+    if spans is None or boundaries[-1] >= len(spans):
         return None
-    spans = [word_span(word) for word in words]
-    if any(span is None for span in spans):
-        return None
-    clean = [span for span in spans if span is not None]
-    if any(
-        end > duration or (index and start < clean[index - 1][0])
-        for index, (start, end) in enumerate(clean)
-    ):
-        return None
-    return clean, boundaries
+    return spans, boundaries
 
 
 def _parent_is_splittable(ops, entries, entry_id: str) -> bool:

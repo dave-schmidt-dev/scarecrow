@@ -6,6 +6,21 @@ import ScarecrowShared
 /// Sends one live speaker op; throwing keeps the popover open with the error.
 public typealias ScarecrowSpeakerOpHandler = @MainActor (ScarecrowLiveSpeakerOp) async throws -> Void
 public typealias ScarecrowSpeakerAddPersonHandler = @MainActor (String, String?) async throws -> ScarecrowLiveSpeaker
+/// Reads saved voice names for one frozen turn without writing the journal.
+public typealias ScarecrowVoiceSuggestionHandler = @MainActor (ScarecrowVoiceSuggestionRequest) async throws -> ScarecrowVoiceSuggestionReply
+
+/// What selecting a saved name would do, resolved against the current session.
+public enum ScarecrowSpeakerNameChoice: Equatable, Sendable {
+    case assign(speakerID: String)
+    case addParticipant(name: String)
+    case createSpeaker(name: String)
+    case unavailable(reason: String)
+
+    public var isUnavailable: Bool {
+        if case .unavailable = self { return true }
+        return false
+    }
+}
 
 /// View model driving the speaker popover's rename, merge, split, and undo actions.
 ///
@@ -24,9 +39,25 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
     /// Inline error from the last failed op; the popover stays open while it shows.
     @Published public private(set) var errorText: String?
     @Published public private(set) var isSending = false
+    /// Recognition evidence for this turn only; never a manual picker entry.
+    @Published public private(set) var suggestions: [ScarecrowVoiceSuggestion] = []
+    /// Searchable saved names, kept separate from recognized suggestions.
+    @Published public private(set) var savedNames: [ScarecrowSavedVoiceName] = []
+    @Published public private(set) var suggestionStatus: ScarecrowVoiceSuggestionStatus?
+    @Published public private(set) var isSuggestionsLoading = false
+    @Published public var savedNameQuery = ""
     public var onOp: ScarecrowSpeakerOpHandler?
     public var onAddPerson: ScarecrowSpeakerAddPersonHandler?
+    public var onSuggestions: ScarecrowVoiceSuggestionHandler?
     public var onDismiss: (() -> Void)?
+
+    let boundSessionID: String?
+    private var suggestionRequest = 0
+    var lastClusterKey: String?
+    var lastLibraryFingerprint: String?
+    var lastSuggestionSessionID: String?
+    var lastSuggestionSource: String?
+    @Published var suggestionErrorText: String?
 
     /// The journal id, or the runtime's sticky per-source default (`ls:<source>`) before a
     /// snapshot names the turn. Transcript entries without a source are `mic` in the runtime.
@@ -91,6 +122,245 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
         return !id.isEmpty
     }
 
+    /// The name shown for this turn, including a configured source fallback.
+    public var currentSpeakerName: String {
+        otherSpeakers.first(where: { $0.id == speakerID })?.name ?? turn.speakerName
+    }
+
+    /// Recognition evidence only: current-turn matches, bounded and deduplicated.
+    public var visibleSuggestions: [ScarecrowVoiceSuggestion] {
+        guard suggestionStatus?.offersRecognition != false else { return [] }
+        let currentKey = ScarecrowParticipantRows.identity(currentSpeakerName)
+        var seen: Set<String> = []
+        return Array(suggestions.filter { suggestion in
+            let key = ScarecrowParticipantRows.identity(suggestion.name)
+            guard !key.isEmpty, key != currentKey, seen.insert(key).inserted else { return false }
+            return true
+        }.prefix(3))
+    }
+
+    /// Saved names as manual choices: no suggestion duplicates, no picker duplicates.
+    public var manualSavedNames: [ScarecrowSavedVoiceName] {
+        let suggestionKeys = Set(visibleSuggestions.map {
+            ScarecrowParticipantRows.identity($0.name)
+        })
+        let pickerKeys = Set(assignableSpeakers.map {
+            ScarecrowParticipantRows.identity($0.name)
+        })
+        let currentKey = ScarecrowParticipantRows.identity(currentSpeakerName)
+        var seen: Set<String> = []
+        return savedNames.filter { item in
+            let key = ScarecrowParticipantRows.identity(item.name)
+            guard !key.isEmpty, key != currentKey,
+                  !suggestionKeys.contains(key), !pickerKeys.contains(key),
+                  seen.insert(key).inserted else { return false }
+            return true
+        }
+    }
+
+    /// Searchable manual names; an empty query shows the bounded first page.
+    public var filteredSavedNames: [ScarecrowSavedVoiceName] {
+        let query = ScarecrowParticipantRows.identity(savedNameQuery)
+        let matches = query.isEmpty ? manualSavedNames : manualSavedNames.filter {
+            ScarecrowParticipantRows.identity($0.name).contains(query)
+        }
+        return Array(matches.prefix(50))
+    }
+
+    /// Whether the popover has anything to say about saved names right now.
+    public var showsVoiceNameChoices: Bool {
+        onSuggestions != nil
+            && (isSuggestionsLoading || !visibleSuggestions.isEmpty
+                || !manualSavedNames.isEmpty || suggestionNotice != nil)
+    }
+
+    /// Visible, content-free reason the saved-name section cannot offer a match.
+    public var suggestionNotice: String? {
+        if let suggestionErrorText { return suggestionErrorText }
+        guard let suggestionStatus else { return nil }
+        if suggestionStatus == .ok, visibleSuggestions.isEmpty, manualSavedNames.isEmpty {
+            return "No other saved voice names to choose."
+        }
+        return suggestionStatus.notice
+    }
+
+    /// Resolve a saved name against this session without merging or enrolling.
+    public func nameChoice(for name: String) -> ScarecrowSpeakerNameChoice {
+        let value = ScarecrowParticipantRows.canonicalName(name)
+        let key = ScarecrowParticipantRows.identity(value)
+        guard !value.isEmpty, !key.isEmpty, !turn.id.isEmpty else {
+            return .unavailable(reason: "Choose a name for this turn.")
+        }
+        if key == ScarecrowParticipantRows.identity(currentSpeakerName) {
+            return .unavailable(reason: "This turn already has that name.")
+        }
+        if isRosterMode {
+            if let member = rosterMembers.first(where: {
+                ScarecrowParticipantRows.identity($0.name) == key
+            }) {
+                return member.id == speakerID
+                    ? .unavailable(reason: "This turn already has that name.")
+                    : .assign(speakerID: member.id)
+            }
+            return isRosterFull
+                ? .unavailable(reason: "Participants are full.")
+                : .addParticipant(name: value)
+        }
+        let existing = otherSpeakers.filter {
+            $0.id != speakerID
+                && (!$0.isDefault || $0.isConfigured)
+                && ScarecrowParticipantRows.identity($0.name) == key
+        }.sorted {
+            if $0.isHuman != $1.isHuman { return $0.isHuman }
+            return $0.id < $1.id
+        }.first
+        if let existing {
+            return .assign(speakerID: existing.id)
+        }
+        return .createSpeaker(name: value)
+    }
+
+    public func nameChoiceHelp(for name: String) -> String {
+        switch nameChoice(for: name) {
+        case let .assign(speakerID):
+            let shown = otherSpeakers.first(where: { $0.id == speakerID })?.name ?? speakerID
+            return "Assign this turn to \(shown)"
+        case let .addParticipant(name):
+            return "Add \(name) to participants and assign this turn"
+        case let .createSpeaker(name):
+            return "Name this voice from this turn as \(name)"
+        case let .unavailable(reason):
+            return reason
+        }
+    }
+
+    /// Validate before the annotation callback, then bind the journal assignment again.
+    func addSuggestedParticipant(
+        named name: String, binding: ScarecrowVoiceSuggestionBinding
+    ) async {
+        guard !isSending, !turn.id.isEmpty, !isRosterFull else { return }
+        isSending = true
+        errorText = nil
+        defer { isSending = false }
+        do {
+            guard let onOp, let onAddPerson else {
+                throw NSError(domain: "ScarecrowSpeakerEditor", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "Participant editing is unavailable. Your change has not been saved."])
+            }
+            try await onOp(.validateSuggestionBinding(binding))
+            let member = try await onAddPerson(name, turn.source)
+            if !otherSpeakers.contains(where: { $0.id == member.id }) {
+                otherSpeakers.append(member)
+            }
+            do {
+                try await onOp(.assignSavedName(
+                    binding: binding, speakerID: member.id, name: nil, createNew: false))
+            } catch {
+                errorText = "Added \(member.name) to participants, but this turn was not assigned. \(error.localizedDescription)"
+                return
+            }
+            onDismiss?()
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    /// Read saved names for this frozen turn; stale replies never replace state.
+    public func loadSuggestions(force: Bool = false) async {
+        guard let onSuggestions, !turn.id.isEmpty else { return }
+        suggestionRequest += 1
+        let requestID = suggestionRequest
+        suggestionErrorText = nil
+        isSuggestionsLoading = true
+        defer { if requestID == suggestionRequest { isSuggestionsLoading = false } }
+        let request = ScarecrowVoiceSuggestionRequest(
+            entryID: turn.id,
+            source: turn.source.flatMap { $0.isEmpty ? nil : $0 } ?? "mic",
+            refresh: force,
+            clusterKey: lastClusterKey,
+            libraryFingerprint: lastLibraryFingerprint
+        )
+        if force {
+            suggestions = []
+            savedNames = []
+            suggestionStatus = nil
+            lastSuggestionSessionID = nil
+            lastSuggestionSource = nil
+            lastClusterKey = nil
+            lastLibraryFingerprint = nil
+        }
+        do {
+            let reply = try await onSuggestions(request)
+            guard requestID == suggestionRequest else { return }
+            guard replyMatchesCurrentTurn(reply, request: request, allowRebind: force) else {
+                suggestions = []
+                savedNames = []
+                suggestionStatus = nil
+                // Retain the last accepted binding for an explicit refresh request.
+                // A nil status keeps choices unavailable until that reply succeeds.
+                suggestionErrorText = "Saved voice names changed; refresh."
+                return
+            }
+            let hasClusterEvidence = reply.status.offersRecognition
+                && reply.clusterKey != nil
+            suggestions = hasClusterEvidence ? reply.suggestions : []
+            savedNames = reply.status == .libraryUnavailable
+                || reply.status == .detectionUnavailable
+                || reply.status == .stale
+                ? [] : reply.savedNames
+            suggestionStatus = reply.status
+            lastSuggestionSessionID = reply.sessionID
+            lastSuggestionSource = reply.source
+            lastClusterKey = reply.clusterKey
+            lastLibraryFingerprint = reply.libraryFingerprint
+        } catch {
+            guard requestID == suggestionRequest else { return }
+            suggestions = []
+            savedNames = []
+            suggestionStatus = nil
+            lastSuggestionSessionID = nil
+            lastSuggestionSource = nil
+            lastClusterKey = nil
+            lastLibraryFingerprint = nil
+            suggestionErrorText = error.localizedDescription
+        }
+    }
+
+    private func replyMatchesCurrentTurn(
+        _ reply: ScarecrowVoiceSuggestionReply,
+        request: ScarecrowVoiceSuggestionRequest,
+        allowRebind: Bool
+    ) -> Bool {
+        guard reply.entryID == turn.id, reply.entryID == request.entryID else { return false }
+        if let boundSessionID, reply.sessionID != boundSessionID { return false }
+        guard let source = reply.source, !source.isEmpty else { return false }
+        if reply.status == .stale {
+            return true
+        }
+        guard Self.normalizedSource(source) == Self.normalizedSource(request.source) else {
+            return false
+        }
+        if !allowRebind {
+            if let clusterKey = request.clusterKey, reply.clusterKey != clusterKey {
+                return false
+            }
+            if let fingerprint = request.libraryFingerprint,
+               reply.libraryFingerprint != fingerprint {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func normalizedSource(_ source: String?) -> String {
+        switch (source ?? "mic").lowercased() {
+        case "mic", "microphone": return "mic"
+        case "sys", "system": return "sys"
+        default: return (source ?? "").lowercased()
+        }
+    }
+
     public init(
         turn: ScarecrowSpeakerTurn,
         otherSpeakers: [ScarecrowLiveSpeaker] = [],
@@ -98,8 +368,10 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
         newSpeakerID: String? = nil,
         onOp: ScarecrowSpeakerOpHandler? = nil,
         onAddPerson: ScarecrowSpeakerAddPersonHandler? = nil,
+        onSuggestions: ScarecrowVoiceSuggestionHandler? = nil,
         onDismiss: (() -> Void)? = nil,
-        originalTurns: [ScarecrowSpeakerTurn] = []
+        originalTurns: [ScarecrowSpeakerTurn] = [],
+        sessionID: String? = nil
     ) {
         self.originalTurns = originalTurns.isEmpty ? [turn] : originalTurns
         self.turn = turn
@@ -109,7 +381,9 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
         self.newSpeakerID = newSpeakerID
         self.onOp = onOp
         self.onAddPerson = onAddPerson
+        self.onSuggestions = onSuggestions
         self.onDismiss = onDismiss
+        self.boundSessionID = sessionID
     }
 
     /// Refreshes handlers and Undo without changing the frozen edit addresses or draft.
@@ -158,7 +432,12 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
 
     /// Adds a roster member and assigns this entry through the same Undo-aware op path as a pick.
     public func addPerson() async {
-        let name = ScarecrowParticipantRows.canonicalName(addPersonText)
+        await addParticipant(named: addPersonText, clearDraft: true)
+    }
+
+    /// An explicit participant addition: a saved name never silently joins a roster.
+    private func addParticipant(named raw: String, clearDraft: Bool = false) async {
+        let name = ScarecrowParticipantRows.canonicalName(raw)
         guard !turn.id.isEmpty, !name.isEmpty, !isRosterFull else { return }
         let entryID = turn.id
         let source = turn.source
@@ -180,7 +459,7 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
                 }
             }
             return .assign(entryID: entryID, speakerID: member.id, scope: .turn)
-        }, onSuccess: { addPersonText = "" })
+        }, onSuccess: { if clearDraft { addPersonText = "" } })
     }
 
     public var isRosterFull: Bool { rosterMembers.count >= ScarecrowParticipantRows.maximumRows }
@@ -198,9 +477,19 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
     /// Only an explicit owner selection can switch the frozen original edit address.
     public func selectTurn(_ entryID: String) {
         guard !isSending, let selected = originalTurns.first(where: { $0.id == entryID }), selected.id != turn.id else { return }
+        suggestionRequest += 1
         turn = selected
         nameText = selected.speakerName
         errorText = nil
+        suggestions = []
+        savedNames = []
+        suggestionStatus = nil
+        suggestionErrorText = nil
+        lastClusterKey = nil
+        lastLibraryFingerprint = nil
+        lastSuggestionSessionID = nil
+        lastSuggestionSource = nil
+        Task { await loadSuggestions() }
     }
 
     /// True for a split segment below the first, which can rejoin its parent line.
@@ -229,7 +518,7 @@ public final class ScarecrowSpeakerPopoverViewModel: ObservableObject, Identifia
     }
 
     /// Dismisses only after the op succeeds; a failure stays open with the error inline.
-    private func perform(_ op: ScarecrowLiveSpeakerOp) async {
+    func perform(_ op: ScarecrowLiveSpeakerOp) async {
         await perform { op }
     }
 
@@ -310,7 +599,9 @@ public struct ScarecrowSpeakerPopover: View {
         newSpeakerID: String? = nil,
         onOp: ScarecrowSpeakerOpHandler? = nil,
         onAddPerson: ScarecrowSpeakerAddPersonHandler? = nil,
-        onDismiss: (() -> Void)? = nil
+        onSuggestions: ScarecrowVoiceSuggestionHandler? = nil,
+        onDismiss: (() -> Void)? = nil,
+        sessionID: String? = nil
     ) {
         // StateObject evaluates this once per popover lifetime; later renders go through update.
         _viewModel = StateObject(wrappedValue: ScarecrowSpeakerPopoverViewModel(
@@ -320,7 +611,9 @@ public struct ScarecrowSpeakerPopover: View {
             newSpeakerID: newSpeakerID,
             onOp: onOp,
             onAddPerson: onAddPerson,
-            onDismiss: onDismiss
+            onSuggestions: onSuggestions,
+            onDismiss: onDismiss,
+            sessionID: sessionID
         ))
         inputs = Inputs(
             turn: turn, otherSpeakers: otherSpeakers, lastHumanOpID: lastHumanOpID,
@@ -351,6 +644,7 @@ public struct ScarecrowSpeakerPopover: View {
             }
             if viewModel.isRosterMode {
                 rosterSection
+                voiceNameSection
             } else {
                 openSetSections
             }
@@ -399,7 +693,10 @@ public struct ScarecrowSpeakerPopover: View {
         .disabled(viewModel.isSending)
         .padding(ScarecrowDesign.Spacing.m)
         .frame(minWidth: 220)
-        .onAppear(perform: applyInputs)
+        .onAppear {
+            applyInputs()
+            Task { await viewModel.loadSuggestions() }
+        }
         .onChange(of: inputs?.turn) { _, _ in applyInputs() }
         .onChange(of: inputs?.otherSpeakers) { _, _ in applyInputs() }
         .onChange(of: inputs?.lastHumanOpID) { _, _ in applyInputs() }
@@ -439,6 +736,7 @@ public struct ScarecrowSpeakerPopover: View {
                 }
             }
         }
+        voiceNameSection
         if !viewModel.assignableSpeakers.isEmpty {
             assignmentSection
         }

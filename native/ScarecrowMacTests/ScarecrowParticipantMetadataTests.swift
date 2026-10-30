@@ -74,4 +74,33 @@ final class ScarecrowParticipantMetadataTests: XCTestCase {
         XCTAssertEqual(rows.rows[0].participantID, participant.participantID)
         XCTAssertEqual(rows.rows[0].metadataRevision, 2)
     }
+
+    @MainActor
+    func testSavedParticipantMetadataCanBeWrittenAcrossSupportedDocumentVersions() async throws {
+        let address = "2026-10-01_09-00-00"
+        let digest = String(repeating: "a", count: 64)
+        let note = ScarecrowRecordingEntry(id: "speaker-note", lineIndex: -1, sourceDigest: "",
+            entryType: "note", source: "", elapsed: 0, timestamp: "", text: #"mic:"Alice""#,
+            originalText: #"mic:"Alice""#, annotationID: "speaker-note", tag: "SPEAKERS")
+        for version in [1, 2, 3, 4] {
+            let metadata = version >= 3
+                ? ScarecrowParticipantMetadataEnvelope(noteSHA256: digest, rosterRevision: "roster1", participants: [])
+                : nil
+            let document = ScarecrowRecordingDocument(sessionID: address, sourceSHA256: digest, revision: 3,
+                entries: [note], documentVersion: version, participantMetadata: metadata)
+            let model = ScarecrowRecordingDetailViewModel(load: { _ in document },
+                edit: { _, _, _, _, _ in throw ScarecrowBridgeClientError.invalidFrame },
+                undo: { _, _, _ in throw ScarecrowBridgeClientError.invalidFrame })
+            await model.select(ScarecrowRecordingDetailTests.row(address))
+
+            var rows = ScarecrowParticipantRows(note: #"mic:"Alice""#)
+            try rows.bindMetadata(context: ["version": 1, "note_sha256": digest, "roster_revision": "roster1"],
+                members: [["id": "ls:1", "name": "Alice", "home": "mic"]], metadata: nil)
+            let bridge = MockDocumentBridge()
+            try await model.saveArchiveParticipants(rows, bridge: bridge)
+
+            XCTAssertEqual(bridge.sentCommands.map(\.name), ["recording_edit"], "document version \(version)")
+            XCTAssertNotNil(bridge.sentCommands.first?.payload["participant_metadata"], "document version \(version)")
+        }
+    }
 }

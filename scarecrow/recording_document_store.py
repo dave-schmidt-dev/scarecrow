@@ -460,10 +460,18 @@ class RecordingDocumentStore(RecordingMutationsMixin):
 
             doc.participant_metadata = load_participants(doc, session_dir, corrections)
             if doc.participant_metadata:
-                doc.document_version = 3
+                doc.document_version = max(doc.document_version, 3)
             from .recording_document_metadata import feature_metadata
 
             doc.feature_metadata = feature_metadata(corrections)
+            from .recording_document_split_metadata import (
+                HUMAN_SPEAKER_SPLITS_KEY,
+                validate_split_metadata,
+            )
+
+            split_wrapper = doc.feature_metadata.get(HUMAN_SPEAKER_SPLITS_KEY)
+            if split_wrapper:
+                validate_split_metadata(split_wrapper["value"], doc)
             apply_projection(doc)
         from .recording_selected_summary import resolve_selected_summary
 
@@ -478,6 +486,20 @@ class RecordingDocumentStore(RecordingMutationsMixin):
     def recording_voice_assign(self, recording_id: str, **kwargs) -> MutationReceipt:
         """Persist a guarded human decision in bounded history."""
         return assign_voice(self, recording_id, **kwargs)
+
+    def save_speaker_splits(self, recording_id: str, **kwargs) -> MutationReceipt:
+        """Save guarded Unicode source ranges and mixed-cluster exclusions."""
+        from .recording_speaker_splits import save_speaker_splits
+
+        return save_speaker_splits(self, recording_id, **kwargs)
+
+    def exclude_mixed_speaker_cluster(
+        self, recording_id: str, **kwargs
+    ) -> MutationReceipt:
+        """Persist one guarded mixed-cluster exclusion without speaker ranges."""
+        from .recording_speaker_splits import save_mixed_cluster_exclusion
+
+        return save_mixed_cluster_exclusion(self, recording_id, **kwargs)
 
     def snapshot_for_job(self, recording_id: str, expected_revision: int):
         """Freeze a canonical guarded job input under the recording lock."""

@@ -211,7 +211,8 @@ struct ScarecrowRecordingDetailView: View {
                 } else { Text("No summary is available.").scarecrowFont(.caption) }
             }
             ScarecrowRecordingInlineStatus(detail: detail)
-            if detail.hasDraft && (!editing || !detail.canEdit) {
+            ScarecrowRetainedSpeakerSplitDraftNotice(detail: detail)
+            if detail.hasDraft && (!editing || !detail.canEdit) && detail.draft.speakerSplits.isEmpty {
                 DisclosureGroup("Retained draft") {
                     ForEach(detail.draft.texts.keys.sorted(), id: \.self) { key in
                         Text(detail.draft.texts[key] ?? "").textSelection(.enabled)
@@ -490,15 +491,5 @@ extension ScarecrowMacRecordingRow.ProcessingState {
         case .interruptedRecordingManual: "Interrupted during recording — manual recovery required"
         case .awaitingDecision: "Awaiting a decision"
         }
-    }
-}
-
-/// Shared label whose wrapping can be measured without seizing the screen.
-struct ScarecrowRecordingHistoryHorizonView: View {
-    let metadata: ScarecrowRecordingHistoryMetadata
-    var body: some View {
-        Text(metadata.statusText).scarecrowFont(.caption)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityIdentifier("scarecrow.recording.history.horizon")
     }
 }

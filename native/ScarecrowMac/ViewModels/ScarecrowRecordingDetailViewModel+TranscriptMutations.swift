@@ -1,8 +1,123 @@
 import Foundation
 
 extension ScarecrowRecordingDetailViewModel {
+    func canCorrectSpeakers(_ entry: ScarecrowRecordingEntry) -> Bool {
+        guard let row, let document, row.processingState == .complete,
+              speakerSplitOperation != nil,
+              !document.isReadOnly, !document.hasConflict,
+              document.correctionStateAvailable, document.historyComplete,
+              !document.sourceSHA256.isEmpty, !isLoading, !isSaving,
+              draft.texts.isEmpty, draft.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              draft.mutationID == nil, draft.speakerSplits.keys.allSatisfy({ $0 == entry.id }),
+              !isSelectingSummaryVersion, !hasPendingSummarySelection,
+              !needsSummarySelectionReload, inlineDraft == nil,
+              entry.entryType == "transcript", !entry.isDeleted, !entry.isModified,
+              !entry.isSidecarAddition, entry.text == entry.originalText,
+              entry.sourceDigest.count == 64,
+              entry.sourceDigest.allSatisfy({ "0123456789abcdef".contains($0) }),
+              document.entries.contains(where: { $0.id == entry.id && $0 == entry }) else { return false }
+        if let retained = draft.speakerSplits[entry.id],
+           retained.sourceDigest != entry.sourceDigest || retained.sourceSHA256 != document.sourceSHA256 {
+            return false
+        }
+        let words = ScarecrowSpeakerSplitCandidate.words(in: entry.originalText)
+        guard !words.isEmpty else { return false }
+        return entry.words.map { $0.map(\.text) == words } ?? true
+    }
+
+    /// Saves one source-bound assignment or word-boundary split and reloads the canonical projection.
+    func correctSpeakers(_ entry: ScarecrowRecordingEntry, atWordBoundary boundary: Int?, speakers: [String]) async -> Bool {
+        guard canCorrectSpeakers(entry), let row, let initial = document,
+              let operation = speakerSplitOperation else { return false }
+        let names = speakers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard names.count == (boundary == nil ? 1 : 2), names.allSatisfy({ !$0.isEmpty && $0.unicodeScalars.count <= 80 }),
+              Set(names.map { $0.lowercased() }).count == names.count else {
+            errorMessage = "Enter one speaker name, or two different names for a split."
+            return false
+        }
+        let words = ScarecrowSpeakerSplitCandidate.words(in: entry.originalText)
+        if let boundary, boundary < 1 || boundary >= words.count {
+            errorMessage = "Choose a boundary between two transcript words."
+            return false
+        }
+        let item = ScarecrowRecordingSpeakerSplitItem(entryID: entry.id, expectedDigest: entry.sourceDigest,
+            atWords: boundary.map { [$0] } ?? [], speakers: names)
+        let token = generation, address = row.canonicalDirectoryName
+        let baseRevision = initial.revision, sourceSHA256 = initial.sourceSHA256
+        let currentNamespace = namespace, mutationID = UUID().uuidString
+        var retainedDraft = draft
+        retainedDraft.speakerSplits[entry.id] = .init(sourceDigest: entry.sourceDigest,
+            sourceSHA256: sourceSHA256, boundary: boundary, speakers: names)
+        draft = retainedDraft
+        drafts[draftKey(address)] = retainedDraft
+        let requestDigest: String
+        do {
+            requestDigest = try ScarecrowRecordingIntent.digest([
+                "action": "speaker_split", "recording_id": address, "items": [item.toDictionary],
+                "expected_revision": baseRevision, "source_sha256": sourceSHA256,
+            ])
+        } catch {
+            errorMessage = "The speaker correction could not be prepared. Your choices are preserved."
+            return false
+        }
+        isSaving = true; errorMessage = nil
+        defer { if generation == token { isSaving = false } }
+        var accepted = false
+        do {
+            let receipt = try await operation(address, mutationID, baseRevision, sourceSHA256, [item])
+            accepted = true
+            guard receipt.sessionID == address, receipt.mutationID == mutationID,
+                  receipt.action == "speaker_split", receipt.revision == baseRevision + 1,
+                  receipt.sourceSHA256 == sourceSHA256, receipt.ok,
+                  receipt.requestDigest == requestDigest else { throw ScarecrowBridgeClientError.invalidFrame }
+            let loaded = try await load(address)
+            guard loaded.sessionID == address, loaded.sourceSHA256 == sourceSHA256,
+                  loaded.revision >= receipt.revision,
+                  loaded.receipts.contains(where: { $0.mutationID == mutationID && $0.ok && $0.requestDigest == requestDigest }),
+                  let refreshedEntry = loaded.entries.first(where: { $0.id == entry.id }),
+                  !loaded.speakerSplitParts(for: refreshedEntry).isEmpty else {
+                throw ScarecrowBridgeClientError.invalidFrame
+            }
+            guard generation == token, self.row?.canonicalDirectoryName == address else { return false }
+            var saved = draft
+            saved.speakerSplits.removeValue(forKey: entry.id)
+            draft = saved
+            drafts[draftKey(address)] = saved
+            if namespace == currentNamespace { scheduleVerifiedTranscriptSeal(address: address, document: loaded) }
+            document = loaded
+            await reloadSummaryVersions()
+            return true
+        } catch {
+            guard generation == token, self.row?.canonicalDirectoryName == address else { return false }
+            if accepted {
+                document = nil
+                errorMessage = "The speaker correction was accepted but could not be reconciled. Reload before editing or exporting. Your choices are preserved."
+            } else if let bridgeError = error as? ScarecrowBridgeClientError,
+                      case .unsupportedDocuments = bridgeError {
+                errorMessage = "This recorder does not support saved speaker corrections. Your recording is unchanged and your choices are preserved."
+            } else if let bridgeError = error as? ScarecrowBridgeClientError,
+                      case .commandFailed(_, let code) = bridgeError, code == ScarecrowRecorderErrorCode.stale.rawValue {
+                document = nil
+                errorMessage = "The recording changed. Reload before trying again. Your choices are preserved."
+            } else if let bridgeError = error as? ScarecrowBridgeClientError,
+                      case .commandFailed(_, let code) = bridgeError,
+                      let code, Self.definiteRejectionCodes.contains(code) {
+                errorMessage = "The speaker correction was rejected. Your recording is unchanged and your choices are preserved. " + error.localizedDescription
+            } else {
+                document = nil
+                errorMessage = "The speaker correction outcome needs reconciliation. Reload before editing or exporting. Your choices are preserved. " + error.localizedDescription
+            }
+            return false
+        }
+    }
+
+    func discardSpeakerSplitDraft(entryID: String) {
+        draft.speakerSplits.removeValue(forKey: entryID)
+        if let row { drafts[draftKey(row.canonicalDirectoryName)] = draft }
+    }
+
     func canRemoveTranscriptLine(_ entry: ScarecrowRecordingEntry) -> Bool {
-        guard inlineCanType, !hasLegacyDraft,
+        guard inlineCanType, !hasLegacyDraft, draft.speakerSplits.isEmpty,
               document?.correctionStateAvailable == true, document?.historyComplete == true,
               !(document?.sourceSHA256.isEmpty ?? true),
               inlineDraft.map({ !$0.inFlight && !$0.blocked && $0.pending == nil }) ?? true,

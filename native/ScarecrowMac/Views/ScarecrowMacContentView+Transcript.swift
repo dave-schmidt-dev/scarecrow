@@ -180,7 +180,19 @@ extension ScarecrowMacContentView {
             otherSpeakers: model.liveSpeakers?.pickerSpeakers ?? [], lastHumanOpID: model.lastHumanOpID,
             onOp: sessionBoundSpeakerOp(sessionID: session, epoch: epoch),
             onAddPerson: sessionBoundAddPerson(sessionID: session, epoch: epoch),
-            onDismiss: { speakerEditor = nil }, originalTurns: turns)
+            onSuggestions: sessionBoundVoiceSuggestions(sessionID: session, epoch: epoch),
+            onDismiss: { speakerEditor = nil }, originalTurns: turns, sessionID: session)
+    }
+
+    private func sessionBoundVoiceSuggestions(
+        sessionID: String?, epoch: Int
+    ) -> ScarecrowVoiceSuggestionHandler {
+        { [self] request in
+            try self.requireSpeakerEditorSession(sessionID, epoch: epoch)
+            let reply = try await self.model.fetchVoiceSuggestions(request)
+            try self.requireSpeakerEditorSession(sessionID, epoch: epoch)
+            return reply
+        }
     }
 
     private func requireSpeakerEditorSession(_ sessionID: String?, epoch: Int) throws {

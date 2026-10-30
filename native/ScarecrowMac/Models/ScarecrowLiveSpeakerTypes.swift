@@ -225,6 +225,238 @@ public struct ScarecrowRemovedLine: Equatable, Sendable {
     }
 }
 
+/// One saved voice the current turn's cluster resembles, with its uncertainty.
+public struct ScarecrowVoiceSuggestion: Equatable, Sendable, Identifiable {
+    public let name: String
+    public let score: Double
+    /// `high` (likely) or `low` (possibly); the runtime sends no weaker tier.
+    public let tier: String
+    /// The current session identity with the same normalized name, when one exists.
+    public let speakerID: String?
+
+    public init(name: String, score: Double, tier: String, speakerID: String? = nil) {
+        self.name = name
+        self.score = score
+        self.tier = tier
+        self.speakerID = speakerID
+    }
+
+    public var id: String { name }
+
+    public var confidenceLabel: String { tier == "high" ? "Likely" : "Possibly" }
+
+    public var displayLabel: String { "\(confidenceLabel) \(name)" }
+
+    public var detailLabel: String { String(format: "%.2f", score) }
+
+    static func decode(_ dict: [String: Any]) -> ScarecrowVoiceSuggestion? {
+        guard let rawName = dict["name"] as? String else { return nil }
+        let name = rawName.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !name.isEmpty, name.count <= 80 else { return nil }
+        guard let number = dict["score"] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let score = number.doubleValue
+        guard score.isFinite, score >= 0, score <= 1 else { return nil }
+        guard let tier = (dict["tier"] as? String)?.lowercased() else { return nil }
+        guard tier == "high" || tier == "low" else { return nil }
+        let speakerID = (dict["speaker_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return ScarecrowVoiceSuggestion(name: name, score: score, tier: tier, speakerID: speakerID)
+    }
+}
+
+/// One saved name offered as a manual choice, never as a recognition claim.
+public struct ScarecrowSavedVoiceName: Equatable, Sendable, Identifiable {
+    public let name: String
+    /// The current session identity with the same normalized name, when one exists.
+    public let speakerID: String?
+
+    public init(name: String, speakerID: String? = nil) {
+        self.name = name
+        self.speakerID = speakerID
+    }
+
+    public var id: String { name }
+
+    static func decode(_ dict: [String: Any]) -> ScarecrowSavedVoiceName? {
+        guard let rawName = dict["name"] as? String else { return nil }
+        let name = rawName.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !name.isEmpty, name.count <= 80 else { return nil }
+        let speakerID = (dict["speaker_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return ScarecrowSavedVoiceName(name: name, speakerID: speakerID)
+    }
+}
+
+/// One read-only saved-name query. The request fields bind its reply to this
+/// session, turn, source, current cluster and library generation.
+public struct ScarecrowVoiceSuggestionRequest: Equatable, Sendable {
+    public let entryID: String
+    public let source: String?
+    public let refresh: Bool
+    public let clusterKey: String?
+    public let libraryFingerprint: String?
+
+    public init(entryID: String, source: String?, refresh: Bool = false,
+                clusterKey: String? = nil, libraryFingerprint: String? = nil) {
+        self.entryID = entryID
+        self.source = source
+        self.refresh = refresh
+        self.clusterKey = clusterKey
+        self.libraryFingerprint = libraryFingerprint
+    }
+
+    public func encoded() -> [String: Any] {
+        var payload: [String: Any] = ["op": "suggestions", "entry_id": entryID]
+        if let source, !source.isEmpty { payload["source"] = source }
+        if refresh { payload["refresh"] = true }
+        if let clusterKey, !clusterKey.isEmpty { payload["cluster_key"] = clusterKey }
+        if let libraryFingerprint, !libraryFingerprint.isEmpty {
+            payload["library_fingerprint"] = libraryFingerprint
+        }
+        return payload
+    }
+}
+
+/// Mutation-time identity for a saved-name choice, including no-cluster manual picks.
+public struct ScarecrowVoiceSuggestionBinding: Equatable, Sendable {
+    public let sessionID: String
+    public let entryID: String
+    public let source: String
+    public let clusterKey: String?
+    public let libraryFingerprint: String
+
+    public init(
+        sessionID: String,
+        entryID: String,
+        source: String,
+        clusterKey: String?,
+        libraryFingerprint: String
+    ) {
+        self.sessionID = sessionID
+        self.entryID = entryID
+        self.source = source
+        self.clusterKey = clusterKey
+        self.libraryFingerprint = libraryFingerprint
+    }
+
+    var encodedFields: [String: Any] {
+        [
+            "session_id": sessionID,
+            "entry_id": entryID,
+            "source": source,
+            "cluster_key": clusterKey as Any? ?? NSNull(),
+            "library_fingerprint": libraryFingerprint,
+        ]
+    }
+}
+
+/// Why a saved-name reply carries recognition evidence, or why it cannot.
+public enum ScarecrowVoiceSuggestionStatus: String, Equatable, Sendable {
+    case ok
+    case noEvidence = "no_evidence"
+    case ambiguous
+    case libraryUnavailable = "library_unavailable"
+    case modelMismatch = "model_mismatch"
+    case detectionUnavailable = "detection_unavailable"
+    case stale
+    case unknown
+
+    public init(wireValue: String) {
+        self = ScarecrowVoiceSuggestionStatus(rawValue: wireValue) ?? .unknown
+    }
+
+    public var offersRecognition: Bool { self == .ok }
+
+    public var notice: String? {
+        switch self {
+        case .ok:
+            return nil
+        case .noEvidence:
+            return "No saved voice matches this turn. Saved names below are manual choices."
+        case .ambiguous:
+            return "Two saved voices match this turn similarly. Choose the right one."
+        case .libraryUnavailable:
+            return "Saved voice names are unavailable right now. Choose a speaker below."
+        case .modelMismatch:
+            return "Saved voice names use a different voice model. Choose a speaker below."
+        case .detectionUnavailable:
+            return "Voice recognition is off. Choose a speaker below."
+        case .stale:
+            return "This turn changed. Refresh saved voice names."
+        case .unknown:
+            return "Saved voice names are unavailable right now. Choose a speaker below."
+        }
+    }
+}
+
+/// A bounded saved-name reply. It never contains an enrollment or merge action.
+public struct ScarecrowVoiceSuggestionReply: Equatable, Sendable {
+    public let sessionID: String?
+    public let entryID: String
+    public let source: String?
+    public let clusterKey: String?
+    public let libraryFingerprint: String
+    public let suggestions: [ScarecrowVoiceSuggestion]
+    public let savedNames: [ScarecrowSavedVoiceName]
+    public let status: ScarecrowVoiceSuggestionStatus
+    public let reason: String?
+
+    public init(sessionID: String? = nil, entryID: String, source: String? = nil,
+                clusterKey: String? = nil, libraryFingerprint: String = "none",
+                suggestions: [ScarecrowVoiceSuggestion] = [],
+                savedNames: [ScarecrowSavedVoiceName] = [],
+                status: ScarecrowVoiceSuggestionStatus = .unknown,
+                reason: String? = nil) {
+        self.sessionID = sessionID
+        self.entryID = entryID
+        self.source = source
+        self.clusterKey = clusterKey
+        self.libraryFingerprint = libraryFingerprint
+        self.suggestions = suggestions
+        self.savedNames = savedNames
+        self.status = status
+        self.reason = reason
+    }
+
+    public static func decode(_ payload: [String: Any]) throws -> ScarecrowVoiceSuggestionReply {
+        guard let entryID = payload["entry_id"] as? String, !entryID.isEmpty,
+              entryID.count <= 128,
+              let fingerprint = payload["library_fingerprint"] as? String,
+              !fingerprint.isEmpty, fingerprint.count <= 128,
+              let rawStatus = payload["status"] as? String else {
+            throw ScarecrowBridgeClientError.invalidFrame
+        }
+        let sessionID = (payload["session_id"] as? String)
+            .flatMap { $0.isEmpty || $0.count > 256 ? nil : $0 }
+        let source = (payload["source"] as? String)
+            .flatMap { $0.isEmpty || $0.count > 32 ? nil : $0 }
+        let clusterKey = (payload["cluster_key"] as? String)
+            .flatMap { $0.isEmpty || $0.count > 128 ? nil : $0 }
+        let reason = (payload["reason"] as? String)
+            .flatMap { $0.isEmpty || $0.count > 120 ? nil : $0 }
+        let rawSuggestions = (payload["suggestions"] as? [Any] ?? [])
+            .compactMap { $0 as? [String: Any] }
+        let suggestions = rawSuggestions
+            .prefix(3)
+            .compactMap(ScarecrowVoiceSuggestion.decode)
+        let rawSavedNames = (payload["saved_names"] as? [Any] ?? [])
+            .compactMap { $0 as? [String: Any] }
+        let savedNames = rawSavedNames
+            .prefix(200)
+            .compactMap(ScarecrowSavedVoiceName.decode)
+        return ScarecrowVoiceSuggestionReply(
+            sessionID: sessionID,
+            entryID: entryID,
+            source: source,
+            clusterKey: clusterKey,
+            libraryFingerprint: fingerprint,
+            suggestions: Array(suggestions),
+            savedNames: Array(savedNames),
+            status: ScarecrowVoiceSuggestionStatus(wireValue: rawStatus),
+            reason: reason
+        )
+    }
+}
+
 /// Client operation targeting the live speaker journal across the bridge.
 public enum ScarecrowLiveSpeakerOp: Equatable, Sendable {
     public enum SplitScope: String, Equatable, Sendable {
@@ -235,6 +467,15 @@ public enum ScarecrowLiveSpeakerOp: Equatable, Sendable {
     case detect(entryID: String, speakerID: String, name: String?, confidence: Double, opID: String? = nil, ts: Double? = nil)
     case label(speakerID: String, name: String, opID: String? = nil, ts: Double? = nil)
     case assign(entryID: String, speakerID: String, scope: SplitScope, opID: String? = nil, ts: Double? = nil)
+    /// Checks current suggestion evidence before a participant annotation is written.
+    case validateSuggestionBinding(ScarecrowVoiceSuggestionBinding)
+    /// Applies a saved-name choice only if its evidence is still current.
+    case assignSavedName(
+        binding: ScarecrowVoiceSuggestionBinding,
+        speakerID: String?,
+        name: String?,
+        createNew: Bool
+    )
     /// Moves the line (or the line onward) to a new numbered speaker; a non-empty `name`
     /// labels that new speaker in the same transaction.
     case createAssignment(entryID: String, scope: SplitScope, name: String? = nil)
@@ -269,6 +510,15 @@ public enum ScarecrowLiveSpeakerOp: Equatable, Sendable {
             dict["entry_id"] = entryID
             dict["speaker_id"] = speakerID
             dict["scope"] = scope.rawValue
+        case let .validateSuggestionBinding(binding):
+            dict["op"] = "validate_suggestion_binding"
+            dict.merge(binding.encodedFields) { _, new in new }
+        case let .assignSavedName(binding, speakerID, name, createNew):
+            dict["op"] = "assign_saved_name"
+            dict.merge(binding.encodedFields) { _, new in new }
+            if let speakerID { dict["speaker_id"] = speakerID }
+            if let name, !name.isEmpty { dict["name"] = name }
+            dict["create_new"] = createNew
         case let .createAssignment(entryID, scope, name):
             dict["op"] = "assign"
             dict["entry_id"] = entryID

@@ -18,6 +18,8 @@ from collections.abc import Callable, Mapping, Sequence
 
 import numpy as np
 
+from .live_speaker_reply_split import validated_word_spans
+
 SAMPLE_RATE = 16000
 FRAME_SECONDS = 0.02
 MIN_SPEECH_SECONDS = 1.0
@@ -199,8 +201,15 @@ def canonicalizer(ops: Sequence[Mapping[str, object]]) -> Callable[[str], str]:
 
 
 def _mean_unit(vectors: Sequence[np.ndarray]) -> np.ndarray | None:
-    means = [np.asarray(vector, dtype=np.float64).reshape(-1) for vector in vectors]
-    return unit(np.mean(means, axis=0))
+    try:
+        means = [np.asarray(vector, dtype=np.float64).reshape(-1) for vector in vectors]
+        if not means or any(not np.isfinite(vector).all() for vector in means):
+            return None
+        if len({vector.size for vector in means}) != 1:
+            return None
+        return unit(np.mean(means, axis=0))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _side_similarity(
@@ -209,7 +218,7 @@ def _side_similarity(
     vectors: Sequence[np.ndarray],
     window_seconds: float,
 ) -> float | None:
-    """Left/right unit-mean cosine at ``time``; ``None`` without either side."""
+    """Cosine between non-overlapping left and right window means."""
     left = [
         vector
         for start, vector in zip(starts, vectors, strict=True)
@@ -223,7 +232,7 @@ def _side_similarity(
     if not left or not right:
         return None
     left_unit, right_unit = _mean_unit(left), _mean_unit(right)
-    if left_unit is None or right_unit is None:
+    if left_unit is None or right_unit is None or left_unit.shape != right_unit.shape:
         return None
     return float(np.dot(left_unit, right_unit))
 
@@ -238,38 +247,139 @@ def find_change_times(
     min_side_seconds: float = SPLIT_MIN_SIDE_SECONDS,
     max_changes: int = SPLIT_MAX_CHANGES,
 ) -> list[float]:
-    """Greedy change points on the window grid, lowest cosine searched first.
+    """Find up to three speaker changes and refine them with local evidence.
 
-    Candidates keep ``min_side_seconds`` of audio on each side, and every
-    recursion step respects that minimum against all already chosen
-    boundaries. At most ``max_changes`` times come back, ascending.
+    The global search still finds changes obscured by one mixed probe window.
+    Nearby-window comparisons refine its coarse grid point and add transitions
+    missed by the global averages. Both paths reuse the same embedding pass.
     """
-    starts = [index * hop_seconds for index in range(len(window_vectors))]
-    times: list[float] = []
+    numeric = (duration, similarity, window_seconds, hop_seconds, min_side_seconds)
+    if (
+        len(window_vectors) < 2
+        or any(not math.isfinite(value) for value in numeric)
+        or duration < 2.0 * min_side_seconds
+        or window_seconds <= 0
+        or hop_seconds <= 0
+        or min_side_seconds <= 0
+        or max_changes <= 0
+    ):
+        return []
+
+    try:
+        vectors = [
+            np.asarray(vector, dtype=np.float64).reshape(-1)
+            for vector in window_vectors
+        ]
+    except (TypeError, ValueError, OverflowError):
+        return []
+    if (
+        any(vector.size == 0 or not np.isfinite(vector).all() for vector in vectors)
+        or len({vector.size for vector in vectors}) != 1
+        or any(
+            not math.isfinite(float(np.linalg.norm(vector)))
+            or float(np.linalg.norm(vector)) <= 0.0
+            for vector in vectors
+        )
+    ):
+        return []
+
+    starts = [index * hop_seconds for index in range(len(vectors))]
+    coarse: list[tuple[float, float]] = []
 
     def search(low: float, high: float) -> None:
-        if len(times) >= max_changes:
+        if len(coarse) >= max_changes:
             return
         first = math.ceil((low + min_side_seconds) / hop_seconds - _EPSILON)
         last = math.floor((high - min_side_seconds) / hop_seconds + _EPSILON)
         best_time, best_similarity = None, None
-        for index in range(max(0, first), last + 1):
+        for index in range(max(0, first), min(len(vectors) - 1, last) + 1):
             time = index * hop_seconds
             if not low < time < high:
                 continue
-            side = _side_similarity(time, starts, window_vectors, window_seconds)
-            if side is None or side >= similarity:
+            score = _side_similarity(time, starts, vectors, window_seconds)
+            if score is None or score >= similarity:
                 continue
-            if best_similarity is None or side < best_similarity:
-                best_time, best_similarity = time, side
+            if (
+                best_similarity is None
+                or score < best_similarity - _EPSILON
+                or (abs(score - best_similarity) <= _EPSILON and time < best_time)
+            ):
+                best_time, best_similarity = time, score
         if best_time is None:
             return
-        times.append(best_time)
+        coarse.append((best_time, best_similarity))
         search(low, best_time)
         search(best_time, high)
 
     search(0.0, duration)
-    return sorted(times)
+
+    local_candidates: list[tuple[int, float, float]] = []
+    edge_candidates: list[float] = []
+    for index in range(len(vectors) - 1):
+        left = _mean_unit(vectors[max(0, index - 1) : index + 1])
+        right = _mean_unit(vectors[index + 1 : min(len(vectors), index + 3)])
+        if left is None or right is None or left.shape != right.shape:
+            continue
+        score = float(np.dot(left, right))
+        if not math.isfinite(score) or score >= similarity:
+            continue
+        midpoint = (index + 0.5) * hop_seconds + window_seconds / 2.0
+        if not min_side_seconds <= midpoint <= duration - min_side_seconds:
+            edge_candidates.append(midpoint)
+            continue
+        local_candidates.append((index, midpoint, score))
+
+    groups: list[list[tuple[int, float, float]]] = []
+    for candidate in local_candidates:
+        if groups and candidate[0] == groups[-1][-1][0] + 1:
+            groups[-1].append(candidate)
+        else:
+            groups.append([candidate])
+
+    local = [
+        (
+            sum(item[1] for item in group) / len(group),
+            sum(item[2] for item in group) / len(group),
+        )
+        for group in groups
+    ]
+    candidates = []
+    used_local = set()
+    for time, score in coarse:
+        if duration > 2.0 * min_side_seconds and any(
+            abs(time - edge_time) <= hop_seconds / 2.0 + _EPSILON
+            for edge_time in edge_candidates
+        ):
+            continue
+        match = min(
+            (
+                (abs(time - local_time), index, local_time, local_score)
+                for index, (local_time, local_score) in enumerate(local)
+            ),
+            default=None,
+        )
+        if match is not None and match[0] <= hop_seconds / 2.0 + _EPSILON:
+            _, index, local_time, local_score = match
+            used_local.add(index)
+            candidates.append((local_time, local_score, 0))
+        else:
+            candidates.append((time, score, 1))
+    candidates.extend(
+        (time, score, 0)
+        for index, (time, score) in enumerate(local)
+        if index not in used_local
+    )
+
+    selected: list[float] = []
+    for time, _score, _source in sorted(
+        candidates, key=lambda item: (item[1], item[2], item[0])
+    ):
+        if any(abs(time - prior) < min_side_seconds - _EPSILON for prior in selected):
+            continue
+        selected.append(time)
+        if len(selected) == max_changes:
+            break
+    return sorted(selected)
 
 
 def snap_to_word_gaps(times: Sequence[float], words: Sequence[Sequence]) -> list[int]:
@@ -279,11 +389,11 @@ def snap_to_word_gaps(times: Sequence[float], words: Sequence[Sequence]) -> list
     with at least one word on each side (``1 .. len(words) - 1``) are kept,
     so snapping can never leave a sub-entry with zero words.
     """
-    if len(words) < 2:
+    clean = validated_word_spans(words)
+    if clean is None or len(clean) < 2:
         return []
     midpoints = [
-        (float(words[index - 1][1]) + float(words[index][0])) / 2.0
-        for index in range(1, len(words))
+        (clean[index - 1][1] + clean[index][0]) / 2.0 for index in range(1, len(clean))
     ]
     gaps: set[int] = set()
     for time in times:
@@ -304,6 +414,9 @@ def change_word_indexes(
     max_changes: int = SPLIT_MAX_CHANGES,
 ) -> list[int]:
     """Word-gap indexes of detected speaker changes; ``[]`` when the line is flat."""
+    clean = validated_word_spans(words, duration)
+    if clean is None or len(clean) < 2:
+        return []
     times = find_change_times(
         window_vectors,
         duration,
@@ -313,4 +426,4 @@ def change_word_indexes(
         min_side_seconds=min_side_seconds,
         max_changes=max_changes,
     )
-    return snap_to_word_gaps(times, words)
+    return snap_to_word_gaps(times, clean)

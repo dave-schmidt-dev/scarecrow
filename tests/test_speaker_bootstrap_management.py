@@ -444,6 +444,29 @@ class TestManagementVerbs:
         # Library file must NOT be created
         assert not (tmp_path / "known_speakers.json").exists()
 
+    def test_rebuild_reports_unverifiable_recording_count(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture, monkeypatch
+    ) -> None:
+        """Fail-closed rebuild skips are visible without exposing recording IDs."""
+        import scarecrow.speaker_bootstrap as sb
+
+        def collect_unverifiable(_recordings_dir, *, exclusion_cache):
+            exclusion_cache.unverifiable_sessions.add(
+                tmp_path / "private-recording-name"
+            )
+            return [], 0
+
+        monkeypatch.setattr(
+            sb.calibration_collect, "collect_labeled_samples", collect_unverifiable
+        )
+        code = sb._cmd_rebuild(["--dry-run", "--recordings-dir", str(tmp_path)])
+
+        assert code == 0
+        out = capsys.readouterr().out
+        assert "skipped speaker data from 1 recording" in out
+        assert "correction metadata could not be verified" in out
+        assert "private-recording-name" not in out
+
     # ------------------------------------------------------------------ #
     # rebuild — 15. Model mismatch cleared by rebuild                     #
     # ------------------------------------------------------------------ #

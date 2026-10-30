@@ -399,7 +399,7 @@ def parse_sidecar_envelope(raw: bytes) -> dict:
         raise DocumentUnsupportedVersionError(
             data["revision"], digest, f"unsupported document schema {data['version']}"
         )
-    from .recording_document_metadata import FEATURE_KEYS
+    from .recording_document_metadata import FEATURE_KEYS, V4_FEATURE_KEYS
 
     feature_states = [data.get("corrections", {}), data.get("history_checkpoint", {})]
     for item in data.get("history", []):
@@ -413,6 +413,11 @@ def parse_sidecar_envelope(raw: bytes) -> dict:
         for state in feature_states
     ):
         raise DocumentCorruptError("feature metadata requires document schema 3")
+    if data["version"] < 4 and any(
+        isinstance(state, dict) and V4_FEATURE_KEYS.intersection(state)
+        for state in feature_states
+    ):
+        raise DocumentCorruptError("speaker split metadata requires document schema 4")
     return data
 
 

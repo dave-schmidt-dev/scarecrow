@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
-from typing import Any
-
-import numpy as np
 
 from scarecrow import config as _cfg
 from scarecrow.speaker_library import (
@@ -18,7 +15,7 @@ from scarecrow.speaker_library import (
 from scarecrow.speaker_library.persistence import LibraryUnavailableError
 
 from . import calibration_collect
-from .sidecars import _load_diar_sidecar, _load_emb_sidecar
+from .sidecars import _load_diar_sidecar
 from .usage import _USAGE
 
 # ---------------------------------------------------------------------------
@@ -89,10 +86,27 @@ def _cmd_rebuild(argv: list[str]) -> int:
             )
             return 1
 
-        # Collect all labeled embeddings from on-disk sidecars.
-        labeled, _n_scanned = calibration_collect.collect_labeled_embeddings(
-            recordings_dir
+        # Share one source-checked exclusion snapshot across collection and
+        # admission, while invalidating it whenever the recording changes.
+        from scarecrow.recording_speaker_splits import (
+            MixedClusterExclusionCache,
+            cluster_is_mixed_excluded,
         )
+
+        exclusion_cache = MixedClusterExclusionCache()
+
+        # Collect all labeled embeddings from on-disk sidecars.
+        labeled, _n_scanned = calibration_collect.collect_labeled_samples(
+            recordings_dir, exclusion_cache=exclusion_cache
+        )
+        if exclusion_cache.unverifiable_sessions:
+            count = len(exclusion_cache.unverifiable_sessions)
+            recording = "recording" if count == 1 else "recordings"
+            print(
+                f"  Warning: skipped speaker data from {count} {recording} "
+                "because correction metadata could not be verified; those "
+                "samples were excluded."
+            )
 
         if not labeled:
             print("  No labeled sessions found; library not rebuilt.")
@@ -115,13 +129,27 @@ def _cmd_rebuild(argv: list[str]) -> int:
         n_admitted = 0
         n_rejected = 0
 
-        for session_name, channel, seg, name, embedding in labeled:
+        for sample in labeled:
             # Locate the session directory under recordings_dir.
-            session_dir = recordings_dir / session_name
+            session_dir = recordings_dir / sample.session_name
+            if cluster_is_mixed_excluded(
+                session_dir,
+                sample.run_id,
+                sample.segment,
+                sample.source,
+                sample.cluster_label,
+                cache=exclusion_cache,
+            ):
+                n_rejected += 1
+                continue
             duration_s = _compute_cluster_duration(
-                session_dir, channel, seg, name, labeled
+                session_dir,
+                sample.channel,
+                sample.segment,
+                sample.cluster_label,
             )
 
+            session_name = sample.session_name
             date_str = session_name[:10] if len(session_name) >= 10 else session_name
 
             meta = SampleMeta(
@@ -132,7 +160,7 @@ def _cmd_rebuild(argv: list[str]) -> int:
                 embedding_model=EMBEDDING_MODEL_ID,
             )
 
-            result = new_library.admit(name, embedding, meta)
+            result = new_library.admit(sample.name, sample.embedding, meta)
             if result.ok:
                 n_admitted += 1
             else:
@@ -169,15 +197,13 @@ def _compute_cluster_duration(
     session_dir: Path,
     channel: str,
     seg: int,
-    name: str,
-    labeled: list[tuple[str, str, int, str, Any]],
+    cluster_label: str,
 ) -> float:
-    """Compute the total speaking duration for a named cluster in a session segment.
+    """Compute duration for one exact source cluster identity.
 
     Reads the diarization sidecar for ``(session_dir, channel, seg)`` and sums
-    ``(end - start)`` for all segments whose ``speaker`` label maps to *name*
-    in the labeled dataset.  Falls back to the minimum admission gate duration
-    (5.0 s) if the sidecar cannot be loaded.
+    ``(end - start)`` for spans with the exact *cluster_label*. Falls back to
+    the minimum admission gate duration (5.0 s) if the sidecar cannot be loaded.
 
     This is used exclusively by :func:`_cmd_rebuild` to populate
     :class:`~scarecrow.speaker_library.SampleMeta.duration_s` for rebuilt
@@ -187,48 +213,12 @@ def _compute_cluster_duration(
         session_dir: Session directory.
         channel: Audio channel (e.g. ``"sys"`` or ``"mic"``).
         seg: Segment number (1-based).
-        name: Speaker name — used to find which cluster label maps to this
-            person via the labeled-embeddings list (we need the cluster label
-            from the embeddings sidecar to look up rows in the diarization
-            sidecar).
-        labeled: Full list of ``(session_name, channel, seg, name, embedding)``
-            tuples as returned by :func:`collect_labeled_embeddings` — used to
-            identify the cluster label for *name* in this segment.
+        cluster_label: Exact diarization cluster label carried by the
+            source-bound labeled embedding row.
 
     Returns:
         Total speaking duration in seconds, or ``5.0`` if unresolvable.
     """
-    # Find which cluster label corresponds to this (session, channel, seg, name).
-    session_name = session_dir.name
-    cluster_label: str | None = None
-
-    # Load the embeddings sidecar to find the label index → cluster label mapping.
-    emb_sidecar = _load_emb_sidecar(session_dir, channel, seg)
-    if emb_sidecar is not None:
-        labels_list = emb_sidecar.get("labels", [])
-        embeddings_list = emb_sidecar.get("embeddings", [])
-        # Find which index in labeled corresponds to (session_name, channel, seg, name)
-        for tup_session, tup_ch, tup_seg, tup_name, tup_emb in labeled:
-            if (
-                tup_session == session_name
-                and tup_ch == channel
-                and tup_seg == seg
-                and tup_name == name
-            ):
-                # Find the label whose embedding matches tup_emb
-                for idx, emb_row in enumerate(embeddings_list):
-                    if idx >= len(labels_list):
-                        break
-                    candidate = np.array(emb_row, dtype=np.float64)
-                    if np.allclose(candidate, tup_emb, atol=1e-9):
-                        cluster_label = labels_list[idx]
-                        break
-                if cluster_label is not None:
-                    break
-
-    if cluster_label is None:
-        return 5.0  # Fallback: use the gate minimum
-
     diar_sidecar = _load_diar_sidecar(session_dir, channel, seg)
     if diar_sidecar is None:
         return 5.0

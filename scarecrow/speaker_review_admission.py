@@ -23,6 +23,7 @@ def _admit_pair(
     duration_s: float,
     library: SpeakerLibrary,
     sim_at_admission: float | None,
+    exclusion_cache=None,
 ) -> None:
     """Admit ONE (segment, cluster) embedding to the library.
 
@@ -32,6 +33,32 @@ def _admit_pair(
     search across segments.
     """
     from . import speaker_review
+    from .recording_speaker_splits import (
+        MixedClusterExclusionCache,
+        cluster_is_mixed_excluded,
+    )
+    from .speaker_bootstrap.sidecars import _load_emb_sidecar
+
+    embedding_sidecar = _load_emb_sidecar(session_dir, channel, seg)
+    run_id = (
+        embedding_sidecar.get("run_id") if isinstance(embedding_sidecar, dict) else None
+    )
+    if cluster_is_mixed_excluded(
+        session_dir,
+        run_id,
+        seg,
+        channel,
+        label,
+        cache=exclusion_cache or MixedClusterExclusionCache(),
+    ):
+        log.info(
+            "admit: mixed cluster excluded for %s seg %d %s %s",
+            session_dir.name,
+            seg,
+            channel,
+            label,
+        )
+        return
 
     embedding = speaker_review._get_centroid_embedding(session_dir, channel, seg, label)
     if embedding is None:
@@ -82,6 +109,7 @@ def _admit_all(
     *,
     remember: bool = True,
     confirmation_remember: dict | None = None,
+    admission_blocked_pairs: set[tuple[int, str]] | None = None,
 ) -> None:
     """Admit every confirmed (segment, cluster) mapping to the library.
 
@@ -99,10 +127,12 @@ def _admit_all(
 
     from .recording_voice_assignments import admission_allowed
 
+    blocked_pairs = admission_blocked_pairs or set()
     eligible = {
         pair: name
         for pair, name in mappings.items()
-        if admission_allowed(
+        if pair not in blocked_pairs
+        and admission_allowed(
             confirmed=True,
             remember=remember,
             confirmation_remember=confirmation_remember.get(pair),
@@ -110,6 +140,10 @@ def _admit_all(
     }
     if not eligible:
         return
+
+    from .recording_speaker_splits import MixedClusterExclusionCache
+
+    exclusion_cache = MixedClusterExclusionCache()
 
     def _do_admit(fresh: SpeakerLibrary) -> None:
         for (seg, label), name in eligible.items():
@@ -125,6 +159,7 @@ def _admit_all(
                 duration_s=info["duration_s"],
                 library=fresh,
                 sim_at_admission=sim_map.get((seg, label)),
+                exclusion_cache=exclusion_cache,
             )
 
     try:

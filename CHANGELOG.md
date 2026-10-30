@@ -9,6 +9,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Voiceprint storage now allows 64 references per person, so additional calls can be enrolled without replacing references at five. Matching thresholds are unchanged; the storage ceiling is not an accuracy recommendation.
 
 ### Added
+- Saved transcript entries can be split between two named people, with Undo and automatic summary refresh. Mixed speech remains excluded from voiceprint enrollment, including after Undo.
+- Speaker assignment offers clickable saved voice names and qualified matches for the selected turn. Changed voice evidence requires a refresh before assignment.
+- Remembered recording series can include context from three earlier completed calls. Prior-call discovery explains missing matches and offers manual browsing.
 - Saved speaker corrections and speaker undo automatically refresh the summary. Rapid corrections are combined, superseded generations are cancelled, and failures preserve the correction and previous summary with a retry message.
 - A separate default microphone speaker setting supplies a name before voice recognition is available. It applies only to new recordings, keeps System speakers independent, and preserves explicit speaker corrections.
 - Post-recording gap recovery and microphone speaker detection now use the gain captured with each audio span. Original audio remains unchanged; older recordings keep their original levels.
@@ -164,6 +167,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Dead code from the retired terminal recorder is gone: the old post-session artifact pipeline, debug-log migration, `scarecrow/shutdown.py`, unused helpers and re-exports, and five unreferenced diagnostic scripts.
 
 ### Fixed
+- Quiet system speech uses noise-relative admission instead of fixed volume cutoffs, while archived audio and device-refresh behavior remain unchanged.
+- Live speaker changes use finer boundary detection and reject unreliable word timing.
+- Live summaries suppress repeated points while preserving changed facts, quoted text, and the earliest point’s identity.
 - Prevent duplicate named speakers within a session: recognized voices reuse existing names, manual naming and Undo reject collisions, and the configured microphone owner shares an existing roster identity. Human speaker corrections remain authoritative.
 - Live speaker assignment now offers directly clickable names, including for confirmed voices. Same-name identities are distinguished instead of appearing as identical choices; global Merge remains separate.
 - Live summary display also removes plain known-speaker prefixes before capitalized point text, using the same rule as speaker markers. Quoted text, possessives, lowercase named subjects and action owners retain their names; stored text stays unchanged.

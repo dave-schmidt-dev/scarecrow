@@ -14,6 +14,7 @@ import copy
 import hashlib
 import logging
 import queue
+import threading
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +37,14 @@ from scarecrow.live_speaker_roster_detection import (
     RosterState,
     hidden_entries,
     is_removed,
+)
+from scarecrow.live_speaker_suggestions import (
+    SUGGESTION_LIBRARY_UNAVAILABLE,
+    SUGGESTION_MODEL_MISMATCH,
+    SUGGESTION_OK,
+    SpeakerSuggestions,
+    _library_fingerprint,
+    _LibrarySnapshot,
 )
 from scarecrow.mic_speaker_defaults import (
     select_high_library_name,
@@ -65,6 +74,7 @@ class _Cluster:
     centroid: np.ndarray
     count: int = 1
     speaker_id: str | None = None
+    anchor_entry_id: str | None = None
 
 
 @dataclass
@@ -77,7 +87,12 @@ class _Session:
     entry_clusters: dict[str, _Cluster] = field(default_factory=dict)
     name_speakers: dict[str, str] = field(default_factory=dict)
     library: object | None = None
+    library_metadata: object | None = None
     library_loaded: bool = False
+    library_status: str = "unloaded"
+    library_fingerprint: str | None = None
+    library_snapshot: _LibrarySnapshot | None = None
+    library_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     failed: bool = False
     embed_failures: int = 0  # turns skipped after an error, see MAX_EMBED_FAILURES
     embedder: object | None = None  # the one this session's turns last used
@@ -89,7 +104,7 @@ class _Session:
     mic_speaker_default_identity: str | None = None
 
 
-class OpenSetDetection:
+class OpenSetDetection(SpeakerSuggestions):
     """Open-set detection methods mixed into ``LiveSpeakerDetector``.
 
     The host class provides ``_current(state)``, ``_on_notice``,
@@ -147,7 +162,7 @@ class OpenSetDetection:
                 if cluster is None and len(clusters) < MAX_CLUSTERS_PER_SOURCE:
                     # Preserve the existing owner-library fast path: a high-tier
                     # match is independent identity evidence, not novelty guesswork.
-                    library_candidate = _Cluster(vector)
+                    library_candidate = _Cluster(vector, anchor_entry_id=entry_id)
                     library_name = self._library_name(state, library_candidate, source)
                     if library_name:
                         name = library_name
@@ -181,7 +196,13 @@ class OpenSetDetection:
                         )
                         provisional = stable and not promotion
                         if promotion:
-                            cluster = _Cluster(voice.centroid, speaker_id=speaker_id)
+                            cluster = _Cluster(
+                                voice.centroid,
+                                speaker_id=speaker_id,
+                                anchor_entry_id=(
+                                    voice.entries[0] if voice.entries else entry_id
+                                ),
+                            )
                             name = self._library_name(state, cluster, source)
                             speaker_id = speaker_id or state.name_speakers.get(
                                 name or ""
@@ -382,29 +403,60 @@ class OpenSetDetection:
 
     def _usable_library(self, state: _Session):
         """The owner library once loaded when it fits the embedding model."""
-        if not state.library_loaded:
-            state.library_loaded = True
-            try:
-                library = self._library_loader()
-                usable = (
-                    library is not None
-                    and library.available
-                    and library.model_matches()
-                    and library.embedding_model == EMBEDDING_MODEL_ID
-                )
-                state.library = library if usable else None
-            except Exception:
-                log.debug("Live speaker library load failed", exc_info=True)
-        return state.library
+        snapshot = state.library_snapshot
+        if snapshot is not None:
+            return snapshot.library
+        with state.library_lock:
+            snapshot = state.library_snapshot
+            if snapshot is None:
+                snapshot = self._load_library_locked(state)
+            return snapshot.library
+
+    def _load_library_locked(self, state: _Session) -> _LibrarySnapshot:
+        """Load and atomically publish one complete library snapshot."""
+        try:
+            library = self._library_loader()
+        except Exception:
+            log.debug("Live speaker library load failed", exc_info=True)
+            library = None
+        fingerprint = "unloaded"
+        try:
+            fingerprint = _library_fingerprint(getattr(library, "_path", None))
+            if library is None or not library.available:
+                status = SUGGESTION_LIBRARY_UNAVAILABLE
+            elif (
+                not library.model_matches()
+                or library.embedding_model != EMBEDDING_MODEL_ID
+            ):
+                status = SUGGESTION_MODEL_MISMATCH
+            else:
+                status = SUGGESTION_OK
+        except Exception:
+            log.debug("Live speaker library status check failed", exc_info=True)
+            status = SUGGESTION_LIBRARY_UNAVAILABLE
+        snapshot = _LibrarySnapshot(
+            library if status == SUGGESTION_OK else None,
+            library,
+            fingerprint,
+            status,
+        )
+        state.library_metadata = snapshot.metadata
+        state.library_fingerprint = snapshot.fingerprint
+        state.library_status = snapshot.status
+        state.library = snapshot.library
+        state.library_loaded = True
+        state.library_snapshot = snapshot
+        return snapshot
 
     def _library_name(
         self, state: _Session, cluster: _Cluster, source: str
     ) -> str | None:
         """Owner-library name for a ``high`` tier match of the centroid only."""
         try:
-            if self._usable_library(state) is None:
+            library = self._usable_library(state)
+            if library is None:
                 return None
-            matches = state.library.match(cluster.centroid)
+            matches = library.match(cluster.centroid)
         except Exception:
             log.debug("Live speaker library naming failed", exc_info=True)
             return None

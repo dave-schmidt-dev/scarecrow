@@ -1,6 +1,14 @@
 import Foundation
 
 extension ScarecrowLocalRecorderViewModel {
+    var shouldShowPriorContextBanner: Bool {
+        connectionState == .connected
+            && priorContextCapabilitiesConfirmed
+            && [.idle, .stopped, .discarded, .recording, .paused].contains(runtimeState)
+            && pendingDecision == nil
+            && !reviewTimedOut
+    }
+
     var supportsPriorContext: Bool {
         connectionState == .connected
             && priorContextCapabilitiesConfirmed
@@ -10,6 +18,9 @@ extension ScarecrowLocalRecorderViewModel {
     func priorContextConnectionChanged() {
         priorContextCapabilitiesConfirmed = false
         priorContextService.isSupported = false
+        if !isStarting && !Self.activeRuntimeStates.contains(runtimeState) {
+            priorContextModel.seriesModel.startFailed()
+        }
         priorContextModel.contextChanged(isSupported: false, captureIsActive: false)
     }
 
@@ -21,6 +32,9 @@ extension ScarecrowLocalRecorderViewModel {
         let captureIsActive = supported
             && (runtimeState == .recording || runtimeState == .paused)
             && !recorderSessionInterrupted
+        if !isStarting && !captureIsActive {
+            priorContextModel.seriesModel.startFailed()
+        }
         priorContextModel.contextChanged(isSupported: supported, captureIsActive: captureIsActive)
     }
 

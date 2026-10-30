@@ -6,6 +6,14 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from scarecrow.live_summary_dedup import (
+    deduplicate_section_items,
+    is_duplicate_point,
+    is_exact_duplicate,
+    is_near_duplicate,
+    item_ids,
+)
+
 _PLACEHOLDER = re.compile(r"\[S:([^\]]+)\]")
 _STAMP_RE = re.compile(r"^\[(\d+):(\d{2})(?::(\d{2}))?\]\s*")
 _LIST_KEYS = ("key_points", "decisions", "action_items", "open_questions")
@@ -248,18 +256,18 @@ def append_new_items(
     are dropped. ``overview_add`` extends the overview unless already present.
     """
     base = dict(state) if isinstance(state, Mapping) else dict(_EMPTY_SECTIONS)
+    # Assign IDs to legacy rows before filtering
+    base = item_ids(base, "transcript")
     added: dict[str, object] = {"overview_add": ""}
     for key in _LIST_KEYS:
         current = list(base.get(key, []) or [])
-        seen = {normalize_item(_item_text(item)) for item in current}
         fresh: list[dict[str, object]] = []
         raw_items = new.get(key, [])
         for raw in raw_items if isinstance(raw_items, list) else []:
-            text = clean_item_prefix(str(raw))[1].strip()
-            norm = normalize_item(text)
-            if not norm or norm in seen:
+            _, text = clean_item_prefix(str(raw))
+            text = text.strip()
+            if not text or is_duplicate_point(text, current + fresh):
                 continue
-            seen.add(norm)
             fresh.append({"text": text, "t": float(batch_t)})
         base[key] = current + fresh
         added[key] = fresh
@@ -438,7 +446,12 @@ __all__ = [
     "_replace_placeholders",
     "_substitute_names",
     "append_new_items",
+    "deduplicate_section_items",
     "format_stamp",
+    "is_duplicate_point",
+    "is_exact_duplicate",
+    "is_near_duplicate",
+    "item_ids",
     "key_point_cap",
     "normalize_item",
     "parse_sections",

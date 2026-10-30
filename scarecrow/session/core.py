@@ -44,7 +44,12 @@ class Session(SessionMarkerMixin, RenameMixin):
         meeting_type: str | None = None,
         mic_speaker_defaults: list[str] | None = None,
         mic_speaker_default_identity: str | None = None,
+        prior_context_series: dict | None = None,
     ) -> None:
+        if prior_context_series is not None:
+            from scarecrow.prior_context.series import validate_start_settings
+
+            prior_context_series = validate_start_settings(prior_context_series)
         normalized_meeting_type = normalize_meeting_type(meeting_type, strict=True)
         normalized_mic_defaults = (
             normalize_mic_speaker_defaults(mic_speaker_defaults)
@@ -131,6 +136,8 @@ class Session(SessionMarkerMixin, RenameMixin):
             start_event["mic_speaker_defaults"] = normalized_mic_defaults
         if normalized_mic_identity is not None:
             start_event["mic_speaker_default_identity"] = normalized_mic_identity
+        if prior_context_series is not None:
+            start_event["prior_context_series"] = prior_context_series
         self.append_event(start_event)
         with contextlib.suppress(OSError):
             marker = {

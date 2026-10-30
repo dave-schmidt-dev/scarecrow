@@ -52,6 +52,7 @@ extension ScarecrowMacContentView {
                                 model.acceptSpeakerSuggestion()
                             }
                             .buttonStyle(ScarecrowMacActionButtonStyle())
+                            .disabled(model.reviewSubmission != nil)
                             .accessibilityIdentifier("scarecrow.speaker.accept-suggestion")
                         }
                     }
@@ -62,6 +63,8 @@ extension ScarecrowMacContentView {
                         Button("Accept") { model.resolveDecision(accepted: true) }
                         Button("Skip") { model.resolveDecision(accepted: false) }
                     }.buttonStyle(ScarecrowMacActionButtonStyle())
+                        .disabled(model.reviewSubmission != nil)
+                    ScarecrowTwoPeopleDecisionSection(model: model, request: request)
                 } else {
                     if let notice = model.pendingDecisionNotice {
                         HStack(alignment: .firstTextBaseline, spacing: ScarecrowDesign.Spacing.s) {
@@ -84,6 +87,113 @@ extension ScarecrowMacContentView {
                 }
             }
         }
+    }
+}
+
+struct ScarecrowTwoPeopleDecisionSection: View {
+    @ObservedObject var model: ScarecrowLocalRecorderViewModel
+    let request: ScarecrowBridgeDecisionRequest
+    @State private var expanded: Bool
+    @State private var firstName: String
+    @State private var secondName = ""
+    @State private var assignments: [ScarecrowTwoPeopleCandidateDraft]
+    @State private var loadedBindingKey: String
+
+    init(model: ScarecrowLocalRecorderViewModel, request: ScarecrowBridgeDecisionRequest) {
+        self.model = model; self.request = request
+        let evidence = request.speakerEvidence
+        _expanded = State(initialValue: false)
+        _firstName = State(initialValue: request.suggestion?.name ?? request.prefill ?? "")
+        _assignments = State(initialValue: (evidence?.splitCandidates ?? []).map { .init(candidate: $0) })
+        _loadedBindingKey = State(initialValue: Self.bindingKey(for: request))
+    }
+
+    private var evidence: ScarecrowSpeakerDecisionEvidence? { request.speakerEvidence }
+    private var bindingKey: String { Self.bindingKey(for: request) }
+    private var answer: ScarecrowSpeakerSplitDecision? {
+        guard let evidence else { return nil }
+        return .init(evidence: evidence, firstName: firstName, secondName: secondName, assignments: assignments)
+    }
+
+    var body: some View {
+        if let evidence, evidence.supportsTwoPeople {
+            VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                Button(expanded ? "Hide two-person correction" : "Two people") { expanded.toggle() }
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
+                    .disabled(model.reviewSubmission != nil)
+                    .accessibilityIdentifier("scarecrow.speaker.two-people")
+                if request.hasFailedCorrection {
+                    Label(ScarecrowLocalRecorderViewModel.speakerSplitCorrectionFailedCopy,
+                          systemImage: "exclamationmark.triangle.fill")
+                        .scarecrowFont(.caption).foregroundStyle(Color.scarecrowWarning)
+                        .accessibilityIdentifier("scarecrow.speaker.correction-failed")
+                }
+                if expanded {
+                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                        TextField("First person", text: $firstName)
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityIdentifier("scarecrow.speaker.first-person")
+                        TextField("Second person", text: $secondName)
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityIdentifier("scarecrow.speaker.second-person")
+                        ScrollView(.vertical) {
+                            LazyVStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                                ForEach($assignments) { $row in
+                                    VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
+                                        Toggle("Include entry", isOn: $row.included)
+                                        Text(row.candidate.text)
+                                            .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
+                                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                            .accessibilityIdentifier("scarecrow.speaker.two-people.candidate.\(row.id)")
+                                        Picker("Assignment", selection: $row.assignment) {
+                                            Text("First person").tag(ScarecrowTwoPeopleAssignment.first)
+                                            Text("Second person").tag(ScarecrowTwoPeopleAssignment.second)
+                                            if row.candidate.words.count > 1 {
+                                                Text("Split this entry").tag(ScarecrowTwoPeopleAssignment.split)
+                                            }
+                                        }
+                                        if row.assignment == .split, row.candidate.words.count > 1 {
+                                            Picker("Boundary", selection: $row.boundary) {
+                                                ForEach(1..<row.candidate.words.count, id: \.self) { boundary in
+                                                    Text("After “\(row.candidate.words[boundary - 1])”").tag(boundary)
+                                                }
+                                            }
+                                            .accessibilityIdentifier("scarecrow.speaker.boundary.\(row.id)")
+                                        }
+                                    }
+                                    .padding(ScarecrowDesign.Spacing.s)
+                                    .background(Color.scarecrowBackground,
+                                                in: RoundedRectangle(cornerRadius: CGFloat(ScarecrowDesign.Metrics.cardCornerRadius)))
+                                }
+                            }
+                        }
+                        .frame(height: min(CGFloat(max(assignments.count, 1)) * 120, 240))
+                        .accessibilityIdentifier("scarecrow.speaker.two-people.candidates")
+                        Button("Apply two-person correction") {
+                            if let answer { model.submitSpeakerSplitDecision(answer) }
+                        }
+                        .buttonStyle(ScarecrowMacActionButtonStyle(emphasis: .prominent))
+                        .disabled(answer == nil || model.reviewSubmission != nil)
+                        .accessibilityIdentifier("scarecrow.speaker.two-people.apply")
+                    }
+                    .disabled(model.reviewSubmission != nil)
+                }
+            }
+            .onChange(of: bindingKey) { _, value in
+                guard value != loadedBindingKey else { return }
+                loadedBindingKey = value
+                firstName = request.suggestion?.name ?? request.prefill ?? ""
+                secondName = ""
+                assignments = evidence.splitCandidates.map { .init(candidate: $0) }
+                expanded = false
+            }
+        }
+    }
+
+    static func bindingKey(for request: ScarecrowBridgeDecisionRequest) -> String {
+        guard let evidence = request.speakerEvidence else { return "" }
+        let entries = evidence.splitCandidates.map { "\($0.entryID):\($0.sourceDigest)" }.joined(separator: ",")
+        return "\(evidence.expectedSourceSHA256 ?? ""):\(entries)"
     }
 }
 

@@ -47,4 +47,50 @@ final class ScarecrowSpeakerDecisionEvidenceTests: XCTestCase {
         XCTAssertNil(try decision(context: "{}").speakerEvidence)
         XCTAssertNil(try decision(kind: "summary", context: #"{"source":"sys","duration_s":60,"samples":["hi"]}"#).speakerEvidence)
     }
+
+    func testTwoPeopleCandidatesAreBoundAndSplitAtWhitespaceWordIndex() throws {
+        let source = String(repeating: "a", count: 64)
+        let digest = String(repeating: "b", count: 64)
+        let frame = #"{"type":"event","event":"decision_request","state":"processing","payload":{"request_id":"d2","kind":"speaker","prompt":"Two people?","options":["skip"],"context":{"expected_revision":7,"expected_source_sha256":"\#(source)","split_candidates":[{"entry_id":"entry1","source_digest":"\#(digest)","text":"hello there","words":["hello","there"]},{"entry_id":"entry2","source_digest":"\#(digest)","text":"good morning","words":["good","morning"]}]}}}"#
+        let event = try XCTUnwrap(ScarecrowBridgeFrameParser.parse(Data(frame.utf8)))
+        let evidence = try XCTUnwrap(event.decision?.speakerEvidence)
+        XCTAssertTrue(evidence.supportsTwoPeople)
+        XCTAssertEqual(evidence.expectedRevision, 7)
+        XCTAssertEqual(evidence.splitCandidates.map(\.entryID), ["entry1", "entry2"])
+
+        let assignments = [
+            ScarecrowTwoPeopleCandidateDraft(candidate: evidence.splitCandidates[0], assignment: .split, boundary: 1),
+            ScarecrowTwoPeopleCandidateDraft(candidate: evidence.splitCandidates[1], assignment: .second),
+        ]
+        let answer = try XCTUnwrap(ScarecrowSpeakerSplitDecision(evidence: evidence,
+            firstName: "Avery", secondName: "Riley", assignments: assignments))
+        let value = try XCTUnwrap(answer.wireValue)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any])
+        XCTAssertEqual(object["action"] as? String, "two_people")
+        XCTAssertEqual(object["expected_revision"] as? Int, 7)
+        XCTAssertEqual(object["expected_source_sha256"] as? String, source)
+        let items = try XCTUnwrap(object["items"] as? [[String: Any]])
+        XCTAssertEqual(items[0]["at_words"] as? [Int], [1])
+        XCTAssertEqual(items[0]["speakers"] as? [String], ["Avery", "Riley"])
+        XCTAssertEqual(items[1]["at_words"] as? [Int], [])
+        XCTAssertEqual(items[1]["speakers"] as? [String], ["Riley"])
+    }
+
+    func testMalformedCandidatesDoNotEnableTwoPeople() throws {
+        let source = String(repeating: "a", count: 64)
+        let digest = String(repeating: "b", count: 64)
+        let context = #"{"expected_revision":1,"expected_source_sha256":"\#(source)","split_candidates":[{"entry_id":"entry1","source_digest":"\#(digest)","text":"hello there","words":["hello"]}]}"#
+        XCTAssertNil(try decision(context: context).speakerEvidence,
+                     "Malformed candidates must not surface a two-person decision")
+    }
+
+    func testNegativeRevisionDoesNotEnableTwoPeople() throws {
+        let source = String(repeating: "a", count: 64)
+        let digest = String(repeating: "b", count: 64)
+        let context = #"{"expected_revision":-1,"expected_source_sha256":"\#(source)","split_candidates":[{"entry_id":"entry1","source_digest":"\#(digest)","text":"hello there","words":["hello","there"]}]}"#
+        let evidence = try XCTUnwrap(try decision(context: context).speakerEvidence)
+        XCTAssertFalse(evidence.supportsTwoPeople)
+        XCTAssertNil(ScarecrowSpeakerSplitDecision(evidence: evidence, firstName: "Avery",
+            secondName: "Riley", assignments: [ScarecrowTwoPeopleCandidateDraft(candidate: evidence.splitCandidates[0])]))
+    }
 }
