@@ -21,6 +21,26 @@ from tests._speaker_library_support import _admit_ok, _meta, _rng, _vec
 # ---------------------------------------------------------------------------
 
 
+def test_more_than_five_references_survive_commit_reload(tmp_path: Path) -> None:
+    """A new call must not discard earlier references at the old five limit."""
+    path = tmp_path / "ks.json"
+    lib = SpeakerLibrary.load(path)
+    samples = []
+    for i in range(12):
+        vector = _vec(9100 + i)
+        result = lib.commit(
+            lambda fresh, i=i, vector=vector: fresh.admit(
+                "Recurring caller", vector, _meta(session=f"call-{i}")
+            )
+        )
+        assert result.ok and result.evicted_sample_id is None
+        samples.append(result.sample_id)
+    loaded = SpeakerLibrary.load(path)
+    assert loaded.available
+    assert [s["sample_id"] for s in loaded._speakers["Recurring caller"]] == samples
+    assert loaded.match(_vec(9100))[0].score > 0.999
+
+
 def test_eviction_length_stays_at_n(tmp_path: Path) -> None:
     """Admitting N+1 samples keeps length at N."""
     lib = SpeakerLibrary.load(tmp_path / "ks.json")
@@ -49,8 +69,8 @@ def test_eviction_never_evicts_just_admitted(tmp_path: Path) -> None:
 def test_eviction_removes_most_redundant(tmp_path: Path) -> None:
     """Evict the sample with the highest mean cosine to others (most redundant).
 
-    Setup: 4 near-identical clones (high mutual similarity) + 1 unique outlier.
-    Admit clone #5 to trigger eviction.  One of the first 4 clones must be
+    Fill all but one slot with near-identical clones plus one unique outlier.
+    Admit another clone to trigger eviction. One of the earlier clones must be
     evicted (the outlier is least redundant and must survive).
     """
     rng = _rng(42)
@@ -60,8 +80,8 @@ def test_eviction_removes_most_redundant(tmp_path: Path) -> None:
     lib = SpeakerLibrary.load(tmp_path / "ks.json")
     clone_ids: list[str] = []
 
-    # 4 near-identical vectors (tiny perturbation)
-    for i in range(4):
+    # Fill all but one slot with near-identical vectors.
+    for i in range(MAX_SAMPLES_PER_PERSON - 1):
         noise = rng.standard_normal(EMBEDDING_DIM).astype(np.float64) * 0.01
         v = base + noise
         r = lib.admit("Kim", v, _meta(session=f"clone-{i}"))
@@ -77,7 +97,7 @@ def test_eviction_removes_most_redundant(tmp_path: Path) -> None:
     assert r_outlier.ok
     outlier_id = r_outlier.sample_id
 
-    # Trigger eviction: admit clone #5
+    # Trigger eviction after filling capacity.
     extra_noise = rng.standard_normal(EMBEDDING_DIM).astype(np.float64) * 0.01
     v_new = base + extra_noise
     r_trigger = lib.admit("Kim", v_new, _meta(session="trigger"))
@@ -96,10 +116,9 @@ def test_eviction_removes_most_redundant(tmp_path: Path) -> None:
 def test_eviction_tiebreaker_smaller_sample_id(tmp_path: Path) -> None:
     """Tiebreaker: when mean-similarity ties, evict the lex-smallest sample_id.
 
-    Setup: admit 5 identical clone vectors (fills to MAX_SAMPLES_PER_PERSON=5).
-    All 5 have identical pairwise cosine similarity, so every candidate has the
-    same mean-to-others score.  Admitting a 6th (different) vector triggers
-    eviction among the 5 clones; tiebreaker must pick the clone with the
+    Fill capacity with identical clone vectors. Every candidate has the same
+    mean-to-others score. Admitting another different vector triggers
+    eviction among the clones; tiebreaker must pick the clone with the
     lexicographically smallest sample_id.
     """
     lib = SpeakerLibrary.load(tmp_path / "ks.json")
@@ -107,7 +126,7 @@ def test_eviction_tiebreaker_smaller_sample_id(tmp_path: Path) -> None:
     # Admit MAX_SAMPLES_PER_PERSON identical clone vectors — fills to capacity.
     # Different session names → different sample_ids despite identical embeddings.
     base_v = _vec(300)
-    sessions = ["sa", "sb", "sc", "sd", "se"]
+    sessions = [f"clone-{i}" for i in range(MAX_SAMPLES_PER_PERSON)]
     clone_ids: list[str] = []
     for sess in sessions:
         r = lib.admit("Leo", base_v.copy(), _meta(session=sess))
@@ -119,7 +138,7 @@ def test_eviction_tiebreaker_smaller_sample_id(tmp_path: Path) -> None:
 
     assert lib.stats()["samples_per_speaker"]["Leo"] == MAX_SAMPLES_PER_PERSON
 
-    # Admit a 6th distinct vector → triggers eviction among the 5 clones.
+    # Admit another distinct vector, triggering eviction among the clones.
     r6 = lib.admit("Leo", _vec(301), _meta(session="sf"))
     assert r6.ok
     evicted = r6.evicted_sample_id
@@ -127,7 +146,7 @@ def test_eviction_tiebreaker_smaller_sample_id(tmp_path: Path) -> None:
     # The just-admitted (r6.sample_id) must not be evicted
     assert evicted != r6.sample_id
 
-    # All 5 clones have identical mean-to-others scores; tiebreaker must evict the
+    # All clones have identical mean-to-others scores; tiebreaker must evict the
     # lexicographically smallest sample_id among them.
     smallest_clone_id = sorted(clone_ids)[0]
     assert evicted == smallest_clone_id, (

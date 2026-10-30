@@ -27,8 +27,9 @@ EMBEDDING_MODEL_ID: str = "pyannote/wespeaker-voxceleb-resnet34-LM"
 #: Expected embedding dimensionality for the above model.
 EMBEDDING_DIM: int = 256
 
-#: Maximum samples stored per person (D1/D8).
-MAX_SAMPLES_PER_PERSON: int = 5
+#: Resource ceiling, not an enrollment target or accuracy recommendation.
+#: Leave room for references from different calls without replacing them at five.
+MAX_SAMPLES_PER_PERSON: int = 64
 
 #: Default minimum cluster speaking duration for admission gate (A1/D1).
 MIN_DURATION_S: float = 5.0

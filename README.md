@@ -401,7 +401,7 @@ A recording can be linked to earlier recordings it continues (the same people, t
 
 Scarecrow can build a persistent library of voice samples so a confirmed speaker in session N is auto-suggested by name in session N+1's review prompt. The library is entirely optional — if the file is absent, live behavior is unchanged.
 
-**Data location:** `~/recordings/known_speakers.json`. Stores best-of-N=5 voice samples per person (~256 floats × 5 × N persons ≈ 150 KB at full size). **Biometric-data sensitivity:** this file holds voice biometric data, same sensitivity class as the recordings beside it. Do not share or sync it without considering that.
+**Data location:** `~/recordings/known_speakers.json`. Stores up to 64 voice reference embeddings per person. This is a resource ceiling, not a recommended sample count; clean speech duration, recording diversity and held-out recognition checks determine enrollment. Legacy admission evicts the most redundant reference only at this ceiling; exact-reference admission refuses when full. A runtime started before this capacity change must be refreshed before a library with more than five references per person is published. **Biometric-data sensitivity:** this file holds voice biometric data, same sensitivity class as the recordings beside it. Do not share or sync it without considering that.
 
 **CLI verbs:**
 

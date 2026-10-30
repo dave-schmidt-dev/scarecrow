@@ -5,6 +5,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Changed
+- Voiceprint storage now allows 64 references per person, so additional calls can be enrolled without replacing references at five. Matching thresholds are unchanged; the storage ceiling is not an accuracy recommendation.
+
 ### Added
 - Saved speaker corrections and speaker undo automatically refresh the summary. Rapid corrections are combined, superseded generations are cancelled, and failures preserve the correction and previous summary with a retry message.
 - A separate default microphone speaker setting supplies a name before voice recognition is available. It applies only to new recordings, keeps System speakers independent, and preserves explicit speaker corrections.

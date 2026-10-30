@@ -1,6 +1,6 @@
 """Persistent speaker fingerprint library for Scarecrow.
 
-Stores best-of-N (N=5) voice embeddings per person, matches incoming embeddings
+Stores up to 64 voice embeddings per person, matches incoming embeddings
 by cosine similarity, and gates admission on duration, norm, dimensionality, and
 embedding model ID.
 
