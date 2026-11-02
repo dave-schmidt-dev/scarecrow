@@ -314,6 +314,18 @@ def test_timed_live_split_admission_preserves_children_without_inventing_ranges(
     )
     assert outcome.selection == "selected"
     assert (session / "transcript.jsonl").read_bytes() == raw
+    current = store.load_document("synthetic")
+    assert not effective_snapshot_for_document(current, session)[
+        "selected_summary_stale"
+    ]
+    with (session / JOURNAL_FILENAME).open("a") as journal:
+        journal.write(
+            json.dumps(
+                _op("later-label", op="label", speaker_id="ls:54", name="Later Name")
+            )
+            + "\n"
+        )
+    assert effective_snapshot_for_document(current, session)["selected_summary_stale"]
 
 
 def test_configured_human_split_child_keeps_confirmation_separate_from_sibling(

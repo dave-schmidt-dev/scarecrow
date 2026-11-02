@@ -303,7 +303,7 @@ def _resolve_archive_transcript(doc, session, result):
         if not _summary_saw(
             doc.summary_selection,
             session,
-            result,
+            {**result, "effective_transcript": resolved},
             resolved_transcript=resolved,
         ):
             result["selected_summary_stale"] = True
