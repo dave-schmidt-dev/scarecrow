@@ -162,7 +162,8 @@ public struct ScarecrowRecordingEntry: Identifiable, Equatable, Sendable {
                 guard let start = values[0] as? NSNumber, let end = values[1] as? NSNumber,
                       CFGetTypeID(start) != CFBooleanGetTypeID(), CFGetTypeID(end) != CFBooleanGetTypeID(),
                       start.doubleValue.isFinite, end.doubleValue.isFinite,
-                      previous <= start.doubleValue, start.doubleValue < end.doubleValue,
+                      // Speech tokens may have instantaneous timestamps after rounding.
+                      previous <= start.doubleValue, start.doubleValue <= end.doubleValue,
                       let word = values[2] as? String, !word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
                 decoded.append(ScarecrowLiveWord(start: start.doubleValue, end: end.doubleValue, text: word))
                 previous = end.doubleValue

@@ -158,6 +158,19 @@ def test_starts_are_non_decreasing_and_within_their_ends() -> None:
     assert starts == sorted(starts)
 
 
+def test_zero_duration_whole_word_is_preserved() -> None:
+    tokens = [
+        {"start": 0.0, "end": 0.5, "text": " One"},
+        {"start": 0.5, "end": 0.5, "text": " brief"},
+        {"start": 0.5, "end": 1.0, "text": " word."},
+    ]
+    assert aggregate_words("One brief word.", tokens) == [
+        [0.0, 0.5, "One"],
+        [0.5, 0.5, "brief"],
+        [0.5, 1.0, "word."],
+    ]
+
+
 def test_zero_duration_piece_is_accepted() -> None:
     tokens = [
         {"start": 0.0, "end": 0.5, "text": " hel"},

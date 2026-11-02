@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Saved recordings open correctly when speech recognition supplies a zero-duration word timestamp; transcript text and original timing remain intact.
 - Post-recording summary processing accepts live speaker splits without requiring saved manual-split offsets, preserving speaker provenance and leaving original transcripts intact.
 - Automatic microphone adjustment during calls no longer raises “Needs action”; genuine audio warnings remain visible.
 - Live capture no longer shows an earlier-meeting prompt when no meaningful match exists.

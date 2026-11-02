@@ -265,6 +265,35 @@ final class ScarecrowRecordingDocumentTests: XCTestCase {
         XCTAssertEqual(bridge.sentCommands.map(\.name), ["recording_edit"])
     }
 
+    func testDocumentDecodesInstantaneousWordsWithoutLosingTranscript() throws {
+        for words: [Any] in [
+            [[0.0, 0.5, "One"], [0.5, 0.5, "brief"], [0.5, 1.0, "word."]],
+            [["start": 0.0, "end": 0.5, "text": "One"],
+             ["start": 0.5, "end": 0.5, "text": "brief"],
+             ["start": 0.5, "end": 1.0, "text": "word."]]
+        ] {
+            let payload: [String: Any] = [
+                "session_id": "synthetic", "revision": 0, "source_sha256": "sha",
+                "has_more": false, "has_conflict": false, "is_read_only": false,
+                "receipts": [], "summary_chunks": [], "retained_corrections": [],
+                "summary_available": false, "history": [],
+                "entries": [["entry_id": "e0", "line_index": 0, "source_digest": "d0",
+                             "text": "One brief word.", "words": words]]
+            ]
+            let document = try XCTUnwrap(ScarecrowRecordingDocument.fromPayload(payload))
+            XCTAssertEqual(document.entries.first?.text, "One brief word.")
+            XCTAssertEqual(document.entries.first?.words?.count, 3)
+            XCTAssertEqual(document.entries.first?.words?[1].start, 0.5)
+            XCTAssertEqual(document.entries.first?.words?[1].end, 0.5)
+        }
+        for words in [[[0.5, 0.4, "reversed"]], [[-0.1, 0.0, "negative"]],
+                      [[0.0, 0.5, "one"], [0.4, 0.6, "overlap"]]] as [[[Any]]] {
+            XCTAssertNil(ScarecrowRecordingEntry.fromDictionary([
+                "entry_id": "e0", "line_index": 0, "source_digest": "d0",
+                "text": "Invalid timing", "words": words]))
+        }
+    }
+
     func testDocumentDecodingFromPayload() throws {
         let payload: [String: Any] = [
             "session_id": "session_123",
