@@ -268,9 +268,16 @@ def _resolve_archive_transcript(doc, session, result):
             )
         ):
             entry["speaker"] = info["name"]
+            if line.entry_id != parent_id:
+                entry["speaker_auto"] = not (
+                    info.get("human") or line.entry_id in state.human_entries
+                )
             if info.get("configured") is True:
                 if configured_human:
-                    entry.pop("speaker_auto", None)
+                    if line.entry_id != parent_id:
+                        entry["speaker_auto"] = False
+                    else:
+                        entry.pop("speaker_auto", None)
                 else:
                     entry["speaker_auto"] = True
         elif (

@@ -248,3 +248,129 @@ def test_named_admission_publishes_and_selection_resolves(tmp_path):
     assert doc.summary_selection["version_id"] == "live-names"
     assert doc.summary_text
     assert store.snapshot_for_job("synthetic", doc.revision).selected_summary_version_id
+
+
+@pytest.mark.parametrize(
+    "text", ["Split line one two three four.", "Split  line one two three four."]
+)
+@pytest.mark.parametrize("human", [False, True])
+def test_timed_live_split_admission_preserves_children_without_inventing_ranges(
+    tmp_path, text, human
+):
+    from scarecrow.recording_effective_snapshot import effective_snapshot_for_document
+
+    store, session, job = _seed(tmp_path)
+    if human:
+        with (session / JOURNAL_FILENAME).open("a") as journal:
+            journal.write(
+                json.dumps(
+                    _op(
+                        "confirm-split",
+                        op="label",
+                        speaker_id="ls:54",
+                        name="Confirmed Split",
+                    )
+                )
+                + "\n"
+            )
+    events = _events()
+    events[5]["text"] = text
+    events[5]["words"] = [[i, i + 0.5, word] for i, word in enumerate(text.split())]
+    raw = "".join(json.dumps(event) + "\n" for event in events).encode()
+    (session / "transcript.jsonl").write_bytes(raw)
+    snapshot = effective_snapshot_for_document(
+        store.load_document("synthetic"), session
+    )
+    children = [
+        row
+        for row in snapshot["effective_transcript"]
+        if row.get("parent_entry_id") == "line_5"
+    ]
+    assert len(children) == 2
+    assert all("source_start" not in row for row in children)
+    admission = _admit(store, job)
+    assert admission.to_dict()["rich_transcript"]["mode"] == "uncited"
+    projected = [
+        row
+        for row in admission_events(admission.to_dict())
+        if row.get("parent_entry_id") == "line_5"
+    ]
+    assert [row["text"] for row in projected] == [row["text"] for row in children]
+    assert [row["speaker"] for row in projected] == [row["speaker"] for row in children]
+    assert [row["elapsed"] for row in projected] == [row["elapsed"] for row in children]
+    assert all("_source_range" not in row for row in projected)
+    assert projected[0]["_human_voice_override"] is human
+    for row, expected in zip(projected, children, strict=True):
+        confirmed = expected.get("speaker_auto") is False
+        assert row["_human_voice_override"] is confirmed
+        assert bool(row.get("speaker_auto")) is not confirmed
+    assert bool(projected[0].get("speaker_auto")) is not human
+    outcome = generate_summary_version(
+        store,
+        admission,
+        owner=ExistingOwner(FakeCompletion()),
+        select=True,
+        pdf_adapter=fake_pdf,
+    )
+    assert outcome.selection == "selected"
+    assert (session / "transcript.jsonl").read_bytes() == raw
+
+
+def test_configured_human_split_child_keeps_confirmation_separate_from_sibling(
+    tmp_path,
+):
+    store, session, job = synthetic(tmp_path)
+    events = [
+        {"type": "session_start", "mic_speaker_default_identity": "Configured Person"},
+        {
+            "type": "transcript",
+            "source": "sys",
+            "elapsed": 1.0,
+            "text": "One two three four",
+            "words": [
+                [i, i + 0.5, word]
+                for i, word in enumerate(["One", "two", "three", "four"])
+            ],
+        },
+    ]
+    (session / "transcript.jsonl").write_text(
+        "".join(json.dumps(e) + "\n" for e in events)
+    )
+    parent = next(
+        e.entry_id
+        for e in store.load_document("synthetic").entries
+        if e.entry_type == "transcript"
+    )
+    ops = [
+        _op(
+            "detect-split",
+            op="detect",
+            entry_id=parent,
+            speaker_id="ls:70",
+            confidence=0.9,
+            name="Automatic Person",
+        ),
+        _op("split-configured", op="split", entry_id=parent, at_words=[2]),
+        _op(
+            "assign-child",
+            op="assign",
+            entry_id=f"{parent}~1",
+            speaker_id="ls:mic",
+            scope="turn",
+        ),
+    ]
+    (session / JOURNAL_FILENAME).write_text(
+        "".join(json.dumps(op) + "\n" for op in ops)
+    )
+    admission = _admit(store, job)
+    children = [
+        row
+        for row in admission_events(admission.to_dict())
+        if row.get("parent_entry_id") == parent
+    ]
+    assert len(children) == 2
+    assert children[0]["speaker"] == "Configured Person"
+    assert children[0]["_human_voice_override"] is True
+    assert not children[0].get("speaker_auto")
+    assert children[1]["_human_voice_override"] is False
+    assert children[1]["speaker_auto"] is True

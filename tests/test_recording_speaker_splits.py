@@ -124,6 +124,10 @@ def test_saved_ranges_round_trip_project_export_citations_and_undo(tmp_path):
     raw_event = json.loads(source)
     raw_event["_source_entry_digest"] = doc.entries[0].source_digest
     events = project_events([raw_event], projection)
+    assert [row["_source_range"] for row in events] == [
+        {"start": part["source_start"], "end": part["source_end"]} for part in parts
+    ]
+    assert all(row["_human_voice_override"] for row in events)
     assert all("words" not in row for row in events)
     spec = prepare_spec(
         projection,

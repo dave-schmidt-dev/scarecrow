@@ -275,17 +275,29 @@ def project_events(events: list[dict], projection: dict) -> list[dict]:
                         speaker=part["speaker"],
                         _source_entry_digest=value["source_digest"],
                         _sidecar_entry_id=value["entry_id"],
-                        _source_range={
+                        elapsed=part.get("elapsed", output.get("elapsed")),
+                        _recording_projection_digest=projection["projection_digest"],
+                        _human_voice_override=(
+                            "parent_source_digest" in part
+                            or part.get("speaker_auto") is False
+                        ),
+                    )
+                    # Saved human splits carry exact character ranges. Live
+                    # word splits carry parent identity but can normalize spaces,
+                    # so never invent a character range for their summary text.
+                    child.pop("_source_range", None)
+                    if "parent_source_digest" in part:
+                        child["_source_range"] = {
                             "start": part["source_start"],
                             "end": part["source_end"],
-                        },
-                        _recording_projection_digest=projection["projection_digest"],
-                        _human_voice_override=True,
-                    )
+                        }
+
                     child.pop("words", None)
                     child.pop("audio_start_s", None)
                     child.pop("audio_end_s", None)
                     child.pop("speaker_auto", None)
+                    if not child["_human_voice_override"]:
+                        child["speaker_auto"] = True
                     result.append(child)
                 continue
             output["text"] = value["text"]
