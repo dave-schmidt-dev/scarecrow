@@ -457,3 +457,12 @@ def test_native_adaptive_shell_and_fixed_recording_control_contract() -> None:
     assert "onRecordingCommitted" in mac
     receiver_path = ROOT / "native" / "ScarecrowMac" / "ScarecrowNearbyReceiver.swift"
     assert "onCommitted()" in receiver_path.read_text()
+
+
+def test_manual_prior_recording_browse_remains_in_context_pane() -> None:
+    """Quiet passive discovery retains an explicit, secondary browse entry."""
+    source = mac_source()
+    assert 'accessibilityIdentifier("scarecrow.context.browseEarlier")' in source
+    assert (
+        "Task { await model.priorContextModel.seriesModel.browseEarlier() }" in source
+    )

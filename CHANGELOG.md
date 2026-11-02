@@ -5,6 +5,10 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+- Automatic microphone adjustment during calls no longer raises “Needs action”; genuine audio warnings remain visible.
+- Live capture no longer shows an earlier-meeting prompt when no meaningful match exists.
+
 ### Changed
 - Voiceprint storage now allows 64 references per person, so additional calls can be enrolled without replacing references at five. Matching thresholds are unchanged; the storage ceiling is not an accuracy recommendation.
 

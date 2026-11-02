@@ -488,6 +488,38 @@ final class ScarecrowPriorContextTests: XCTestCase {
         XCTAssertNotNil(model.suggestion)
     }
 
+    func testEmptyDiscoveryRendersNothingUntilMeaningfulSuggestion() async {
+        let service = FakePriorContextService()
+        let model = capture(service)
+        XCTAssertFalse(model.showsLiveDiscovery)
+        await model.transcriptGrew()
+        XCTAssertNil(model.discoveryMessage)
+        XCTAssertFalse(model.showsLiveDiscovery)
+        let empty = NSHostingView(rootView: ScarecrowPriorContextBanner(model: model).frame(width: 620))
+        empty.layoutSubtreeIfNeeded()
+        XCTAssertEqual(empty.fittingSize.height, 0, accuracy: 1)
+
+        service.candidates = [candidate("a")]
+        await model.refresh(token: 1)
+        XCTAssertTrue(model.showsLiveDiscovery)
+        let offered = NSHostingView(rootView: ScarecrowPriorContextBanner(model: model).frame(width: 620))
+        offered.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(offered.fittingSize.height, 0)
+        model.close()
+        XCTAssertFalse(model.showsLiveDiscovery)
+    }
+
+    func testExplicitEmptyBrowseStillShowsFeedback() async {
+        let model = capture(FakePriorContextService(), defaults: defaults(suggest: false))
+        XCTAssertFalse(model.isEnabled)
+        await model.seriesModel.browseEarlier()
+        XCTAssertNotNil(model.seriesModel.message)
+        XCTAssertTrue(model.showsLiveDiscovery)
+        let banner = NSHostingView(rootView: ScarecrowPriorContextBanner(model: model).frame(width: 620))
+        banner.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(banner.fittingSize.height, 0)
+    }
+
     func testGrowthPollsAreSpacedBySixtySeconds() async {
         let service = FakePriorContextService()
         var clock = Date(timeIntervalSince1970: 0)

@@ -143,8 +143,9 @@ def test_monitor_applies_and_clears_gain_once_per_transition(monkeypatch) -> Non
     for _ in range(3):
         monitor._check_mic_call_mode(MagicMock(), aec)
     assert cfg.MIC_CALL_MODE_GAIN == mic_call_mode.CALL_MODE_GAIN
-    assert len(monitor.statuses) == 1 and monitor.statuses[0][1] is True
-    assert "lowering the built-in microphone" in monitor.statuses[0][0]
+    assert len(monitor.statuses) == 1 and monitor.statuses[0][1] is False
+    assert monitor.statuses[0][0] == "Microphone adjusted for call"
+    assert "call:mode" not in monitor._liveness_alerts
 
     state["value"] = None  # failed read keeps the gain
     monitor._check_mic_call_mode(MagicMock(), aec)
@@ -153,11 +154,12 @@ def test_monitor_applies_and_clears_gain_once_per_transition(monkeypatch) -> Non
     state["value"] = False
     monitor._check_mic_call_mode(MagicMock(), aec)
     assert cfg.MIC_CALL_MODE_GAIN == 1.0
+    assert monitor.statuses[-1] == ("Microphone returned to normal", False)
     assert "call:mode" not in monitor._liveness_alerts
 
-    state["value"] = True  # a second call warns again
+    state["value"] = True  # a second call reports adjustment again
     monitor._check_mic_call_mode(MagicMock(), aec)
-    assert len(monitor.statuses) == 2
+    assert len(monitor.statuses) == 3
 
 
 def test_monitor_clears_gain_between_recordings(monkeypatch) -> None:

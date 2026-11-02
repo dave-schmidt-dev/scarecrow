@@ -87,18 +87,13 @@ class CaptureSignalsMixin:
             "in call voice-processing mode" if state else "back to normal",
             mic_call_mode.CALL_MODE_GAIN_DB if state else 0.0,
         )
-        # "call:" is no capture source, so per-source resets (mute, rebuild)
-        # never clear and re-post this while the call goes on.
-        self._liveness_event(
-            "call:mode",
-            (
-                "Another app's call is lowering the built-in microphone. "
-                "Scarecrow is boosting it to compensate; a headset mic gives "
-                "better quality."
-            )
+        # The transition already deduplicates this informational status. Do not
+        # put successful compensation in the active incident set.
+        self._runtime_status(
+            "Microphone adjusted for call"
             if state
-            else None,
-            warning=True,
+            else "Microphone returned to normal",
+            warning=False,
         )
 
     def _clear_mic_call_mode(self) -> None:
@@ -106,7 +101,6 @@ class CaptureSignalsMixin:
         if getattr(self, "_mic_call_mode", False):
             self._mic_call_mode = False
             self._default_cfg().MIC_CALL_MODE_GAIN = 1.0
-            self._liveness_alerts.discard("call:mode")
 
     def _call_mode_mic_uid(self, mic: object | None, aec: object | None) -> str | None:
         """CoreAudio UID of the mic being captured, cached per raw recorder."""

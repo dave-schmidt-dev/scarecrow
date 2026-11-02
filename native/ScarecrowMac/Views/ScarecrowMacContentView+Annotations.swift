@@ -77,6 +77,15 @@ extension ScarecrowMacContentView {
                 .accessibilityIdentifier("scarecrow.annotation-pane.guidance")
             if category == .context {
                 contextMeetingTypeSection
+                if model.supportsPriorContext, model.runtimeState == .recording || model.runtimeState == .paused {
+                    Button("Browse earlier recordings") {
+                        annotationPane.close()
+                        Task { await model.priorContextModel.seriesModel.browseEarlier() }
+                    }
+                    .buttonStyle(ScarecrowMacActionButtonStyle())
+                    .disabled(model.priorContextModel.seriesModel.isBrowsing)
+                    .accessibilityIdentifier("scarecrow.context.browseEarlier")
+                }
             }
             if editable {
                 if category.flagsMomentWhenEmpty, isNew {

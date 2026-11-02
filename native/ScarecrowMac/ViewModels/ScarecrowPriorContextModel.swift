@@ -188,6 +188,13 @@ public final class ScarecrowPriorContextModel: ObservableObject {
 
     var isEnabled: Bool { isSupported && ScarecrowPriorContextPreference.isEnabled(defaults) }
 
+    /// Passive discovery stays quiet until there is a suggestion or actionable feedback.
+    var showsLiveDiscovery: Bool {
+        suggestion != nil || discoveryMessage != nil || errorMessage != nil
+            || seriesModel.isResolving || seriesModel.isBrowsing
+            || !seriesModel.browseCandidates.isEmpty || seriesModel.message != nil
+    }
+
     /// A confirmed fresh capture began; earlier candidates no longer apply.
     public func captureStarted() {
         invalidateContext()
@@ -286,7 +293,7 @@ public final class ScarecrowPriorContextModel: ObservableObject {
         guard active, token == generation, suggestion == nil else { return }
         guard adoptIdentity(response.recordingKey, token: token) else { return }
         suggestion = response.suggestions.first { !hiddenKeys.contains($0.targetKey) }
-        discoveryMessage = Self.discoveryStatus(response)
+        discoveryMessage = nil  // Passive no-match and partial scans need no owner action.
     }
 
     private func decide(_ state: ScarecrowPriorContextLink.State) async {
@@ -330,18 +337,6 @@ public final class ScarecrowPriorContextModel: ObservableObject {
         isDeciding = false
         errorMessage = nil
         discoveryMessage = nil
-    }
-
-    private static func discoveryStatus(_ response: ScarecrowPriorContextSuggestions) -> String? {
-        guard response.suggestions.isEmpty else { return nil }
-        if !response.complete { return "Still checking earlier recordings. Browse results are partial." }
-        switch response.reason {
-        case "no_eligible_candidates": return "No completed earlier recordings are eligible."
-        case "low_score":
-            return "No likely match. The strongest score was \(Int(response.bestScore * 100))% across \(response.bestFamilies.count) signal types."
-        case "no_signature": return "Earlier recordings are eligible, but their summaries are not ready for matching."
-        default: return response.eligibleCount == 0 ? "No eligible earlier recordings were found." : "No likely match. Browse eligible earlier recordings."
-        }
     }
 }
 

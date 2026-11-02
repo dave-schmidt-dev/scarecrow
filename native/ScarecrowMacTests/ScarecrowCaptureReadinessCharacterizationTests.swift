@@ -232,6 +232,27 @@ final class ScarecrowCaptureReadinessCharacterizationTests: XCTestCase {
             hint: "Your transcript will appear here.", badge: "PREPARING", detail: Self.status, ring: nil))
     }
 
+    func testCallAdjustmentStaysNeutralAndPreservesGenuineWarnings() throws {
+        let model = CaptureFakeBridge.model(CaptureFakeBridge())
+        defer { model.disconnect() }
+        model.runtimeState = .recording
+        func event(_ name: String, _ message: String) throws -> ScarecrowBridgeEvent {
+            let frame: [String: Any] = ["type": "event", "event": name,
+                                        "payload": ["text": message]]
+            return try XCTUnwrap(ScarecrowBridgeFrameParser.parse(JSONSerialization.data(withJSONObject: frame)))
+        }
+        try model.apply(event: event("status", "Microphone adjusted for call"))
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.recorderAccess.label, "ACTIVE")
+        XCTAssertEqual(model.status, "Microphone adjusted for call")
+        try model.apply(event: event("warning", "Microphone is sending only silence."))
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertEqual(model.recorderAccess.label, "NEEDS ACTION")
+        try model.apply(event: event("status", "Microphone adjusted for call"))
+        XCTAssertNotNil(model.errorMessage, "An informational adjustment must not clear a genuine warning")
+        XCTAssertEqual(model.recorderAccess.label, "NEEDS ACTION")
+    }
+
     // MARK: - Harness
 
     /// Applies `setup` to a connected, idle model with a settled "all apps" snapshot, then compares.

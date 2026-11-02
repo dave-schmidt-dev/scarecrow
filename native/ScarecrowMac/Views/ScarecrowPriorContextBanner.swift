@@ -12,7 +12,7 @@ struct ScarecrowPriorContextBanner: View {
                 unsupportedNotice
             } else if model.seriesModel.isPreStart {
                 preStartSeriesPicker
-            } else {
+            } else if model.showsLiveDiscovery {
                 liveDiscovery
             }
         }
@@ -157,12 +157,12 @@ struct ScarecrowPriorContextBanner: View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
             if let candidate = model.suggestion {
                 suggestionRow(candidate)
-            } else {
+            } else if let message = model.discoveryMessage {
                 HStack(spacing: ScarecrowDesign.Spacing.s) {
                     Image(systemName: "link")
                         .foregroundStyle(Color.scarecrowTextMuted)
                         .accessibilityHidden(true)
-                    Text(model.discoveryMessage ?? "No likely earlier recording found yet.")
+                    Text(message)
                         .scarecrowFont(ScarecrowFont.caption)
                         .foregroundStyle(Color.scarecrowTextMuted)
                         .frame(maxWidth: .infinity, alignment: .leading)
