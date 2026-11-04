@@ -466,7 +466,7 @@ def test_incomplete_suggest_and_browse_keep_decodable_diagnostics(tmp_path):
 
 @pytest.mark.parametrize("title", ["🦉" * 100, "/" * 200])
 def test_inherited_list_keeps_multibyte_chain_within_wire_budget(tmp_path, title):
-    from scarecrow.native_runtime import prior_context as runtime_prior_context
+    from scarecrow.prior_context import commands as prior_context_commands
 
     root = make_recording(tmp_path, "2026-10-31_10-00-00_current")
     chain = []
@@ -510,7 +510,7 @@ def test_inherited_list_keeps_multibyte_chain_within_wire_budget(tmp_path, title
                 .replace("/", "\\/")
                 .encode("utf-8")
             )
-            <= runtime_prior_context.PRIOR_CONTEXT_LIST_SAFE_BYTES
+            <= prior_context_commands.PRIOR_CONTEXT_LIST_SAFE_BYTES
         )
         rows = response.payload["links"]
         assert len(rows) < len(chain)

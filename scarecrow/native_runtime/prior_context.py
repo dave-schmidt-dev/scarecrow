@@ -50,7 +50,6 @@ from scarecrow.runtime_protocol import (
 )
 
 _LIVE_STATES = frozenset({RuntimeState.RECORDING, RuntimeState.PAUSED})
-PRIOR_CONTEXT_LIST_SAFE_BYTES = 60 * 1024
 
 
 @dataclass(frozen=True)
@@ -342,33 +341,9 @@ def _run_action(runtime, store, target, links, payload) -> dict:
 
     if action == "list":
         if payload.get("include_inherited_metadata", False):
-            from scarecrow.prior_context.connections import (
-                resolve_effective_connections,
+            return prior_context_commands.effective_list_payload(
+                store, target.session_dir, target.recording_key
             )
-
-            effective = resolve_effective_connections(store, target.session_dir)
-            rows = []
-            complete = effective.complete
-            for link in effective.all_links:
-                candidate_rows = [*rows, _effective_link_row(link)]
-                candidate = {
-                    "recording_key": target.recording_key,
-                    "links": candidate_rows,
-                    "complete": complete,
-                }
-                # Foundation reserializes payloads with escaped forward slashes.
-                native_json = json.dumps(candidate, ensure_ascii=False).replace(
-                    "/", "\\/"
-                )
-                if len(native_json.encode("utf-8")) > PRIOR_CONTEXT_LIST_SAFE_BYTES:
-                    complete = False
-                    break
-                rows.append(candidate_rows[-1])
-            return {
-                "recording_key": target.recording_key,
-                "links": rows,
-                "complete": complete,
-            }
         indexed = list(enumerate(links.links))
         indexed.sort(
             key=lambda item: (
@@ -522,22 +497,6 @@ def _live_signature(target):
         "effective_transcript": transcript,
     }
     return from_snapshot(projected, target.session_dir, events, target.recording_key)
-
-
-def _effective_link_row(link) -> dict:
-    row = {
-        "target_key": link.target_key,
-        "state": link.state,
-        "title": link.title,
-        "date": link.date,
-        "address": link.address,
-        "available": link.available,
-        "decided_at": link.decided_at,
-    }
-    if link.inherited:
-        row["inherited"] = True
-        row["via_title"] = link.via_title
-    return row
 
 
 def _link_row(store, link) -> dict:

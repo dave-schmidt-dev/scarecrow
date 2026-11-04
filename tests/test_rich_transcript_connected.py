@@ -33,6 +33,9 @@ SUMMARY = (
 
 def connected_case(root):
     store, prior, job = synthetic(root)
+    transcript = prior / "transcript.jsonl"
+    start = {"type": "session_start", "timestamp": "2026-10-10T09:00:00Z"}
+    transcript.write_bytes(canonical(start) + b"\n" + transcript.read_bytes())
     with (prior / "transcript.jsonl").open("ab") as handle:
         handle.write(canonical({"type": "session_end"}) + b"\n")
     admission = admit_generation(
@@ -227,7 +230,9 @@ def test_unproved_connected_hint_remains_within_shared_prior_budget(tmp_path):
     legacy = tmp_path / "legacy"
     legacy.mkdir()
     (legacy / "transcript.jsonl").write_bytes(
-        canonical({"type": "transcript", "text": "budget marker"})
+        canonical({"type": "session_start", "timestamp": "2026-10-09T09:00:00Z"})
+        + b"\n"
+        + canonical({"type": "transcript", "text": "budget marker"})
         + b"\n"
         + canonical({"type": "session_end"})
         + b"\n"

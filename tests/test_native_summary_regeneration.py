@@ -67,6 +67,9 @@ class Child:
 
 def fixture(tmp_path):
     store, session, job = synthetic(tmp_path)
+    transcript = session / "transcript.jsonl"
+    start = {"type": "session_start", "timestamp": "2026-10-20T16:00:00Z"}
+    transcript.write_text(json.dumps(start) + "\n" + transcript.read_text())
     receipt = replace(job.selection.receipt, runtime="llama-cpp-python")
     runtime = RuntimeCoordinator(
         capture=Capture(),

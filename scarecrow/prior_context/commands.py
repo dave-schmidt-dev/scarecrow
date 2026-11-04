@@ -17,6 +17,7 @@ from . import series as series_store
 from .series_registry import create_series, read_registry, set_default, set_enabled
 
 MAX_SESSION_START_EVENT_BYTES = MAX_START_LINE_BYTES
+PRIOR_CONTEXT_LIST_SAFE_BYTES = 60 * 1024
 LIBRARY_ACTIONS = frozenset(
     {"series_list", "series_create", "series_default", "series_enable", "series_stage"}
 )
@@ -353,3 +354,42 @@ def run_live_action(store, target, links, payload: Mapping[str, object]) -> dict
         store, target.session_dir, frozen
     )
     return {"recording_key": target.recording_key, **result}
+
+
+def effective_list_payload(store, session_dir: Path, recording_key: str) -> dict:
+    """Serialize the inherited list within the native client's byte budget."""
+    from scarecrow.prior_context.connections import resolve_effective_connections
+
+    effective = resolve_effective_connections(store, session_dir)
+    rows = []
+    complete = effective.complete
+    for link in effective.all_links:
+        candidate_rows = [*rows, _effective_link_row(link)]
+        candidate = {
+            "recording_key": recording_key,
+            "links": candidate_rows,
+            "complete": complete,
+        }
+        # Foundation reserializes payloads with escaped forward slashes.
+        native_json = json.dumps(candidate, ensure_ascii=False).replace("/", "\\/")
+        if len(native_json.encode("utf-8")) > PRIOR_CONTEXT_LIST_SAFE_BYTES:
+            complete = False
+            break
+        rows.append(candidate_rows[-1])
+    return {"recording_key": recording_key, "links": rows, "complete": complete}
+
+
+def _effective_link_row(link) -> dict:
+    row = {
+        "target_key": link.target_key,
+        "state": link.state,
+        "title": link.title,
+        "date": link.date,
+        "address": link.address,
+        "available": link.available,
+        "decided_at": link.decided_at,
+    }
+    if link.inherited:
+        row["inherited"] = True
+        row["via_title"] = link.via_title
+    return row
