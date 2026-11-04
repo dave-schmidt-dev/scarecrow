@@ -7,6 +7,10 @@ import SwiftUI
 import ScarecrowShared
 
 extension ScarecrowLocalRecorderViewModel {
+    private var priorContextSeriesNotReadyMessage: String {
+        "Series not ready. Open Context to refresh or start without it."
+    }
+
     /// Whether a meeting type can be staged for the next fresh recording.
     public var canStageMeetingType: Bool {
         canStageParticipants && !isStarting
@@ -86,7 +90,8 @@ extension ScarecrowLocalRecorderViewModel {
     public func start() {
         guard canStart else { return }
         guard !priorContextModel.seriesModel.requiresPreparation else {
-            status = "Preparing remembered-recording context…"
+            status = priorContextSeriesNotReadyMessage
+            errorMessage = priorContextSeriesNotReadyMessage
             return
         }
         let micSpeakerSnapshot = defaultMicSpeakers
@@ -170,7 +175,8 @@ extension ScarecrowLocalRecorderViewModel {
                 priorContextModel.seriesModel.startFailed()
                 isStarting = false
                 finishStartLifecycleLease()
-                status = "Refresh remembered series before starting."
+                status = priorContextSeriesNotReadyMessage
+                errorMessage = priorContextSeriesNotReadyMessage
                 return
             }
             if startPayload["prior_context_series"] != nil && !supportsPriorContext {

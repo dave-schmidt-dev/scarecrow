@@ -54,6 +54,13 @@ final class ScarecrowBridgePriorContextTests: XCTestCase {
                 "families": ["participants", "title", "context", "transcript"],
             ]],
             "complete": false,
+            "diagnostics": [
+                "reason": "pending", "examined": 1, "pool_examined": 1, "eligible": 2,
+                "exclusions": ["active": 0, "discarded": 0, "moving": 0,
+                               "incomplete": 0, "unavailable": 0],
+                "missing_identity": 0, "no_signature": 0, "low_score": 0,
+                "best_score": 0.0, "best_families": [],
+            ],
         ])
         let service = ScarecrowBridgePriorContextService(bridge: bridge, isSupported: true)
         let result = try await service.suggest(address: "current", limit: 3)
@@ -61,10 +68,12 @@ final class ScarecrowBridgePriorContextTests: XCTestCase {
         XCTAssertEqual(result.suggestions.map(\.targetKey), [targetKey])
         XCTAssertEqual(result.suggestions[0].families, ["participants", "title", "context", "transcript"])
         XCTAssertFalse(result.complete)
+        XCTAssertEqual(result.eligibleCount, 2)
         XCTAssertEqual(bridge.calls.count, 1)
         XCTAssertEqual(bridge.calls[0].name, "prior_context")
         XCTAssertEqual(bridge.calls[0].payload["action"] as? String, "suggest")
         XCTAssertEqual(bridge.calls[0].payload["address"] as? String, "current")
+        XCTAssertNil(bridge.calls[0].payload["include_inherited_metadata"])
     }
 
     func testMutationEchoesExpectedIdentityForLiveAndSavedActions() async throws {
@@ -133,6 +142,108 @@ final class ScarecrowBridgePriorContextTests: XCTestCase {
             XCTFail("A response for another identity must be rejected")
         } catch { }
         XCTAssertEqual(bridge.calls.count, 2)
+    }
+
+    func testListNegotiatesAndStrictlyDecodesInheritedMetadata() async throws {
+        let bridge = PriorContextFakeBridge()
+        let direct: [String: Any] = [
+            "target_key": targetKey, "state": "confirmed", "title": "Earlier review",
+            "date": "2026-10-10", "address": "earlier", "available": true,
+            "decided_at": "2026-10-20T14:03:11Z",
+        ]
+        bridge.response = response(payload: ["recording_key": recordingKey, "links": [direct]])
+        let legacy = ScarecrowBridgePriorContextService(bridge: bridge, isSupported: true)
+        let legacyList = try await legacy.list(address: "current")
+        XCTAssertTrue(legacyList.complete)
+        XCTAssertFalse(try XCTUnwrap(legacyList.links.first).inherited)
+        XCTAssertNil(bridge.calls.last?.payload["include_inherited_metadata"])
+
+        var inherited = direct
+        inherited["target_key"] = "rk:" + String(repeating: "c", count: 64)
+        inherited["inherited"] = true
+        inherited["decided_at"] = ""
+        inherited["via_title"] = "Launch budget review"
+        bridge.response = response(payload: [
+            "recording_key": recordingKey, "links": [direct, inherited], "complete": false,
+        ])
+        let optedIn = ScarecrowBridgePriorContextService(bridge: bridge, isSupported: true)
+        optedIn.supportsChainMetadata = true
+        let effective = try await optedIn.list(address: "current")
+        XCTAssertEqual(bridge.calls.last?.payload["include_inherited_metadata"] as? Bool, true)
+        XCTAssertFalse(effective.complete)
+        XCTAssertFalse(effective.links[0].inherited)
+        XCTAssertTrue(effective.links[1].inherited)
+        XCTAssertEqual(effective.links[1].viaTitle, "Launch budget review")
+    }
+
+    func testListRejectsMalformedInheritanceMetadata() async {
+        let bridge = PriorContextFakeBridge()
+        let service = ScarecrowBridgePriorContextService(bridge: bridge, isSupported: true)
+        service.supportsChainMetadata = true
+        let base: [String: Any] = [
+            "target_key": targetKey, "state": "confirmed", "title": "Earlier review",
+            "date": "2026-10-10", "address": "earlier", "available": true,
+            "decided_at": "2026-10-20T14:03:11Z",
+        ]
+        var missingViaTitle = base
+        missingViaTitle["inherited"] = true
+        var falseInheritance = base
+        falseInheritance["inherited"] = false
+        var viaTitleWithoutInheritance = base
+        viaTitleWithoutInheritance["via_title"] = "Earlier review"
+        var emptyDirectTimestamp = base
+        emptyDirectTimestamp["decided_at"] = ""
+        let invalidRows = [missingViaTitle, falseInheritance, viaTitleWithoutInheritance, emptyDirectTimestamp]
+
+        for link in invalidRows {
+            bridge.response = response(payload: [
+                "recording_key": recordingKey, "links": [link], "complete": true,
+            ])
+            do {
+                _ = try await service.list(address: nil)
+                XCTFail("Malformed inheritance metadata must be rejected")
+            } catch { }
+        }
+
+        bridge.response = response(payload: [
+            "recording_key": recordingKey, "links": [base], "complete": "yes",
+        ])
+        do {
+            _ = try await service.list(address: nil)
+            XCTFail("Non-boolean completeness must be rejected")
+        } catch { }
+
+        bridge.response = response(payload: ["recording_key": recordingKey, "links": [base]])
+        do {
+            _ = try await service.list(address: nil)
+            XCTFail("Opted-in responses must include completeness")
+        } catch { }
+
+        let legacy = ScarecrowBridgePriorContextService(bridge: bridge, isSupported: true)
+        bridge.response = response(payload: [
+            "recording_key": recordingKey, "links": [base], "complete": true,
+        ])
+        do {
+            _ = try await legacy.list(address: nil)
+            XCTFail("Legacy responses must not include chain metadata")
+        } catch { }
+    }
+
+    func testInheritedUndoUsesTheRemovalReceiptWithoutConfirmingDirectLink() async throws {
+        let bridge = PriorContextFakeBridge()
+        let service = ScarecrowBridgePriorContextService(bridge: bridge, isSupported: true)
+        service.supportsChainMetadata = true
+        bridge.response = response(payload: ["recording_key": recordingKey, "restored": true])
+        let decidedAt = "2026-10-20T14:03:11.123456Z"
+
+        try await service.undoInheritedRemove(
+            address: "current", expectedRecordingKey: recordingKey, targetKey: targetKey,
+            expectedDecidedAt: decidedAt)
+
+        XCTAssertEqual(bridge.calls.last?.payload["action"] as? String, "undo_inherited_remove")
+        XCTAssertEqual(bridge.calls.last?.payload["expected_recording_key"] as? String, recordingKey)
+        XCTAssertEqual(bridge.calls.last?.payload["target_key"] as? String, targetKey)
+        XCTAssertEqual(bridge.calls.last?.payload["expected_decided_at"] as? String, decidedAt)
     }
 
     func testPriorContextIsRoutedAsAnAllowlistedRequestResponseCommand() throws {

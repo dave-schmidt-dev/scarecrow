@@ -208,6 +208,7 @@ public enum ScarecrowBridgeFrameParser {
     public static let protocolName = "scarecrow.native.bridge"
     public static let version = 1
     public static let priorContextCapability = "prior_context_v1"
+    public static let priorContextChainCapability = "prior_context_chain_v1"
 
     public static let documentCommands: Set<String> = [
         "recording_enrichment", "recording_document", "recording_export",

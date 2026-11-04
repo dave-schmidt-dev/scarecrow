@@ -10,9 +10,16 @@ struct ScarecrowRecordingLinksView: View {
     @ObservedObject var model: ScarecrowRecordingLinksModel
 
     var body: some View {
-        if model.isSupported, !model.confirmed.isEmpty || !model.pending.isEmpty
-            || model.undoable != nil || model.errorMessage != nil {
+        if model.isSupported && (!model.confirmed.isEmpty || !model.pending.isEmpty
+                                 || model.undoable != nil || model.errorMessage != nil
+                                 || !model.linksComplete) {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
+                if !model.linksComplete {
+                    Label("Connection results are partial.", systemImage: "clock")
+                        .scarecrowFont(ScarecrowFont.caption)
+                        .foregroundStyle(Color.scarecrowTextMuted)
+                        .accessibilityIdentifier("scarecrow.recording.links.partial")
+                }
                 if !model.confirmed.isEmpty {
                     ScarecrowLinkChipFlow(spacing: ScarecrowDesign.Spacing.xs) {
                         ForEach(model.confirmed) { link in chip(link) }
@@ -50,6 +57,12 @@ struct ScarecrowRecordingLinksView: View {
             Image(systemName: "link")
                 .foregroundStyle(Color.scarecrowTextMuted)
                 .accessibilityHidden(true)
+            if link.inherited {
+                Text("Inherited")
+                    .scarecrowFont(ScarecrowFont.eyebrow)
+                    .foregroundStyle(Color.scarecrowTextMuted)
+                    .accessibilityIdentifier("scarecrow.recording.links.inherited")
+            }
             Text(Self.describe(link.title, link.date))
                 .scarecrowFont(ScarecrowFont.label)
                 .foregroundStyle(link.available ? Color.scarecrowTextPrimary : Color.scarecrowTextMuted)
@@ -66,9 +79,11 @@ struct ScarecrowRecordingLinksView: View {
         .padding(.vertical, ScarecrowDesign.Spacing.xs)
         .background(Color.scarecrowSurface, in: Capsule())
         .overlay(Capsule().strokeBorder(Color.scarecrowBorder))
-        .help(link.available
-              ? "Its decisions and open tasks are used when this recording is summarized."
-              : "Not available right now (moved to Trash or still processing).")
+        .help(link.inherited
+              ? "Inherited through \(link.viaTitle ?? "an earlier recording"). Its decisions and open tasks are used when this recording is summarized."
+              : link.available
+                ? "Its decisions and open tasks are used when this recording is summarized."
+                : "Not available right now (moved to Trash or still processing).")
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("scarecrow.recording.links.chip.\(link.targetKey)")
     }

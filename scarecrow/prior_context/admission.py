@@ -21,9 +21,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .block import EMPTY, PriorBlock, build_block, poststop_budget
-from .library import is_available, resolve
+from .identity import recording_key
+from .library import is_available
 from .signature import signature_for
-from .store import read_links
 from .text import tokens, top_keywords
 from .title import recording_title
 
@@ -121,7 +121,13 @@ def admission_block(
     Returns:
         The block and evidence; an empty block when nothing is linked.
     """
-    links = read_links(session_dir).confirmed()
+    from scarecrow.prior_context.connections import resolve_effective_connections
+
+    deadline = clock() + deadline_s
+    effective = resolve_effective_connections(
+        store, session_dir, deadline=deadline, clock=clock
+    )
+    links = effective.confirmed
     if not links:
         return AdmissionBlock()
     try:
@@ -133,26 +139,38 @@ def admission_block(
 
         max_chars = config.PRIOR_CONTEXT_POSTSTOP_MAX_CHARS
     budget = poststop_budget(window_tokens(job, context_budget), cpt, max_chars)
-    deadline = clock() + deadline_s
     sources = []
-    unavailable = []
+    unavailable = list(effective.unavailable_keys)
     for link in links:
         if clock() >= deadline:
             unavailable.append(link.target_key)
             continue
-        path = resolve(store, link.target_key, link.address, deadline=deadline)
-        if path is None or not is_available(store, path):
+        path = link.resolved_path
+        if (
+            path is None
+            or not path.is_dir()
+            or path.is_symlink()
+            or recording_key(path) != link.target_key
+            or not is_available(store, path)
+        ):
             unavailable.append(link.target_key)
             continue
-        remaining = max(0.05, deadline - clock())
+        remaining = deadline - clock()
+        if remaining <= 0:
+            unavailable.append(link.target_key)
+            continue
         signature = signature_for(
             store, path, lock_timeout=min(LOCK_TIMEOUT, remaining)
         )
-        if signature is None or signature.recording_key != link.target_key:
+        if (
+            signature is None
+            or signature.recording_key != link.target_key
+            or clock() >= deadline
+        ):
             unavailable.append(link.target_key)
             continue
         sources.append(signature.source())
-    terms = current_terms(store, session_dir) if sources else ()
+    terms = current_terms(store, session_dir) if sources and clock() < deadline else ()
     block = build_block(sources, terms=terms, max_chars=budget)
     if unavailable:
         log.info("Prior-context: %d linked recording(s) unavailable", len(unavailable))
@@ -188,7 +206,7 @@ def admission_block(
         ).text
     return AdmissionBlock(
         block,
-        tuple(unavailable),
+        tuple(dict.fromkeys(unavailable)),
         budget,
         linked=True,
         sources=frozen,

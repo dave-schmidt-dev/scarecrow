@@ -314,12 +314,13 @@ final class ScarecrowPriorContextTests: XCTestCase {
             bridge: CaptureFakeBridge(), microphonePermission: CaptureFakePermission())
         model.connectionState = .connected
         model.priorContextCapabilitiesConfirmed = true
+        model.capabilities = [ScarecrowBridgePriorContextService.capability]
 
-        for state in [ScarecrowBridgeRuntimeState.idle, .stopped, .discarded, .recording, .paused] {
+        for state in [ScarecrowBridgeRuntimeState.recording, .paused] {
             model.runtimeState = state
             XCTAssertTrue(model.shouldShowPriorContextBanner, "banner should show for \(state)")
         }
-        for state in [ScarecrowBridgeRuntimeState.processing, .error] {
+        for state in [ScarecrowBridgeRuntimeState.idle, .stopped, .discarded, .processing, .error] {
             model.runtimeState = state
             XCTAssertFalse(model.shouldShowPriorContextBanner, "banner should hide for \(state)")
         }
@@ -341,7 +342,7 @@ final class ScarecrowPriorContextTests: XCTestCase {
         service.failListSeries = true
         await model.refresh()
         XCTAssertEqual(model.catalog.status, "unavailable")
-        XCTAssertNil(model.selectedSeriesID)
+        XCTAssertNotNil(model.selectedSeriesID)
         XCTAssertNil(model.stage)
         XCTAssertTrue(model.requiresPreparation)
 

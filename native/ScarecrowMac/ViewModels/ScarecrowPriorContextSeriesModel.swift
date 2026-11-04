@@ -56,6 +56,12 @@ public struct ScarecrowPriorContextMaterialization: Equatable, Sendable {
 
 @MainActor
 public extension ScarecrowPriorContextService {
+    func undoInheritedRemove(address: String?, expectedRecordingKey: String,
+                             targetKey: String, expectedDecidedAt: String) async throws {
+        throw ScarecrowBridgeClientError.commandFailed(
+            "This recorder cannot restore inherited connections.", code: "unsupported_capability")
+    }
+
     func listSeries() async throws -> ScarecrowPriorContextSeriesCatalog { throw unsupportedSeries() }
     func createSeries(name: String, expectedRevision: Int) async throws -> ScarecrowPriorContextSeriesCatalog { throw unsupportedSeries() }
     func setDefaultSeries(_ seriesID: String?, expectedRevision: Int) async throws -> ScarecrowPriorContextSeriesCatalog { throw unsupportedSeries() }
@@ -104,14 +110,24 @@ public final class ScarecrowPriorContextSeriesModel: ObservableObject {
     public var isPreStart: Bool { !captureActive }
     public var requiresPreparation: Bool {
         guard supportedPeer, !captureActive else { return false }
-        if isSaving { return true }
         guard !startsWithoutSeries else { return false }
-        return capabilityState == .checking || isLoading || catalog.status == "unavailable"
-            || (hasWritableCatalog && selectedSeriesID != nil
-                && (stage == nil || stage?.revision != catalog.revision || stageTask != nil))
+        if isSaving { return true }
+        guard selectedSeriesID != nil else { return false }
+        return capabilityState == .checking || isLoading || !hasWritableCatalog
+            || stage == nil || stage?.revision != catalog.revision || stageTask != nil
     }
     public var selectedSeries: ScarecrowPriorContextSeries? {
         catalog.series.first { $0.id == selectedSeriesID }
+    }
+
+    /// Context's fallback is visible only while the selection blocks Start.
+    public var contextSeriesCaption: String? {
+        selectedSeries?.name ?? (requiresPreparation ? "Series not ready" : nil)
+    }
+
+    public var contextAccessibilityLabel: String {
+        if let selectedSeries { return "Context, series \(selectedSeries.name)" }
+        return requiresPreparation ? "Context, series not ready" : "Context"
     }
 
     private func invalidateRequests() {
@@ -135,7 +151,6 @@ public final class ScarecrowPriorContextSeriesModel: ObservableObject {
         guard isSupported else {
             capabilityState = .unsupported
             catalog = .init(status: "unsupported", revision: 0, defaultSeriesID: nil, series: [])
-            selectedSeriesID = nil
             return
         }
         capabilityState = .checking
@@ -171,7 +186,6 @@ public final class ScarecrowPriorContextSeriesModel: ObservableObject {
                 capabilityState = .supported
                 catalog = .init(status: "unavailable", revision: catalog.revision,
                                 defaultSeriesID: nil, series: [])
-                selectedSeriesID = nil
                 stage = nil
                 message = "Remembered series could not be refreshed. Try again."
             }

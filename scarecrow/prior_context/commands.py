@@ -22,7 +22,7 @@ LIBRARY_ACTIONS = frozenset(
 )
 LIVE_ACTIONS = frozenset({"series_browse", "series_materialize"})
 _SERIES_ACTIONS = LIBRARY_ACTIONS | LIVE_ACTIONS
-_ACTIONS = frozenset({"suggest", "decide", "list", "remove"})
+_ACTIONS = frozenset({"suggest", "decide", "list", "remove", "undo_inherited_remove"})
 
 
 class PriorContextCommandError(Exception):
@@ -58,8 +58,15 @@ def validate_standard_payload(payload: object) -> dict:
             "score",
             "families",
         },
-        "list": {"action", "address"},
+        "list": {"action", "address", "include_inherited_metadata"},
         "remove": {"action", "address", "expected_recording_key", "target_key"},
+        "undo_inherited_remove": {
+            "action",
+            "address",
+            "expected_recording_key",
+            "target_key",
+            "expected_decided_at",
+        },
     }[action]
     if set(payload) - action_fields:
         raise PriorContextCommandError(
@@ -74,6 +81,13 @@ def validate_standard_payload(payload: object) -> dict:
             RuntimeErrorCode.INVALID_COMMAND,
             "invalid_address",
             "address must be non-empty",
+        )
+    if (
+        "include_inherited_metadata" in payload
+        and type(payload["include_inherited_metadata"]) is not bool
+    ):
+        raise PriorContextCommandError(
+            RuntimeErrorCode.INVALID_COMMAND, "invalid_include_inherited_metadata"
         )
     if "limit" in payload and type(payload["limit"]) is not int:
         raise PriorContextCommandError(
@@ -114,7 +128,14 @@ def validate_standard_payload(payload: object) -> dict:
             )
     elif action == "remove":
         require_key(payload)
-    if action in {"decide", "remove"}:
+    elif action == "undo_inherited_remove":
+        require_key(payload)
+        expected_decided_at = payload.get("expected_decided_at")
+        if type(expected_decided_at) is not str or not expected_decided_at:
+            raise PriorContextCommandError(
+                RuntimeErrorCode.INVALID_COMMAND, "invalid_decided_at"
+            )
+    if action in {"decide", "remove", "undo_inherited_remove"}:
         _validate_expected_recording_key(payload)
     return dict(payload)
 
@@ -289,11 +310,20 @@ def run_library_action(store, payload: Mapping[str, object]) -> dict:
 def run_live_action(store, target, links, payload: Mapping[str, object]) -> dict:
     """Browse candidates or materialize a frozen series Start snapshot."""
     if payload["action"] == "series_browse":
+        import time
+
+        from scarecrow.prior_context.connections import resolve_effective_connections
+
+        deadline = time.monotonic() + library.SCAN_DEADLINE
+        effective = resolve_effective_connections(
+            store, target.session_dir, deadline=deadline
+        )
         result = library.browse(
             store,
             target.session_dir,
-            exclude=links.decided_keys(),
+            exclude=effective.decided_keys(),
             limit=payload.get("limit", 20),
+            deadline=deadline,
         )
         return {
             "recording_key": target.recording_key,
@@ -308,7 +338,7 @@ def run_live_action(store, target, links, payload: Mapping[str, object]) -> dict
                 }
                 for item in result.suggestions
             ],
-            "complete": result.complete,
+            "complete": effective.complete and result.complete,
             "diagnostics": result.diagnostics,
         }
     start = _session_start_event(target.session_dir) or {}

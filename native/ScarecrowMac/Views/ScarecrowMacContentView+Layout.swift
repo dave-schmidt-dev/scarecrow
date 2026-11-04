@@ -265,22 +265,37 @@ extension ScarecrowMacContentView {
     private func annotationButtons(includesParticipants: Bool) -> some View {
         HStack(spacing: ScarecrowDesign.Spacing.s) {
             ForEach(ScarecrowMacAnnotationCategory.allCases.filter { includesParticipants || $0 != .speakers }) { category in
+                let seriesModel = model.priorContextModel.seriesModel
+                let selectedSeriesCaption = category == .context
+                    ? seriesModel.contextSeriesCaption : nil
                 Button {
                     openAnnotationPane(category)
                 } label: {
                     VStack(spacing: ScarecrowDesign.Spacing.xs) {
                         Image(systemName: category.symbolName)
                             .scarecrowFont(.system(.headline, design: .default, weight: .medium))
-                        Text(category.title)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .scarecrowFont(.system(.body, design: .default, weight: .semibold))
+                        HStack(spacing: ScarecrowDesign.Spacing.xs) {
+                            Text(category.title)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .scarecrowFont(.system(.body, design: .default, weight: .semibold))
+                            if let selectedSeriesCaption {
+                                Text(selectedSeriesCaption)
+                                    .scarecrowFont(.system(.caption2, design: .default, weight: .medium))
+                                    .foregroundStyle(Color.scarecrowTextMuted)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .frame(maxWidth: 96, alignment: .leading)
+                                    .accessibilityIdentifier("scarecrow.context.selectedSeries")
+                            }
+                        }
                     }
                     .frame(
                         minWidth: 64,
                         minHeight: ScarecrowDesign.Metrics.minimumHitTarget)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(category.title)
+                .accessibilityLabel(
+                    category == .context ? seriesModel.contextAccessibilityLabel : category.title)
                 .accessibilityIdentifier("annotation-\(category.rawValue)")
                 .disabled(model.isAnnotationMutationInFlight)
             }

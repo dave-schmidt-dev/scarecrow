@@ -129,7 +129,7 @@ def _parse_link(raw: object) -> Link | None:
         return None
     key = raw.get("target_key")
     state = raw.get("state")
-    if not is_recording_key(key) or state not in STATES:
+    if not is_recording_key(key) or type(state) is not str or state not in STATES:
         return None
     hint = raw.get("target_hint")
     hint = hint if isinstance(hint, dict) else {}
@@ -175,6 +175,39 @@ def _read_raw(session_dir: Path) -> tuple[str, dict | None]:
     return "ok", value
 
 
+def read_links_with_status(session_dir: Path | str) -> tuple[str, LinkSet]:
+    """Read the recording's decisions and report sidecar status.
+
+    Returns:
+        A ``(status, link_set)`` pair. ``"partial"`` retains valid rows from
+        a malformed links array while disclosing that rows were dropped.
+    """
+    session_dir = Path(session_dir)
+    status, value = _read_raw(session_dir)
+    own = recording_key(session_dir)
+    if own is None:
+        return "no_identity", LinkSet(None)
+    if status == "absent":
+        return "absent", LinkSet(own)
+    if status != "ok" or value is None:
+        if status in {"corrupt", "unknown"}:
+            log.warning("Ignoring prior-context sidecar: %s", status)
+        return status, LinkSet(own)
+    if value.get("recording_key") != own:
+        log.warning("Ignoring prior-context sidecar: identity mismatch")
+        return "foreign", LinkSet(own)
+    raw_links = value.get("links")
+    partial = not isinstance(raw_links, list) or len(raw_links) > MAX_LINKS
+    links: dict[str, Link] = {}
+    for raw in raw_links[:MAX_LINKS] if isinstance(raw_links, list) else []:
+        link = _parse_link(raw)
+        if link is None or link.target_key == own or link.target_key in links:
+            partial = True
+            continue
+        links[link.target_key] = link
+    return ("partial" if partial else "ok"), LinkSet(own, tuple(links.values()))
+
+
 def read_links(session_dir: Path | str) -> LinkSet:
     """Read the recording's decisions, failing closed to "no links".
 
@@ -185,23 +218,7 @@ def read_links(session_dir: Path | str) -> LinkSet:
         The decisions, or an empty :class:`LinkSet` when the sidecar is
         absent, corrupt, of an unknown schema or bound to another recording.
     """
-    session_dir = Path(session_dir)
-    status, value = _read_raw(session_dir)
-    own = recording_key(session_dir)
-    if status != "ok" or value is None:
-        if status in {"corrupt", "unknown"}:
-            log.warning("Ignoring prior-context sidecar: %s", status)
-        return LinkSet(own)
-    if own is None or value.get("recording_key") != own:
-        log.warning("Ignoring prior-context sidecar: identity mismatch")
-        return LinkSet(own)
-    raw_links = value.get("links")
-    links: dict[str, Link] = {}
-    for raw in raw_links[:MAX_LINKS] if isinstance(raw_links, list) else []:
-        link = _parse_link(raw)
-        if link is not None and link.target_key != own:
-            links[link.target_key] = link
-    return LinkSet(own, tuple(links.values()))
+    return read_links_with_status(session_dir)[1]
 
 
 def _encode(link_set: LinkSet) -> bytes:
@@ -285,3 +302,40 @@ def record_automatic_confirmation(session_dir: Path | str, link: Link) -> bool:
     if not is_recording_key(link.target_key) or link.state != CONFIRMED:
         raise PriorContextStoreError("invalid_automatic_confirmation")
     return _write_decision(session_dir, link, preserve_terminal=True)[1]
+
+
+def undo_inherited_remove(
+    session_dir: Path | str,
+    *,
+    expected_recording_key: str,
+    target_key: str,
+    expected_decided_at: str,
+) -> tuple[LinkSet, bool]:
+    """Remove a root removed tombstone to restore an inherited link.
+
+    Under lock, validates that the recording identity matches, the target
+    is currently removed with the expected receipt timestamp, and removes
+    the tombstone without persisting any direct confirmation.
+    """
+    session_dir = Path(session_dir)
+    if not is_recording_key(target_key):
+        raise PriorContextStoreError("invalid_key")
+    with _lock_for(session_dir):
+        status, _ = _read_raw(session_dir)
+        if status == "unknown":
+            raise PriorContextStoreError("unknown_schema")
+        current = read_links(session_dir)
+        if current.recording_key is None:
+            raise PriorContextStoreError("no_recording_identity")
+        if expected_recording_key != current.recording_key:
+            raise PriorContextStoreError("recording_changed")
+        existing = current.get(target_key)
+        if existing is None or existing.state != REMOVED:
+            raise PriorContextStoreError("stale")
+        if expected_decided_at and existing.decided_at != expected_decided_at:
+            raise PriorContextStoreError("stale")
+        remaining = tuple(x for x in current.links if x.target_key != target_key)
+        result = LinkSet(current.recording_key, remaining)
+        data = _encode(result)
+        atomic_write_bytes(session_dir / FILENAME, data, mode=0o600)
+        return result, True

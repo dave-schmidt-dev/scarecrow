@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 public final class ScarecrowBridgePriorContextService: ScarecrowPriorContextService {
     public static let capability = ScarecrowBridgeFrameParser.priorContextCapability
+    public static let chainCapability = ScarecrowBridgeFrameParser.priorContextChainCapability
     private static let responseLimit = 64 * 1024
     private static let recordingKeyPattern = #"^rk:[0-9a-f]{64}$"#
     private static let seriesIDPattern = #"^[0-9a-f]{32}$"#
@@ -12,10 +13,18 @@ public final class ScarecrowBridgePriorContextService: ScarecrowPriorContextServ
 
     private let bridge: any ScarecrowBridgeServing
     public var isSupported: Bool
+    public var supportsChainMetadata = false
+
+    private var hasChainCapability: Bool {
+        (bridge as? ScarecrowBridgeClient)?.negotiatedCapabilities.contains(Self.chainCapability)
+            ?? supportsChainMetadata
+    }
 
     public init(bridge: any ScarecrowBridgeServing, isSupported: Bool = false) {
         self.bridge = bridge
         self.isSupported = isSupported
+        self.supportsChainMetadata =
+            (bridge as? ScarecrowBridgeClient)?.negotiatedCapabilities.contains(Self.chainCapability) ?? false
     }
 
     public func suggest(address: String?, limit: Int) async throws -> ScarecrowPriorContextSuggestions {
@@ -59,15 +68,26 @@ public final class ScarecrowBridgePriorContextService: ScarecrowPriorContextServ
         guard address.map(validAddress) ?? true else { throw invalidPayload() }
         var fields: [String: Any] = [:]
         if let address { fields["address"] = address }
+        let optedIn = hasChainCapability
+        if optedIn { fields["include_inherited_metadata"] = true }
         let payload = try await send("list", fields: fields)
-        try requireKeys(payload, ["recording_key", "links"])
+        var expectedFields: Set<String> = ["recording_key", "links"]
+        if optedIn { expectedFields.insert("complete") }
+        try requireKeys(payload, Array(expectedFields))
         guard let recordingKey = validKey(payload["recording_key"]),
               let raw = payload["links"] as? [[String: Any]], raw.count <= 200 else {
             throw invalidPayload()
         }
-        let links = try raw.map(decodeLink)
+        let complete: Bool
+        if optedIn {
+            guard let decoded = strictBoolean(payload["complete"]) else { throw invalidPayload() }
+            complete = decoded
+        } else {
+            complete = true
+        }
+        let links = try raw.map { try decodeLink($0, allowInheritance: optedIn) }
         guard Set(links.map(\.targetKey)).count == links.count else { throw invalidPayload() }
-        return .init(recordingKey: recordingKey, links: links)
+        return .init(recordingKey: recordingKey, links: links, complete: complete)
     }
 
     public func remove(address: String?, expectedRecordingKey: String,
@@ -82,6 +102,25 @@ public final class ScarecrowBridgePriorContextService: ScarecrowPriorContextServ
         return try decodeMutation(
             try await send("remove", fields: fields), expectedKey: expectedRecordingKey,
             expectedTargetKey: targetKey, expectedState: .removed)
+    }
+
+    public func undoInheritedRemove(address: String?, expectedRecordingKey: String,
+                                    targetKey: String, expectedDecidedAt: String) async throws {
+        guard hasChainCapability, validKey(expectedRecordingKey) != nil,
+              validKey(targetKey) != nil, address.map(validAddress) ?? true,
+              boundedString(expectedDecidedAt, limit: 40).map(Self.isTimestamp) == true else {
+            throw invalidPayload()
+        }
+        var fields: [String: Any] = [
+            "expected_recording_key": expectedRecordingKey,
+            "target_key": targetKey,
+            "expected_decided_at": expectedDecidedAt,
+        ]
+        if let address { fields["address"] = address }
+        let payload = try await send("undo_inherited_remove", fields: fields)
+        try requireKeys(payload, ["recording_key", "restored"])
+        guard validKey(payload["recording_key"]) == expectedRecordingKey,
+              strictBoolean(payload["restored"]) == true else { throw invalidPayload() }
     }
 
     public func listSeries() async throws -> ScarecrowPriorContextSeriesCatalog {
@@ -292,8 +331,10 @@ public final class ScarecrowBridgePriorContextService: ScarecrowPriorContextServ
         return (reason, eligible, lowScore, bestScore, bestFamilies)
     }
 
-    private func decodeLink(_ raw: [String: Any]) throws -> ScarecrowPriorContextLink {
-        try requireKeys(raw, ["target_key", "state", "title", "date", "address", "available", "decided_at"])
+    private func decodeLink(_ raw: [String: Any], allowInheritance: Bool = false) throws -> ScarecrowPriorContextLink {
+        let required: Set<String> = ["target_key", "state", "title", "date", "address", "available", "decided_at"]
+        let optional: Set<String> = allowInheritance ? ["inherited", "via_title"] : []
+        try requireKeys(raw, Array(required), optional: optional)
         guard let targetKey = validKey(raw["target_key"]),
               let stateText = raw["state"] as? String,
               let state = ScarecrowPriorContextLink.State(rawValue: stateText),
@@ -301,10 +342,27 @@ public final class ScarecrowBridgePriorContextService: ScarecrowPriorContextServ
               let date = boundedString(raw["date"], limit: 32),
               let address = boundedString(raw["address"], limit: 512),
               let available = strictBoolean(raw["available"]),
-              let decidedAt = boundedString(raw["decided_at"], limit: 40),
-              Self.isTimestamp(decidedAt) else { throw invalidPayload() }
+              let decidedAt = boundedString(raw["decided_at"], limit: 40) else { throw invalidPayload() }
+        let inherited: Bool
+        let viaTitle: String?
+        if let rawInherited = raw["inherited"] {
+            guard allowInheritance, state == .confirmed, strictBoolean(rawInherited) == true,
+                  let title = boundedString(raw["via_title"], limit: 512) else {
+                throw invalidPayload()
+            }
+            inherited = true
+            viaTitle = title
+        } else {
+            guard raw["via_title"] == nil else { throw invalidPayload() }
+            inherited = false
+            viaTitle = nil
+        }
+        guard inherited ? decidedAt.isEmpty : Self.isTimestamp(decidedAt) else {
+            throw invalidPayload()
+        }
         return .init(targetKey: targetKey, state: state, title: title, date: date,
-                     address: address, available: available, decidedAt: decidedAt)
+                     address: address, available: available, decidedAt: decidedAt,
+                     inherited: inherited, viaTitle: viaTitle)
     }
 
     private func requireKeys(_ object: [String: Any], _ expected: [String], optional: Set<String> = []) throws {

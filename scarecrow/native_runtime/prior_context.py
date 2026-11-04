@@ -31,6 +31,7 @@ from scarecrow.prior_context.store import (
     PriorContextStoreError,
     read_links,
     record_decision,
+    undo_inherited_remove,
 )
 from scarecrow.prior_context.title import read_events, recording_date, recording_title
 from scarecrow.recording_document import (
@@ -49,6 +50,7 @@ from scarecrow.runtime_protocol import (
 )
 
 _LIVE_STATES = frozenset({RuntimeState.RECORDING, RuntimeState.PAUSED})
+PRIOR_CONTEXT_LIST_SAFE_BYTES = 60 * 1024
 
 
 @dataclass(frozen=True)
@@ -124,12 +126,14 @@ def dispatch_prior_context_command(runtime, command) -> RuntimeResponse:
     except PriorContextStoreError as exc:
         reason = str(exc)
         code = (
-            RuntimeErrorCode.DOCUMENT_VALIDATION
+            RuntimeErrorCode.STALE
+            if reason == "stale"
+            else RuntimeErrorCode.DOCUMENT_VALIDATION
             if reason == "unknown_schema"
             else RuntimeErrorCode.DOCUMENT_CAPACITY
             if reason == "capacity"
             else RuntimeErrorCode.INVALID_STATE
-            if reason == "no_recording_identity"
+            if reason in {"no_recording_identity", "recording_changed"}
             else RuntimeErrorCode.INVALID_COMMAND
         )
         return _failure(
@@ -266,6 +270,39 @@ def _target(runtime, store, payload):
 def _run_action(runtime, store, target, links, payload) -> dict:
     action = payload["action"]
     if action == "suggest":
+        from scarecrow.prior_context.connections import resolve_effective_connections
+
+        deadline = time.monotonic() + library.SCAN_DEADLINE
+        effective = resolve_effective_connections(
+            store, target.session_dir, deadline=deadline
+        )
+        if not effective.complete:
+            return {
+                "recording_key": target.recording_key,
+                "suggestions": [],
+                "complete": False,
+                "diagnostics": {
+                    "reason": "incomplete_traversal",
+                    "examined": 0,
+                    "pool_examined": 0,
+                    "eligible": 0,
+                    "exclusions": {
+                        name: 0
+                        for name in (
+                            "active",
+                            "discarded",
+                            "moving",
+                            "incomplete",
+                            "unavailable",
+                        )
+                    },
+                    "missing_identity": 0,
+                    "no_signature": 0,
+                    "low_score": 0,
+                    "best_score": 0.0,
+                    "best_families": [],
+                },
+            }
         if target.live_snapshot is not None:
             query = _live_signature(target).profile
         else:
@@ -282,8 +319,9 @@ def _run_action(runtime, store, target, links, payload) -> dict:
             store,
             target.session_dir,
             query,
-            exclude=links.decided_keys(),
+            exclude=effective.decided_keys(),
             limit=payload.get("limit", 3),
+            deadline=deadline,
         )
         return {
             "recording_key": target.recording_key,
@@ -303,6 +341,34 @@ def _run_action(runtime, store, target, links, payload) -> dict:
         }
 
     if action == "list":
+        if payload.get("include_inherited_metadata", False):
+            from scarecrow.prior_context.connections import (
+                resolve_effective_connections,
+            )
+
+            effective = resolve_effective_connections(store, target.session_dir)
+            rows = []
+            complete = effective.complete
+            for link in effective.all_links:
+                candidate_rows = [*rows, _effective_link_row(link)]
+                candidate = {
+                    "recording_key": target.recording_key,
+                    "links": candidate_rows,
+                    "complete": complete,
+                }
+                # Foundation reserializes payloads with escaped forward slashes.
+                native_json = json.dumps(candidate, ensure_ascii=False).replace(
+                    "/", "\\/"
+                )
+                if len(native_json.encode("utf-8")) > PRIOR_CONTEXT_LIST_SAFE_BYTES:
+                    complete = False
+                    break
+                rows.append(candidate_rows[-1])
+            return {
+                "recording_key": target.recording_key,
+                "links": rows,
+                "complete": complete,
+            }
         indexed = list(enumerate(links.links))
         indexed.sort(
             key=lambda item: (
@@ -322,21 +388,68 @@ def _run_action(runtime, store, target, links, payload) -> dict:
     key = payload["target_key"]
     if key == target.recording_key:
         raise _CommandError(RuntimeErrorCode.INVALID_COMMAND, "self_link")
+    if action == "undo_inherited_remove":
+        expected_recording_key = payload["expected_recording_key"]
+        expected_decided_at = payload["expected_decided_at"]
+        if target.live_snapshot is not None:
+            undo_inherited_remove(
+                target.session_dir,
+                expected_recording_key=expected_recording_key,
+                target_key=key,
+                expected_decided_at=expected_decided_at,
+            )
+        else:
+            try:
+                with store._lock_session(target.session_dir, timeout=1.0):
+                    undo_inherited_remove(
+                        target.session_dir,
+                        expected_recording_key=expected_recording_key,
+                        target_key=key,
+                        expected_decided_at=expected_decided_at,
+                    )
+            except DocumentCapacityError as exc:
+                if "timed out waiting" in str(exc):
+                    raise _CommandError(RuntimeErrorCode.BUSY, "busy") from None
+                raise
+        return {
+            "recording_key": target.recording_key,
+            "restored": True,
+        }
     if action == "remove":
         previous = links.get(key)
         if previous is None:
-            raise _CommandError(RuntimeErrorCode.INVALID_COMMAND, "remove_no_link")
-        refreshed = _link_hints(store, previous)
-        link = Link(
-            key,
-            REMOVED,
-            address=refreshed[0],
-            title=refreshed[1],
-            date=refreshed[2],
-            decided_at=_now(),
-            score=previous.score,
-            signals=previous.signals,
-        )
+            from scarecrow.prior_context.connections import (
+                resolve_effective_connections,
+            )
+
+            effective = resolve_effective_connections(store, target.session_dir)
+            inherited_link = next(
+                (x for x in effective.inherited_confirmed if x.target_key == key), None
+            )
+            if inherited_link is None:
+                raise _CommandError(RuntimeErrorCode.INVALID_COMMAND, "remove_no_link")
+            link = Link(
+                key,
+                REMOVED,
+                address=inherited_link.address,
+                title=inherited_link.title,
+                date=inherited_link.date,
+                decided_at=_now(),
+                score=0.0,
+                signals=(),
+            )
+        else:
+            refreshed = _link_hints(store, previous)
+            link = Link(
+                key,
+                REMOVED,
+                address=refreshed[0],
+                title=refreshed[1],
+                date=refreshed[2],
+                decided_at=_now(),
+                score=previous.score,
+                signals=previous.signals,
+            )
     else:
         candidate = library.resolve(
             store, key, deadline=time.monotonic() + library.SCAN_DEADLINE
@@ -411,6 +524,22 @@ def _live_signature(target):
     return from_snapshot(projected, target.session_dir, events, target.recording_key)
 
 
+def _effective_link_row(link) -> dict:
+    row = {
+        "target_key": link.target_key,
+        "state": link.state,
+        "title": link.title,
+        "date": link.date,
+        "address": link.address,
+        "available": link.available,
+        "decided_at": link.decided_at,
+    }
+    if link.inherited:
+        row["inherited"] = True
+        row["via_title"] = link.via_title
+    return row
+
+
 def _link_row(store, link) -> dict:
     target = library.resolve(store, link.target_key, link.address)
     available = target is not None and library.is_available(store, target)
@@ -445,4 +574,4 @@ def _link_hints(store, link) -> tuple[str, str, str]:
 
 
 def _now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")

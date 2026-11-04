@@ -77,6 +77,10 @@ extension ScarecrowMacContentView {
                 .accessibilityIdentifier("scarecrow.annotation-pane.guidance")
             if category == .context {
                 contextMeetingTypeSection
+                if model.supportsPriorContext,
+                   model.priorContextModel.seriesModel.isPreStart {
+                    ScarecrowPriorContextSeriesControls(model: model.priorContextModel)
+                }
                 if model.supportsPriorContext, model.runtimeState == .recording || model.runtimeState == .paused {
                     Button("Browse earlier recordings") {
                         annotationPane.close()

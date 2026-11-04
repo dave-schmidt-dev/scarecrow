@@ -555,3 +555,211 @@ def test_slow_prior_scan_does_not_block_heartbeat(tmp_path, monkeypatch):
         release.set()
         operation.future.result(timeout=2)
         runtime.shutdown()
+
+
+def test_three_week_and_multihop_chains_resolve_with_no_duplicate_suggestions(tmp_path):
+    week1 = make_recording(
+        tmp_path,
+        "2026-10-01_10-00-00_week1",
+        title="Week 1 Introduction",
+        context="Overview of the course",
+        lines=[("Prof", "Welcome to Week 1.")],
+    )
+    week2 = make_recording(
+        tmp_path,
+        "2026-10-08_10-00-00_week2",
+        title="Week 2 Foundations",
+        context="Foundational concepts",
+        lines=[("Prof", "Week 2 builds on week 1.")],
+    )
+    week3 = make_recording(
+        tmp_path,
+        "2026-10-15_10-00-00_week3",
+        title="Week 3 Deep Dive",
+        context="Diving deeper into topics",
+        lines=[("Prof", "Week 3 continues from week 2.")],
+    )
+    week4 = _live_recording(tmp_path, "2026-10-22_10-00-00_week4")
+
+    # Connect Week 2 -> Week 1
+    record_decision(
+        week2,
+        Link(
+            recording_key(week1),
+            CONFIRMED,
+            address=week1.name,
+            title="Week 1 Introduction",
+        ),
+    )
+    # Connect Week 3 -> Week 2
+    record_decision(
+        week3,
+        Link(
+            recording_key(week2),
+            CONFIRMED,
+            address=week2.name,
+            title="Week 2 Foundations",
+        ),
+    )
+
+    runtime = RuntimeCoordinator(capture=_Capture(week4), recordings_root=tmp_path)
+    runtime._state = RuntimeState.RECORDING
+    try:
+        # Week 3 list with include_inherited_metadata=True
+        w3_list = runtime.dispatch(
+            _command("list", address=week3.name, include_inherited_metadata=True)
+        )
+        assert w3_list.ok
+        assert w3_list.payload["complete"] is True
+        links = w3_list.payload["links"]
+        assert len(links) == 2
+        # Direct link to Week 2
+        assert links[0]["target_key"] == recording_key(week2)
+        assert "inherited" not in links[0]
+        # Inherited link to Week 1
+        assert links[1]["target_key"] == recording_key(week1)
+        assert links[1]["inherited"] is True
+        assert links[1]["via_title"] == "Week 2 Foundations"
+
+        # Legacy list request retains direct-only rows and no "complete"
+        legacy_list = runtime.dispatch(_command("list", address=week3.name))
+        assert legacy_list.ok
+        assert "complete" not in legacy_list.payload
+        assert len(legacy_list.payload["links"]) == 1
+        assert legacy_list.payload["links"][0]["target_key"] == recording_key(week2)
+        assert "inherited" not in legacy_list.payload["links"][0]
+
+        # Connect live Week 4 -> Week 3
+        connect_w4 = runtime.dispatch(
+            _command(
+                "decide",
+                expected_recording_key=recording_key(week4),
+                target_key=recording_key(week3),
+                state=CONFIRMED,
+            )
+        )
+        assert connect_w4.ok
+
+        # Week 4 directly connects Week 3 and inherits Weeks 2 and 1.
+        w4_list = runtime.dispatch(_command("list", include_inherited_metadata=True))
+        assert w4_list.ok
+        assert w4_list.payload["complete"] is True
+        w4_links = w4_list.payload["links"]
+        assert len(w4_links) == 3
+        assert w4_links[0]["target_key"] == recording_key(week3)
+        assert "inherited" not in w4_links[0]
+        assert w4_links[1]["target_key"] == recording_key(week2)
+        assert w4_links[1]["inherited"] is True
+        assert w4_links[2]["target_key"] == recording_key(week1)
+        assert w4_links[2]["inherited"] is True
+
+        # Redundant suggestions check: Week 4 suggest should NOT suggest Week 1, 2, or 3
+        suggest_w4 = runtime.dispatch(_command("suggest", limit=3))
+        assert suggest_w4.ok
+        suggested_keys = [s["target_key"] for s in suggest_w4.payload["suggestions"]]
+        assert recording_key(week1) not in suggested_keys
+        assert recording_key(week2) not in suggested_keys
+        assert recording_key(week3) not in suggested_keys
+
+        # Manual browse should also exclude all resolved and decided keys
+        browse_w4 = runtime.dispatch(_command("series_browse", limit=20))
+        assert browse_w4.ok
+        browse_keys = [c["target_key"] for c in browse_w4.payload["candidates"]]
+        assert recording_key(week1) not in browse_keys
+        assert recording_key(week2) not in browse_keys
+        assert recording_key(week3) not in browse_keys
+    finally:
+        runtime.shutdown()
+
+
+def test_inherited_removal_and_stale_guarded_undo_without_confirmation(tmp_path):
+    week1 = make_recording(tmp_path, "2026-10-01_10-00-00_week1", title="Week 1")
+    week2 = make_recording(tmp_path, "2026-10-08_10-00-00_week2", title="Week 2")
+    week3 = make_recording(tmp_path, "2026-10-15_10-00-00_week3", title="Week 3")
+
+    record_decision(
+        week2, Link(recording_key(week1), CONFIRMED, address=week1.name, title="Week 1")
+    )
+    record_decision(
+        week3, Link(recording_key(week2), CONFIRMED, address=week2.name, title="Week 2")
+    )
+
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    try:
+        # Initial: Week 3 inherits Week 1
+        listed = runtime.dispatch(
+            _command("list", address=week3.name, include_inherited_metadata=True)
+        )
+        assert len(listed.payload["links"]) == 2
+
+        # Remove inherited Week 1 on Week 3
+        removed = runtime.dispatch(
+            _command(
+                "remove",
+                address=week3.name,
+                expected_recording_key=recording_key(week3),
+                target_key=recording_key(week1),
+            )
+        )
+        assert removed.ok
+        receipt_decided_at = removed.payload["link"]["decided_at"]
+        assert "." in receipt_decided_at  # fractional second timestamp
+
+        # After removal, Week 1 is direct removed
+        after_remove = runtime.dispatch(
+            _command("list", address=week3.name, include_inherited_metadata=True)
+        )
+        assert len(after_remove.payload["links"]) == 2
+        states = {
+            row["target_key"]: row["state"] for row in after_remove.payload["links"]
+        }
+        assert states[recording_key(week2)] == CONFIRMED
+        assert states[recording_key(week1)] == REMOVED
+
+        # Undo with stale receipt fails
+        stale_undo = runtime.dispatch(
+            _command(
+                "undo_inherited_remove",
+                address=week3.name,
+                expected_recording_key=recording_key(week3),
+                target_key=recording_key(week1),
+                expected_decided_at="2026-10-15T00:00:00Z",
+            )
+        )
+        assert not stale_undo.ok
+        assert stale_undo.error_code is RuntimeErrorCode.STALE
+
+        # Undo with matching receipt succeeds
+        undo = runtime.dispatch(
+            _command(
+                "undo_inherited_remove",
+                address=week3.name,
+                expected_recording_key=recording_key(week3),
+                target_key=recording_key(week1),
+                expected_decided_at=receipt_decided_at,
+            )
+        )
+        assert undo.ok
+        assert undo.payload["restored"] is True
+
+        # The sidecar must not persist a direct confirmation for Week 1.
+        sidecar_links = read_links(week3)
+        assert sidecar_links.get(recording_key(week1)) is None
+        assert [row.target_key for row in sidecar_links.confirmed()] == [
+            recording_key(week2)
+        ]
+
+        # But effective list reloads and Week 1 is restored as inherited!
+        restored_list = runtime.dispatch(
+            _command("list", address=week3.name, include_inherited_metadata=True)
+        )
+        assert len(restored_list.payload["links"]) == 2
+        w1_row = next(
+            row
+            for row in restored_list.payload["links"]
+            if row["target_key"] == recording_key(week1)
+        )
+        assert w1_row["state"] == CONFIRMED
+        assert w1_row["inherited"] is True
+    finally:
+        runtime.shutdown()

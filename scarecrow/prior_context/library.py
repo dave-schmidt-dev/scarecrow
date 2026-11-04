@@ -213,7 +213,11 @@ def resolve(
         and not hint_address.startswith(".")
     ):
         candidate = root / hint_address
-        if candidate.is_dir() and recording_key(candidate) == key:
+        if (
+            not candidate.is_symlink()
+            and candidate.is_dir()
+            and recording_key(candidate) == key
+        ):
             return candidate
     try:
         entries = os.scandir(root)
@@ -239,6 +243,7 @@ def suggest(
     exclude: frozenset[str] = frozenset(),
     limit: int = 3,
     deadline_s: float = SCAN_DEADLINE,
+    deadline: float | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> ScanResult:
     """Score the candidate pool against *query* within a deadline.
@@ -255,7 +260,7 @@ def suggest(
     Returns:
         The best suggestions and whether the whole pool was scanned.
     """
-    deadline = clock() + deadline_s
+    deadline = deadline if deadline is not None else clock() + deadline_s
     own = recording_key(current)
     scored: list[tuple[str, Profile]] = []
     found: dict[str, tuple[Path, Signature]] = {}
@@ -344,6 +349,7 @@ def browse(
     exclude: frozenset[str] = frozenset(),
     limit: int = MANUAL_LIMIT,
     deadline_s: float = SCAN_DEADLINE,
+    deadline: float | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> ScanResult:
     """Return manually selectable earlier eligible recordings without score/age caps."""
@@ -354,7 +360,7 @@ def browse(
     if not 1 <= limit <= MANUAL_LIMIT:
         raise ValueError("invalid_limit")
     root = Path(store.recordings_root)
-    deadline = clock() + deadline_s
+    deadline = deadline if deadline is not None else clock() + deadline_s
     own = recording_key(current)
     skip = set(exclude)
     exclusions = {

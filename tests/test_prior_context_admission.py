@@ -181,10 +181,10 @@ def test_overflow_drops_whole_links_from_the_end(library, tmp_path):
     value = _admit(store, session, job, context_budget=2048).to_dict()
     evidence = value["prior_context"]
     assert evidence["budget_chars"] == 819
-    assert evidence["used_link_keys"] == keys[:1]
-    assert evidence["dropped_link_keys"] == keys[1:]
+    assert evidence["used_link_keys"] == keys[-1:]
+    assert evidence["dropped_link_keys"] == list(reversed(keys[:-1]))
     assert evidence["chars"] <= 819
-    assert "Point 1" in value["context"] and "Point 2" not in value["context"]
+    assert "Point 3" in value["context"] and "Point 2" not in value["context"]
 
 
 def test_injection_text_stays_fenced(library, tmp_path):
@@ -279,3 +279,64 @@ def test_pipeline_forwards_admitted_context_to_task_review():
         'prompt_for_task_review(draft_root,draft,frozen_context=value.get("context"))'
         in (compact)
     )
+
+
+def test_admission_block_resolves_inherited_connections(library):
+    store, session, job, earlier = library
+    oldest = make_recording(
+        session.parent,
+        "2026-10-01_09-00-00_oldest",
+        title="Oldest lecture",
+        points=("Oldest lecture key point",),
+        summary="Summary of oldest lecture.",
+    )
+    # earlier confirms oldest
+    record_decision(
+        earlier,
+        Link(
+            recording_key(oldest),
+            CONFIRMED,
+            address=oldest.name,
+            title="Oldest lecture",
+        ),
+    )
+    # session confirms earlier
+    record_decision(
+        session,
+        Link(
+            recording_key(earlier),
+            CONFIRMED,
+            address=earlier.name,
+            title="Launch budget review",
+        ),
+    )
+
+    admission = _admit(store, session, job, context_budget=8192)
+    value = admission.to_dict()
+    evidence = value["prior_context"]
+
+    # Direct (earlier) first, then inherited (oldest)
+    assert evidence["used_link_keys"] == [recording_key(earlier), recording_key(oldest)]
+    context = value["context"]
+    assert "Launch budget review" in context
+    assert "Oldest lecture" in context
+
+    # If session removes oldest, oldest is excluded from admission
+    record_decision(session, Link(recording_key(oldest), REMOVED, address=oldest.name))
+    _reset(session)
+    admission_removed = _admit(store, session, job, context_budget=8192)
+    val_removed = admission_removed.to_dict()
+    assert val_removed["prior_context"]["used_link_keys"] == [recording_key(earlier)]
+    assert "Oldest lecture" not in val_removed["context"]
+
+
+def test_partial_ancestor_sidecar_does_not_mark_used_source_unavailable(library):
+    store, session, job, earlier = library
+    key = recording_key(earlier)
+    record_decision(session, Link(key, CONFIRMED, address=earlier.name))
+    (earlier / link_store.FILENAME).write_text("{malformed")
+
+    value = _admit(store, session, job, context_budget=8192).to_dict()
+    evidence = value["prior_context"]
+    assert evidence["used_link_keys"] == [key]
+    assert key not in evidence["unavailable_link_keys"]

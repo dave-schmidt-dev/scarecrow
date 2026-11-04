@@ -39,6 +39,49 @@ MAC_NEARBY_VIEW_MODEL = (
 MAC_NEARBY_RECEIVER = ROOT / "native" / "ScarecrowMac" / "ScarecrowNearbyReceiver.swift"
 
 
+def test_native_prior_context_chain_capability_is_explicitly_negotiated() -> None:
+    wire_types = (
+        ROOT / "native" / "ScarecrowMac" / "Models" / "ScarecrowBridgeWireTypes.swift"
+    ).read_text()
+    prior_context = (
+        ROOT
+        / "native"
+        / "ScarecrowMac"
+        / "Services"
+        / "ScarecrowBridgePriorContextService.swift"
+    ).read_text()
+
+    assert 'priorContextChainCapability = "prior_context_chain_v1"' in wire_types
+    assert "let optedIn = hasChainCapability" in prior_context
+    assert 'if optedIn { fields["include_inherited_metadata"] = true }' in prior_context
+
+
+def test_selected_series_readiness_shows_recovery_guidance() -> None:
+    controls = (
+        ROOT
+        / "native"
+        / "ScarecrowMac"
+        / "ViewModels"
+        / "ScarecrowLocalRecorderViewModel+Controls.swift"
+    ).read_text()
+    layout = (
+        ROOT
+        / "native"
+        / "ScarecrowMac"
+        / "Views"
+        / "ScarecrowMacContentView+Layout.swift"
+    ).read_text()
+
+    start_index = controls.index("public func start()")
+    start_end = controls.index("private func requestMicrophonePermission(", start_index)
+    start = controls[start_index:start_end]
+    assert "Series not ready. Open Context to refresh or start without it." in controls
+    assert "guard !priorContextModel.seriesModel.requiresPreparation else {" in start
+    assert "errorMessage = priorContextSeriesNotReadyMessage" in start
+    assert "seriesModel.contextSeriesCaption" in layout
+    assert "seriesModel.contextAccessibilityLabel" in layout
+
+
 def test_mac_recording_library_identity_and_non_destructive_actions() -> None:
     app = mac_source()
     exporter = MAC_SHARE_EXPORTER.read_text()

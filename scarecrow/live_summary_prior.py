@@ -23,9 +23,10 @@ from time import monotonic
 from scarecrow.config import config
 from scarecrow.live_summary_context import CONTEXT_REBASE_INPUT_BYTES
 from scarecrow.prior_context.block import LIVE_MAX_CHARS, build_block
-from scarecrow.prior_context.library import is_available, resolve
+from scarecrow.prior_context.identity import recording_key
+from scarecrow.prior_context.library import is_available
 from scarecrow.prior_context.signature import read_cached
-from scarecrow.prior_context.store import FILENAME, read_links
+from scarecrow.prior_context.store import FILENAME
 
 log = logging.getLogger(__name__)
 PRIOR_CONTEXT_LOOKUP_SECONDS = 1.0
@@ -38,30 +39,34 @@ def _live_prior_block_result(
     *,
     deadline_s: float = PRIOR_CONTEXT_LOOKUP_SECONDS,
     clock=monotonic,
+    deadline: float | None = None,
+    effective=None,
 ) -> tuple[str, bool, int]:
     """Build a bounded block and report links deferred by its lookup budget."""
     session_dir = Path(session_dir)
-    links = read_links(session_dir).confirmed()
+    deadline = deadline if deadline is not None else clock() + deadline_s
+    from scarecrow.prior_context.connections import resolve_effective_connections
+
+    if effective is None:
+        effective = resolve_effective_connections(
+            session_dir.parent,
+            session_dir,
+            deadline=deadline,
+            clock=clock,
+        )
+    links = effective.confirmed
     if not links:
-        return "", True, 0
+        return "", effective.complete, 0
     sources = []
-    deadline = clock() + deadline_s
     deferred = 0
+    unavailable = False
     for index, link in enumerate(links):
         if clock() >= deadline:
             deferred = len(links) - index
             break
-        path = resolve(
-            session_dir.parent,
-            link.target_key,
-            link.address,
-            deadline=deadline,
-            clock=clock,
-        )
-        if path is None:
-            if clock() >= deadline:
-                deferred = len(links) - index
-                break
+        path = link.resolved_path
+        if path is None or not path.is_dir() or recording_key(path) != link.target_key:
+            unavailable = True
             continue
         if clock() >= deadline:
             deferred = len(links) - index
@@ -71,10 +76,13 @@ def _live_prior_block_result(
             deferred = len(links) - index
             break
         if not available:
+            unavailable = True
             continue
         signature = read_cached(path)
         if signature is not None and signature.recording_key == link.target_key:
             sources.append(signature.source())
+        else:
+            unavailable = True
         if clock() >= deadline and index + 1 < len(links):
             deferred = len(links) - index - 1
             break
@@ -83,7 +91,8 @@ def _live_prior_block_result(
     block = build_block(
         sources, terms=(), max_chars=budget, max_bytes=CONTEXT_REBASE_INPUT_BYTES
     ).text
-    return block, deferred == 0, deferred
+    complete = effective.complete and deferred == 0 and not unavailable
+    return block, complete, deferred
 
 
 def live_prior_block(
@@ -113,10 +122,13 @@ class LiveSummaryPriorMixin:
     _prior_stat: tuple | None = None
     _prior_incomplete = False
     _prior_retry_at = 0.0
+    _ancestor_fingerprints: tuple = ()
+    _ancestor_check_at: float = 0.0
 
     def _reset_prior(self) -> None:
         self._prior_block, self._prior_digest, self._prior_stat = "", "", None
         self._prior_incomplete, self._prior_retry_at = False, 0.0
+        self._ancestor_fingerprints, self._ancestor_check_at = (), 0.0
 
     def _poll_prior_context(self) -> None:
         """Rebuild the block when the sidecar changes; never raises."""
@@ -125,16 +137,57 @@ class LiveSummaryPriorMixin:
         if directory is None:
             return
         try:
-            info = (Path(directory) / FILENAME).stat()
+            info = (Path(directory) / FILENAME).lstat()
             stat = (info.st_size, info.st_mtime_ns, info.st_ino)
         except OSError:
             stat = None
-        if stat == self._prior_stat and (
-            not self._prior_incomplete or monotonic() < self._prior_retry_at
-        ):
-            return
+
+        now = monotonic()
+        root_unchanged = stat == self._prior_stat
+        if root_unchanged:
+            if stat is None and not self._prior_incomplete:
+                return
+            if not self._prior_incomplete and now < self._ancestor_check_at:
+                return
+            from scarecrow.prior_context.connections import (
+                check_ancestor_fingerprints_changed,
+            )
+
+            if not self._prior_incomplete and not check_ancestor_fingerprints_changed(
+                Path(directory).parent, self._ancestor_fingerprints
+            ):
+                self._ancestor_check_at = now + PRIOR_CONTEXT_RETRY_SECONDS
+                return
+            if self._prior_incomplete and now < self._prior_retry_at:
+                return
+
+        deadline = monotonic() + PRIOR_CONTEXT_LOOKUP_SECONDS
         try:
-            block, complete, deferred = _live_prior_block_result(Path(directory))
+            from scarecrow.prior_context.connections import (
+                resolve_effective_connections,
+            )
+
+            effective = resolve_effective_connections(
+                Path(directory).parent,
+                Path(directory),
+                deadline=deadline,
+                clock=monotonic,
+            )
+            ancestor_fp = effective.ancestor_dependency_fingerprints
+        except Exception:
+            effective = None
+            ancestor_fp = ()
+
+        try:
+            if effective is None:
+                block, complete, deferred = "", False, 0
+            else:
+                block, complete, deferred = _live_prior_block_result(
+                    Path(directory),
+                    deadline=deadline,
+                    clock=monotonic,
+                    effective=effective,
+                )
         except Exception:
             log.warning(
                 "Live prior-context block unavailable; retrying in %.1f seconds",
@@ -158,6 +211,8 @@ class LiveSummaryPriorMixin:
             self._prior_digest = prior_digest(block)
             self._prior_incomplete = not complete
             self._prior_retry_at = retry_at
+            self._ancestor_fingerprints = ancestor_fp
+            self._ancestor_check_at = now + PRIOR_CONTEXT_RETRY_SECONDS
 
     def _with_prior(self, system: str) -> str:
         """Append the current block to a live system prompt."""

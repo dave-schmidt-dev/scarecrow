@@ -1,32 +1,12 @@
 import SwiftUI
 import ScarecrowShared
 
-/// Shows next-Start series selection or safe live discovery status.
-struct ScarecrowPriorContextBanner: View {
+/// Optional next-capture series controls inside the Context pane.
+struct ScarecrowPriorContextSeriesControls: View {
     @ObservedObject var model: ScarecrowPriorContextModel
     @State private var newSeriesName = ""
 
     var body: some View {
-        Group {
-            if !model.isSupported {
-                unsupportedNotice
-            } else if model.seriesModel.isPreStart {
-                preStartSeriesPicker
-            } else if model.showsLiveDiscovery {
-                liveDiscovery
-            }
-        }
-        .frame(maxWidth: 620, alignment: .leading)
-        .padding(.leading, ScarecrowDesign.Spacing.m)
-        .offset(y: ScarecrowDesign.Spacing.m)
-    }
-
-    private var unsupportedNotice: some View {
-        notice("This recorder does not support connected recordings or remembered series.",
-               id: "scarecrow.priorContext.unsupported")
-    }
-
-    private var preStartSeriesPicker: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
             HStack {
                 Label("Remembered series", systemImage: "link")
@@ -153,6 +133,34 @@ struct ScarecrowPriorContextBanner: View {
         .accessibilityIdentifier("scarecrow.priorContext.series.preStart")
     }
 
+    private var selectionBinding: Binding<String> {
+        Binding(
+            get: { model.seriesModel.selectedSeriesID ?? "" },
+            set: { model.seriesModel.chooseDefault($0.isEmpty ? nil : $0) })
+    }
+
+    private var enabledBinding: Binding<Bool> {
+        Binding(
+            get: { model.seriesModel.selectedSeries?.enabled ?? false },
+            set: { model.seriesModel.setSelectedSeriesEnabled($0) })
+    }
+}
+
+/// Shows meaningful live discovery during a capture; empty discovery stays quiet.
+struct ScarecrowPriorContextBanner: View {
+    @ObservedObject var model: ScarecrowPriorContextModel
+
+    var body: some View {
+        Group {
+            if model.isSupported, !model.seriesModel.isPreStart, model.showsLiveDiscovery {
+                liveDiscovery
+            }
+        }
+        .frame(maxWidth: 620, alignment: .leading)
+        .padding(.leading, ScarecrowDesign.Spacing.m)
+        .offset(y: ScarecrowDesign.Spacing.m)
+    }
+
     private var liveDiscovery: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
             if let candidate = model.suggestion {
@@ -262,29 +270,6 @@ struct ScarecrowPriorContextBanner: View {
                 .disabled(model.isDeciding)
         }
         .accessibilityIdentifier("scarecrow.priorContext.browse.row.\(candidate.targetKey)")
-    }
-
-    private var selectionBinding: Binding<String> {
-        Binding(
-            get: { model.seriesModel.selectedSeriesID ?? "" },
-            set: { model.seriesModel.chooseDefault($0.isEmpty ? nil : $0) })
-    }
-
-    private var enabledBinding: Binding<Bool> {
-        Binding(
-            get: { model.seriesModel.selectedSeries?.enabled ?? false },
-            set: { model.seriesModel.setSelectedSeriesEnabled($0) })
-    }
-
-    private func notice(_ text: String, id: String) -> some View {
-        Text(text)
-            .scarecrowFont(ScarecrowFont.caption)
-            .foregroundStyle(Color.scarecrowTextMuted)
-            .padding(.horizontal, ScarecrowDesign.Spacing.m)
-            .padding(.vertical, ScarecrowDesign.Spacing.s)
-            .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius))
-            .overlay(RoundedRectangle(cornerRadius: ScarecrowDesign.Metrics.controlCornerRadius).strokeBorder(Color.scarecrowBorder))
-            .accessibilityIdentifier(id)
     }
 
     /// "Title, date" with a fallback for an untitled recording.
