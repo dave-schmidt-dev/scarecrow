@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Post-recording summaries no longer fail after speaker review when an unchanged microphone name includes automatic speaker metadata.
 - Summaries generated from live speaker splits remain current until their source content or speaker names change.
 - Saved recordings open correctly when speech recognition supplies a zero-duration word timestamp; transcript text and original timing remain intact.
 - Post-recording summary processing accepts live speaker splits without requiring saved manual-split offsets, preserving speaker provenance and leaving original transcripts intact.

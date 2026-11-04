@@ -233,6 +233,42 @@ def test_task_instructions_forbid_literal_task_tag():
     assert "owner" in _SYSTEM_PROMPT_TEMPLATE
 
 
+def test_unchanged_live_names_survive_postprocessing_speaker_guard(tmp_path):
+    from types import SimpleNamespace
+
+    from scarecrow.native_runtime.summary_successor import finalize_speaker_admission
+    from scarecrow.native_runtime.summary_versions import prepare_pipeline_admission
+
+    store, session, job = synthetic(tmp_path)
+    events = [
+        {"type": "session_start", "mic_speaker_default_identity": "Configured Person"},
+        {
+            "type": "transcript",
+            "source": "mic",
+            "elapsed": 1.0,
+            "text": "A brief question.",
+        },
+    ]
+    (session / "transcript.jsonl").write_text(
+        "".join(json.dumps(event) + "\n" for event in events)
+    )
+    source = (session / "transcript.jsonl").read_bytes()
+    admission = prepare_pipeline_admission(
+        store, SimpleNamespace(session_dir=session), job, context_budget=8192
+    )
+    checkpoint_path = session / ".native-pipeline.json"
+    checkpoint = json.loads(checkpoint_path.read_text())
+    checkpoint["completed"] = ["diarize", "speaker_review"]
+    checkpoint_path.write_text(json.dumps(checkpoint))
+    frozen_checkpoint = checkpoint_path.read_bytes()
+
+    result = finalize_speaker_admission(store, session.name, admission)
+
+    assert result.canonical_json == admission.canonical_json
+    assert checkpoint_path.read_bytes() == frozen_checkpoint
+    assert (session / "transcript.jsonl").read_bytes() == source
+
+
 def test_named_admission_publishes_and_selection_resolves(tmp_path):
     store, _session, job = _seed(tmp_path)
     owner = ExistingOwner(FakeCompletion())

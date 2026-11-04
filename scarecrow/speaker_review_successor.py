@@ -278,6 +278,12 @@ def _speaker_projection_ranges(entries: list[dict], rows: list[dict]):
 def _speaker_transcript_change_is_reviewed(
     previous: dict, current: dict, actions: list[str]
 ) -> bool:
+    # Frozen live rows may include automatic microphone speaker provenance.
+    # Unchanged rows need no projection; the caller still checks source drift.
+    if previous.get("effective_transcript", []) == current.get(
+        "effective_transcript", []
+    ):
+        return True
     old = _speaker_projection_ranges(
         previous.get("entries", []), previous.get("effective_transcript", [])
     )
