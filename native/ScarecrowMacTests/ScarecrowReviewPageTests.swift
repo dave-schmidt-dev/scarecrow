@@ -80,6 +80,18 @@ private enum ReviewWire {
 
 @MainActor
 final class ScarecrowReviewPageTests: XCTestCase {
+    func testFinishedPipelineClearsUnanswerableSpeakerPrompt() throws {
+        for success in [false, true] {
+            let (bridge, model) = makeModel()
+            try bridge.ask(["request_id": "speaker-ended", "kind": "speaker",
+                            "prompt": "Name this speaker", "options": [], "context": [:]])
+            XCTAssertNotNil(model.pendingDecision)
+            try bridge.emit("pipeline_finished", state: "stopped", ["success": success])
+            XCTAssertNil(model.pendingDecision)
+            XCTAssertTrue(bridge.decisions.isEmpty, "Finishing must not approve a speaker name")
+        }
+    }
+
     // MARK: Decode
 
     func testEpochAppearsOnlyOnRecordingAndActualFeatureFrames() throws {

@@ -115,7 +115,7 @@ extension ScarecrowLocalRecorderViewModel {
         reviewSubmission = nil
         reviewTimedOut = success && timedOut
         reviewTimedOutSummary = reviewTimedOut ? pendingDecision?.summary : nil
-        if pendingDecision?.isReview == true, !success || answered || reviewTimedOut {
+        if pendingDecision?.isReview == false || !success || answered || reviewTimedOut {
             pendingDecision = nil
         }
         if success, !reviewTimedOut, reviewDraft?.requestID != pendingDecision?.id {

@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Finished processing clears expired speaker prompts, and summary validation failures report the summary stage instead of appearing to wait for a speaker answer.
 - Post-recording summaries no longer fail after speaker review when an unchanged microphone name includes automatic speaker metadata.
 - Summaries generated from live speaker splits remain current until their source content or speaker names change.
 - Saved recordings open correctly when speech recognition supplies a zero-duration word timestamp; transcript text and original timing remain intact.

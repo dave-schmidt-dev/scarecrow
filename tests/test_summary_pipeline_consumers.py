@@ -61,6 +61,31 @@ def run(store, session, job, owner, admission, **kwargs):
     )
 
 
+def test_summary_guard_failure_stamps_summary_phase(tmp_path, monkeypatch):
+    store, session, job = synthetic(tmp_path)
+    admission = prepare_pipeline_admission(
+        store, Session(session), job, context="", context_budget=4096
+    )
+    checkpoint_path = session / ".native-pipeline.json"
+    checkpoint = json.loads(checkpoint_path.read_text())
+    checkpoint["completed"] = ["diarize", "speaker_review"]
+    checkpoint_path.write_text(json.dumps(checkpoint))
+    phases = []
+    monkeypatch.setattr(
+        Session, "stamp_active_phase", lambda self, phase: phases.append(phase)
+    )
+
+    def reject(*args):
+        assert phases[-1] == "summarize"
+        raise ValueError("synthetic_guard_rejection")
+
+    monkeypatch.setattr(
+        "scarecrow.native_runtime.summary_versions.finalize_speaker_admission", reject
+    )
+    with pytest.raises(ValueError, match="synthetic_guard_rejection"):
+        run(store, session, job, ExistingOwner(FakeCompletion()), admission)
+
+
 def test_actual_pipeline_protects_originals_selects_task_child_and_resumes(
     tmp_path, monkeypatch
 ):

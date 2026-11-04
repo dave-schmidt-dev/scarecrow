@@ -1806,6 +1806,8 @@ using it. Earlier admissions and published summaries remain unchanged; recovery
 resumes the successor instead of repeatedly selecting the stale version.
 Unchanged effective speaker rows retain their frozen microphone-name provenance
 without being reconstructed as speaker edits; source and journal drift still fail closed.
+The summary phase starts before that validation. Terminal processing clears
+one-shot speaker prompts while preserving unfinished summary review drafts.
 Finalization carries an in-memory proof of the current selection across its owned
 marker release. Speaker publication rechecks the source, revision, selected version
 and frozen events before preserving currency. Native snapshot status also checks

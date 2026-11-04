@@ -472,6 +472,9 @@ def _run_native_pipeline(
         if "speaker_review" in completed and not checkpoint.get(
             "speaker_inputs_finalized"
         ):
+            from scarecrow.session import PHASE_SUMMARIZE
+
+            session.stamp_active_phase(PHASE_SUMMARIZE)
             summary_admission = finalize_speaker_admission(
                 document_store, session_dir.name, summary_admission
             )
