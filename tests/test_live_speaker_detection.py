@@ -412,7 +412,8 @@ def test_detect_entry_id_is_the_document_entry_id(tmp_path):
     det = detector(FakeEmbedder([unit(0)]), on_snapshot=lambda: snapshots.append(1))
     binder, session = bound_binder(tmp_path, det)
     persist_turn(binder, session, "hello", 1, tone(2))
-    wait_for(lambda: len(detects(session.session_dir)) == 1)
+    # The journal write precedes the callback on the detector worker.
+    wait_for(lambda: len(detects(session.session_dir)) == 1 and snapshots == [1])
     session.force_flush()
     _, entries = load_source_entries(session.session_dir)
     (transcript,) = [e for e in entries if e.entry_type == "transcript"]
