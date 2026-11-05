@@ -410,6 +410,10 @@ Live speaker word splits and saved manual character splits retain their distinct
 
 An unnamed live split remains unnamed during post-stop summary preparation, without inheriting its parent's speaker name. Named sibling sections retain their saved identity and confirmation status.
 
+Post-stop review, speaker publication and archive reload share this effective speaker view. Saved manual split sections keep their exact text and source ranges even when a default Mic speaker or an unrelated live journal is present. Publishing speaker evidence already used by a summary keeps that summary current; changes to source text, speaker identity, visibility or participant metadata still invalidate it.
+
+When the selected summary is current, release retains a validated receipt in the existing processing checkpoint before dropping recording ownership. A normal archive read can retry an interrupted publication using that receipt without another model pass. The retry rechecks the recording, source, revision, selected summary, journal and default speaker identity; an absent, foreign or changed receipt cannot bless a stale summary. Missing journals keep legacy behavior, while malformed, unreadable or oversized journals make new summary preparation unavailable and preserve earlier work. Existing immutable summary versions remain readable. Reverting source changes does not undo metadata already published to a recording.
+
 Saved-recording word timing accepts instantaneous (`start == end`) speech tokens,
 including timestamps rounded to the same value. The Mac archive decoder preserves
 these tokens and the full transcript; reversed or overlapping spans remain invalid.

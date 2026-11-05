@@ -110,6 +110,17 @@ def test_durable_layout_rejects_gap_before_two_digit_segment(
     assert durable_wav_capture_layout(tmp_path) is None
 
 
+def test_runtime_default_recordings_root_uses_current_config(tmp_path, monkeypatch):
+    from scarecrow import config
+
+    monkeypatch.setattr(config.config, "DEFAULT_RECORDINGS_DIR", tmp_path)
+    runtime = RuntimeCoordinator()
+    try:
+        assert runtime.document_store.recordings_root == tmp_path.resolve()
+    finally:
+        runtime.shutdown()
+
+
 def test_same_runtime_recovery_uses_b_marker_and_preserves_a_snapshot(
     tmp_path, monkeypatch
 ) -> None:
@@ -594,9 +605,9 @@ def test_recover_postprocessing_refuses_marker_owned_by_live_process(
     assert owner.session is None
 
 
-def test_recover_command_refuses_with_busy_while_recording() -> None:
+def test_recover_command_refuses_with_busy_while_recording(tmp_path) -> None:
     capture = FakeCapture()
-    runtime = RuntimeCoordinator(capture=capture)
+    runtime = RuntimeCoordinator(capture=capture, recordings_root=tmp_path)
 
     assert runtime.dispatch(command("start")).ok
     response = runtime.dispatch(command("recover", session_dir="whatever"))
@@ -606,7 +617,9 @@ def test_recover_command_refuses_with_busy_while_recording() -> None:
     assert capture.calls == [("start", {})]
 
 
-def test_recover_command_dispatches_targeted_recovery_and_resumes_pipeline() -> None:
+def test_recover_command_dispatches_targeted_recovery_and_resumes_pipeline(
+    tmp_path,
+) -> None:
     from types import SimpleNamespace
 
     class RecoveringCapture(FakeCapture):
@@ -627,7 +640,7 @@ def test_recover_command_dispatches_targeted_recovery_and_resumes_pipeline() -> 
             return True
 
     capture = RecoveringCapture()
-    runtime = RuntimeCoordinator(capture=capture)
+    runtime = RuntimeCoordinator(capture=capture, recordings_root=tmp_path)
 
     response = runtime.dispatch(command("recover", session_dir="2026-09-10-030000"))
 
@@ -656,7 +669,7 @@ def test_processing_control_commands_acknowledge_before_current_stage_exits(
     owner = ScarecrowHeadlessCaptureOwner(sys_audio=False)
     owner._session = session
     owner._post_processing_pending = True
-    runtime = RuntimeCoordinator(capture=owner)
+    runtime = RuntimeCoordinator(capture=owner, recordings_root=tmp_path)
     synthetic_selection = SimpleNamespace(
         asset=object(), receipt=object(), invalidated=False, load_verified=True
     )

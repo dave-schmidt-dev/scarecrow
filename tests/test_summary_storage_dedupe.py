@@ -114,7 +114,11 @@ def test_ten_thousand_line_recording_admits_and_summarizes(tmp_path):
         p["user"] for p in admission_prompts(value)
     ]
     version = read_summary_version(session, "v1")
-    selected = {"version_id": "v1", "artifacts": version.manifest["artifacts"]}
+    selected = {
+        "version_id": "v1",
+        "manifest_digest": digest(version.manifest_json),
+        "artifacts": version.manifest["artifacts"],
+    }
     assert _summary_saw(selected, session, projection)
     assert version.manifest["artifacts"]["input.json"] == digest(
         admission.canonical_json

@@ -154,7 +154,7 @@ def test_release_hook_enqueues_only_after_marker_removal(tmp_path, monkeypatch):
     monkeypatch.setattr(
         voices,
         "publish_live_speakers_after_release",
-        lambda *_, selection_proof=None: None,
+        lambda *_, selection_proof=None, require_release_proof=False: None,
     )
     monkeypatch.setattr(signature, "write_after_release", lambda *_: None)
     order = []

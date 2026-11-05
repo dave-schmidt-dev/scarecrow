@@ -24,8 +24,46 @@ class SpeakerSummaryRefresh:
         self.pending = {}
         self.jobs = {}
         self.seen = set()
+        self.release_recovery_inflight = set()
         self.worker = None
         self.closed = False
+
+    def recover_pending_release(self, address):
+        """Recover a persisted release while coalescing only in-flight reads."""
+        from pathlib import Path
+
+        from scarecrow.recording_live_publication import (
+            active_marker_present,
+            load_selected_summary_release_proof,
+            retry_live_speaker_publication,
+        )
+
+        claimed = False
+        try:
+            session = self.runtime.document_store.validate_address(address)
+            if active_marker_present(session):
+                return
+            proof = load_selected_summary_release_proof(Path(session))
+            if proof is None:
+                return
+            with self.condition:
+                if self.closed or address in self.release_recovery_inflight:
+                    return
+                self.release_recovery_inflight.add(address)
+                claimed = True
+            retry_live_speaker_publication(
+                Path(session), self.runtime.document_store, proof
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Could not recover released speaker publication for %s",
+                address,
+                exc_info=True,
+            )
+        finally:
+            if claimed:
+                with self.condition:
+                    self.release_recovery_inflight.discard(address)
 
     def request(self, address, revision):
         """Never let refresh admission invalidate a persisted correction."""

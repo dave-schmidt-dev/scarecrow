@@ -13,7 +13,12 @@ from scarecrow.atomic_io import atomic_write_bytes
 from scarecrow.capture_resources import ResourceState
 from scarecrow.decision_runtime import DurableDecisionAdapter
 from scarecrow.processing_steps import SUMMARY_SKIPPED, ProcessingSteps
-from scarecrow.recording_live_publication import capture_selected_summary_release_proof
+from scarecrow.recording_live_publication import (
+    active_marker_present,
+    prepare_selected_summary_release_proof,
+    retry_live_speaker_publication,
+    write_after_release_signature,
+)
 from scarecrow.runtime_protocol import (
     PROCESSING_CONTROL_FILENAME,
     DecisionRequest,
@@ -67,12 +72,15 @@ class PostprocessingMixin:
         released = session is not None and self.post_processing_pending
         runtime = getattr(self, "_runtime", None)
         document_store = getattr(runtime, "document_store", None)
+        if session is not None and document_store is None:
+            from scarecrow.recording_document_store import RecordingDocumentStore
+
+            document_store = RecordingDocumentStore(session.session_dir.parent)
         selection_proof = None
-        if released and document_store is not None:
-            selection_proof = capture_selected_summary_release_proof(
-                document_store, session.session_dir.name, session.session_dir
-            )
         try:
+            selection_proof = prepare_selected_summary_release_proof(
+                document_store, session, released=released
+            )
             if released:
                 session.release_active_marker()
                 marker = getattr(session, "active_marker_path", None)
@@ -87,28 +95,20 @@ class PostprocessingMixin:
             self._retain_terminal_failure(error)
             raise error
         with self._lock:
-            self._post_processing_pending = False
-        if released:
-            enrichment = getattr(runtime, "enrichment", None)
-            if enrichment is not None:
-                enrichment.after_release(session.session_dir.name, session=session)
-            # Recovery and legacy reprocess also complete here; publication is
-            # best effort and never retains a terminal error.
-            from scarecrow.recording_voice_assignments import (
-                publish_live_speakers_after_release,
+            if released:
+                self._post_processing_pending = False
+        marker_present = active_marker_present(session) if session else False
+        if session is not None and not marker_present and document_store is not None:
+            if released:
+                enrichment = getattr(runtime, "enrichment", None)
+                if enrichment is not None:
+                    enrichment.after_release(session.session_dir.name, session=session)
+            # Publication also runs on a post-release retry.
+            retry_live_speaker_publication(
+                session.session_dir, document_store, selection_proof
             )
-
-            publish_live_speakers_after_release(
-                session.session_dir,
-                document_store,
-                selection_proof=selection_proof,
-            )
-            from scarecrow.prior_context.signature import write_after_release
-
-            write_after_release(
-                session.session_dir,
-                document_store,
-            )
+        if released and session is not None and not marker_present:
+            write_after_release_signature(session.session_dir, document_store)
 
     def begin_postprocessing(self, on_complete: Callable[..., object]) -> bool:
         """Start the native post-session pipeline on one owned worker."""

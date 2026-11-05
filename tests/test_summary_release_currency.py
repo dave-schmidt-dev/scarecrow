@@ -140,7 +140,9 @@ def test_release_rebases_proven_summary_on_currency_only_publication(
     publish = publisher.publish_live_speakers_after_release
     observations = {}
 
-    def observe_release(path, document_store=None, *, selection_proof=None):
+    def observe_release(
+        path, document_store=None, *, selection_proof=None, require_release_proof=False
+    ):
         released = store.load_document(session.name)
         projection = project_recording_document(released)
         observations["proof"] = selection_proof
@@ -148,7 +150,12 @@ def test_release_rebases_proven_summary_on_currency_only_publication(
         observations["events_match"] = _summary_saw(
             released.summary_selection, session, projection
         )
-        return publish(path, document_store, selection_proof=selection_proof)
+        return publish(
+            path,
+            document_store,
+            selection_proof=selection_proof,
+            require_release_proof=require_release_proof,
+        )
 
     monkeypatch.setattr(
         publisher, "publish_live_speakers_after_release", observe_release
@@ -202,18 +209,125 @@ def test_release_rebases_proven_summary_on_currency_only_publication(
     assert changed["selected_summary_stale"]
 
 
+def test_durable_release_proof_retries_after_failure_and_reloads_native_currency(
+    tmp_path, monkeypatch, caplog
+):
+    from scarecrow.native_runtime import RuntimeCoordinator
+    from scarecrow.recording_live_publication import SelectedSummaryReleaseProof
+    from scarecrow.runtime_protocol import CommandName, RuntimeCommand
+
+    store, session, marker, worker, _admission = _selected_active_recording(tmp_path)
+    source = (session / "transcript.jsonl").read_bytes()
+    journal = (session / JOURNAL_FILENAME).read_bytes()
+    audio = (session / "audio_sys.wav").read_bytes()
+    initial = store.load_document(session.name)
+    original_publish = publisher.publish_live_speakers
+    attempts = []
+    fail_next = True
+
+    def fail_first_publication(*args, **kwargs):
+        nonlocal fail_next
+        attempts.append("attempt")
+        if fail_next:
+            fail_next = False
+            raise OSError("synthetic publication interruption")
+        return original_publish(*args, **kwargs)
+
+    monkeypatch.setattr(publisher, "publish_live_speakers", fail_first_publication)
+    _ReleaseOwner(marker, store).complete_postprocessing()
+
+    assert not (session / ".active").exists()
+    assert store.load_document(session.name).revision == initial.revision
+    checkpoint = json.loads((session / ".native-pipeline.json").read_text())
+    proof = SelectedSummaryReleaseProof.from_payload(
+        checkpoint.get("selected_summary_release_proof")
+    )
+    assert proof is not None
+    calls_before_retry = len(worker.llm.calls)
+    assert (session / "transcript.jsonl").read_bytes() == source
+    assert (session / JOURNAL_FILENAME).read_bytes() == journal
+    assert (session / "audio_sys.wav").read_bytes() == audio
+
+    _ReleaseOwner(marker, store).complete_postprocessing()
+
+    assert len(attempts) == 2
+    assert len(worker.llm.calls) == calls_before_retry
+    reopened_store = RecordingDocumentStore(tmp_path)
+    current = reopened_store.load_document(session.name)
+    effective = effective_snapshot_for_document(current, session).to_dict()
+    assert current.revision == initial.revision + 1
+    assert not effective["selected_summary_stale"]
+    assert (session / "transcript.jsonl").read_bytes() == source
+    assert (session / JOURNAL_FILENAME).read_bytes() == journal
+    assert "selected summary comparison unavailable" not in caplog.text
+
+    runtime = RuntimeCoordinator(recordings_root=tmp_path)
+    refresh_requests = []
+    runtime.speaker_summary_refresh.request = lambda *args: refresh_requests.append(
+        args
+    )
+    try:
+        current_page = runtime.dispatch(
+            RuntimeCommand(
+                CommandName.RECORDING_DOCUMENT,
+                "current-document-page",
+                {"session_id": session.name},
+            )
+        )
+        assert current_page.ok
+        assert current_page.payload["selected_summary_stale"] is False
+        assert refresh_requests == []
+
+        # A later journal change is stale in the effective snapshot and in the
+        # actual native document-page DTO after a cold store load.
+        with (session / JOURNAL_FILENAME).open("a") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "op": "label",
+                        "op_id": "post-retry-label",
+                        "ts": 9.0,
+                        "speaker_id": "ls:10",
+                        "name": "Later Name",
+                    }
+                )
+                + "\n"
+            )
+        response = runtime.dispatch(
+            RuntimeCommand(
+                CommandName.RECORDING_DOCUMENT,
+                "effective-document-page",
+                {"session_id": session.name},
+            )
+        )
+        assert response.ok
+        assert response.payload["selected_summary_stale"] is True
+        assert len(refresh_requests) == 1
+    finally:
+        runtime.shutdown()
+
+
 def test_preexisting_stale_summary_is_not_rebased_at_release(tmp_path, monkeypatch):
     store, session, marker, _worker, _admission = _selected_active_recording(tmp_path)
     (session / "speakers_segments.json").write_text(
         json.dumps({"segments": {"1": {"SPEAKER_00": "Different Name"}}})
     )
-    assert _selected_stale(store, session)
+    assert effective_snapshot_for_document(
+        store.load_document(session.name), session
+    ).to_dict()["selected_summary_stale"]
     publish = publisher.publish_live_speakers_after_release
     proofs = []
 
-    def observe_release(path, document_store=None, *, selection_proof=None):
+    def observe_release(
+        path, document_store=None, *, selection_proof=None, require_release_proof=False
+    ):
         proofs.append(selection_proof)
-        return publish(path, document_store, selection_proof=selection_proof)
+        return publish(
+            path,
+            document_store,
+            selection_proof=selection_proof,
+            require_release_proof=require_release_proof,
+        )
 
     monkeypatch.setattr(
         publisher, "publish_live_speakers_after_release", observe_release
@@ -244,7 +358,9 @@ def test_concurrent_edit_invalidates_release_proof_even_when_events_match(
 
     marker.before_release = same_selection_edit_before_release
 
-    def observe_release(path, document_store=None, *, selection_proof=None):
+    def observe_release(
+        path, document_store=None, *, selection_proof=None, require_release_proof=False
+    ):
         released = store.load_document(session.name)
         observations["proof"] = selection_proof
         observations["events_match"] = _summary_saw(
@@ -252,7 +368,12 @@ def test_concurrent_edit_invalidates_release_proof_even_when_events_match(
             session,
             project_recording_document(released),
         )
-        return publish(path, document_store, selection_proof=selection_proof)
+        return publish(
+            path,
+            document_store,
+            selection_proof=selection_proof,
+            require_release_proof=require_release_proof,
+        )
 
     monkeypatch.setattr(
         publisher, "publish_live_speakers_after_release", observe_release
@@ -262,3 +383,39 @@ def test_concurrent_edit_invalidates_release_proof_even_when_events_match(
     assert observations["proof"] is not None
     assert observations["events_match"]
     assert _selected_stale(store, session)
+
+
+def test_currency_reads_only_bound_manifest_and_input(tmp_path, monkeypatch, caplog):
+    from scarecrow.summarizer import versions
+
+    store, session, _marker, _worker, _admission = _selected_active_recording(tmp_path)
+    doc = store.load_document(session.name)
+    projection = effective_snapshot_for_document(doc, session).to_dict()
+    selected = doc.summary_selection
+    bundle = session / "summary_versions" / selected["version_id"]
+    read_regular = versions._read_regular
+    paths = []
+
+    def observe(path):
+        paths.append(path)
+        assert path.parent == bundle
+        assert path.name in {"manifest.json", "input.json"}
+        return read_regular(path)
+
+    def reject_full_bundle(*_args, **_kwargs):
+        raise AssertionError("currency must not load unrelated summary artifacts")
+
+    monkeypatch.setattr(versions, "_read_regular", observe)
+    monkeypatch.setattr(versions, "read_summary_version", reject_full_bundle)
+    assert _summary_saw(selected, session, projection)
+    assert {path.name for path in paths} == {"manifest.json", "input.json"}
+    for name in ("manifest.json", "input.json"):
+        path = bundle / name
+        original = path.read_bytes()
+        try:
+            path.write_bytes(original + b" ")
+            assert not _summary_saw(selected, session, projection)
+        finally:
+            path.write_bytes(original)
+        assert _summary_saw(selected, session, projection)
+    assert "selected summary comparison unavailable" not in caplog.text

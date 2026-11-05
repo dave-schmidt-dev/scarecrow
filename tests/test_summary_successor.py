@@ -198,6 +198,17 @@ def test_successor_rebuilds_frozen_summary_after_saved_split(tmp_path):
     assert all(row["projection"] == "original" for row in citations)
 
 
+def test_unchanged_speaker_review_retains_the_original_admission(tmp_path):
+    store, session, job = synthetic(tmp_path)
+    admission = prepare_pipeline_admission(
+        store, SimpleNamespace(session_dir=session), job, context_budget=4096
+    )
+    before = (session / "transcript.jsonl").read_bytes()
+
+    assert finalize_speaker_admission(store, session.name, admission) is admission
+    assert (session / "transcript.jsonl").read_bytes() == before
+
+
 def test_successor_accepts_reviewed_reassignment_of_existing_mapping(tmp_path):
     from scarecrow.recording_document_projection import scope_key
 
@@ -219,6 +230,120 @@ def test_successor_accepts_reviewed_reassignment_of_existing_mapping(tmp_path):
     snapshot = successor.to_dict()["snapshot"]
     key = scope_key("run-1", "1", "sys", "cluster-a")
     assert snapshot["effective_mapping"][key]["name"] == "Corrected Name"
+
+
+def test_reconfirming_an_unchanged_saved_voice_preserves_admission(tmp_path):
+    store, session, admission = _voice_assignment_admission(tmp_path)
+    doc = store.load_document(session.name)
+    store.recording_voice_assign(
+        session.name,
+        run_id="run-1",
+        segment_id="1",
+        source="sys",
+        cluster_label="cluster-a",
+        name="Initial Name",
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+        mutation_id="reconfirm-existing-human-name",
+    )
+    assert store.load_document(session.name).revision == doc.revision + 1
+    assert finalize_speaker_admission(store, session.name, admission) is admission
+
+
+def test_successor_preserves_live_split_rows_during_reviewed_reassignment(tmp_path):
+    from scarecrow.summarizer.stored_snapshot import expand_snapshot
+
+    store, session, job = synthetic(tmp_path)
+    events = [
+        {
+            "type": "transcript",
+            "text": "One  two three four.",
+            "source": "mic",
+            "elapsed": 1.0,
+            "words": [
+                [i, i + 0.3, word]
+                for i, word in enumerate(["One", "two", "three", "four."])
+            ],
+        },
+        {
+            "type": "transcript",
+            "text": "I agree with that.",
+            "source": "sys",
+            "elapsed": 2.0,
+            "run_id": "run-1",
+            "segment_id": "1",
+            "cluster_label": "cluster-a",
+            "membership_proven": True,
+        },
+    ]
+    (session / "transcript.jsonl").write_text(
+        "".join(json.dumps(event) + "\n" for event in events)
+    )
+    (session / "speaker_ops.jsonl").write_text(
+        "".join(
+            json.dumps(op) + "\n"
+            for op in [
+                {
+                    "op": "detect",
+                    "op_id": "live-detect",
+                    "ts": 1.0,
+                    "entry_id": "line_0",
+                    "speaker_id": "ls:90",
+                    "name": "Library Lee",
+                    "confidence": 0.9,
+                },
+                {
+                    "op": "split",
+                    "op_id": "live-split",
+                    "ts": 2.0,
+                    "entry_id": "line_0",
+                    "at_words": [2],
+                },
+            ]
+        )
+    )
+    admission = prepare_pipeline_admission(
+        store, SimpleNamespace(session_dir=session), job, context_budget=4096
+    )
+    checkpoint_path = session / ".native-pipeline.json"
+    checkpoint = json.loads(checkpoint_path.read_text())
+    checkpoint["completed"] = ["diarize", "speaker_review"]
+    checkpoint_path.write_text(json.dumps(checkpoint))
+    previous = expand_snapshot(admission.to_dict()["snapshot"])
+    previous_rows = previous["effective_transcript"]
+    assert [row["entry_id"] for row in previous_rows[:2]] == [
+        "line_0~1",
+        "line_0~2",
+    ]
+    assert all(row.get("speaker_auto") is True for row in previous_rows[:2])
+    assert all("source_start" not in row for row in previous_rows[:2])
+
+    doc = store.load_document(session.name)
+    store.recording_voice_assign(
+        session.name,
+        run_id="run-1",
+        segment_id="1",
+        source="sys",
+        cluster_label="cluster-a",
+        name="Reviewed Name",
+        expected_revision=doc.revision,
+        expected_source_sha256=doc.source_sha256,
+        mutation_id="review-live-split-other-turn",
+    )
+    successor = finalize_speaker_admission(store, session.name, admission)
+    current_rows = expand_snapshot(successor.to_dict()["snapshot"])[
+        "effective_transcript"
+    ]
+    assert [row["entry_id"] for row in current_rows[:2]] == [
+        "line_0~1",
+        "line_0~2",
+    ]
+    assert [row["speaker"] for row in current_rows[:2]] == [
+        "Library Lee",
+        "Library Lee",
+    ]
+    assert all(row.get("speaker_auto") is True for row in current_rows[:2])
+    assert current_rows[2]["speaker"] == "Reviewed Name"
 
 
 def test_successor_rejects_mapping_rewrite_outside_reviewed_scope(

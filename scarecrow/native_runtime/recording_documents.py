@@ -7,7 +7,6 @@ import logging
 import threading
 from pathlib import Path
 
-from scarecrow.config import DEFAULT_RECORDINGS_DIR
 from scarecrow.recording_document import (
     DEFAULT_PAGE_BYTES,
     DocumentCapacityError,
@@ -45,7 +44,11 @@ class RecordingDocumentsMixin(RecordingSpeakerCorrectionsMixin):
         recordings_root: Path | str | None = None,
         max_workers: int = 2,
     ) -> None:
-        root = Path(recordings_root or DEFAULT_RECORDINGS_DIR).expanduser().resolve()
+        if recordings_root is None:
+            from scarecrow import config
+
+            recordings_root = config.config.DEFAULT_RECORDINGS_DIR
+        root = Path(recordings_root).expanduser().resolve()
         self.document_store = RecordingDocumentStore(root)
         self._archive_executor = ArchiveExecutor(max_workers=max_workers)
         self._archive_shutting_down = False
@@ -185,6 +188,8 @@ class RecordingDocumentsMixin(RecordingSpeakerCorrectionsMixin):
                 session_id = str(payload.get("session_id", payload.get("address", "")))
                 cursor = int(payload.get("cursor", 0))
                 byte_budget = int(payload.get("byte_budget", DEFAULT_PAGE_BYTES))
+                if cursor == 0:
+                    self.speaker_summary_refresh.recover_pending_release(session_id)
                 doc = self.document_store.load_document(session_id)
                 from scarecrow.recording_effective_snapshot import (
                     document_page_payload,

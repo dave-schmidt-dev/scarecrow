@@ -6,7 +6,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
-- Post-recording processing accepts unnamed live speaker splits while preserving saved speaker assignments and their confirmation status.
+- Post-recording processing preserves unnamed live sections, saved manual splits, and speaker confirmation status through review and archive reload.
+- Unchanged summaries stay current when speaker evidence is published after Stop. Interrupted publication can resume from its saved proof without generating another summary; changed inputs and invalid proofs remain rejected.
+- Malformed or unavailable speaker journals stop new summary preparation without replacing saved speaker decisions or earlier summary versions.
 - Connecting a class to an earlier class also includes its confirmed predecessors, without asking separately about every week. Inherited connections can be removed and undone without creating extra direct links.
 - Ordinary recording starts no longer show a series-name setup panel; optional series controls live in Context.
 - Finished processing clears expired speaker prompts, and summary validation failures report the summary stage instead of appearing to wait for a speaker answer.

@@ -132,7 +132,29 @@ def effective_snapshot_for_document(doc, session):
         result["projection_digest"] = compute_entry_digest(
             {"projection": result["projection_digest"], "draft": draft}
         )
+    before_resolved = result["effective_transcript"]
+    before_projection_digest = result["projection_digest"]
     _resolve_archive_transcript(doc, session, result)
+    if (
+        doc.summary_selection
+        and (
+            result["effective_transcript"] != before_resolved
+            or result["projection_digest"] != before_projection_digest
+        )
+        and result.get("archive_export_unavailable") is None
+    ):
+        try:
+            from .recording_live_publication import _summary_saw
+
+            if not _summary_saw(
+                doc.summary_selection,
+                session,
+                result,
+                resolved_transcript=result["effective_transcript"],
+            ):
+                result["selected_summary_stale"] = True
+        except Exception:
+            result["selected_summary_stale"] = True
     receipt = doc.voice_evidence.get("poststop_reconciliation")
     if receipt is not None:
         result["poststop_reconciliation"] = receipt
@@ -142,7 +164,8 @@ def effective_snapshot_for_document(doc, session):
 
 
 def _resolve_archive_transcript(doc, session, result):
-    """Reuse the live split/visibility projector without copying hidden text."""
+    """Resolve the canonical speaker view without applying currency checks."""
+    from .live_speaker_journal_reads import JournalUnavailable, read_journal_strict
     from .live_speaker_labels import (
         JOURNAL_FILENAME,
         fold,
@@ -154,29 +177,19 @@ def _resolve_archive_transcript(doc, session, result):
         is_generic_speaker_name,
         read_session_mic_speaker_default_identity,
     )
-    from .recording_document import RecordingDocumentError, _read_file_safe
     from .recording_document_projection import project_events
 
     session = Path(session)
     path = session / JOURNAL_FILENAME
     configured_identity = read_session_mic_speaker_default_identity(session)
-    journal_exists = path.exists() or path.is_symlink()
-    if not journal_exists and configured_identity is None:
-        return
     try:
-        raw = (
-            _read_file_safe(path, max_bytes=2 * 1024 * 1024) if journal_exists else b""
-        )
-        ops = []
-        for line in raw.splitlines():
-            if line.strip():
-                if len(line) > 16384:
-                    raise ValueError("journal row capacity")
-                ops.append(validate_op(json.loads(line)))
-    except (OSError, ValueError, TypeError, KeyError, RecordingDocumentError):
-        # Existing summary admission can still inspect its frozen input. Export
-        # refuses unknown visibility rather than publishing a guessed projection.
+        ops, raw, journal_exists = read_journal_strict(path, validate_op)
+    except JournalUnavailable:
+        # Snapshot readers may still display the immutable document, but a
+        # summary admission or currency proof must reject this partial view.
         result["archive_export_unavailable"] = "speaker_journal_invalid"
+        if result.get("selected_summary_version_id"):
+            result["selected_summary_stale"] = True
         return
     if not ops and configured_identity is None:
         return
@@ -286,28 +299,31 @@ def _resolve_archive_transcript(doc, session, result):
             entry["speaker_auto"] = True
         resolved.append(entry)
 
-    def public_lines(entries):
-        return [
-            (v["entry_id"], v["text"], v.get("speaker"), v["elapsed"]) for v in entries
-        ]
-
     original_transcript = result["effective_transcript"]
-    public_changed = public_lines(resolved) != public_lines(original_transcript)
-    speaker_auto_changed = len(resolved) == len(original_transcript) and any(
-        current.get("speaker_auto") != updated.get("speaker_auto")
-        for current, updated in zip(original_transcript, resolved, strict=True)
-    )
-    if public_changed and result.get("selected_summary_version_id"):
-        from .recording_live_publication import _summary_saw
+    protected_parent_ids = {
+        entry["entry_id"]
+        for entry in result["entries"]
+        if entry.get("source_digest") in protected
+    }
+    preserved: dict[str, list[dict]] = {}
+    for entry in original_transcript:
+        parent_id = entry.get("parent_entry_id")
+        if parent_id in protected_parent_ids and "parent_source_digest" in entry:
+            preserved.setdefault(parent_id, []).append(entry)
+    if preserved:
+        restored: list[dict] = []
+        emitted: set[str] = set()
+        for entry in resolved:
+            parent_id = entry.get("parent_entry_id", entry["entry_id"])
+            if parent_id in preserved:
+                if parent_id not in emitted:
+                    restored.extend(preserved[parent_id])
+                    emitted.add(parent_id)
+            else:
+                restored.append(entry)
+        resolved = restored
 
-        if not _summary_saw(
-            doc.summary_selection,
-            session,
-            {**result, "effective_transcript": resolved},
-            resolved_transcript=resolved,
-        ):
-            result["selected_summary_stale"] = True
-    if public_changed or speaker_auto_changed:
+    if resolved != original_transcript:
         result["effective_transcript"] = resolved
 
 
@@ -322,6 +338,9 @@ def document_page_payload(doc, effective, human_draft, *, state, **page):
     )
     response["projection_digest"] = effective.projection_digest
     response["input_digest"] = effective.input_digest
+    response["selected_summary_stale"] = bool(
+        effective.to_dict().get("selected_summary_stale", False)
+    )
     if human_draft is not None:
         response["human_draft"] = {
             key: value for key, value in human_draft.items() if key != "payload"

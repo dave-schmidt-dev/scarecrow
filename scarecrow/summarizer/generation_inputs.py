@@ -77,21 +77,27 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
     With a roster a CONTEXT note lists every attendee in roster order (silent
     members included). Attendee names override diarization; unmatched
     placeholder names follow the automatic open-set rule and only fill an empty
-    event speaker. A missing or unusable journal is a no-op.
+    event speaker. A missing journal is a legacy no-op; post-stop consumers
+    reject malformed or partial journal views.
     """
-    from scarecrow.live_speaker_labels import JOURNAL_FILENAME, read_ops
+    from scarecrow.live_speaker_journal_reads import (
+        JournalUnavailable,
+        read_journal_strict,
+    )
+    from scarecrow.live_speaker_labels import JOURNAL_FILENAME, validate_op
     from scarecrow.mic_speaker_defaults import (
         is_generic_speaker_name,
         read_session_mic_speaker_default_identity,
     )
     from scarecrow.recording_voice_assignments import live_journal_view
 
-    if not (
-        session / JOURNAL_FILENAME
-    ).is_file() and not read_session_mic_speaker_default_identity(session):
-        return events
     try:
-        ops, _skipped = read_ops(session)
+        ops, _raw, journal_exists = read_journal_strict(
+            session / JOURNAL_FILENAME, validate_op
+        )
+        default_identity = read_session_mic_speaker_default_identity(session)
+        if not journal_exists and default_identity is None:
+            return events
         entries = [
             SimpleNamespace(
                 entry_id=v["entry_id"],
@@ -102,9 +108,11 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
         ]
         view = (
             live_journal_view(ops, entries, session_dir=session)
-            if ops or read_session_mic_speaker_default_identity(session)
+            if ops or default_identity
             else None
         )
+    except JournalUnavailable:
+        raise
     except Exception:
         log.warning("live speaker names unavailable for summary", exc_info=True)
         return events
@@ -194,7 +202,9 @@ def summary_events(
         else [json.loads(line) for line in raw.splitlines() if line]
     )
     return overlay_live_speakers(
-        project_events(events, projection), projection, session
+        project_events(events, projection),
+        projection,
+        session,
     )
 
 
@@ -235,11 +245,15 @@ def _admit_generation(
         raise ValueError("invalid_context_budget")
     snapshot = frozen_snapshot
     projection = snapshot.to_dict()
+    if projection.get("archive_export_unavailable") is not None:
+        raise ValueError("speaker_journal_unavailable")
     session = store.validate_address(recording_id)
     transcript = session / "transcript.jsonl"
     if transcript.is_symlink():
         raise ValueError("source_symlink")
-    raw = transcript.read_bytes()
+    from scarecrow.recording_document import _read_file_safe
+
+    raw = _read_file_safe(transcript)
     if digest(raw) != projection["source_digest"]:
         raise ValueError("source_drift")
     source_events = [json.loads(line) for line in raw.splitlines() if line]

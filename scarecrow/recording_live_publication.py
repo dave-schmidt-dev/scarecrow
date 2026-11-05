@@ -41,7 +41,7 @@ ROSTER_NAME_MAX_ENTRIES = 4000
 
 @dataclass(frozen=True, slots=True)
 class SelectedSummaryReleaseProof:
-    """Selection identity proven current immediately before marker release."""
+    """Selection and exact speaker inputs proven before marker release."""
 
     recording_id: str
     revision: int
@@ -50,6 +50,192 @@ class SelectedSummaryReleaseProof:
     manifest_digest: str
     selection_digest: str
     input_digest: str
+    journal_present: bool
+    journal_digest: str | None
+    configured_default_identity: str | None
+
+    def to_payload(self) -> dict[str, object]:
+        """Return a versioned, checksummed checkpoint receipt."""
+        value = {
+            "version": 1,
+            "recording_id": self.recording_id,
+            "revision": self.revision,
+            "source_sha256": self.source_sha256,
+            "version_id": self.version_id,
+            "manifest_digest": self.manifest_digest,
+            "selection_digest": self.selection_digest,
+            "input_digest": self.input_digest,
+            "journal_present": self.journal_present,
+            "journal_digest": self.journal_digest,
+            "configured_default_identity": self.configured_default_identity,
+        }
+        return {**value, "proof_digest": compute_entry_digest(value)}
+
+    @classmethod
+    def from_payload(cls, value: object):
+        """Validate a versioned checkpoint receipt before it can be reused."""
+        if not isinstance(value, dict) or value.get("version") != 1:
+            return None
+        body = {key: item for key, item in value.items() if key != "proof_digest"}
+        if value.get("proof_digest") != compute_entry_digest(body):
+            return None
+        strings = (
+            "recording_id",
+            "source_sha256",
+            "version_id",
+            "manifest_digest",
+            "selection_digest",
+            "input_digest",
+        )
+        if any(not isinstance(body.get(key), str) or not body[key] for key in strings):
+            return None
+        if (
+            type(body.get("revision")) is not int
+            or type(body.get("journal_present")) is not bool
+        ):
+            return None
+        if body["journal_present"]:
+            if not isinstance(body.get("journal_digest"), str):
+                return None
+        elif body.get("journal_digest") is not None:
+            return None
+        default = body.get("configured_default_identity")
+        if default is not None and not isinstance(default, str):
+            return None
+        try:
+            return cls(
+                **{key: body[key] for key in strings},
+                **{
+                    "revision": body["revision"],
+                    "journal_present": body["journal_present"],
+                    "journal_digest": body.get("journal_digest"),
+                    "configured_default_identity": default,
+                },
+            )
+        except (KeyError, TypeError):
+            return None
+
+
+def _handoff_inputs(session: Path) -> tuple[bool, str | None, str | None]:
+    """Read the strict journal and session-start default identity together."""
+    from .live_speaker_journal_reads import read_journal_strict
+    from .live_speaker_labels import JOURNAL_FILENAME, validate_op
+    from .mic_speaker_defaults import read_session_mic_speaker_default_identity
+
+    _ops, raw, present = read_journal_strict(
+        Path(session) / JOURNAL_FILENAME, validate_op
+    )
+    return (
+        present,
+        compute_digest(raw) if present else None,
+        read_session_mic_speaker_default_identity(Path(session)),
+    )
+
+
+def persist_selected_summary_release_proof(session: Path, proof) -> bool:
+    """Store or clear the optional proof in the existing version-2 checkpoint."""
+    from .native_runtime.summary_admission import atomic_json
+    from .summarizer.versions import _read_regular
+
+    path = Path(session) / ".native-pipeline.json"
+    try:
+        raw = _read_regular(path)
+        checkpoint = json.loads(raw)
+    except FileNotFoundError:
+        if proof is not None:
+            raise ValueError("summary_release_checkpoint_missing") from None
+        return False
+    except (OSError, ValueError):
+        if proof is not None:
+            raise
+        return False
+    if not isinstance(checkpoint, dict) or checkpoint.get("version") != 2:
+        if proof is not None:
+            raise ValueError("summary_release_checkpoint_unsupported")
+        return False
+    if proof is None:
+        if checkpoint.pop("selected_summary_release_proof", None) is None:
+            return False
+    else:
+        if not isinstance(checkpoint.get("admission"), dict):
+            raise ValueError("summary_release_admission_missing")
+        checkpoint["selected_summary_release_proof"] = proof.to_payload()
+    try:
+        atomic_json(path, checkpoint)
+    except (OSError, ValueError):
+        if proof is not None:
+            raise
+        return False
+    return True
+
+
+def load_selected_summary_release_proof(session: Path):
+    """Load a valid optional release receipt; invalid or absent means no proof."""
+    from .summarizer.versions import _read_regular
+
+    try:
+        checkpoint = json.loads(_read_regular(Path(session) / ".native-pipeline.json"))
+        if not isinstance(checkpoint, dict) or checkpoint.get("version") != 2:
+            return None
+        return SelectedSummaryReleaseProof.from_payload(
+            checkpoint.get("selected_summary_release_proof")
+        )
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def prepare_selected_summary_release_proof(store, session, *, released: bool):
+    """Capture and persist before release, or reload for a post-release retry."""
+    if store is None or session is None:
+        return None
+    session_dir = Path(getattr(session, "session_dir", session))
+    marker_present = active_marker_present(session)
+    if released and marker_present:
+        proof = capture_selected_summary_release_proof(
+            store, session_dir.name, session_dir
+        )
+        persist_selected_summary_release_proof(session_dir, proof)
+        return proof
+    if not marker_present:
+        return load_selected_summary_release_proof(session_dir)
+    return None
+
+
+def retry_live_speaker_publication(session: Path, store, proof) -> bool:
+    """Publish local journal decisions; a receipt gates only summary currency."""
+    if not isinstance(proof, SelectedSummaryReleaseProof):
+        proof = None
+    from .recording_voice_assignments import publish_live_speakers_after_release
+
+    completed = publish_live_speakers_after_release(
+        Path(session),
+        store,
+        selection_proof=proof,
+        require_release_proof=True,
+    )
+    if not completed:
+        return False
+    try:
+        persist_selected_summary_release_proof(Path(session), None)
+    except (OSError, TypeError, ValueError):
+        log.warning("could not consume completed speaker release receipt")
+    return True
+
+
+def active_marker_present(session) -> bool:
+    """Treat broken marker links as present until ownership is resolved."""
+    marker = getattr(session, "active_marker_path", None)
+    if marker is None:
+        session_dir = getattr(session, "session_dir", session)
+        marker = Path(session_dir) / ".active"
+    return bool(marker is not None and (marker.exists() or marker.is_symlink()))
+
+
+def write_after_release_signature(session: Path, store) -> None:
+    """Publish the independent prior-context signature after marker release."""
+    from .prior_context.signature import write_after_release
+
+    write_after_release(Path(session), store)
 
 
 def hide_removed_lines(
@@ -144,18 +330,40 @@ def _summary_saw(
     *,
     resolved_transcript: list[dict] | None = None,
 ) -> bool:
-    """Compare frozen prompt events and, when given, resolved archive rows."""
+    """Compare frozen request evidence without reading unrelated output artifacts."""
+    from .live_speaker_journal_reads import JournalUnavailable
+
     try:
+        from .recording_document import _read_file_safe
         from .summarizer.generation import summary_events
         from .summarizer.requests import safe_id
         from .summarizer.stored_snapshot import admission_events, expand_snapshot
-        from .summarizer.versions import _read_regular
+        from .summarizer.versions import _read_regular, _root
 
-        path = session / "summary_versions" / safe_id(selected["version_id"])
+        if projection.get("archive_export_unavailable") is not None:
+            return False
+        path = _root(session) / safe_id(selected["version_id"])
+        if path.is_symlink() or not path.is_dir():
+            return False
+        manifest_raw = _read_regular(path / "manifest.json")
+        if compute_digest(manifest_raw) != selected.get("manifest_digest"):
+            return False
+        manifest = json.loads(manifest_raw)
+        artifacts = manifest.get("artifacts")
+        if (
+            manifest.get("schema_version") != 1
+            or manifest.get("version_id") != selected["version_id"]
+            or manifest.get("recording_id") != Path(session).name
+            or not isinstance(artifacts, dict)
+            or artifacts.get("input.json") != selected["artifacts"].get("input.json")
+        ):
+            return False
         raw = _read_regular(path / "input.json")
         if compute_digest(raw) != selected["artifacts"].get("input.json"):
             return False
-        transcript = (session / "transcript.jsonl").read_bytes()
+        transcript = _read_file_safe(session / "transcript.jsonl")
+        if compute_digest(transcript) != projection.get("source_digest"):
+            return False
         now = summary_events(transcript, projection, session)
         frozen_input = json.loads(raw)
         if _prompt_view(admission_events(frozen_input)) != _prompt_view(now):
@@ -165,7 +373,14 @@ def _summary_saw(
 
             def public_rows(events):
                 return [
-                    (e["entry_id"], e["text"], e.get("speaker"), e["elapsed"])
+                    (
+                        e["entry_id"],
+                        e.get("parent_entry_id"),
+                        e["text"],
+                        e.get("speaker"),
+                        e.get("speaker_auto"),
+                        e["elapsed"],
+                    )
                     for e in events
                 ]
 
@@ -173,7 +388,9 @@ def _summary_saw(
                 resolved_transcript
             ):
                 return False
-        return True
+        return _read_regular(path / "manifest.json") == manifest_raw
+    except JournalUnavailable:
+        raise
     except Exception:
         log.warning("selected summary comparison unavailable", exc_info=True)
         return False
@@ -182,10 +399,12 @@ def _summary_saw(
 def capture_selected_summary_release_proof(store, recording_id: str, session_dir: Path):
     """Capture current selected-summary identity while the recording is active.
 
-    The proof is intentionally in-memory and limited to the owner-controlled
-    marker-release handoff. Publication still rechecks revision, source,
-    selection identity and frozen prompt events before using it.
+    The caller persists this receipt in the existing native pipeline
+    checkpoint before releasing the marker. Publication rechecks every field.
     """
+    from .live_speaker_journal_reads import JournalUnavailable
+    from .recording_effective_snapshot import _resolve_archive_transcript
+
     session = Path(session_dir)
     marker = session / ".active"
     try:
@@ -199,15 +418,20 @@ def capture_selected_summary_release_proof(store, recording_id: str, session_dir
                 return None
             doc = store.load_document(recording_id)
             projection = project_recording_document(doc)
+            _resolve_archive_transcript(doc, session, projection)
             selected = doc.summary_selection
             current_digest = selected.get(
                 "current_input_digest", selected.get("input_digest")
             )
+            inputs_before = _handoff_inputs(session)
             if (
                 not selected
+                or projection.get("archive_export_unavailable") is not None
                 or current_digest != projection["input_digest"]
                 or not _summary_saw(selected, session, projection)
             ):
+                return None
+            if _handoff_inputs(session) != inputs_before:
                 return None
             return SelectedSummaryReleaseProof(
                 recording_id=recording_id,
@@ -217,14 +441,27 @@ def capture_selected_summary_release_proof(store, recording_id: str, session_dir
                 manifest_digest=selected["manifest_digest"],
                 selection_digest=compute_entry_digest(selected),
                 input_digest=projection["input_digest"],
+                journal_present=inputs_before[0],
+                journal_digest=inputs_before[1],
+                configured_default_identity=inputs_before[2],
             )
+    except JournalUnavailable:
+        return None
     except Exception as exc:
         log.warning("pre-release summary currency proof unavailable: %s", exc)
         return None
 
 
-def _release_proof_matches(proof, doc, selected: Mapping) -> bool:
+def _release_proof_matches(proof, doc, selected: Mapping, session: Path) -> bool:
     """Require the exact selected identity and document guards from release."""
+    from .live_speaker_journal_reads import JournalUnavailable
+
+    try:
+        handoff_inputs = _handoff_inputs(session)
+    except JournalUnavailable:
+        raise
+    except Exception:
+        return False
     return (
         isinstance(proof, SelectedSummaryReleaseProof)
         and proof.recording_id == doc.session_id
@@ -235,6 +472,12 @@ def _release_proof_matches(proof, doc, selected: Mapping) -> bool:
         and proof.selection_digest == compute_entry_digest(selected)
         and proof.input_digest
         == selected.get("current_input_digest", selected.get("input_digest"))
+        and (
+            proof.journal_present,
+            proof.journal_digest,
+            proof.configured_default_identity,
+        )
+        == handoff_inputs
     )
 
 
@@ -244,6 +487,7 @@ def keep_selected_summary_current(
     session: Path,
     *,
     release_proof: SelectedSummaryReleaseProof | None = None,
+    require_release_proof: bool = False,
 ) -> bool:
     """Carry the selected summary's currency across this publication.
 
@@ -255,20 +499,37 @@ def keep_selected_summary_current(
     manifest digest (``current_input_digest``) in the same mutation. Any later
     owner edit changes the digest again and marks it out of date; a summary that
     saw different content, or was already stale, is left alone. Returns True
-    when the selection record was updated.
+    when the selection record was updated. Raises ``JournalUnavailable`` when
+    the authoritative journal becomes unreadable during this comparison so the
+    caller can refuse publication and retain the release receipt for retry.
     """
+    from .live_speaker_journal_reads import JournalUnavailable
+    from .recording_effective_snapshot import _resolve_archive_transcript
+
     selected = corrections.get(SUMMARY_KEY, {}).get("value")
     if not selected:
         return False
-    before = project_recording_document(doc)["input_digest"]
-    current_digest = selected.get("current_input_digest", selected.get("input_digest"))
-    proof_matches = _release_proof_matches(release_proof, doc, selected)
-    if current_digest != before and not proof_matches:
-        return False
-    after = project_recording_document(_published_view(doc, corrections))
-    if after["input_digest"] == current_digest:
-        return False
-    if not _summary_saw(selected, session, after):
+    try:
+        before = project_recording_document(doc)["input_digest"]
+        current_digest = selected.get(
+            "current_input_digest", selected.get("input_digest")
+        )
+        proof_matches = _release_proof_matches(release_proof, doc, selected, session)
+        if (require_release_proof or current_digest != before) and not proof_matches:
+            return False
+        published = _published_view(doc, corrections)
+        after = project_recording_document(published)
+        _resolve_archive_transcript(published, session, after)
+        if after.get("archive_export_unavailable") is not None:
+            raise JournalUnavailable("speaker_journal_invalid")
+        if after["input_digest"] == current_digest:
+            return False
+        if not _summary_saw(selected, session, after):
+            return False
+    except JournalUnavailable:
+        raise
+    except Exception:
+        log.warning("selected summary currency comparison unavailable", exc_info=True)
         return False
     corrections[SUMMARY_KEY] = metadata_correction(
         {**selected, "current_input_digest": after["input_digest"]}

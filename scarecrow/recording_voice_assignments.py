@@ -399,6 +399,7 @@ def publish_live_speakers(
     *,
     session_dir: Path,
     selection_proof: SelectedSummaryReleaseProof | None = None,
+    require_release_proof: bool = False,
 ):
     """Publish the live journal into the recording document in one mutation.
 
@@ -408,17 +409,25 @@ def publish_live_speakers(
     a human cluster name that applies to the line. With a roster
     the automatic member names are written as their own record, and lines the
     owner removed become document deletions (see ``recording_live_publication``),
-    so no consumer needs the journal. Returns the receipt, or None when nothing
-    changed.
+    so no consumer needs the journal. Journal reads are strict: unavailable
+    authority is never partially published. Returns a receipt on commit, None
+    for no change or a legacy refusal, and False for refusal when a release
+    proof is required. A journal becoming unavailable during currency checking
+    raises to the best-effort after-release wrapper.
     """
-    from .live_speaker_labels import JOURNAL_FILENAME, read_ops
+    from .live_speaker_journal_reads import JournalUnavailable, read_journal_strict
+    from .live_speaker_labels import JOURNAL_FILENAME, validate_op
 
     journal = Path(session_dir) / JOURNAL_FILENAME
-    if not journal.is_file():
-        return None
-    raw = journal.read_bytes()
-    ops, _skipped = read_ops(session_dir)
-    if not ops:
+    try:
+        ops, raw, _journal_exists = read_journal_strict(journal, validate_op)
+    except JournalUnavailable as exc:
+        log.warning("live speaker publication unavailable: %s", exc)
+        return False if require_release_proof else None
+    from .mic_speaker_defaults import read_session_mic_speaker_default_identity
+
+    configured_default = read_session_mic_speaker_default_identity(Path(session_dir))
+    if not ops and configured_default is None and not require_release_proof:
         return None
     journal_sha256 = hashlib.sha256(raw).hexdigest()
     mutation_id = f"live-speakers:{journal_sha256}"
@@ -440,7 +449,7 @@ def publish_live_speakers(
         require_guards(doc, doc.revision, doc.source_sha256)
         if doc.is_read_only or doc.has_conflict:
             log.info("live speaker publication refused: %s", doc.conflict_reason)
-            return None
+            return False if require_release_proof else None
         transcript = [e for e in doc.entries if e.entry_type == "transcript"]
         view = live_journal_view(ops, transcript, session_dir=session_dir)
         names = view.names
@@ -518,7 +527,11 @@ def publish_live_speakers(
                 {"assignments": dict(value["assignments"]), "entries": entries}
             )
         currency_changed = keep_selected_summary_current(
-            corrections, doc, session, release_proof=selection_proof
+            corrections,
+            doc,
+            session,
+            release_proof=selection_proof,
+            require_release_proof=require_release_proof,
         )
         if not (changed or currency_changed):
             return None
@@ -538,22 +551,32 @@ def publish_live_speakers_after_release(
     store=None,
     *,
     selection_proof: SelectedSummaryReleaseProof | None = None,
-) -> None:
-    """Best-effort publication after a proven marker release; never raises."""
+    require_release_proof: bool = False,
+) -> bool:
+    """Publish after release without raising.
+
+    True means committed, already applied, or nothing to do; False means the
+    release is unproven or publication was refused or failed.
+    """
     try:
         session_dir = Path(session_dir)
-        if (session_dir / ".active").exists():
-            return
+        from .recording_live_publication import active_marker_present
+
+        if active_marker_present(session_dir):
+            return False
         root = getattr(store, "recordings_root", None)
         if store is None or root != session_dir.parent.resolve():
             from .recording_document_store import RecordingDocumentStore
 
             store = RecordingDocumentStore(session_dir.parent)
-        publish_live_speakers(
+        result = publish_live_speakers(
             store,
             session_dir.name,
             session_dir=session_dir,
             selection_proof=selection_proof,
+            require_release_proof=require_release_proof,
         )
+        return result is not False
     except Exception as exc:
         log.warning("live speaker publication failed for %s: %s", session_dir, exc)
+        return False

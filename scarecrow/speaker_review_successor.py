@@ -221,11 +221,55 @@ def _speaker_projection_ranges(entries: list[dict], rows: list[dict]):
             return None
         if len(parts) == 1 and parts[0].get("entry_id") == parent_id:
             part = parts[0]
-            if {k: v for k, v in part.items() if k != "speaker"} != {
-                k: v for k, v in parent.items() if k != "speaker"
+            if {
+                k: v for k, v in part.items() if k not in {"speaker", "speaker_auto"}
+            } != {
+                k: v for k, v in parent.items() if k not in {"speaker", "speaker_auto"}
             }:
                 return None
             ranges[parent_id] = ((0, len(original)),)
+            continue
+        if parts and all(
+            "source_start" not in part and "source_end" not in part for part in parts
+        ):
+            live_shape = []
+            for index, part in enumerate(parts, start=1):
+                if (
+                    len(parts) < 2
+                    or part.get("parent_entry_id") != parent_id
+                    or part.get("entry_id") != f"{parent_id}~{index}"
+                    or part.get("source_digest") != parent.get("source_digest")
+                    or not isinstance(part.get("text"), str)
+                    or not part["text"].strip()
+                    or {
+                        k: v
+                        for k, v in part.items()
+                        if k
+                        not in {
+                            "entry_id",
+                            "parent_entry_id",
+                            "text",
+                            "elapsed",
+                            "speaker",
+                            "speaker_auto",
+                        }
+                    }
+                    != {
+                        k: v
+                        for k, v in parent.items()
+                        if k
+                        not in {
+                            "entry_id",
+                            "text",
+                            "elapsed",
+                            "speaker",
+                            "speaker_auto",
+                        }
+                    }
+                ):
+                    return None
+                live_shape.append((part["entry_id"], part["text"], part["elapsed"]))
+            ranges[parent_id] = ("live", tuple(live_shape))
             continue
         cursor = 0
         actual = []
@@ -258,12 +302,20 @@ def _speaker_projection_ranges(entries: list[dict], rows: list[dict]):
                         "text",
                         "original_text",
                         "speaker",
+                        "speaker_auto",
                     }
                 }
                 != {
                     k: v
                     for k, v in parent.items()
-                    if k not in {"speaker", "entry_id", "text", "original_text"}
+                    if k
+                    not in {
+                        "speaker",
+                        "speaker_auto",
+                        "entry_id",
+                        "text",
+                        "original_text",
+                    }
                 }
             ):
                 return None
@@ -284,15 +336,28 @@ def _speaker_transcript_change_is_reviewed(
         "effective_transcript", []
     ):
         return True
-    old = _speaker_projection_ranges(
-        previous.get("entries", []), previous.get("effective_transcript", [])
-    )
-    new = _speaker_projection_ranges(
-        current.get("entries", []), current.get("effective_transcript", [])
-    )
+
+    def speaker_neutral(rows):
+        return [
+            {
+                key: value
+                for key, value in row.items()
+                if key not in {"speaker", "speaker_auto"}
+            }
+            for row in rows
+        ]
+
+    old_rows = previous.get("effective_transcript", [])
+    new_rows = current.get("effective_transcript", [])
+    if speaker_neutral(old_rows) == speaker_neutral(new_rows):
+        return "assign_voice" in actions
+    old = _speaker_projection_ranges(previous.get("entries", []), old_rows)
+    new = _speaker_projection_ranges(current.get("entries", []), new_rows)
     if old is None or new is None or old.keys() != new.keys():
         return False
-    return old == new or "speaker_split" in actions
+    return (old == new and "assign_voice" in actions) or (
+        old != new and "speaker_split" in actions
+    )
 
 
 def speaker_review_inputs_preserved(previous, current, doc, revision, rows) -> bool:

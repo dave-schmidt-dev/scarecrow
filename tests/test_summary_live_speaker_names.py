@@ -190,12 +190,6 @@ def test_missing_journal_is_a_noop(tmp_path):
     assert not any("speaker_auto" in e for e in lines.values())
 
 
-def test_corrupt_journal_does_not_block_admission(tmp_path):
-    store, session, job = _seed(tmp_path, journal=False)
-    (session / JOURNAL_FILENAME).write_text("{not json\n[1]\n")
-    assert not any("speaker_auto" in e for e in _lines(_admit(store, job)).values())
-
-
 def test_admission_is_deterministic_and_prompt_has_names(tmp_path):
     store, _session, job = _seed(tmp_path)
     first = _admit(store, job)

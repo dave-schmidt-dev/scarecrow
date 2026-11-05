@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import stat
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
@@ -24,6 +26,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _MAX_CACHED_JOURNALS = 4
+MAX_HANDOFF_JOURNAL_BYTES = 2 * 1024 * 1024
+MAX_HANDOFF_JOURNAL_LINE_BYTES = 16 * 1024
+
+
+class JournalUnavailableError(ValueError):
+    """A post-stop consumer cannot safely use a complete journal view."""
+
+
+JournalUnavailable = JournalUnavailableError
 
 
 class JournalOp(dict):
@@ -127,3 +138,82 @@ def read_journal(
         while len(_CACHE) > _MAX_CACHED_JOURNALS:
             _CACHE.popitem(last=False)
         return list(parsed.ops), parsed.skipped
+
+
+def read_journal_strict(
+    path: Path,
+    validate: Callable[[Mapping[str, object]], dict[str, object]],
+    *,
+    max_bytes: int = MAX_HANDOFF_JOURNAL_BYTES,
+) -> tuple[list[dict[str, object]], bytes, bool]:
+    """Read a bounded complete journal through one stable regular-file handle.
+
+    Live capture intentionally tolerates torn rows. Admission and publication
+    cannot use that partial view because it could hide an exclusion or a speaker
+    decision. The only supported empty input is an absent journal.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    if nofollow is None:
+        raise JournalUnavailable("speaker_journal_no_nofollow_support")
+    try:
+        descriptor = os.open(
+            path, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0)
+        )
+    except FileNotFoundError:
+        return [], b"", False
+    except OSError as exc:
+        raise JournalUnavailable("speaker_journal_unreadable") from exc
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise JournalUnavailable("speaker_journal_not_regular")
+        if before.st_size > max_bytes:
+            raise JournalUnavailable("speaker_journal_oversized")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise JournalUnavailable("speaker_journal_oversized")
+        after = os.fstat(descriptor)
+        try:
+            current = path.lstat()
+        except OSError as exc:
+            raise JournalUnavailable("speaker_journal_changed_during_read") from exc
+        identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or not stat.S_ISREG(current.st_mode)
+            or identity
+            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+            or identity
+            != (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
+            or total != after.st_size
+        ):
+            raise JournalUnavailable("speaker_journal_changed_during_read")
+    except OSError as exc:
+        raise JournalUnavailable("speaker_journal_unreadable") from exc
+    finally:
+        os.close(descriptor)
+
+    data = b"".join(chunks)
+    ops: list[dict[str, object]] = []
+    try:
+        for line in data.splitlines():
+            if len(line) > MAX_HANDOFF_JOURNAL_LINE_BYTES:
+                raise JournalUnavailable("speaker_journal_row_capacity")
+            if not line.strip():
+                continue
+            raw = json.loads(line)
+            if not isinstance(raw, dict):
+                raise JournalUnavailable("speaker_journal_malformed")
+            ops.append(validate(raw))
+    except JournalUnavailable:
+        raise
+    except (UnicodeError, ValueError, TypeError, KeyError) as exc:
+        raise JournalUnavailable("speaker_journal_malformed") from exc
+    return ops, data, True

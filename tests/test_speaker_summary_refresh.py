@@ -191,3 +191,15 @@ def test_read_recovers_persisted_correction_after_restart(tmp_path):
         wait_until(lambda: not runtime.speaker_summary_refresh.pending)
     finally:
         runtime.shutdown()
+
+
+def test_proofless_reads_do_not_accumulate_recovery_addresses(tmp_path):
+    runtime, store, _session, _child = setup(tmp_path)
+    try:
+        for index in range(20):
+            address = f"proofless-{index}"
+            (store.recordings_root / address).mkdir()
+            runtime.speaker_summary_refresh.recover_pending_release(address)
+        assert runtime.speaker_summary_refresh.release_recovery_inflight == set()
+    finally:
+        runtime.shutdown()
