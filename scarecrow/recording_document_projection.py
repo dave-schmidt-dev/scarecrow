@@ -272,7 +272,6 @@ def project_events(events: list[dict], projection: dict) -> list[dict]:
                         entry_id=part["entry_id"],
                         parent_entry_id=value["entry_id"],
                         text=part["text"],
-                        speaker=part["speaker"],
                         _source_entry_digest=value["source_digest"],
                         _sidecar_entry_id=value["entry_id"],
                         elapsed=part.get("elapsed", output.get("elapsed")),
@@ -282,6 +281,11 @@ def project_events(events: list[dict], projection: dict) -> list[dict]:
                             or part.get("speaker_auto") is False
                         ),
                     )
+                    # Live splits can retain an unnamed child. Its resolved
+                    # identity replaces the parent's, including an absent name.
+                    child.pop("speaker", None)
+                    if part.get("speaker") is not None:
+                        child["speaker"] = part["speaker"]
                     # Saved human splits carry exact character ranges. Live
                     # word splits carry parent identity but can normalize spaces,
                     # so never invent a character range for their summary text.

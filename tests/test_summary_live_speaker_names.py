@@ -422,3 +422,62 @@ def test_configured_human_split_child_keeps_confirmation_separate_from_sibling(
     assert not children[0].get("speaker_auto")
     assert children[1]["_human_voice_override"] is False
     assert children[1]["speaker_auto"] is True
+
+
+@pytest.mark.parametrize("known_name", [None, "Library Person"])
+def test_unnamed_live_split_child_admits_and_preserves_named_sibling(
+    tmp_path, known_name
+):
+    store, session, job = synthetic(tmp_path)
+    event = {
+        "type": "transcript",
+        "source": "sys",
+        "elapsed": 1.0,
+        "text": "One two three four",
+        "words": [
+            [i, i + 0.5, word] for i, word in enumerate(["One", "two", "three", "four"])
+        ],
+    }
+    raw = (json.dumps(event) + "\n").encode()
+    (session / "transcript.jsonl").write_bytes(raw)
+    parent = store.load_document("synthetic").entries[0].entry_id
+    ops = [
+        _detect("detect-parent", 0, "ls:80", known_name),
+        _op("split-parent", op="split", entry_id=parent, at_words=[2]),
+        _op("label-sibling", op="label", speaker_id="ls:81", name="Confirmed Person"),
+        _op(
+            "assign-sibling",
+            op="assign",
+            entry_id=f"{parent}~1",
+            speaker_id="ls:81",
+            scope="turn",
+        ),
+    ]
+    journal = "".join(json.dumps(op) + "\n" for op in ops).encode()
+    (session / JOURNAL_FILENAME).write_bytes(journal)
+
+    admission = _admit(store, job)
+    children = [
+        row
+        for row in admission_events(admission.to_dict())
+        if row.get("parent_entry_id") == parent
+    ]
+    assert [row["text"] for row in children] == ["One two", "three four"]
+    assert children[0]["speaker"] == "Confirmed Person"
+    assert children[0]["_human_voice_override"] is True
+    assert not children[0].get("speaker_auto")
+    assert children[1].get("speaker") == known_name
+    assert children[1]["_human_voice_override"] is False
+    assert not any("_source_range" in row for row in children)
+    from scarecrow.recording_document_projection import project_events
+
+    snapshot = store.snapshot_for_job("synthetic", 0).to_dict()
+    inherited = {
+        **event,
+        "speaker": "Stale parent name",
+        "_source_entry_digest": snapshot["entries"][0]["source_digest"],
+    }
+    resolved = project_events([inherited], snapshot)
+    assert [row.get("speaker") for row in resolved] == ["Confirmed Person", known_name]
+    assert (session / "transcript.jsonl").read_bytes() == raw
+    assert (session / JOURNAL_FILENAME).read_bytes() == journal
