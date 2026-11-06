@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Expired human-review prompts no longer replay or accept late answers. Saved summaries and tasks have a clear completion notice and an Open in Recordings action.
 - Post-recording processing preserves unnamed live sections, saved manual splits, and speaker confirmation status through review and archive reload.
 - Unchanged summaries stay current when speaker evidence is published after Stop. Interrupted publication can resume from its saved proof without generating another summary; changed inputs and invalid proofs remain rejected.
 - Malformed or unavailable speaker journals stop new summary preparation without replacing saved speaker decisions or earlier summary versions.

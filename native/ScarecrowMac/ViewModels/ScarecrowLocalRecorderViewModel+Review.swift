@@ -16,7 +16,7 @@ extension ScarecrowLocalRecorderViewModel {
         + "Edit the corrections and apply them again, or clear them and accept."
     /// Why Accept waits while Corrections holds text, so typed corrections are never dropped.
     public static let reviewUnsentCorrectionsCopy = "Apply the corrections, or clear them to accept."
-    public static let reviewTimedOutCopy = "Review timed out. The generated summary and tasks were kept."
+    public static let reviewTimedOutCopy = "Summary and tasks saved without review."
     /// Shown on the task decision card when the previous task correction could not be applied.
     public static let taskCorrectionFailedCopy =
         "The last task correction could not be applied. The tasks are unchanged. "

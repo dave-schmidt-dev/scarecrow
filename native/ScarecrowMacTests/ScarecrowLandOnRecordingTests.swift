@@ -161,7 +161,7 @@ final class ScarecrowLandOnRecordingTests: XCTestCase {
         }
         XCTAssertTrue(refreshStarted, "Completion starts one catalog refresh")
         await drain(mounted.host)
-        let copy = "Review timed out. The generated summary and tasks were kept."
+        let copy = "Summary and tasks saved without review."
         tree = LandingAccessibility(mounted.host)
         XCTAssertEqual(mounted.model.finishedRecordingAddress, LandingWire.folder)
         XCTAssertEqual(mounted.model.reviewTimedOutSummary, LandingWire.summaryText)
@@ -187,8 +187,12 @@ final class ScarecrowLandOnRecordingTests: XCTestCase {
         XCTAssertNil(mounted.recordings.openRequest)
         XCTAssertTrue(mounted.bridge.documentReads.isEmpty)
 
-        // Explicit library navigation and saved-summary access remain available.
-        mounted.recordings.requestOpen(address: LandingWire.folder, tab: "Summary", reviewTimedOut: true)
+        // The completion action opens the actual saved Summary without answering review.
+        let openControl = await ScarecrowHostingAccessibility.element(
+            "scarecrow.review.saved.open", in: mounted.host)
+        let button = try XCTUnwrap(openControl)
+        XCTAssertTrue(ScarecrowHostingAccessibility.performPress(button) ?? false)
+        XCTAssertTrue(mounted.bridge.decisions.isEmpty)
         let explicitlyOpened = await waitUntil(mounted.host) {
             let current = LandingAccessibility(mounted.host)
             return current.identifiers.contains("scarecrow.page.recordings")

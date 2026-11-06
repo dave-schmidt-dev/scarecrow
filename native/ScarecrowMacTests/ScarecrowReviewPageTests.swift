@@ -300,7 +300,7 @@ final class ScarecrowReviewPageTests: XCTestCase {
 
     func testExpiryShowsKeptGeneratedSummaryAndNoticeWithoutClearingDraft() async throws {
         XCTAssertEqual(ScarecrowLocalRecorderViewModel.reviewTimedOutCopy,
-                       "Review timed out. The generated summary and tasks were kept.")
+                       "Summary and tasks saved without review.")
         for acknowledged in [false, true] {
             let (bridge, model) = makeModel()
             try bridge.ask(ReviewWire.request("review-v2-expiry-0"))
@@ -321,7 +321,7 @@ final class ScarecrowReviewPageTests: XCTestCase {
             let host = mount(model, capture: true)
             for _ in 0..<20 { settle(host); try await Task.sleep(for: .milliseconds(10)) }
             let text = try ScarecrowRenderedText.read(host)
-            XCTAssertTrue(text.contains("timed out. The generated summary and tasks were kept."), text)
+            XCTAssertTrue(text.contains("Summary and tasks saved without review."), text)
             XCTAssertTrue(text.contains("Synthetic summary."), text)
             XCTAssertFalse(text.contains("Unsent owner wording."), text)
             XCTAssertFalse(text.contains("Accept"), text)

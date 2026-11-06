@@ -1815,6 +1815,10 @@ Unchanged effective speaker rows retain their frozen microphone-name provenance
 without being reconstructed as speaker edits; source and journal drift still fail closed.
 The summary phase starts before that validation. Terminal processing clears
 one-shot speaker prompts while preserving unfinished summary review drafts.
+Human-decision waits are capped at five minutes. Expiry archives the unanswered
+request without recording approval, so reconnect and restart cannot replay it.
+Generated summaries and tasks stay saved; Capture says they were saved without
+review and offers **Open in Recordings** to read the saved Summary.
 Finalization carries an in-memory proof of the current selection across its owned
 marker release. Speaker publication rechecks the source, revision, selected version
 and frozen events before preserving currency. Native snapshot status also checks

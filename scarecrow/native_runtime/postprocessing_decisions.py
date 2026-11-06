@@ -219,6 +219,17 @@ class PostprocessingDecisionsMixin:
                         request_id=request.request_id,
                         kind=request.kind.value,
                     )
+            if result is None and waiter is not None:
+                expired = self.decision_adapter.expire(
+                    request.request_id, waiter=waiter
+                )
+                if not expired:
+                    # Resolve may have won the lock but still be delivering its
+                    # result outside it. Keep that real answer, with bounded grace.
+                    try:
+                        result = waiter.result(timeout=5.0)
+                    except (CancelledError, FutureTimeout, RuntimeError):
+                        result = None
             if result is not None:
                 self._emit(
                     EventName.DECISION_RESULT,

@@ -7,6 +7,13 @@ extension ScarecrowMacContentView {
     var expiredReviewPage: some View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             ScarecrowReviewTimeoutNotice()
+            if let address = model.finishedRecordingAddress {
+                Button("Open in Recordings") {
+                    recordings.requestOpen(address: address, tab: "Summary", reviewTimedOut: true)
+                }
+                .buttonStyle(ScarecrowMacActionButtonStyle())
+                .accessibilityIdentifier("scarecrow.review.saved.open")
+            }
             if let summary = model.reviewTimedOutSummary {
                 ScrollView { ScarecrowSummaryMarkdownView(markdown: summary) }
             }

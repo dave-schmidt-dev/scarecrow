@@ -15,6 +15,7 @@ from concurrent.futures import CancelledError, Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Protocol, runtime_checkable
+from uuid import uuid4
 
 from scarecrow.atomic_io import atomic_write_bytes
 from scarecrow.runtime_protocol import DecisionKind, DecisionRequest, DecisionResult
@@ -147,6 +148,29 @@ class QueueDecisionAdapter(DecisionAdapter):
         with self._lock:
             return request_id in self._futures
 
+    def expire(
+        self, request_id: str, *, waiter: Future[DecisionResult] | None = None
+    ) -> bool:
+        """Retire an unanswered request without creating a human decision.
+
+        The exact waiter guards against expiring a newer request reusing the ID.
+        Resolution and expiry compete under the same lock; callbacks run outside it.
+        """
+        with self._lock:
+            future = self._futures.get(request_id)
+            if future is None or (waiter is not None and future is not waiter):
+                return False
+            self._expire_request_locked(request_id)
+            self._futures.pop(request_id)
+            self._pending = deque(
+                request for request in self._pending if request.request_id != request_id
+            )
+        future.cancel()
+        return True
+
+    def _expire_request_locked(self, request_id: str) -> None:
+        """Retire durable state before removing its waiter (adapter lock held)."""
+
     def resolve_processing_control(self, action: str) -> int:
         """Resolve every current waiter with one non-user control result."""
         with self._lock:
@@ -185,6 +209,16 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
     """Queue adapter with an atomic per-session request journal."""
 
     JOURNAL_DIR = ".native-decisions"
+
+    def _expire_request_locked(self, request_id: str) -> None:
+        journal = self._journal_dir
+        if journal is not None:
+            request_path = journal / f"{request_id}.json"
+            if request_path.exists():
+                expired = journal / "expired"
+                expired.mkdir(exist_ok=True)
+                request_path.rename(expired / f"{request_id}-{uuid4().hex}.json")
+        self._replayed.discard(request_id)
 
     def __init__(
         self, on_request: Callable[[DecisionRequest], object] | None = None
