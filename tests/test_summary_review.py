@@ -625,9 +625,6 @@ def test_expiry_finishes_stopped_keeps_selected_work_and_content_free_receipt(
     expiry_versions = set()
     model_paths = [case.path]
     monkeypatch.setattr("scarecrow.diarizer.diarize_session", lambda *a, **k: False)
-    monkeypatch.setattr(
-        "scarecrow.native_runtime.postprocessing_decisions.MAX_DECISION_WAIT_SECONDS", 0
-    )
 
     def decision(kind, prompt, **kwargs):
         asks.append(kwargs)
@@ -656,7 +653,9 @@ def test_expiry_finishes_stopped_keeps_selected_work_and_content_free_receipt(
                 for version_id in expiry_versions
                 if version_id != case.path.parent.name
             ]
-        return runtime.request_decision(kind, prompt, **kwargs)
+        # Exercise legacy bounded-call receipt compatibility explicitly; human
+        # summary review no longer has an automatic deadline.
+        return runtime.request_decision(kind, prompt, timeout=0, **kwargs)
 
     def begin(complete):
         try:

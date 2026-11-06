@@ -195,31 +195,41 @@ class PostprocessingDecisionsMixin:
             return immediate
         if created:
             self._emit(EventName.DECISION_REQUEST, **request.to_payload())
+        # Human summary review stays open until answered or explicitly cancelled.
+        # A caller-supplied bound remains useful for maintenance and tests.
         wait = (
-            min(MAX_DECISION_WAIT_SECONDS, max(0.0, timeout))
-            if timeout is not None
-            else MAX_DECISION_WAIT_SECONDS
+            None
+            if decision_kind is DecisionKind.SUMMARY and timeout is None
+            else (
+                min(MAX_DECISION_WAIT_SECONDS, max(0.0, timeout))
+                if timeout is not None
+                else MAX_DECISION_WAIT_SECONDS
+            )
         )
         if isinstance(self.decision_adapter, QueueDecisionAdapter):
-            deadline = time.monotonic() + wait
+            deadline = None if wait is None else time.monotonic() + wait
             result = None
             while result is None:
-                remaining = deadline - time.monotonic()
+                remaining = (
+                    float("inf") if deadline is None else deadline - time.monotonic()
+                )
                 if remaining <= 0:
                     break
                 if waiter is None:
                     break
                 try:
                     result = waiter.result(timeout=min(5.0, remaining))
-                except (CancelledError, FutureTimeout, RuntimeError):
+                except FutureTimeout:
                     result = None
+                except (CancelledError, RuntimeError):
+                    break
                 if result is None and remaining > 5.0:
                     self.emit_status(
                         "Waiting for native decision",
                         request_id=request.request_id,
                         kind=request.kind.value,
                     )
-            if result is None and waiter is not None:
+            if result is None and waiter is not None and deadline is not None:
                 expired = self.decision_adapter.expire(
                     request.request_id, waiter=waiter
                 )
