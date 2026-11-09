@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import ScarecrowMac
 
@@ -74,6 +75,101 @@ final class ScarecrowMacLibraryStateTests: XCTestCase {
         callbacks.last?(.success(())); callbacks.last?(.success(()))
         XCTAssertEqual(service.position, 5); XCTAssertFalse(service.isPlaying)
     }
+    func testSpeakerExcerptsUseIndependentOffsetsAndFenceReplacedCallbacks() throws {
+        let channel = try syntheticInventory(scratch())
+        var callbacks: [(Result<Void, Error>) -> Void] = []
+        var offsets: [Double] = []
+        let service = ScarecrowRecordingPlayback(segmentPlayer: { _, offset, completion in
+            offsets.append(offset); callbacks.append(completion); return {}
+        })
+        service.playVerifiedExcerpts(channel, bounds: [(0.5, 1.0), (1.5, 2.5)], recordingID: "synthetic")
+        XCTAssertEqual(offsets, [0.5])
+        XCTAssertFalse(service.canSeek)
+        callbacks[0](.success(()))
+        XCTAssertEqual(offsets, [0.5, 1.5])
+        let stale = callbacks[1]
+        service.stop()
+        stale(.success(()))
+        XCTAssertFalse(service.isPlaying)
+        XCTAssertNil(service.recordingID)
+        service.playVerifiedExcerpts(channel, bounds: [(0.5, 3.0), (1.5, 2.5)], recordingID: "synthetic")
+        XCTAssertNotNil(service.error)
+        XCTAssertFalse(service.isPlaying)
+    }
+
+    func testSpeakerSamplePreparationRejectsChangedAudioAndStopsOnReplacement() async throws {
+        let root = try scratch()
+        let channel = try syntheticInventory(root)
+        let segment = try XCTUnwrap(channel.segments.first)
+        let range = ScarecrowSpeakerAudioRange(file: segment.url.lastPathComponent, start: 0.25,
+            end: 1, duration: 2, byteCount: segment.byteCount,
+            modified: try XCTUnwrap(segment.modifiedAt).timeIntervalSince1970)
+        let sample = ScarecrowSpeakerAudioSample(isExactQuote: true, ranges: [range])
+        var offsets: [Double] = []
+        let service = ScarecrowRecordingPlayback(segmentPlayer: { _, offset, _ in
+            offsets.append(offset); return {}
+        })
+        let marker = root.appendingPathComponent("synthetic/.active")
+        try JSONSerialization.data(withJSONObject: ["phase": "awaiting-decision", "decision": [
+            "request_id": "speaker-test", "kind": "speaker", "context": ["recording_id": "synthetic"]
+        ]]).write(to: marker)
+        service.playSpeakerSample(sample, recordingID: "synthetic", libraryRoot: root, requestID: "speaker-test")
+        XCTAssertTrue(service.isPreparing)
+        for _ in 0..<100 where service.isPreparing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(service.error)
+        XCTAssertTrue(service.isPlaying)
+        XCTAssertEqual(offsets, [0.25])
+        service.stop()
+        XCTAssertFalse(service.isPlaying)
+        try Data([1, 2]).write(to: segment.url)
+        service.playSpeakerSample(sample, recordingID: "synthetic", libraryRoot: root, requestID: "speaker-test")
+        for _ in 0..<100 where service.isPreparing { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(service.error)
+        XCTAssertEqual(offsets, [0.25], "Changed audio must never start playback")
+    }
+
+    func testSpeakerRequestCannotReadActiveCaptureOrAnotherDecision() async throws {
+        let root = try scratch(); let channel = try syntheticInventory(root)
+        let segment = try XCTUnwrap(channel.segments.first)
+        let range = ScarecrowSpeakerAudioRange(file: "audio.wav", start: 0, end: 1, duration: 2,
+            byteCount: segment.byteCount, modified: try XCTUnwrap(segment.modifiedAt).timeIntervalSince1970)
+        let sample = ScarecrowSpeakerAudioSample(isExactQuote: true, ranges: [range])
+        let service = ScarecrowRecordingPlayback(segmentPlayer: { _, _, _ in XCTFail("Protected audio played"); return {} })
+        let marker = root.appendingPathComponent("synthetic/.active")
+        for value: [String: Any] in [[:], ["phase": "compress"], ["phase": "awaiting-decision", "decision": ["request_id": "other", "kind": "speaker"]]] {
+            try JSONSerialization.data(withJSONObject: value).write(to: marker)
+            service.playSpeakerSample(sample, recordingID: "synthetic", libraryRoot: root, requestID: "speaker-test")
+            for _ in 0..<100 where service.isPreparing { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNotNil(service.error)
+            XCTAssertFalse(service.isPlaying)
+        }
+    }
+
+    func testRealPlayerEndsEachSilentExcerptAndAdvancesWithoutAnAudioPrompt() async throws {
+        let root = try scratch(); _ = try syntheticInventory(root)
+        let url = root.appendingPathComponent("synthetic/audio.wav")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000))
+        buffer.frameLength = 16000
+        buffer.floatChannelData?.pointee.initialize(repeating: 0, count: 16000)
+        do { let file = try AVAudioFile(forWriting: url, settings: format.settings); try file.write(from: buffer) }
+        let inventory = ScarecrowMacRecordingAudioInventory.scan(session: url.deletingLastPathComponent(), libraryRoot: root,
+                                                                 durationReader: { _ in 2 })
+        let segment = try XCTUnwrap(inventory.channels.first?.segments.first)
+        var ends: [Double] = []
+        let service = ScarecrowRecordingPlayback(playerFactory: { item in
+            ends.append(item.forwardPlaybackEndTime.seconds)
+            let player = AVPlayer(playerItem: item); player.isMuted = true; return player
+        })
+        service.playVerifiedExcerpts(.init(name: "speaker", segments: [segment, segment]),
+            bounds: [(0.1, 0.3), (0.6, 0.8)], recordingID: "synthetic")
+        for _ in 0..<200 where service.isPlaying { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(ends, [0.3, 0.8])
+        XCTAssertFalse(service.isPlaying, "The real player must stop at the second excerpt boundary")
+        service.stop()
+        XCTAssertNil(service.recordingID)
+    }
+
     private func row(_ address: String, title: String, state: ScarecrowMacRecordingRow.ProcessingState = .complete,
                      actions: Set<ScarecrowMacRecordingRow.Action> = []) -> ScarecrowMacRecordingRow {
         .init(id: address, canonicalDirectoryName: address, displayTitle: title, recordedAt: Date(timeIntervalSince1970: 0),

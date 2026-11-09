@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Speaker confirmation now plays each available quoted line, with labeled speaker excerpts for older recordings. Processing status is inline and collapsible, and confirmation controls remain reachable in narrow windows.
 - Summary review no longer expires after five minutes; it waits until you are ready, with durable reconnect/restart recovery and working Skip/Discard controls.
 - Expired human-review prompts no longer replay or accept late answers. Saved summaries and tasks have a clear completion notice and an Open in Recordings action.
 - Post-recording processing preserves unnamed live sections, saved manual splits, and speaker confirmation status through review and archive reload.
@@ -31,7 +32,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 - Saved speaker corrections and speaker undo automatically refresh the summary. Rapid corrections are combined, superseded generations are cancelled, and failures preserve the correction and previous summary with a retry message.
 - A separate default microphone speaker setting supplies a name before voice recognition is available. It applies only to new recordings, keeps System speakers independent, and preserves explicit speaker corrections.
 - Post-recording gap recovery and microphone speaker detection now use the gain captured with each audio span. Original audio remains unchanged; older recordings keep their original levels.
-- The speaker naming panel now shows how long the speaker talked, on which source (Mic or System), and up to three of their transcript lines, so you can tell who they are without playing audio.
+- The speaker naming panel now shows how long the speaker talked, on which source (Mic or System), and up to three of their transcript lines, with playback beside each available line.
 - `scripts/capture_status.py` reads live capture state during a recording without touching it: mic device, levels, mute and gain, call-mode compensation, alerts and the last transcript lines. Capture also warns when an unmuted mic stays near-silent for 30 seconds while other audio plays.
 - Generated summaries can retain exact source links for facts, tasks and quotes, with quiet navigation in both directions. Connected items name the earlier recording and exact summary version; changed or deleted transcript ranges stay explicit, and human edits do not silently inherit generated links. Unsupported generations remain useful without claiming source proof.
 - Optional local catalog references: add names, aliases and exact metadata in Recording defaults, then accept, reject or undo suggestions beside the live summary or in recording details. Settings default off and apply to future recordings. Markdown, text and JSON exports can include accepted current references with verified source identity; no model, discovery or URL fetching is used.

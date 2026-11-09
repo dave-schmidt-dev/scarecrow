@@ -39,6 +39,11 @@ extension ScarecrowMacContentView {
             .id(request.id)
     }
 
+    /// Review owns the available space, keeping evidence and actions reachable.
+    func speakerReviewPage(_ request: ScarecrowBridgeDecisionRequest) -> some View {
+        ScrollView { decisionCard(request) }
+    }
+
     func decisionCard(_ request: ScarecrowBridgeDecisionRequest) -> some View {
         ScarecrowSessionCard {
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
@@ -46,7 +51,8 @@ extension ScarecrowMacContentView {
                 inlineMarkdown(request.prompt).foregroundStyle(Color.scarecrowTextPrimary)
                 if request.kind.caseInsensitiveCompare("speaker") == .orderedSame {
                     if let evidence = request.speakerEvidence {
-                        ScarecrowSpeakerDecisionEvidenceView(evidence: evidence)
+                        ScarecrowSpeakerDecisionEvidenceView(evidence: evidence, libraryRoot: recordingsDirectory, requestID: request.id)
+                            .id(request.id)
                     }
                     if let suggestion = request.suggestion {
                         HStack {
@@ -68,6 +74,7 @@ extension ScarecrowMacContentView {
                         .accessibilityIdentifier("scarecrow.speaker.name")
                     HStack {
                         Button("Accept") { model.resolveDecision(accepted: true) }
+                            .accessibilityIdentifier("scarecrow.speaker.accept")
                         Button("Skip") { model.resolveDecision(accepted: false) }
                     }.buttonStyle(ScarecrowMacActionButtonStyle())
                         .disabled(model.reviewSubmission != nil)

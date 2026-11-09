@@ -1,19 +1,14 @@
 import SwiftUI
 import ScarecrowShared
 
-/// The Process run as a floating panel over the transcript/review region.
-///
-/// It is an overlay, so it never participates in layout: the control card does
-/// not grow and the transcript below it does not jump when the run starts. The
-/// panel shows its list and fallback caption with the conditions the capture
-/// card used to own; after the run ends it stays only while a step carries a
-/// failure, and its close button retires it until the next run.
+/// Inline, collapsible processing status never covers transcript or review controls.
 struct ScarecrowProcessStepsOverlay: View {
     @ObservedObject var model: ScarecrowLocalRecorderViewModel
     /// The fallback caption, already gated by the capture view's condition.
     let progress: String?
     let reduceMotion: Bool
     @Binding var isHidden: Bool
+    @State private var expanded = false
     /// Lands on the failed recording in Recordings, where it can be recovered.
     let onOpenRecording: () -> Void
 
@@ -40,19 +35,34 @@ struct ScarecrowProcessStepsOverlay: View {
 
     var body: some View {
         if isVisible {
-            GeometryReader { geometry in
-                ScarecrowProcessStepsPanel(
-                    steps: model.processingSteps,
-                    progress: progress,
-                    reduceMotion: reduceMotion,
-                    showsCloseButton: runEnded,
-                    onClose: { isHidden = true },
-                    onOpenRecording: runEnded ? onOpenRecording : nil)
-                    .frame(width: ScarecrowProcessStepsPanel.resolvedWidth(
-                        regionWidth: geometry.size.width))
-                    .padding(ScarecrowDesign.Spacing.m)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            DisclosureGroup(isExpanded: $expanded) {
+                ScrollView {
+                    ScarecrowProcessStepsPanel(
+                        steps: model.processingSteps,
+                        progress: progress,
+                        reduceMotion: reduceMotion,
+                        showsCloseButton: true,
+                        onClose: { isHidden = true },
+                        onOpenRecording: runEnded ? onOpenRecording : nil)
+                }
+                .frame(maxHeight: 160)
+            } label: {
+                HStack {
+                    Text(model.pendingDecision == nil ? "Processing" : "Waiting for your decision")
+                    Spacer()
+                    if let step = model.processingSteps.first(where: { $0.state == .running || $0.state == .waiting }) {
+                        Text(step.step.title).foregroundStyle(Color.scarecrowTextSecondary)
+                    }
+                }
+                .scarecrowFont(.caption)
             }
+            .accessibilityIdentifier("scarecrow.processing.panel")
+            .onAppear { expanded = model.processingSteps.contains { $0.state == .failed } }
+            .onChange(of: model.processingSteps.contains { $0.state == .failed }) { _, failed in
+                if failed { expanded = true }
+            }
+            .onChange(of: model.pendingDecision?.id) { _, _ in expanded = false }
+
         }
     }
 }
@@ -60,9 +70,6 @@ struct ScarecrowProcessStepsOverlay: View {
 /// The panel itself: title, the ordered step list, and the fallback caption a
 /// run shows before its first step report.
 struct ScarecrowProcessStepsPanel: View {
-    /// The fixed width; the caller narrows it when the region is narrower.
-    static let preferredWidth: CGFloat = 340
-
     let steps: [ScarecrowProcessingStep]
     let progress: String?
     let reduceMotion: Bool
@@ -73,12 +80,6 @@ struct ScarecrowProcessStepsPanel: View {
 
     private var showsFailureAction: Bool {
         onOpenRecording != nil && steps.contains { $0.state == .failed }
-    }
-
-    /// The panel's width inside `regionWidth` after the inset on both edges:
-    /// never wider than the fixed width, never wider than the room available.
-    static func resolvedWidth(regionWidth: CGFloat) -> CGFloat {
-        max(0, min(preferredWidth, regionWidth - 2 * CGFloat(ScarecrowDesign.Spacing.m)))
     }
 
     var body: some View {
@@ -134,6 +135,6 @@ struct ScarecrowProcessStepsPanel: View {
                 .stroke(Color.scarecrowBorder, lineWidth: 1))
         .shadow(color: Color.black.opacity(0.35), radius: 12, y: 6)
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("scarecrow.processing.panel")
+        .accessibilityIdentifier("scarecrow.processing.details")
     }
 }

@@ -136,8 +136,8 @@ def _extract_segment_cluster_samples(
             }
 
         # Assign transcript texts from THIS segment's events only
-        cluster_texts: dict[str, list[tuple[int, str]]] = {}
-        for ev in events:
+        cluster_texts: dict[str, list[tuple[int, str, int, float, float]]] = {}
+        for event_index, ev in enumerate(events):
             if ev.get("type") != "transcript":
                 continue
             if ev.get("source") != channel:
@@ -153,7 +153,7 @@ def _extract_segment_cluster_samples(
                 for s, e in cluster_runs[lbl]:
                     if s <= audio_pos <= e:
                         cluster_texts.setdefault(lbl, []).append(
-                            (len(text.split()), text)
+                            (len(text.split()), text, event_index, s, e)
                         )
                         break
                 else:
@@ -162,7 +162,11 @@ def _extract_segment_cluster_samples(
 
         for lbl in seg_clusters:
             items = sorted(cluster_texts.get(lbl, []), reverse=True)
-            seg_clusters[lbl]["samples"] = [t for _, t in items[:2]]
+            seg_clusters[lbl]["samples"] = [item[1] for item in items[:2]]
+            seg_clusters[lbl]["sample_events"] = [
+                {"event": events[item[2]], "start": item[3], "end": item[4]}
+                for item in items[:2]
+            ]
 
         result[seg] = seg_clusters
 

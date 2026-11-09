@@ -17,6 +17,23 @@ final class ScarecrowSpeakerDecisionEvidenceTests: XCTestCase {
         XCTAssertEqual(request.prefill, "DrBoateng")
     }
 
+    func testQuoteAudioPreservesPositionsAndRejectsUnsafeOrWrongSourceFiles() throws {
+        let clip = #"{"kind":"quote","ranges":[{"file":"audio_sys_seg2.flac","start_s":1.25,"end_s":2.5,"duration_s":10,"byte_count":2000,"modified_s":1000}]}"#
+        let context = #"{"recording_id":"synthetic","source":"sys","samples":["","first","second"],"sample_audio":[null,\#(clip),null]}"#
+        let evidence = try XCTUnwrap(try decision(context: context).speakerEvidence)
+        XCTAssertEqual(evidence.recordingID, "synthetic")
+        XCTAssertEqual(evidence.samples, ["first", "second"])
+        XCTAssertEqual(evidence.sampleAudio.count, 2)
+        XCTAssertEqual(evidence.sampleAudio[0]?.ranges.first?.start, 1.25)
+        XCTAssertNil(evidence.sampleAudio[1])
+        for name in ["../audio_sys.wav", "/audio_sys.wav", "audio.wav"] {
+            let bad = context.replacingOccurrences(of: "audio_sys_seg2.flac", with: name)
+            XCTAssertNil(try decision(context: bad).speakerEvidence?.sampleAudio[0])
+        }
+        let invalidEnd = context.replacingOccurrences(of: #""end_s":2.5"#, with: #""end_s":20"#)
+        XCTAssertNil(try decision(context: invalidEnd).speakerEvidence?.sampleAudio[0])
+    }
+
     func testShortMicSpeakerShowsSeconds() throws {
         let evidence = try XCTUnwrap(try decision(context: #"{"source":"mic","duration_s":12.6,"samples":[]}"#).speakerEvidence)
         XCTAssertEqual(evidence.summaryLabel, "13 s of speech · Mic")

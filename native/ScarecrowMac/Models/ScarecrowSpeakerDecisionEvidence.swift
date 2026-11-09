@@ -135,16 +135,21 @@ public struct ScarecrowSpeakerDecisionEvidence: Equatable, Sendable {
     public let talkSeconds: Double?
     public let source: String?
     public let samples: [String]
+    public let sampleAudio: [ScarecrowSpeakerAudioSample?]
+    public let recordingID: String?
     public let expectedRevision: Int?
     public let expectedSourceSHA256: String?
     public let splitCandidates: [ScarecrowSpeakerSplitCandidate]
 
     public init(talkSeconds: Double?, source: String?, samples: [String],
                 expectedRevision: Int? = nil, expectedSourceSHA256: String? = nil,
-                splitCandidates: [ScarecrowSpeakerSplitCandidate] = []) {
+                splitCandidates: [ScarecrowSpeakerSplitCandidate] = [],
+                sampleAudio: [ScarecrowSpeakerAudioSample?] = [], recordingID: String? = nil) {
         self.talkSeconds = talkSeconds
         self.source = source
         self.samples = samples
+        self.sampleAudio = sampleAudio
+        self.recordingID = recordingID
         self.expectedRevision = expectedRevision
         self.expectedSourceSHA256 = expectedSourceSHA256
         self.splitCandidates = splitCandidates
@@ -154,11 +159,21 @@ public struct ScarecrowSpeakerDecisionEvidence: Equatable, Sendable {
         guard let context else { return nil }
         let seconds = (context["duration_s"] as? NSNumber)?.doubleValue
         let talkSeconds = seconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-        let samples = (context["samples"] as? [Any] ?? [])
-            .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .prefix(maxSamples)
-            .map { String($0.prefix(maxSampleCharacters)) }
+        let rawAudio = context["sample_audio"] as? [Any] ?? []
+        let rows = (context["samples"] as? [Any] ?? []).enumerated().compactMap { index, raw -> (String, ScarecrowSpeakerAudioSample?)? in
+            guard let text = raw as? String else { return nil }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let audio = rawAudio.indices.contains(index)
+                ? ScarecrowSpeakerAudioSample.decode(rawAudio[index], source: context["source"] as? String) : nil
+            return (String(trimmed.prefix(maxSampleCharacters)), audio)
+        }.prefix(maxSamples)
+        let samples = rows.map { $0.0 }
+        let recording = context["recording_id"] as? String
+        let recordingID = recording.flatMap { value in
+            !value.isEmpty && value != "." && value != ".." && value.utf8.count <= 256
+                && !value.contains("/") && !value.contains("\\") ? value : nil
+        }
         let rawCandidates = context["split_candidates"] as? [[String: Any]] ?? []
         let candidates = rawCandidates.count <= 32 ? rawCandidates.compactMap(ScarecrowSpeakerSplitCandidate.decode) : []
         let uniqueCandidates = Set(candidates.map(\.entryID)).count == candidates.count ? candidates : []
@@ -168,7 +183,8 @@ public struct ScarecrowSpeakerDecisionEvidence: Equatable, Sendable {
             value.count == 64 && value.allSatisfy({ "0123456789abcdef".contains($0) }) ? value : nil
         }
         let evidence = Self(talkSeconds: talkSeconds, source: context["source"] as? String, samples: samples,
-            expectedRevision: revision, expectedSourceSHA256: validSHA, splitCandidates: uniqueCandidates)
+            expectedRevision: revision, expectedSourceSHA256: validSHA, splitCandidates: uniqueCandidates,
+            sampleAudio: rows.map { $0.1 }, recordingID: recordingID)
         return evidence.summaryLabel == nil && samples.isEmpty && uniqueCandidates.isEmpty ? nil : evidence
     }
 
@@ -234,5 +250,48 @@ extension ScarecrowRecordingDocument {
         }
         guard nextStart == scalars.count else { return [] }
         return parts
+    }
+}
+
+/// File-relative bounds, never elapsed transcript-clock guesses.
+public struct ScarecrowSpeakerAudioRange: Equatable, Sendable {
+    public let file: String
+    public let start: Double
+    public let end: Double
+    public let duration: Double
+    public let byteCount: Int64
+    public let modified: Double
+
+    static func decode(_ value: Any, source: String?) -> Self? {
+        guard let raw = value as? [String: Any], let file = raw["file"] as? String,
+              let start = raw["start_s"] as? Double, let end = raw["end_s"] as? Double,
+              let duration = raw["duration_s"] as? Double,
+              let bytes = raw["byte_count"] as? Int64, bytes > 0,
+              let modified = raw["modified_s"] as? Double,
+              [start, end, duration, modified].allSatisfy(\.isFinite),
+              start >= 0, end > start, end <= duration + 0.0001 else { return nil }
+        let base: String
+        switch source {
+        case "sys": base = "audio_sys"
+        case "mic": base = "(?:audio|aec_near_input)"
+        default: return nil
+        }
+        guard file.range(of: "^" + base + "(?:_seg[1-9][0-9]*)?\\.(?:wav|flac)$",
+                         options: .regularExpression) != nil else { return nil }
+        return .init(file: file, start: start, end: end, duration: duration, byteCount: bytes, modified: modified)
+    }
+}
+
+public struct ScarecrowSpeakerAudioSample: Equatable, Sendable {
+    public let isExactQuote: Bool
+    public let ranges: [ScarecrowSpeakerAudioRange]
+
+    static func decode(_ value: Any, source: String?) -> Self? {
+        guard let raw = value as? [String: Any], let kind = raw["kind"] as? String,
+              ["quote", "excerpt"].contains(kind), let rows = raw["ranges"] as? [Any],
+              !rows.isEmpty, rows.count <= 64 else { return nil }
+        let ranges = rows.compactMap { ScarecrowSpeakerAudioRange.decode($0, source: source) }
+        guard ranges.count == rows.count else { return nil }
+        return .init(isExactQuote: kind == "quote", ranges: ranges)
     }
 }

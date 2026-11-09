@@ -18,9 +18,8 @@ private final class ProcessStepsPanelBridge: ScarecrowBridgeServing {
                       accepted: Bool, note: String?) async throws {}
 }
 
-/// The Process panel floats over the transcript region: it never changes the
-/// card or the transcript frame, retires completed runs, and keeps a failed
-/// run dismissible.
+/// Inline processing status reserves its own space, retires completed runs,
+/// and keeps failed runs dismissible.
 @MainActor
 final class ScarecrowProcessStepsPanelTests: XCTestCase {
     private struct Mounted {
@@ -28,13 +27,7 @@ final class ScarecrowProcessStepsPanelTests: XCTestCase {
         let host: NSView
     }
 
-    func testThePanelKeepsItsFixedWidthAndNarrowsWithTheRegion() {
-        XCTAssertEqual(ScarecrowProcessStepsPanel.preferredWidth, 340)
-        XCTAssertEqual(ScarecrowProcessStepsPanel.resolvedWidth(regionWidth: 800), 340)
-        XCTAssertEqual(ScarecrowProcessStepsPanel.resolvedWidth(regionWidth: 300), 276)
-    }
-
-    func testThePanelFloatsWithoutMovingTheTranscriptRegion() async throws {
+    func testProcessingStatusReservesSpaceAboveTheTranscript() async throws {
         enableAccessibility()
         let mounted = try mount()
         await drain(mounted.host)
@@ -55,8 +48,8 @@ final class ScarecrowProcessStepsPanelTests: XCTestCase {
         let hidden = await element(["scarecrow.processing.panel"], in: mounted.host)
         XCTAssertNil(hidden, "No steps and no caption means no panel")
         let withoutSteps = try await regionFrame(in: mounted.host)
-        XCTAssertEqual(withSteps, withoutSteps,
-                       "The transcript region must not move when the step list appears")
+        XCTAssertNotEqual(withSteps, withoutSteps,
+                          "Inline progress reserves space instead of covering the transcript")
     }
 
     func testThePanelHidesWhenSummaryReviewIsDisplayed() async throws {
@@ -303,8 +296,35 @@ final class ScarecrowProcessStepsPanelTests: XCTestCase {
         return Mounted(model: model, host: host)
     }
 
-    /// The transcript region's floating sibling: the live transcript container
-    /// the overlay must never move.
+    /// Transcript bounds are compared with the separate inline progress region.
+    func testSpeakerPlaybackControlsStayClearOfProcessingStatus() async throws {
+        enableAccessibility()
+        let mounted = try mount()
+        mounted.model.runtimeState = .processing
+        mounted.model.processingSteps = [Self.step(.speakerReview, .waiting)]
+        mounted.model.pendingDecision = .init(id: "speaker-playback", kind: "speaker",
+            prompt: "Name the synthetic speaker", options: ["skip"],
+            speakerEvidence: .init(talkSeconds: 21, source: "sys",
+                samples: ["We can confirm the delivery on Thursday.", "Please send the revised schedule."],
+                sampleAudio: [.init(isExactQuote: true, ranges: []), .init(isExactQuote: true, ranges: [])],
+                recordingID: "synthetic"))
+        for width in [1280, 900] {
+            mounted.host.frame.size = NSSize(width: width, height: 800)
+            await drain(mounted.host)
+            let panelElement = await element(["scarecrow.processing.panel"], in: mounted.host)
+            let panel = try XCTUnwrap(panelElement)
+            let panelFrame = try XCTUnwrap(frame(of: panel, in: mounted.host))
+            for identifier in ["scarecrow.speaker.evidence.play.0", "scarecrow.speaker.evidence.play.1", "scarecrow.speaker.accept"] {
+                let controlElement = await element([identifier], in: mounted.host)
+                let control = try XCTUnwrap(controlElement)
+                let controlFrame = try XCTUnwrap(frame(of: control, in: mounted.host))
+                XCTAssertFalse(panelFrame.intersects(controlFrame), identifier)
+                XCTAssertTrue(mounted.host.bounds.contains(controlFrame), identifier)
+            }
+            try retainRender(mounted.host)
+        }
+    }
+
     private func regionFrame(in host: NSView) async throws -> CGRect {
         let found = await element(
             ["live-transcript", "scarecrow.mac.liveTranscript.emptyState"], in: host)

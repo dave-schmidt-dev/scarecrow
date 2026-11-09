@@ -17,7 +17,8 @@ The flow is stdin-based -- same pattern as ``prompt_for_summary_review``
 in ``summary_review.py`` -- and only fires when stdin is a TTY. Non-TTY
 runs (cron, headless pipelines) are a silent no-op. Unlike the offline
 ``scarecrow speakers label`` command, this live path never auto-plays audio
-snippets -- it is text/transcript only.
+snippets. Native decision requests include per-quote playback ranges for
+explicit listening.
 """
 
 from __future__ import annotations
@@ -74,6 +75,9 @@ def review_speakers_with_decisions(
     ctx = _build_review_context(session_dir, n_segments, events, library)
     if not ctx.pairs:
         return False
+    from .speaker_review_audio import SpeakerReviewAudio
+
+    quote_audio = SpeakerReviewAudio(session_dir)
 
     mappings: dict[tuple[int, str], str] = {}
     sim_map: dict[tuple[int, str], float | None] = {}
@@ -140,6 +144,7 @@ def review_speakers_with_decisions(
                 "cluster": label,
                 "duration_s": info.get("duration_s", 0),
                 "samples": list(info.get("samples", [])),
+                "sample_audio": quote_audio.samples(info, segment),
                 "suggestion": suggestion,
                 "prefill": ctx.prefill.get(pair) or None,
                 "expected_revision": split_context.revision,

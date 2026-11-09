@@ -291,27 +291,27 @@ extension ScarecrowMacContentView {
             .background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 12))
 
             VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
-                if model.reviewTimedOut {
-                    expiredReviewPage
-                } else if let request = model.pendingDecision,
-                   request.kind.caseInsensitiveCompare("summary") == .orderedSame {
-                    summaryReviewPage(request)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    transcript
-                        .frame(maxHeight: .infinity)
-                    if let request = model.pendingDecision { decisionCard(request) }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .overlay(alignment: .topTrailing) {
                 ScarecrowProcessStepsOverlay(
                     model: model,
                     progress: processingProgressCaption,
                     reduceMotion: reduceMotion,
                     isHidden: $isProcessingStepsPanelHidden,
                     onOpenRecording: openFailedRecording)
+                if model.reviewTimedOut {
+                    expiredReviewPage
+                } else if let request = model.pendingDecision,
+                   request.kind.caseInsensitiveCompare("summary") == .orderedSame {
+                    summaryReviewPage(request)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let request = model.pendingDecision {
+                    speakerReviewPage(request)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                } else {
+                    transcript
+                        .frame(maxHeight: .infinity)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .overlay(alignment: .topLeading) {
                 if model.shouldShowPriorContextBanner {
                     ScarecrowPriorContextBanner(model: model.priorContextModel)
