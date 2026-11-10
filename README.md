@@ -1440,6 +1440,7 @@ The hooks enforce these repo rules:
 
 - fail the commit if `README.md` or `INVARIANTS.md` is missing
 - `scripts/check_file_size.py` warns when a staged `.py`, `.swift`, or `.sh` file exceeds 500 lines and fails the commit above 800 lines unless `.file-size-exceptions` lists it with a reason
+- File size follows that shared per-file policy; tests add no aggregate, capability-group or function line-count budgets.
 - validate `HISTORY.md` bug entries when that local-only file is present
 - run the local sensitive-content provenance/path gate on staged files at commit time
 - run `ruff` and `vulture` on pre-commit
