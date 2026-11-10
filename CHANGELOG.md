@@ -27,6 +27,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 
 ### Changed
 - Voiceprint storage now allows 64 references per person, so additional calls can be enrolled without replacing references at five. Matching thresholds are unchanged; the storage ceiling is not an accuracy recommendation.
+- All nine oversized Swift files now meet the global 800-line ceiling. Nearby protocol, speech capture, outbox persistence, and their Mac, shared, and iOS tests are split by role. Existing test identities, assertions, public declarations, Codable fields, signing bytes, and wire formats are preserved. The nine Swift exceptions were removed; source-contract checks scan each complete split family.
 
 ### Added
 - Saved transcript entries can be split between two named people, with Undo and automatic summary refresh. Mixed speech remains excluded from voiceprint enrollment, including after Undo.

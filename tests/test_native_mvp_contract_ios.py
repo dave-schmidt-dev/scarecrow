@@ -7,9 +7,14 @@ from tests._native_mvp_contract_support import (
     DESIGN,
     IOS_AUDIO_WORKER,
     IOS_NEARBY_SENDER,
-    IOS_SPEECH_ENGINE,
     ROOT,
     ios_app_source,
+)
+from tests.swift_source import (
+    ios_app_tests_source,
+    member_body,
+    outbox_source,
+    speech_engine_source,
 )
 
 IOS_CAPTURE_ACTION_POLICY = (
@@ -25,14 +30,13 @@ IOS_RECORDING_LIBRARY_RECORD = (
 )
 IOS_SHARE_EXPORTER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowShareExporter.swift"
 IOS_NEARBY_DELIVERY = ROOT / "native" / "ScarecrowiOS" / "ScarecrowNearbyDelivery.swift"
-IOS_OUTBOX = ROOT / "native" / "ScarecrowiOS" / "ScarecrowOutbox.swift"
 
 
 def test_ios_recording_library_is_durable_and_independent_from_staging() -> None:
     library = (
         IOS_RECORDING_LIBRARY.read_text() + IOS_RECORDING_LIBRARY_RECORD.read_text()
     )
-    outbox = IOS_OUTBOX.read_text()
+    outbox = outbox_source()
     app = ios_app_source()
     exporter = IOS_SHARE_EXPORTER.read_text()
 
@@ -55,14 +59,14 @@ def test_ios_recording_library_is_durable_and_independent_from_staging() -> None
     ):
         assert badge in library
 
-    commit = outbox.index("commitLocalRecording")
-    stage = outbox.index("let packageDir = outboxDirectory")
-    assert commit < stage, "library asset must commit before transport staging"
-    acknowledge = outbox.index("acknowledgeMacPresence")
-    purge = outbox.index("try purgePackageFiles", acknowledge)
-    assert acknowledge < purge, (
-        "library acknowledgement must commit before staging purge"
-    )
+    journal = member_body(outbox, "func journalPackage(", "\n    }\n")
+    assert journal.index("commitLocalRecording") < journal.index(
+        "let packageDir = outboxDirectory"
+    ), "library asset must commit before transport staging"
+    receipt = member_body(outbox, "func acceptExactReceipt(", "\n    }\n")
+    assert receipt.index("acknowledgeMacPresence") < receipt.index(
+        "try purgePackageFiles"
+    ), "library acknowledgement must commit before staging purge"
     assert "migrateOutboxJournal" in library
     assert 'case awaitingReceipt = "awaiting_receipt"' in library
     assert 'guard record.audioFileName == "audio.wav"' in library
@@ -83,9 +87,7 @@ def test_ios_recording_library_is_durable_and_independent_from_staging() -> None
 
 def test_ios_recording_has_no_hidden_cap_and_compact_editors_are_informative() -> None:
     app = ios_app_source()
-    tests = (
-        ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowiOSTests.swift"
-    ).read_text()
+    tests = ios_app_tests_source()
 
     for removed_cap in (
         "maximumRecordingSeconds",
@@ -202,7 +204,7 @@ def test_ios_idle_capture_guide_contract() -> None:
     assert "boundary=connection_ready outcome=succeeded elapsed_ms=" in sender
     assert "boundary=authenticated_hello outcome=succeeded elapsed_ms=" in sender
 
-    delivery = IOS_NEARBY_DELIVERY.read_text() + IOS_OUTBOX.read_text()
+    delivery = IOS_NEARBY_DELIVERY.read_text() + outbox_source()
     assert "publishCloudKit" not in delivery
     assert "using iCloud" not in delivery
     assert "ScarecrowCloudTransport" not in delivery
@@ -266,9 +268,7 @@ def test_ios_local_display_name_draft_survives_mid_edit_and_commits_normalized()
 
 def test_ios_spoken_annotations_and_bounded_transcript_contract() -> None:
     app = ios_app_source()
-    tests = (
-        ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowiOSTests.swift"
-    ).read_text()
+    tests = ios_app_tests_source()
 
     editor_start = app.index("func annotationEditor")
     speaker_editor = app[
@@ -345,7 +345,7 @@ def test_ios_audio_drain_path_is_not_main_actor_isolated() -> None:
     ``dispatch_assert_queue``, which crashed capture on the physical iPhone.
     """
     worker = IOS_AUDIO_WORKER.read_text()
-    engine = IOS_SPEECH_ENGINE.read_text()
+    engine = speech_engine_source()
 
     assert "final class ScarecrowAudioWorker" in worker
     body = worker[worker.index("final class ScarecrowAudioWorker") :]
@@ -374,7 +374,7 @@ def test_ios_input_tap_block_is_built_outside_the_main_actor() -> None:
     buffer, killing capture the instant the microphone opened.
     """
     worker = IOS_AUDIO_WORKER.read_text()
-    engine = IOS_SPEECH_ENGINE.read_text()
+    engine = speech_engine_source()
 
     assert "func scarecrowTapBlock(" in worker
     assert "-> AVAudioNodeTapBlock {" in worker

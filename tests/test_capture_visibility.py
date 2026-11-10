@@ -561,11 +561,13 @@ def test_ios_render_handoff_lock_cannot_invert_priority() -> None:
     ``NSLock`` there lets the audio thread wait behind a lower-priority holder
     (the drain queue); an unfair lock donates priority instead.
     """
-    from tests._native_mvp_contract_support import IOS_SPEECH_ENGINE
+    from tests.swift_source import member_body, speech_engine_source
 
-    source = IOS_SPEECH_ENGINE.read_text()
-    start = source.index("final class ScarecrowPCMBufferHandoff")
-    body = source[start : source.index("\n}\n", start)]
+    body = member_body(
+        speech_engine_source(),
+        "final class ScarecrowPCMBufferHandoff",
+        "\n}\n",
+    )
 
     assert "OSAllocatedUnfairLock()" in body
     assert "NSLock()" not in body

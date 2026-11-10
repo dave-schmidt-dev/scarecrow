@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from tests._native_defaults_fake import fake_defaults_env, install_fake_defaults
+from tests.swift_source import ios_app_tests_source, member_body, shared_tests_source
 
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "scripts" / "native_mvp_gate.py"
@@ -519,11 +520,12 @@ def test_shared_design_source_is_staged_as_test_resource() -> None:
         "buildPhases = (A00000000000000000000073, "
         "A00000000000000000000043, A00000000000000000000077,);" in project
     )
-    test_path = ROOT / "native/ScarecrowSharedTests/ScarecrowSharedTests.swift"
-    source = test_path.read_text()
-    case = source.split(
-        "func testRecordingControlUsesExplicitExpandedPresentationState() throws {", 1
-    )[1].split("\n    }", 1)[0]
+    source = shared_tests_source()
+    case = member_body(
+        source,
+        "func testRecordingControlUsesExplicitExpandedPresentationState() throws {",
+        "\n    }",
+    )
     assert (
         'Bundle(for: Self.self).url(forResource: "ScarecrowDesign", '
         'withExtension: "swift")' in case
@@ -562,11 +564,12 @@ def test_ios_source_is_staged_as_test_resource() -> None:
         "buildPhases = (A00000000000000000000078, "
         "A00000000000000000000044, A0000000000000000000007A,);" in project
     )
-    test_path = ROOT / "native/ScarecrowiOSTests/ScarecrowiOSTests.swift"
-    source = test_path.read_text()
-    case = source.split(
-        "func testIdleCaptureGuideUsesViewportFillingResponsiveLargeType() throws {", 1
-    )[1].split("\n    }", 1)[0]
+    source = ios_app_tests_source()
+    case = member_body(
+        source,
+        "func testIdleCaptureGuideUsesViewportFillingResponsiveLargeType() throws {",
+        "\n    }",
+    )
     assert (
         'Bundle(for: Self.self).url(forResource: "ScarecrowiOSContentView", '
         'withExtension: "swift")' in case

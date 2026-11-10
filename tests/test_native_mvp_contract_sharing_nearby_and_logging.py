@@ -13,9 +13,7 @@ from tests._native_mvp_contract_support import (
     ios_app_source,
 )
 from tests.mac_source import mac_source
-
-SHARED_NEARBY = SHARED_DIR / "ScarecrowNearbyProtocol.swift"
-
+from tests.swift_source import shared_nearby_source
 
 MAC_NEARBY_RECEIVER = ROOT / "native" / "ScarecrowMac" / "ScarecrowNearbyReceiver.swift"
 MAC_NEARBY_PAIRING = (
@@ -31,7 +29,7 @@ def test_nearby_pairing_ui_and_bonjour_contract() -> None:
     mac = mac_source()
     project = PROJECT.read_text()
     mac_plist = (ROOT / "native" / "ScarecrowMac-Info.plist").read_text()
-    nearby = (SHARED_DIR / "ScarecrowNearbyProtocol.swift").read_text()
+    nearby = shared_nearby_source()
     ios_sender_path = ROOT / "native" / "ScarecrowiOS" / "ScarecrowNearbySender.swift"
     ios_sender = ios_sender_path.read_text()
     mac_pairing = MAC_NEARBY_PAIRING.read_text()
@@ -138,7 +136,7 @@ def test_public_app_and_paired_device_names_hide_internal_identifiers() -> None:
         assert "peerInstallID" not in card
         assert ".prefix(" not in card
 
-    shared = SHARED_NEARBY.read_text()
+    shared = shared_nearby_source()
     assert "public static let protocolVersion = 1" in shared
     assert "public static let pairingProtocolVersion = 3" in shared
     assert ".pairingProtocolMismatch" in shared

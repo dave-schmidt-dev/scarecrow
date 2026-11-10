@@ -9,11 +9,11 @@ import re
 
 from tests._native_mvp_contract_support import (
     IOS_AUDIO_WORKER,
-    IOS_SPEECH_ENGINE,
     ROOT,
     SHARED_DIR,
 )
 from tests.mac_source import mac_source
+from tests.swift_source import member_body, speech_engine_source
 
 MAC_SHARE_EXPORTER = ROOT / "native" / "ScarecrowMac" / "ScarecrowShareExporter.swift"
 
@@ -197,7 +197,7 @@ def test_the_tap_handoff_is_sized_from_the_live_session() -> None:
     So the slots are sized from the live session rather than from a guess, and
     a capture that wrote no samples fails instead of shipping.
     """
-    engine = IOS_SPEECH_ENGINE.read_text()
+    engine = speech_engine_source()
 
     assert "func reserve(frames: Int, channels: Int)" in engine, (
         "The handoff must be able to grow to the format the session reports."
@@ -216,9 +216,9 @@ def test_the_tap_handoff_is_sized_from_the_live_session() -> None:
         "The floor must clear the 4800-frame system default outright."
     )
 
-    reserve_start = engine.index("func reserve(frames: Int, channels: Int)")
-    reserve_end = engine.index("\n    }\n", reserve_start)
-    reserve = engine[reserve_start:reserve_end]
+    reserve = member_body(
+        engine, "func reserve(frames: Int, channels: Int)", "\n    }\n"
+    )
     assert "max(maximumFrames, frames)" in reserve, (
         "reserve() must only grow: a narrower later route must not shrink "
         "slots that already work."
@@ -282,7 +282,7 @@ def test_a_dropped_audio_buffer_is_distinguishable_from_silence() -> None:
     produced a valid WAV containing nothing: no crash, no error, no signal at
     all. Every rejection reason is now named, counted, and logged at warning.
     """
-    engine = IOS_SPEECH_ENGINE.read_text()
+    engine = speech_engine_source()
     diagnostics = SHARED_AUDIO_DIAGNOSTICS.read_text()
 
     assert (

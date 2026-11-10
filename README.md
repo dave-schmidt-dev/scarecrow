@@ -741,6 +741,30 @@ permission protocol/state/provider live in `Services/ScarecrowMicrophonePermissi
 and the session-ID validator lives in `Models/ScarecrowMacCoreTypes.swift`. The legacy
 STT daemon and associated test fixtures are retired.
 
+The shared Nearby protocol is decomposed by role under `native/ScarecrowShared/`:
+`ScarecrowNearbyProtocol.swift` keeps the core error, disposition, parameter, framing,
+rate-limit and deadline declarations plus `PairRecord`; `ScarecrowNearbyPairing.swift`
+owns install identity, signed hello, offer, transcript, commitment, material and
+session; `ScarecrowNearbyKeychain.swift` owns the contact store, secure random,
+Keychain wrapper and pair selection; `ScarecrowNearbyTransferModels.swift` owns the
+transfer headers, envelopes, end and import receipts. The shared test suite is split
+into extensions of the same `ScarecrowSharedTests` class across
+`ScarecrowSharedPairingTests.swift`, `ScarecrowSharedManifestAndImportTests.swift` and
+`ScarecrowSharedOutboxRecordTests.swift`. This is a behavior-preserving
+size-compliance split: public declarations, Codable fields, signing bytes, secrets
+handling and wire formats are unchanged, and the retired Swift entries were removed
+from `.file-size-exceptions`.
+
+The iOS speech engine keeps its system adapters beside the engine and moves buffer
+handoff and tap support to `ScarecrowSpeechCaptureSupport.swift`. The outbox actor
+keeps delivery in `ScarecrowOutbox.swift`, with status and error types in
+`ScarecrowOutboxTypes.swift` and journal persistence in
+`ScarecrowOutboxPersistence.swift`. Mac, shared, and iOS test groups use extensions
+of their original XCTest classes, with shared test doubles in separate files.
+`tests/swift_source.py` lists every descendant explicitly for source-contract
+checks and fails if a listed file is missing. Every tracked Python, Swift, and
+shell file meets the global 800-line ceiling without a code exception.
+
 Use the bounded native gate for the shared foundation:
 
 ```bash

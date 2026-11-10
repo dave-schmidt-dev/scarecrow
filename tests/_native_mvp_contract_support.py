@@ -8,11 +8,7 @@ SHARED_DIR = ROOT / "native" / "ScarecrowShared"
 
 
 DESIGN = SHARED_DIR / "ScarecrowDesign.swift"
-SHARED_TESTS = ROOT / "native" / "ScarecrowSharedTests" / "ScarecrowSharedTests.swift"
 PROJECT = ROOT / "native" / "ScarecrowMVP.xcodeproj" / "project.pbxproj"
-
-
-IOS_SPEECH_ENGINE = ROOT / "native" / "ScarecrowiOS" / "ScarecrowSpeechEngine.swift"
 
 
 IOS_AUDIO_WORKER = ROOT / "native" / "ScarecrowiOS" / "ScarecrowAudioWorker.swift"

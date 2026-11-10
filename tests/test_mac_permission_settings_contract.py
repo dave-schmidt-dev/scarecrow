@@ -2,6 +2,7 @@ import re
 from pathlib import Path
 
 from tests.mac_source import MAC_DIR, mac_source, mac_source_files
+from tests.swift_source import assert_unique, mac_tests_source
 
 ROOT = Path(__file__).resolve().parents[1]
 MAC_TESTS_DIR = ROOT / "native" / "ScarecrowMacTests"
@@ -11,7 +12,7 @@ SPEECH_STACK = MAC_DIR / "Services" / "ScarecrowSpeechStack.swift"
 CORE_TYPES = MAC_DIR / "Models" / "ScarecrowMacCoreTypes.swift"
 VIEW_MODEL = MAC_DIR / "ViewModels" / "ScarecrowMacViewModel.swift"
 LEGACY_STT_TESTS = MAC_TESTS_DIR / "ScarecrowMacLegacySTTTests.swift"
-LEGACY_STT_HOST = MAC_TESTS_DIR / "ScarecrowMacTests.swift"
+MAC_TEST_DOUBLES = MAC_TESTS_DIR / "ScarecrowMacTestDoubles.swift"
 
 
 def test_mac_settings_exposes_truthful_recording_permission_actions() -> None:
@@ -143,8 +144,15 @@ def test_legacy_stt_and_cloud_components_are_retired() -> None:
     assert "ScarecrowMacViewModel" not in app
     assert "ScarecrowMacCoordinator" not in app
     assert "ScarecrowSpeechStack" not in app
-    remaining = LEGACY_STT_HOST.read_text(encoding="utf-8")
-    assert "func temporaryDirectory(for testCase: XCTestCase)" in remaining
+    remaining = mac_tests_source()
+    # The free temporaryDirectory(for:) helper moved to the shared doubles
+    # file; it must occur exactly once across the whole Mac test family, and
+    # every descendant of the original host file is still scanned, so a
+    # retired case cannot reappear in one of the splits.
+    assert_unique(remaining, "func temporaryDirectory(for testCase: XCTestCase)")
+    assert "func temporaryDirectory(for testCase: XCTestCase)" in (
+        MAC_TEST_DOUBLES.read_text(encoding="utf-8")
+    )
     for case in (
         "testExactManifestThenChunkFetchAndTranscript",
         "testAssetsAreCopiedBeforeRead",

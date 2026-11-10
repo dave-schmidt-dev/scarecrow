@@ -11,13 +11,13 @@ import sys
 
 from tests._native_mvp_contract_support import (
     DESIGN,
-    IOS_SPEECH_ENGINE,
     PROJECT,
     ROOT,
     SHARED_DIR,
     configuration_settings,
 )
 from tests.python_source import module_text
+from tests.swift_source import speech_engine_source, speech_engine_tests_source
 
 SHARED = SHARED_DIR / "ScarecrowShared.swift"
 
@@ -37,10 +37,6 @@ SHARED_TEST_SCHEME = (
 )
 IOS_TEST_SCHEME = SHARED_TEST_SCHEME.with_name("ScarecrowiOSTests.xcscheme")
 MAC_TEST_SCHEME = SHARED_TEST_SCHEME.with_name("ScarecrowMacTests.xcscheme")
-
-IOS_SPEECH_ENGINE_TESTS = (
-    ROOT / "native" / "ScarecrowiOSTests" / "ScarecrowSpeechEngineTests.swift"
-)
 
 
 def test_native_capture_owner_boundary_points_to_future_contract() -> None:
@@ -133,8 +129,8 @@ def test_project_is_signing_neutral_and_uses_synchronized_groups() -> None:
 
 
 def test_ios_26_speech_engine_contract_isolated_from_shared_floor() -> None:
-    source = IOS_SPEECH_ENGINE.read_text()
-    tests = IOS_SPEECH_ENGINE_TESTS.read_text()
+    source = speech_engine_source()
+    tests = speech_engine_tests_source()
 
     assert "import Speech" in source
     assert "SpeechAnalyzer" in source
