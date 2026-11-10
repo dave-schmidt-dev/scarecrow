@@ -1,4 +1,4 @@
-"""Human summary review waits for the owner, not a wall-clock deadline."""
+"""Human speaker and summary review waits for the owner, not a wall-clock deadline."""
 
 from concurrent.futures import TimeoutError as FutureTimeout
 from types import SimpleNamespace
@@ -11,8 +11,11 @@ from scarecrow.runtime_protocol import DecisionKind, DecisionResult
 
 
 @pytest.mark.parametrize("action", ["accept", "skip", "discard"])
-@pytest.mark.parametrize("service", ["request_decision", "request_summary_decision"])
-def test_summary_review_accepts_owner_answer_after_an_hour(
+@pytest.mark.parametrize(
+    "service",
+    ["request_decision", "request_summary_decision", "request_speaker_decision"],
+)
+def test_human_review_accepts_owner_answer_after_an_hour(
     tmp_path, monkeypatch, action, service
 ):
     clock = SimpleNamespace(now=0.0)
@@ -40,6 +43,12 @@ def test_summary_review_accepts_owner_answer_after_an_hour(
                     assert self.resolve(
                         DecisionResult(request.request_id, request.kind, "accept")
                     )
+                elif action == "skip" and request.kind is DecisionKind.SPEAKER:
+                    assert self.resolve(
+                        DecisionResult(
+                            request.request_id, request.kind, "", accepted=False
+                        )
+                    )
                 else:
                     assert self.resolve_processing_control(action) == 1
                 return original_result(timeout=0)
@@ -55,10 +64,18 @@ def test_summary_review_accepts_owner_answer_after_an_hour(
             "summary", "Synthetic review", request_id="review"
         )
     else:
-        result = owner.request_summary_decision("Synthetic review")
-    assert result is not None, "Summary review must not expire without an owner answer"
-    assert result.value == ("accept" if action == "accept" else {"action": action})
-    assert result.accepted
+        result = getattr(owner, service)("Synthetic review")
+    assert result is not None, "Human review must not expire without an owner answer"
+    skipped_speaker = action == "skip" and service == "request_speaker_decision"
+    expected = (
+        ""
+        if skipped_speaker
+        else "accept"
+        if action == "accept"
+        else {"action": action}
+    )
+    assert result.value == expected
+    assert result.accepted is (not skipped_speaker)
     assert adapter.replay() == []
     assert not (tmp_path / adapter.JOURNAL_DIR / "expired").exists()
     assert any(

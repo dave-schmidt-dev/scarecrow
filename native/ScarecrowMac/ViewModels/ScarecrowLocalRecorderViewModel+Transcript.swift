@@ -327,6 +327,17 @@ extension ScarecrowLocalRecorderViewModel {
         if let step = event.processingStep {
             let merged = ScarecrowProcessingStep.merging(step, into: processingSteps)
             if merged != processingSteps { processingSteps = merged }
+            let speakerReviewFinished = step.step == .speakerReview
+                && [.done, .failed, .skipped].contains(step.state)
+            let pastSpeakerReview = [.generate, .review, .publish].contains(step.step)
+                && step.state != .pending
+            if pendingDecision?.kind.caseInsensitiveCompare("speaker") == .orderedSame,
+               speakerReviewFinished || pastSpeakerReview {
+                pendingDecision = nil
+                decisionText = ""
+                reviewSubmission = nil
+                errorMessage = nil
+            }
         }
         if runtimeState == .processing, event.name == "status", let text = event.text {
             processingProgress = text

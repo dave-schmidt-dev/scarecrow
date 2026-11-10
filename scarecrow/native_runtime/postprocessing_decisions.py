@@ -195,11 +195,12 @@ class PostprocessingDecisionsMixin:
             return immediate
         if created:
             self._emit(EventName.DECISION_REQUEST, **request.to_payload())
-        # Human summary review stays open until answered or explicitly cancelled.
+        # Human speaker and summary review stays open until answered or cancelled.
         # A caller-supplied bound remains useful for maintenance and tests.
         wait = (
             None
-            if decision_kind is DecisionKind.SUMMARY and timeout is None
+            if decision_kind in {DecisionKind.SUMMARY, DecisionKind.SPEAKER}
+            and timeout is None
             else (
                 min(MAX_DECISION_WAIT_SECONDS, max(0.0, timeout))
                 if timeout is not None

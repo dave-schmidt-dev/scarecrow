@@ -6,6 +6,8 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Speaker confirmation stays open until answered, so listening and Skip remain available after five minutes. Completed speaker stages clear obsolete prompts instead of leaving buttons that report an unknown request.
+- Skipped speakers stay skipped after reconnect or processing recovery, without saving the unaccepted name or treating Skip as approval.
 - Speaker confirmation now plays each available quoted line, with labeled speaker excerpts for older recordings. Processing status is inline and collapsible, and confirmation controls remain reachable in narrow windows.
 - Summary review no longer expires after five minutes; it waits until you are ready, with durable reconnect/restart recovery and working Skip/Discard controls.
 - Expired human-review prompts no longer replay or accept late answers. Saved summaries and tasks have a clear completion notice and an Open in Recordings action.

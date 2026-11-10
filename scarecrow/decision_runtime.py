@@ -283,13 +283,16 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
                     data = json.loads(resolved.read_text(encoding="utf-8"))
                     if DecisionKind(str(data["kind"])) is not request.kind:
                         raise ValueError("resolved decision kind mismatch")
-                    if bool(data.get("accepted", True)):
+                    accepted = bool(data.get("accepted", True))
+                    # Speaker rejection means Skip, a terminal human answer.
+                    # Other rejected decisions still support correction retries.
+                    if accepted or request.kind is DecisionKind.SPEAKER:
                         return (
                             DecisionResult(
                                 request.request_id,
                                 request.kind,
                                 data.get("value"),
-                                accepted=True,
+                                accepted=accepted,
                                 note=data.get("note")
                                 if isinstance(data.get("note"), str)
                                 else None,
@@ -376,6 +379,8 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
                         return False
                     if bool(resolved_data.get("accepted", True)):
                         return True
+                    if result.kind is DecisionKind.SPEAKER:
+                        return not result.accepted
                 except (OSError, ValueError, KeyError, json.JSONDecodeError):
                     return False
             if future is None:
@@ -392,7 +397,9 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
                     return False
             if expected_kind is None or expected_kind is not result.kind:
                 return False
-            if resolved_path is not None and result.accepted:
+            if resolved_path is not None and (
+                result.accepted or result.kind is DecisionKind.SPEAKER
+            ):
                 self._atomic_write(
                     resolved_path,
                     {
