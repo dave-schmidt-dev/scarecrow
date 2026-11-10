@@ -198,6 +198,9 @@ public final class ScarecrowLocalRecorderViewModel: ObservableObject {
     /// The type snapshotted by this VM's explicit fresh Start, never inferred from new defaults.
     @Published public internal(set) var recordingMeetingType: ScarecrowMeetingType?
     @Published public var contextText = ""
+    /// Background saved while waiting, held in memory for the next recording only.
+    @Published public internal(set) var stagedContext: String?
+    var precallContextFlushFailed = false
     @Published public var taskText = ""
     @Published public var speakerHints = ""
     /// Participants typed before Record. Sent once when the first recording state arrives.

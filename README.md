@@ -1052,8 +1052,10 @@ journey or readback/restoration configuration alone.
 
 Choose a summary focus of **General**, **Class** or **Work** for a recording;
 Settings can save a default for future recordings. While idle, the Context control
-can set the next recording's type; writing Context or other annotations still
-requires an active or paused recording. Once recording starts, its type stays fixed
+can set the next recording's type. Name, Context and Participants can be saved
+before Record; they stay in memory for the next call until Scarecrow quits, and
+a failed start keeps them for retry. Task and Notes require an active or paused
+recording. Once recording starts, its type stays fixed
 through live summary passes and final corrections.
 
 Live summary overviews and key points show the content without redundant speaker-label prefixes or headings. Names that are part of the content, quoted authorship, task owners and stored speaker IDs remain intact. Other summary sections keep speaker attribution separately from their wording: adjacent items with the same attribution share one label unless a time marker separates them. Capture controls try complete action labels against the available width before using compact menus or moving actions to another row.

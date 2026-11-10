@@ -8,6 +8,30 @@ extension ScarecrowLocalRecorderViewModel {
         [.idle, .stopped, .discarded].contains(runtimeState)
     }
 
+    /// Name and Context freeze when Start begins, so its payload and queued note agree.
+    public var canStagePrecallInfo: Bool { canStageParticipants && !isStarting }
+
+    /// Keeps the next call's metadata in this app instance, without changing saved defaults.
+    public func stagePrecallAnnotation(_ category: ScarecrowMacAnnotationCategory, text: String) {
+        guard canStagePrecallInfo else { return }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch category {
+        case .name: sessionName = value
+        case .context:
+            stagedContext = value.isEmpty ? nil : value
+            precallContextFlushFailed = false
+        default: break
+        }
+    }
+
+    /// The existing annotation slot serializes Context with Participants after Start.
+    private func flushStagedContext() -> Bool {
+        guard let text = stagedContext, !precallContextFlushFailed,
+              canAnnotate, !startLifecycleLeaseActive else { return false }
+        return createAnnotation(.context, text: text, retryWhenBusy: true,
+            onFailure: { [weak self] in self?.precallContextFlushFailed = true })
+    }
+
     /// Participants are editable while idle (staged) or recording (sent straight away).
     public var canEditParticipants: Bool { canAnnotate || canStageParticipants }
 
@@ -57,6 +81,7 @@ extension ScarecrowLocalRecorderViewModel {
     /// starting. A busy recorder gets one resend; any other failure keeps the text staged so the
     /// owner can Save it again from the pane, and nothing is retried on its own.
     func flushStagedParticipants() {
+        if flushStagedContext() { return }
         guard let staged = stagedParticipants,
               !participantsFlushInFlight, !participantsFlushFailed,
               canAnnotate, !startLifecycleLeaseActive else { return }

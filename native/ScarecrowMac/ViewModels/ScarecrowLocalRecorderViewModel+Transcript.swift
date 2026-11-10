@@ -144,6 +144,8 @@ extension ScarecrowLocalRecorderViewModel {
     func resetSessionDrafts() {
         sessionName = ""
         contextText = ""
+        stagedContext = nil
+        precallContextFlushFailed = false
         taskText = ""
         speakerHints = ""
         stagedParticipants = nil

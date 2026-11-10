@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Name and Context can be prepared before recording, alongside Participants. Saved precall details attach to the next call, survive failed starts, and expire when Scarecrow quits.
 - Removed redundant project-specific module and function line-count budgets; the shared per-file size checker remains the single size policy.
 - Speaker confirmation stays open until answered, so listening and Skip remain available after five minutes. Completed speaker stages clear obsolete prompts instead of leaving buttons that report an unknown request.
 - Skipped speakers stay skipped after reconnect or processing recovery, without saving the unaccepted name or treating Skip as approval.

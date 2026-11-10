@@ -5,6 +5,135 @@ import XCTest
 
 @MainActor
 final class ScarecrowAnnotationEditorTests: XCTestCase {
+    func testPrecallEditorsStageOnlyNameContextAndParticipants() {
+        let bridge = FakeBridge()
+        let model = precallModel(bridge)
+        let view = ScarecrowMacContentView(model: model)
+        for state in [ScarecrowBridgeRuntimeState.idle, .stopped, .discarded] {
+            model.runtimeState = state
+            for category in [ScarecrowMacAnnotationCategory.name, .context, .speakers] {
+                XCTAssertTrue(view.canEditAnnotation(category))
+                XCTAssertTrue(view.canOpenAnnotationPane(category))
+                XCTAssertEqual(view.annotationSaveRoute(category, selected: nil), .stage)
+            }
+            XCTAssertFalse(view.canEditAnnotation(.notes))
+            XCTAssertFalse(view.canEditAnnotation(.task))
+        }
+        model.stagePrecallAnnotation(.name, text: "  Planning call  ")
+        model.stagePrecallAnnotation(.context, text: "  Discuss the agenda.  ")
+        model.stageParticipants("mic: Host\nsys: Guest")
+        XCTAssertEqual(model.sessionName, "Planning call")
+        XCTAssertEqual(model.stagedContext, "Discuss the agenda.")
+        XCTAssertTrue(bridge.commands.isEmpty)
+        model.isStarting = true
+        XCTAssertFalse(view.canEditAnnotation(.name))
+        XCTAssertFalse(view.canEditAnnotation(.context))
+        model.stagePrecallAnnotation(.name, text: "Too late")
+        XCTAssertEqual(model.sessionName, "Planning call")
+        model.isStarting = false
+        model.stagePrecallAnnotation(.name, text: " ")
+        model.stagePrecallAnnotation(.context, text: " ")
+        XCTAssertEqual(model.sessionName, "")
+        XCTAssertNil(model.stagedContext)
+        model.runtimeState = .processing
+        XCTAssertFalse(view.canEditAnnotation(.name))
+        XCTAssertFalse(view.canEditAnnotation(.context))
+    }
+
+    func testPrecallDetailsAttachOnceAndClearAfterTheCallOrNewAppInstance() async throws {
+        let bridge = FakeBridge()
+        let model = precallModel(bridge)
+        model.stagePrecallAnnotation(.name, text: "Planning call")
+        model.stagePrecallAnnotation(.context, text: "Discuss the agenda.")
+        model.stageParticipants("mic: Host\nsys: Guest")
+        bridge.beforeCommandReturns = { name in
+            if name == "start" { model.applyRuntimeState(.recording) }
+        }
+        model.start()
+        await waitForPrecall { model.savedAnnotations.count == 2 }
+        XCTAssertEqual(bridge.commands.first { $0.name == "start" }?.payload["session_name"], "Planning call")
+        XCTAssertEqual(bridge.commands.filter { $0.name == "context" }.map { $0.payload["text"] }, ["Discuss the agenda."])
+        XCTAssertEqual(bridge.commands.filter { $0.name == "speaker" }.count, 1)
+        XCTAssertNil(model.stagedContext)
+        model.applyRuntimeState(.paused)
+        model.applyRuntimeState(.recording)
+        await waitForPrecall { !model.isAnnotationMutationInFlight }
+        XCTAssertEqual(bridge.commands.filter { $0.name == "context" }.count, 1)
+        model.applyRuntimeState(.stopped)
+        XCTAssertEqual(model.sessionName, "")
+        XCTAssertNil(model.stagedContext)
+        XCTAssertNil(model.stagedParticipants)
+        bridge.commands.removeAll()
+        model.start()
+        await waitForPrecall { bridge.commands.contains { $0.name == "start" } }
+        XCTAssertNil(bridge.commands.first { $0.name == "start" }?.payload["session_name"])
+        XCTAssertFalse(bridge.commands.contains { $0.name == "context" || $0.name == "speaker" })
+
+        model.applyRuntimeState(.stopped)
+        model.stagePrecallAnnotation(.name, text: "Unstarted call")
+        model.stagePrecallAnnotation(.context, text: "Unstarted context")
+        let relaunched = precallModel(FakeBridge())
+        XCTAssertEqual(relaunched.sessionName, "")
+        XCTAssertNil(relaunched.stagedContext)
+        XCTAssertNil(relaunched.stagedParticipants)
+    }
+
+    func testFailedStartRetainsPrecallDetailsForRetry() async {
+        let bridge = FakeBridge()
+        let model = precallModel(bridge)
+        model.stagePrecallAnnotation(.name, text: "Planning call")
+        model.stagePrecallAnnotation(.context, text: "Discuss the agenda.")
+        model.stageParticipants("mic: Host")
+        bridge.commandErrors["start"] = ScarecrowBridgeClientError.commandFailed("Unavailable")
+        model.start()
+        await waitForPrecall { !model.isStarting }
+        XCTAssertEqual(model.sessionName, "Planning call")
+        XCTAssertEqual(model.stagedContext, "Discuss the agenda.")
+        XCTAssertEqual(model.stagedParticipants, "mic: Host")
+        XCTAssertFalse(bridge.commands.contains { $0.name == "context" || $0.name == "speaker" })
+        bridge.commandErrors["start"] = nil
+        bridge.beforeCommandReturns = { name in
+            if name == "start" { model.applyRuntimeState(.recording) }
+        }
+        model.start()
+        await waitForPrecall { model.stagedContext == nil && model.stagedParticipants == nil }
+        XCTAssertEqual(bridge.commands.filter { $0.name == "start" }.count, 2)
+        XCTAssertEqual(bridge.commands.filter { $0.name == "context" }.count, 1)
+    }
+
+    func testFailedPrecallContextWaitsForManualSaveWhileParticipantsProceed() async {
+        let bridge = FakeBridge()
+        let model = precallModel(bridge)
+        model.stagePrecallAnnotation(.context, text: "Discuss the agenda.")
+        model.stageParticipants("mic: Host")
+        bridge.commandErrors["context"] = ScarecrowBridgeClientError.commandFailed("Unavailable")
+        model.applyRuntimeState(.recording)
+        await waitForPrecall { model.precallContextFlushFailed && model.stagedParticipants == nil }
+        XCTAssertEqual(model.stagedContext, "Discuss the agenda.")
+        model.applyRuntimeState(.paused)
+        model.applyRuntimeState(.recording)
+        XCTAssertEqual(bridge.commands.filter { $0.name == "context" }.count, 1)
+        bridge.commandErrors["context"] = nil
+        model.createAnnotation(.context, text: "Revised agenda.")
+        await waitForPrecall { model.stagedContext == nil }
+        XCTAssertTrue(model.savedAnnotations.contains { $0.command == "context" && $0.text == "Revised agenda." })
+    }
+
+    private func precallModel(_ bridge: FakeBridge) -> ScarecrowLocalRecorderViewModel {
+        let model = ScarecrowLocalRecorderViewModel(
+            bridge: bridge, microphonePermission: FakeMicrophonePermission(granted: true))
+        bridge.emitConnection(.connected)
+        return model
+    }
+
+    private func waitForPrecall(_ condition: @MainActor () -> Bool) async {
+        for _ in 0..<200 {
+            if condition() { return }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Precall metadata did not reach the expected state")
+    }
+
     func testContextAndTaskHintsContainNoExampleMeetingOrPerson() {
         XCTAssertEqual(ScarecrowMacAnnotationCategory.context.prompt, "Add background for the summary…")
         XCTAssertEqual(ScarecrowMacAnnotationCategory.task.prompt, "Add an action item…")

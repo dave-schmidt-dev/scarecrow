@@ -78,6 +78,7 @@ extension ScarecrowLocalRecorderViewModel {
                     savedAnnotations.append(annotation)
                     priorContextMetadataSaved(command: category.command)
                     if category == .speakers { participantsNoteConfirmed() }
+                    if category == .context { stagedContext = nil }
                     if category == .name {
                         sessionName = payloadValue
                     }

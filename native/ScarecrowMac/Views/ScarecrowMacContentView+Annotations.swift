@@ -29,9 +29,9 @@ extension ScarecrowMacContentView {
         let isNew = selected == nil
         let isEmpty = category == .speakers
             ? participantRows.isEmpty : annotationDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        // Participants can be typed before Record; every other annotation needs a live session.
+        // Precall details stay in memory until the next recording or app quit.
         let editable = canEditAnnotation(category)
-        let stagesParticipants = category == .speakers && !model.canAnnotate && model.canStageParticipants
+        let stagesPrecallInfo = !model.canAnnotate && editable
         let route = annotationSaveRoute(category, selected: selected)
         return VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.m) {
             HStack(alignment: .firstTextBaseline) {
@@ -191,8 +191,8 @@ extension ScarecrowMacContentView {
                     .accessibilityLabel("\(category.title) editor")
                     .accessibilityIdentifier("scarecrow.annotation-pane.editor")
                 }
-                if stagesParticipants {
-                    Text("Participants are sent when recording starts.")
+                if stagesPrecallInfo {
+                    Text("Saved for the next recording until you quit Scarecrow.")
                         .scarecrowFont(.callout)
                         .foregroundStyle(Color.scarecrowTextSecondary)
                         .accessibilityIdentifier("scarecrow.annotation-pane.stagedNote")
@@ -248,13 +248,16 @@ extension ScarecrowMacContentView {
         .accessibilityIdentifier("scarecrow.annotation-pane.detail")
     }
 
-    /// Every annotation needs a live session except Participants, which can be staged before Record.
+    /// Only Name, Context and Participants can be prepared before Record.
     func canEditAnnotation(_ category: ScarecrowMacAnnotationCategory) -> Bool {
-        category == .speakers ? model.canEditParticipants : model.canAnnotate
+        switch category {
+        case .speakers: model.canEditParticipants
+        case .name, .context: model.canAnnotate || model.canStagePrecallInfo
+        default: model.canAnnotate
+        }
     }
 
-    /// Context may open while idle for the next-recording type picker; its note editor remains
-    /// unavailable until there is a live recording.
+    /// Context also contains the next-recording type picker.
     func canOpenAnnotationPane(_ category: ScarecrowMacAnnotationCategory) -> Bool {
         (category == .context && model.canStageMeetingType) || canEditAnnotation(category)
     }
@@ -287,6 +290,8 @@ extension ScarecrowMacContentView {
         beginNewAnnotation(category)
         if category == .name, !model.effectiveSessionName.isEmpty {
             annotationDraft = model.effectiveSessionName
+        } else if category == .context, let staged = model.stagedContext {
+            annotationDraft = staged
         }
     }
 
@@ -323,6 +328,9 @@ extension ScarecrowMacContentView {
                 canAnnotate: model.canAnnotate, canStage: model.canStageParticipants
             )
         }
+        if (category == .name || category == .context), model.canStagePrecallInfo {
+            return .stage
+        }
         let target = selected ?? (category == .name ? model.savedAnnotations.first(where: { $0.command == "name" }) : nil)
         return target.map { .update($0) } ?? .create
     }
@@ -339,8 +347,8 @@ extension ScarecrowMacContentView {
         let text = category == .speakers ? participantRows.note : annotationDraft
         switch annotationSaveRoute(category, selected: selected) {
         case .stage:
-            // Before Record there is no session to write to: hold the Participants until one starts.
-            model.stageParticipants(text)
+            if category == .speakers { model.stageParticipants(text) }
+            else { model.stagePrecallAnnotation(category, text: text) }
             endAnnotationEdit()
         case let .update(target):
             model.updateAnnotation(target, text: text) { _ in endAnnotationEdit() }
