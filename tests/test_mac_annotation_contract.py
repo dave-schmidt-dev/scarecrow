@@ -331,8 +331,8 @@ def test_annotation_pane_preserves_category_behavior_and_readable_guidance() -> 
     assert 'case .speakers: return "Name"' in annotation
 
 
-def test_annotation_pane_stays_closed_without_an_active_session() -> None:
-    """Idle annotation actions show an alert instead of opening the pane."""
+def test_annotation_pane_allows_only_supported_precall_staging() -> None:
+    """Name, Context and Participants stage while other actions need a session."""
     source = mac_source()
     annotation = annotation_section(source)
 
@@ -340,13 +340,19 @@ def test_annotation_pane_stays_closed_without_an_active_session() -> None:
         "public var canAnnotate: Bool { runtimeState == .recording "
         "|| runtimeState == .paused }" in source
     )
-    # Participants are the one category editable while idle (staged until Record);
-    # every other category still needs a live session.
+    # Only supported precall categories are editable while idle.
     assert "guard canEditAnnotation(category) else {" in annotation
+    eligibility = annotation[
+        annotation.index("func canEditAnnotation(") : annotation.index(
+            "func canOpenAnnotationPane("
+        )
+    ]
+    assert "case .speakers: model.canEditParticipants" in eligibility
     assert (
-        "category == .speakers ? model.canEditParticipants : model.canAnnotate"
-        in annotation
+        "case .name, .context: model.canAnnotate || model.canStagePrecallInfo"
+        in eligibility
     )
+    assert "default: model.canAnnotate" in eligibility
     assert "annotationPane.close()" in annotation
     assert "showsInactiveAnnotationAlert = true" in annotation
     assert (
@@ -357,7 +363,8 @@ def test_annotation_pane_stays_closed_without_an_active_session() -> None:
     assert "|| state == .processing" in source
     # Six controls are fenced on a live session. Five of them (New, Use recalled
     # names, the Name field, the text editor, Delete) go through `editable`, which lets
-    # Participants through while idle; the two editor views take it as `enabled:`.
+    # supported precall categories through while idle; the two editor views
+    # take it as `enabled:`.
     # Recall stays live-session only.
     busy_disabled = (
         ".disabled(!model.canAnnotate || model.isAnnotationMutationInFlight)"
@@ -386,8 +393,8 @@ def test_annotation_pane_stays_closed_without_an_active_session() -> None:
         '"Flag This Moment" : "Save")' in editable_content
     )
 
-    # Context may open while idle for next-session type staging, but its note editor and
-    # every annotation mutation stay inside the live-session editable branch.
+    # Context may open while idle for next-session type and note staging;
+    # durable annotation updates remain behind the save-route dispatch.
     assert (
         "(category == .context && model.canStageMeetingType) || "
         "canEditAnnotation(category)" in annotation
@@ -413,6 +420,8 @@ def test_annotation_pane_stays_closed_without_an_active_session() -> None:
     save_start = annotation.index("func saveAnnotation(")
     save_end = annotation.index("private var contextMeetingTypeSection", save_start)
     save = annotation[save_start:save_end]
+    assert "case .stage:" in save
+    assert "model.stagePrecallAnnotation(category, text: text)" in save
     guard = "guard canEditAnnotation(category) else { return }"
     assert save.index(guard) < save.index("model.updateAnnotation(")
     assert save.index(guard) < save.index("model.createAnnotation(")

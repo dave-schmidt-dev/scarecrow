@@ -233,6 +233,8 @@ def test_native_selection_regressions_execute(tmp_path):
     paths = [
         "native/ScarecrowMac/Models/ScarecrowComponentTypes.swift",
         "native/ScarecrowMac/Models/ScarecrowParticipantMetadata.swift",
+        "native/ScarecrowMac/Models/ScarecrowParticipantRows.swift",
+        "native/ScarecrowMac/Models/ScarecrowMacAnnotations.swift",
         "native/ScarecrowMac/Models/ScarecrowRecordingDocumentTypes.swift",
         "native/ScarecrowMac/Models/ScarecrowRecoveredIntervals.swift",
         "native/ScarecrowMac/Models/ScarecrowBridgeAudioControls.swift",
@@ -265,6 +267,14 @@ def test_native_selection_regressions_execute(tmp_path):
     parts = []
     for model_path in paths:
         part = (root / model_path).read_text()
+        if model_path.endswith("ScarecrowMacAnnotations.swift"):
+            # These annotation value types depend only on Foundation; include
+            # them for the participant identity model used by speaker choices.
+            part = "\n".join(
+                line
+                for line in part.splitlines()
+                if not line.startswith("import ") or line == "import Foundation"
+            )
         if model_path.endswith("ScarecrowTranscriptTypes.swift"):
             # Summary delegates to the canonical Foundation elapsed formatter.
             # Telemetry below it belongs to the full AppKit/SwiftUI app graph.
