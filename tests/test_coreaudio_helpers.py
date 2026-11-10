@@ -46,6 +46,33 @@ import scarecrow._coreaudio as _mod
 # Captured at import: conftest pins list_device_ids for every test.
 _REAL_LIST_DEVICE_IDS = _mod.list_device_ids
 
+
+@pytest.mark.parametrize(
+    "status,size,rate,expected",
+    [
+        (0, 8, 24000.0, 24000.0),
+        (0, 8, 48000.0, 48000.0),
+        (1, 8, 24000.0, None),
+        (0, 4, 24000.0, None),
+        (0, 8, 0.0, None),
+        (0, 8, -1.0, None),
+        (0, 8, float("nan"), None),
+        (0, 8, float("inf"), None),
+    ],
+)
+def test_nominal_sample_rate_requires_valid_float64(status, size, rate, expected):
+    def read(device, address, qualifier_size, qualifier, data_size, data):
+        assert device == 42
+        assert address._obj.mSelector == _mod.PROP_NOMINAL_SAMPLE_RATE
+        assert address._obj.mScope == _mod.SCOPE_GLOBAL
+        data_size._obj.value = size
+        data._obj.value = rate
+        return status
+
+    with patch.object(_mod._ca, "AudioObjectGetPropertyData", side_effect=read):
+        assert _mod.get_device_sample_rate(42) == expected
+
+
 # ---------------------------------------------------------------------------
 # Buffer-writing helpers
 # ---------------------------------------------------------------------------

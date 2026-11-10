@@ -296,9 +296,29 @@ class MonitoringMixin:
             getattr(aec, "started_at", self._aec_liveness_started_at)
             or self._aec_liveness_started_at
         )
-        degraded = (not received and now - started >= self._WARMUP_SECONDS) or (
-            received and age >= self._CAPTURE_STALE_SECONDS
+        # An idle system tap may deliver no aggregate callbacks at all. Raw
+        # microphone capture is the expected fallback until reference ingress
+        # begins, so recording age alone cannot diagnose an AEC startup fault.
+        progress = getattr(system, "capture_progress", None)
+        first_reference = (
+            float(progress.get("first_frame_at", 0.0) or 0.0)
+            if isinstance(progress, Mapping)
+            and not sys_muted
+            and not policy_suppressed
+            and int(progress.get("frame_count", 0) or 0) > 0
+            else 0.0
         )
+        startup_baseline = max(
+            started,
+            first_reference,
+            self._liveness_rearm.get("aec", 0.0),
+            self._liveness_rearm.get("sys", 0.0),
+        )
+        degraded = (
+            not received
+            and first_reference > 0.0
+            and now - startup_baseline >= self._WARMUP_SECONDS
+        ) or (received and age >= self._CAPTURE_STALE_SECONDS)
         self._liveness_event(
             "aec:frames",
             "AEC degraded: cleaned microphone frames stalled; continuing with raw mic"

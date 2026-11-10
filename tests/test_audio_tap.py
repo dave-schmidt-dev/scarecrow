@@ -69,6 +69,7 @@ def _aggregate_patches(coreaudio: MagicMock, *, aggregate_id=99):
     core.create_aggregate_device.return_value = aggregate_id
     core.destroy_aggregate_device.return_value = True
     core.get_tap_format.return_value = (48000.0, 2)
+    core.get_device_sample_rate.return_value = 48000.0
     core.set_device_sample_rate.return_value = True
     core.set_device_buffer_size.return_value = True
     core.cfarray.return_value = MagicMock()
@@ -92,9 +93,11 @@ def _aggregate_patches(coreaudio: MagicMock, *, aggregate_id=99):
     }
 
 
-def test_create_mic_tap_aggregate_builds_one_mono_source() -> None:
+@pytest.mark.parametrize("mic_rate", [24000.0, 44100.0, 48000.0])
+def test_create_mic_tap_aggregate_builds_one_mono_source(mic_rate) -> None:
     coreaudio = _mock_coreaudio()
     core, contexts = _aggregate_patches(coreaudio)
+    core.get_device_sample_rate.return_value = mic_rate
     handle = None
     try:
         with contextlib.ExitStack() as stack:
@@ -110,8 +113,9 @@ def test_create_mic_tap_aggregate_builds_one_mono_source() -> None:
         assert handle.device_index == 7
         assert handle.mic_channels == 2
         assert handle.tap_channels == 2
-        assert handle.sample_rate == 48000.0
-        core.set_device_sample_rate.assert_called_once_with(99, 48000.0)
+        assert handle.sample_rate == mic_rate
+        assert core.get_device_sample_rate.call_args_list == [((42,),), ((99,),)]
+        core.set_device_sample_rate.assert_called_once_with(99, mic_rate)
         core.set_device_buffer_size.assert_called_once_with(99, 1024)
         coreaudio.CATapDescription.alloc.return_value.initStereoGlobalTapButExcludeProcesses_.assert_called_once_with(
             []
@@ -135,6 +139,35 @@ def test_create_mic_tap_aggregate_failure_destroys_process_tap() -> None:
             stack.enter_context(context)
         assert scarecrow.audio_tap.create_mic_tap_aggregate() is None
     coreaudio.AudioHardwareDestroyProcessTap.assert_not_called()
+
+
+def test_missing_mic_rate_does_not_allocate_tap() -> None:
+    coreaudio = _mock_coreaudio()
+    core, contexts = _aggregate_patches(coreaudio)
+    core.get_device_sample_rate.return_value = None
+    with contextlib.ExitStack() as stack:
+        for context in contexts.values():
+            stack.enter_context(context)
+        assert scarecrow.audio_tap.create_mic_tap_aggregate("mic") is None
+    coreaudio.AudioHardwareCreateProcessTap.assert_not_called()
+
+
+def test_bluetooth_rate_reaches_aec_stream_and_both_resamplers(aec_env, monkeypatch):
+    from scarecrow.aec_capture import APM_SAMPLE_RATE
+
+    handle = _fake_handle(sample_rate=24000.0)
+    monkeypatch.setattr(
+        "scarecrow.aec_capture.capture.create_mic_tap_aggregate", lambda _uid: handle
+    )
+    cap = EchoCancelledCapture(cfg=Config(SAMPLE_RATE=16000))
+    try:
+        cap.start()
+        assert cap.is_alive
+        assert aec_env["fake_sd"].InputStream.call_args.kwargs["samplerate"] == 24000
+        assert cap._near_resampler._ratio == pytest.approx(24000 / APM_SAMPLE_RATE)
+        assert cap._far_resampler._ratio == pytest.approx(24000 / APM_SAMPLE_RATE)
+    finally:
+        cap.stop()
 
 
 def test_destroy_mic_tap_aggregate_destroys_aggregate_then_tap() -> None:
@@ -297,7 +330,18 @@ def test_destroy_facade_preserves_original_hal_exception(monkeypatch, stage):
 
 
 @pytest.mark.parametrize(
-    "setup", ["format", "aggregate", "mapping", "layout", "exception", "rate", "buffer"]
+    "setup",
+    [
+        "format",
+        "aggregate",
+        "mapping",
+        "layout",
+        "exception",
+        "rate",
+        "buffer",
+        "rate_unreadable",
+        "rate_mismatch",
+    ],
 )
 @pytest.mark.parametrize(
     "cleanup",
@@ -339,6 +383,10 @@ def test_partial_factory_retains_exact_hal_identity_and_cleanup_proof(setup, cle
         core.set_device_sample_rate.side_effect = primary
     elif setup == "rate":
         core.set_device_sample_rate.return_value = False
+    elif setup == "rate_unreadable":
+        core.get_device_sample_rate.side_effect = [24000.0, None]
+    elif setup == "rate_mismatch":
+        core.get_device_sample_rate.side_effect = [24000.0, 48000.0]
     else:
         core.set_device_buffer_size.return_value = False
 

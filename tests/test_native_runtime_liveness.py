@@ -199,3 +199,83 @@ def test_liveness_reports_aec_only_loss_while_raw_capture_is_healthy(
     assert _liveness_messages(events) == [
         "AEC degraded: cleaned microphone frames stalled; continuing with raw mic"
     ]
+
+
+@pytest.mark.parametrize("system_present", [False, True])
+def test_idle_system_start_does_not_report_aec_failure(
+    liveness_fixture, system_present
+) -> None:
+    clock, owner, events = liveness_fixture
+    owner._aec_capture = _HeadlessResource(alive=False)
+    if system_present:
+        owner._sys_capture = _ProgressResource(clock)
+    clock.advance(60.0)
+    owner._audio_recorder.capture_progress.update(
+        first_frame_at=clock(),
+        last_frame_at=clock(),
+        frame_count=1,
+        last_write_at=clock(),
+        write_count=1,
+    )
+    owner._monitor_capture_liveness()
+    assert not any("AEC degraded" in message for message in _liveness_messages(events))
+    assert owner._raw_mic_healthy is True
+    if system_present:
+        assert (
+            "Capture failure: sys delivered no frames within 10s"
+            in _liveness_messages(events)
+        )
+
+
+@pytest.mark.parametrize("rearmed", [False, True])
+def test_aec_startup_grace_begins_with_reference_frames(
+    liveness_fixture, rearmed
+) -> None:
+    clock, owner, events = liveness_fixture
+    owner._aec_capture = _HeadlessResource(alive=False)
+    owner._sys_capture = _ProgressResource(clock)
+    clock.advance(60.0)
+    for resource in (owner._audio_recorder, owner._sys_capture):
+        resource.capture_progress.update(
+            first_frame_at=clock(),
+            last_frame_at=clock(),
+            frame_count=1,
+            last_write_at=clock(),
+            write_count=1,
+        )
+    owner._monitor_capture_liveness()
+    assert _liveness_messages(events) == []
+    if rearmed:
+        clock.advance(5.0)
+        owner._reset_liveness("aec", "sys")
+    for elapsed in (9.9, 0.1):
+        clock.advance(elapsed)
+        for resource in (owner._audio_recorder, owner._sys_capture):
+            resource.capture_progress.update(
+                last_frame_at=clock(), last_write_at=clock()
+            )
+        owner._monitor_capture_liveness()
+        if elapsed == 9.9:
+            assert _liveness_messages(events) == []
+    assert len(_liveness_messages(events)) == 1
+    assert "AEC degraded" in _liveness_messages(events)[0]
+    owner._monitor_capture_liveness()
+    assert len(_liveness_messages(events)) == 1
+
+
+def test_muted_system_does_not_trigger_aec_startup_warning(liveness_fixture) -> None:
+    clock, owner, events = liveness_fixture
+    owner._aec_capture = _HeadlessResource(alive=False)
+    owner._sys_capture = _ProgressResource(clock)
+    owner._sys_capture.capture_progress.update(first_frame_at=clock(), frame_count=1)
+    owner._sys_muted = True
+    clock.advance(60.0)
+    owner._audio_recorder.capture_progress.update(
+        first_frame_at=clock(),
+        last_frame_at=clock(),
+        frame_count=1,
+        last_write_at=clock(),
+        write_count=1,
+    )
+    owner._monitor_capture_liveness()
+    assert _liveness_messages(events) == []

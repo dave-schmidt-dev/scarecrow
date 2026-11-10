@@ -6,6 +6,9 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Bluetooth microphone capture uses the microphone clock's verified sample rate instead of forcing the system-output rate. Selecting Bluetooth no longer raises a warning by itself; actual silence and capture failures remain visible.
+- Collapsed processing status keeps activity and elapsed time visible after speaker confirmation, including the gap before the next stage starts.
+- Silent startup with a working microphone no longer raises an echo-cancellation warning before system audio frames arrive; established stream failures remain visible.
 - Post-call speaker decisions reuse confirmed recording names as clickable choices, with Add another and the same choices in two-person corrections. Skip no longer appears as the default speaker name.
 - Name and Context can be prepared before recording, alongside Participants. Saved precall details attach to the next call, survive failed starts, and expire when Scarecrow quits.
 - Removed redundant project-specific module and function line-count budgets; the shared per-file size checker remains the single size policy.

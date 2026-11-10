@@ -33,6 +33,13 @@ struct ScarecrowProcessStepsOverlay: View {
             && !model.processingSteps.contains { [.pending, .running, .waiting].contains($0.state) }
     }
 
+    /// A stale waiting step can outlive the decision acknowledgement. Keep
+    /// activity visible through that gap until the next runtime stage arrives.
+    private var isWorking: Bool {
+        model.runtimeState == .processing && !runEnded
+            && (model.pendingDecision == nil || model.reviewSubmission != nil)
+    }
+
     var body: some View {
         if isVisible {
             DisclosureGroup(isExpanded: $expanded) {
@@ -48,10 +55,23 @@ struct ScarecrowProcessStepsOverlay: View {
                 .frame(maxHeight: 160)
             } label: {
                 HStack {
-                    Text(model.pendingDecision == nil ? "Processing" : "Waiting for your decision")
+                    if isWorking {
+                        ScarecrowMotifView(motif: .loadingWheatGrowth, size: 20,
+                                           isDecorative: false, reduceMotionOverride: reduceMotion)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Processing in progress")
+                        .accessibilityIdentifier("scarecrow.processing.activity")
+                    }
+                    Text(model.pendingDecision == nil || isWorking ? "Processing" : "Waiting for your decision")
                     Spacer()
                     if let step = model.processingSteps.first(where: { $0.state == .running || $0.state == .waiting }) {
                         Text(step.step.title).foregroundStyle(Color.scarecrowTextSecondary)
+                        if isWorking {
+                            Text(ScarecrowProcessStepRow.elapsedLabel(step.elapsed))
+                                .monospacedDigit()
+                                .foregroundStyle(Color.scarecrowTextSecondary)
+                                .accessibilityIdentifier("scarecrow.processing.elapsed")
+                        }
                     }
                 }
                 .scarecrowFont(.caption)

@@ -234,6 +234,43 @@ final class ScarecrowProcessStepsPanelTests: XCTestCase {
 
     // MARK: Harness
 
+    func testCollapsedHeaderKeepsActivityAfterSpeakerAnswerThroughNextStage() async throws {
+        enableAccessibility()
+        let mounted = try mount()
+        mounted.model.runtimeState = .processing
+        mounted.model.processingSteps = [Self.step(.speakerReview, .waiting, elapsed: 8)]
+        mounted.model.pendingDecision = .init(id: "synthetic-speaker", kind: "speaker",
+            prompt: "Name the synthetic speaker", options: ["skip"])
+        await drain(mounted.host)
+        let waiting = await element(["scarecrow.processing.activity"], in: mounted.host, timeout: 0.5)
+        XCTAssertNil(waiting, "Waiting for an answer must not imply background work")
+
+        // The acknowledgement clears the card before the next stage/heartbeat arrives.
+        mounted.model.pendingDecision = nil
+        await drain(mounted.host)
+        let resumed = await element(["scarecrow.processing.activity"], in: mounted.host)
+        XCTAssertNotNil(resumed, "The collapsed row must show activity immediately after the answer")
+        mounted.model.processingSteps = [Self.step(.speakerReview, .done, elapsed: 9)]
+        await drain(mounted.host)
+        let betweenStages = await element(["scarecrow.processing.activity"], in: mounted.host)
+        XCTAssertNotNil(betweenStages, "Activity must survive the gap between stages")
+
+        for elapsed in [0.0, 5.0, 15.0] {
+            mounted.model.processingSteps = [Self.step(.generate, .running, elapsed: elapsed)]
+            await drain(mounted.host)
+            let running = await element(["scarecrow.processing.activity"], in: mounted.host)
+            let timer = await element(["scarecrow.processing.elapsed"], in: mounted.host)
+            XCTAssertNotNil(running)
+            XCTAssertNotNil(timer, "The runtime heartbeat remains visible without expanding details")
+        }
+        try retainRender(mounted.host)
+        mounted.model.runtimeState = .stopped
+        mounted.model.processingSteps = [Self.step(.generate, .done, elapsed: 15)]
+        await drain(mounted.host)
+        let finished = await element(["scarecrow.processing.activity"], in: mounted.host, timeout: 0.5)
+        XCTAssertNil(finished, "Finished processing must not retain an activity indicator")
+    }
+
     private static func step(
         _ step: ScarecrowProcessingStep.Step,
         _ state: ScarecrowProcessingStep.State,

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import math
 import platform
 import uuid
 from dataclasses import dataclass
@@ -197,6 +198,7 @@ def _create_mic_tap_aggregate(
         cfnum,
         cfstr,
         create_aggregate_device,
+        get_device_sample_rate,
         get_tap_format,
         set_device_buffer_size,
         set_device_sample_rate,
@@ -207,6 +209,10 @@ def _create_mic_tap_aggregate(
         log.warning("Mic device with uid %r not found on this system", mic_uid)
         return None
     log.info("Mic sub-device found: id=%d uid=%s", mic_device_id, mic_uid)
+    mic_rate = get_device_sample_rate(mic_device_id)
+    if mic_rate is None:
+        log.warning("Could not read microphone clock rate — aborting aggregate")
+        return None
 
     # 1. Process Tap (global stereo mix).
     tap_desc = (
@@ -275,11 +281,17 @@ def _create_mic_tap_aggregate(
             "Mic+tap aggregate device created (id=%d, name=%s)", aggregate_id, agg_name
         )
 
-        # Configure aggregate sample rate and buffer size BEFORE PortAudio sees
-        # it — same rationale as the aggregate construction (avoids a wrong delivered
-        # rate once opened via sounddevice).
-        if not set_device_sample_rate(aggregate_id, tap_rate):
+        # The microphone owns the clock. A Bluetooth input may run at 24 kHz
+        # while the output tap runs at 48 kHz; the drift-compensated tap follows
+        # the aggregate, not vice versa. Verify before opening PortAudio so all
+        # downstream resamplers and archive clocks receive the delivered rate.
+        if not set_device_sample_rate(aggregate_id, mic_rate):
             raise RuntimeError("Could not configure mic+tap sample rate")
+        aggregate_rate = get_device_sample_rate(aggregate_id)
+        if aggregate_rate is None or not math.isclose(
+            aggregate_rate, mic_rate, rel_tol=0, abs_tol=0.001
+        ):
+            raise RuntimeError("Could not verify mic+tap sample rate")
         if not set_device_buffer_size(aggregate_id, 1024):
             raise RuntimeError("Could not configure mic+tap buffer size")
 
@@ -321,7 +333,7 @@ def _create_mic_tap_aggregate(
             mic_uid=mic_uid,
             mic_channels=mic_channels,
             tap_channels=tap_channels,
-            sample_rate=tap_rate,
+            sample_rate=aggregate_rate,
         )
         atexit.register(_atexit_mic_tap_cleanup)
     except Exception as setup_error:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import logging
+import math
 import sys
 from collections.abc import Iterator
 
@@ -368,6 +369,21 @@ def create_aggregate_device(desc: ctypes.c_void_p) -> int | None:
         log.warning("AudioHardwareCreateAggregateDevice failed: %d", status)
         return None
     return dev_id.value
+
+
+def get_device_sample_rate(device_id: int) -> float | None:
+    """Read a device's nominal clock rate, rejecting missing or invalid values."""
+    prop = AudioObjectPropertyAddress(
+        PROP_NOMINAL_SAMPLE_RATE, SCOPE_GLOBAL, ELEMENT_MAIN
+    )
+    value = ctypes.c_double()
+    size = ctypes.c_uint32(ctypes.sizeof(value))
+    status = _ca.AudioObjectGetPropertyData(
+        device_id, ctypes.byref(prop), 0, None, ctypes.byref(size), ctypes.byref(value)
+    )
+    if status != 0 or size.value != ctypes.sizeof(value):
+        return None
+    return value.value if math.isfinite(value.value) and value.value > 0 else None
 
 
 def set_device_sample_rate(device_id: int, rate: float) -> bool:

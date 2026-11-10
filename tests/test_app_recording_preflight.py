@@ -95,8 +95,8 @@ async def test_preflight_check_shows_error_when_device_query_fails() -> None:
         assert _errors(owner)
 
 
-async def test_preflight_check_warns_for_bluetooth_input() -> None:
-    """Observed input-name advisory replaces TUI's platform preflight toast."""
+async def test_preflight_bluetooth_inventory_does_not_warn() -> None:
+    """A selected Bluetooth device is not evidence of a capture failure."""
     async with native_pipeline(with_runtime=True) as owner:
         with patch(
             "sounddevice.query_devices",
@@ -117,8 +117,7 @@ async def test_preflight_check_warns_for_bluetooth_input() -> None:
             for event in owner._runtime.drain_events()
             if event.name.value == "warning"
         ]
-        assert any("Bluetooth input: AirPods" in message for message in warnings)
-        assert any("Possible" in message for message in warnings)
+        assert not warnings
 
 
 async def test_check_recorder_overflows_surface_as_counted_warning() -> None:

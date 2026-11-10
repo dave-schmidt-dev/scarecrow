@@ -636,7 +636,7 @@ SCARECROW_SEGMENT_DURATION_SECONDS=7200 scarecrow  # 2-hour segments
 
 Audio is recorded as WAV (raw PCM in the audio callback, zero CPU overhead). On shutdown, WAV is automatically compressed to lossless FLAC (~2:1 size reduction, ~0.9 MB/min) and the WAV is deleted.
 
-New system-audio archives are mono and use the aggregate's configured sample rate. Existing sessions may contain stereo `audio_sys.flac`; the resolver, streaming compressor, playback helper, diarizer downmix, and corpus replay remain channel-agnostic.
+New system-audio archives are mono and use the aggregate's configured sample rate. The aggregate follows its microphone clock (including 24 kHz Bluetooth input) rather than forcing the output tap's rate; startup verifies the nominal rate before opening the stream and passes that rate to the capture resamplers and archives. Selecting a Bluetooth input alone does not raise a warning; actual silence, overflow, and capture failures still do. Existing sessions may contain stereo `audio_sys.flac`; the resolver, streaming compressor, playback helper, diarizer downmix, and corpus replay remain channel-agnostic.
 
 ## Development
 
@@ -1082,7 +1082,10 @@ accessibility label. The Recording menu carries Start Recording (Command-R),
 Pause or Resume Recording (Shift-Command-P) and Stop and Process (Shift-Command-S);
 VoiceOver announces each recording state change and recorder error, and the
 sidebar animation honors Reduce Motion. Recording reveals a responsive second row of audio controls;
-processing substitutes its Skip and Discard actions. The transcript begins
+processing substitutes its Skip and Discard actions. Its collapsed status row
+keeps an activity indicator and the current step's elapsed time visible after
+speaker confirmation and between processing stages; Reduce Motion uses a still
+activity symbol. The transcript begins
 immediately below with no bottom control band. Settings fills the desktop with
 adaptive cards that collapse naturally as the window narrows. Its Appearance
 card uses San Francisco text with Standard (100%), Large (120%, the default),
@@ -1093,7 +1096,11 @@ durable catalog and retry state. Nearby transfer uses authenticated paired-peer
 Bonjour with peer-to-peer links, exact durable receipts before purge and relaunch
 cleanup. Live delivery is nearby-only: there is no cloud fallback.
 The Mac bridge reports heartbeat liveness and a
-single degraded surface. Recorder notices use typed semantic kinds and
+single degraded surface. The echo-cancellation startup warning waits for system
+audio frames and a full warm-up interval; an idle system tap with working raw
+microphone capture does not itself produce an AEC warning. Established AEC
+stream stalls and raw capture/archive failures retain their existing warnings.
+Recorder notices use typed semantic kinds and
 allowlisted command error codes for behavior; display wording is presentation.
 Restart status includes the current attempt and the configured maximum. Unknown
 diagnostic kinds receive generic unavailable copy, and undo-capacity refusal uses
