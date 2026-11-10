@@ -1,4 +1,4 @@
-"""Structural contracts for the floating native Processing panel."""
+"""Structural contracts for the inline native Processing panel."""
 
 from pathlib import Path
 
@@ -6,29 +6,40 @@ from tests.mac_source import capture_section, mac_source
 
 
 def test_process_step_list_replaces_the_single_caption() -> None:
-    """The Process steps float over the workspace; the control card never grows.
+    """The Process steps sit inline above the review branches; nothing floats.
 
-    The list and its fallback caption no longer sit in the control card's
-    VStack. An overlay on the transcript/review region renders them with the
-    same conditions, so the card and the transcript below it never move when
-    processing starts. Only the running step still moves, and Reduce Motion
-    reaches the list from the root view's environment so the spinner, pulse
-    and scarecrow sway all stop with it.
+    The status is a collapsed DisclosureGroup in the workspace VStack, after
+    the control card and before every decision/transcript branch, so it
+    reserves space instead of covering the transcript or review controls.
+    No floating overlay or GeometryReader sizing path remains; the expanded
+    detail stays bounded, a new pending decision collapses it, and speaker
+    review scrolls in the Review view owner. Reduce Motion reaches the list
+    from the root view's environment so the spinner, pulse and scarecrow sway
+    all stop with it.
     """
     capture = capture_section(mac_source())
     card_end = capture.index(
         ".background(Color.scarecrowSurface, in: RoundedRectangle(cornerRadius: 12))"
     )
     card = capture[:card_end]
-    # Neither surface is part of the card's layout anymore.
+    # Neither surface is part of the card's layout.
     assert "ScarecrowProcessStepsView(" not in card
     assert "scarecrow.processing.progress" not in card
     assert "ScarecrowProcessStepsOverlay(" not in card
 
-    # The overlay rides the transcript/review region below the card.
+    # The status reserves inline space above the decision/transcript branches.
     region = capture[card_end:]
-    overlay = region.index(".overlay(alignment: .topTrailing)")
-    assert "ScarecrowProcessStepsOverlay(" in region[overlay : overlay + 300]
+    status = region.index("ScarecrowProcessStepsOverlay(")
+    for branch in (
+        "expiredReviewPage",
+        "summaryReviewPage(request)",
+        "speakerReviewPage(request)",
+        "transcript",
+    ):
+        assert status < region.index(branch)
+    # No floating overlay or GeometryReader sizing path remains.
+    assert ".overlay(alignment: .topTrailing)" not in capture
+    assert "GeometryReader" not in capture
     # The caption keeps its original gated condition beside the capture view.
     assert (
         "model.processingSteps.isEmpty || model.pendingProcessingControl != nil"
@@ -87,10 +98,28 @@ def test_process_step_list_replaces_the_single_caption() -> None:
     assert "Color.scarecrowSurface" in panel
     assert "Color.scarecrowBorder" in panel
     assert "ScarecrowDesign.Metrics.cardCornerRadius" in panel
-    assert "static let preferredWidth: CGFloat = 340" in panel
     assert "ScarecrowFont.label" in panel
     assert "Color.scarecrowTextSecondary" in panel
     assert '"Processing"' in panel
     # The panel is shown while processing and retained only for a failure.
     assert "model.runtimeState == .processing" in panel
     assert "$0.state == .failed" in panel
+    # The disclosure stays collapsed and bounded: it opens only on demand,
+    # the expanded detail never grows past its cap, and a new pending
+    # decision collapses it again.
+    assert "@State private var expanded = false" in panel
+    assert "DisclosureGroup(isExpanded: $expanded)" in panel
+    assert ".frame(maxHeight: 160)" in panel
+    assert (
+        ".onChange(of: model.pendingDecision?.id) { _, _ in expanded = false }" in panel
+    )
+    # Speaker review scrolls in its Review view owner, not the capture layout.
+    review = (
+        Path(__file__).resolve().parents[1]
+        / "native"
+        / "ScarecrowMac"
+        / "Views"
+        / "ScarecrowMacContentView+Review.swift"
+    ).read_text(encoding="utf-8")
+    speaker = review.split("func speakerReviewPage", 1)[1]
+    assert "ScrollView { decisionCard(request) }" in speaker

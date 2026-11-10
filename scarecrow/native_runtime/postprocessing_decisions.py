@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
-from concurrent.futures import CancelledError
-from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 
 from scarecrow.capture_executor import (
@@ -208,39 +206,17 @@ class PostprocessingDecisionsMixin:
             )
         )
         if isinstance(self.decision_adapter, QueueDecisionAdapter):
-            deadline = None if wait is None else time.monotonic() + wait
-            result = None
-            while result is None:
-                remaining = (
-                    float("inf") if deadline is None else deadline - time.monotonic()
-                )
-                if remaining <= 0:
-                    break
-                if waiter is None:
-                    break
-                try:
-                    result = waiter.result(timeout=min(5.0, remaining))
-                except FutureTimeout:
-                    result = None
-                except (CancelledError, RuntimeError):
-                    break
-                if result is None and remaining > 5.0:
-                    self.emit_status(
-                        "Waiting for native decision",
-                        request_id=request.request_id,
-                        kind=request.kind.value,
-                    )
-            if result is None and waiter is not None and deadline is not None:
-                expired = self.decision_adapter.expire(
-                    request.request_id, waiter=waiter
-                )
-                if not expired:
-                    # Resolve may have won the lock but still be delivering its
-                    # result outside it. Keep that real answer, with bounded grace.
-                    try:
-                        result = waiter.result(timeout=5.0)
-                    except (CancelledError, FutureTimeout, RuntimeError):
-                        result = None
+            result = self.decision_adapter.wait_for_decision(
+                request,
+                waiter,
+                wait=wait,
+                clock=time.monotonic,
+                heartbeat=lambda: self.emit_status(
+                    "Waiting for native decision",
+                    request_id=request.request_id,
+                    kind=request.kind.value,
+                ),
+            )
             if result is not None:
                 self._emit(
                     EventName.DECISION_RESULT,

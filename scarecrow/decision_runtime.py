@@ -119,6 +119,54 @@ class QueueDecisionAdapter(DecisionAdapter):
             immediate = self._notify_request(request)
         return immediate, future, created
 
+    def wait_for_decision(
+        self,
+        request: DecisionRequest,
+        waiter: Future[DecisionResult] | None,
+        *,
+        wait: float | None,
+        clock: Callable[[], float],
+        heartbeat: Callable[[], object],
+    ) -> DecisionResult | None:
+        """Wait for the captured waiter under the caller's wait policy.
+
+        ``wait`` is ``None`` for unbounded human review and otherwise an
+        explicit deadline in seconds measured on ``clock``. Polls stay bounded
+        at five-second heartbeats announced through ``heartbeat``, and
+        cancellation stops the wait. An expired request is retired by its
+        exact waiter; a resolution that won the expiry race keeps its real
+        answer within a bounded grace poll.
+        """
+        deadline = None if wait is None else clock() + wait
+        result: DecisionResult | None = None
+        while result is None:
+            remaining = float("inf") if deadline is None else deadline - clock()
+            if remaining <= 0:
+                break
+            if waiter is None:
+                break
+            try:
+                result = waiter.result(timeout=min(5.0, remaining))
+            except FutureTimeout:
+                result = None
+            except (CancelledError, RuntimeError):
+                break
+            if result is None and remaining > 5.0:
+                heartbeat()
+        if (
+            result is None
+            and waiter is not None
+            and deadline is not None
+            and not self.expire(request.request_id, waiter=waiter)
+        ):
+            # Resolve may have won the lock but still be delivering its
+            # result outside it. Keep that real answer, with bounded grace.
+            try:
+                result = waiter.result(timeout=5.0)
+            except (CancelledError, FutureTimeout, RuntimeError):
+                result = None
+        return result
+
     def pending(self) -> list[DecisionRequest]:
         with self._lock:
             items = list(self._pending)
