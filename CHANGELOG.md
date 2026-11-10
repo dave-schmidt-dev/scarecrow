@@ -6,6 +6,7 @@ This file follows Keep a Changelog 1.1.0 and Semantic Versioning 2.0.0.
 ## [Unreleased]
 
 ### Fixed
+- Post-call speaker decisions reuse confirmed recording names as clickable choices, with Add another and the same choices in two-person corrections. Skip no longer appears as the default speaker name.
 - Name and Context can be prepared before recording, alongside Participants. Saved precall details attach to the next call, survive failed starts, and expire when Scarecrow quits.
 - Removed redundant project-specific module and function line-count budgets; the shared per-file size checker remains the single size policy.
 - Speaker confirmation stays open until answered, so listening and Skip remain available after five minutes. Completed speaker stages clear obsolete prompts instead of leaving buttons that report an unknown request.

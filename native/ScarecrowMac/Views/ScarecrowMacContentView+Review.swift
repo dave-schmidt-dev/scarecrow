@@ -69,9 +69,9 @@ extension ScarecrowMacContentView {
                             .accessibilityIdentifier("scarecrow.speaker.accept-suggestion")
                         }
                     }
-                    TextField("Speaker name", text: $model.decisionText)
-                        .textFieldStyle(.roundedBorder)
-                        .accessibilityIdentifier("scarecrow.speaker.name")
+                    ScarecrowSpeakerNameChoices(title: "Speaker name", choices: request.speakerNameChoices,
+                        name: $model.decisionText, identifier: "scarecrow.speaker.name")
+                        .disabled(model.reviewSubmission != nil)
                     HStack {
                         Button("Accept") { model.resolveDecision(accepted: true) }
                             .accessibilityIdentifier("scarecrow.speaker.accept")
@@ -144,12 +144,10 @@ struct ScarecrowTwoPeopleDecisionSection: View {
                 }
                 if expanded {
                     VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
-                        TextField("First person", text: $firstName)
-                            .textFieldStyle(.roundedBorder)
-                            .accessibilityIdentifier("scarecrow.speaker.first-person")
-                        TextField("Second person", text: $secondName)
-                            .textFieldStyle(.roundedBorder)
-                            .accessibilityIdentifier("scarecrow.speaker.second-person")
+                        ScarecrowSpeakerNameChoices(title: "First person", choices: request.speakerNameChoices,
+                            name: $firstName, identifier: "scarecrow.speaker.first-person")
+                        ScarecrowSpeakerNameChoices(title: "Second person", choices: request.speakerNameChoices,
+                            name: $secondName, identifier: "scarecrow.speaker.second-person")
                         ScrollView(.vertical) {
                             LazyVStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.s) {
                                 ForEach($assignments) { $row in

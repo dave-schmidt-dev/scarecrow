@@ -318,7 +318,9 @@ extension ScarecrowLocalRecorderViewModel {
                 if let prefill = decision.prefill?.trimmingCharacters(in: .whitespacesAndNewlines), !prefill.isEmpty {
                     decisionText = prefill
                 } else {
-                    decisionText = decision.options.first ?? ""
+                    decisionText = decision.options.first.flatMap {
+                        $0.caseInsensitiveCompare("skip") == .orderedSame ? nil : $0
+                    } ?? ""
                 }
             } else {
                 decisionText = decision.options.first ?? ""

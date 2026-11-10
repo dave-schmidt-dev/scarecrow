@@ -78,6 +78,9 @@ def review_speakers_with_decisions(
     from .speaker_review_audio import SpeakerReviewAudio
 
     quote_audio = SpeakerReviewAudio(session_dir)
+    from .speaker_review_choices import named_choices, recording_names
+
+    known_names = recording_names(ctx)
 
     mappings: dict[tuple[int, str], str] = {}
     sim_map: dict[tuple[int, str], float | None] = {}
@@ -158,7 +161,7 @@ def review_speakers_with_decisions(
                 "speaker",
                 f"Name {label} in segment {segment}",
                 request_id=f"speaker-{segment}-{label}{request_suffix}",
-                options=("skip",),
+                options=("skip", *known_names),
                 context=request_context,
             )
             if result is None:
@@ -171,6 +174,16 @@ def review_speakers_with_decisions(
                 ):
                     split_persisted = True
                     split_saved = True
+                    known_names = named_choices(
+                        [
+                            *known_names,
+                            *(
+                                name
+                                for item in split_value["items"]
+                                for name in item["speakers"]
+                            ),
+                        ]
+                    )
                     break
                 correction_failed = True
                 admission_blocked_pairs.add(pair)
@@ -204,6 +217,7 @@ def review_speakers_with_decisions(
             name = value.strip()
             if name and name.casefold() != "skip":
                 mappings[pair] = name
+                known_names = named_choices([*known_names, name])
                 # A returned name equal to the suggested one is this API's
                 # analog of the prompt's "press Enter to accept", so it
                 # records the same similarity-at-admission; a different name

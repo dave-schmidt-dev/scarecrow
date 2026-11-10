@@ -67,6 +67,18 @@ public struct ScarecrowBridgeDecisionRequest: Equatable, Sendable, Identifiable 
 
     /// A re-ask after the previous correction could not be applied.
     public var hasFailedCorrection: Bool { notice == Self.correctionFailedNotice }
+
+    /// Explicit recording names carried by the existing decision options field.
+    public var speakerNameChoices: [String] {
+        guard kind.caseInsensitiveCompare("speaker") == .orderedSame else { return [] }
+        var seen = Set<String>()
+        return options.compactMap { option in
+            let name = option.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let key = ScarecrowParticipantRows.identity(name)
+            guard !key.isEmpty, key != "skip", seen.insert(key).inserted else { return nil }
+            return name
+        }
+    }
 }
 
 public struct ScarecrowBridgeInputDevice: Equatable, Sendable, Identifiable {
