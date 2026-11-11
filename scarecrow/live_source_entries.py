@@ -64,11 +64,17 @@ def _read(descriptor: int, size: int) -> bytes | None:
 
 
 def _has_archive_journal(session_dir: Path) -> bool:
-    from .session.archive_turn_spans import JOURNAL_NAME
+    from scarecrow.session_layout import (
+        ARCHIVE_TURN_SPANS,
+        ARCHIVE_TURN_SPANS_INCOMPLETE,
+    )
 
     return any(
-        (session_dir / name).exists() or (session_dir / name).is_symlink()
-        for name in (JOURNAL_NAME, JOURNAL_NAME + ".incomplete")
+        path.exists() or path.is_symlink()
+        for path in (
+            ARCHIVE_TURN_SPANS.at(session_dir),
+            ARCHIVE_TURN_SPANS_INCOMPLETE.at(session_dir),
+        )
     )
 
 

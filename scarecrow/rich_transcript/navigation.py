@@ -9,6 +9,7 @@ import stat
 
 from scarecrow.prior_context.identity import recording_key
 from scarecrow.recording_document import DocumentCapacityError, DocumentConflictError
+from scarecrow.session_layout import SUMMARY_VERSIONS, open_state_dir_fd
 from scarecrow.summarizer.requests import MAX_VALUE_BYTES, canonical, digest, safe_id
 
 from .evidence import AdmissionEvidence, validate_artifact
@@ -60,13 +61,23 @@ def _read_at(fd, name, limit):
 def bundle_files(session, version):
     """Recheck exact verified version bytes through no-follow directory handles."""
     with contextlib.ExitStack() as stack:
-        parent = None
-        for path in (session, "summary_versions", safe_id(version.version_id)):
-            fd = os.open(
-                path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
-            )
-            stack.callback(os.close, fd)
-            parent = fd
+        recording_fd = os.open(session, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, recording_fd)
+        parent = open_state_dir_fd(recording_fd)
+        stack.callback(os.close, parent)
+        fd = os.open(
+            SUMMARY_VERSIONS.name,  # layout-ok: name: state-dir fd
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=parent,
+        )
+        stack.callback(os.close, fd)
+        parent = fd
+        fd = os.open(
+            safe_id(version.version_id),
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=parent,
+        )
+        stack.callback(os.close, fd)
         manifest = _read_at(fd, "manifest.json", MAX_VALUE_BYTES)
         if manifest != version.manifest_json:
             raise DocumentConflictError("citation_manifest_changed")

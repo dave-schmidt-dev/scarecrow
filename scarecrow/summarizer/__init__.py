@@ -10,6 +10,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
+from scarecrow.session_layout import SUMMARY_VERSIONS
+
 from .backends import (
     _create_backend as _create_backend,
 )
@@ -252,7 +254,7 @@ def summarize_session(
     if outcome.version is None or outcome.code != "ok":
         code = "selection_rejected" if outcome.code == "ok" else outcome.code
         return note_unavailable(code, progress_callback)
-    return session_dir / "summary_versions" / outcome.version.version_id / "summary.md"
+    return SUMMARY_VERSIONS.at(session_dir) / outcome.version.version_id / "summary.md"
 
 
 def _legacy_result(path: Path | None) -> Path | None:

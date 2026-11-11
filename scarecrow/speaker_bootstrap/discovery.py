@@ -7,6 +7,7 @@ import logging
 from datetime import date
 from pathlib import Path
 
+from scarecrow.session_layout import state_glob
 from scarecrow.speaker_library import (
     EMBEDDING_MODEL_ID,
 )
@@ -193,7 +194,10 @@ def has_coherent_artifacts(session_dir: Path, current_model: str) -> bool:
     Returns:
         True only when all pairs are present and model-matched.
     """
-    diar_files = sorted(session_dir.glob("diarization_*.json"))
+    diar_files = state_glob(
+        session_dir,
+        "diarization_*.json",  # layout-ok: text: state_glob pattern
+    )
     if not diar_files:
         return False
 
@@ -202,8 +206,12 @@ def has_coherent_artifacts(session_dir: Path, current_model: str) -> bool:
         # diarization_sys.json → embeddings_sys.json
         # diarization_mic_seg2.json → embeddings_mic_seg2.json
         stem = diar_path.stem  # e.g. "diarization_sys_seg2"
-        emb_stem = stem.replace("diarization_", "embeddings_", 1)
-        emb_path = session_dir / f"{emb_stem}.json"
+        emb_stem = stem.replace(
+            "diarization_",  # layout-ok: text: family-prefix stem rewrite
+            "embeddings_",  # layout-ok: text: family-prefix stem rewrite
+            1,
+        )
+        emb_path = diar_path.with_name(f"{emb_stem}.json")
 
         if not emb_path.exists():
             log.debug("Missing embeddings sidecar: %s", emb_path)

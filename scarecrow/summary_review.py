@@ -26,6 +26,12 @@ from scarecrow.pipeline import (
     NativePipelineIncompleteError,
 )
 from scarecrow.recording_document import RecordingDocumentError
+from scarecrow.session_layout import (
+    RECORDING_DOCUMENT,
+    SUMMARY_REVIEW,
+    SUMMARY_VERSIONS,
+    recording_of_state_entry,
+)
 from scarecrow.summary_review_unified import (
     UnifiedReviewOutcome as UnifiedReviewOutcome,
 )
@@ -36,7 +42,7 @@ from scarecrow.summary_review_unified import (
 
 log = logging.getLogger(__name__)
 
-SUMMARY_REVIEW_FILENAME = "summary_review.json"
+SUMMARY_REVIEW_FILENAME = SUMMARY_REVIEW.name
 GENERATED_SUMMARY_FILENAME = "summary.generated.md"
 REVIEW_PROMPT = "Review the summary and tasks"
 CORRECTION_FAILED = "correction_failed"
@@ -44,12 +50,18 @@ CORRECTION_FAILED = "correction_failed"
 
 def summary_review_path(session_dir: Path) -> Path:
     """Return the persisted summary review metadata path for a session."""
-    return session_dir / SUMMARY_REVIEW_FILENAME
+    return SUMMARY_REVIEW.at(session_dir)
 
 
 def generated_summary_path(session_dir: Path) -> Path:
     """Return the raw generated-summary path for a session."""
     return session_dir / GENERATED_SUMMARY_FILENAME
+
+
+def _in_version_bundle(summary_path: Path) -> bool:
+    """Whether the path lies inside a published summary version bundle."""
+    parts = summary_path.resolve().parts
+    return SUMMARY_VERSIONS.name in parts  # layout-ok: name: bundle detection
 
 
 def load_summary_review(session_dir: Path) -> dict[str, Any] | None:
@@ -168,10 +180,11 @@ def _review_root(summary_path, store, recording_id):
 
         freeze_parent(root, summary_path)
         return root
-    if summary_path.parent.parent.name == "summary_versions":
+    bundle_root = summary_path.parent.parent
+    if bundle_root.name == SUMMARY_VERSIONS.name:  # layout-ok: name: bundle detection
         from scarecrow.summarizer.versions import read_summary_version
 
-        root = summary_path.parent.parent.parent
+        root = recording_of_state_entry(bundle_root)
         read_summary_version(root, summary_path.parent.name)
         return root
     return summary_path.parent
@@ -216,7 +229,7 @@ def _human_child(
         raise NativePipelineIncompleteError("human revision publication incomplete")
     root = store.validate_address(recording_id)
     return (
-        root / "summary_versions" / outcome.version.version_id / "summary.md",
+        SUMMARY_VERSIONS.at(root) / outcome.version.version_id / "summary.md",
         outcome.selection,
     )
 
@@ -240,12 +253,12 @@ def prompt_for_summary_version_review(
     if (
         all(v is None for v in (store, recording_id, expected_revision, admission_id))
         and not select
-        and "summary_versions" not in summary_path.resolve().parts
+        and not _in_version_bundle(summary_path)
         and (
             legacy
-            or not any(
-                (summary_path.parent / name).exists()
-                for name in ("recording_document.json", "summary.generated.md")
+            or not (
+                RECORDING_DOCUMENT.at(summary_path.parent).exists()
+                or (summary_path.parent / "summary.generated.md").exists()
             )
         )
     ):
@@ -383,12 +396,12 @@ def review_summary_version_with_decision(
     if (
         all(v is None for v in (store, recording_id, expected_revision, admission_id))
         and not select
-        and "summary_versions" not in summary_path.resolve().parts
+        and not _in_version_bundle(summary_path)
         and (
             legacy
-            or not any(
-                (summary_path.parent / name).exists()
-                for name in ("recording_document.json", "summary.generated.md")
+            or not (
+                RECORDING_DOCUMENT.at(summary_path.parent).exists()
+                or (summary_path.parent / "summary.generated.md").exists()
             )
         )
     ):

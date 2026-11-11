@@ -24,6 +24,7 @@ import numpy as np
 
 from scarecrow import gap_fills as store
 from scarecrow.roster_replay import STT_RATE
+from scarecrow.session_layout import STT_GAPS
 from scarecrow.turn_audio_map import build_turn_audio_map
 
 log = logging.getLogger(__name__)
@@ -405,7 +406,7 @@ def run_after_stop_hook(
 ) -> GapFillOutcome | None:
     """Post-session entry point: never raises, returns None on any failure."""
     try:
-        if not (Path(session_dir) / "stt_gaps.json").is_file():
+        if not STT_GAPS.at(Path(session_dir)).is_file():
             return None
         outcome = run_gap_fill(
             session_dir,

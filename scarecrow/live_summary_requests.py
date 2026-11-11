@@ -7,6 +7,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from scarecrow import session_layout as layout
 from scarecrow.live_summary_context import (
     MAX_CONTEXT_REWRITES,
 )
@@ -47,7 +48,9 @@ MAX_SYSTEMATIC_BACKOFF_SECONDS = 30.0
 # text; it still quarantines after the last attempt but raises a typed warning.
 SYSTEMATIC_REJECTIONS = frozenset({"invalid_section_shape"})
 WARNING_VALIDATION_REJECTED = "summary_validation_rejected"
-SEED_FILENAME = "live_summary_seed.json"
+# Name alias kept for test imports; source code routes the path through
+# session_layout so a state-directory move needs no change here.
+SEED_FILENAME = layout.LIVE_SUMMARY_SEED.name
 # A structural reply stops only its own request kind; the child keeps serving.
 KIND_WARNINGS = {
     "summary": "summary_unavailable",

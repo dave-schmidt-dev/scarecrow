@@ -23,6 +23,7 @@ from .recording_document import (
 from .recording_document_history import state_at
 from .recording_document_mutations import require_guards
 from .recording_document_projection import SUMMARY_KEY, project_recording_document
+from .session_layout import SUMMARY_VERSIONS
 
 _processing_lease = ContextVar("summary_processing_lease", default=None)
 
@@ -221,7 +222,7 @@ def select_summary_version(
             doc.is_read_only and not owns_processing_lease(session, doc)
         ):
             raise DocumentReadOnlyError("summary selection requires editable document")
-        root = session / "summary_versions"
+        root = SUMMARY_VERSIONS.at(session)
         bundle = root / version_id
         if root.is_symlink() or bundle.is_symlink():
             raise DocumentValidationError("symlink summary bundle")

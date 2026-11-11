@@ -22,6 +22,7 @@ import struct
 from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_bytes, fsync_directory, full_fsync
+from scarecrow.session_layout import WAV_SALVAGE
 
 from .audio_layout import (
     durable_wav_capture_layout,
@@ -29,7 +30,7 @@ from .audio_layout import (
     wav_is_durably_closed_and_readable,
 )
 
-RECORD_NAME = ".wav-salvage.json"
+RECORD_NAME = WAV_SALVAGE.name
 RECORD_SCHEMA = "scarecrow.wav_salvage.v1"
 _CAPTURE_WAV = re.compile(r"audio(?:_sys)?(?:_seg[1-9][0-9]*)?\.wav\Z")
 _MAX_HEADER = 4096
@@ -159,7 +160,7 @@ def salvage_interrupted_wavs(session_dir: Path) -> bool:
     salvage record is never salvaged twice.
     """
     directory = Path(session_dir)
-    record_path = directory / RECORD_NAME
+    record_path = WAV_SALVAGE.at(directory)
     if directory.is_symlink() or record_path.exists() or record_path.is_symlink():
         return False
     plans = []
@@ -204,7 +205,10 @@ def salvage_interrupted_wavs(session_dir: Path) -> bool:
         for plan in reversed(touched):
             _restore(directory, plan)
         record_path.unlink()
+        # The restored WAVs sit in the recording root; the record may not.
         fsync_directory(directory)
+        if record_path.parent != directory:
+            fsync_directory(record_path.parent)
     except OSError:
         # The record stays: it holds every original byte for manual repair.
         log.error("WAV salvage rollback failed in %s", directory, exc_info=True)

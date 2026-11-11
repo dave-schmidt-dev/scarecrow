@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from scarecrow.session_layout import NATIVE_DECISIONS
+
 _ACTIONS = frozenset({"accept", "edit"})
 _OWNER_LINE = re.compile(r"\((?P<owner>[^()]+)\)\s+(?P<text>\S.*)")
 _LEGACY_REVIEW_ID = re.compile(r"review-[0-9a-f]{64}")
@@ -185,10 +187,9 @@ def supersede_legacy_review_requests(session_dir: Path, superseded_by: str):
     longer replays it. Resolved pre-A1 answers stay put: no v2 id matches them.
     Returns the withdrawn request ids.
     """
-    from scarecrow.decision_runtime import DurableDecisionAdapter
     from scarecrow.native_runtime.summary_admission import atomic_json
 
-    journal = session_dir / DurableDecisionAdapter.JOURNAL_DIR
+    journal = NATIVE_DECISIONS.at(session_dir)
     withdrawn: list[str] = []
     for path in sorted(journal.glob("review-*.json")) if journal.is_dir() else ():
         if not _LEGACY_REVIEW_ID.fullmatch(path.stem):

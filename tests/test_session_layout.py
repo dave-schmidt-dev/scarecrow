@@ -19,6 +19,7 @@ from scarecrow.session_layout import (
     embeddings_path,
     is_within_recording,
     open_state_dir_fd,
+    recording_of_state_entry,
     resolve_relative,
     state_dir,
     state_glob,
@@ -219,3 +220,12 @@ def test_resolve_relative_routes_state_under_state_dir(tmp_path):
 
     flat = _make_recording(tmp_path / "flat-area")
     assert resolve_relative(flat, "speakers.json") == flat / "speakers.json"
+
+
+def test_recording_of_state_entry_is_layout_independent(tmp_path):
+    hidden = _make_recording(tmp_path, hidden=True)
+    bundle_root = hidden / STATE_DIR_NAME / "summary_versions"
+    assert recording_of_state_entry(bundle_root) == hidden
+
+    flat = _make_recording(tmp_path / "flat-area")
+    assert recording_of_state_entry(flat / "summary_versions") == flat

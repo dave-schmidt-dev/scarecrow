@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
+from scarecrow.session_layout import ARCHIVE_SPANS, SUPPORT_AUDIO_PREFIX
+
 log = logging.getLogger("scarecrow.diarizer")
 
 
@@ -24,7 +26,7 @@ def _prepare_mono_audio(
     info = sf.info(str(audio_path))
     stem = audio_path.stem
     gain_entry = None
-    is_mic = "_sys" not in stem and not stem.startswith("aec_near_input")
+    is_mic = "_sys" not in stem and not stem.startswith(SUPPORT_AUDIO_PREFIX)
     if is_mic:
         sdir = audio_path.parent
         try:
@@ -35,7 +37,7 @@ def _prepare_mono_audio(
                 resolve_archive_asset,
             )
 
-            reg_path = sdir / "archive_spans.json"
+            reg_path = ARCHIVE_SPANS.at(sdir)
             if reg_path.exists():
                 from scarecrow.poststop_speaker_reconciliation import (
                     archive_recording_id,

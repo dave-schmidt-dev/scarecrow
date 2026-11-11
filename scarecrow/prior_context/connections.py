@@ -22,12 +22,12 @@ from scarecrow.prior_context.signature import read_cached
 from scarecrow.prior_context.store import (
     CONFIRMED,
     DENIED,
-    FILENAME,
     MAX_TITLE_CHARS,
     Link,
     read_links_with_status,
 )
 from scarecrow.prior_context.title import recording_date, recording_title
+from scarecrow.session_layout import PRIOR_CONTEXT
 
 MAX_EFFECTIVE_ROWS = 200
 _PATH_HINT_CACHE_LIMIT = 512
@@ -223,7 +223,7 @@ def _ancestor_fingerprint(path: Path) -> tuple | None:
     except OSError:
         return None
     try:
-        sidecar = (path / FILENAME).lstat()
+        sidecar = PRIOR_CONTEXT.at(path).lstat()
         sidecar_stat = (sidecar.st_size, sidecar.st_mtime_ns, sidecar.st_ino)
     except FileNotFoundError:
         sidecar_stat = None

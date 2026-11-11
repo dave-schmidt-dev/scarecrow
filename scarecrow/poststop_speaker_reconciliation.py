@@ -15,6 +15,7 @@ from .session.archive_spans import (
     resolve_archive_asset,
 )
 from .session.archive_turn_spans import iter_archive_turn_spans
+from .session_layout import SPEAKER_OPS, resolve_relative
 from .source_sample_clock import ClockEnvelope, canonical_digest
 
 
@@ -174,14 +175,13 @@ def qualified_archive_turns(session_dir, recording_id, entries):
 def _live_identities(session, entries):
     """Use only durable, resolved live identities; placeholders never seed names."""
     from .live_speaker_labels import (
-        JOURNAL_FILENAME,
         fold,
         speaker_entries,
         validate_op,
     )
     from .recording_voice_assignments import live_journal_view
 
-    raw = _read_file_safe(session / JOURNAL_FILENAME, max_bytes=2 * 1024 * 1024)
+    raw = _read_file_safe(SPEAKER_OPS.at(session), max_bytes=2 * 1024 * 1024)
     ops = []
     for line in raw.splitlines():
         if line.strip():
@@ -402,8 +402,10 @@ def _run_receipts(session, spans):
         key = (ctx["source"], ctx["segment_id"])
         if key in receipts:
             continue
+        # Segment ids are strings here, so the name is built as text.
         suffix = "" if key[1] == "1" else "_seg" + key[1]
-        path = session / ("diarization_" + key[0] + suffix + ".json")
+        prefix = "diarization_"  # layout-ok: text: family prefix for a string id
+        path = resolve_relative(session, prefix + key[0] + suffix + ".json")
         try:
             data = json.loads(_read_file_safe(path))
             receipt = data["archive_reconciliation"]

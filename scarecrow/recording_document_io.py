@@ -14,7 +14,6 @@ from pathlib import Path
 from .atomic_io import atomic_write_bytes
 from .recording_document import (
     MAX_DOCUMENT_BYTES,
-    RECORDING_DOCUMENT_FILENAME,
     SUPPORTED_DOCUMENT_VERSIONS,
     DocumentCapacityError,
     DocumentCorruptError,
@@ -22,10 +21,20 @@ from .recording_document import (
     DocumentValidationError,
     RecordingDocumentError,
 )
+from .session_layout import (
+    ARCHIVE_TURN_SPANS,
+    ARCHIVE_TURN_SPANS_INCOMPLETE,
+    RECORDING_DOCUMENT,
+    RECORDING_DOCUMENT_PREVIOUS,
+    SPEAKERS_SEGMENTS,
+    document_predecessor_path,
+    open_state_dir_fd,
+    state_glob,
+)
 
 # The last parseable generation, kept so one bad write cannot strand every
 # human correction. Loading never promotes it: it is shown read-only.
-PREVIOUS_GENERATION_FILENAME = ".recording_document.previous.json"
+PREVIOUS_GENERATION_FILENAME = RECORDING_DOCUMENT_PREVIOUS.name
 
 
 def _read_file_safe(path: Path, max_bytes: int = MAX_DOCUMENT_BYTES) -> bytes:
@@ -64,8 +73,8 @@ def _read_file_safe(path: Path, max_bytes: int = MAX_DOCUMENT_BYTES) -> bytes:
 def has_retained_upgrade(session_dir: Path) -> bool:
     """Detect only the two known bounded predecessor artifacts, including links."""
     return any(
-        (session_dir / f".recording_document.v{version}.previous.json").exists()
-        or (session_dir / f".recording_document.v{version}.previous.json").is_symlink()
+        document_predecessor_path(session_dir, version).exists()
+        or document_predecessor_path(session_dir, version).is_symlink()
         for version in (1, 2)
     )
 
@@ -77,13 +86,11 @@ def read_sidecar_or_recovery(session_dir: Path) -> bytes | None:
     edits may have existed, so only an owner-managed recovery can choose state.
     """
     try:
-        return _read_file_safe(session_dir / RECORDING_DOCUMENT_FILENAME)
+        return _read_file_safe(RECORDING_DOCUMENT.at(session_dir))
     except FileNotFoundError:
         for version in (2, 1):
             try:
-                prior = _read_file_safe(
-                    session_dir / f".recording_document.v{version}.previous.json"
-                )
+                prior = _read_file_safe(document_predecessor_path(session_dir, version))
             except FileNotFoundError:
                 continue
             from .recording_document import parse_sidecar_data
@@ -102,7 +109,7 @@ def read_previous_generation(session_dir: Path) -> bytes | None:
     from .recording_document import parse_sidecar_data
 
     try:
-        raw = _read_file_safe(session_dir / PREVIOUS_GENERATION_FILENAME)
+        raw = _read_file_safe(RECORDING_DOCUMENT_PREVIOUS.at(session_dir))
         parse_sidecar_data(raw, session_dir.name)
     except (FileNotFoundError, RecordingDocumentError):
         return None
@@ -119,17 +126,19 @@ def _retain_previous_generation(session_dir: Path, directory: int) -> None:
     from .recording_document import parse_sidecar_data
 
     try:
-        prior = _read_file_safe(session_dir / RECORDING_DOCUMENT_FILENAME)
+        prior = _read_file_safe(RECORDING_DOCUMENT.at(session_dir))
     except FileNotFoundError:
         return
     try:
         parse_sidecar_data(prior)
     except RecordingDocumentError:
         return
-    staged = f".{PREVIOUS_GENERATION_FILENAME}.{uuid.uuid4().hex}.tmp"
+    sidecar = RECORDING_DOCUMENT.name  # layout-ok: name: sidecar leaf name
+    previous = RECORDING_DOCUMENT_PREVIOUS.name  # layout-ok: name: previous leaf
+    staged = f".{previous}.{uuid.uuid4().hex}.tmp"
     try:
         os.link(
-            RECORDING_DOCUMENT_FILENAME,
+            sidecar,
             staged,
             src_dir_fd=directory,
             dst_dir_fd=directory,
@@ -137,14 +146,12 @@ def _retain_previous_generation(session_dir: Path, directory: int) -> None:
         )
     except OSError:
         # Filesystems without hard links get a durable copy instead.
-        atomic_write_bytes(
-            PREVIOUS_GENERATION_FILENAME, prior, mode=0o600, dir_fd=directory
-        )
+        atomic_write_bytes(previous, prior, mode=0o600, dir_fd=directory)
         return
     try:
         os.replace(
             staged,
-            PREVIOUS_GENERATION_FILENAME,
+            previous,
             src_dir_fd=directory,
             dst_dir_fd=directory,
         )
@@ -160,19 +167,22 @@ def _write_sidecar_atomic(
     encoded = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
     if len(encoded) > MAX_DOCUMENT_BYTES:
         raise DocumentCapacityError("resulting document exceeds maximum byte budget")
-    directory = os.open(session_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    recording_fd = os.open(session_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        directory = open_state_dir_fd(recording_fd)
+    finally:
+        os.close(recording_fd)
+    sidecar = RECORDING_DOCUMENT.name  # layout-ok: name: sidecar leaf name
     try:
         try:
-            existing = os.stat(
-                RECORDING_DOCUMENT_FILENAME, dir_fd=directory, follow_symlinks=False
-            )
+            existing = os.stat(sidecar, dir_fd=directory, follow_symlinks=False)
             if not stat.S_ISREG(existing.st_mode):
                 raise DocumentValidationError("sidecar must be a regular file")
         except FileNotFoundError:
             pass
         if payload.get("version") == 3:
             try:
-                prior = _read_file_safe(session_dir / RECORDING_DOCUMENT_FILENAME)
+                prior = _read_file_safe(RECORDING_DOCUMENT.at(session_dir))
             except FileNotFoundError:
                 prior = None
             if prior is not None:
@@ -184,9 +194,11 @@ def _write_sidecar_atomic(
                     from .recording_document import parse_sidecar_data
 
                     parse_sidecar_data(prior)
-                    backup = f".recording_document.v{envelope['version']}.previous.json"
+                    backup_path = document_predecessor_path(
+                        session_dir, envelope["version"]
+                    )
                     try:
-                        saved = _read_file_safe(session_dir / backup)
+                        saved = _read_file_safe(backup_path)
                     except FileNotFoundError:
                         saved = None
                     if saved is not None and saved != prior:
@@ -194,10 +206,15 @@ def _write_sidecar_atomic(
                             "upgrade predecessor differs from retained backup"
                         )
                     if saved is None:
-                        atomic_write_bytes(backup, prior, mode=0o600, dir_fd=directory)
+                        atomic_write_bytes(
+                            backup_path.name,
+                            prior,
+                            mode=0o600,
+                            dir_fd=directory,
+                        )
         _retain_previous_generation(session_dir, directory)
         atomic_write_bytes(
-            RECORDING_DOCUMENT_FILENAME,
+            sidecar,
             encoded,
             mode=0o600,
             dir_fd=directory,
@@ -445,11 +462,13 @@ def load_source_entries(session_dir: Path):
         raise DocumentCorruptError(f"could not read transcript.jsonl: {exc}") from exc
 
     source, entries = parse_source_entries(transcript_bytes)
-    from .session.archive_turn_spans import JOURNAL_NAME
 
     if any(
-        (session_dir / name).exists() or (session_dir / name).is_symlink()
-        for name in (JOURNAL_NAME, JOURNAL_NAME + ".incomplete")
+        path.exists() or path.is_symlink()
+        for path in (
+            ARCHIVE_TURN_SPANS.at(session_dir),
+            ARCHIVE_TURN_SPANS_INCOMPLETE.at(session_dir),
+        )
     ):
         from .poststop_speaker_reconciliation import bind_archive_memberships
 
@@ -587,11 +606,8 @@ def display_segments_of(source: str) -> dict:
 
 def load_display_evidence(session_dir: Path) -> dict:
     """Load legacy display inputs without promoting them to membership evidence."""
-    from .session.archive_turn_spans import JOURNAL_NAME
-
-    if (session_dir / JOURNAL_NAME).exists() or (
-        session_dir / JOURNAL_NAME
-    ).is_symlink():
+    journal = ARCHIVE_TURN_SPANS.at(session_dir)
+    if journal.exists() or journal.is_symlink():
         from .poststop_speaker_reconciliation import reconcile_recording
 
         receipt = reconcile_recording(session_dir, session_dir.name)
@@ -606,13 +622,18 @@ def load_display_evidence(session_dir: Path) -> dict:
     source = _read_file_safe(session_dir / "transcript.jsonl").decode("utf-8")
     display_segments = display_segments_of(source)
     sidecars = {}
-    paths = sorted(session_dir.glob("diarization_*.json"))
+    paths = sorted(
+        state_glob(
+            session_dir,
+            "diarization_*.json",  # layout-ok: inside: family glob
+        )
+    )
     if len(paths) > 256:
         raise DocumentCapacityError("too many diarization display sidecars")
     for path in paths:
         stem = path.stem
         parts = stem.split("_seg")
-        channel = parts[0].removeprefix("diarization_")
+        channel = parts[0].partition("_")[2]
         if channel not in {"mic", "sys"}:
             continue
         try:
@@ -628,5 +649,5 @@ def load_display_evidence(session_dir: Path) -> dict:
     return {
         "display_segments": display_segments,
         "sidecars": sidecars,
-        "segment_map_present": (session_dir / "speakers_segments.json").exists(),
+        "segment_map_present": SPEAKERS_SEGMENTS.at(session_dir).exists(),
     }

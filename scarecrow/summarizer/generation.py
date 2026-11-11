@@ -14,6 +14,7 @@ from pathlib import Path
 
 from scarecrow.atomic_io import fsync_directory
 from scarecrow.recording_document import RecordingDocumentError
+from scarecrow.session_layout import SUMMARY_REQUESTS, SUMMARY_VERSIONS, state_dir
 
 from .attempt_lease import (
     acquire_lease,
@@ -74,11 +75,11 @@ class GenerationOutcome:
 
 
 def _journal(session: Path, admission_id: str) -> RequestJournal:
-    root = session / "summary_requests"
+    root = SUMMARY_REQUESTS.at(session)
     if root.is_symlink():
         raise ValueError("journal_root_symlink")
     root.mkdir(mode=0o700, exist_ok=True)
-    fsync_directory(session)
+    fsync_directory(state_dir(session))
     return RequestJournal(root / (safe_id(admission_id) + ".jsonl"))
 
 
@@ -148,7 +149,7 @@ def generate_summary_version(
     session = store.validate_address(value["recording_id"])
     journal = _journal(session, value["admission_id"])
     version_id = value["admission_id"]
-    target = session / "summary_versions" / version_id
+    target = SUMMARY_VERSIONS.at(session) / version_id
     if target.exists() or target.is_symlink():
         version = read_summary_version(session, version_id)
         if version.manifest["binding_digest"] != admission.sha256:

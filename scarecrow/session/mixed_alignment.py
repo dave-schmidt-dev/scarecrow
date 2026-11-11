@@ -41,9 +41,10 @@ from itertools import pairwise
 from pathlib import Path
 
 from scarecrow.session.archive_spans import atomic_json
+from scarecrow.session_layout import MIXED_ALIGNMENT
 from scarecrow.source_clock_stamp import GAP_THRESHOLD_NS, NS_PER_S
 
-MIXED_NAME = "mixed_alignment.json"
+MIXED_NAME = MIXED_ALIGNMENT.name
 MIXED_SCHEMA = "scarecrow.mixed_alignment.v1"
 # Largest Mic-versus-System timing difference accepted for one constant offset.
 MIXED_TOLERANCE_NS = 20_000_000
@@ -167,7 +168,7 @@ def publish_mixed_alignment(session_dir, recording_id, assets, entries) -> None:
     A stale verdict must never outlive the registry it was derived from, so a
     failed write deletes any earlier file before re-raising.
     """
-    path = Path(session_dir) / MIXED_NAME
+    path = MIXED_ALIGNMENT.at(Path(session_dir))
     try:
         atomic_json(path, derive_mixed_alignment(recording_id, assets, entries))
     except Exception:

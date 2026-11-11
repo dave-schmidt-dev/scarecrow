@@ -8,6 +8,8 @@ verified re-export child, so no completed bundle is ever modified.
 
 from __future__ import annotations
 
+from scarecrow.session_layout import SUMMARY_VERSIONS
+
 from .generation import GenerationOutcome
 from .postprocess import DERIVATIVE_NAMES
 from .targeted_edits import reexport_summary_version
@@ -47,7 +49,7 @@ def ensure_version_derivatives(
     if not has_deferred_derivatives(version.manifest):
         return GenerationOutcome(version, "unselected", "ok")
     child_id = version_id[: 128 - len(SUFFIX)] + SUFFIX
-    if (session / "summary_versions" / child_id).is_dir():
+    if (SUMMARY_VERSIONS.at(session) / child_id).is_dir():
         # A later call (perhaps at a newer document revision) reuses the
         # verified child; re-admitting would collide on ``expected_revision``.
         child = read_summary_version(session, child_id)

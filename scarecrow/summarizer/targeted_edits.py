@@ -5,6 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from scarecrow.session_layout import (
+    SUMMARY_VERSIONS,
+    is_within_recording,
+)
+
 from .footer import _split_summary_footer, log
 from .generation import (
     GenerationAdmission,
@@ -144,7 +149,7 @@ def apply_targeted_edits(
     )
     if outcome.version is None or outcome.code != "ok":
         return None
-    return session_dir / "summary_versions" / outcome.version.version_id / "summary.md"
+    return SUMMARY_VERSIONS.at(session_dir) / outcome.version.version_id / "summary.md"
 
 
 def freeze_parent(session: Path, summary_path: Path) -> tuple[str, dict]:
@@ -156,7 +161,7 @@ def freeze_parent(session: Path, summary_path: Path) -> tuple[str, dict]:
         raise ValueError("parent_symlink")
     resolved = summary_path.resolve(strict=True)
     session = session.resolve(strict=True)
-    if resolved.parent.parent == session / "summary_versions":
+    if resolved.parent.parent == SUMMARY_VERSIONS.at(session):
         version = read_summary_version(session, resolved.parent.name)
         if resolved.name != "summary.md":
             raise ValueError("invalid_parent_summary")
@@ -166,7 +171,7 @@ def freeze_parent(session: Path, summary_path: Path) -> tuple[str, dict]:
             "manifest_digest": digest(version.manifest_json),
             "summary_digest": digest(version.summary_bytes),
         }
-    if resolved.parent != session:
+    if not is_within_recording(session, resolved):
         raise ValueError("parent_outside_recording")
     raw = _read_regular(resolved)
     return raw.decode(), {"origin": "unknown-legacy", "summary_digest": digest(raw)}
@@ -267,7 +272,7 @@ def publish_nonmodel_revision(
             or value.get("expected_revision") != expected_revision
         ):
             raise ValueError("admission_collision")
-        target = session / "summary_versions" / admission_id
+        target = SUMMARY_VERSIONS.at(session) / admission_id
         if target.exists() or target.is_symlink():
             version = read_summary_version(session, admission_id)
             if version.manifest["binding_digest"] != digest(canonical(value)):
@@ -306,7 +311,7 @@ def publish_nonmodel_revision(
         value["source_provenance"] = source_provenance
     journal = _journal(session, admission_id)
     binding = digest(canonical(value))
-    target = session / "summary_versions" / admission_id
+    target = SUMMARY_VERSIONS.at(session) / admission_id
     if target.exists() or target.is_symlink():
         version = read_summary_version(session, admission_id)
         if version.manifest["binding_digest"] != binding:
@@ -404,7 +409,7 @@ def reexport_summary_version(
     from .versions import _read_regular
 
     session = store.validate_address(recording_id)
-    path = session / "summary_versions" / safe_id(version_id) / "summary.md"
+    path = SUMMARY_VERSIONS.at(session) / safe_id(version_id) / "summary.md"
     summary, parent = freeze_parent(session, path)
     frozen_input = json.loads(_read_regular(path.parent / "input.json"))
     return publish_nonmodel_revision(

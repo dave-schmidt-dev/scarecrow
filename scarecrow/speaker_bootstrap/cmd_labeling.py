@@ -5,9 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from scarecrow import config as _cfg
-from scarecrow.diarizer import (
-    _SEG_OVERRIDES_FILENAME,
-)
+from scarecrow.session_layout import SPEAKERS_SEGMENTS
 from scarecrow.speaker_library import (
     SpeakerLibrary,
 )
@@ -35,7 +33,7 @@ def _discover_pending_label_sessions(recordings_dir: Path) -> list[Path]:
     candidates = discover_sessions(recordings_dir)
     pending: list[Path] = []
     for sess in candidates:
-        if (sess / _SEG_OVERRIDES_FILENAME).exists():
+        if SPEAKERS_SEGMENTS.at(sess).exists():
             continue
         if has_coherent_artifacts(sess, _CURRENT_MODEL):
             pending.append(sess)

@@ -18,13 +18,14 @@ from scarecrow.mic_speaker_defaults import (
     normalize_mic_speaker_default_identity,
     normalize_mic_speaker_defaults,
 )
+from scarecrow.session_layout import NATIVE_PROCESSING_CONTROL
 
 RUNTIME_PROTOCOL = "scarecrow.native.runtime"
 RUNTIME_VERSION = 1
 DEFAULT_EVENT_CAPACITY = 256
 MAX_EVENT_TEXT = 16_384
 MAX_DECISION_WAIT_SECONDS = 300.0
-PROCESSING_CONTROL_FILENAME = ".native-processing-control.json"
+PROCESSING_CONTROL_FILENAME = NATIVE_PROCESSING_CONTROL.name
 PROCESSING_STEP_HEARTBEAT_SECONDS = 5.0
 MAX_PROCESSING_STEP_TEXT = 200
 

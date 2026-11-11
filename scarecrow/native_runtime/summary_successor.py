@@ -8,6 +8,7 @@ from scarecrow.recording_document import (
     DocumentRevisionConflictError,
     DocumentSourceConflictError,
 )
+from scarecrow.session_layout import NATIVE_PIPELINE
 from scarecrow.speaker_review_successor import (
     _review_actions_after,
     speaker_review_inputs_preserved,
@@ -63,7 +64,7 @@ def finalize_speaker_admission(store, session: str, admission: GenerationAdmissi
 
             from scarecrow.summarizer.versions import _read_regular
 
-            checkpoint = json.loads(_read_regular(address / ".native-pipeline.json"))
+            checkpoint = json.loads(_read_regular(NATIVE_PIPELINE.at(address)))
             retry_match = RETRY_SUFFIX.search(value["admission_id"])
             original_id = (
                 value["admission_id"][: retry_match.start()]

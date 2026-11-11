@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_text
+from scarecrow.session_layout import SPEAKERS, SPEAKERS_SEGMENTS
 
 from .diar_pipeline import log
 
@@ -13,12 +14,12 @@ from .diar_pipeline import log
 # Per-session overrides (review-pass output)
 # ---------------------------------------------------------------------------
 
-_OVERRIDES_FILENAME = "speakers.json"
+_OVERRIDES_FILENAME = SPEAKERS.name
 _OVERRIDES_VERSION = 1
 
 
 def _overrides_path(session_dir: Path) -> Path:
-    return session_dir / _OVERRIDES_FILENAME
+    return SPEAKERS.at(session_dir)
 
 
 def load_speaker_overrides(session_dir: Path) -> dict[str, str] | None:
@@ -42,7 +43,7 @@ def load_speaker_overrides(session_dir: Path) -> dict[str, str] | None:
     return filtered or None
 
 
-_SEG_OVERRIDES_FILENAME = "speakers_segments.json"
+_SEG_OVERRIDES_FILENAME = SPEAKERS_SEGMENTS.name
 _SEG_OVERRIDES_VERSION = 1
 
 
@@ -60,7 +61,7 @@ def _load_segment_overrides(session_dir: Path, segment: int) -> dict[str, str] |
     Returns:
         A ``{label: name}`` mapping for this segment, or ``None`` if unavailable.
     """
-    path = session_dir / _SEG_OVERRIDES_FILENAME
+    path = SPEAKERS_SEGMENTS.at(session_dir)
     if not path.exists():
         return None
     try:
@@ -86,7 +87,7 @@ def save_segment_overrides(
         segments_provenance: Mapping ``{seg_str: {label: name}}`` to persist.
     """
     payload = {"version": _SEG_OVERRIDES_VERSION, "segments": segments_provenance}
-    path = session_dir / _SEG_OVERRIDES_FILENAME
+    path = SPEAKERS_SEGMENTS.at(session_dir)
     atomic_write_text(path, json.dumps(payload, indent=2))
 
 

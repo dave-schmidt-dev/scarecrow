@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from scarecrow.atomic_io import atomic_write_bytes
 from scarecrow.runtime_protocol import DecisionKind, DecisionRequest, DecisionResult
+from scarecrow.session_layout import NATIVE_DECISIONS
 
 log = logging.getLogger(__name__)
 
@@ -256,7 +257,7 @@ class QueueDecisionAdapter(DecisionAdapter):
 class DurableDecisionAdapter(QueueDecisionAdapter):
     """Queue adapter with an atomic per-session request journal."""
 
-    JOURNAL_DIR = ".native-decisions"
+    JOURNAL_DIR = NATIVE_DECISIONS.name  # layout-ok: name: test-facing alias
 
     def _expire_request_locked(self, request_id: str) -> None:
         journal = self._journal_dir
@@ -285,7 +286,7 @@ class DurableDecisionAdapter(QueueDecisionAdapter):
 
     def bind_session(self, session_dir: Path | str) -> None:
         """Bind and load unresolved requests left by an earlier process."""
-        journal = Path(session_dir) / self.JOURNAL_DIR
+        journal = NATIVE_DECISIONS.at(Path(session_dir))
         journal.mkdir(parents=True, exist_ok=True)
         (journal / "resolved").mkdir(exist_ok=True)
         stale_futures: tuple[Future[DecisionResult], ...] = ()

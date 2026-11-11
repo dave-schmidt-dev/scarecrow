@@ -35,11 +35,12 @@ from scarecrow.session.archive_spans import (
     atomic_json,
     canonical_asset_id,
 )
+from scarecrow.session_layout import CAPTURE_GAIN, SUPPORT_AUDIO_PREFIX
 from scarecrow.source_sample_clock import canonical_digest
 
 log = logging.getLogger(__name__)
 
-CAPTURE_GAIN_NAME = "capture_gain.json"
+CAPTURE_GAIN_NAME = CAPTURE_GAIN.name
 CAPTURE_GAIN_SCHEMA = "scarecrow.capture_gain.v1"
 MAX_GAIN_BYTES = MAX_REGISTRY_BYTES
 MAX_GAIN_SPANS = 4096
@@ -151,7 +152,7 @@ def publish_capture_gain(
 ) -> None:
     """Atomically commit the capture gain sidecar for all finished assets."""
     atomic_json(
-        Path(session_dir) / CAPTURE_GAIN_NAME,
+        CAPTURE_GAIN.at(Path(session_dir)),
         {
             "schema": CAPTURE_GAIN_SCHEMA,
             "recording_id": recording_id,
@@ -217,7 +218,7 @@ def load_capture_gain(
 
     Raises ArchiveSpanError on malformed, forged, or mismatched metadata.
     """
-    path = Path(session_dir) / CAPTURE_GAIN_NAME
+    path = CAPTURE_GAIN.at(Path(session_dir))
     if not path.exists() and not path.is_symlink():
         return None
     if not path.is_file():
@@ -312,7 +313,7 @@ def apply_capture_gain_to_range(
     if range_item.get("source") != "mic":
         return samples
     stem = canonical_asset_id(range_item.get("audio_asset_id", ""))
-    if stem.startswith("aec_near_input"):
+    if stem.startswith(SUPPORT_AUDIO_PREFIX):
         return samples
     if not capture_gain_entries or stem not in capture_gain_entries:
         return samples

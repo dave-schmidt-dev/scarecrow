@@ -10,8 +10,8 @@ import json
 import logging
 import re
 from collections import OrderedDict
-from pathlib import Path
 
+from scarecrow import session_layout as layout
 from scarecrow.atomic_io import atomic_write_text
 from scarecrow.live_summary_requests import Request, StructuralError
 from scarecrow.live_transcript_windows import (
@@ -168,7 +168,7 @@ class LiveTranscriptFormatMixin:
         """Continue the per-recording sequence across runtime restarts, not content."""
         if self._format_emit is None:
             return
-        path = self._session_dir / "live_transcript_format.json"
+        path = layout.LIVE_TRANSCRIPT_FORMAT.at(self._session_dir)
         try:
             with path.open("rb") as handle:
                 data = json.loads(handle.read(MAX_CACHE_BYTES + 8192))
@@ -361,7 +361,7 @@ class LiveTranscriptFormatMixin:
         if self._session_dir is None:
             return
         atomic_write_text(
-            Path(self._session_dir) / "live_transcript_format.json",
+            layout.LIVE_TRANSCRIPT_FORMAT.at(self._session_dir),
             json.dumps(
                 self.format_snapshot(), ensure_ascii=False, separators=(",", ":")
             ),

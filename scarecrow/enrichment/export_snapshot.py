@@ -12,13 +12,17 @@ from scarecrow.recording_document import (
     DocumentConflictError,
     DocumentValidationError,
 )
+from scarecrow.session_layout import (
+    ENRICHMENT,
+    ENRICHMENT_CATALOG_SNAPSHOT,
+    open_state_dir_fd,
+)
 
 from .catalog import CATALOG_FILENAME, _parse_catalog
 from .codec import parse_enrichment_document
 from .matching import is_exact_alias_span, project_reference
-from .persistence import FROZEN_FILENAME, MAX_FROZEN_BYTES
+from .persistence import MAX_FROZEN_BYTES
 from .sources import from_row
-from .store import SIDECAR_FILENAME
 from .validation import (
     MAX_CATALOG_BYTES,
     MAX_SIDECAR_BYTES,
@@ -109,13 +113,27 @@ def _freeze(store, session, value):
     rows = []
     fd = os.open(session, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        raw = _read_optional(fd, SIDECAR_FILENAME, MAX_SIDECAR_BYTES)
+        state_fd = open_state_dir_fd(fd)
+        try:
+            raw = _read_optional(
+                state_fd,
+                ENRICHMENT.name,  # layout-ok: name: state-dir fd
+                MAX_SIDECAR_BYTES,
+            )
+            frozen_raw = None
+            if raw is not None:
+                document = parse_enrichment_document(raw)
+                frozen_raw = _read_optional(
+                    state_fd,
+                    ENRICHMENT_CATALOG_SNAPSHOT.name,  # layout-ok: name: state-dir fd
+                    MAX_FROZEN_BYTES,
+                )
+        finally:
+            os.close(state_fd)
         if raw is None:
             return ExportReferences(_canonical(rows), _canonical(identity))
         identity["sidecar_sha256"] = _hash(raw)
-        document = parse_enrichment_document(raw)
         identity["enrichment_revision"] = document.revision
-        frozen_raw = _read_optional(fd, FROZEN_FILENAME, MAX_FROZEN_BYTES)
         identity["frozen_catalog_sha256"] = _hash(frozen_raw)
         if frozen_raw is None:
             identity["state"] = "unavailable"

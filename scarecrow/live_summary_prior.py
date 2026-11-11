@@ -20,13 +20,13 @@ import logging
 from pathlib import Path
 from time import monotonic
 
+from scarecrow import session_layout as layout
 from scarecrow.config import config
 from scarecrow.live_summary_context import CONTEXT_REBASE_INPUT_BYTES
 from scarecrow.prior_context.block import LIVE_MAX_CHARS, build_block
 from scarecrow.prior_context.identity import recording_key
 from scarecrow.prior_context.library import is_available
 from scarecrow.prior_context.signature import read_cached
-from scarecrow.prior_context.store import FILENAME
 
 log = logging.getLogger(__name__)
 PRIOR_CONTEXT_LOOKUP_SECONDS = 1.0
@@ -137,7 +137,7 @@ class LiveSummaryPriorMixin:
         if directory is None:
             return
         try:
-            info = (Path(directory) / FILENAME).lstat()
+            info = layout.PRIOR_CONTEXT.at(directory).lstat()
             stat = (info.st_size, info.st_mtime_ns, info.st_ino)
         except OSError:
             stat = None

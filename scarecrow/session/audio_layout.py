@@ -133,10 +133,10 @@ def resolve_audio_path(session_dir: Path, channel: str, segment: int) -> Path | 
     else:
         raise ValueError(f"Unknown channel: {channel!r}")
 
-    flac_path = session_dir / f"{stem}.flac"
+    flac_path = session_dir / f"{stem}.flac"  # layout-ok: root: capture audio
     if flac_path.exists():
         return flac_path
-    wav_path = session_dir / f"{stem}.wav"
+    wav_path = session_dir / f"{stem}.wav"  # layout-ok: root: capture audio
     if wav_path.exists():
         return wav_path
     return None

@@ -17,6 +17,11 @@ from pathlib import Path
 import psutil
 
 from scarecrow.atomic_io import atomic_write_bytes, fsync_directory, full_fsync
+from scarecrow.session_layout import (
+    NATIVE_DECISIONS,
+    NATIVE_PIPELINE,
+    NATIVE_PROCESSING_CONTROL,
+)
 
 from . import audio_layout
 from .audio_layout import log
@@ -410,6 +415,7 @@ class SessionMarkerMixin:
             directory = lock_fd = None
             created_temporary = False
             temporary = f".active.{os.getpid()}.legacy.tmp"
+            pipeline = NATIVE_PIPELINE.name  # layout-ok: name: dir_fd pinned
             try:
                 directory = os.open(
                     self.session_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -441,9 +447,9 @@ class SessionMarkerMixin:
                     if session_is_live(self.session_dir):
                         return False
                     for name in (
-                        ".native-pipeline.json",
-                        ".native-processing-control.json",
-                        ".native-decisions",
+                        NATIVE_PIPELINE.name,  # layout-ok: name: dir_fd stat
+                        NATIVE_PROCESSING_CONTROL.name,  # layout-ok: name: dir_fd stat
+                        NATIVE_DECISIONS.name,  # layout-ok: name: dir_fd stat
                         "phone_import.json",
                         "iphone_events.jsonl",
                     ):
@@ -454,7 +460,7 @@ class SessionMarkerMixin:
                         return False
                 else:
                     try:
-                        current_checkpoint = read_regular(".native-pipeline.json")
+                        current_checkpoint = read_regular(pipeline)
                     except FileNotFoundError:
                         current_checkpoint = None
                     if current_checkpoint != checkpoint:
@@ -475,7 +481,7 @@ class SessionMarkerMixin:
                 if (
                     rollback
                     and checkpoint is not None
-                    and read_regular(".native-pipeline.json") != checkpoint
+                    and read_regular(pipeline) != checkpoint
                 ):
                     return False
                 os.replace(
@@ -486,10 +492,10 @@ class SessionMarkerMixin:
                     # Retire evidence only after the restored marker is durable.
                     if (
                         read_regular(".active") != replacement
-                        or read_regular(".native-pipeline.json") != checkpoint
+                        or read_regular(pipeline) != checkpoint
                     ):
                         return False
-                    os.unlink(".native-pipeline.json", dir_fd=directory)
+                    os.unlink(pipeline, dir_fd=directory)
                     fsync_directory(dir_fd=directory)
                 return True
             except (OSError, ValueError, TypeError):

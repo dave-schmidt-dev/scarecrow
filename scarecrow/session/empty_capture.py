@@ -13,14 +13,20 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from scarecrow.session_layout import (
+    NATIVE_DECISIONS,
+    NATIVE_PIPELINE,
+    NATIVE_PROCESSING_CONTROL,
+)
+
 from .active_marker import read_active_marker, session_is_live
 
 # Evidence a recovery or post-processing run may still need.
 _PROTECTED_NAMES = frozenset(
     {
-        ".native-pipeline.json",
-        ".native-processing-control.json",
-        ".native-decisions",
+        NATIVE_PIPELINE.name,  # layout-ok: name: root scan
+        NATIVE_PROCESSING_CONTROL.name,  # layout-ok: name: root scan
+        NATIVE_DECISIONS.name,  # layout-ok: name: root scan
         "phone_import.json",
         "iphone_events.jsonl",
     }

@@ -4,6 +4,8 @@ import json
 import logging
 from pathlib import Path
 
+from scarecrow.session_layout import SUMMARY_VERSIONS
+
 log = logging.getLogger(__name__)
 
 
@@ -99,7 +101,7 @@ def review_version(
         if outcome.code != "ok" or outcome.version is None:
             return None
         current = (
-            session / "summary_versions" / outcome.version.version_id / "summary.md"
+            SUMMARY_VERSIONS.at(session) / outcome.version.version_id / "summary.md"
         )
         return current
 
@@ -206,7 +208,7 @@ def review_version(
                     "task revision publication incomplete"
                 )
             current = (
-                session / "summary_versions" / child.version.version_id / "summary.md"
+                SUMMARY_VERSIONS.at(session) / child.version.version_id / "summary.md"
             )
         publish_task_review_receipt(
             draft_root,

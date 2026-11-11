@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 
+from scarecrow.session_layout import SUMMARY_VERSIONS, recording_of_state_entry
 from scarecrow.summarizer.requests import digest
 from scarecrow.summarizer.versions import _read_regular, read_summary_version
 
@@ -20,9 +21,12 @@ VERIFIED_FIELDS = (*IDENTITY_FIELDS, "text", "owner", "done")
 def generated_rows(path: Path) -> list[dict] | None:
     """Read only a verified immutable bundle; absence is the ordinary uncited path."""
     path = Path(path)
-    if path.name != "summary.md" or path.parent.parent.name != "summary_versions":
+    if path.name != "summary.md":
         return None
-    session = path.parent.parent.parent
+    bundle_root = path.parent.parent
+    if bundle_root.name != SUMMARY_VERSIONS.name:  # layout-ok: name: bundle detection
+        return None
+    session = recording_of_state_entry(bundle_root)
     version = read_summary_version(session, path.parent.name)
     if "citations.json" not in version.manifest["artifacts"]:
         return None

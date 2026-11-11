@@ -12,7 +12,11 @@ import json
 import math
 from pathlib import Path
 
-_SIDECAR_FILENAME = "live_summary.json"
+from scarecrow import session_layout as layout
+
+# Name alias kept for test imports; source code routes the path through
+# session_layout so a state-directory move needs no change here.
+_SIDECAR_FILENAME = layout.LIVE_SUMMARY.name
 _SIZE_CAP_BYTES = 256 * 1024  # 256 KiB raw-file cap before parsing
 _RENDER_CAP_CHARS = 24_000  # rendered block char cap; return "" if exceeded
 
@@ -117,13 +121,11 @@ def load_live_draft(session_dir: Path) -> str:
     """
     # New bounded schema2 hint keeps long recordings useful without discarding
     # their full live_summary.json history. Legacy sidecars remain supported.
-    from scarecrow.live_summary_requests import SEED_FILENAME
-
-    seed_path = session_dir / SEED_FILENAME
+    seed_path = layout.LIVE_SUMMARY_SEED.at(session_dir)
     path = (
         seed_path
         if seed_path.exists() or seed_path.is_symlink()
-        else session_dir / _SIDECAR_FILENAME
+        else layout.LIVE_SUMMARY.at(session_dir)
     )
     if path.is_symlink():
         return ""

@@ -53,7 +53,8 @@ def _detect_sys_audio(session_dir: Path, n_segments: int) -> bool:
     for seg in range(1, n_segments + 1):
         suffix = f"_seg{seg}" if seg > 1 else ""
         for ext in (".flac", ".wav"):
-            if (session_dir / f"audio_sys{suffix}{ext}").exists():
+            audio = session_dir / f"audio_sys{suffix}{ext}"  # layout-ok: root: audio
+            if audio.exists():
                 return True
     return False
 

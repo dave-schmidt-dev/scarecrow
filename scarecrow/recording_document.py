@@ -14,13 +14,14 @@ from pathlib import Path
 from .runtime_protocol import (
     budget_document_response_payload as budget_document_response_payload,
 )
+from .session_layout import RECORDING_DOCUMENT, RECORDING_DOCUMENT_LOCK
 from .transcript_words import normalize_words
 
 DOCUMENT_VERSION = 2
 FEATURE_DOCUMENT_VERSION = 3
 SUPPORTED_DOCUMENT_VERSIONS = (1, 2, 3, 4)
-RECORDING_DOCUMENT_FILENAME = "recording_document.json"
-RECORDING_DOCUMENT_LOCK_FILENAME = ".recording_document.lock"
+RECORDING_DOCUMENT_FILENAME = RECORDING_DOCUMENT.name
+RECORDING_DOCUMENT_LOCK_FILENAME = RECORDING_DOCUMENT_LOCK.name
 
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024  # 10 MiB hard ceiling
 MAX_ENTRY_TEXT_BYTES = 64 * 1024  # 64 KiB single entry budget

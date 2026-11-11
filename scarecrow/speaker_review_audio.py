@@ -6,6 +6,11 @@ import json
 import logging
 from pathlib import Path
 
+from scarecrow.session_layout import (
+    ARCHIVE_SPANS,
+    ARCHIVE_TURN_SPANS,
+    is_within_recording,
+)
 from scarecrow.speaker_bootstrap.playback import _audio_path_for_channel
 from scarecrow.turn_audio_map import build_turn_audio_map
 
@@ -78,8 +83,11 @@ class SpeakerReviewAudio:
         # interval is valid speaker evidence, but must not be advertised as an
         # exact quote or derived from the transcript's elapsed clock.
         if any(
-            (self.session / name).exists()
-            for name in ("archive_spans.json", "archive_turn_spans.jsonl")
+            path.exists()
+            for path in (
+                ARCHIVE_SPANS.at(self.session),
+                ARCHIVE_TURN_SPANS.at(self.session),
+            )
         ):
             return None
         path = _audio_path_for_channel(self.session, source, segment)
@@ -98,7 +106,7 @@ class SpeakerReviewAudio:
 
         if (
             path.is_symlink()
-            or path.resolve().parent != self.session.resolve()
+            or not is_within_recording(self.session, path)
             or not math.isfinite(start)
             or not math.isfinite(end)
             or start < 0

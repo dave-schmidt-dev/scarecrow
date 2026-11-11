@@ -21,9 +21,13 @@ from scarecrow.diarizer.labels import (
     _map_speaker_label,
 )
 from scarecrow.diarizer.overrides import (
-    _SEG_OVERRIDES_FILENAME,
     _load_segment_overrides,
     load_speaker_overrides,
+)
+from scarecrow.session_layout import (
+    NATIVE_PIPELINE,
+    SPEAKERS_SEGMENTS,
+    SUMMARY_VERSIONS,
 )
 from scarecrow.summarizer.footer import log
 
@@ -39,7 +43,7 @@ def legacy_address(session_dir: Path, output_name: str) -> Path:
         or not output_name
         or Path(output_name).name != output_name
         or output_name in (".", "..")
-        or "summary_versions" in session_dir.resolve().parts
+        or "summary_versions" in session_dir.resolve().parts  # layout-ok: name: bundle
         or session_dir.name.startswith(".generation-")
         or session_dir.is_symlink()
     ):
@@ -247,7 +251,7 @@ def label_events(
     mic_speaker = diar.get("mic_speaker")
     offset = diar.get("segment_elapsed_offset", segment_elapsed_offset)
     seg_overrides = _load_segment_overrides(session_dir, segment)
-    seg_file_present = (session_dir / _SEG_OVERRIDES_FILENAME).exists()
+    seg_file_present = SPEAKERS_SEGMENTS.at(session_dir).exists()
     if seg_overrides is not None:
         # Per-segment provenance is authoritative; covers all segments correctly.
         overrides: dict[str, str] | None = seg_overrides
@@ -330,7 +334,7 @@ def _write_error_summary(
 
 def has_qualified_summary(session_dir: Path) -> bool:
     """Recognize an existing version namespace without loading or qualifying it."""
-    namespace = session_dir / "summary_versions"
+    namespace = SUMMARY_VERSIONS.at(session_dir)
     return namespace.exists() or namespace.is_symlink()
 
 
@@ -379,7 +383,7 @@ def deliberate_legacy_default(
         or getattr(selection, "receipt", None) is not None
     ):
         return False
-    checkpoint = session.session_dir / ".native-pipeline.json"
+    checkpoint = NATIVE_PIPELINE.at(session.session_dir)
     if checkpoint.is_symlink():
         return False
     if checkpoint.exists():

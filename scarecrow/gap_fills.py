@@ -24,11 +24,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_bytes
-from scarecrow.batch_jobs.dropped_intervals import SIDECAR_NAME as GAPS_NAME
+from scarecrow.session_layout import STT_GAP_FILLS, STT_GAPS
 
 log = logging.getLogger(__name__)
 
-SIDECAR_NAME = "stt_gap_fills.jsonl"
+SIDECAR_NAME = STT_GAP_FILLS.name
 SCHEMA = "scarecrow.stt_gap_fills.v1"
 MAX_BYTES = 4 * 1024 * 1024
 MAX_ROWS = 512
@@ -75,7 +75,7 @@ def _decode_rows(data: bytes) -> list[dict] | None:
 
 def gaps_digest(session_dir: Path | str) -> str | None:
     """SHA-256 of ``stt_gaps.json``, or None when it is absent or unreadable."""
-    path = Path(session_dir) / GAPS_NAME
+    path = STT_GAPS.at(Path(session_dir))
     try:
         if path.is_symlink() or not path.is_file():
             return None
@@ -133,7 +133,7 @@ def _valid_row(row: object) -> bool:
 
 def load_rows(session_dir: Path | str) -> list[dict] | None:
     """Every row of the sidecar, or None when it must be treated as absent."""
-    path = Path(session_dir) / SIDECAR_NAME
+    path = STT_GAP_FILLS.at(Path(session_dir))
     try:
         if path.is_symlink() or not path.is_file():
             return None
@@ -161,7 +161,7 @@ def write_rows(session_dir: Path | str, rows: list[dict]) -> None:
     )
     if len(data) > MAX_BYTES:
         raise ValueError("gap fill sidecar capacity exceeded")
-    atomic_write_bytes(Path(session_dir) / SIDECAR_NAME, data)
+    atomic_write_bytes(STT_GAP_FILLS.at(Path(session_dir)), data)
 
 
 def read_gap_fill_snapshot(session_dir: Path | str) -> GapFillSnapshot:
@@ -171,7 +171,7 @@ def read_gap_fill_snapshot(session_dir: Path | str) -> GapFillSnapshot:
     bytes retain their digest but produce no fills. Unsafe, oversized, or
     unstable files are unavailable and produce no digest or fills. Never raises.
     """
-    path = Path(session_dir) / SIDECAR_NAME
+    path = STT_GAP_FILLS.at(Path(session_dir))
     flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags)

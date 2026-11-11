@@ -13,6 +13,8 @@ predates leases, may still be in flight and is left alone.
 
 from __future__ import annotations
 
+from scarecrow.session_layout import SUMMARY_REQUESTS, SUMMARY_VERSIONS
+
 from .attempt_lease import (
     MAX_RETRIES,
     RETRY_SUFFIX,
@@ -71,14 +73,16 @@ def _attempt_id(base: str, number: int) -> str:
 
 
 def _started(session, attempt_id: str) -> bool:
-    return (session / "summary_versions" / attempt_id).exists() or (
-        session / "summary_requests" / (safe_id(attempt_id) + ".jsonl")
+    versions = SUMMARY_VERSIONS.at(session)
+    requests = SUMMARY_REQUESTS.at(session)
+    return (versions / attempt_id).exists() or (
+        requests / (safe_id(attempt_id) + ".jsonl")
     ).exists()
 
 
 def _next_attempt(session, admission, base, number):
     value = admission.to_dict()
-    target = session / "summary_versions" / value["admission_id"]
+    target = SUMMARY_VERSIONS.at(session) / value["admission_id"]
     if target.exists() or target.is_symlink():
         return None
     journal = _journal(session, value["admission_id"])

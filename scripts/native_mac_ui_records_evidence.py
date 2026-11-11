@@ -30,7 +30,7 @@ RECORD_LIMITS = {
     "audio.wav": 64,
     "transcript.jsonl": 1024,
     ".active": 4096,
-    ".native-pipeline.json": 1024,
+    ".native-pipeline.json": 1024,  # layout-ok: key: manifest path leaf
     "audio.wav.partial": 0,
 }
 
@@ -284,7 +284,12 @@ def validate_records_audit(audit, case):
     session = SESSIONS.get(scenario)
     allowed = {}
     if session:
-        leaves = ["audio.wav", "transcript.jsonl", ".active", ".native-pipeline.json"]
+        leaves = [
+            "audio.wav",
+            "transcript.jsonl",
+            ".active",
+            ".native-pipeline.json",  # layout-ok: key: manifest path leaf
+        ]
         allowed.update(
             {f"recordings/{session}/{leaf}": RECORD_LIMITS[leaf] for leaf in leaves}
         )

@@ -13,14 +13,15 @@ from typing import Any
 
 from scarecrow.atomic_io import atomic_write_text
 from scarecrow.pipeline import NativePipelineIncompleteError
+from scarecrow.session_layout import SUMMARY_REVIEW
 
-SUMMARY_REVIEW_FILENAME = "summary_review.json"
+SUMMARY_REVIEW_FILENAME = SUMMARY_REVIEW.name
 GENERATED_SUMMARY_FILENAME = "summary.generated.md"
 
 
 def summary_review_path(session_dir: Path) -> Path:
     """Return the persisted summary review metadata path for a session."""
-    return session_dir / SUMMARY_REVIEW_FILENAME
+    return SUMMARY_REVIEW.at(session_dir)
 
 
 def generated_summary_path(session_dir: Path) -> Path:

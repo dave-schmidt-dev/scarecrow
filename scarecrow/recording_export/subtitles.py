@@ -12,6 +12,7 @@ from pathlib import Path
 from scarecrow.poststop_speaker_reconciliation import qualified_archive_turns
 from scarecrow.recording_document import DocumentValidationError, _read_file_safe
 from scarecrow.recording_document_io import parse_source_entries
+from scarecrow.session_layout import SPEAKER_OPS
 from scarecrow.source_sample_clock import canonical_digest
 
 
@@ -65,13 +66,12 @@ def _words(raw, original):
 
 def _splits(session, entries):
     from scarecrow.live_speaker_labels import (
-        JOURNAL_FILENAME,
         fold,
         speaker_entries,
         validate_op,
     )
 
-    path = session / JOURNAL_FILENAME
+    path = SPEAKER_OPS.at(session)
     if not path.exists() and not path.is_symlink():
         return {}
     raw = _read_file_safe(path, max_bytes=2 * 1024 * 1024)

@@ -8,9 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from scarecrow.diarizer import (
-    _SEG_OVERRIDES_FILENAME,
-)
+from scarecrow.session_layout import SPEAKERS, SPEAKERS_SEGMENTS
 
 from .discovery import log
 from .sidecars import _load_emb_sidecar
@@ -88,7 +86,7 @@ def collect_labeled_samples(
 
         # Determine per-segment label decisions.
         # Priority: speakers_segments.json (CR-2) > flat speakers.json fallback.
-        seg_prov_path = child / _SEG_OVERRIDES_FILENAME
+        seg_prov_path = SPEAKERS_SEGMENTS.at(child)
         if seg_prov_path.exists():
             try:
                 prov = json.loads(seg_prov_path.read_text(encoding="utf-8"))
@@ -101,7 +99,7 @@ def collect_labeled_samples(
                 seg_decisions = {}
         else:
             # Fall back to flat speakers.json mapped to segment 1 only
-            flat_path = child / "speakers.json"
+            flat_path = SPEAKERS.at(child)
             if not flat_path.exists():
                 continue
             try:

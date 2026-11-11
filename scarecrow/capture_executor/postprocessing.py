@@ -19,10 +19,7 @@ from scarecrow.recording_live_publication import (
     retry_live_speaker_publication,
     write_after_release_signature,
 )
-from scarecrow.runtime_protocol import (
-    PROCESSING_CONTROL_FILENAME,
-    DecisionRequest,
-)
+from scarecrow.runtime_protocol import DecisionRequest
 from scarecrow.runtime_protocol import ProcessingStepName as Step
 from scarecrow.session import (
     PHASE_AWAITING_DECISION,
@@ -31,6 +28,7 @@ from scarecrow.session import (
     read_active_marker,
 )
 from scarecrow.session.wav_salvage import salvage_interrupted_wavs
+from scarecrow.session_layout import NATIVE_PIPELINE, NATIVE_PROCESSING_CONTROL
 
 from .primitives import log
 
@@ -456,8 +454,8 @@ class PostprocessingMixin:
             if not marker_path.exists():
                 return None
             marker = read_active_marker(child)
-            checkpoint_exists = (child / ".native-pipeline.json").exists()
-            control_exists = (child / PROCESSING_CONTROL_FILENAME).exists()
+            checkpoint_exists = NATIVE_PIPELINE.at(child).exists()
+            control_exists = NATIVE_PROCESSING_CONTROL.at(child).exists()
             decisions_exist = _journal_has_records(child)
             summary_pin_present, pending_summary_pin = _summary_source_pin_status(
                 marker
@@ -540,8 +538,8 @@ class PostprocessingMixin:
                 if not marker_path.exists():
                     continue
                 marker = read_active_marker(child)
-                checkpoint_exists = (child / ".native-pipeline.json").exists()
-                control_exists = (child / PROCESSING_CONTROL_FILENAME).exists()
+                checkpoint_exists = NATIVE_PIPELINE.at(child).exists()
+                control_exists = NATIVE_PROCESSING_CONTROL.at(child).exists()
                 decisions_exist = _journal_has_records(child)
                 if marker is None:
                     if not (checkpoint_exists or control_exists or decisions_exist):
@@ -592,8 +590,8 @@ class PostprocessingMixin:
                 )
                 self._sync_resource_projection(state=ResourceState.CLOSED)
             return "protected"
-        checkpoint_path = session_dir / ".native-pipeline.json"
-        control_path = session_dir / PROCESSING_CONTROL_FILENAME
+        checkpoint_path = NATIVE_PIPELINE.at(session_dir)
+        control_path = NATIVE_PROCESSING_CONTROL.at(session_dir)
         _pin_present, pinned_summary_source = _summary_source_pin_status(
             candidate_markers[session_dir]
         )
@@ -722,7 +720,7 @@ class PostprocessingMixin:
                 raise RuntimeError("processing session is unavailable")
             if self._settled_processing_session is session:
                 raise RuntimeError("processing controls are settled")
-            path = session.session_dir / PROCESSING_CONTROL_FILENAME
+            path = NATIVE_PROCESSING_CONTROL.at(session.session_dir)
             existing = self.processing_control()
             effective = "discard" if "discard" in {existing, action} else "skip"
             payload = {
@@ -745,7 +743,7 @@ class PostprocessingMixin:
             session = self._session
             if session is None:
                 return None
-            path = session.session_dir / PROCESSING_CONTROL_FILENAME
+            path = NATIVE_PROCESSING_CONTROL.at(session.session_dir)
             if not path.exists():
                 return None
             try:
@@ -764,7 +762,7 @@ class PostprocessingMixin:
         if session is None:
             return None
         source = session.session_dir
-        control_path = source / PROCESSING_CONTROL_FILENAME
+        control_path = NATIVE_PROCESSING_CONTROL.at(source)
         if action == "skip":
             self.complete_postprocessing()
             # Request admission and final consumption share this short lock;

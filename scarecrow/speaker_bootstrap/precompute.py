@@ -13,6 +13,7 @@ from scarecrow.diarizer import (
 )
 from scarecrow.segments import _count_segments, _max_ondisk_segment
 from scarecrow.session import resolve_audio_path
+from scarecrow.session_layout import state_glob
 
 from .discovery import _CURRENT_MODEL, has_coherent_artifacts, log
 
@@ -48,6 +49,13 @@ class PrecomputeResult:
 
 _BAK_SUFFIX = ".pre-voiceprint.bak"
 
+# Sidecar-family glob patterns; the prefixes are owned by session_layout and
+# every glob is routed through state_glob.
+_SIDE_CAR_GLOBS = (
+    "diarization_*.json",  # layout-ok: text: state_glob pattern
+    "embeddings_*.json",  # layout-ok: text: state_glob pattern
+)
+
 
 def _rename_to_bak(
     session_dir: Path,
@@ -69,8 +77,8 @@ def _rename_to_bak(
     """
     renames: list[tuple[Path, Path]] = []
     failed: list[str] = []
-    for pattern in ("diarization_*.json", "embeddings_*.json"):
-        for src in sorted(session_dir.glob(pattern)):
+    for pattern in _SIDE_CAR_GLOBS:
+        for src in state_glob(session_dir, pattern):
             dst = src.with_name(src.name + _BAK_SUFFIX)
             if dst.exists():
                 n = 1
@@ -128,8 +136,8 @@ def _cleanup_new_sidecars(
     """
     original_names = {orig.name for orig, _ in renames}
     original_names.update(protected_names or ())
-    for pattern in ("diarization_*.json", "embeddings_*.json"):
-        for f in session_dir.glob(pattern):
+    for pattern in _SIDE_CAR_GLOBS:
+        for f in state_glob(session_dir, pattern):
             if f.name not in original_names:
                 try:
                     f.unlink()

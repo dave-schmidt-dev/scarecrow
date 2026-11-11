@@ -12,6 +12,12 @@ import stat
 from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_bytes
+from scarecrow.session_layout import (
+    ARCHIVE_SPANS,
+    audio_asset_dir,
+    open_state_dir_fd,
+    support_provenance_path,
+)
 from scarecrow.source_sample_clock import (
     ClockContext,
     canonical_digest,
@@ -19,7 +25,7 @@ from scarecrow.source_sample_clock import (
     integer,
 )
 
-REGISTRY_NAME = "archive_spans.json"
+REGISTRY_NAME = ARCHIVE_SPANS.name
 MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_ASSETS = 512
 MAX_CONTEXTS = 4096
@@ -92,7 +98,8 @@ def _context(value):
 
 def _asset_path(directory, asset):
     stem = asset["audio_asset_id"]
-    candidates = [directory / (stem + suffix) for suffix in (".wav", ".flac")]
+    asset_dir = audio_asset_dir(directory, stem)
+    candidates = [asset_dir / (stem + suffix) for suffix in (".wav", ".flac")]
     for candidate in candidates:
         if candidate.is_symlink():
             raise ArchiveSpanError("symlink audio asset")
@@ -119,14 +126,15 @@ def _asset_path(directory, asset):
 
 def _validate_support_provenance(directory, asset, recording_id):
     """Bind the recognized support WAV to its bounded, typed sidecar digest."""
-    path = directory / asset["provenance_file"]
-    directory_fd = fd = None
+    path = support_provenance_path(directory, asset["audio_asset_id"])
+    recording_fd = directory_fd = fd = None
     try:
-        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        recording_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        directory_fd = open_state_dir_fd(recording_fd)
         if not stat.S_ISDIR(os.fstat(directory_fd).st_mode):
             raise ArchiveUnavailableError("support provenance sidecar unavailable")
         fd = os.open(
-            path.name,
+            path.name,  # layout-ok: fd: relative to state-dir fd
             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
             dir_fd=directory_fd,
         )
@@ -198,6 +206,8 @@ def _validate_support_provenance(directory, asset, recording_id):
             os.close(fd)
         if directory_fd is not None:
             os.close(directory_fd)
+        if recording_fd is not None:
+            os.close(recording_fd)
 
 
 def load_archive_spans(session_dir, recording_id):
@@ -209,7 +219,7 @@ def load_archive_spans(session_dir, recording_id):
     directory = Path(session_dir)
     if directory.is_symlink():
         raise ArchiveSpanError("symlink recording directory")
-    value = _read_json(directory / REGISTRY_NAME, MAX_REGISTRY_BYTES)
+    value = _read_json(ARCHIVE_SPANS.at(directory), MAX_REGISTRY_BYTES)
     try:
         if (
             not isinstance(value, dict)
@@ -389,7 +399,7 @@ class ArchiveRegistry:
 
     def _publish(self):
         atomic_json(
-            self.session.session_dir / REGISTRY_NAME,
+            ARCHIVE_SPANS.at(self.session.session_dir),
             {
                 "schema_version": 1,
                 "recording_id": self.recording_id,
@@ -402,6 +412,7 @@ class ArchiveRegistry:
         stem = canonical_asset_id(context.audio_asset_id)
         with self.session._mutation_lock:
             asset = self.assets.get(stem)
+            asset_dir = audio_asset_dir(self.session.session_dir, stem)
             return (
                 stem in self._retryable_preopen
                 and asset is not None
@@ -414,8 +425,8 @@ class ArchiveRegistry:
                 )
                 and list(context.channel_layout) == asset["channel_layout"]
                 and not any(
-                    (self.session.session_dir / (stem + suffix)).exists()
-                    or (self.session.session_dir / (stem + suffix)).is_symlink()
+                    (asset_dir / (stem + suffix)).exists()
+                    or (asset_dir / (stem + suffix)).is_symlink()
                     for suffix in (".wav", ".flac", ".wav.partial")
                 )
             )
@@ -456,9 +467,10 @@ class ArchiveRegistry:
                 self._terminal_assets.discard(stem)
                 self._publish()
                 return
+            asset_dir = audio_asset_dir(self.session.session_dir, stem)
             if any(
-                (self.session.session_dir / (stem + suffix)).exists()
-                or (self.session.session_dir / (stem + suffix)).is_symlink()
+                (asset_dir / (stem + suffix)).exists()
+                or (asset_dir / (stem + suffix)).is_symlink()
                 for suffix in (".wav", ".flac", ".wav.partial")
             ):
                 raise ArchiveSpanError("unregistered asset already exists")
@@ -502,9 +514,10 @@ class ArchiveRegistry:
                 or context.channel_layout != ("ch0",)
             ):
                 raise ArchiveSpanError("AEC support producer identity mismatch")
+            asset_dir = audio_asset_dir(self.session.session_dir, stem)
             if stem in self.assets or any(
-                (self.session.session_dir / (stem + suffix)).exists()
-                or (self.session.session_dir / (stem + suffix)).is_symlink()
+                (asset_dir / (stem + suffix)).exists()
+                or (asset_dir / (stem + suffix)).is_symlink()
                 for suffix in (".wav", ".flac", ".provenance.jsonl")
             ):
                 raise ArchiveSpanError("AEC support asset identity reuse")

@@ -16,8 +16,6 @@ from pathlib import Path
 
 from .recording_document import (
     MAX_HISTORY_BYTES,
-    RECORDING_DOCUMENT_FILENAME,
-    RECORDING_DOCUMENT_LOCK_FILENAME,
     DocumentCapacityError,
     DocumentConflictError,
     DocumentCorruptError,
@@ -60,6 +58,11 @@ from .recording_document_projection import (
 from .recording_summary_selection import select_summary_version
 from .recording_voice_assignments import assign_voice, load_base_evidence, read_voices
 from .session.active_marker import session_awaits_decision, session_is_live
+from .session_layout import (
+    RECORDING_DOCUMENT,
+    RECORDING_DOCUMENT_LOCK,
+    RECORDING_DOCUMENT_PREVIOUS,
+)
 
 __all__ = [
     "RecordingDocumentStore",
@@ -187,7 +190,7 @@ class RecordingDocumentStore(RecordingMutationsMixin):
     ) -> Generator[None, None, None]:
         """Advisory file lock per recording directory across processes."""
         permit = None if _trash_owner else self.trash_fence.acquire(session_dir.name)
-        lock_file = session_dir / RECORDING_DOCUMENT_LOCK_FILENAME
+        lock_file = RECORDING_DOCUMENT_LOCK.at(session_dir)
         flags = os.O_RDWR | os.O_CREAT
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
@@ -268,7 +271,7 @@ class RecordingDocumentStore(RecordingMutationsMixin):
                 is_read_only = True
                 conflict_reason = f"unverified imported recording: {exc}"
 
-        sidecar_path = session_dir / RECORDING_DOCUMENT_FILENAME
+        sidecar_path = RECORDING_DOCUMENT.at(session_dir)
         revision = 0
         history: list[HistoryEntry] = []
         receipts: list[MutationReceipt] = []
@@ -276,7 +279,6 @@ class RecordingDocumentStore(RecordingMutationsMixin):
         history_metadata = {}
         corrections = {}
         from .recording_document_io import (
-            PREVIOUS_GENERATION_FILENAME,
             has_retained_upgrade,
             read_previous_generation,
             read_sidecar_or_recovery,
@@ -288,7 +290,7 @@ class RecordingDocumentStore(RecordingMutationsMixin):
             or has_retained_upgrade(session_dir)
         )
         if present or (
-            (session_dir / PREVIOUS_GENERATION_FILENAME).exists()
+            RECORDING_DOCUMENT_PREVIOUS.at(session_dir).exists()
             and read_previous_generation(session_dir) is not None
         ):
             try:
@@ -663,7 +665,11 @@ class RecordingDocumentStore(RecordingMutationsMixin):
 
 
 TRASH_SOURCE_EXCLUDED = frozenset(
-    {".scarecrow-trash-action.json", ".recording_document.lock", ".active.claim.lock"}
+    {
+        ".scarecrow-trash-action.json",
+        RECORDING_DOCUMENT_LOCK.name,  # layout-ok: name: lock leaf name
+        ".active.claim.lock",
+    }
 )
 
 MAX_SOURCE_BYTES = 16 * 1024**3

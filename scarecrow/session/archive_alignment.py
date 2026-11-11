@@ -31,9 +31,10 @@ from scarecrow.session.archive_spans import (
     _read_json,
     atomic_json,
 )
+from scarecrow.session_layout import ARCHIVE_ALIGNMENT
 from scarecrow.source_clock_stamp import HOST_CLOCK, MAX_ANCHORS, STAMP_METHODS
 
-ALIGNMENT_NAME = "archive_alignment.json"
+ALIGNMENT_NAME = ARCHIVE_ALIGNMENT.name
 ALIGNMENT_SCHEMA = "scarecrow.archive_alignment.v1"
 MAX_ALIGNMENT_BYTES = 1024 * 1024
 _ENTRY_KEYS = frozenset(
@@ -59,7 +60,7 @@ _ENTRY_KEYS = frozenset(
 def publish_archive_alignment(session_dir, recording_id, entries) -> None:
     """Atomically replace the sidecar with ``entries`` (one per asset)."""
     atomic_json(
-        Path(session_dir) / ALIGNMENT_NAME,
+        ARCHIVE_ALIGNMENT.at(Path(session_dir)),
         {
             "schema": ALIGNMENT_SCHEMA,
             "recording_id": recording_id,
@@ -139,7 +140,7 @@ def load_archive_alignment(session_dir, registry):
         ArchiveSpanError: The sidecar exists but is malformed, foreign, or
             disagrees with the registry. Readers must not guess around it.
     """
-    path = Path(session_dir) / ALIGNMENT_NAME
+    path = ARCHIVE_ALIGNMENT.at(Path(session_dir))
     if not path.exists() and not path.is_symlink():
         return None
     value = _read_json(path, MAX_ALIGNMENT_BYTES)

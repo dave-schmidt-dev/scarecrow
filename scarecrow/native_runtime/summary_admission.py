@@ -16,6 +16,12 @@ from scarecrow.components.settings_store import Selection
 from scarecrow.prior_context.admission import admit_with_prior_context
 from scarecrow.recording_document import DocumentReadOnlyError
 from scarecrow.session import read_active_marker
+from scarecrow.session_layout import (
+    NATIVE_PIPELINE,
+    SUMMARY_REQUESTS,
+    SUMMARY_VERSIONS,
+    state_dir,
+)
 from scarecrow.summarizer.backends import (
     GenerationSettings,
     SummaryJob,
@@ -48,7 +54,7 @@ def persist_admission(store, admission: GenerationAdmission):
 def _persist_admission(store, admission, permit):
     value = admission.to_dict()
     session = store.validate_address(value["recording_id"])
-    directory = session / "summary_requests"
+    directory = SUMMARY_REQUESTS.at(session)
     if directory.is_symlink():
         raise ValueError("admission_namespace_symlink")
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -57,7 +63,7 @@ def _persist_admission(store, admission, permit):
     try:
         _write_exclusive(path, admission.canonical_json)
         fsync_directory(directory)
-        fsync_directory(session)
+        fsync_directory(state_dir(session))
     except FileExistsError:
         if _read_regular(path) != admission.canonical_json:
             raise ValueError("admission_collision") from None
@@ -86,7 +92,7 @@ def resume_admission(store, recording_id, reference):
 
 def _load_admission(store, recording_id, reference):
     session = store.validate_address(recording_id)
-    directory = session / "summary_requests"
+    directory = SUMMARY_REQUESTS.at(session)
     if directory.is_symlink():
         raise ValueError("admission_namespace_symlink")
     raw = _read_regular(
@@ -118,7 +124,7 @@ def _summary_job_identity(payload):
 
 def persist_summary_job_snapshot(session, job):
     """Bind a pre-admission source to the protected recording for safe retry."""
-    checkpoint = session.session_dir / ".native-pipeline.json"
+    checkpoint = NATIVE_PIPELINE.at(session.session_dir)
     if checkpoint.exists():
         value = json.loads(_read_regular(checkpoint))
         if (
@@ -173,7 +179,7 @@ def _capture_summary_job(
     progress=lambda _: None,
 ):
     """Recovery job bytes precede future configuration and selection lookup."""
-    checkpoint = session.session_dir / ".native-pipeline.json"
+    checkpoint = NATIVE_PIPELINE.at(session.session_dir)
     if checkpoint.exists():
         try:
             value = json.loads(_read_regular(checkpoint))
@@ -269,7 +275,7 @@ def _prepare_pipeline_admission(
     if skip_summary:
         return None
     recording_id = session.session_dir.name
-    checkpoint = session.session_dir / ".native-pipeline.json"
+    checkpoint = NATIVE_PIPELINE.at(session.session_dir)
     if checkpoint.exists():
         prior = json.loads(_read_regular(checkpoint))
         if prior.get("version") != 2:
@@ -343,7 +349,7 @@ def reference_path(session, reference):
     actual = version_reference(session, reference["version_id"])
     if actual != reference:
         raise ValueError("checkpoint_version_drift")
-    return session / "summary_versions" / reference["version_id"] / "summary.md"
+    return SUMMARY_VERSIONS.at(session) / reference["version_id"] / "summary.md"
 
 
 def _select_path(store, recording_id, path, expected_revision):

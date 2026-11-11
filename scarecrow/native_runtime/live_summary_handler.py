@@ -10,15 +10,17 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping
-from pathlib import Path
 
+from scarecrow import session_layout as layout
 from scarecrow.capture_executor import RuntimeCommandError
 from scarecrow.live_summary_transport import capacity_error_payload, snapshot_parts
 from scarecrow.runtime_protocol import EventName, RuntimeErrorCode
 
 log = logging.getLogger(__name__)
 
-SIDECAR_FILENAME = "live_summary.json"
+# Name alias kept for test imports; source code routes the path through
+# session_layout so a state-directory move needs no change here.
+SIDECAR_FILENAME = layout.LIVE_SUMMARY.name
 
 
 def handle_live_summary_snapshot(
@@ -59,7 +61,7 @@ def handle_live_summary_snapshot(
         )
     session_id = active
     _emit_format_snapshot(coordinator, session_id)
-    path = Path(session_id) / SIDECAR_FILENAME
+    path = layout.LIVE_SUMMARY.at(session_id)
     if not path.exists():
         _emit_current_activity(coordinator, session_id, 0, 0)
         return {"ok": True, "revision": 0}
@@ -122,7 +124,7 @@ def _emit_format_snapshot(coordinator, session_id):
     """Serve a separately bounded display cache via the existing read command."""
     from scarecrow.live_transcript_format import MAX_CACHE_BYTES, MAX_CACHE_WINDOWS
 
-    path = Path(session_id) / "live_transcript_format.json"
+    path = layout.LIVE_TRANSCRIPT_FORMAT.at(session_id)
     if not path.exists():
         return
     try:

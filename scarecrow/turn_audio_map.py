@@ -37,7 +37,7 @@ from pathlib import Path
 
 import numpy as np
 
-from scarecrow.batch_jobs.dropped_intervals import SIDECAR_NAME, SIDECAR_SCHEMAS
+from scarecrow.batch_jobs.dropped_intervals import SIDECAR_SCHEMAS
 from scarecrow.recording_document import RecordingDocumentError, compute_digest
 from scarecrow.session.archive_spans import (
     ArchiveSpanError,
@@ -45,7 +45,8 @@ from scarecrow.session.archive_spans import (
     load_archive_spans,
     resolve_archive_asset,
 )
-from scarecrow.session.archive_turn_spans import MARKER_NAME, iter_archive_turn_spans
+from scarecrow.session.archive_turn_spans import iter_archive_turn_spans
+from scarecrow.session_layout import ARCHIVE_TURN_SPANS_INCOMPLETE, STT_GAPS
 from scarecrow.source_audio_ranges import is_located, split_envelopes
 from scarecrow.source_sample_clock import ClockEnvelope
 
@@ -302,7 +303,7 @@ def _first_reason(unlocated: list[dict]) -> str | None:
 
 def _load_gaps(session: Path, registry: dict) -> list[dict]:
     """Dropped-interval sidecar entries placed on the registry's assets."""
-    path = session / SIDECAR_NAME
+    path = STT_GAPS.at(session)
     if not path.exists() or path.is_symlink():
         return []
     try:
@@ -424,7 +425,7 @@ def build_turn_audio_map(session_dir: Path | str, recording_id: str | None = Non
         segments=_segment_table(registry),
         segment_boundaries=boundaries,
         clock_seconds=clock,
-        journal_complete=not (session / MARKER_NAME).exists(),
+        journal_complete=not ARCHIVE_TURN_SPANS_INCOMPLETE.at(session).exists(),
     )
     result._registry = registry
     unknown = set(rows) - {f"line-{ref['index']}" for ref in lines}

@@ -45,8 +45,9 @@ from .live_speaker_roster import (
 )
 from .live_speaker_split import validate_at_words
 from .recording_document import RecordingDocumentError
+from .session_layout import SPEAKER_OPS
 
-JOURNAL_FILENAME = "speaker_ops.jsonl"
+JOURNAL_FILENAME = SPEAKER_OPS.name
 MAX_NAME_LENGTH, MAX_ID_LENGTH = 80, 128
 _OP_KEYS = {
     "detect": {
@@ -162,7 +163,7 @@ def validate_op(op: Mapping[str, object]) -> dict[str, object]:
 @contextlib.contextmanager
 def journal_transaction(session_dir: Path | str):
     """Serialize every writer across threads/processes on the existing journal."""
-    path = Path(session_dir) / JOURNAL_FILENAME
+    path = SPEAKER_OPS.at(Path(session_dir))
     with open(path, "a+", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
@@ -458,7 +459,7 @@ def append_backfill(
 
 def read_ops(session_dir: Path | str) -> tuple[list[dict[str, object]], int]:
     """Read all valid ops from the session journal, parsing only appended lines."""
-    return read_journal(Path(session_dir) / JOURNAL_FILENAME, validate_op)
+    return read_journal(SPEAKER_OPS.at(Path(session_dir)), validate_op)
 
 
 def next_speaker_id(ops: Sequence[Mapping[str, object]]) -> str:

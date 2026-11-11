@@ -16,6 +16,7 @@ from scarecrow.recording_document import (
 )
 from scarecrow.rich_transcript.navigation import CITATION_FIELDS, VIEWS, citation_page
 from scarecrow.runtime_protocol import CommandName, RuntimeErrorCode, RuntimeResponse
+from scarecrow.session_layout import NATIVE_PIPELINE
 from scarecrow.summarizer.backends import (
     GenerationSettings,
     SummaryJob,
@@ -276,7 +277,7 @@ def _run_native_pipeline(
 
     steps = step_callback if step_callback is not None else ProcessingSteps()
     session_dir = session.session_dir
-    checkpoint_path = session_dir / ".native-pipeline.json"
+    checkpoint_path = NATIVE_PIPELINE.at(session_dir)
     checkpoint = (
         json.loads(_read_regular(checkpoint_path)) if checkpoint_path.exists() else {}
     )

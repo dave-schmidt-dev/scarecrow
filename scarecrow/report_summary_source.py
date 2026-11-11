@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from scarecrow.session_layout import SUMMARY_VERSIONS
+
 log = logging.getLogger(__name__)
 
 
@@ -48,4 +50,4 @@ def selected_summary_path(session_dir: Path) -> Path | None:
     version_id = (doc.summary_selection or {}).get("version_id")
     if not version_id:
         return legacy
-    return session_dir / "summary_versions" / version_id / "summary.md"
+    return SUMMARY_VERSIONS.at(session_dir) / version_id / "summary.md"

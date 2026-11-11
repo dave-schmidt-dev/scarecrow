@@ -6,7 +6,6 @@ import copy
 import time
 
 from .recording_document import (
-    RECORDING_DOCUMENT_FILENAME,
     DocumentAction,
     DocumentCapacityError,
     DocumentConflictError,
@@ -26,6 +25,7 @@ from .recording_document import (
     parse_sidecar_data,
 )
 from .recording_document_history import build_history_payload, state_at
+from .session_layout import RECORDING_DOCUMENT
 
 
 def require_guards(
@@ -288,7 +288,7 @@ class RecordingMutationsMixin:
             if not isinstance(edits, list) or not edits or len(edits) > 256:
                 raise DocumentValidationError("edits must be a nonempty bounded list")
             entries_by_id = {e.entry_id: e for e in doc.entries}
-            sidecar_path = session_dir / RECORDING_DOCUMENT_FILENAME
+            sidecar_path = RECORDING_DOCUMENT.at(session_dir)
             existing_corrections: dict[str, dict[str, object]] = {}
             if sidecar_path.exists() or sidecar_path.is_symlink():
                 existing_corrections = parse_sidecar_data(

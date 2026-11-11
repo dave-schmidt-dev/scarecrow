@@ -24,6 +24,12 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from scarecrow.session_layout import (
+    RECORDING_DOCUMENT,
+    RECORDING_DOCUMENT_LOCK,
+    SUMMARY_VERSIONS,
+)
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
@@ -55,8 +61,7 @@ def archived_task_protection(session_dir: Path) -> str | None:
 
     corrections: dict = {}
     has_sidecar_evidence = False
-    for filename in ("recording_document.json",):
-        path = session_dir / filename
+    for path in (RECORDING_DOCUMENT.at(session_dir),):
         if not path.exists() and not path.is_symlink():
             continue
         has_sidecar_evidence = True
@@ -127,7 +132,7 @@ def _has_human_edits(corrections: dict) -> bool:
 
 def _summary_version_names(session_dir: Path) -> list[str] | None:
     """Published bundle names under ``summary_versions/``; None when unreadable."""
-    root = session_dir / "summary_versions"
+    root = SUMMARY_VERSIONS.at(session_dir)
     try:
         info = root.lstat()
     except FileNotFoundError:
@@ -149,7 +154,7 @@ def summary_versions_protection(session_dir: Path) -> str | None:
     names = _summary_version_names(session_dir)
     if names is None or len(names) > _MAX_SUMMARY_VERSIONS:
         return UNREADABLE_SUMMARY_VERSIONS
-    root = session_dir / "summary_versions"
+    root = SUMMARY_VERSIONS.at(session_dir)
     for name in names:
         try:
             bundle = os.open(root / name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -205,10 +210,8 @@ def cleanup_protection(session_dir: Path, *, force: bool) -> str | None:
 @contextlib.contextmanager
 def _document_lock(session_dir: Path):
     """Hold the store's per-recording flock without waiting; raise if it is busy."""
-    from scarecrow.recording_document import RECORDING_DOCUMENT_LOCK_FILENAME
-
     fd = os.open(
-        session_dir / RECORDING_DOCUMENT_LOCK_FILENAME,
+        RECORDING_DOCUMENT_LOCK.at(session_dir),
         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
         0o600,
     )

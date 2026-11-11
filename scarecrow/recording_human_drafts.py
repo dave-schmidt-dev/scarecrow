@@ -27,14 +27,15 @@ from .recording_document_mutations import (
 from .recording_document_mutations import human_draft_request_digest as _receipt_digest
 from .recording_document_projection import project_recording_document
 from .recording_summary_selection import reconcile
+from .session_layout import RECORDING_HUMAN_DRAFT, SUMMARY_VERSIONS
 
-DRAFT_FILENAME = "recording_human_draft.json"
+DRAFT_FILENAME = RECORDING_HUMAN_DRAFT.name
 MAX_DRAFT_BYTES = 256 * 1024
 
 
 def read_draft(session) -> dict | None:
     """Read a bounded regular draft; future schemas fail closed."""
-    path = session / DRAFT_FILENAME
+    path = RECORDING_HUMAN_DRAFT.at(session)
     if not path.exists() and not path.is_symlink():
         return None
     try:
@@ -75,7 +76,7 @@ def _write(store, session, draft):
     raw = json.dumps(draft, sort_keys=True, allow_nan=False).encode()
     if len(raw) > MAX_DRAFT_BYTES:
         raise DocumentCapacityError("human draft exceeds byte budget")
-    path = session / DRAFT_FILENAME
+    path = RECORDING_HUMAN_DRAFT.at(session)
     if path.is_symlink():
         raise DocumentValidationError("symlink human draft")
 
@@ -265,8 +266,7 @@ def save_draft(
 def summary_parent_path(session, doc):
     """Resolve the selected immutable parent, retaining legacy originals."""
     return (
-        session
-        / "summary_versions"
+        SUMMARY_VERSIONS.at(session)
         / doc.summary_selection["version_id"]
         / "summary.md"
         if doc.summary_selection

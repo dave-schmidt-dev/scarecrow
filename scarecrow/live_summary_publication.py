@@ -21,8 +21,8 @@ import threading
 import time
 from collections.abc import Callable
 
+from scarecrow import session_layout as layout
 from scarecrow.atomic_io import atomic_write_bytes
-from scarecrow.live_summary_requests import SEED_FILENAME
 from scarecrow.live_summary_transport import (
     SummaryTransportCapacityError,
     capacity_error_payload,
@@ -31,7 +31,9 @@ from scarecrow.live_summary_transport import (
 
 log = logging.getLogger(__name__)
 SIDECAR_SCHEMA = 2
-SIDECAR_FILENAME = "live_summary.json"
+# Name alias kept for test imports; source code routes the path through
+# session_layout so a state-directory move needs no change here.
+SIDECAR_FILENAME = layout.LIVE_SUMMARY.name
 DRAIN_TIMEOUT_SECONDS = 2.0
 # A rig that skips ``__init__`` has no session token; its jobs are never fenced.
 _UNFENCED = object()
@@ -199,7 +201,7 @@ class _SessionEndedError(Exception):
     """Raised inside the publish fence once the session has ended."""
 
 
-def _write_json_atomic(directory, name, value, live) -> bool:
+def _write_json_atomic(path, value, live) -> bool:
     @contextlib.contextmanager
     def fence():
         if not live():
@@ -209,9 +211,7 @@ def _write_json_atomic(directory, name, value, live) -> bool:
 
     text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     try:
-        atomic_write_bytes(
-            directory / name, text.encode("utf-8"), mode=0o600, publish=fence
-        )
+        atomic_write_bytes(path, text.encode("utf-8"), mode=0o600, publish=fence)
     except _SessionEndedError:
         return False
     return True
@@ -222,7 +222,7 @@ def write_sidecars(session_dir, document, live: Callable[[], bool]) -> bool:
 
     Returns False, committing nothing further, once ``live()`` turns false.
     """
-    if not _write_json_atomic(session_dir, SIDECAR_FILENAME, document, live):
+    if not _write_json_atomic(layout.LIVE_SUMMARY.at(session_dir), document, live):
         return False
     # The full history may exceed the draft reader's legacy byte cap.
     # This independent bounded hint never replaces that history.
@@ -231,4 +231,4 @@ def write_sidecars(session_dir, document, live: Callable[[], bool]) -> bool:
         "revision": document["revision"],
         "sections": document["seed_sections"],
     }
-    return _write_json_atomic(session_dir, SEED_FILENAME, seed, live)
+    return _write_json_atomic(layout.LIVE_SUMMARY_SEED.at(session_dir), seed, live)

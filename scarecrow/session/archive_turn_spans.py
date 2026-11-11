@@ -11,6 +11,11 @@ from collections import deque
 from pathlib import Path
 
 from scarecrow.atomic_io import fsync_directory, full_fsync
+from scarecrow.session_layout import (
+    ARCHIVE_TURN_SPANS,
+    ARCHIVE_TURN_SPANS_INCOMPLETE,
+    state_dir,
+)
 from scarecrow.source_sample_clock import ClockEnvelope, canonical_digest, identity
 from scarecrow.source_span_buffer import FrozenSpanMap
 
@@ -18,8 +23,8 @@ from .archive_spans import ArchiveSpanError, ArchiveUnavailableError
 
 log = logging.getLogger(__name__)
 
-JOURNAL_NAME = "archive_turn_spans.jsonl"
-MARKER_NAME = JOURNAL_NAME + ".incomplete"
+JOURNAL_NAME = ARCHIVE_TURN_SPANS.name
+MARKER_NAME = ARCHIVE_TURN_SPANS_INCOMPLETE.name
 MAX_RECORD_BYTES = 256 * 1024
 MAX_JOURNAL_BYTES = 128 * 1024 * 1024
 MAX_PENDING_BYTES = 8 * 1024 * 1024
@@ -74,11 +79,12 @@ def iter_archive_turn_spans(session_dir, recording_id, *, allow_incomplete=False
     line is dropped, and a turn without a row stays missing, never inferred.
     """
     directory = Path(session_dir)
-    path = directory / JOURNAL_NAME
+    path = ARCHIVE_TURN_SPANS.at(directory)
+    marker = ARCHIVE_TURN_SPANS_INCOMPLETE.at(directory)
     if (
         directory.is_symlink()
         or path.is_symlink()
-        or (not allow_incomplete and (directory / MARKER_NAME).exists())
+        or (not allow_incomplete and marker.exists())
     ):
         raise ArchiveUnavailableError("turn journal incomplete")
     total, seen = 0, {}
@@ -143,17 +149,17 @@ class ArchiveTurnJournal:
         self.unavailable_reason = None
         self._closed = False
         directory = session.session_dir
-        if (directory / JOURNAL_NAME).exists():
+        if ARCHIVE_TURN_SPANS.at(directory).exists():
             raise ArchiveSpanError("journal identity reuse")
         # The marker is what recovery trusts, so its bytes are synced too.
-        with (directory / MARKER_NAME).open("w") as marker:
+        with ARCHIVE_TURN_SPANS_INCOMPLETE.at(directory).open("w") as marker:
             marker.write("writer active\n")
             marker.flush()
             full_fsync(marker.fileno())
-        with (directory / JOURNAL_NAME).open("xb") as handle:
+        with ARCHIVE_TURN_SPANS.at(directory).open("xb") as handle:
             handle.flush()
             full_fsync(handle.fileno())
-        fsync_directory(directory)
+        fsync_directory(state_dir(directory))
         self._thread = threading.Thread(
             target=self._run, name="archive-turn-journal", daemon=True
         )
@@ -227,7 +233,8 @@ class ArchiveTurnJournal:
         try:
             # Hold only the journal condition for bookkeeping, never Session's
             # mutation lock during disk IO (Stop may own it while joining).
-            with (self.session.session_dir / JOURNAL_NAME).open("ab") as handle:
+            journal = ARCHIVE_TURN_SPANS.at(self.session.session_dir)
+            with journal.open("ab") as handle:
                 while True:
                     with self._condition:
                         while not self._queue and not self._closing:
@@ -280,10 +287,10 @@ class ArchiveTurnJournal:
                     "Archive turn journal closed after %s was removed", directory
                 )
                 return
-            marker = directory / MARKER_NAME
+            marker = ARCHIVE_TURN_SPANS_INCOMPLETE.at(directory)
             try:
                 marker.unlink(missing_ok=True)
-                fsync_directory(directory)
+                fsync_directory(state_dir(directory))
             except OSError as exc:
                 # Restore the unavailable fence if directory commit failed.
                 with contextlib.suppress(OSError):

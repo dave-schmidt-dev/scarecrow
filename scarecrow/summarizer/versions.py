@@ -13,6 +13,7 @@ from pathlib import Path
 
 from scarecrow.atomic_io import fsync_directory, full_fsync
 from scarecrow.atomic_io import rename_noreplace as _rename_exclusive
+from scarecrow.session_layout import SUMMARY_VERSIONS, state_dir
 
 from .requests import MAX_VALUE_BYTES, canonical, digest, safe_id
 from .stored_snapshot import EVENT_KEYS, admission_events
@@ -53,13 +54,15 @@ class SummaryVersion:
 
 def _root(session: Path, *, create: bool = False) -> Path:
     session = Path(session).resolve(strict=True)
-    root = session / "summary_versions"
+    root = SUMMARY_VERSIONS.at(session)
     if root.is_symlink():
         raise ValueError("symlink_bundle_root")
     if create:
         root.mkdir(mode=0o700, exist_ok=True)
-        fsync_directory(session)
-    if root.exists() and (not root.is_dir() or root.resolve().parent != session):
+        fsync_directory(state_dir(session))
+    if root.exists() and (
+        not root.is_dir() or root.resolve().parent != state_dir(session)
+    ):
         raise ValueError("invalid_bundle_root")
     return root
 

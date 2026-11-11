@@ -26,9 +26,10 @@ import copy
 import threading
 from pathlib import Path
 
+from scarecrow.session_layout import STT_GAPS
 from scarecrow.source_audio_ranges import join_ranges, split_envelopes
 
-SIDECAR_NAME = "stt_gaps.json"
+SIDECAR_NAME = STT_GAPS.name
 SIDECAR_SCHEMA = "scarecrow.stt_gaps.v2"
 SIDECAR_SCHEMAS = ("scarecrow.stt_gaps.v1", SIDECAR_SCHEMA)
 MAX_INTERVALS = 512
@@ -129,7 +130,7 @@ def write_sidecar(session_dir: Path, intervals, truncated: int) -> float:
 
     seconds = round(sum(item["duration_s"] for item in intervals), 3)
     atomic_json(
-        Path(session_dir) / SIDECAR_NAME,
+        STT_GAPS.at(Path(session_dir)),
         {
             "schema": SIDECAR_SCHEMA,
             "dropped_seconds": seconds,

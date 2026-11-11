@@ -272,6 +272,18 @@ def support_provenance_path(recording: Path, asset_id: str) -> Path:
     return audio_asset_dir(recording, asset_id) / f"{asset_id}{suffix}"
 
 
+def recording_of_state_entry(entry: Path) -> Path:
+    """Return the recording that owns a top-level state file or directory.
+
+    The entry's parent is the hidden state directory in a hidden recording
+    and the recording itself in a flat one, so callers that walk up from a
+    state path (for example a summary version bundle) reach the same
+    recording under either layout.
+    """
+    holder = Path(entry).parent
+    return holder.parent if holder.name == STATE_DIR_NAME else holder
+
+
 def resolve_relative(recording: Path, relative_path: str | Path) -> Path:
     """Resolve a stored relative path against the recording's layout.
 

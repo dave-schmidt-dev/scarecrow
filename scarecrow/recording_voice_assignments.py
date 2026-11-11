@@ -33,6 +33,13 @@ from .recording_summary_selection import (
     reconcile,
     validate_mutation_id,
 )
+from .session_layout import (
+    ARCHIVE_TURN_SPANS,
+    ARCHIVE_TURN_SPANS_INCOMPLETE,
+    SPEAKER_OPS,
+    SPEAKERS,
+    SPEAKERS_SEGMENTS,
+)
 
 log = logging.getLogger(__name__)
 
@@ -46,11 +53,12 @@ LIVE_SCOPE_PLACEHOLDER = "live"
 def load_base_evidence(session: Path) -> dict:
     """Merge qualified exact post-stop names with retained legacy display evidence."""
     result = _load_legacy_base_evidence(session)
-    from .session.archive_turn_spans import JOURNAL_NAME
-
     if any(
-        (session / name).exists() or (session / name).is_symlink()
-        for name in (JOURNAL_NAME, JOURNAL_NAME + ".incomplete")
+        path.exists() or path.is_symlink()
+        for path in (
+            ARCHIVE_TURN_SPANS.at(session),
+            ARCHIVE_TURN_SPANS_INCOMPLETE.at(session),
+        )
     ):
         from .poststop_speaker_reconciliation import reconcile_recording
 
@@ -60,8 +68,8 @@ def load_base_evidence(session: Path) -> dict:
 
 def _load_legacy_base_evidence(session: Path) -> dict:
     """Read legacy maps as unknown-run/channel evidence, never mint identity."""
-    segmented = session / "speakers_segments.json"
-    flat = session / "speakers.json"
+    segmented = SPEAKERS_SEGMENTS.at(session)
+    flat = SPEAKERS.at(session)
     path = segmented if segmented.exists() else flat
     if not path.exists():
         return {}
@@ -416,9 +424,9 @@ def publish_live_speakers(
     raises to the best-effort after-release wrapper.
     """
     from .live_speaker_journal_reads import JournalUnavailable, read_journal_strict
-    from .live_speaker_labels import JOURNAL_FILENAME, validate_op
+    from .live_speaker_labels import validate_op
 
-    journal = Path(session_dir) / JOURNAL_FILENAME
+    journal = SPEAKER_OPS.at(session_dir)
     try:
         ops, raw, _journal_exists = read_journal_strict(journal, validate_op)
     except JournalUnavailable as exc:

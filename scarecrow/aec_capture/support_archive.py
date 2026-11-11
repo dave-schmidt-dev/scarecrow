@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from scarecrow.atomic_io import commit_temp, full_fsync
+from scarecrow.session_layout import support_audio_path, support_provenance_path
 from scarecrow.source_clock_feed import PassiveSourceClock
 from scarecrow.source_sample_clock import ClockEnvelope
 from scarecrow.source_span_buffer import SourceSpan
@@ -23,7 +24,6 @@ from scarecrow.source_span_buffer import SourceSpan
 from .constants import APM_SAMPLE_RATE, FRAME_SAMPLES, log
 
 SUPPORT_ROLE = "aec_near_support"
-PROVENANCE_SUFFIX = ".provenance.jsonl"
 PROVENANCE_SCHEMA = "scarecrow.aec_near_support.v1"
 QUEUE_MAXSIZE = 8192
 MAX_LEDGER_ROWS = 1_000_000
@@ -44,11 +44,6 @@ def exact_input_ratio(sample_rate: object) -> int | None:
     ):
         return None
     return integer_rate // APM_SAMPLE_RATE
-
-
-def provenance_name(asset_id: str) -> str:
-    """Return the fixed sidecar name for a validated support asset id."""
-    return f"{asset_id}{PROVENANCE_SUFFIX}"
 
 
 @dataclass(frozen=True)
@@ -75,9 +70,9 @@ class SupportArchive:
         self.context = context
         self.input_rate = int(input_rate)
         self.ratio = ratio
-        self.audio_path = self.session_dir / f"{context.audio_asset_id}.wav"
-        self.provenance_path = self.session_dir / provenance_name(
-            context.audio_asset_id
+        self.audio_path = support_audio_path(self.session_dir, context.audio_asset_id)
+        self.provenance_path = support_provenance_path(
+            self.session_dir, context.audio_asset_id
         )
         nonce = uuid.uuid4().hex
         self._audio_tmp = self.audio_path.with_name(

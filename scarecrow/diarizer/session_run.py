@@ -14,6 +14,7 @@ from scarecrow import config
 from scarecrow import diarizer as _diarizer_facade
 from scarecrow.atomic_io import atomic_write_text
 from scarecrow.session import resolve_audio_path
+from scarecrow.session_layout import diarization_path, embeddings_path, state_glob
 
 from .diar_pipeline import log
 from .events import _extract_segment_offsets
@@ -39,32 +40,34 @@ class DiarizationFailedError(RuntimeError):
 
 def _diarization_path(session_dir: Path, channel: str, segment: int) -> Path:
     """Build the sidecar JSON path for a given channel and segment."""
-    if segment == 1:
-        return session_dir / f"diarization_{channel}.json"
-    return session_dir / f"diarization_{channel}_seg{segment}.json"
+    return diarization_path(session_dir, channel, segment)
 
 
 def _audio_path(session_dir: Path, channel: str, segment: int) -> Path:
     """Build the audio file path for a given channel and segment."""
     resolved = resolve_audio_path(session_dir, channel, segment)
-    return (
-        resolved if resolved is not None else session_dir / f"audio_{channel}_NOT_FOUND"
-    )
+    if resolved is not None:
+        return resolved
+    return session_dir / f"audio_{channel}_NOT_FOUND"  # layout-ok: root: sentinel
 
 
 def _embeddings_path(session_dir: Path, channel: str, segment: int) -> Path:
     """Build the embeddings sidecar JSON path for a given channel and segment."""
-    if segment == 1:
-        return session_dir / f"embeddings_{channel}.json"
-    return session_dir / f"embeddings_{channel}_seg{segment}.json"
+    return embeddings_path(session_dir, channel, segment)
 
 
 def _cleanup_diarization_files(session_dir: Path) -> None:
     """Delete all diarization and embeddings sidecar files from a session directory."""
-    for f in session_dir.glob("diarization_*.json"):
+    for f in state_glob(
+        session_dir,
+        "diarization_*.json",  # layout-ok: text: state_glob pattern
+    ):
         with contextlib.suppress(OSError):
             f.unlink()
-    for f in session_dir.glob("embeddings_*.json"):
+    for f in state_glob(
+        session_dir,
+        "embeddings_*.json",  # layout-ok: text: state_glob pattern
+    ):
         with contextlib.suppress(OSError):
             f.unlink()
 

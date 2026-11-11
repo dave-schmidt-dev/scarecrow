@@ -23,6 +23,7 @@ from scarecrow.audio_tap import create_mic_tap_aggregate, destroy_mic_tap_aggreg
 from scarecrow.audio_tap_allocation import PartialTapAllocationError
 from scarecrow.audio_util import ChunkBuffer, ResidualEchoReference
 from scarecrow.config import Config
+from scarecrow.session_layout import SUPPORT_AUDIO_PREFIX
 
 from .components import (
     AECTerminalError,
@@ -426,7 +427,9 @@ class EchoCancelledCapture(CorpusWriterMixin, ProcessingMixin, QueryMixin):
         try:
             segment = registry.next_support_segment()
             asset_id = (
-                "aec_near_input" if segment == 1 else f"aec_near_input_seg{segment}"
+                SUPPORT_AUDIO_PREFIX
+                if segment == 1
+                else f"{SUPPORT_AUDIO_PREFIX}_seg{segment}"
             )
             context = ClockContext(
                 recording_id=recording_id,

@@ -22,6 +22,7 @@ from scarecrow.pipeline import (
     run_post_session_pipeline,
 )
 from scarecrow.processing_steps import DIARIZE_FAILED, warn_failure
+from scarecrow.session_layout import NATIVE_PIPELINE
 
 from .pipeline import _read_events, contained_parent
 
@@ -45,7 +46,7 @@ def run_native_post_session_pipeline(
     in place by raising :class:`NativePipelineIncompleteError`.
     """
     session_dir = session.session_dir
-    checkpoint_path = session_dir / ".native-pipeline.json"
+    checkpoint_path = NATIVE_PIPELINE.at(session_dir)
     completed: set[str] = set()
     summary_path = None
     summary_sha256 = None

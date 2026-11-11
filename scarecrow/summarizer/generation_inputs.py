@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 from scarecrow.meeting_types import meeting_type_from_events
 from scarecrow.recording_document_projection import project_events
+from scarecrow.session_layout import SPEAKER_OPS
 
 from .backends import (
     SummaryJob,
@@ -84,7 +85,7 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
         JournalUnavailable,
         read_journal_strict,
     )
-    from scarecrow.live_speaker_labels import JOURNAL_FILENAME, validate_op
+    from scarecrow.live_speaker_labels import validate_op
     from scarecrow.mic_speaker_defaults import (
         is_generic_speaker_name,
         read_session_mic_speaker_default_identity,
@@ -93,7 +94,7 @@ def overlay_live_speakers(events: list[dict], projection: dict, session: Path):
 
     try:
         ops, _raw, journal_exists = read_journal_strict(
-            session / JOURNAL_FILENAME, validate_op
+            SPEAKER_OPS.at(session), validate_op
         )
         default_identity = read_session_mic_speaker_default_identity(session)
         if not journal_exists and default_identity is None:

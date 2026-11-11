@@ -22,6 +22,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_bytes
+from scarecrow.session_layout import (
+    PRIOR_SIGNATURE,
+    RECORDING_DOCUMENT,
+    RECORDING_HUMAN_DRAFT,
+    SPEAKER_OPS,
+    SUMMARY_VERSIONS,
+    resolve_relative,
+)
 
 from .block import MAX_ITEM_CHARS, PriorSource
 from .identity import is_recording_key, recording_key
@@ -31,7 +39,7 @@ from .title import read_events, recording_date, title_from_events
 
 log = logging.getLogger(__name__)
 
-FILENAME = "prior_signature.json"
+FILENAME = PRIOR_SIGNATURE.name
 SCHEMA = 1
 MAX_BYTES = 64 * 1024
 MAX_PARTICIPANTS = 24
@@ -43,11 +51,11 @@ MAX_PASSAGES = 12
 #: Files whose change can change the effective snapshot.
 FINGERPRINT_FILES = (
     "transcript.jsonl",
-    "recording_document.json",
-    "recording_human_draft.json",
-    "speaker_ops.jsonl",
+    RECORDING_DOCUMENT.name,  # layout-ok: key: fingerprint entry name
+    RECORDING_HUMAN_DRAFT.name,  # layout-ok: key: fingerprint entry name
+    SPEAKER_OPS.name,  # layout-ok: key: fingerprint entry name
     "summary.md",
-    "summary_versions",
+    SUMMARY_VERSIONS.name,  # layout-ok: key: fingerprint entry name
 )
 _PLACEHOLDER = re.compile(
     r"^(?:(?:speaker|spk|person|participant|voice|guest)[\s_-]*[0-9a-z]?\d*|"
@@ -110,7 +118,7 @@ def fingerprint(session_dir: Path) -> tuple:
     result = []
     for name in FINGERPRINT_FILES:
         try:
-            info = (Path(session_dir) / name).lstat()
+            info = resolve_relative(Path(session_dir), name).lstat()
         except OSError:
             result.append((name, -1, -1))
             continue
@@ -259,7 +267,7 @@ def parse(value: object) -> Signature | None:
 
 def read_cached(session_dir: Path) -> Signature | None:
     """Return the cached signature if it is current, else ``None``."""
-    path = Path(session_dir) / FILENAME
+    path = PRIOR_SIGNATURE.at(Path(session_dir))
     try:
         if path.is_symlink() or not path.exists():
             return None
@@ -333,7 +341,7 @@ def write(session_dir: Path, signature: Signature) -> bool:
         log.warning("Prior-context signature exceeds capacity; not cached")
         return False
     try:
-        atomic_write_bytes(Path(session_dir) / FILENAME, data, mode=0o600)
+        atomic_write_bytes(PRIOR_SIGNATURE.at(Path(session_dir)), data, mode=0o600)
     except OSError:
         log.warning("Prior-context signature write failed", exc_info=True)
         return False

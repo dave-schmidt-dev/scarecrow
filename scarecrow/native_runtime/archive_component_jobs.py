@@ -10,6 +10,7 @@ import json
 import threading
 
 from scarecrow.archive_model_worker import create_archive_child
+from scarecrow.session_layout import ARCHIVE_JOBS
 from scarecrow.summarizer.backends import GenerationSettings, SummaryJob
 from scarecrow.summarizer.requests import canonical, digest, safe_id
 from scarecrow.summarizer.versions import _read_regular, _write_exclusive
@@ -69,7 +70,7 @@ class ArchiveComponentJobsMixin(ArchiveComponentJobRunnerMixin):
 
     def _archive_directory(self, recording_id, intent_id):
         session = self.document_store.validate_address(recording_id)
-        namespace = session / "archive_jobs"
+        namespace = ARCHIVE_JOBS.at(session)
         directory = namespace / safe_id(intent_id)
         if namespace.is_symlink() or directory.is_symlink():
             raise ValueError("archive_namespace_symlink")

@@ -16,15 +16,13 @@ from types import SimpleNamespace
 from scarecrow.capture_resources import ResourceState
 from scarecrow.recording_document_io import _read_file_safe, load_source_entries
 from scarecrow.session import Session, find_interrupted_sessions, read_active_marker
+from scarecrow.session_layout import (
+    NATIVE_DECISIONS,
+    NATIVE_PIPELINE,
+    NATIVE_PROCESSING_CONTROL,
+)
 
 _PHASES = {None, "compress", "diarize", "summarize", "review", "awaiting-decision"}
-_PROTECTED = (
-    ".native-pipeline.json",
-    ".native-processing-control.json",
-    ".native-decisions",
-    "phone_import.json",
-    "iphone_events.jsonl",
-)
 
 
 def validate_recovery_selection(
@@ -191,8 +189,14 @@ def prepare_legacy_reprocessing(owner, session_name: str, expected_digest: str) 
     if directory.parent != root or directory.is_symlink():
         raise ValueError("recording address is outside the configured root")
     if any(
-        (directory / name).exists() or (directory / name).is_symlink()
-        for name in _PROTECTED
+        path.exists() or path.is_symlink()
+        for path in (
+            NATIVE_PIPELINE.at(directory),
+            NATIVE_PROCESSING_CONTROL.at(directory),
+            NATIVE_DECISIONS.at(directory),
+            directory / "phone_import.json",
+            directory / "iphone_events.jsonl",
+        )
     ):
         raise ValueError("protected native or imported recording cannot be reprocessed")
     raw = _read_file_safe(directory / ".active")
@@ -281,7 +285,7 @@ def record_legacy_start_checkpoint(owner) -> None:
     pending = getattr(owner, "_legacy_reprocessing_start", None)
     if pending is not None:
         session, raw, claimed, prior, _ = pending
-        path = session.session_dir / ".native-pipeline.json"
+        path = NATIVE_PIPELINE.at(session.session_dir)
         checkpoint = _read_file_safe(path) if path.exists() else None
         owner._legacy_reprocessing_start = (session, raw, claimed, prior, checkpoint)
         check_legacy_admission(owner)

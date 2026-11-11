@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from scarecrow import session_layout as layout
 from scarecrow.atomic_io import atomic_write_text
 from scarecrow.live_summary_context import (
     strip_leading_speaker_prefix as _strip_leading_speaker_prefix,
@@ -17,7 +18,9 @@ from scarecrow.live_summary_sections import _PLACEHOLDER, _replace_placeholders
 
 log = logging.getLogger(__name__)
 
-REJECTS_FILENAME = "live_summary_rejects.jsonl"
+# Name alias kept for test imports; source code routes the path through
+# session_layout so a state-directory move needs no change here.
+REJECTS_FILENAME = layout.LIVE_SUMMARY_REJECTS.name
 MAX_REJECT_RECORDS = 50
 
 _UNSUPPORTED_SPEAKER_LABEL = re.compile(
@@ -343,7 +346,7 @@ def append_reject_record(
         else None
     )
     record = {"t": time.time(), "pass": "A", "category": category, "raw": clipped}
-    path = Path(session_dir) / REJECTS_FILENAME
+    path = layout.LIVE_SUMMARY_REJECTS.at(session_dir)
     try:
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")

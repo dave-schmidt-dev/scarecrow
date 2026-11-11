@@ -26,11 +26,19 @@ from scarecrow.session.archive_spans import (
     ArchiveSpanError,
     load_archive_spans,
 )
+from scarecrow.session_layout import (
+    AUDIO_COMPACTION,
+    AUDIO_COMPACTION_DIR,
+    NATIVE_DECISIONS,
+    LayoutInTransitionError,
+    state_dir,
+)
 
 logger = logging.getLogger(__name__)
 
-WORK_DIR_NAME = ".audio-compaction"
-RECORD_NAME = "audio_compaction.json"
+# Name aliases kept for test imports; paths go through session_layout.
+WORK_DIR_NAME = AUDIO_COMPACTION_DIR.name
+RECORD_NAME = AUDIO_COMPACTION.name
 RECORD_SCHEMA = "scarecrow.audio_compaction.v1"
 _LIFECYCLE_MARKERS = (".active", ".resume", ".discarded", ".incomplete")
 _PHONE_IMPORT_NAMES = ("phone_import.json", "iphone_events.jsonl")
@@ -101,6 +109,11 @@ def _regular_file(path: Path) -> str | None:
     return "regular" if stat.S_ISREG(info.st_mode) else "irregular"
 
 
+def _capture_file(session, asset: str, suffix: str) -> Path:
+    """Capture audio is recording content and stays in the recording root."""
+    return Path(session) / (asset + suffix)  # layout-ok: root: capture audio
+
+
 def _candidate_assets(session):
     """Raw asset stems present in the session directory (WAV or FLAC file)."""
     try:
@@ -125,7 +138,7 @@ def _session_eligibility(session):
     for name in (*_LIFECYCLE_MARKERS, *_PHONE_IMPORT_NAMES):
         if os.path.lexists(session / name):
             return "phone import" if name in _PHONE_IMPORT_NAMES else f"marker {name}"
-    decisions = session / ".native-decisions"
+    decisions = NATIVE_DECISIONS.at(session)
     if decisions.is_symlink() or decisions.is_dir():
         try:
             names = os.listdir(decisions)
@@ -225,7 +238,9 @@ def _load_record(session, *, missing=None):
     """
     try:
         # Bounded, no-follow, regular-file read: this runs on every document load.
-        value = json.loads(_read_file_safe(session / RECORD_NAME, _MAX_RECORD_BYTES))
+        value = json.loads(
+            _read_file_safe(AUDIO_COMPACTION.at(session), _MAX_RECORD_BYTES)
+        )
     except FileNotFoundError:
         return missing
     except (OSError, ValueError, RecursionError, RecordingDocumentError):
@@ -246,13 +261,13 @@ def _write_record(session, work, record):
         handle.write(json.dumps(record, sort_keys=True).encode("utf-8"))
         handle.flush()
         full_fsync(handle.fileno())
-    os.replace(staged, session / RECORD_NAME)
-    fsync_directory(session)
+    os.replace(staged, AUDIO_COMPACTION.at(session))
+    fsync_directory(state_dir(session))
 
 
 def _place_flac(session: Path, work: Path, asset: str) -> None:
     """Rename the verified work FLAC into the session directory, exclusively."""
-    rename_noreplace(work / (asset + ".flac"), session / (asset + ".flac"))
+    rename_noreplace(work / (asset + ".flac"), _capture_file(session, asset, ".flac"))
     fsync_directory(session)
 
 
@@ -270,7 +285,7 @@ def _unlink_wav(session: Path, asset: str, descriptor) -> None:
 
     The file must still be the one that was hashed (same inode, size, times).
     """
-    wav = session / (asset + ".wav")
+    wav = _capture_file(session, asset, ".wav")
     if not _same_file(wav, descriptor):
         raise OSError("wav changed before deletion")
     os.unlink(wav)
@@ -328,8 +343,8 @@ def _block_asset(session, work, record, asset, reason):
 
 def _process_asset(session, work, asset, registry, record, check, status):
     """Finish or encode one asset: resume from the files, else fresh encode."""
-    wav = session / (asset + ".wav")
-    flac = session / (asset + ".flac")
+    wav = _capture_file(session, asset, ".wav")
+    flac = _capture_file(session, asset, ".flac")
     entry = record["assets"].get(asset)
     if _regular_file(wav) is None:
         return "skipped", "no wav to compact"
@@ -448,8 +463,8 @@ def _compact_locked(session, work, assets, check, status):
             if asset in record["blocked"]:
                 skipped[asset] = "blocked"
                 continue
-            wav_state = _regular_file(session / (asset + ".wav"))
-            flac_state = _regular_file(session / (asset + ".flac"))
+            wav_state = _regular_file(_capture_file(session, asset, ".wav"))
+            flac_state = _regular_file(_capture_file(session, asset, ".flac"))
             if wav_state is None and flac_state is None:
                 skipped[asset] = "missing audio"
                 continue
@@ -494,19 +509,21 @@ def compact_recording(session_dir, *, check=None, status=None):
     """
     session = Path(session_dir)
     assets = _candidate_assets(session)
-    if not os.path.lexists(session / WORK_DIR_NAME):
+    if not os.path.lexists(AUDIO_COMPACTION_DIR.at(session)):
         reason = _session_eligibility(session)
         if reason is None and not any(
-            _regular_file(session / (asset + ".wav")) for asset in assets
+            _regular_file(_capture_file(session, asset, ".wav")) for asset in assets
         ):
             reason = "no wav to compact"
         if reason is not None:
             return CompactionResult((), {asset: reason for asset in assets}, {})
-    lock = _lock_work_directory(session / WORK_DIR_NAME)
+    lock = _lock_work_directory(AUDIO_COMPACTION_DIR.at(session))
     if lock is None:
         return CompactionResult((), {asset: "busy" for asset in assets}, {})
     try:
-        return _compact_locked(session, session / WORK_DIR_NAME, assets, check, status)
+        return _compact_locked(
+            session, AUDIO_COMPACTION_DIR.at(session), assets, check, status
+        )
     finally:
         os.close(lock)
 
@@ -551,8 +568,8 @@ def resume_candidates(recordings_root, *, limit=1):
     for child in children:
         if child.is_symlink() or not child.is_dir():
             continue
-        with contextlib.suppress(OSError):
-            info = (child / WORK_DIR_NAME).lstat()
+        with contextlib.suppress(OSError, LayoutInTransitionError):
+            info = AUDIO_COMPACTION_DIR.at(child).lstat()
             if stat.S_ISDIR(info.st_mode):
                 found.append((info.st_mtime_ns, child))
     found.sort()

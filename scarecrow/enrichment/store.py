@@ -14,6 +14,12 @@ from pathlib import Path
 
 from scarecrow.recording_document import validate_session_address
 from scarecrow.session.rename_handoff import RecordingFence
+from scarecrow.session_layout import (
+    ENRICHMENT,
+    ENRICHMENT_LOCK,
+    open_state_dir_fd,
+    state_dir,
+)
 
 from .catalog import exclusive_file_lock
 from .codec import serialize_document as _serialize
@@ -51,8 +57,8 @@ from .validation import (
     validate_text,
 )
 
-SIDECAR_FILENAME = "enrichment.json"
-SIDECAR_LOCK_FILENAME = ".enrichment.lock"
+SIDECAR_FILENAME = ENRICHMENT.name
+SIDECAR_LOCK_FILENAME = ENRICHMENT_LOCK.name
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,26 +103,39 @@ class EnrichmentStore:
             previous = getattr(self._permits, "current", None)
             self._permits.current = permit
             directory = validate_session_address(self.recordings_root, self.address)
-            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            recording_fd = os.open(
+                directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            )
             try:
-                if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                if not stat.S_ISDIR(os.fstat(recording_fd).st_mode):
                     raise EnrichmentError("recording sidecar parent is not a directory")
-                if write:
-                    with exclusive_file_lock(fd, SIDECAR_LOCK_FILENAME):
-                        permit.check_current()
+                fd = open_state_dir_fd(recording_fd)
+                try:
+                    if write:
+                        with exclusive_file_lock(
+                            fd,
+                            ENRICHMENT_LOCK.name,  # layout-ok: name: state-dir fd
+                        ):
+                            permit.check_current()
+                            yield fd
+                    else:
                         yield fd
-                else:
-                    yield fd
+                finally:
+                    os.close(fd)
             finally:
                 self._permits.current = previous
-                os.close(fd)
+                os.close(recording_fd)
 
     def load(self, transcript_digest: str) -> LoadResult:
         """Load the last complete sidecar and report missing, stale or invalid state."""
         validate_digest(transcript_digest, "current transcript digest")
         with self._guard(write=False) as fd:
             try:
-                raw = read_regular_file(fd, SIDECAR_FILENAME, MAX_SIDECAR_BYTES)
+                raw = read_regular_file(
+                    fd,
+                    ENRICHMENT.name,  # layout-ok: name: state-dir fd
+                    MAX_SIDECAR_BYTES,
+                )
             except FileNotFoundError:
                 return LoadResult("absent")
             except EnrichmentError as exc:
@@ -139,7 +158,11 @@ class EnrichmentStore:
         validate_catalog_snapshot(snapshot)
         with self._guard(write=True) as fd:
             try:
-                read_regular_file(fd, SIDECAR_FILENAME, MAX_SIDECAR_BYTES)
+                read_regular_file(
+                    fd,
+                    ENRICHMENT.name,  # layout-ok: name: state-dir fd
+                    MAX_SIDECAR_BYTES,
+                )
             except FileNotFoundError:
                 pass
             else:
@@ -374,7 +397,11 @@ class EnrichmentStore:
         """Read exact current identity; absent or stale state never retargets."""
         try:
             document = parse_enrichment_document(
-                read_regular_file(fd, SIDECAR_FILENAME, MAX_SIDECAR_BYTES)
+                read_regular_file(
+                    fd,
+                    ENRICHMENT.name,  # layout-ok: name: state-dir fd
+                    MAX_SIDECAR_BYTES,
+                )
             )
         except FileNotFoundError as exc:
             raise EnrichmentConflictError("enrichment sidecar is absent") from exc
@@ -454,7 +481,7 @@ class EnrichmentStore:
         raw = _serialize(document)
         atomic_publish(
             fd,
-            SIDECAR_FILENAME,
+            ENRICHMENT.name,  # layout-ok: name: state-dir fd
             raw,
             MAX_SIDECAR_BYTES,
             publish=lambda: self._publication(fd),
@@ -468,8 +495,8 @@ class EnrichmentStore:
             if permit.identity != self.fence_identity:
                 raise EnrichmentConflictError("recording stable identity changed")
             permit.check_current()
-            current = validate_session_address(
-                self.recordings_root, self.address
+            current = state_dir(
+                validate_session_address(self.recordings_root, self.address)
             ).stat()
             pinned = os.fstat(fd)
             if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino):

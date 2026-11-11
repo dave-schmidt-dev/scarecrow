@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from scarecrow.recording_document import DocumentCapacityError, DocumentConflictError
+from scarecrow.session_layout import SUMMARY_VERSIONS
 from scarecrow.summarizer.inspection import page_request, read_version_requests
 from scarecrow.summarizer.requests import canonical, digest
 from scarecrow.summarizer.versions import _read_regular, read_summary_version
@@ -56,7 +57,7 @@ def summary_request_page(p, base, version, reference, snapshot, session, cursor)
 
 
 def summary_list_page(p, base, session, snapshot, cursor):
-    directory = session / "summary_versions"
+    directory = SUMMARY_VERSIONS.at(session)
     if directory.is_symlink():
         raise ValueError("summary_namespace_symlink")
     names = (

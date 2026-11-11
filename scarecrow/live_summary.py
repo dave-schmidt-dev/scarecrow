@@ -22,6 +22,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from scarecrow import session_layout as layout
 from scarecrow.live_speaker_labels import LiveSpeakerState, fold, read_ops
 from scarecrow.live_summary_activity import LiveSummaryActivityMixin
 from scarecrow.live_summary_annotations import LiveSummaryAnnotationMixin
@@ -59,9 +60,11 @@ from scarecrow.meeting_types import (
 
 log = logging.getLogger(__name__)
 
-SIDECAR_FILENAME = "live_summary.json"
+# Name aliases kept for test imports; source code routes paths through
+# session_layout so a state-directory move needs no change here.
+SIDECAR_FILENAME = layout.LIVE_SUMMARY.name
 TRANSCRIPT_FILENAME = "transcript.jsonl"
-SPEAKER_OPS_FILENAME = "speaker_ops.jsonl"
+SPEAKER_OPS_FILENAME = layout.SPEAKER_OPS.name
 
 REFRESH_INTERVAL_SECONDS = 30.0
 WORD_TRIGGER = 75
@@ -287,7 +290,7 @@ class LiveSummaryScheduler(
     def _seed_speaker_ops(self, session_dir: Path) -> None:
         ops, _ = read_ops(session_dir)
         try:
-            stat = (session_dir / SPEAKER_OPS_FILENAME).stat()
+            stat = layout.SPEAKER_OPS.at(session_dir).stat()
             signature: tuple[int, int] | None = (stat.st_mtime_ns, stat.st_size)
         except OSError:
             signature = None
@@ -372,7 +375,7 @@ class LiveSummaryScheduler(
             session_dir = self._session_dir
         if session_dir is None:
             return
-        path = session_dir / SPEAKER_OPS_FILENAME
+        path = layout.SPEAKER_OPS.at(session_dir)
         try:
             stat = path.stat()
             signature: tuple[int, int] | None = (stat.st_mtime_ns, stat.st_size)
@@ -451,13 +454,13 @@ class LiveSummaryScheduler(
 
         def signature_for():
             signature = []
-            for name in (
-                TRANSCRIPT_FILENAME,
-                SPEAKER_OPS_FILENAME,
-                "recording_document.json",
+            for path in (
+                directory / TRANSCRIPT_FILENAME,
+                layout.SPEAKER_OPS.at(directory),
+                layout.RECORDING_DOCUMENT.at(directory),
             ):
                 try:
-                    stat = (directory / name).stat()
+                    stat = path.stat()
                     signature.append((stat.st_mtime_ns, stat.st_size))
                 except OSError:
                     signature.append(None)

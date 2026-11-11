@@ -10,10 +10,10 @@ from scarecrow.recording_document import (
     DocumentReadOnlyError,
     DocumentSourceConflictError,
 )
+from scarecrow.session_layout import SPEAKERS_SEGMENTS
 
 from .diar_pipeline import log
 from .overrides import (
-    _SEG_OVERRIDES_FILENAME,
     _load_segment_overrides,
     load_speaker_overrides,
 )
@@ -141,7 +141,7 @@ def label_events(
     mic_speaker = diar.get("mic_speaker")
     offset = diar.get("segment_elapsed_offset", segment_elapsed_offset)
     seg_overrides = _load_segment_overrides(session_dir, segment)
-    seg_file_present = (session_dir / _SEG_OVERRIDES_FILENAME).exists()
+    seg_file_present = SPEAKERS_SEGMENTS.at(session_dir).exists()
     if seg_overrides is not None:
         # Per-segment provenance is authoritative; covers all segments correctly.
         overrides: dict[str, str] | None = seg_overrides

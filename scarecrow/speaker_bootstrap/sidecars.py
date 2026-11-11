@@ -8,6 +8,8 @@ from typing import Any
 
 import numpy as np
 
+from scarecrow.session_layout import diarization_path, embeddings_path
+
 from .discovery import log
 
 # ---------------------------------------------------------------------------
@@ -26,10 +28,7 @@ def _load_diar_sidecar(session_dir: Path, channel: str, seg: int) -> dict | None
     Returns:
         Parsed sidecar dict, or ``None`` if missing / malformed.
     """
-    if seg == 1:
-        path = session_dir / f"diarization_{channel}.json"
-    else:
-        path = session_dir / f"diarization_{channel}_seg{seg}.json"
+    path = diarization_path(session_dir, channel, seg)
     if not path.exists():
         return None
     try:
@@ -50,10 +49,7 @@ def _load_emb_sidecar(session_dir: Path, channel: str, seg: int) -> dict | None:
     Returns:
         Parsed sidecar dict, or ``None`` if missing / malformed.
     """
-    if seg == 1:
-        path = session_dir / f"embeddings_{channel}.json"
-    else:
-        path = session_dir / f"embeddings_{channel}_seg{seg}.json"
+    path = embeddings_path(session_dir, channel, seg)
     if not path.exists():
         return None
     try:

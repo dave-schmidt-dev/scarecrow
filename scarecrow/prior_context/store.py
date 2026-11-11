@@ -21,12 +21,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_bytes
+from scarecrow.session_layout import PRIOR_CONTEXT
 
 from .identity import is_recording_key, recording_key
 
 log = logging.getLogger(__name__)
 
-FILENAME = "prior_context.json"
+FILENAME = PRIOR_CONTEXT.name
 SCHEMA = 1
 #: Hard size bound for the sidecar, enforced on read and on write.
 MAX_BYTES = 64 * 1024
@@ -154,7 +155,7 @@ def _parse_link(raw: object) -> Link | None:
 
 def _read_raw(session_dir: Path) -> tuple[str, dict | None]:
     """Return ``(status, value)``; status is absent, corrupt, unknown or ok."""
-    path = Path(session_dir) / FILENAME
+    path = PRIOR_CONTEXT.at(Path(session_dir))
     try:
         if path.is_symlink() or not path.exists():
             return ("absent" if not path.is_symlink() else "corrupt"), None
@@ -262,7 +263,7 @@ def _write_decision(
         data = _encode(result)
         if len(data) > MAX_BYTES:
             raise PriorContextStoreError("capacity")
-        atomic_write_bytes(session_dir / FILENAME, data, mode=0o600)
+        atomic_write_bytes(PRIOR_CONTEXT.at(session_dir), data, mode=0o600)
         return result, True
 
 
@@ -337,5 +338,5 @@ def undo_inherited_remove(
         remaining = tuple(x for x in current.links if x.target_key != target_key)
         result = LinkSet(current.recording_key, remaining)
         data = _encode(result)
-        atomic_write_bytes(session_dir / FILENAME, data, mode=0o600)
+        atomic_write_bytes(PRIOR_CONTEXT.at(session_dir), data, mode=0o600)
         return result, True

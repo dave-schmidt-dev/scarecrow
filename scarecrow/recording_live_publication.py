@@ -31,6 +31,7 @@ from .recording_document_projection import (
     project_recording_document,
 )
 from .recording_summary_selection import metadata_correction
+from .session_layout import NATIVE_PIPELINE, SPEAKER_OPS
 
 log = logging.getLogger(__name__)
 
@@ -119,12 +120,10 @@ class SelectedSummaryReleaseProof:
 def _handoff_inputs(session: Path) -> tuple[bool, str | None, str | None]:
     """Read the strict journal and session-start default identity together."""
     from .live_speaker_journal_reads import read_journal_strict
-    from .live_speaker_labels import JOURNAL_FILENAME, validate_op
+    from .live_speaker_labels import validate_op
     from .mic_speaker_defaults import read_session_mic_speaker_default_identity
 
-    _ops, raw, present = read_journal_strict(
-        Path(session) / JOURNAL_FILENAME, validate_op
-    )
+    _ops, raw, present = read_journal_strict(SPEAKER_OPS.at(Path(session)), validate_op)
     return (
         present,
         compute_digest(raw) if present else None,
@@ -137,7 +136,7 @@ def persist_selected_summary_release_proof(session: Path, proof) -> bool:
     from .native_runtime.summary_admission import atomic_json
     from .summarizer.versions import _read_regular
 
-    path = Path(session) / ".native-pipeline.json"
+    path = NATIVE_PIPELINE.at(Path(session))
     try:
         raw = _read_regular(path)
         checkpoint = json.loads(raw)
@@ -174,7 +173,7 @@ def load_selected_summary_release_proof(session: Path):
     from .summarizer.versions import _read_regular
 
     try:
-        checkpoint = json.loads(_read_regular(Path(session) / ".native-pipeline.json"))
+        checkpoint = json.loads(_read_regular(NATIVE_PIPELINE.at(Path(session))))
         if not isinstance(checkpoint, dict) or checkpoint.get("version") != 2:
             return None
         return SelectedSummaryReleaseProof.from_payload(

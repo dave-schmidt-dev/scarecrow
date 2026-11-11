@@ -26,6 +26,7 @@ from .recording_summary_selection import (
     reconcile,
     validate_mutation_id,
 )
+from .session_layout import RECORDING_DOCUMENT
 
 log = logging.getLogger(__name__)
 
@@ -400,10 +401,8 @@ def _path_signature(path: Path):
 
 def _session_document_signature(session_dir: Path):
     """Detect source or sidecar replacement before reusing a run-local read."""
-    from .recording_document import RECORDING_DOCUMENT_FILENAME
-
     source = _path_signature(session_dir / "transcript.jsonl")
-    sidecar = _path_signature(session_dir / RECORDING_DOCUMENT_FILENAME)
+    sidecar = _path_signature(RECORDING_DOCUMENT.at(session_dir))
     if source is None or sidecar is None:
         return None
     return source, sidecar

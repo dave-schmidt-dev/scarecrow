@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from scarecrow.session_layout import SUMMARY_VERSIONS
+
 from .requests import canonical, digest, safe_id
 from .versions import _read_regular, read_summary_version
 
@@ -25,7 +27,7 @@ def read_version_requests(session: Path, version_id: str) -> list[dict]:
     if expected is None:
         return []
     raw = _read_regular(
-        Path(session) / "summary_versions" / version_id / "requests.json"
+        SUMMARY_VERSIONS.at(Path(session)) / version_id / "requests.json"
     )
     if digest(raw) != expected:
         raise ValueError("artifact_drift")

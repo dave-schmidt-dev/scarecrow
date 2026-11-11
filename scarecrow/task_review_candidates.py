@@ -8,8 +8,9 @@ from typing import Any
 
 from scarecrow.annotations import project_annotations
 from scarecrow.atomic_io import atomic_write_text
+from scarecrow.session_layout import TASK_REVIEW
 
-TASK_REVIEW_FILENAME = "task_review.json"
+TASK_REVIEW_FILENAME = TASK_REVIEW.name
 _TASK_TAG_RE = re.compile(r"\s*\[TASK\]\s*$", re.IGNORECASE)
 
 
@@ -20,7 +21,7 @@ def _strip_task_tag(text: str) -> str:
 
 def task_review_path(session_dir: Path) -> Path:
     """Return the persisted task review path for a session."""
-    return session_dir / TASK_REVIEW_FILENAME
+    return TASK_REVIEW.at(session_dir)
 
 
 def load_task_review(session_dir: Path) -> dict[str, Any] | None:

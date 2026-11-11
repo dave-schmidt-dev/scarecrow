@@ -8,6 +8,8 @@ import stat
 from contextlib import contextmanager
 from dataclasses import replace
 
+from scarecrow.session_layout import ENRICHMENT, ENRICHMENT_CATALOG_SNAPSHOT
+
 from .catalog import _parse_catalog, _payload
 from .store import EnrichmentStore, LoadResult
 from .validation import (
@@ -25,7 +27,7 @@ from .validation import (
     validate_source_text,
 )
 
-FROZEN_FILENAME = "enrichment_catalog_snapshot.json"
+FROZEN_FILENAME = ENRICHMENT_CATALOG_SNAPSHOT.name
 MAX_FROZEN_BYTES = MAX_CATALOG_BYTES + 512
 MAX_REBIND_SOURCES = MAX_ITEMS + MAX_LINES_PER_TICK
 
@@ -98,7 +100,7 @@ class RuntimeEnrichmentStore(EnrichmentStore):
             except FileNotFoundError:
                 atomic_publish(
                     fd,
-                    FROZEN_FILENAME,
+                    ENRICHMENT_CATALOG_SNAPSHOT.name,  # layout-ok: name: state-dir fd
                     raw,
                     MAX_FROZEN_BYTES,
                     publish=lambda: self._publication(fd),
@@ -115,7 +117,11 @@ class RuntimeEnrichmentStore(EnrichmentStore):
 
     def _frozen(self, fd):
         value = decode_json(
-            read_regular_file(fd, FROZEN_FILENAME, MAX_FROZEN_BYTES),
+            read_regular_file(
+                fd,
+                ENRICHMENT_CATALOG_SNAPSHOT.name,  # layout-ok: name: state-dir fd
+                MAX_FROZEN_BYTES,
+            ),
             MAX_FROZEN_BYTES,
             "frozen catalog",
         )
@@ -163,10 +169,12 @@ class RuntimeEnrichmentStore(EnrichmentStore):
         ):
             raise EnrichmentError("invalid rebind revision or source bound")
         with self._guard(write=True) as fd:
-            from .store import SIDECAR_FILENAME
-
             document = parse_enrichment_document(
-                read_regular_file(fd, SIDECAR_FILENAME, 2 * 1024 * 1024)
+                read_regular_file(
+                    fd,
+                    ENRICHMENT.name,  # layout-ok: name: state-dir fd
+                    2 * 1024 * 1024,
+                )
             )
             if (
                 document.recording_id != self.recording_id

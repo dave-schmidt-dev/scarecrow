@@ -13,6 +13,7 @@ from .recording_document_mutations import build_corrections, require_guards
 from .recording_document_projection import project_recording_document
 from .recording_document_snapshot import RecordingJobSnapshot
 from .recording_human_drafts import _receipt_digest, _require_binding, read_draft
+from .session_layout import SPEAKER_OPS
 
 
 def action_item_rows(text: str) -> list[tuple[str, bool]]:
@@ -167,7 +168,6 @@ def _resolve_archive_transcript(doc, session, result):
     """Resolve the canonical speaker view without applying currency checks."""
     from .live_speaker_journal_reads import JournalUnavailable, read_journal_strict
     from .live_speaker_labels import (
-        JOURNAL_FILENAME,
         fold,
         speaker_entries,
         validate_op,
@@ -180,7 +180,7 @@ def _resolve_archive_transcript(doc, session, result):
     from .recording_document_projection import project_events
 
     session = Path(session)
-    path = session / JOURNAL_FILENAME
+    path = SPEAKER_OPS.at(session)
     configured_identity = read_session_mic_speaker_default_identity(session)
     try:
         ops, raw, journal_exists = read_journal_strict(path, validate_op)
