@@ -355,3 +355,16 @@ def test_resume_syncs_the_directory_before_unlinking(tmp_path, monkeypatch):
     monkeypatch.setattr(ac.os, "unlink", unlink)
     assert compact_recording(session).compacted == ("audio",)
     assert order[:2] == ["sync", "unlink"]
+
+
+def test_empty_wav_is_skipped_and_never_retried(tmp_path):
+    """A header-only segment stays WAV without a warning or a resume retry."""
+    session = _make_session(tmp_path, frames=0)
+    result = compact_recording(session)
+    assert result.compacted == ()
+    assert result.problems == {}
+    assert result.skipped == {"audio": "empty wav"}
+    assert (session / "audio.wav").exists()
+    assert not (session / "audio.flac").exists()
+    assert not (session / ac.WORK_DIR_NAME).exists()
+    assert resume_candidates(tmp_path, limit=1) == []

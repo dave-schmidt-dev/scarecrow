@@ -402,6 +402,10 @@ def _process_asset(session, work, asset, registry, record, check, status):
         info = sf.info(wav)
     except (OSError, RuntimeError) as exc:
         return "skipped", f"wav unreadable: {exc}"
+    if info.frames == 0:
+        # A header-only segment has nothing to compress, and libsndfile
+        # cannot reopen a zero-frame FLAC to verify it.
+        return "skipped", "empty wav"
     if info.subtype not in _SUPPORTED_SUBTYPES or (
         info.frames != asset_entry["written_frames"]
         or info.samplerate != asset_entry["sample_rate"]
