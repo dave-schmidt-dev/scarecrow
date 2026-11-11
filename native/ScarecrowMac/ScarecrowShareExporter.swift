@@ -69,7 +69,7 @@ public struct ScarecrowMacShareExporter: Sendable {
               channel.segments.map(\.number) == Array(1...channel.segments.count) else {
             throw ScarecrowMacShareExporterError.invalidSource
         }
-        let session = recordingsDirectory.appendingPathComponent(row.canonicalDirectoryName, isDirectory: true)
+        let session = recordingsDirectory.appendingPathComponent(row.canonicalDirectoryName, isDirectory: true) // layout-ok: catalog row's canonical directory under the library root
         let admission = try ScarecrowRecordingArchiveOperations.AudioRead(
             root: recordingsDirectory, session: session, inventory: inventory)
         try admission.validateInventory()

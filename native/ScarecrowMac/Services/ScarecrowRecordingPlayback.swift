@@ -63,7 +63,7 @@ public final class ScarecrowRecordingPlayback: ObservableObject {
                       ScarecrowMacRecordingAudioInventory.directory(session),
                       Self.speakerReviewReadable(session: session, recordingID: recordingID, requestID: requestID) else { return nil }
                 let segments = sample.ranges.enumerated().compactMap { index, range -> ScarecrowRecordingAudioSegment? in
-                    let url = session.appendingPathComponent(range.file)
+                    let url = session.appendingPathComponent(range.file) // layout-ok: quote audio file bound to the verified decision evidence
                     guard url.deletingLastPathComponent() == session,
                           ScarecrowMacRecordingAudioInventory.regular(url),
                           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),

@@ -55,7 +55,7 @@ public struct ScarecrowRecoveryEvidence: Equatable, Sendable {
             }
             var segments: [Segment] = []
             for (_, name) in numbered.sorted(by: { $0.0 < $1.0 }) {
-                let url = session.appendingPathComponent(name)
+                let url = session.appendingPathComponent(name) // layout-ok: capture-audio name from the directory listing
                 let unfinalized = nameSet.contains(name + ".incomplete")
                 if let info = ScarecrowRecoveryWAV.inspect(url, unfinalized: unfinalized) {
                     segments.append(.init(url: url, info: info, unfinalized: unfinalized))

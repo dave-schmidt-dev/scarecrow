@@ -356,7 +356,7 @@ public actor ScarecrowMacCanonicalCommitter {
             guard prior.matches(document: document, manifestDigest: package.manifestDigest) else {
                 return .init(disposition: .quarantined, receipt: nil, receiptURL: nil)
             }
-            let directory = recordingsDirectory.appendingPathComponent(prior.directory, isDirectory: true)
+            let directory = recordingsDirectory.appendingPathComponent(prior.directory, isDirectory: true) // layout-ok: indexed phone-import directory under the library root
             guard let receipt = try verifiedReceipt(
                 directory: directory,
                 document: document,
@@ -375,7 +375,7 @@ public actor ScarecrowMacCanonicalCommitter {
                 receiptURL: directory.appendingPathComponent("phone_import.json"))
         }
 
-        let destination = recordingsDirectory.appendingPathComponent(
+        let destination = recordingsDirectory.appendingPathComponent( // layout-ok: formatted phone-import directory under the library root
             formatter.string(from: document.createdAt), isDirectory: true)
         if FileManager.default.fileExists(atPath: destination.path) {
             if let receipt = try verifiedReceipt(

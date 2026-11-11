@@ -17,8 +17,10 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         "compress", "diarize", "summarize", "review", "awaiting-decision",
     ]
     private static let protectedRecoveryFiles: Set<String> = [
-        ".native-pipeline.json", ".native-processing-control.json",
-        ".native-decisions", "phone_import.json", "iphone_events.jsonl",
+        ScarecrowSessionLayout.StateFile.nativePipeline.rawValue,
+        ScarecrowSessionLayout.StateFile.nativeProcessingControl.rawValue,
+        ScarecrowSessionLayout.StateFile.nativeDecisions.rawValue,
+        "phone_import.json", "iphone_events.jsonl",
     ]
 
     private struct ImportIndexEntry: Decodable {
@@ -112,7 +114,7 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         let session = sessionDirectory.resolvingSymlinksInPath().standardizedFileURL
         guard session.path.hasPrefix(rootPrefix) else { return [] }
         return ScarecrowMacRecordingRow.Artifact.Kind.allCases.compactMap { kind in
-            let url = session.appendingPathComponent(kind.filename)
+            let url = session.appendingPathComponent(kind.filename) // layout-ok: transcript and summary artifact kinds are recording-root content
                 .resolvingSymlinksInPath().standardizedFileURL
             guard url.path.hasPrefix(rootPrefix), isRegularFile(url) else { return nil }
             return .init(kind: kind, url: url)
@@ -296,8 +298,8 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             interruptedCaptureMayTrash = !protectedEvidence
                 && isRegularFile(directory.appendingPathComponent("transcript.jsonl"))
         } else if active, markerOwner == "local-capture", markerPhase == "recorded" {
-            let pipelineURL = directory.appendingPathComponent(".native-pipeline.json")
-            let controlURL = directory.appendingPathComponent(".native-processing-control.json")
+            guard let pipelineURL = try? ScarecrowSessionLayout.url(.nativePipeline, in: directory),
+                  let controlURL = try? ScarecrowSessionLayout.url(.nativeProcessingControl, in: directory) else { return nil }
             let captureLayout = ScarecrowMacRecoveryCaptureEvidence.durableWAVLayout(in: directory)
             let hasSafePipelineCheckpoint: Bool
             let hasSafeProcessingControl: Bool

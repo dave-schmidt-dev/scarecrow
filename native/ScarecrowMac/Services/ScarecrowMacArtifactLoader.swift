@@ -50,7 +50,7 @@ public struct ScarecrowMacArtifactLoader: Sendable {
         defer { lease.close() }
         if artifact.kind == .transcript {
             var info = stat()
-            let sidecarURL = session.appendingPathComponent("recording_document.json")
+            let sidecarURL = try ScarecrowSessionLayout.url(.recordingDocument, in: session)
             if lstat(sidecarURL.path, &info) == 0 {
                 throw ScarecrowMacArtifactLoadError.unreadable
             }
@@ -221,7 +221,7 @@ public struct ScarecrowMacRecordingMetadataStore: Sendable {
         return "\(recordingsDirectory.path)|\(value.st_dev)|\(value.st_ino)"
     }
     public func load() throws -> [String: ScarecrowMacRecordingMetadata] {
-        let url = recordingsDirectory.appendingPathComponent(Self.sidecarName)
+        let url = recordingsDirectory.appendingPathComponent(Self.sidecarName) // layout-ok: library-root sidecar, not per-recording state
         var info = stat()
         if lstat(url.path, &info) != 0 {
             if errno == ENOENT { return [:] }
@@ -281,7 +281,7 @@ public struct ScarecrowMacRecordingMetadataStore: Sendable {
     }
     private func address(_ sessionID: String) throws -> URL {
         guard ScarecrowMacSessionIDValidator.isValidSessionID(sessionID) else { throw ScarecrowMacError.invalidSessionID }
-        let url = recordingsDirectory.appendingPathComponent(sessionID)
+        let url = recordingsDirectory.appendingPathComponent(sessionID) // layout-ok: validated session id joined to the library root
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { throw CocoaError(.fileReadInvalidFileName) }
         return url
@@ -312,8 +312,11 @@ public struct ScarecrowMacRecordingMetadataStore: Sendable {
     private func source(_ sessionID: String) throws -> (String, String) {
         let session = try address(sessionID)
         let transcript = try digest(session.appendingPathComponent("transcript.jsonl"), required: true)
-        let parts = try ["recording_document.json", "recording_human_draft.json", "summary.md", "speaker_ops.jsonl"].map { try digest(session.appendingPathComponent($0)) }
-        return (transcript, ([transcript] + parts).joined(separator: ":"))
+        let document = try digest(ScarecrowSessionLayout.url(.recordingDocument, in: session))
+        let draft = try digest(ScarecrowSessionLayout.url(.recordingHumanDraft, in: session))
+        let summary = try digest(session.appendingPathComponent("summary.md"))
+        let speakerOps = try digest(ScarecrowSessionLayout.url(.speakerOps, in: session))
+        return (transcript, [transcript, document, draft, summary, speakerOps].joined(separator: ":"))
     }
     public func captureTitleGuard(sessionID: String) throws -> TitleGuard {
         let lease = try ScarecrowRecordingArchiveOperations.beginRead(root: recordingsDirectory, recordingID: sessionID)
@@ -383,7 +386,7 @@ public struct ScarecrowMacRecordingMetadataStore: Sendable {
         try lease.validate()
         guard UUID(uuidString: intentID) != nil else { throw CocoaError(.fileReadInvalidFileName) }
         let session = try address(sessionID)
-        let namespace = session.appendingPathComponent("archive_jobs")
+        let namespace = try ScarecrowSessionLayout.url(.archiveJobs, in: session)
         let directory = namespace.appendingPathComponent(intentID)
         for url in [namespace, directory] {
             var info = stat()

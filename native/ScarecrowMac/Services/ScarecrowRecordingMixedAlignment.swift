@@ -36,7 +36,6 @@ public struct ScarecrowRecordingMixedAvailability: Equatable, Sendable {
 /// Reads the Python-derived `mixed_alignment.json` verdict and binds it to the scanned files.
 public enum ScarecrowRecordingMixedAlignment {
     static let channelName = "mixed"
-    static let fileName = "mixed_alignment.json"
     static let schema = "scarecrow.mixed_alignment.v1"
     public typealias FrameReader = @Sendable (URL) -> (frames: Int64, rate: Int)?
     private static let keys: Set<String> = ["schema", "recording_id", "qualified", "reason", "tolerance_ns",
@@ -63,7 +62,9 @@ public enum ScarecrowRecordingMixedAlignment {
         guard let mic, let system, mic.unavailableReason == nil, system.unavailableReason == nil else {
             return mic == nil || system == nil ? nil : .init(reason: needsBoth)
         }
-        let url = session.appendingPathComponent(fileName)
+        guard let url = try? ScarecrowSessionLayout.url(.mixedAlignment, in: session) else {
+            return .init(reason: unreadable)
+        }
         guard FileManager.default.fileExists(atPath: url.path)
                 || (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true
         else { return .init(reason: notRecorded) }

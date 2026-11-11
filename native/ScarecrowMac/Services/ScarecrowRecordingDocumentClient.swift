@@ -473,7 +473,7 @@ public final class ScarecrowRecordingDocumentClient {
             throw ScarecrowBridgeClientError.commandFailed("Invalid session address format")
         }
 
-        let sessionDir = recordingsDirectory.appendingPathComponent(sessionID).standardizedFileURL
+        let sessionDir = recordingsDirectory.appendingPathComponent(sessionID).standardizedFileURL // layout-ok: validated session id joined to the library root
         guard sessionDir.deletingLastPathComponent() == recordingsDirectory.standardizedFileURL else {
             throw ScarecrowBridgeClientError.commandFailed("Session address escapes recording root")
         }
@@ -485,7 +485,7 @@ public final class ScarecrowRecordingDocumentClient {
         }
 
         // Offline peer with existing sidecar must reject fallback rather than disguising lost edits
-        let sidecarURL = sessionDir.appendingPathComponent("recording_document.json")
+        let sidecarURL = try ScarecrowSessionLayout.url(.recordingDocument, in: sessionDir)
         if pathExists(sidecarURL) || pathExists(sessionDir.appendingPathComponent(".discarded")) {
             throw ScarecrowBridgeClientError.unavailable("Cannot fall back to raw legacy transcript: session has existing corrections sidecar")
         }

@@ -158,7 +158,7 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
                     (file, rawKind == "wav" ? "audio" : "provenance", String(name[nonceRange])))
             }
         }
-        let registryURL = session.appendingPathComponent("archive_spans.json")
+        guard let registryURL = try? ScarecrowSessionLayout.url(.archiveSpans, in: session) else { return nil }
         guard FileManager.default.fileExists(atPath: registryURL.path) else {
             return fileIDs.isEmpty && tempIDs.isEmpty ? [] : nil
         }
@@ -223,7 +223,8 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
                       matchedFiles.contains(where: { $0.lastPathComponent == id + ".provenance.jsonl" }),
                       let expected = digestValue as? String,
                       expected.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil,
-                      supportDigest(session.appendingPathComponent(id + ".provenance.jsonl")) == expected else { return nil }
+                      let provenanceURL = try? ScarecrowSessionLayout.supportProvenanceURL(for: session, assetID: id),
+                      supportDigest(provenanceURL) == expected else { return nil }
             } else if status == "writing" || status == "incomplete" {
                 guard !(unknown is NSNull), (unknown as? String)?.isEmpty == false,
                       digestValue is NSNull else { return nil }

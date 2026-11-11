@@ -34,8 +34,12 @@ struct ScarecrowImportMarkerRecovery: Sendable {
     var beforeRemoval: @Sendable (URL) throws -> Void = { _ in }
 
     private static let protectedFiles = [
-        ".native-pipeline.json", ".native-processing-control.json", ".native-decisions",
-        "task_review.json", "summary_review.json", ".pending-decision",
+        ScarecrowSessionLayout.StateFile.nativePipeline.rawValue,
+        ScarecrowSessionLayout.StateFile.nativeProcessingControl.rawValue,
+        ScarecrowSessionLayout.StateFile.nativeDecisions.rawValue,
+        ScarecrowSessionLayout.StateFile.taskReview.rawValue,
+        ScarecrowSessionLayout.StateFile.summaryReview.rawValue,
+        ".pending-decision",
     ]
 
     func recoverCompletedImports() {

@@ -63,7 +63,8 @@ public struct ScarecrowTrashRecoveryLocator: Sendable {
                 let name = relative.isEmpty ? path.lastPathComponent : relative + "/" + path.lastPathComponent
                 if ScarecrowMacRecordingAudioInventory.directory(path) { try visit(path, relative: name, depth: depth + 1); continue }
                 guard ScarecrowMacRecordingAudioInventory.regular(path) else { throw CocoaError(.fileReadCorruptFile) }
-                if [".scarecrow-trash-action.json", ".recording_document.lock", ".active.claim.lock"].contains(name) { continue }
+                if [".scarecrow-trash-action.json", ScarecrowSessionLayout.StateFile.recordingDocumentLock.rawValue,
+                     ".active.claim.lock"].contains(name) { continue }
                 let fd = open(path.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
                 guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
                 let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
