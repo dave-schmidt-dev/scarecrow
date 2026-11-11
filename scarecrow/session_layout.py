@@ -1,0 +1,286 @@
+"""Single owner of per-recording state-file names and where they live.
+
+Every per-recording state file lives either flat in the recording directory
+(the historical layout) or inside the recording's hidden ``.scarecrow`` state
+directory. Callers never hardcode that choice: they ask for a state file's
+path with :meth:`StateFile.at`, or for the state directory itself with
+:func:`state_dir`. A ``.scarecrow.moving`` sibling marks a recording whose
+state directory is mid-migration; layout questions about such a recording
+raise :class:`LayoutInTransitionError` instead of guessing a location.
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+STATE_DIR_NAME = ".scarecrow"
+MOVING_DIR_NAME = ".scarecrow.moving"
+
+
+class LayoutInTransitionError(RuntimeError):
+    """The recording's state directory is being migrated between layouts."""
+
+
+@dataclass(frozen=True)
+class StateFile:
+    """One named per-recording state file whose location this module owns.
+
+    A ``StateFile`` is deliberately neither ``str`` nor ``os.PathLike`` so
+    that joining one onto a path by hand fails loudly and every location
+    decision goes through :meth:`at`.
+    """
+
+    name: str
+
+    def at(self, recording: Path) -> Path:
+        """Return this file's path inside the recording's state directory."""
+        return state_dir(recording) / self.name
+
+
+# The recording document sidecar, its retained generations and its lock.
+RECORDING_DOCUMENT = StateFile("recording_document.json")
+RECORDING_DOCUMENT_PREVIOUS = StateFile(".recording_document.previous.json")
+RECORDING_DOCUMENT_LOCK = StateFile(".recording_document.lock")
+
+# Human edits captured before a document generation exists.
+RECORDING_HUMAN_DRAFT = StateFile("recording_human_draft.json")
+
+# Speaker naming state.
+SPEAKER_OPS = StateFile("speaker_ops.jsonl")
+SPEAKERS = StateFile("speakers.json")
+SPEAKERS_SEGMENTS = StateFile("speakers_segments.json")
+
+# Raw-archive and alignment metadata.
+ARCHIVE_SPANS = StateFile("archive_spans.json")
+ARCHIVE_TURN_SPANS = StateFile("archive_turn_spans.jsonl")
+ARCHIVE_TURN_SPANS_INCOMPLETE = StateFile("archive_turn_spans.jsonl.incomplete")
+ARCHIVE_ALIGNMENT = StateFile("archive_alignment.json")
+ARCHIVE_JOBS = StateFile("archive_jobs")
+MIXED_ALIGNMENT = StateFile("mixed_alignment.json")
+
+# Capture-time signal metadata.
+CAPTURE_GAIN = StateFile("capture_gain.json")
+STT_GAPS = StateFile("stt_gaps.json")
+STT_GAP_FILLS = StateFile("stt_gap_fills.jsonl")
+
+# Live summary and live transcript state.
+LIVE_SUMMARY = StateFile("live_summary.json")
+LIVE_SUMMARY_SEED = StateFile("live_summary_seed.json")
+LIVE_SUMMARY_REJECTS = StateFile("live_summary_rejects.jsonl")
+LIVE_TRANSCRIPT_FORMAT = StateFile("live_transcript_format.json")
+
+# Prior-recording context and its derived signature cache.
+PRIOR_CONTEXT = StateFile("prior_context.json")
+PRIOR_SIGNATURE = StateFile("prior_signature.json")
+
+# Enrichment state.
+ENRICHMENT = StateFile("enrichment.json")
+ENRICHMENT_LOCK = StateFile(".enrichment.lock")
+ENRICHMENT_CATALOG_SNAPSHOT = StateFile("enrichment_catalog_snapshot.json")
+
+# Summary namespaces and review state.
+SUMMARY_VERSIONS = StateFile("summary_versions")
+SUMMARY_REQUESTS = StateFile("summary_requests")
+SUMMARY_REVIEW = StateFile("summary_review.json")
+TASK_REVIEW = StateFile("task_review.json")
+ROOT_SUMMARY = StateFile("root_summary.json")
+
+# Native pipeline state.
+NATIVE_PIPELINE = StateFile(".native-pipeline.json")
+NATIVE_DECISIONS = StateFile(".native-decisions")
+NATIVE_PROCESSING_CONTROL = StateFile(".native-processing-control.json")
+
+# Salvage and compaction state.
+WAV_SALVAGE = StateFile(".wav-salvage.json")
+AUDIO_COMPACTION = StateFile("audio_compaction.json")
+AUDIO_COMPACTION_DIR = StateFile(".audio-compaction")
+
+ALL_STATE_FILES: tuple[StateFile, ...] = (
+    RECORDING_DOCUMENT,
+    RECORDING_DOCUMENT_PREVIOUS,
+    RECORDING_DOCUMENT_LOCK,
+    RECORDING_HUMAN_DRAFT,
+    SPEAKER_OPS,
+    SPEAKERS,
+    SPEAKERS_SEGMENTS,
+    ARCHIVE_SPANS,
+    ARCHIVE_TURN_SPANS,
+    ARCHIVE_TURN_SPANS_INCOMPLETE,
+    ARCHIVE_ALIGNMENT,
+    ARCHIVE_JOBS,
+    MIXED_ALIGNMENT,
+    CAPTURE_GAIN,
+    STT_GAPS,
+    STT_GAP_FILLS,
+    LIVE_SUMMARY,
+    LIVE_SUMMARY_SEED,
+    LIVE_SUMMARY_REJECTS,
+    LIVE_TRANSCRIPT_FORMAT,
+    PRIOR_CONTEXT,
+    PRIOR_SIGNATURE,
+    ENRICHMENT,
+    ENRICHMENT_LOCK,
+    ENRICHMENT_CATALOG_SNAPSHOT,
+    SUMMARY_VERSIONS,
+    SUMMARY_REQUESTS,
+    SUMMARY_REVIEW,
+    TASK_REVIEW,
+    ROOT_SUMMARY,
+    NATIVE_PIPELINE,
+    NATIVE_DECISIONS,
+    NATIVE_PROCESSING_CONTROL,
+    WAV_SALVAGE,
+    AUDIO_COMPACTION,
+    AUDIO_COMPACTION_DIR,
+)
+
+# Prefixes whose members are state files even though the full name is
+# parameterized: per-channel/segment diarization and embedding sidecars, the
+# pre-AEC near-input support assets, and versioned recording-document
+# upgrade predecessors.
+SUPPORT_AUDIO_PREFIX = "aec_near_input"
+
+STATE_FILE_FAMILIES: tuple[str, ...] = (
+    "diarization_",
+    "embeddings_",
+    SUPPORT_AUDIO_PREFIX,
+    ".recording_document.",
+)
+
+_STATE_NAMES = frozenset(item.name for item in ALL_STATE_FILES)
+
+
+def _is_state_name(name: str) -> bool:
+    """Return True when name is a state file or member of a state family."""
+    return name in _STATE_NAMES or name.startswith(STATE_FILE_FAMILIES)
+
+
+def state_dir(recording: Path) -> Path:
+    """Return the directory that holds the recording's state files.
+
+    The hidden ``recording/.scarecrow`` directory wins when it is a real
+    directory rather than a symlink. Otherwise a
+    ``recording/.scarecrow.moving`` sibling means a migration is in
+    progress and the answer raises :class:`LayoutInTransitionError`; with
+    neither present the recording is flat and its state files sit in the
+    recording root. The answer is recomputed on every call, never cached.
+    """
+    recording = Path(recording)
+    hidden = recording / STATE_DIR_NAME
+    if hidden.is_dir() and not hidden.is_symlink():
+        return hidden
+    if (recording / MOVING_DIR_NAME).exists():
+        raise LayoutInTransitionError(
+            f"state directory of {recording.name} is mid-migration"
+        )
+    return recording
+
+
+def open_state_dir_fd(recording_fd: int) -> int:
+    """Return a directory descriptor for the recording's state directory.
+
+    Mirrors :func:`state_dir` for callers that hold a descriptor of the
+    recording instead of a path: the hidden state directory is opened with
+    ``O_DIRECTORY | O_NOFOLLOW`` relative to ``recording_fd``, and a flat
+    recording yields a duplicate of ``recording_fd``. The caller owns and
+    must close the returned descriptor.
+    """
+    try:
+        return os.open(
+            STATE_DIR_NAME,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=recording_fd,
+        )
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            raise
+    try:
+        os.stat(MOVING_DIR_NAME, dir_fd=recording_fd)
+    except FileNotFoundError:
+        return os.dup(recording_fd)
+    raise LayoutInTransitionError("recording state directory is mid-migration")
+
+
+def is_within_recording(recording: Path, path: Path) -> bool:
+    """Return True when path resolves to a direct child of the recording.
+
+    Both arguments are resolved first, so a symlinked recordings root
+    compares equal to the real directory it points at. The parent of the
+    resolved path must be either the resolved recording root or its state
+    directory; deeper descendants are not per-recording files themselves.
+    """
+    root = Path(recording).resolve()
+    parents = {root}
+    hidden = root / STATE_DIR_NAME
+    if hidden.is_dir() and not hidden.is_symlink():
+        parents.add(hidden)
+    return Path(path).resolve().parent in parents
+
+
+def document_predecessor_path(recording: Path, version: int) -> Path:
+    """Return the retained upgrade predecessor sidecar for a schema version."""
+    return state_dir(recording) / f".recording_document.v{version}.previous.json"
+
+
+def _segmented_stem(prefix: str, channel: str, segment: int) -> str:
+    """Return the canonical per-channel/segment sidecar stem."""
+    if segment == 1:
+        return f"{prefix}_{channel}"
+    return f"{prefix}_{channel}_seg{segment}"
+
+
+def diarization_path(recording: Path, channel: str, segment: int) -> Path:
+    """Return the diarization sidecar path for one channel and segment."""
+    stem = _segmented_stem("diarization", channel, segment)
+    return state_dir(recording) / f"{stem}.json"
+
+
+def embeddings_path(recording: Path, channel: str, segment: int) -> Path:
+    """Return the embeddings sidecar path for one channel and segment."""
+    stem = _segmented_stem("embeddings", channel, segment)
+    return state_dir(recording) / f"{stem}.json"
+
+
+def state_glob(recording: Path, pattern: str) -> list[Path]:
+    """Return sorted state-directory paths matching a glob pattern."""
+    return sorted(state_dir(recording).glob(pattern))
+
+
+def audio_asset_dir(recording: Path, asset_id: str) -> Path:
+    """Return the directory that holds one audio asset and its sidecars.
+
+    Capture audio is recording content and stays in the recording root. The
+    pre-AEC near-input support assets are state (the ``aec_near_input``
+    family) and follow the state directory.
+    """
+    if asset_id.startswith(SUPPORT_AUDIO_PREFIX):
+        return state_dir(recording)
+    return Path(recording)
+
+
+def support_audio_path(recording: Path, asset_id: str) -> Path:
+    """Return the archived pre-AEC near-input WAV path for a support asset."""
+    return audio_asset_dir(recording, asset_id) / f"{asset_id}.wav"
+
+
+def support_provenance_path(recording: Path, asset_id: str) -> Path:
+    """Return the support asset's provenance ledger path."""
+    suffix = ".provenance.jsonl"
+    return audio_asset_dir(recording, asset_id) / f"{asset_id}{suffix}"
+
+
+def resolve_relative(recording: Path, relative_path: str | Path) -> Path:
+    """Resolve a stored relative path against the recording's layout.
+
+    A relative path whose first component names a state file or a state
+    family belongs under the state directory; everything else (capture
+    audio, the transcript, reports and exports) belongs under the
+    recording root.
+    """
+    relative = Path(relative_path)
+    if relative.parts and _is_state_name(relative.parts[0]):
+        return state_dir(recording) / relative
+    return Path(recording) / relative
