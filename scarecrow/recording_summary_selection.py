@@ -23,6 +23,7 @@ from .recording_document import (
 from .recording_document_history import state_at
 from .recording_document_mutations import require_guards
 from .recording_document_projection import SUMMARY_KEY, project_recording_document
+from .recording_root_summary import publish_root_summary
 from .session_layout import SUMMARY_VERSIONS
 
 _processing_lease = ContextVar("summary_processing_lease", default=None)
@@ -210,6 +211,7 @@ def select_summary_version(
         doc = store.load_document(recording_id, _resolve_summary=False)
         receipt = reconcile(doc, mutation_id, request_digest)
         if receipt:
+            publish_root_summary(session)  # a retry heals a failed publish
             return receipt
         require_guards(
             doc,
@@ -279,7 +281,7 @@ def select_summary_version(
         )
         if doc.is_read_only and not owns_processing_lease(session, doc):
             raise DocumentReadOnlyError("processing lease changed before selection")
-        return publish_metadata(
+        receipt = publish_metadata(
             store,
             session,
             doc,
@@ -288,3 +290,6 @@ def select_summary_version(
             request_digest,
             "select_summary",
         )
+        # A publish failure never fails or rolls back the committed selection.
+        publish_root_summary(session)
+        return receipt

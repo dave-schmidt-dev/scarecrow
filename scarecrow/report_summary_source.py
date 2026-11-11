@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from scarecrow.session_layout import SUMMARY_VERSIONS
+from scarecrow.session_layout import SUMMARY_VERSIONS, LayoutInTransitionError
 
 log = logging.getLogger(__name__)
 
@@ -25,13 +25,22 @@ def selected_summary_path(session_dir: Path) -> Path | None:
         session_dir: The recording folder.
 
     Returns:
-        The path to read (it may not exist), or ``None`` when the selected
-        bundle failed verification.
+        The path to read, or ``None`` when the selected bundle failed
+        verification or no legacy root ``summary.md`` original exists (an
+        owned root copy is not a legacy original).
     """
     from scarecrow.recording_document import DocumentCorruptError
     from scarecrow.recording_document_store import RecordingDocumentStore
+    from scarecrow.recording_root_summary import legacy_root_summary
 
-    legacy = session_dir / "summary.md"
+    try:
+        legacy = legacy_root_summary(session_dir)
+    except LayoutInTransitionError:
+        log.warning(
+            "Report skipped the summary of %s: layout in transition",
+            session_dir.name,
+        )
+        return None
     try:
         doc = RecordingDocumentStore(session_dir.parent).load_document(session_dir.name)
     except DocumentCorruptError:

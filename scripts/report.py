@@ -185,7 +185,11 @@ _suppress = contextlib.suppress
 
 def _summary_md(meta: dict) -> Path | None:
     """Selected summary file for a session (``None`` when it failed verification)."""
-    return meta["summary_md"] if "summary_md" in meta else meta["dir"] / "summary.md"
+    if "summary_md" in meta:
+        return meta["summary_md"]
+    from scarecrow.report_summary_source import selected_summary_path
+
+    return selected_summary_path(meta["dir"])
 
 
 # ---------------------------------------------------------------------------

@@ -24,6 +24,7 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from scarecrow.recording_root_summary import legacy_root_summary
 from scarecrow.session_layout import (
     RECORDING_DOCUMENT,
     RECORDING_DOCUMENT_LOCK,
@@ -183,8 +184,11 @@ def summary_versions_protection(session_dir: Path) -> str | None:
 
 def has_any_summary(session_dir: Path) -> bool:
     """A root ``summary.md`` or any published summary version counts."""
-    if (session_dir / "summary.md").exists():
-        return True
+    try:
+        if legacy_root_summary(session_dir) is not None:
+            return True
+    except LayoutInTransitionError:
+        return True  # unreadable layout: never treat the recording as summary-less
     return _summary_version_names(session_dir) != []
 
 
@@ -211,7 +215,9 @@ def _cleanup_protection(session_dir: Path, *, force: bool) -> str | None:
     for reason in (
         archived_task_protection(session_dir),
         summary_versions_protection(session_dir),
-        "action items" if extract_action_items(session_dir / "summary.md") else None,
+        "action items"
+        if extract_action_items(legacy_root_summary(session_dir))
+        else None,
     ):
         if reason and (reason not in FORCEABLE_PROTECTIONS or not force):
             return reason

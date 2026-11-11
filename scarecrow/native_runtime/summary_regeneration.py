@@ -7,6 +7,7 @@ import json
 import re
 
 from scarecrow.recording_document import DocumentConflictError, validate_fields
+from scarecrow.recording_root_summary import legacy_root_summary
 from scarecrow.runtime_protocol import RuntimeResponse
 from scarecrow.summarizer.backends import GenerationSettings, SummaryJob
 from scarecrow.summarizer.generation import generate_summary_version
@@ -177,8 +178,7 @@ def _summary_job(runtime):
 def _preserve_selected_summary(session, selected_version_id):
     """Keep human and provenance-unknown selections after transcript edits."""
     if selected_version_id is None:
-        legacy = session / "summary.md"
-        return legacy.exists() or legacy.is_symlink()
+        return legacy_root_summary(session) is not None
     from scarecrow.summarizer.versions import read_summary_version
 
     version = read_summary_version(session, selected_version_id)

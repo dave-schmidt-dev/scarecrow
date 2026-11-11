@@ -25,6 +25,7 @@ from .recording_document import (
     parse_sidecar_data,
 )
 from .recording_document_history import build_history_payload, state_at
+from .recording_root_summary import publish_root_summary
 from .session_layout import RECORDING_DOCUMENT
 
 
@@ -370,6 +371,7 @@ class RecordingMutationsMixin:
                         )
                     if receipt.request_digest != request_digest:
                         raise DocumentConflictError("mutation id collision")
+                    publish_root_summary(session_dir)  # heals a failed publish
                     return receipt
 
             if any(h.mutation_id == mutation_id for h in doc.history):
@@ -440,6 +442,8 @@ class RecordingMutationsMixin:
                 target_snapshot,
                 acknowledge_nonundoable=acknowledge_nonundoable,
             )
+            # A publish failure never fails or rolls back the committed undo.
+            publish_root_summary(session_dir)
             return new_receipt
 
 

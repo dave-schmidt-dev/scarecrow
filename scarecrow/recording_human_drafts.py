@@ -26,6 +26,7 @@ from .recording_document_mutations import (
 )
 from .recording_document_mutations import human_draft_request_digest as _receipt_digest
 from .recording_document_projection import project_recording_document
+from .recording_root_summary import legacy_root_summary, publish_root_summary
 from .recording_summary_selection import reconcile
 from .session_layout import RECORDING_HUMAN_DRAFT, SUMMARY_VERSIONS
 
@@ -264,14 +265,22 @@ def save_draft(
 
 
 def summary_parent_path(session, doc):
-    """Resolve the selected immutable parent, retaining legacy originals."""
-    return (
-        SUMMARY_VERSIONS.at(session)
-        / doc.summary_selection["version_id"]
-        / "summary.md"
-        if doc.summary_selection
-        else session / "summary.md"
-    )
+    """Resolve the selected immutable parent, retaining legacy originals.
+
+    Raises:
+        FileNotFoundError: Nothing is selected and no legacy original exists
+            (an owned root copy is not one).
+    """
+    if doc.summary_selection:
+        return (
+            SUMMARY_VERSIONS.at(session)
+            / doc.summary_selection["version_id"]
+            / "summary.md"
+        )
+    legacy = legacy_root_summary(session)
+    if legacy is None:
+        raise FileNotFoundError("no legacy summary original")
+    return legacy
 
 
 def _require_binding(doc, draft, session=None):
@@ -445,6 +454,7 @@ def finish_draft(
         doc = store.load_document(recording_id)
         prior = reconcile(doc, intent_id, request_digest)
         if prior:
+            publish_root_summary(session)  # a retry heals a failed publish
             return prior.to_dict()
         _editable(doc)
         _require_binding(doc, draft, session)
@@ -461,4 +471,6 @@ def finish_draft(
         )
         draft.update(state="committed", receipt=receipt.to_dict())
         _write(store, session, draft)
+        # A publish failure never fails or rolls back the committed draft.
+        publish_root_summary(session)
         return receipt.to_dict()

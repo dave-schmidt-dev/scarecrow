@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_bytes
+from scarecrow.recording_root_summary import legacy_root_summary
 from scarecrow.session_layout import (
     PRIOR_SIGNATURE,
     RECORDING_DOCUMENT,
@@ -115,11 +116,27 @@ class Signature:
 
 
 def fingerprint(session_dir: Path) -> tuple:
-    """Return ``(name, size, mtime_ns)`` for each snapshot input file."""
+    """Return ``(name, size, mtime_ns)`` for each snapshot input file.
+
+    The root ``summary.md`` entry counts only a legacy original: an owned
+    copy is republished content whose presence, absence and rewrite must not
+    invalidate the cache (the recording document entry already changes with
+    every selection).
+
+    Raises:
+        LayoutInTransitionError: The recording's state folder is mid-migration.
+    """
     result = []
     for name in FINGERPRINT_FILES:
+        path = (
+            legacy_root_summary(Path(session_dir))
+            if name == "summary.md"
+            else resolve_relative(Path(session_dir), name)
+        )
         try:
-            info = resolve_relative(Path(session_dir), name).lstat()
+            if path is None:
+                raise FileNotFoundError(name)
+            info = path.lstat()
         except OSError:
             result.append((name, -1, -1))
             continue
@@ -287,9 +304,11 @@ def read_cached(session_dir: Path) -> Signature | None:
         return None
     if cached is None or cached.recording_key != recording_key(session_dir):
         return None
-    if cached.fingerprint != fingerprint(session_dir):
+    try:
+        current = fingerprint(session_dir)
+    except LayoutInTransitionError:
         return None
-    return cached
+    return cached if cached.fingerprint == current else None
 
 
 def compute(store, session_dir: Path, *, lock_timeout: float) -> Signature | None:

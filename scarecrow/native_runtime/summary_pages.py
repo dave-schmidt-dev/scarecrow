@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from scarecrow.recording_document import DocumentCapacityError, DocumentConflictError
+from scarecrow.recording_root_summary import legacy_root_summary
 from scarecrow.session_layout import SUMMARY_VERSIONS
 from scarecrow.summarizer.inspection import page_request, read_version_requests
 from scarecrow.summarizer.requests import canonical, digest
@@ -101,5 +102,5 @@ def summary_list_page(p, base, session, snapshot, cursor):
         "list_digest": identity,
         "next_cursor": end,
         "has_more": end < len(rows),
-        "legacy_provenance": "unknown" if (session / "summary.md").exists() else None,
+        "legacy_provenance": "unknown" if legacy_root_summary(session) else None,
     }

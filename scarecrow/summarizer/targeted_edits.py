@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from scarecrow.recording_root_summary import legacy_root_summary
 from scarecrow.session_layout import (
     SUMMARY_VERSIONS,
     is_within_recording,
@@ -173,6 +174,9 @@ def freeze_parent(session: Path, summary_path: Path) -> tuple[str, dict]:
         }
     if not is_within_recording(session, resolved):
         raise ValueError("parent_outside_recording")
+    leaf, holder = resolved.name, resolved.parent
+    if leaf == "summary.md" and holder == session and not legacy_root_summary(session):
+        raise ValueError("parent_is_owned_copy")
     raw = _read_regular(resolved)
     return raw.decode(), {"origin": "unknown-legacy", "summary_digest": digest(raw)}
 

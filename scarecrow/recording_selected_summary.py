@@ -1,6 +1,7 @@
 """Contained selected-bundle presentation through the canonical document field."""
 
 from .recording_document import DocumentCorruptError, compute_digest
+from .recording_root_summary import legacy_root_summary
 
 
 def resolve_selected_summary(session, doc):
@@ -9,8 +10,8 @@ def resolve_selected_summary(session, doc):
     if not selected:
         from .recording_document import MAX_DOCUMENT_BYTES, _read_file_safe
 
-        path = session / "summary.md"
-        if path.exists() or path.is_symlink():
+        path = legacy_root_summary(session)
+        if path is not None:
             try:
                 doc.summary_text = _read_file_safe(
                     path, max_bytes=MAX_DOCUMENT_BYTES
