@@ -249,12 +249,73 @@ def test_retried_selection_heals_a_failed_publish(tmp_path, monkeypatch):
 
 
 def test_stale_staging_file_is_swept_on_the_next_publish(tmp_path):
+    """Staging lives in the state directory; the root is never swept."""
     store, session, job = _recording(tmp_path)
-    stale = session / ".summary.md.0123abcd.staged"
+    state = ROOT_SUMMARY.at(session).parent
+    stale = state / f".summary.md.{'0123abcd' * 4}.staged"
     stale.write_bytes(b"left by a crash")
+    owner_files = [
+        session / f".summary.md.{'0123abcd' * 4}.staged",
+        session / ".summary.md.notes.staged",
+        state / ".summary.md.notes.staged",
+    ]
+    for path in owner_files:
+        path.write_bytes(b"not ours")
     _generate(store, job, "v1", 0, "first")
     assert not stale.exists()
+    assert [path.read_bytes() for path in owner_files] == [b"not ours"] * 3
     assert _root(session).read_bytes() == _version_bytes(session, "v1")
+
+
+def test_a_failure_between_the_record_and_the_rename_converges(tmp_path, monkeypatch):
+    """The new hash is recorded first; a failed rename leaves the old copy owned."""
+    store, session, job = _recording(tmp_path)
+    _generate(store, job, "v1", 0, "first")
+    _generate(store, job, "v2", 1, "second")
+    state = ROOT_SUMMARY.at(session).parent
+    old, new = _version_bytes(session, "v1"), _version_bytes(session, "v2")
+    _root(session).write_bytes(old)
+    ROOT_SUMMARY.at(session).write_text(
+        json.dumps({"schema": 1, "hashes": [hashlib.sha256(old).hexdigest()]})
+    )
+    real = root_summary.os.replace
+
+    def fail_the_copy(source, target):
+        if Path(target).name == "summary.md":
+            raise OSError("crash before the rename")
+        real(source, target)
+
+    monkeypatch.setattr(root_summary.os, "replace", fail_the_copy)
+    assert root_summary.publish_root_summary(session) is False
+    monkeypatch.undo()
+    assert _root(session).read_bytes() == old
+    assert root_summary.is_owned_copy(_root(session), ROOT_SUMMARY.at(session))
+    assert not [p for p in state.iterdir() if p.name.endswith(".staged")]
+    assert root_summary.publish_root_summary(session) is True
+    assert _root(session).read_bytes() == new
+    record = json.loads(ROOT_SUMMARY.at(session).read_text())
+    assert record["hashes"] == [hashlib.sha256(new).hexdigest()]
+
+
+def test_reconcile_raises_where_publish_only_reports(tmp_path, monkeypatch):
+    store, session, job = _recording(tmp_path)
+    _generate(store, job, "v1", 0, "first")
+    _root(session).unlink()
+
+    def boom(fd):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(root_summary, "full_fsync", boom)
+    assert root_summary.publish_root_summary(session) is False
+    try:
+        root_summary.reconcile_root_summary(session)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("reconcile swallowed the failure")
+    assert not [
+        p for p in ROOT_SUMMARY.at(session).parent.iterdir() if "staged" in p.name
+    ]
 
 
 # Files that legitimately join "summary.md": summary-version bundle code (the

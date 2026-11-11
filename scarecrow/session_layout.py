@@ -171,7 +171,7 @@ STATE_FILE_FAMILIES: tuple[str, ...] = (
 _STATE_NAMES = frozenset(item.name for item in ALL_STATE_FILES)
 
 
-def _is_state_name(name: str) -> bool:
+def is_state_name(name: str) -> bool:
     """Return True when name is a state file or member of a state family."""
     return name in _STATE_NAMES or name.startswith(STATE_FILE_FAMILIES)
 
@@ -417,6 +417,6 @@ def resolve_relative(recording: Path, relative_path: str | Path) -> Path:
     recording root.
     """
     relative = Path(relative_path)
-    if relative.parts and _is_state_name(relative.parts[0]):
+    if relative.parts and is_state_name(relative.parts[0]):
         return state_dir(recording) / relative
     return Path(recording) / relative

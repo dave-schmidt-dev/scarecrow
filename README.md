@@ -547,7 +547,7 @@ Transcript dividers show the start time of each audio batch window (not the time
 
 ## Session files
 
-Each recording session creates a timestamped directory:
+Each recording session creates a timestamped directory. Its state files sit in one of two layouts. The listing below is the **flat** layout, the historical arrangement with every file at the recording root; recordings made before the hidden layout and phone imports stay flat until converted:
 
 ```
 recordings/
@@ -560,7 +560,7 @@ recordings/
     transcript.jsonl     # JSON Lines transcript — one event per line
     diarization_sys.json # speaker diarization sidecar (if /speakers was used)
     embeddings_sys.json  # voice embeddings sidecar written alongside the diarization sidecar (256-float vectors per cluster, ordered by label)
-    summary.md           # initial original-source summary, created only when absent
+    summary.md           # flat: initial original-source summary, created only when absent; hidden: replaceable copy of the selected summary version (see below)
     summary.html         # self-contained HTML report rendered from summary.md
     summary.pdf          # initial digest PDF; established original remains unchanged
     summary.generated.md # raw LLM draft preserved if summary review is used
@@ -569,6 +569,37 @@ recordings/
     prior_context.json   # confirmed/denied links to earlier recordings (if any)
     prior_signature.json # derived cache used to suggest and quote this recording
 ```
+
+New recordings use the **hidden** layout when the app's start command asks for it; the current Mac app does, so quit and reopen Scarecrow after updating before new recordings use it. The recording root then holds only capture audio (`audio*.wav` / `audio*.flac`), `transcript.jsonl`, a `summary.md` copy of the selected summary, the user-output folders `reports/` and `exports/`, and a few dot markers (`.active`, `.discarded`, `.resume`, `.incomplete`, `.scarecrow-trash-action.json`). Every other file listed above keeps its old name but lives in `<recording>/.scarecrow/`:
+
+```
+recordings/
+  2026-11-11_09-00-00/
+    audio.flac        # capture audio stays at the root (audio*.wav / audio*.flac)
+    audio_sys.flac
+    transcript.jsonl
+    summary.md        # copy of the selected summary version (see below)
+    reports/          # user output
+    exports/
+    .scarecrow/       # every other state file, same names as in the flat listing
+```
+
+A recording is hidden exactly when it has a real `.scarecrow/` directory. A `.scarecrow.moving` directory beside it means a conversion between layouts is in progress: the recording is locked (the app lists it with no actions) until the conversion finishes.
+
+In a flat recording, `summary.md` is the initial original-source summary, created only when absent. In a hidden recording it is a replaceable copy of the selected summary version, rewritten after each selection, undo and committed human edit; the copy's ownership is recorded by SHA-256 in `.scarecrow/root_summary.json`, and a root `summary.md` the app did not write (a legacy original, or one the owner edited) is never replaced or removed. The immutable summary is the version bundle under `summary_versions/<id>/`.
+
+### Converting existing recordings
+
+`scripts/migrate_session_layout.py` converts chosen recordings between the two layouts. Reinstall and reopen the updated app before converting, and do not go back to an older app afterwards: an older app reads a converted recording as having no corrections. Quit Scarecrow first; the script refuses to run while the app is running.
+
+```bash
+uv run python scripts/migrate_session_layout.py <recording-dir>...        # dry run by default
+uv run python scripts/migrate_session_layout.py <recording-dir>... --apply
+uv run python scripts/migrate_session_layout.py --all --root <recordings-dir> --apply
+uv run python scripts/migrate_session_layout.py <recording-dir>... --to flat --apply  # rollback
+```
+
+A run is a dry run by default and writes nothing, its log included; `--apply` converts and logs to `.logs/migrate_session_layout.log`. `--to hidden` is the default and `--to flat` is the rollback. Every move is a rename that never overwrites, and nothing of yours is deleted: the only files removed are Scarecrow's own (its conversion marker, dead staging files inside the state folder and, on rollback, the root `summary.md` copy it made). The script skips with a printed reason any recording that is live, has unfinished audio or staging files, has a pending decision, is a phone import, has an unfinished audio compaction, or holds a state file that is a symlink or a special file; unknown root files are left where they are. It refuses to run while a runtime is listening (the app's socket under `~/Library/Application Support/Scarecrow/Runtime`, this checkout's `.runtime`, or the configured one), and refuses conversion to hidden until an updated app has started at least one recording. An interrupted run, or one that reports the root summary copy was not written, is finished by running the same command again.
 
 While a session is recording, a `.active` liveness marker (owner PID + the owner's process start time) sits in its directory; during phase-2 post-processing (compress → diarize → summarize → render) it is additionally stamped with the current stage via `Session.stamp_active_phase()`. `cleanup.py` and `report.py` skip any session whose `.active` marker still names the original live process (PID plus matching process start time, so a reused PID cannot protect a crashed session). Unreadable markers fail safe toward protection. On a clean finalize the marker is removed; if phase 2 is interrupted (crash, `kill -9`, power loss) it is left behind with the stage it died in, and Scarecrow surfaces every stale-PID marker it finds at the next launch so a half-processed session isn't lost silently. Running `scarecrow reprocess <session-dir>` explicitly against that legacy session clears the marker on success and retains it on failure. In the Mac app, use the explicit action shown on the selected row in Recordings. Legacy **Reprocess** starts a fresh run; native **Recover** targets the selected session and can admit and resume its pinned job. Neither runs automatically at launch. Live or unreadable ownership remains protected, and unavailable recordings keep their reason visible. It is gitignored (`*.active`).
 
@@ -1481,6 +1512,7 @@ The hooks enforce these repo rules:
 - fail the commit if `README.md` or `INVARIANTS.md` is missing
 - `scripts/check_file_size.py` warns when a staged `.py`, `.swift`, or `.sh` file exceeds 500 lines and fails the commit above 800 lines unless `.file-size-exceptions` lists it with a reason
 - File size follows that shared per-file policy; tests add no aggregate, capability-group or function line-count budgets.
+- state-file paths come only from `scarecrow/session_layout.py` (Swift: `ScarecrowSessionLayout`); `scripts/check_session_layout.py` enforces it
 - validate `HISTORY.md` bug entries when that local-only file is present
 - run the local sensitive-content provenance/path gate on staged files at commit time
 - run `ruff` and `vulture` on pre-commit
@@ -1550,6 +1582,7 @@ scarecrow/
   runtime.py            # local process environment and HF offline setup
   segments.py           # segment-boundary enumeration and metadata consolidation (shared leaf)
   session.py            # timestamped session directories and transcript JSONL files
+  session_layout.py     # single owner of per-recording state-file names and locations (flat root or hidden .scarecrow/)
   speaker_bootstrap.py  # speaker library management (import/label/prune/rebuild from diarization)
   speaker_library.py    # voice fingerprint storage and threshold calibration (per-person embeddings)
   speaker_recall.py     # speaker recall helpers (prior-session hint lookup)
@@ -1576,6 +1609,9 @@ scripts/
   analyze_device_switch.py         # triage mic hallucination/overlap around a device switch (diagnostic)
   efficacy_hallucination_corpus.py # measure hallucination propensity on labeled near-silence clips
   corpus_replay.py                 # replay a captured .wav through the live VAD/ChunkBuffer pipeline
+  check_session_layout.py          # scanner: fails when code builds a per-recording state path outside scarecrow/session_layout.py
+native/
+  ScarecrowMac/Services/ScarecrowSessionLayout.swift # Swift mirror of the per-recording state-file name table
 examples/
   scarecrow-iterm-profile.json  # iTerm2 dynamic profile template
 tests/

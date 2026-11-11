@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import stat
 import uuid
 from pathlib import Path
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 _ROOT_SUMMARY_NAME = "summary.md"
 _STAGED_SUFFIX = ".staged"
+_STAGED_NAME = re.compile(r"\.summary\.md\.[0-9a-f]{32}\.staged")
 _RECORD_SCHEMA = 1
 _MAX_RECORDED_HASHES = 64
 _MAX_RECORD_BYTES = 64 * 1024
@@ -142,12 +144,13 @@ def _stage(
 ) -> None:
     """Write the copy: record its hash before the rename, drop older after.
 
-    The staged name deliberately avoids the ``.tmp``/``.partial``/
-    ``.incomplete`` suffixes the directory scanners treat as in-progress
-    capture audio; it is removed on any failure before the rename.
+    The bytes are staged inside the state directory (same filesystem as the
+    root) so the recording root never holds a transient file and a stale
+    staging file is never mistaken for owner content. The staged file is
+    removed on any failure before the rename.
     """
-    staged = f".{_ROOT_SUMMARY_NAME}.{uuid.uuid4().hex}{_STAGED_SUFFIX}"
-    temporary = recording / staged  # layout-ok: root: run-time staging name
+    state = ROOT_SUMMARY.at(recording).parent
+    temporary = state / f".{_ROOT_SUMMARY_NAME}.{uuid.uuid4().hex}{_STAGED_SUFFIX}"
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -162,6 +165,7 @@ def _stage(
             with contextlib.suppress(OSError):
                 os.unlink(temporary)
     fsync_directory(recording)
+    fsync_directory(state)
     _write_record(recording, [new_digest])
 
 
@@ -180,13 +184,17 @@ def _remove_owned_copy(recording: Path, root: Path, hashes: list[str]) -> bool:
 
 
 def _sweep_stale_staging(recording: Path) -> None:
-    """Remove staging files a crash left behind; only this module makes them."""
-    prefix = f".{_ROOT_SUMMARY_NAME}."
+    """Remove staging files a crash left in the state directory.
+
+    Only this module creates that exact name shape there; nothing at the
+    recording root is ever swept.
+    """
+    state = ROOT_SUMMARY.at(recording).parent
     with contextlib.suppress(OSError):
-        for name in os.listdir(recording):
-            if name.startswith(prefix) and name.endswith(_STAGED_SUFFIX):
+        for name in os.listdir(state):
+            if _STAGED_NAME.fullmatch(name):
                 with contextlib.suppress(OSError):
-                    os.unlink(recording / name)  # layout-ok: root: staging name
+                    os.unlink(state / name)
 
 
 def _publish(recording: Path) -> bool:
@@ -214,6 +222,28 @@ def _publish(recording: Path) -> bool:
     return True
 
 
+def reconcile_root_summary(recording: Path) -> bool:
+    """Reconcile the owned root copy and let any failure propagate.
+
+    For a caller that must tell "nothing to publish" from "could not
+    publish" (the layout migration keeps its marker until this succeeds).
+
+    Args:
+        recording: The recording directory.
+
+    Returns:
+        ``True`` when the reconcile ran to completion; ``False`` for a flat
+        recording or an unowned root file, both of which are left untouched.
+
+    Raises:
+        Exception: Whatever stopped the reconcile (I/O, a corrupt document).
+    """
+    recording = Path(recording)
+    if state_dir(recording) == recording:
+        return False
+    return _publish(recording)
+
+
 def publish_root_summary(recording: Path) -> bool:
     """Reconcile the owned root ``summary.md`` copy; never raises.
 
@@ -230,11 +260,8 @@ def publish_root_summary(recording: Path) -> bool:
         ``True`` when the reconcile ran to completion, ``False`` for a flat
         recording, an unowned root file, or any error.
     """
-    recording = Path(recording)
     try:
-        if state_dir(recording) == recording:
-            return False
-        return _publish(recording)
+        return reconcile_root_summary(recording)
     except Exception as exc:
         logger.warning(
             "root summary publish failed for %s: %s",
