@@ -26,7 +26,9 @@ from scarecrow.session.archive_spans import (
     ArchiveSpanError,
     load_archive_spans,
 )
+from scarecrow.session.wav_extent import header_covers_file
 from scarecrow.session_layout import (
+    ARCHIVE_SPANS,
     AUDIO_COMPACTION,
     AUDIO_COMPACTION_DIR,
     NATIVE_DECISIONS,
@@ -356,8 +358,12 @@ def _block_asset(session, work, record, asset, reason):
     return "blocked", reason
 
 
-def _process_asset(session, work, asset, registry, record, check, status):
-    """Finish or encode one asset: resume from the files, else fresh encode."""
+def _process_asset(session, work, asset, registry, record, check, status, no_registry):
+    """Finish or encode one asset: resume from the files, else fresh encode.
+
+    ``no_registry`` is the opt-in for a recording that never had a registry:
+    the header-against-file-size check replaces the registry cross-check.
+    """
     wav = _capture_file(session, asset, ".wav")
     flac = _capture_file(session, asset, ".flac")
     entry = record["assets"].get(asset)
@@ -391,13 +397,16 @@ def _process_asset(session, work, asset, registry, record, check, status):
         except OSError as exc:
             return "problem", f"wav unlink failed: {exc}"
         return "compacted", ""
-    if registry is None:
-        return "skipped", "registry unavailable"
-    asset_entry = next(
-        (item for item in registry["assets"] if item["audio_asset_id"] == asset), None
-    )
-    if asset_entry is None or asset_entry["terminal_status"] != "complete":
-        return "skipped", "asset not complete in registry"
+    asset_entry = None
+    if not no_registry:
+        if registry is None:
+            return "skipped", "registry unavailable"
+        asset_entry = next(
+            (item for item in registry["assets"] if item["audio_asset_id"] == asset),
+            None,
+        )
+        if asset_entry is None or asset_entry["terminal_status"] != "complete":
+            return "skipped", "asset not complete in registry"
     try:
         info = sf.info(wav)
     except (OSError, RuntimeError) as exc:
@@ -407,15 +416,20 @@ def _process_asset(session, work, asset, registry, record, check, status):
         # cannot reopen a zero-frame FLAC to verify it.
         return "skipped", "empty wav"
     if info.subtype not in _SUPPORTED_SUBTYPES or (
-        info.frames != asset_entry["written_frames"]
-        or info.samplerate != asset_entry["sample_rate"]
-        or info.channels != len(asset_entry["channel_layout"])
+        asset_entry is not None
+        and (
+            info.frames != asset_entry["written_frames"]
+            or info.samplerate != asset_entry["sample_rate"]
+            or info.channels != len(asset_entry["channel_layout"])
+        )
     ):
         return "skipped", "wav format mismatch"
     try:
         original_sha256, descriptor, byte_count = _pinned_digest(wav)
     except OSError as exc:
         return "problem", f"wav unreadable: {exc}"
+    if asset_entry is None and not header_covers_file(wav, info, byte_count):
+        return "skipped", "wav size does not match its header"
     with contextlib.suppress(FileNotFoundError):
         os.unlink(work / (asset + ".flac"))
     if status is not None:
@@ -463,7 +477,7 @@ def _process_asset(session, work, asset, registry, record, check, status):
     return "compacted", ""
 
 
-def _compact_locked(session, work, assets, check, status):
+def _compact_locked(session, work, assets, check, status, allow_missing_registry):
     """Run one compaction attempt while holding the work-directory lock."""
     skipped, problems, compacted = {}, {}, []
     reason = _session_eligibility(session)
@@ -476,6 +490,15 @@ def _compact_locked(session, work, assets, check, status):
         _remove_work_directory(work)
         return CompactionResult((), {asset: reason for asset in assets}, {})
     registry = _load_registry(session) if assets else None
+    # Only a recording that never had a registry; a damaged one stays refused.
+    # Both layouts are checked: a stray state directory must not hide one.
+    no_registry = (
+        allow_missing_registry
+        and registry is None
+        and not any(
+            os.path.lexists(session / name) for name in ARCHIVE_SPANS.relative_names()
+        )
+    )
     unfinished = False
     try:
         for asset in assets:
@@ -491,7 +514,7 @@ def _compact_locked(session, work, assets, check, status):
                 skipped[asset] = "audio asset is not a regular file"
                 continue
             outcome, detail = _process_asset(
-                session, work, asset, registry, record, check, status
+                session, work, asset, registry, record, check, status, no_registry
             )
             if outcome == "compacted":
                 compacted.append(asset)
@@ -512,7 +535,9 @@ def _compact_locked(session, work, assets, check, status):
     return CompactionResult(tuple(compacted), skipped, problems)
 
 
-def compact_recording(session_dir, *, check=None, status=None):
+def compact_recording(
+    session_dir, *, check=None, status=None, allow_missing_registry=False
+):
     """Compact one recording's raw WAV assets into verified FLACs, fail closed.
 
     An attempt locks ``.audio-compaction/`` exclusively for the whole call; a
@@ -522,6 +547,10 @@ def compact_recording(session_dir, *, check=None, status=None):
         session_dir: The recording directory to compact.
         check: Optional guard called before the FLAC rename and the WAV unlink.
         status: Optional callable receiving short progress text.
+        allow_missing_registry: Manual backlog runs only. Compact a recording
+            that has no ``archive_spans.json`` at all, requiring the WAV header
+            to account for the whole file instead. The automatic paths never
+            pass it, and a registry that exists but fails to load still skips.
 
     Returns:
         A :class:`CompactionResult`; expected failures are reported, not raised.
@@ -545,7 +574,9 @@ def compact_recording(session_dir, *, check=None, status=None):
     if lock is None:
         return CompactionResult((), {asset: "busy" for asset in assets}, {})
     try:
-        return _compact_locked(session, work, assets, check, status)
+        return _compact_locked(
+            session, work, assets, check, status, allow_missing_registry
+        )
     finally:
         os.close(lock)
 
