@@ -7,8 +7,9 @@ uses and state-name aliases (rule b), ``.parent`` comparisons against the
 session directory (rule c), and ``session / "name"`` joins whose right side
 is neither a known state name nor a recording-root name (rule d). A trailing
 ``# layout-ok: <reason>`` comment exempts a line when the reason starts with
-``fd:``, ``inside:``, ``key:``, ``name:`` or ``text:`` and the reason fits
-its line.
+``fd:``, ``inside:``, ``key:``, ``name:``, ``root:`` or ``text:`` and the
+reason fits its line (``root:`` marks a recording-root content name built at
+run time, such as capture audio by stem, and is valid only on a rule (d) join).
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from scarecrow import session_layout as layout
 DEFAULT_PATHS = ("scarecrow", "scripts")
 LAYOUT_MODULE_NAME = "session_layout"
 PLACEHOLDER = "?"
-VALID_REASON_PREFIXES = ("fd:", "inside:", "key:", "name:", "text:")
+VALID_REASON_PREFIXES = ("fd:", "inside:", "key:", "name:", "root:", "text:")
 
 # Recording-root names rule (d) accepts without a table entry: the shared
 # content files, the phone-import inputs, the report and export directories,
@@ -452,6 +453,8 @@ def _exempt(start, end, layout_ok, lines, d_lines) -> bool:
         if prefix == "name:" and ".name" not in text and ".parts" not in text:
             continue
         if prefix in ("inside:", "key:", "text:") and number in d_lines:
+            continue
+        if prefix == "root:" and number not in d_lines:
             continue
         return True
     return False

@@ -285,3 +285,24 @@ def test_marker_text_inside_strings_and_recordings_root_joins_are_ignored(tmp_pa
         },
     )
     assert findings == []
+
+
+def test_root_reason_exempts_only_dynamic_recording_root_joins(tmp_path):
+    findings = _scan(
+        tmp_path,
+        {
+            "audio.py": "\n".join(
+                [
+                    "def capture(session_dir, stem):",
+                    '    return session_dir / f"{stem}.flac"  # layout-ok: root: audio',
+                    "",
+                    "",
+                    "def state():",
+                    '    return "speakers.json"  # layout-ok: root: not a join',
+                ]
+            )
+            + "\n",
+        },
+    )
+    assert len(findings) == 1
+    assert "audio.py:6" in findings[0]
