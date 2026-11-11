@@ -44,7 +44,11 @@ public struct ScarecrowTrashRecoveryLocator: Sendable {
         return data
     }
     /// Exact peer manifest: compact sorted-key ASCII JSON, all regular files sorted by relative POSIX path.
+    ///
+    /// A recording whose state directory is mid-migration has no trustworthy
+    /// manifest, so the scan refuses instead of hashing a moving layout.
     public static func sourceIdentity(_ directory: URL) throws -> (digest: String, resourceIdentity: String) {
+        _ = try ScarecrowSessionLayout.stateDirectory(for: directory)
         let resource = try resourceIdentity(directory)
         let started = ProcessInfo.processInfo.systemUptime
         var total: Int64 = 0; var entries = 0
@@ -63,7 +67,10 @@ public struct ScarecrowTrashRecoveryLocator: Sendable {
                 let name = relative.isEmpty ? path.lastPathComponent : relative + "/" + path.lastPathComponent
                 if ScarecrowMacRecordingAudioInventory.directory(path) { try visit(path, relative: name, depth: depth + 1); continue }
                 guard ScarecrowMacRecordingAudioInventory.regular(path) else { throw CocoaError(.fileReadCorruptFile) }
-                if [".scarecrow-trash-action.json", ScarecrowSessionLayout.StateFile.recordingDocumentLock.rawValue,
+                // Excluded names compare relative to the recording and match the
+                // Python peer exactly: only the document lock has a hidden form.
+                let lock = ScarecrowSessionLayout.StateFile.recordingDocumentLock.rawValue
+                if [".scarecrow-trash-action.json", lock, ScarecrowSessionLayout.stateDirectoryName + "/" + lock,
                      ".active.claim.lock"].contains(name) { continue }
                 let fd = open(path.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
                 guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }

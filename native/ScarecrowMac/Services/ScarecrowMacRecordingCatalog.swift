@@ -16,10 +16,12 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
     private static let legacyProcessingPhases: Set<String> = [
         "compress", "diarize", "summarize", "review", "awaiting-decision",
     ]
-    private static let protectedRecoveryFiles: Set<String> = [
-        ScarecrowSessionLayout.StateFile.nativePipeline.rawValue,
-        ScarecrowSessionLayout.StateFile.nativeProcessingControl.rawValue,
-        ScarecrowSessionLayout.StateFile.nativeDecisions.rawValue,
+    /// Native recovery evidence that lives in the state directory under either layout.
+    private static let protectedRecoveryStateFiles: [ScarecrowSessionLayout.StateFile] = [
+        .nativePipeline, .nativeProcessingControl, .nativeDecisions,
+    ]
+    /// Import evidence that is recording-root content under either layout.
+    private static let protectedRecoveryRootFiles: Set<String> = [
         "phone_import.json", "iphone_events.jsonl",
     ]
 
@@ -178,6 +180,8 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         }
         guard canonicalEventsAreValid else { return nil }
         let byteCount = safeDirectoryByteCount(directory)
+        // A mid-migration import stays listed but offers no action, like a local one.
+        let midMigration = (try? ScarecrowSessionLayout.stateDirectory(for: directory)) == nil
         let resolved = ScarecrowMacRecordingResolver.resolve(
             hasValidatedMacAsset: true,
             hasVerifiedIPhoneAsset: false,
@@ -194,12 +198,14 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             byteCount: byteCount,
             location: resolved.location,
             transferBadge: resolved.transferBadge,
-            enabledActions: resolved.enabledActions,
+            enabledActions: midMigration ? [] : resolved.enabledActions,
             audioURL: audioURL,
             audioInventory: ScarecrowMacRecordingAudioInventory.scan(session: directory, libraryRoot: recordingsDirectory),
             artifacts: canonicalArtifacts(in: directory),
-            recoveryDisposition: .unavailable(
-                reason: "Imported iPhone recordings cannot use Mac legacy recovery.")
+            processingState: midMigration ? .interruptedRecordingManual : .complete,
+            recoveryDisposition: .unavailable(reason: midMigration
+                ? "This recording's state folder is being reorganized. Keep its files unchanged."
+                : "Imported iPhone recordings cannot use Mac legacy recovery.")
         )
     }
 
@@ -216,11 +222,20 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         // This mirrors the Python session liveness protection: a process that
         // still owns the marker is never exposed or mutated by the catalog.
         let liveOwner = active && markerOwnerIsLive(marker?.fields, markerURL: activeURL)
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else { return nil }
+        let entries: (root: [String], state: [String])
+        do {
+            entries = try ScarecrowSessionLayout.entryNames(in: directory)
+        } catch ScarecrowSessionLayout.LayoutError.inTransition {
+            // A mid-migration recording stays listed, but never as a normal
+            // complete or empty one, and the catalog never offers an action.
+            return transitionRow(directory, libraryRoot: recordingsDirectory,
+                                metadata: metadata, recordedAt: recordedAt)
+        } catch {
+            return nil
+        }
+        // Root dot files stay out of the row, as they always have; the state
+        // directory is read whole because its staging names start with a dot.
+        let files = entries.root.filter { !$0.hasPrefix(".") }.map { directory.appendingPathComponent($0) }
         let audioURL = files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).first(where: { file in
             let filename = file.lastPathComponent.lowercased()
             return isRegularFile(file)
@@ -253,8 +268,13 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         let markerOwnerIsLegacyReview =
             markerOwner != "local-capture" && markerOwner != "native-import-supervisor"
         let markerPhase = marker?.fields["phase"] as? String
-        let protectedEvidence = Self.protectedRecoveryFiles.contains {
+        // State files follow the layout; an unresolvable layout counts as
+        // protected, the same fail-closed answer an unreadable folder gets.
+        let protectedEvidence = Self.protectedRecoveryRootFiles.contains {
             pathExists(directory.appendingPathComponent($0))
+        } || Self.protectedRecoveryStateFiles.contains { file in
+            guard let url = try? ScarecrowSessionLayout.url(file, in: directory) else { return true }
+            return pathExists(url)
         }
         if liveOwner {
             processingState = ["compress", "diarize", "summarize", "review", "awaiting-decision"].contains(markerPhase ?? "")
@@ -342,7 +362,10 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
             let reason = "The recovery marker is not a recognized local recording owner."
             recoveryDisposition = markerOwnerIsLegacyReview
                 ? .legacyUnavailable(reason: reason) : .unavailable(reason: reason)
-        } else if files.contains(where: { $0.lastPathComponent.hasSuffix(".incomplete") }) {
+        } else if files.contains(where: { $0.lastPathComponent.hasSuffix(".incomplete") })
+                    || entries.state.contains(where: { $0.hasSuffix(".incomplete") }) {
+            // The unfinalized marker hides the recording wherever the layout
+            // keeps it, exactly as a flat root marker always has.
             return nil
         } else {
             processingState = .complete
@@ -413,17 +436,21 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
     }
 
     private func safeDirectoryByteCount(_ directory: URL) -> Int64? {
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else { return nil }
+        guard let entries = try? ScarecrowSessionLayout.entryNames(in: directory),
+              let stateDirectory = try? ScarecrowSessionLayout.stateDirectory(for: directory) else { return nil }
         var total: Int64 = 0
-        for file in files where isRegularFile(file) {
-            var info = stat()
-            guard lstat(file.path, &info) == 0, info.st_size >= 0,
-                  total <= Int64.max - info.st_size else { return nil }
-            total += info.st_size
+        // Visible state files count toward the recording's size wherever the
+        // layout keeps them, so a migrated recording reports the same total as
+        // a flat one holding the same files. Dot files never counted.
+        for (base, names) in [(directory, entries.root), (stateDirectory, entries.state)] {
+            for name in names where !name.hasPrefix(".") {
+                let file = base.appendingPathComponent(name)
+                guard isRegularFile(file) else { continue }
+                var info = stat()
+                guard lstat(file.path, &info) == 0, info.st_size >= 0,
+                      total <= Int64.max - info.st_size else { return nil }
+                total += info.st_size
+            }
         }
         return total
     }

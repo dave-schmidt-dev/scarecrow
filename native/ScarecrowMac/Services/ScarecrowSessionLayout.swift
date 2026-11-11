@@ -28,7 +28,7 @@ public enum ScarecrowSessionLayout {
     }
 
     /// One named per-recording state file whose location this type owns.
-    public enum StateFile: String, CaseIterable {
+    public enum StateFile: String, CaseIterable, Sendable {
         /// The recording document sidecar.
         case recordingDocument = "recording_document.json"
         /// The recording document's retained upgrade predecessor.
@@ -105,20 +105,21 @@ public enum ScarecrowSessionLayout {
 
     /// Returns the directory that holds the recording's state files.
     ///
-    /// The hidden `recording/.scarecrow` directory wins when it is a real
-    /// directory rather than a symlink. Otherwise a
-    /// `recording/.scarecrow.moving` sibling means a migration is in progress
-    /// and this throws `LayoutError.inTransition`; with neither present the
-    /// recording is flat and its state files sit in the recording root. The
-    /// answer is recomputed on every call, never cached.
+    /// A `recording/.scarecrow.moving` entry means a migration is in progress
+    /// and this throws `LayoutError.inTransition`, even beside a hidden
+    /// directory: both present is ambiguous, so it fails closed. Otherwise the
+    /// hidden `recording/.scarecrow` directory wins when it is a real directory
+    /// rather than a symlink; with neither the recording is flat and its state
+    /// files sit in the recording root. The answer is recomputed on every
+    /// call, never cached.
     public static func stateDirectory(for recording: URL) throws -> URL {
-        let hidden = recording.appendingPathComponent(stateDirectoryName, isDirectory: true)
         var info = stat()
-        if lstat(hidden.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR {
-            return hidden
-        }
         if stat(recording.appendingPathComponent(transitionMarkerName).path, &info) == 0 {
             throw LayoutError.inTransition(recording)
+        }
+        let hidden = recording.appendingPathComponent(stateDirectoryName, isDirectory: true)
+        if lstat(hidden.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR {
+            return hidden
         }
         return recording
     }
@@ -126,6 +127,25 @@ public enum ScarecrowSessionLayout {
     /// Returns this state file's URL inside the recording's state directory.
     public static func url(_ file: StateFile, in recording: URL) throws -> URL {
         try stateDirectory(for: recording).appendingPathComponent(file.rawValue)
+    }
+
+    /// Returns the recording's directory-entry names, split by the layout policy.
+    ///
+    /// `root` holds the recording directory's entry names and `state` holds the
+    /// state directory's; the state list is empty for a flat recording, whose
+    /// state entries are its root entries. Both listings include dot-prefixed
+    /// names, so a scanner that asks this question sees staging files such as
+    /// `.native-pipeline.json.partial` wherever the layout keeps them. The
+    /// lookup throws `LayoutError.inTransition` for a recording whose state
+    /// directory is mid-migration; callers must map that to their own
+    /// unavailable-or-refuse answer, never to an empty or complete one.
+    public static func entryNames(in recording: URL) throws -> (root: [String], state: [String]) {
+        let stateDirectory = try stateDirectory(for: recording)
+        let root = try FileManager.default.contentsOfDirectory(atPath: recording.path)
+        let state = stateDirectory.path == recording.path
+            ? []
+            : try FileManager.default.contentsOfDirectory(atPath: stateDirectory.path)
+        return (root, state)
     }
 
     /// Returns the diarization sidecar URL for one channel and segment.

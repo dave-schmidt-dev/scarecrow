@@ -498,6 +498,9 @@ class MonitoringMixin:
             if not isinstance(value, str):
                 raise ValueError("meeting_type must be one of: general, class, work")
             meeting_type = normalize_meeting_type(value, strict=True)
+        state_layout = payload.get("state_layout")
+        if "state_layout" in payload and state_layout != "hidden":
+            raise ValueError("state_layout must be 'hidden' when present")
         cfg = self._default_cfg()
         name = payload.get("session_name", payload.get("name"))
         if name is not None and not isinstance(name, str):
@@ -510,6 +513,9 @@ class MonitoringMixin:
             "cfg": cfg,
             "name": name,
         }
+        if state_layout == "hidden":
+            session_kwargs["hidden_layout"] = True
+        log.info("recording layout for this start: %s", state_layout or "flat")
         if meeting_type != "general":
             session_kwargs["meeting_type"] = meeting_type
         if mic_speaker_defaults:

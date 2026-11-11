@@ -80,9 +80,16 @@ def test_state_dir_raises_while_moving(tmp_path):
     with pytest.raises(LayoutInTransitionError):
         state_dir(recording)
 
-    # A real hidden directory wins even while a stale moving marker exists.
+    # Both present is ambiguous: the marker wins and the lookup fails closed.
     (recording / STATE_DIR_NAME).mkdir()
-    assert state_dir(recording) == recording / STATE_DIR_NAME
+    with pytest.raises(LayoutInTransitionError):
+        state_dir(recording)
+    fd = os.open(recording, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(LayoutInTransitionError):
+            open_state_dir_fd(fd)
+    finally:
+        os.close(fd)
 
 
 def test_state_file_is_frozen_and_not_pathlike(tmp_path):

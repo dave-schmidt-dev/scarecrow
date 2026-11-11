@@ -28,6 +28,7 @@ from scarecrow.session_layout import (
     RECORDING_HUMAN_DRAFT,
     SPEAKER_OPS,
     SUMMARY_VERSIONS,
+    LayoutInTransitionError,
     resolve_relative,
 )
 
@@ -266,8 +267,14 @@ def parse(value: object) -> Signature | None:
 
 
 def read_cached(session_dir: Path) -> Signature | None:
-    """Return the cached signature if it is current, else ``None``."""
-    path = PRIOR_SIGNATURE.at(Path(session_dir))
+    """Return the cached signature if it is current, else ``None``.
+
+    A recording whose state folder is mid-migration has no trustworthy cache.
+    """
+    try:
+        path = PRIOR_SIGNATURE.at(Path(session_dir))
+    except LayoutInTransitionError:
+        return None
     try:
         if path.is_symlink() or not path.exists():
             return None

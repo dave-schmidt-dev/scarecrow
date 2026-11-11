@@ -17,16 +17,19 @@ from scarecrow.session_layout import (
     NATIVE_DECISIONS,
     NATIVE_PIPELINE,
     NATIVE_PROCESSING_CONTROL,
+    LayoutInTransitionError,
+    recording_entries,
 )
 
 from .active_marker import read_active_marker, session_is_live
 
-# Evidence a recovery or post-processing run may still need.
+# Evidence a recovery or post-processing run may still need. Matched by leaf
+# name against recording_entries(), which lists the root and the state directory.
 _PROTECTED_NAMES = frozenset(
     {
-        NATIVE_PIPELINE.name,  # layout-ok: name: root scan
-        NATIVE_PROCESSING_CONTROL.name,  # layout-ok: name: root scan
-        NATIVE_DECISIONS.name,  # layout-ok: name: root scan
+        NATIVE_PIPELINE.name,  # layout-ok: name: scans root and state dir
+        NATIVE_PROCESSING_CONTROL.name,  # layout-ok: name: scans root and state dir
+        NATIVE_DECISIONS.name,  # layout-ok: name: scans root and state dir
         "phone_import.json",
         "iphone_events.jsonl",
     }
@@ -47,7 +50,9 @@ def _dead_local_capture(directory: Path) -> list[Path] | None:
     """Children of a readable, dead, phaseless ``local-capture`` session, else None.
 
     Symlinked sessions or markers, unreadable, live, phased or foreign-owner
-    markers, symlinked children and protected evidence all return None.
+    markers, symlinked children and protected evidence all return None. Children
+    cover the recording root and, for a hidden recording, its state directory;
+    a recording mid-layout-migration returns None.
     """
     marker_path = directory / ".active"
     if directory.is_symlink() or marker_path.is_symlink() or not marker_path.is_file():
@@ -61,8 +66,8 @@ def _dead_local_capture(directory: Path) -> list[Path] | None:
     ):
         return None
     try:
-        children = list(directory.iterdir())
-    except OSError:
+        children = recording_entries(directory)
+    except (OSError, LayoutInTransitionError):
         return None
     for child in children:
         if child.is_symlink() or child.name.lower() in _PROTECTED_NAMES:

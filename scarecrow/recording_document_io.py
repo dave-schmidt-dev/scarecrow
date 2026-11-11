@@ -30,6 +30,7 @@ from .session_layout import (
     document_predecessor_path,
     open_state_dir_fd,
     state_glob,
+    warn_if_stray_state_dir,
 )
 
 # The last parseable generation, kept so one bad write cannot strand every
@@ -88,6 +89,7 @@ def read_sidecar_or_recovery(session_dir: Path) -> bytes | None:
     try:
         return _read_file_safe(RECORDING_DOCUMENT.at(session_dir))
     except FileNotFoundError:
+        warn_if_stray_state_dir(session_dir)
         for version in (2, 1):
             try:
                 prior = _read_file_safe(document_predecessor_path(session_dir, version))

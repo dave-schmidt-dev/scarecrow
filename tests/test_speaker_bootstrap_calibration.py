@@ -261,6 +261,37 @@ class TestCalibration:
         assert emb.shape == (256,)
         assert float(np.linalg.norm(emb)) > 0.0
 
+    def test_collect_labeled_embeddings_skips_mid_migration(
+        self, tmp_path: Path
+    ) -> None:
+        """A recording mid-migration is skipped; the others are still read."""
+        for name in ("2026-01-01_10-00-00", "2026-01-02_10-00-00"):
+            session_dir = tmp_path / name
+            session_dir.mkdir()
+            (session_dir / "embeddings_sys.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "channel": "sys",
+                        "segment": 1,
+                        "embedding_model": _CURRENT_MODEL,
+                        "labels": ["SPEAKER_00"],
+                        "embeddings": [[0.1] * 256],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (session_dir / _SEG_OVERRIDES_FILENAME).write_text(
+                json.dumps({"version": 1, "segments": {"1": {"SPEAKER_00": "Al"}}}),
+                encoding="utf-8",
+            )
+        (tmp_path / "2026-01-01_10-00-00" / ".scarecrow.moving").mkdir()
+
+        labeled, n_scanned = collect_labeled_embeddings(tmp_path)
+
+        assert n_scanned == 1
+        assert [sample[0] for sample in labeled] == ["2026-01-02_10-00-00"]
+
     # ------------------------------------------------------------------ #
     # 8. collect_labeled_embeddings — skips zero-norm rows                #
     # ------------------------------------------------------------------ #

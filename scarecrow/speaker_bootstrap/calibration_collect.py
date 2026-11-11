@@ -8,7 +8,12 @@ from pathlib import Path
 
 import numpy as np
 
-from scarecrow.session_layout import SPEAKERS, SPEAKERS_SEGMENTS
+from scarecrow.session_layout import (
+    SPEAKERS,
+    SPEAKERS_SEGMENTS,
+    LayoutInTransitionError,
+    state_dir,
+)
 
 from .discovery import log
 from .sidecars import _load_emb_sidecar
@@ -79,6 +84,11 @@ def collect_labeled_samples(
 
     for child in sorted(recordings_dir.iterdir()):
         if not child.is_dir():
+            continue
+        try:
+            state_dir(child)
+        except LayoutInTransitionError:
+            log.debug("Skipping %s: state folder is mid-migration", child.name)
             continue
 
         n_scanned += 1

@@ -49,6 +49,25 @@ final class ScarecrowSavedRecordingIntegrationTests: XCTestCase {
         XCTAssertNil(model.errorMessage)
     }
 
+    func testMidMigrationImportIsListedWithoutActions() async throws {
+        let root = try scratch()
+        let committed = try await ScarecrowMacCanonicalCommitter(recordingsDirectory: root)
+            .commit(try package(), onProgress: { _ in })
+        let directory = try XCTUnwrap(committed.receiptURL).deletingLastPathComponent()
+        let before = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: root).load().first)
+        XCTAssertEqual(before.processingState, .complete)
+        try FileManager.default.createDirectory(
+            at: directory.appendingPathComponent(ScarecrowSessionLayout.transitionMarkerName),
+            withIntermediateDirectories: false)
+        let row = try XCTUnwrap(ScarecrowMacRecordingCatalog(recordingsDirectory: root).load().first)
+        XCTAssertEqual(row.source, .phone)
+        XCTAssertTrue(row.enabledActions.isEmpty)
+        XCTAssertEqual(row.processingState, .interruptedRecordingManual)
+        guard case .unavailable = row.recoveryDisposition else {
+            return XCTFail("Expected an unavailable disposition, got \(row.recoveryDisposition)")
+        }
+    }
+
     func testColdLocalRefreshRepairsOnlyCompletedDeadImportAndReconfigureAlsoRepairs() async throws {
         let root = try scratch()
         let package = try package()

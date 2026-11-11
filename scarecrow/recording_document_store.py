@@ -62,6 +62,7 @@ from .session_layout import (
     RECORDING_DOCUMENT,
     RECORDING_DOCUMENT_LOCK,
     RECORDING_DOCUMENT_PREVIOUS,
+    state_dir,
 )
 
 __all__ = [
@@ -667,7 +668,7 @@ class RecordingDocumentStore(RecordingMutationsMixin):
 TRASH_SOURCE_EXCLUDED = frozenset(
     {
         ".scarecrow-trash-action.json",
-        RECORDING_DOCUMENT_LOCK.name,  # layout-ok: name: lock leaf name
+        *RECORDING_DOCUMENT_LOCK.relative_names(),
         ".active.claim.lock",
     }
 )
@@ -690,6 +691,7 @@ def source_identity(directory: Path) -> tuple[str, str]:
         p.is_symlink() for p in (directory, *directory.parents)
     ):
         raise DocumentValidationError("Trash source must not traverse symlinks")
+    state_dir(directory)  # a mid-migration layout raises: no trustworthy manifest
     started, total, entries = time.monotonic(), 0, 0
     manifest, directories_seen, files_seen = [], {}, {}
 

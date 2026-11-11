@@ -98,6 +98,8 @@ extension ScarecrowLocalRecorderViewModel {
         let micIdentitySnapshot = defaultMicSpeakerIdentity
         let meetingTypeSnapshot = nextMeetingType
         var payload: [String: String] = sessionName.isEmpty ? [:] : ["session_name": sessionName]
+        // New recordings keep their state files inside the hidden state directory.
+        payload["state_layout"] = "hidden"
         if meetingTypeSnapshot != .general {
             payload["meeting_type"] = meetingTypeSnapshot.rawValue
         }

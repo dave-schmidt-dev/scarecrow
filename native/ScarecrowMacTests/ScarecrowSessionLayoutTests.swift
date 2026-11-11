@@ -54,6 +54,18 @@ final class ScarecrowSessionLayoutTests: XCTestCase {
         XCTAssertThrowsError(try ScarecrowSessionLayout.url(.speakers, in: recording))
     }
 
+    func testHiddenDirectoryBesideTheMarkerStillThrows() throws {
+        _ = try makeDirectory(".scarecrow")
+        try "moving".write(to: recording.appendingPathComponent(
+            ScarecrowSessionLayout.transitionMarkerName),
+            atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try ScarecrowSessionLayout.stateDirectory(for: recording)) { error in
+            guard case ScarecrowSessionLayout.LayoutError.inTransition = error else {
+                return XCTFail("Expected inTransition, got \(error)")
+            }
+        }
+    }
+
     func testSymlinkedStateDirectoryWithMarkerStillThrows() throws {
         let target = try makeDirectory("elsewhere")
         try FileManager.default.createSymbolicLink(
@@ -63,6 +75,38 @@ final class ScarecrowSessionLayoutTests: XCTestCase {
             ScarecrowSessionLayout.transitionMarkerName),
             atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try ScarecrowSessionLayout.stateDirectory(for: recording)) { error in
+            guard case ScarecrowSessionLayout.LayoutError.inTransition = error else {
+                return XCTFail("Expected inTransition, got \(error)")
+            }
+        }
+    }
+
+    func testEntryNamesSplitRootAndStateListingsIncludingHiddenNames() throws {
+        try "{}".write(to: recording.appendingPathComponent("speakers.json"),
+            atomically: true, encoding: .utf8)
+        let flat = try ScarecrowSessionLayout.entryNames(in: recording)
+        XCTAssertEqual(flat.state, [], "A flat recording keeps its state entries in the root")
+        XCTAssertTrue(flat.root.contains("speakers.json"))
+
+        try FileManager.default.removeItem(at: recording.appendingPathComponent("speakers.json"))
+        let hidden = try makeDirectory(".scarecrow")
+        try "{}".write(to: hidden.appendingPathComponent("speakers.json"),
+            atomically: true, encoding: .utf8)
+        try "{}".write(to: hidden.appendingPathComponent(".native-pipeline.json.partial"),
+            atomically: true, encoding: .utf8)
+        let entries = try ScarecrowSessionLayout.entryNames(in: recording)
+        XCTAssertEqual(Set(entries.state), ["speakers.json", ".native-pipeline.json.partial"],
+                       "The state listing includes dot-prefixed names")
+        XCTAssertTrue(entries.root.contains(".scarecrow"))
+        XCTAssertFalse(entries.root.contains("speakers.json"),
+                       "Migrated state files leave the root listing")
+    }
+
+    func testEntryNamesThrowInsteadOfGuessingInTransition() throws {
+        try "moving".write(to: recording.appendingPathComponent(
+            ScarecrowSessionLayout.transitionMarkerName),
+            atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try ScarecrowSessionLayout.entryNames(in: recording)) { error in
             guard case ScarecrowSessionLayout.LayoutError.inTransition = error else {
                 return XCTFail("Expected inTransition, got \(error)")
             }

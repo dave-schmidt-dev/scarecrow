@@ -12,12 +12,21 @@ raise :class:`LayoutInTransitionError` instead of guessing a location.
 from __future__ import annotations
 
 import errno
+import json
+import logging
 import os
+import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+
+from scarecrow.atomic_io import atomic_write_text, fsync_directory
+
+logger = logging.getLogger(__name__)
 
 STATE_DIR_NAME = ".scarecrow"
 MOVING_DIR_NAME = ".scarecrow.moving"
+LAYOUT_CLIENT_MARKER_NAME = ".scarecrow-layout.json"
 
 
 class LayoutInTransitionError(RuntimeError):
@@ -38,6 +47,15 @@ class StateFile:
     def at(self, recording: Path) -> Path:
         """Return this file's path inside the recording's state directory."""
         return state_dir(recording) / self.name
+
+    def relative_names(self) -> tuple[str, str]:
+        """Return the POSIX paths this file can have beneath a recording.
+
+        For callers that compare a path relative to the recording directory
+        (a manifest walk, for instance) without knowing the layout: the flat
+        name first, then the name inside the hidden state directory.
+        """
+        return self.name, f"{STATE_DIR_NAME}/{self.name}"
 
 
 # The recording document sidecar, its retained generations and its lock.
@@ -161,22 +179,62 @@ def _is_state_name(name: str) -> bool:
 def state_dir(recording: Path) -> Path:
     """Return the directory that holds the recording's state files.
 
-    The hidden ``recording/.scarecrow`` directory wins when it is a real
-    directory rather than a symlink. Otherwise a
-    ``recording/.scarecrow.moving`` sibling means a migration is in
-    progress and the answer raises :class:`LayoutInTransitionError`; with
-    neither present the recording is flat and its state files sit in the
-    recording root. The answer is recomputed on every call, never cached.
+    A ``recording/.scarecrow.moving`` entry means a migration is in
+    progress and the answer raises :class:`LayoutInTransitionError`, even
+    beside a hidden directory: both present is ambiguous, so it fails
+    closed. Otherwise the hidden ``recording/.scarecrow`` directory wins
+    when it is a real directory rather than a symlink; with neither the
+    recording is flat and its state files sit in the recording root. The
+    answer is recomputed on every call, never cached.
     """
     recording = Path(recording)
-    hidden = recording / STATE_DIR_NAME
-    if hidden.is_dir() and not hidden.is_symlink():
-        return hidden
     if (recording / MOVING_DIR_NAME).exists():
         raise LayoutInTransitionError(
             f"state directory of {recording.name} is mid-migration"
         )
+    hidden = recording / STATE_DIR_NAME
+    if hidden.is_dir() and not hidden.is_symlink():
+        return hidden
     return recording
+
+
+def create_state_dir(recording: Path) -> Path:
+    """Create the hidden state directory of a brand-new recording.
+
+    The directory is made private (mode 0700, set explicitly because the
+    umask can widen ``mkdir``'s mode) and the recording directory is
+    fsynced so the entry is durable before any state file is written into
+    it. Only recording creation calls this; opening, recovering,
+    reprocessing or importing a recording never creates a state directory.
+    Raises ``FileExistsError`` when the recording already has one.
+    """
+    recording = Path(recording)
+    hidden = recording / STATE_DIR_NAME
+    hidden.mkdir(mode=0o700)
+    try:
+        os.chmod(hidden, 0o700)
+    except OSError:
+        # Filesystems without Unix permission bits keep the default mode.
+        logger.warning("could not restrict permissions on %s", hidden)
+    fsync_directory(recording)
+    return hidden
+
+
+def recording_entries(recording: Path) -> list[Path]:
+    """List every entry of a recording that can hold state or evidence.
+
+    The recording root's entries plus, for a hidden recording, the state
+    directory's entries (the state directory itself is not listed). Dot
+    files are included. Raises :class:`LayoutInTransitionError` for a
+    recording mid-migration and ``OSError`` when a directory is unreadable;
+    scanners that protect data must treat both as "cannot prove it is safe".
+    """
+    recording = Path(recording)
+    holder = state_dir(recording)
+    found = [entry for entry in recording.iterdir() if entry != holder]
+    if holder != recording:
+        found.extend(holder.iterdir())
+    return found
 
 
 def open_state_dir_fd(recording_fd: int) -> int:
@@ -189,6 +247,12 @@ def open_state_dir_fd(recording_fd: int) -> int:
     must close the returned descriptor.
     """
     try:
+        os.stat(MOVING_DIR_NAME, dir_fd=recording_fd)
+    except FileNotFoundError:
+        pass
+    else:
+        raise LayoutInTransitionError("recording state directory is mid-migration")
+    try:
         return os.open(
             STATE_DIR_NAME,
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
@@ -197,11 +261,7 @@ def open_state_dir_fd(recording_fd: int) -> int:
     except OSError as exc:
         if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
             raise
-    try:
-        os.stat(MOVING_DIR_NAME, dir_fd=recording_fd)
-    except FileNotFoundError:
-        return os.dup(recording_fd)
-    raise LayoutInTransitionError("recording state directory is mid-migration")
+    return os.dup(recording_fd)
 
 
 def is_within_recording(recording: Path, path: Path) -> bool:
@@ -218,6 +278,70 @@ def is_within_recording(recording: Path, path: Path) -> bool:
     if hidden.is_dir() and not hidden.is_symlink():
         parents.add(hidden)
     return Path(path).resolve().parent in parents
+
+
+# Every name a settled hidden recording may keep at its root: capture audio
+# (with its in-progress siblings), the transcript, the root summary, the
+# report and export directories, the lifecycle markers, the trash token and
+# the state directory itself. Everything else belongs in the state directory.
+ROOT_ALLOWED = re.compile(
+    r"audio[a-z0-9_]*\.(?:wav|flac)(?:\.(?:incomplete|partial|tmp))?"
+    r"|transcript\.jsonl|summary\.md|reports|exports"
+    r"|\.active|\.active\.claim\.lock|\.discarded|\.resume|\.incomplete"
+    r"|\.scarecrow-trash-action\.json|\.scarecrow"
+)
+
+
+def is_root_allowed(name: str) -> bool:
+    """Return True when a hidden recording may keep this name at its root."""
+    return ROOT_ALLOWED.fullmatch(name) is not None
+
+
+_STRAY_WARNED: set[str] = set()
+
+
+def warn_if_stray_state_dir(recording: Path) -> None:
+    """Warn once when a ``.scarecrow/`` hides a flat recording's document.
+
+    A recording opened with a real ``.scarecrow/`` that holds no recording
+    document while the recording root does is a flat recording that grew a
+    stray state directory: every state lookup now misses its real state.
+    """
+    recording = Path(recording)
+    hidden = recording / STATE_DIR_NAME
+    if not hidden.is_dir() or hidden.is_symlink():
+        return
+    name = RECORDING_DOCUMENT.name
+    if (hidden / name).exists() or not (recording / name).exists():
+        return
+    if str(recording) not in _STRAY_WARNED:
+        _STRAY_WARNED.add(str(recording))
+        logger.warning(
+            "%s has a %s directory without %s while its root has one; the "
+            "stray directory hides this recording's state",
+            recording,
+            STATE_DIR_NAME,
+            name,
+        )
+
+
+def record_hidden_layout_client(recordings_root: Path) -> None:
+    """Record once that a hidden-layout-aware app has started a recording.
+
+    Writes ``<recordings root>/.scarecrow-layout.json`` with
+    ``{"hidden_layout_client_seen_at": <UTC ISO time>}``, atomically and
+    only when it does not exist, so the first hidden start's time is never
+    rewritten. A failure is logged and never blocks the recording.
+    """
+    marker = Path(recordings_root) / LAYOUT_CLIENT_MARKER_NAME
+    if os.path.lexists(marker):
+        return
+    seen = datetime.now(UTC).isoformat(timespec="seconds")
+    payload = json.dumps({"hidden_layout_client_seen_at": seen}, sort_keys=True)
+    try:
+        atomic_write_text(marker, payload + "\n", mode=0o600)
+    except OSError:
+        logger.warning("could not write %s", marker, exc_info=True)
 
 
 def document_predecessor_path(recording: Path, version: int) -> Path:

@@ -32,6 +32,16 @@ public struct ScarecrowRecoveryEvidence: Equatable, Sendable {
     /// Audio files present that could not be read as WAV.
     public let unreadableAudioFiles: [String]
     public let transcript: Transcript?
+    /// Nil unless the layout itself cannot be read (a mid-migration recording).
+    public let unavailableReason: String?
+
+    public init(sources: [Source], unreadableAudioFiles: [String], transcript: Transcript?,
+                unavailableReason: String? = nil) {
+        self.sources = sources
+        self.unreadableAudioFiles = unreadableAudioFiles
+        self.transcript = transcript
+        self.unavailableReason = unavailableReason
+    }
 
     public var hasPlayableAudio: Bool { !sources.isEmpty }
 
@@ -41,8 +51,21 @@ public struct ScarecrowRecoveryEvidence: Equatable, Sendable {
     static let transcriptByteLimit = 256 * 1024 * 1024
 
     /// Reads `session` without modifying it. Safe to call off the main actor.
+    ///
+    /// The scan covers the state directory as well as the recording root. A
+    /// recording whose state directory is mid-migration is reported through
+    /// `unavailableReason` rather than as an ordinary empty recording.
     public static func read(session: URL) -> ScarecrowRecoveryEvidence {
-        let names = ((try? FileManager.default.contentsOfDirectory(atPath: session.path)) ?? []).sorted()
+        let entries: (root: [String], state: [String])
+        do {
+            entries = try ScarecrowSessionLayout.entryNames(in: session)
+        } catch ScarecrowSessionLayout.LayoutError.inTransition {
+            return .init(sources: [], unreadableAudioFiles: [], transcript: nil,
+                         unavailableReason: "This recording's state folder is being reorganized. Keep its files unchanged.")
+        } catch {
+            entries = (root: [], state: [])
+        }
+        let names = (entries.root + entries.state).sorted()
         let nameSet = Set(names)
         var sources: [Source] = []
         var unreadable: [String] = []

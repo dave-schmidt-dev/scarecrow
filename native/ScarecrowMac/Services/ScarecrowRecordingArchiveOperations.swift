@@ -240,10 +240,14 @@ public enum ScarecrowRecordingArchiveOperations {
                   ScarecrowMacRecordingAudioInventory.directory(session),
                   try Identity(path: root).sameObject(as: rootIdentity),
                   try Identity(path: session).sameObject(as: sessionIdentity),
-                  let names = try? FileManager.default.contentsOfDirectory(atPath: session.path),
-                  names.count <= 10_000,
-                  Set(names).isDisjoint(with: [".active", ".incomplete", ".resume", ".discarded"]),
-                  !names.contains(where: { $0.hasSuffix(".incomplete") || $0.hasSuffix(".partial") || $0.hasSuffix(".tmp") }) else {
+                  // Admission is refused while the layout is mid-migration and
+                  // for any staging name in the root or the state directory.
+                  let entries = try? ScarecrowSessionLayout.entryNames(in: session),
+                  entries.root.count + entries.state.count <= 10_000,
+                  Set(entries.root + entries.state).isDisjoint(with: [".active", ".incomplete", ".resume", ".discarded"]),
+                  !(entries.root + entries.state).contains(where: {
+                      $0.hasSuffix(".incomplete") || $0.hasSuffix(".partial") || $0.hasSuffix(".tmp")
+                  }) else {
                 throw ScarecrowMacShareExporterError.invalidSource
             }
         }

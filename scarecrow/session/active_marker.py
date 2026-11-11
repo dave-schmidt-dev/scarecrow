@@ -21,6 +21,8 @@ from scarecrow.session_layout import (
     NATIVE_DECISIONS,
     NATIVE_PIPELINE,
     NATIVE_PROCESSING_CONTROL,
+    LayoutInTransitionError,
+    open_state_dir_fd,
 )
 
 from . import audio_layout
@@ -412,14 +414,17 @@ class SessionMarkerMixin:
     ) -> bool:
         """Pin regular files and serialize legacy claim/rollback across processes."""
         with self._mutation_lock:
-            directory = lock_fd = None
+            directory = state_fd = lock_fd = None
             created_temporary = False
             temporary = f".active.{os.getpid()}.legacy.tmp"
-            pipeline = NATIVE_PIPELINE.name  # layout-ok: name: dir_fd pinned
+            pipeline = NATIVE_PIPELINE.name  # layout-ok: name: leaf for state-dir fd
             try:
                 directory = os.open(
                     self.session_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
                 )
+                # Native evidence lives in the state directory (the root itself
+                # when flat); the root keeps the marker, lock and import names.
+                state_fd = open_state_dir_fd(directory)
                 lock_fd = os.open(
                     ".active.claim.lock",
                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -430,11 +435,11 @@ class SessionMarkerMixin:
                     return False
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
-                def read_regular(name):
+                def read_regular(name, holder=directory):
                     fd = os.open(
                         name,
                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                        dir_fd=directory,
+                        dir_fd=holder,
                     )
                     with os.fdopen(fd, "rb") as handle:
                         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
@@ -446,21 +451,21 @@ class SessionMarkerMixin:
                 if not rollback:
                     if session_is_live(self.session_dir):
                         return False
-                    for name in (
-                        NATIVE_PIPELINE.name,  # layout-ok: name: dir_fd stat
-                        NATIVE_PROCESSING_CONTROL.name,  # layout-ok: name: dir_fd stat
-                        NATIVE_DECISIONS.name,  # layout-ok: name: dir_fd stat
-                        "phone_import.json",
-                        "iphone_events.jsonl",
+                    native = (NATIVE_PIPELINE, NATIVE_PROCESSING_CONTROL)
+                    native += (NATIVE_DECISIONS,)
+                    root_names = ("phone_import.json", "iphone_events.jsonl")
+                    for holder, name in (
+                        *((state_fd, item.name) for item in native),
+                        *((directory, leaf) for leaf in root_names),
                     ):
                         try:
-                            os.stat(name, dir_fd=directory, follow_symlinks=False)
+                            os.stat(name, dir_fd=holder, follow_symlinks=False)
                         except FileNotFoundError:
                             continue
                         return False
                 else:
                     try:
-                        current_checkpoint = read_regular(pipeline)
+                        current_checkpoint = read_regular(pipeline, state_fd)
                     except FileNotFoundError:
                         current_checkpoint = None
                     if current_checkpoint != checkpoint:
@@ -481,7 +486,7 @@ class SessionMarkerMixin:
                 if (
                     rollback
                     and checkpoint is not None
-                    and read_regular(pipeline) != checkpoint
+                    and read_regular(pipeline, state_fd) != checkpoint
                 ):
                     return False
                 os.replace(
@@ -492,13 +497,13 @@ class SessionMarkerMixin:
                     # Retire evidence only after the restored marker is durable.
                     if (
                         read_regular(".active") != replacement
-                        or read_regular(pipeline) != checkpoint
+                        or read_regular(pipeline, state_fd) != checkpoint
                     ):
                         return False
-                    os.unlink(pipeline, dir_fd=directory)
-                    fsync_directory(dir_fd=directory)
+                    os.unlink(pipeline, dir_fd=state_fd)
+                    fsync_directory(dir_fd=state_fd)
                 return True
-            except (OSError, ValueError, TypeError):
+            except (OSError, ValueError, TypeError, LayoutInTransitionError):
                 return False
             finally:
                 if directory is not None and created_temporary:
@@ -508,6 +513,8 @@ class SessionMarkerMixin:
                     with contextlib.suppress(OSError):
                         fcntl.flock(lock_fd, fcntl.LOCK_UN)
                     os.close(lock_fd)
+                if state_fd is not None:
+                    os.close(state_fd)
                 if directory is not None:
                     os.close(directory)
 

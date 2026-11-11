@@ -11,7 +11,7 @@ from pathlib import Path
 
 from scarecrow.atomic_io import atomic_write_bytes
 from scarecrow.capture_resources import ResourceState
-from scarecrow.decision_runtime import DurableDecisionAdapter
+from scarecrow.decision_runtime import DurableDecisionAdapter, journal_has_records
 from scarecrow.processing_steps import SUMMARY_SKIPPED, ProcessingSteps
 from scarecrow.recording_live_publication import (
     active_marker_present,
@@ -46,16 +46,6 @@ def _summary_source_pin_status(marker) -> tuple[bool, bool]:
     except (KeyError, TypeError, ValueError):
         return True, False
     return True, True
-
-
-def _journal_has_records(session_dir: Path) -> bool:
-    """A decision journal is evidence only once it holds a request or receipt."""
-    journal = session_dir / DurableDecisionAdapter.JOURNAL_DIR
-    if journal.is_symlink() or (journal.exists() and not journal.is_dir()):
-        return True
-    return journal.is_dir() and any(
-        p.is_symlink() or not p.is_dir() for p in journal.rglob("*")
-    )
 
 
 class PostprocessingMixin:
@@ -456,7 +446,7 @@ class PostprocessingMixin:
             marker = read_active_marker(child)
             checkpoint_exists = NATIVE_PIPELINE.at(child).exists()
             control_exists = NATIVE_PROCESSING_CONTROL.at(child).exists()
-            decisions_exist = _journal_has_records(child)
+            decisions_exist = journal_has_records(child)
             summary_pin_present, pending_summary_pin = _summary_source_pin_status(
                 marker
             )
@@ -540,7 +530,7 @@ class PostprocessingMixin:
                 marker = read_active_marker(child)
                 checkpoint_exists = NATIVE_PIPELINE.at(child).exists()
                 control_exists = NATIVE_PROCESSING_CONTROL.at(child).exists()
-                decisions_exist = _journal_has_records(child)
+                decisions_exist = journal_has_records(child)
                 if marker is None:
                     if not (checkpoint_exists or control_exists or decisions_exist):
                         continue

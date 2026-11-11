@@ -18,6 +18,7 @@ from scarecrow.mic_speaker_defaults import (
     normalize_mic_speaker_default_identity,
     normalize_mic_speaker_defaults,
 )
+from scarecrow.session_layout import create_state_dir, record_hidden_layout_client
 
 from . import audio_layout
 from .active_marker import (
@@ -45,6 +46,7 @@ class Session(SessionMarkerMixin, RenameMixin):
         mic_speaker_defaults: list[str] | None = None,
         mic_speaker_default_identity: str | None = None,
         prior_context_series: dict | None = None,
+        hidden_layout: bool = False,
     ) -> None:
         if prior_context_series is not None:
             from scarecrow.prior_context.series import validate_start_settings
@@ -112,6 +114,17 @@ class Session(SessionMarkerMixin, RenameMixin):
                 session_dir,
                 exc_info=True,
             )
+        if hidden_layout:
+            # First write into the new recording, before any other file, so a
+            # crash leaves either an empty directory or a complete hidden
+            # layout, never a flat start with stray state.
+            try:
+                create_state_dir(session_dir)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    session_dir.rmdir()
+                raise
+            record_hidden_layout_client(base_dir)
         self._session_dir = session_dir
 
         self._transcript_file = None

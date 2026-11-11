@@ -28,6 +28,8 @@ from scarecrow.session_layout import (
     RECORDING_DOCUMENT,
     RECORDING_DOCUMENT_LOCK,
     SUMMARY_VERSIONS,
+    LayoutInTransitionError,
+    recording_entries,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -48,6 +50,7 @@ from report import (  # noqa: E402
 # Owner work --force may discard (recoverably); every other reason always protects.
 FORCEABLE_PROTECTIONS = frozenset({"archived Tasks", "human edits", "action items"})
 UNREADABLE_SUMMARY_VERSIONS = "unreadable summary versions"
+UNREADABLE_LAYOUT = "layout migration in progress"
 _MAX_SUMMARY_VERSIONS = 256
 _MAX_SUMMARY_BYTES = 8 * 1024 * 1024
 
@@ -132,12 +135,12 @@ def _has_human_edits(corrections: dict) -> bool:
 
 def _summary_version_names(session_dir: Path) -> list[str] | None:
     """Published bundle names under ``summary_versions/``; None when unreadable."""
-    root = SUMMARY_VERSIONS.at(session_dir)
     try:
+        root = SUMMARY_VERSIONS.at(session_dir)
         info = root.lstat()
     except FileNotFoundError:
         return []
-    except OSError:
+    except (OSError, LayoutInTransitionError):
         return None
     if not stat.S_ISDIR(info.st_mode):
         return None
@@ -194,6 +197,14 @@ def _is_phone_import(session_dir: Path) -> bool:
 
 def cleanup_protection(session_dir: Path, *, force: bool) -> str | None:
     """Re-evaluate archive protection at proposal and immediately before move."""
+    try:
+        return _cleanup_protection(session_dir, force=force)
+    except LayoutInTransitionError:
+        return UNREADABLE_LAYOUT
+
+
+def _cleanup_protection(session_dir: Path, *, force: bool) -> str | None:
+    """Protection reasons for one recording; raises mid-migration."""
     if _is_phone_import(session_dir):
         # Only the app's Trash writes the tombstone that stops a phone re-import.
         return "phone import (use Scarecrow's Trash)"
@@ -261,6 +272,8 @@ def discard_session(recordings_dir: Path, src: Path, *, force: bool) -> str | No
         return "recording is in use"
     except RecordingDocumentError as exc:
         return f"recording is in use or quarantined ({exc})"
+    except LayoutInTransitionError:
+        return UNREADABLE_LAYOUT
     except OSError as exc:
         return f"move failed: {exc}"
     return None
@@ -411,7 +424,11 @@ def main() -> int:
             print(f"  {day_str} {time_str}  {dur:>5}  {words:>4}w  {preview}{tag}")
 
         # Approximate disk usage
-        for f in meta["dir"].iterdir():
+        try:
+            entries = recording_entries(meta["dir"])
+        except LayoutInTransitionError:
+            entries = []
+        for f in entries:
             if f.is_file():
                 total_size += f.stat().st_size
 

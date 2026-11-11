@@ -31,6 +31,7 @@ from scarecrow.session_layout import (
     AUDIO_COMPACTION_DIR,
     NATIVE_DECISIONS,
     LayoutInTransitionError,
+    recording_entries,
     state_dir,
 )
 
@@ -131,6 +132,14 @@ def _candidate_assets(session):
 
 def _session_eligibility(session):
     """Return None when the recording may be compacted, else the refusal reason."""
+    try:
+        return _eligibility_refusal(session)
+    except LayoutInTransitionError:
+        return "layout migration in progress"
+
+
+def _eligibility_refusal(session):
+    """Refusal reason from the root and state-directory scans; raises mid-migration."""
     if session.is_symlink() or not session.is_dir():
         return "not a recording directory"
     if session.name.endswith("_phone"):
@@ -147,7 +156,7 @@ def _session_eligibility(session):
         if decisions.is_symlink() or any(n.endswith(".json") for n in names):
             return "pending native decision"
     try:
-        names = os.listdir(session)
+        names = [entry.name for entry in recording_entries(session)]
     except OSError:
         return "session unreadable"
     if any(name.endswith(_UNFINISHED_SUFFIXES) for name in names):
@@ -243,7 +252,13 @@ def _load_record(session, *, missing=None):
         )
     except FileNotFoundError:
         return missing
-    except (OSError, ValueError, RecursionError, RecordingDocumentError):
+    except (
+        OSError,
+        ValueError,
+        RecursionError,
+        RecordingDocumentError,
+        LayoutInTransitionError,
+    ):
         return None
     valid = isinstance(value, dict) and value.get("schema") == RECORD_SCHEMA
     valid = valid and isinstance(value.get("assets"), dict)
@@ -509,7 +524,12 @@ def compact_recording(session_dir, *, check=None, status=None):
     """
     session = Path(session_dir)
     assets = _candidate_assets(session)
-    if not os.path.lexists(AUDIO_COMPACTION_DIR.at(session)):
+    try:
+        work = AUDIO_COMPACTION_DIR.at(session)
+    except LayoutInTransitionError:
+        reason = "layout migration in progress"
+        return CompactionResult((), {asset: reason for asset in assets}, {})
+    if not os.path.lexists(work):
         reason = _session_eligibility(session)
         if reason is None and not any(
             _regular_file(_capture_file(session, asset, ".wav")) for asset in assets
@@ -517,13 +537,11 @@ def compact_recording(session_dir, *, check=None, status=None):
             reason = "no wav to compact"
         if reason is not None:
             return CompactionResult((), {asset: reason for asset in assets}, {})
-    lock = _lock_work_directory(AUDIO_COMPACTION_DIR.at(session))
+    lock = _lock_work_directory(work)
     if lock is None:
         return CompactionResult((), {asset: "busy" for asset in assets}, {})
     try:
-        return _compact_locked(
-            session, AUDIO_COMPACTION_DIR.at(session), assets, check, status
-        )
+        return _compact_locked(session, work, assets, check, status)
     finally:
         os.close(lock)
 

@@ -413,3 +413,15 @@ def test_post_stop_hook_writes_signature_after_release(tmp_path):
     assert not (related / ".active").exists()
     cached = signature.read_cached(related)
     assert cached is not None and cached.title == "Launch budget review"
+
+
+def test_mid_migration_candidate_does_not_abort_the_scan(tmp_path):
+    related, unrelated, _, current = _corpus(tmp_path)
+    store = store_for(tmp_path)
+    profile = _live_profile(store, current)
+    (unrelated / ".scarecrow.moving").mkdir()
+
+    assert signature.read_cached(unrelated) is None
+    assert signature_for(store, unrelated) is None
+    result = library.suggest(store, current, profile)
+    assert [s.key for s in result.suggestions] == [recording_key(related)]

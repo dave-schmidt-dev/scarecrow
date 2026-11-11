@@ -27,6 +27,8 @@ from scarecrow.diarizer.overrides import (
 from scarecrow.session_layout import (
     NATIVE_PIPELINE,
     SPEAKERS_SEGMENTS,
+    SUMMARY_REQUESTS,
+    SUMMARY_REVIEW,
     SUMMARY_VERSIONS,
 )
 from scarecrow.summarizer.footer import log
@@ -121,6 +123,12 @@ def legacy_outputs(
         else legacy_address(session_dir, output_name)
     )
     existing = existing_input or original.exists() or any(session_dir.glob("summary*"))
+    # The summary version, request and review state sits in the state directory
+    # of a hidden recording, where the root glob above cannot see it.
+    existing = existing or any(
+        item.at(session_dir).exists()
+        for item in (SUMMARY_VERSIONS, SUMMARY_REQUESTS, SUMMARY_REVIEW)
+    )
     existing = existing or (session_dir / "legacy-provenance.json").exists()
     destination = derivative_directory(session_dir) if existing else session_dir
     if not existing:

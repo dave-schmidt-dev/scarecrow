@@ -14,7 +14,9 @@ struct ScarecrowRecoveryEvidenceView: View {
         VStack(alignment: .leading, spacing: ScarecrowDesign.Spacing.xs) {
             Text("Started \(row.recordedAt.formatted(date: .abbreviated, time: .shortened))")
                 .scarecrowFont(.caption).foregroundStyle(Color.scarecrowTextSecondary)
-            if let evidence {
+            if let reason = evidence?.unavailableReason {
+                Text(reason).scarecrowFont(.caption)
+            } else if let evidence {
                 audio(evidence)
                 transcript(evidence.transcript)
             } else {

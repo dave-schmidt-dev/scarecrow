@@ -9,17 +9,25 @@ enum ScarecrowMacRecoveryCaptureEvidence {
         let systemAudioEnabled: Bool
     }
 
+    /// The durable WAV layout of the capture audio, or nil when it cannot be
+    /// proven — including for a recording whose state directory is mid-migration.
     static func durableWAVLayout(in directory: URL) -> WAVLayout? {
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
+        let entries: (root: [String], state: [String])
+        do {
+            entries = try ScarecrowSessionLayout.entryNames(in: directory)
+        } catch {
             return nil
         }
-        var microphone: [Int: URL] = [:]
-        var system: [Int: URL] = [:]
-        for name in names {
+        for name in entries.root + entries.state {
             if hasUnrepresentableSegmentNumber(in: name, stem: "audio")
                 || hasUnrepresentableSegmentNumber(in: name, stem: "audio_sys") {
                 return nil
             }
+        }
+        var microphone: [Int: URL] = [:]
+        var system: [Int: URL] = [:]
+        // Capture audio is recording-root content under either layout.
+        for name in entries.root {
             let url = directory.appendingPathComponent(name)
             if let segment = segmentNumber(in: name, stem: "audio") {
                 guard isRegularFile(url) else { return nil }

@@ -33,14 +33,27 @@ struct ScarecrowImportMarkerRecovery: Sendable {
     var durability: any ScarecrowMacImportDurability = ScarecrowMacPOSIXImportDurability()
     var beforeRemoval: @Sendable (URL) throws -> Void = { _ in }
 
-    private static let protectedFiles = [
-        ScarecrowSessionLayout.StateFile.nativePipeline.rawValue,
-        ScarecrowSessionLayout.StateFile.nativeProcessingControl.rawValue,
-        ScarecrowSessionLayout.StateFile.nativeDecisions.rawValue,
-        ScarecrowSessionLayout.StateFile.taskReview.rawValue,
-        ScarecrowSessionLayout.StateFile.summaryReview.rawValue,
-        ".pending-decision",
+    /// Protected native and review evidence that follows the state directory.
+    private static let protectedStateFiles: [ScarecrowSessionLayout.StateFile] = [
+        .nativePipeline, .nativeProcessingControl, .nativeDecisions, .taskReview, .summaryReview,
     ]
+    /// Protected import evidence that is recording-root content under either layout.
+    private static let protectedRootFiles = [".pending-decision"]
+
+    /// True when the import holds protected evidence under either layout.
+    ///
+    /// The state files are resolved through the session layout, and a layout
+    /// that cannot be resolved — a mid-migration recording — counts as
+    /// protected, so its marker is never removed.
+    private static func hasProtectedEvidence(in directory: URL) -> Bool {
+        if protectedRootFiles.contains(where: { exists(directory.appendingPathComponent($0)) }) {
+            return true
+        }
+        return protectedStateFiles.contains { file in
+            guard let url = try? ScarecrowSessionLayout.url(file, in: directory) else { return true }
+            return exists(url)
+        }
+    }
 
     func recoverCompletedImports() {
         guard Self.isDirectory(recordingsDirectory),
@@ -56,7 +69,7 @@ struct ScarecrowImportMarkerRecovery: Sendable {
         do {
             guard directory.standardizedFileURL.deletingLastPathComponent().path == recordingsDirectory.standardizedFileURL.path,
                   Self.isDirectory(recordingsDirectory), Self.isDirectory(directory),
-                  !Self.protectedFiles.contains(where: { Self.exists(directory.appendingPathComponent($0)) }) else { return }
+                  !Self.hasProtectedEvidence(in: directory) else { return }
             let markerURL = directory.appendingPathComponent(".active")
             guard Self.exists(markerURL) else { return }
             let (markerData, identity) = try Self.snapshot(markerURL, maximumBytes: 64 * 1_024)
@@ -81,7 +94,7 @@ struct ScarecrowImportMarkerRecovery: Sendable {
             try beforeRemoval(markerURL)
             let (currentData, currentIdentity) = try Self.snapshot(markerURL, maximumBytes: 64 * 1_024)
             guard currentData == markerData, identity == currentIdentity,
-                  !Self.protectedFiles.contains(where: { Self.exists(directory.appendingPathComponent($0)) }) else { return }
+                  !Self.hasProtectedEvidence(in: directory) else { return }
             try FileManager.default.removeItem(at: markerURL)
             markerRemoved = true
             try durability.synchronizeDirectory(at: directory)

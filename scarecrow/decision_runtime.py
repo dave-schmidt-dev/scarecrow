@@ -254,6 +254,21 @@ class QueueDecisionAdapter(DecisionAdapter):
             return None
 
 
+def journal_has_records(session_dir: Path) -> bool:
+    """Return True once the recording's decision journal holds evidence.
+
+    A journal is evidence only once it holds a request or receipt. It is
+    found through the session layout, so a hidden recording's journal
+    counts exactly as a flat one's does.
+    """
+    journal = NATIVE_DECISIONS.at(Path(session_dir))
+    if journal.is_symlink() or (journal.exists() and not journal.is_dir()):
+        return True
+    return journal.is_dir() and any(
+        p.is_symlink() or not p.is_dir() for p in journal.rglob("*")
+    )
+
+
 class DurableDecisionAdapter(QueueDecisionAdapter):
     """Queue adapter with an atomic per-session request journal."""
 

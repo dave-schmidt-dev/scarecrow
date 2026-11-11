@@ -80,12 +80,23 @@ public struct ScarecrowMacRecordingAudioInventory: Equatable, Sendable {
         guard directory(root), directory(session), session.deletingLastPathComponent() == root else {
             return .init(unavailableReason: "Audio is outside this library.")
         }
-        guard let files = try? FileManager.default.contentsOfDirectory(at: session, includingPropertiesForKeys: nil) else {
+        let entries: (root: [String], state: [String])
+        let stateDirectory: URL
+        do {
+            entries = try ScarecrowSessionLayout.entryNames(in: session)
+            stateDirectory = try ScarecrowSessionLayout.stateDirectory(for: session)
+        } catch ScarecrowSessionLayout.LayoutError.inTransition {
+            return .init(unavailableReason: "Recording audio is unavailable while its state folder is mid-migration.")
+        } catch {
             return .init(unavailableReason: "Audio inventory is unavailable.")
         }
-        guard files.count <= 10_000 else { return .init(unavailableReason: "Audio inventory exceeds its safety limit.") }
-        let names = Set(files.map(\.lastPathComponent))
-        guard let supportTemps = typedSupportTempNames(files: files, session: session) else {
+        // Capture audio is recording-root content; support audio and its temps
+        // follow the state directory, so both listings feed the scans below.
+        let files = entries.root.map { session.appendingPathComponent($0) } // layout-ok: root entry name from the layout listing
+        let stateFiles = entries.state.map { stateDirectory.appendingPathComponent($0) }
+        guard entries.root.count + entries.state.count <= 10_000 else { return .init(unavailableReason: "Audio inventory exceeds its safety limit.") }
+        let names = Set(entries.root + entries.state)
+        guard let supportTemps = typedSupportTempNames(files: files + stateFiles, session: session) else {
             return .init(unavailableReason: "Recording audio inventory is unavailable.")
         }
         guard names.isDisjoint(with: [".active", ".incomplete", ".resume", ".discarded"]),
