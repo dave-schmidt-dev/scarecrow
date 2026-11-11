@@ -1,7 +1,8 @@
 """Final audio path selection, segment path helpers, rename, and I/O failures.
 
-The Session FLAC compression mixin was deleted (no production caller); its
-WAV-unlinking path must not come back (see test_wav_unlinking_mixin_is_gone).
+The Session FLAC compression mixin was deleted (no production caller); the
+only permitted WAV deletion is the sample-exact verified one in
+``scarecrow.session.audio_compaction`` (see test_wav_unlinking_mixin_is_gone).
 """
 
 import json
@@ -227,7 +228,11 @@ def test_append_event_handles_open_failure(tmp_path: Path) -> None:
 
 
 def test_wav_unlinking_mixin_is_gone() -> None:
-    """AUDIT-20261018-DATA-SAFETY: no Session path deletes a WAV after compressing."""
+    """AUDIT-20261018-DATA-SAFETY: no Session path deletes a WAV after compressing.
+
+    The only permitted WAV deletion is the verified one in
+    ``scarecrow.session.audio_compaction``; no Session path may delete a WAV.
+    """
     import importlib.util
 
     assert importlib.util.find_spec("scarecrow.session.audio_compression") is None

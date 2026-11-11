@@ -552,8 +552,11 @@ Each recording session creates a timestamped directory:
 ```
 recordings/
   2026-03-24_07-48-36/
-    audio.flac           # mic recording, lossless FLAC (compressed from WAV on shutdown)
-    audio_sys.flac       # system audio (mono far channel from the aggregate)
+    audio.flac           # mic recording, captured as WAV; after successful post-processing
+                         # it is replaced by a sample-exact verified FLAC recorded in
+                         # audio_compaction.json (see "Audio format")
+    audio_sys.flac       # system audio (mono far channel from the aggregate), same lifecycle
+    audio_compaction.json # record of verified lossless re-encodes (written when compaction ran)
     transcript.jsonl     # JSON Lines transcript — one event per line
     diarization_sys.json # speaker diarization sidecar (if /speakers was used)
     embeddings_sys.json  # voice embeddings sidecar written alongside the diarization sidecar (256-float vectors per cluster, ordered by label)
@@ -575,8 +578,8 @@ After explicit recovery, the Mac shows checking progress while admission validat
 
 On an unclean shutdown (crash, force-kill, disk full), three additional artifacts can appear next to a segment's audio files:
 - `<name>.wav.incomplete` — sits beside a WAV whose writer thread never flushed and durably closed it (INV-1). Its presence, not its content, marks the segment incomplete; downstream steps (compression, diarization, summarization) refuse to read a WAV under this marker.
-- `<name>.wav.partial` — the raw WAV renamed aside during segment compression because its `.incomplete` marker was present — preserved rather than risking a truncated FLAC.
-- `<name>.flac.tmp` — the in-progress target of an atomic FLAC compression; committed into the final `<name>.flac` via `os.replace` on success, and removed on failure so a partial write can never shadow a good file (INV-6).
+- `.audio-compaction/` — the audio-compaction work directory left behind when a compaction attempt is interrupted; the resume job retries it after the next successful recording (see "Audio format").
+- `<name>.wav.partial` — a legacy artifact from releases before 4.0, which renamed a raw WAV aside when its `.incomplete` marker was present during compression. Nothing writes it now; readers still treat it as incomplete audio.
 - `.<name>.<hex>.tmp` — the hidden staging file of an atomic sidecar, summary or settings write (`scarecrow/atomic_io.py`). Writes are flushed with `F_FULLFSYNC`, renamed over the target and committed with a directory sync, so a crash leaves either the old or the new file plus at most this stray temp, which directory scanners skip by its `.tmp` suffix.
 
 ### Transcript format (JSON Lines)
@@ -610,10 +613,10 @@ For sessions longer than 60 minutes, Scarecrow automatically rotates audio files
 ```
 recordings/
   2026-03-28_09-00-00_lecture/
-    audio.flac          # segment 1 mic audio
-    audio_seg2.flac     # segment 2 mic audio (after 60-min mark)
-    audio_sys.flac      # segment 1 system audio
-    audio_sys_seg2.flac # segment 2 system audio
+    audio.flac          # segment 1 mic audio (captured as WAV; verified FLAC after processing)
+    audio_seg2.flac     # segment 2 mic audio (after 60-min mark), same lifecycle
+    audio_sys.flac      # segment 1 system audio, same lifecycle
+    audio_sys_seg2.flac # segment 2 system audio, same lifecycle
     transcript.jsonl    # single continuous transcript with segment_boundary events
     summary_seg1.md     # per-segment summary
     summary_seg2.md
@@ -634,7 +637,9 @@ SCARECROW_SEGMENT_DURATION_SECONDS=7200 scarecrow  # 2-hour segments
 
 ### Audio format
 
-Audio is recorded as WAV (raw PCM in the audio callback, zero CPU overhead). On shutdown, WAV is automatically compressed to lossless FLAC (~2:1 size reduction, ~0.9 MB/min) and the WAV is deleted.
+Audio is captured as WAV (raw PCM in the audio callback, zero CPU overhead). When a recording that stopped normally finishes post-processing successfully (a skipped summary still counts; a skipped or timed-out processing run and a discarded recording do not), each raw capture is replaced by a sample-exact verified FLAC, and the re-encode is recorded in `audio_compaction.json`. Phone imports, support assets (`aec_near_input*`), interrupted, recovered or reprocessed recordings, and recordings made before this change stay WAV. Compaction work happens in a `.audio-compaction/` directory inside the session, which is removed when the attempt finishes.
+
+Known limits: a blocked recording (both WAV and FLAC present after an interrupted compaction that fails re-verification) keeps both files, and that track is unavailable in the Mac player until repaired in a later release. Interrupted compactions are retried after the next successful recording. The record file detects accidental change and is not authentication.
 
 New system-audio archives are mono and use the aggregate's configured sample rate. The aggregate follows its microphone clock (including 24 kHz Bluetooth input) rather than forcing the output tap's rate; startup verifies the nominal rate before opening the stream and passes that rate to the capture resamplers and archives. Selecting a Bluetooth input alone does not raise a warning; actual silence, overflow, and capture failures still do. Existing sessions may contain stereo `audio_sys.flac`; the resolver, streaming compressor, playback helper, diarizer downmix, and corpus replay remain channel-agnostic.
 

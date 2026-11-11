@@ -422,6 +422,15 @@ def _run_receipts(session, spans):
             current = freeze_archive_input(
                 session, actual, binding["invocation_id"], *key
             )
+            if current != binding and actual.suffix == ".flac":
+                from .session import audio_compaction  # lazy: import cycle
+
+                # A verified FLAC stands only for its recorded original.
+                original = audio_compaction.original_input(
+                    session, asset["audio_asset_id"], current["input_sha256"]
+                )
+                if original is not None:
+                    current["input_sha256"], current["input_descriptor"] = original
             if (
                 current != binding
                 or data.get("run_id") != binding["invocation_id"]

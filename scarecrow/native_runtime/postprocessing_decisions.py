@@ -27,6 +27,11 @@ from scarecrow.runtime_protocol import (
     _request_id,
 )
 
+from .audio_compaction_trigger import (
+    compact_finished_recording,
+    schedule_compaction_resume,
+)
+
 
 class PostprocessingDecisionsMixin:
     """Post-processing resumption and speaker/summary/task decision requests."""
@@ -37,6 +42,12 @@ class PostprocessingDecisionsMixin:
             if not self._postprocessing_ready:
                 return False
             self._postprocessing_ready = False
+            session = getattr(self.capture, "session", None)
+            fresh = session is not None and session is getattr(
+                self, "_compaction_fresh_session", None
+            )
+            # Consume freshness so a later Recover in this process is never fresh.
+            self._compaction_fresh_session = None
         begin = getattr(self.capture, "begin_postprocessing", None)
         if not callable(begin):
             return False
@@ -50,6 +61,16 @@ class PostprocessingDecisionsMixin:
             recording_address: str | None = None,
             review_timed_out: bool = False,
         ) -> None:
+            if (
+                fresh
+                and success
+                and not discarded
+                and not processing_skipped
+                and not review_timed_out
+                and isinstance(recording_address, str)
+                and recording_address
+            ):
+                compact_finished_recording(self, recording_address)
             with self._lock:
                 if success:
                     self._transition(
@@ -70,6 +91,8 @@ class PostprocessingDecisionsMixin:
                     EventName.LIFECYCLE,
                     action="discarded" if discarded else "stopped",
                 )
+                if not discarded:
+                    schedule_compaction_resume(self)
 
         return bool(begin(complete))
 

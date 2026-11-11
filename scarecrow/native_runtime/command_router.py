@@ -228,6 +228,10 @@ class CommandRouterMixin(LiveSpeakersMixin, LiveSummaryMixin):
             if callable(begin) and pending:
                 with self._lock:
                     self._postprocessing_ready = True
+                    # Only this freshly stopped session may compact its audio.
+                    self._compaction_fresh_session = getattr(
+                        self.capture, "session", None
+                    )
                 self._emit(EventName.LIFECYCLE, action="capture_closed")
             else:
                 with self._lock:

@@ -40,7 +40,7 @@ Replaces `## [Unreleased]` in CHANGELOG.md when 4.0.0 is tagged; the heading dat
 ### Removed
 - The unsupported mlx-vlm summarizer backend, its version pin, and the `SCARECROW_SUMMARIZER_MLX_MODEL_ID` setting were removed in favor of GGUF models.
 - Retired legacy CloudKit synchronization and iCloud entitlements from both Mac and iOS apps in favor of authenticated nearby transfer.
-- Post-processing no longer runs the unused FLAC audio compression step, keeping recordings in their original WAV format.
+- The unused FLAC audio compression step was removed from post-processing; a recording that finishes post-processing successfully now has each raw WAV capture replaced by a sample-exact verified FLAC, with the re-encode recorded in `audio_compaction.json`.
 - Removed retired terminal recorder artifacts, legacy shutdown scripts, and unreferenced diagnostic tools.
 - Removed the unreleased live speaker suggestion prototype along with legacy `corrections.json` file support.
 

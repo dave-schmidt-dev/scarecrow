@@ -12,6 +12,9 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
+import soundfile as sf
+
 from scarecrow import diarizer, summarizer
 from scarecrow.native_runtime import CommandName, RuntimeCommand
 from tests._native_runtime_support import _MIC_AMPLITUDE
@@ -125,20 +128,28 @@ async def test_post_exit_cleanup_skips_diarize_on_quick_quit(tmp_path: Path) -> 
         assert not owner.session.active_marker_path.exists()
 
 
-async def test_post_exit_processing_keeps_raw_wav_and_writes_no_flac(
+async def test_post_exit_processing_replaces_raw_wav_with_verified_flac(
     tmp_path: Path,
 ) -> None:
-    """AUDIT-20261018-DATA-SAFETY: the unread FLAC derivative step is gone."""
+    """A finished recording keeps its samples: the WAV becomes a verified FLAC.
+
+    Reverses AUDIT-20261018-DATA-SAFETY's "keep the WAV" (owner decision
+    2026-11-11); the unread ``legacy_derivatives`` copy step stays gone.
+    """
     async with native_pipeline(with_runtime=True, recordings_dir=tmp_path) as owner:
         inject_mic_burst(owner, amplitude=_MIC_AMPLITUDE, silent_chunks=0)
         session = owner.session
         assert _stop(owner).ok
         wav = session.audio_path_for_segment(1)
-        raw = wav.read_bytes()
+        samples, rate = sf.read(wav, dtype="int16")
         completed, events = await _pipeline(owner)
         assert completed.payload["success"]
-        assert session.audio_path_for_segment(1).read_bytes() == raw
-        assert not list(session.session_dir.rglob("*.flac"))
+        assert not wav.exists()
+        flac = wav.with_suffix(".flac")
+        decoded, decoded_rate = sf.read(flac, dtype="int16")
+        assert decoded_rate == rate and np.array_equal(decoded, samples)
+        assert (session.session_dir / "audio_compaction.json").is_file()
+        assert not (session.session_dir / ".audio-compaction").exists()
         assert not (session.session_dir / "legacy_derivatives").exists()
         messages = [e.payload.get("message", "") for e in events]
         assert not any("ompress" in m for m in messages)
