@@ -30,10 +30,9 @@ TUCKED_NAMES = (
     "summary.pdf",
     "summary_seg1.md",
     "transcript.txt",
-    "audio_sys.reference",
 )
 # Legacy names that stay at the root: code still addresses them from there.
-ROOT_BOUND_NAMES = ("summary_gemma.md", "legacy_derivatives")
+ROOT_BOUND_NAMES = ("summary_gemma.md", "legacy_derivatives", "audio_sys.reference")
 
 
 @pytest.fixture(autouse=True)
@@ -65,6 +64,7 @@ def _write_legacy(recording: Path) -> None:
     for item in TUCKED_NAMES:
         (recording / item).write_bytes(f"legacy:{item}".encode())
     (recording / "summary_gemma.md").write_bytes(b"model summary")
+    (recording / "audio_sys.reference").write_bytes(b"replay reference")
     (recording / "legacy_derivatives").mkdir()
     (recording / "legacy_derivatives" / "d.txt").write_bytes(b"derived")
 
@@ -329,3 +329,17 @@ def test_flat_dry_run_sees_a_collision_in_the_root_legacy_directory(tmp_path, ca
     assert code == 1, lines
     assert "name collision" in line_for(lines, "rec")
     assert_same(snapshot(root), before)
+
+
+def test_a_sole_transcript_text_file_stays_at_the_root(tmp_path, capsys):
+    """Without transcript.jsonl, transcript.txt is the transcript, not a leftover."""
+    root = make_root(tmp_path)
+    recording = _hidden_with_legacy(root)
+    (recording / "transcript.jsonl").unlink()
+    code, lines = run(tmp_path, capsys, recording, "--tuck-legacy", "--apply")
+    assert code == 0, lines
+    assert (recording / "transcript.txt").read_bytes() == b"legacy:transcript.txt"
+    dest = recording / STATE_DIR_NAME / LEGACY_OUTPUTS.name
+    assert not os.path.lexists(dest / "transcript.txt")
+    assert (dest / "summary.html").exists()
+    assert "transcript.txt" in line_for(lines, "rec").split("tucked:")[0]

@@ -44,7 +44,6 @@ from scarecrow.native_bridge.framing import default_socket_path  # noqa: E402
 from scarecrow.recording_document import DocumentNotFoundError  # noqa: E402
 from scarecrow.session_layout import (  # noqa: E402
     LAYOUT_CLIENT_MARKER_NAME,
-    is_legacy_output_name,
 )
 from scripts._migrate_session_layout_steps import (  # noqa: E402
     FLAT,
@@ -59,6 +58,7 @@ from scripts._migrate_session_layout_steps import (  # noqa: E402
 from scripts._tuck_legacy_outputs import (  # noqa: E402
     TuckRefusedError,
     apply_tuck,
+    candidate_names,
     plan_tuck,
 )
 
@@ -191,15 +191,20 @@ def _verify(recording: Path) -> None:
     RecordingDocumentStore(recording.parent).load_document(recording.name)
 
 
-def _kept_note(insp: Inspection, *, tuck_legacy: bool = False) -> str:
+def _kept_note(insp: Inspection, recording: Path, *, tuck_legacy: bool = False) -> str:
     """Return the "left in place" suffix for a result line.
 
-    With ``--tuck-legacy``, allowlisted legacy names are omitted here because
-    they are reported on the tuck suffix instead (or would be tucked on apply).
+    With ``--tuck-legacy``, the names the tuck pass takes are omitted here
+    because they are reported on the tuck suffix instead (or would be tucked on
+    apply). A legacy name the pass leaves alone is still listed.
     """
     kept = insp.kept
     if tuck_legacy:
-        kept = [name for name in kept if not is_legacy_output_name(name)]
+        try:
+            tucking = set(candidate_names(recording))
+        except TuckRefusedError:
+            tucking = set()
+        kept = [name for name in kept if name not in tucking]
     return f"; left in place: {', '.join(kept)}" if kept else ""
 
 
@@ -236,7 +241,7 @@ def _convert(recording: Path, root: Path, args: argparse.Namespace) -> bool:
         _say(f"{name}: refused: {exc}")
         logger.warning("%s: refused: %s", name, exc)
         return False
-    kept = _kept_note(insp, tuck_legacy=args.tuck_legacy)
+    kept = _kept_note(insp, recording, tuck_legacy=args.tuck_legacy)
     if not args.apply or (insp.action == "already" and not insp.restart):
         line = f"{name}: {insp.describe()}{kept}"
         if args.tuck_legacy and args.to == HIDDEN:

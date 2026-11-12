@@ -26,8 +26,6 @@ TRUE_NAMES = (
     "transcript.txt",
     "summary_seg3.md",
     "summary_seg1.md",
-    "audio.reference",
-    "audio_sys.reference",
 )
 
 FALSE_NAMES = (
@@ -43,6 +41,8 @@ FALSE_NAMES = (
     "summary.md.extra",
     "legacy_derivatives",
     "summary_gemma.md",
+    "audio.reference",
+    "audio_sys.reference",
     "summary_seg.md",
     "summary_segx.md",
     "Summary.html",

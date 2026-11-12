@@ -303,10 +303,11 @@ def is_root_allowed(name: str) -> bool:
 
 # Exact allowlist of legacy root outputs that ``--tuck-legacy`` may move into
 # ``.scarecrow/legacy_outputs/``. Deliberately excludes every name
-# :func:`is_state_name` or :func:`is_root_allowed` accepts, and two families
-# that legacy code still addresses relative to the recording root:
-# ``legacy_derivatives`` (a pipeline checkpoint can store a path inside it) and
-# per-model ``summary_<model>.md`` outputs (edit and export find them by name).
+# :func:`is_state_name` or :func:`is_root_allowed` accepts, and three families
+# that code still addresses relative to the recording root:
+# ``legacy_derivatives`` (a pipeline checkpoint can store a path inside it),
+# per-model ``summary_<model>.md`` outputs (edit and export find them by name)
+# and ``audio*.reference`` (the replay tool reads it beside the audio).
 _LEGACY_OUTPUT_NAME = re.compile(
     r"summary\.generated\.md"
     r"|summary\.html"
@@ -316,7 +317,6 @@ _LEGACY_OUTPUT_NAME = re.compile(
     r"|summary\.md\.bak"
     r"|transcript\.txt"
     r"|summary_seg[0-9]+\.md"
-    r"|audio[a-z0-9_]*\.reference"
 )
 
 

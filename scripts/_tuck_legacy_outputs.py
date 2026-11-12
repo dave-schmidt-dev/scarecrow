@@ -34,14 +34,24 @@ class TuckRefusedError(Exception):
 
 
 def candidate_names(recording: Path) -> list[str]:
-    """Return sorted root entry names that the tuck allowlist accepts."""
+    """Return sorted root entry names that the tuck allowlist accepts.
+
+    ``transcript.txt`` is a leftover only beside ``transcript.jsonl``; where it
+    is the recording's sole transcript it stays visible at the root.
+    """
     try:
         names = os.listdir(recording)
     except OSError as exc:
         raise TuckRefusedError(
             f"cannot read recording ({os.strerror(exc.errno or 0)})"
         ) from exc
-    return sorted(name for name in names if is_legacy_output_name(name))
+    sole_transcript = "transcript.jsonl" not in names
+    return sorted(
+        name
+        for name in names
+        if is_legacy_output_name(name)
+        and not (sole_transcript and name == "transcript.txt")
+    )
 
 
 def plan_tuck(
