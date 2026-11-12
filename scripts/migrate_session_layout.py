@@ -13,6 +13,10 @@ described in ``scripts/_migrate_session_layout_steps.py``; every move is an
 exclusive rename, never a copy or an overwrite, and a rerun finishes any
 interrupted conversion.
 
+``--include-pending`` also converts a recording that has a pending decision
+or an incomplete turn journal (both move unchanged and stay pending); a live
+recording, unfinished audio and phone imports are still refused.
+
 A dry run writes nothing at all, the log file included (``--debug`` turns
 the log on). Whole-run refusals (exit 2): a runtime is listening on any of
 its sockets (the app's Application Support default, this checkout's
@@ -132,6 +136,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", type=Path, help="the recordings root directory")
     parser.add_argument("--apply", action="store_true", help="make the changes")
     parser.add_argument("--debug", action="store_true", help="DEBUG file logging")
+    parser.add_argument(
+        "--include-pending",
+        action="store_true",
+        help="also convert recordings with a pending decision or an incomplete "
+        "turn journal; both move unchanged",
+    )
     return parser
 
 
@@ -175,7 +185,9 @@ def _convert(recording: Path, root: Path, args: argparse.Namespace) -> bool:
     """Handle one recording and print its line; return True when it is fine."""
     name = recording.name
     try:
-        insp = inspect_recording(recording, args.to, root)
+        insp = inspect_recording(
+            recording, args.to, root, include_pending=args.include_pending
+        )
     except RefusedError as exc:
         _say(f"{name}: refused: {exc}")
         logger.warning("%s: refused: %s", name, exc)

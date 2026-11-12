@@ -9,8 +9,10 @@ from pathlib import Path
 import pytest
 
 from scarecrow.session_layout import (
+    ARCHIVE_TURN_SPANS_INCOMPLETE,
     LAYOUT_CLIENT_MARKER_NAME,
     MOVING_DIR_NAME,
+    NATIVE_DECISIONS,
     ROOT_SUMMARY,
     STATE_DIR_NAME,
 )
@@ -292,3 +294,45 @@ def test_a_dry_run_writes_no_log(tmp_path, capsys):
     assert not (tmp_path / "project").exists()
     run(tmp_path, capsys, "--all", "--root", root, "--apply")
     assert (tmp_path / "logs" / "migrate_session_layout.log").is_file()
+
+
+def test_include_pending_moves_decisions_and_the_journal_marker_unchanged(
+    tmp_path, capsys
+):
+    """The owner override converts both ways and loses nothing."""
+    root = make_root(tmp_path)
+    recording = build_flat(root, "rec")
+    request = recording / NATIVE_DECISIONS.name / "speaker-1-SPEAKER_00.json"
+    request.write_bytes(b'{"request_id": "r"}')
+    (recording / ARCHIVE_TURN_SPANS_INCOMPLETE.name).write_bytes(b"writer active\n")
+    before = snapshot(root)
+    code, lines = run(tmp_path, capsys, recording, "--apply")
+    assert code == 1 and "refused" in line_for(lines, "rec")
+    assert_same(snapshot(root), before)
+    code, lines = run(tmp_path, capsys, recording, "--include-pending", "--apply")
+    assert code == 0, lines
+    state = recording / STATE_DIR_NAME
+    moved = state / NATIVE_DECISIONS.name / "speaker-1-SPEAKER_00.json"
+    assert moved.read_bytes() == b'{"request_id": "r"}'
+    assert (
+        state / ARCHIVE_TURN_SPANS_INCOMPLETE.name
+    ).read_bytes() == b"writer active\n"
+    assert not (recording / NATIVE_DECISIONS.name).exists()
+    code, lines = run(
+        tmp_path, capsys, "--to", "flat", recording, "--include-pending", "--apply"
+    )
+    assert code == 0, lines
+    assert_same(snapshot(root), before)
+
+
+@pytest.mark.parametrize(
+    "blocker", [".active", "audio.wav.partial", "phone_import.json"]
+)
+def test_include_pending_relaxes_nothing_else(tmp_path, capsys, blocker):
+    root = make_root(tmp_path)
+    recording = build_flat(root, "rec")
+    (recording / blocker).write_bytes(b"")
+    before = snapshot(root)
+    code, lines = run(tmp_path, capsys, recording, "--include-pending", "--apply")
+    assert code == 1 and "refused" in line_for(lines, "rec")
+    assert_same(snapshot(root), before)

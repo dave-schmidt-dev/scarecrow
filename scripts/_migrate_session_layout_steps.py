@@ -33,6 +33,7 @@ from pathlib import Path
 from scarecrow.atomic_io import atomic_write_text, fsync_directory, rename_noreplace
 from scarecrow.recording_root_summary import is_owned_copy, reconcile_root_summary
 from scarecrow.session_layout import (
+    ARCHIVE_TURN_SPANS_INCOMPLETE,
     AUDIO_COMPACTION_DIR,
     MOVING_DIR_NAME,
     NATIVE_DECISIONS,
@@ -167,18 +168,29 @@ def _pending_decision(directory: Path) -> bool:
         return True
 
 
-def _check_preconditions(recording: Path, holder: Path | None) -> None:
-    """Raise ``RefusedError`` for any recording state that must not be moved."""
+def _check_preconditions(
+    recording: Path, holder: Path | None, include_pending: bool = False
+) -> None:
+    """Raise ``RefusedError`` for any recording state that must not be moved.
+
+    ``include_pending`` is the owner's explicit override for two durable,
+    layout-resolved states that are safe to move while no runtime runs: a
+    pending decision request and the incomplete turn-journal marker a crashed
+    writer left. Both move unchanged; nothing else is relaxed.
+    """
     places = [recording] if holder is None else [recording, holder]
+    journal_marker = ARCHIVE_TURN_SPANS_INCOMPLETE.name  # layout-ok: name: probe
     if os.path.lexists(recording / ".active"):
         raise RefusedError("recording is active (.active exists)")
     for place in places:
         for name in _names(place):
             own = place != recording and _OWN_TEMP.fullmatch(name)
+            if include_pending and name == journal_marker:
+                continue
             if name.endswith(_UNFINISHED_SUFFIXES) and not own:
                 raise RefusedError(f"unfinished file present ({name})")
     for place in places:
-        if _pending_decision(place):
+        if not include_pending and _pending_decision(place):
             raise RefusedError("native decision is pending")
     phone = recording.name.endswith("_phone") or any(
         os.path.lexists(recording / name) for name in _PHONE_IMPORT_NAMES
@@ -228,8 +240,17 @@ def _decide(source: str, marker: str | None, direction: str) -> str:
     return "convert" if source == "hidden" else "already"
 
 
-def inspect_recording(recording: Path, direction: str, root: Path) -> Inspection:
+def inspect_recording(
+    recording: Path, direction: str, root: Path, *, include_pending: bool = False
+) -> Inspection:
     """Decide what to do for one recording without changing anything.
+
+    Args:
+        recording: The recording directory.
+        direction: ``hidden`` or ``flat``.
+        root: The recordings root the recording must be a direct child of.
+        include_pending: Also accept a pending decision and an incomplete
+            turn-journal marker (see ``_check_preconditions``).
 
     Raises:
         RefusedError: With the printed reason when the recording must be left alone.
@@ -249,7 +270,7 @@ def inspect_recording(recording: Path, direction: str, root: Path) -> Inspection
     if restart:
         holder = recording / MOVING_DIR_NAME
     if action != "already":
-        _check_preconditions(recording, holder)
+        _check_preconditions(recording, holder, include_pending)
     entries: list[str] = []
     if action in ("convert", "resume"):
         entries = _plan_entries(recording, direction, holder)
