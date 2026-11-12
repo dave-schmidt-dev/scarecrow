@@ -8,9 +8,11 @@ from pathlib import Path
 
 import pytest
 
+from scarecrow.recording_document_store import RecordingDocumentStore
 from scarecrow.session_layout import create_state_dir
 from scripts import _debug_retention as retention
 from scripts import _debug_retention_checks as checks
+from scripts import debug_retention as cli
 from tests._session_layout_support import write_transcript
 
 NOW = datetime(2026, 11, 12, 12, 0, 0)
@@ -248,3 +250,27 @@ def test_folder_stamp_in_a_repeated_clock_hour_counts_as_the_later_instant():
     now = datetime.fromtimestamp(later.timestamp() + DAYS * 86_400 - 60)
 
     assert retention._folder_stamp_reason(stamped, now, DAYS) is not None
+
+
+def test_reader_snapshot_loads_the_document_once_a_ledger_entry_exists(
+    tmp_path, capsys
+):
+    root = tmp_path / "recordings"
+    recording = _make_settled(root)
+    _add_child(recording, "legacy-a", {"audio.flac": b"flac", PROVENANCE: b"{}"})
+    # The app's first document load creates the ledger entry and its lock.
+    RecordingDocumentStore(root).load_document(recording.name, _resolve_summary=False)
+    before = _byte_snapshot(root)
+
+    snapshot = checks.reader_snapshot(recording)
+    assert isinstance(snapshot["membership_proven_count"], int)
+    assert _byte_snapshot(root) == before
+
+    code = cli.main(
+        [str(recording), "--apply"],
+        runtime_running=lambda: False,
+        log_dir=tmp_path / "logs",
+        now=NOW,
+    )
+    assert code == 0, capsys.readouterr().out
+    assert not (recording / "legacy_derivatives").exists()
