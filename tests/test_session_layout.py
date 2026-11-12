@@ -40,7 +40,7 @@ def _make_recording(root: Path, hidden: bool = False) -> Path:
 def test_every_state_file_resolves_flat_then_hidden(tmp_path):
     names = [item.name for item in ALL_STATE_FILES]
     assert len(names) == len(set(names))
-    assert len(ALL_STATE_FILES) == 36
+    assert len(ALL_STATE_FILES) == 37
     for expected in (
         "recording_document.json",
         ".recording_document.previous.json",
@@ -50,6 +50,7 @@ def test_every_state_file_resolves_flat_then_hidden(tmp_path):
         "root_summary.json",
         "audio_compaction.json",
         ".audio-compaction",
+        "legacy_outputs",
     ):
         assert expected in names
 

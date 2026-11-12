@@ -101,6 +101,8 @@ public enum ScarecrowSessionLayout {
         case audioCompaction = "audio_compaction.json"
         /// The audio compaction scratch directory.
         case audioCompactionDir = ".audio-compaction"
+        /// Opt-in home for legacy root outputs tucked out of a settled hidden recording.
+        case legacyOutputs = "legacy_outputs"
     }
 
     /// Returns the directory that holds the recording's state files.
@@ -127,6 +129,27 @@ public enum ScarecrowSessionLayout {
     /// Returns this state file's URL inside the recording's state directory.
     public static func url(_ file: StateFile, in recording: URL) throws -> URL {
         try stateDirectory(for: recording).appendingPathComponent(file.rawValue)
+    }
+
+    /// Returns where one legacy output lives under the recording's layout.
+    ///
+    /// Resolves `legacyOutputs` first so a recording mid-migration throws
+    /// `LayoutError.inTransition` like every other layout lookup. Prefers the
+    /// recording-root path when it exists, then the tucked path under
+    /// `.scarecrow/legacy_outputs/`, otherwise the root path where a writer
+    /// creates a new file.
+    public static func legacyOutputURL(named name: String, in recording: URL) throws -> URL {
+        let tuckedDirectory = try url(.legacyOutputs, in: recording)
+        let rootURL = recording.appendingPathComponent(name)
+        var info = stat()
+        if lstat(rootURL.path, &info) == 0 {
+            return rootURL
+        }
+        let tuckedURL = tuckedDirectory.appendingPathComponent(name)
+        if lstat(tuckedURL.path, &info) == 0 {
+            return tuckedURL
+        }
+        return rootURL
     }
 
     /// Returns the recording's directory-entry names, split by the layout policy.

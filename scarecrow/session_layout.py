@@ -116,6 +116,9 @@ WAV_SALVAGE = StateFile(".wav-salvage.json")
 AUDIO_COMPACTION = StateFile("audio_compaction.json")
 AUDIO_COMPACTION_DIR = StateFile(".audio-compaction")
 
+# Opt-in home for legacy root outputs tucked out of a settled hidden recording.
+LEGACY_OUTPUTS = StateFile("legacy_outputs")
+
 ALL_STATE_FILES: tuple[StateFile, ...] = (
     RECORDING_DOCUMENT,
     RECORDING_DOCUMENT_PREVIOUS,
@@ -153,6 +156,7 @@ ALL_STATE_FILES: tuple[StateFile, ...] = (
     WAV_SALVAGE,
     AUDIO_COMPACTION,
     AUDIO_COMPACTION_DIR,
+    LEGACY_OUTPUTS,
 )
 
 # Prefixes whose members are state files even though the full name is
@@ -295,6 +299,68 @@ ROOT_ALLOWED = re.compile(
 def is_root_allowed(name: str) -> bool:
     """Return True when a hidden recording may keep this name at its root."""
     return ROOT_ALLOWED.fullmatch(name) is not None
+
+
+# Exact allowlist of legacy root outputs that ``--tuck-legacy`` may move into
+# ``.scarecrow/legacy_outputs/``. Deliberately excludes every name
+# :func:`is_state_name` or :func:`is_root_allowed` accepts, and two families
+# that legacy code still addresses relative to the recording root:
+# ``legacy_derivatives`` (a pipeline checkpoint can store a path inside it) and
+# per-model ``summary_<model>.md`` outputs (edit and export find them by name).
+_LEGACY_OUTPUT_NAME = re.compile(
+    r"summary\.generated\.md"
+    r"|summary\.html"
+    r"|summary\.print\.html"
+    r"|summary\.pdf"
+    r"|summary_chrome\.pdf"
+    r"|summary\.md\.bak"
+    r"|transcript\.txt"
+    r"|summary_seg[0-9]+\.md"
+    r"|audio[a-z0-9_]*\.reference"
+)
+
+
+def is_legacy_output_name(name: str) -> bool:
+    """Return True when ``name`` is an allowlisted legacy root output.
+
+    The allowlist is one full-match pattern for the known leftover derivative
+    and backup names that older recordings still keep at the root. State names
+    and settled-root content (``summary.md``, ``transcript.jsonl``, capture
+    audio, lifecycle markers) are never legacy outputs.
+    """
+    if is_state_name(name) or is_root_allowed(name):
+        return False
+    return _LEGACY_OUTPUT_NAME.fullmatch(name) is not None
+
+
+def legacy_output_path(recording: Path, name: str) -> Path:
+    """Return where one legacy output lives under the recording's layout.
+
+    Resolves :data:`LEGACY_OUTPUTS` first so a recording mid-migration raises
+    :class:`LayoutInTransitionError` like every other layout lookup. Prefers
+    the recording-root path when it exists (``os.path.lexists``), then the
+    tucked path under ``.scarecrow/legacy_outputs/``, otherwise the root path
+    where a writer creates a new file.
+
+    Args:
+        recording: The recording directory.
+        name: A single path component that :func:`is_legacy_output_name` accepts.
+
+    Raises:
+        ValueError: ``name`` is not an allowlisted legacy output.
+        LayoutInTransitionError: The recording's state directory is mid-migration.
+    """
+    if not is_legacy_output_name(name):
+        raise ValueError(f"not a legacy output name: {name!r}")
+    recording = Path(recording)
+    tucked_dir = LEGACY_OUTPUTS.at(recording)
+    root_path = recording / name
+    if os.path.lexists(root_path):
+        return root_path
+    tucked_path = tucked_dir / name
+    if os.path.lexists(tucked_path):
+        return tucked_path
+    return root_path
 
 
 _STRAY_WARNED: set[str] = set()

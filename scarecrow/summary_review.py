@@ -30,6 +30,7 @@ from scarecrow.session_layout import (
     RECORDING_DOCUMENT,
     SUMMARY_REVIEW,
     SUMMARY_VERSIONS,
+    legacy_output_path,
     recording_of_state_entry,
 )
 from scarecrow.summary_review_unified import (
@@ -55,7 +56,7 @@ def summary_review_path(session_dir: Path) -> Path:
 
 def generated_summary_path(session_dir: Path) -> Path:
     """Return the raw generated-summary path for a session."""
-    return session_dir / GENERATED_SUMMARY_FILENAME
+    return legacy_output_path(session_dir, GENERATED_SUMMARY_FILENAME)
 
 
 def _in_version_bundle(summary_path: Path) -> bool:
@@ -258,7 +259,7 @@ def prompt_for_summary_version_review(
             legacy
             or not (
                 RECORDING_DOCUMENT.at(summary_path.parent).exists()
-                or (summary_path.parent / "summary.generated.md").exists()
+                or generated_summary_path(summary_path.parent).exists()
             )
         )
     ):
@@ -401,7 +402,7 @@ def review_summary_version_with_decision(
             legacy
             or not (
                 RECORDING_DOCUMENT.at(summary_path.parent).exists()
-                or (summary_path.parent / "summary.generated.md").exists()
+                or generated_summary_path(summary_path.parent).exists()
             )
         )
     ):

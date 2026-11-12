@@ -116,10 +116,20 @@ public struct ScarecrowMacRecordingCatalog: Sendable {
         let session = sessionDirectory.resolvingSymlinksInPath().standardizedFileURL
         guard session.path.hasPrefix(rootPrefix) else { return [] }
         return ScarecrowMacRecordingRow.Artifact.Kind.allCases.compactMap { kind in
-            let url = session.appendingPathComponent(kind.filename) // layout-ok: transcript and summary artifact kinds are recording-root content
-                .resolvingSymlinksInPath().standardizedFileURL
-            guard url.path.hasPrefix(rootPrefix), isRegularFile(url) else { return nil }
-            return .init(kind: kind, url: url)
+            let resolved: URL
+            if kind == .html || kind == .pdf {
+                guard let legacy = try? ScarecrowSessionLayout.legacyOutputURL(
+                    named: kind.filename, in: session) else { return nil }
+                resolved = legacy.resolvingSymlinksInPath().standardizedFileURL
+                // A tucked entry must stay inside this recording: a link out of
+                // legacy_outputs must not surface another recording's report.
+                guard resolved.path.hasPrefix(session.path + "/") else { return nil }
+            } else {
+                resolved = session.appendingPathComponent(kind.filename) // layout-ok: transcript and summary artifact kinds are recording-root content
+                    .resolvingSymlinksInPath().standardizedFileURL
+            }
+            guard resolved.path.hasPrefix(rootPrefix), isRegularFile(resolved) else { return nil }
+            return .init(kind: kind, url: resolved)
         }
     }
 

@@ -13,7 +13,7 @@ from typing import Any
 
 from scarecrow.atomic_io import atomic_write_text
 from scarecrow.pipeline import NativePipelineIncompleteError
-from scarecrow.session_layout import SUMMARY_REVIEW
+from scarecrow.session_layout import SUMMARY_REVIEW, legacy_output_path
 
 SUMMARY_REVIEW_FILENAME = SUMMARY_REVIEW.name
 GENERATED_SUMMARY_FILENAME = "summary.generated.md"
@@ -26,7 +26,7 @@ def summary_review_path(session_dir: Path) -> Path:
 
 def generated_summary_path(session_dir: Path) -> Path:
     """Return the raw generated-summary path for a session."""
-    return session_dir / GENERATED_SUMMARY_FILENAME
+    return legacy_output_path(session_dir, GENERATED_SUMMARY_FILENAME)
 
 
 def load_summary_review(session_dir: Path) -> dict[str, Any] | None:

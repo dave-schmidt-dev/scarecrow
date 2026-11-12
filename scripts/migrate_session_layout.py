@@ -42,7 +42,10 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from scarecrow.native_bridge.framing import default_socket_path  # noqa: E402
 from scarecrow.recording_document import DocumentNotFoundError  # noqa: E402
-from scarecrow.session_layout import LAYOUT_CLIENT_MARKER_NAME  # noqa: E402
+from scarecrow.session_layout import (  # noqa: E402
+    LAYOUT_CLIENT_MARKER_NAME,
+    is_legacy_output_name,
+)
 from scripts._migrate_session_layout_steps import (  # noqa: E402
     FLAT,
     HIDDEN,
@@ -52,6 +55,11 @@ from scripts._migrate_session_layout_steps import (  # noqa: E402
     StoppedError,
     apply_inspection,
     inspect_recording,
+)
+from scripts._tuck_legacy_outputs import (  # noqa: E402
+    TuckRefusedError,
+    apply_tuck,
+    plan_tuck,
 )
 
 logger = logging.getLogger("migrate_session_layout")
@@ -143,6 +151,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="also convert recordings with a pending decision or an incomplete "
         "turn journal; both move unchanged",
     )
+    parser.add_argument(
+        "--tuck-legacy",
+        action="store_true",
+        help="after a recording is settled hidden, move allowlisted legacy root "
+        "outputs into .scarecrow/legacy_outputs/",
+    )
     return parser
 
 
@@ -177,9 +191,38 @@ def _verify(recording: Path) -> None:
     RecordingDocumentStore(recording.parent).load_document(recording.name)
 
 
-def _kept_note(insp: Inspection) -> str:
-    """Return the "left in place" suffix for a result line."""
-    return f"; left in place: {', '.join(insp.kept)}" if insp.kept else ""
+def _kept_note(insp: Inspection, *, tuck_legacy: bool = False) -> str:
+    """Return the "left in place" suffix for a result line.
+
+    With ``--tuck-legacy``, allowlisted legacy names are omitted here because
+    they are reported on the tuck suffix instead (or would be tucked on apply).
+    """
+    kept = insp.kept
+    if tuck_legacy:
+        kept = [name for name in kept if not is_legacy_output_name(name)]
+    return f"; left in place: {', '.join(kept)}" if kept else ""
+
+
+def _tuck_suffix(
+    recording: Path,
+    args: argparse.Namespace,
+    *,
+    require_settled: bool,
+) -> str:
+    """Plan or apply the tuck pass; return the line suffix (may be empty).
+
+    Raises:
+        TuckRefusedError: The tuck must not run; the caller prints and counts failure.
+    """
+    names = plan_tuck(
+        recording,
+        require_settled=require_settled,
+        include_pending=args.include_pending,
+    )
+    if not args.apply:
+        return f"; would tuck: {', '.join(names)}" if names else ""
+    apply_tuck(recording, names)
+    return f"; tucked: {', '.join(names)}" if names else ""
 
 
 def _convert(recording: Path, root: Path, args: argparse.Namespace) -> bool:
@@ -193,8 +236,23 @@ def _convert(recording: Path, root: Path, args: argparse.Namespace) -> bool:
         _say(f"{name}: refused: {exc}")
         logger.warning("%s: refused: %s", name, exc)
         return False
+    kept = _kept_note(insp, tuck_legacy=args.tuck_legacy)
     if not args.apply or (insp.action == "already" and not insp.restart):
-        _say(f"{name}: {insp.describe()}{_kept_note(insp)}")
+        line = f"{name}: {insp.describe()}{kept}"
+        if args.tuck_legacy and args.to == HIDDEN:
+            try:
+                # A settled hidden recording is tucked (or previewed) as it
+                # stands. Anything the conversion still has to settle first
+                # (a convert, resume, finish or restart seen in a dry run) is
+                # previewed without the settled check; apply settles it, then
+                # tucks with the check.
+                settled = insp.action == "already" and not insp.restart
+                line += _tuck_suffix(recording, args, require_settled=settled)
+            except TuckRefusedError as exc:
+                _say(f"{name}: tuck refused: {exc}")
+                logger.warning("%s: tuck refused: %s", name, exc)
+                return False
+        _say(line)
         return True
     try:
         apply_inspection(recording, insp)
@@ -218,10 +276,18 @@ def _convert(recording: Path, root: Path, args: argparse.Namespace) -> bool:
         _say(f"{name}: moved but verification failed ({type(exc).__name__})")
         logger.error("%s: verification failed: %s", name, type(exc).__name__)
         return False
-    _say(
+    line = (
         f"{name}: converted to {args.to} ({len(insp.entries)} entries)"
-        f"{unverified}{_kept_note(insp)}"
+        f"{unverified}{kept}"
     )
+    if args.tuck_legacy and args.to == HIDDEN:
+        try:
+            line += _tuck_suffix(recording, args, require_settled=True)
+        except TuckRefusedError as exc:
+            _say(f"{name}: tuck refused: {exc}")
+            logger.warning("%s: tuck refused: %s", name, exc)
+            return False
+    _say(line)
     return True
 
 
@@ -238,6 +304,8 @@ def main(
         parser.error("--all takes --root DIR and no recording paths")
     if not args.all and not args.recordings:
         parser.error("name recording folders, or use --all --root DIR")
+    if args.tuck_legacy and args.to == FLAT:
+        parser.error("--tuck-legacy cannot be combined with --to flat")
     if args.apply or args.debug:
         configure_logging(log_dir or PROJECT_ROOT / ".logs", args.debug)
     elif not logging.getLogger().handlers:

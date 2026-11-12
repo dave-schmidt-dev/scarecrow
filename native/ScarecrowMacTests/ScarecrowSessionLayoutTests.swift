@@ -137,4 +137,63 @@ final class ScarecrowSessionLayoutTests: XCTestCase {
         XCTAssertEqual(try ScarecrowSessionLayout.embeddingsURL(for: recording, channel: "sys", segment: 3),
                        recording.appendingPathComponent("embeddings_sys_seg3.json"))
     }
+
+    func testLegacyOutputURLPrefersRootThenTuckedThenRoot() throws {
+        let hidden = try makeDirectory(".scarecrow")
+        let tucked = hidden.appendingPathComponent(
+            ScarecrowSessionLayout.StateFile.legacyOutputs.rawValue, isDirectory: true)
+        try FileManager.default.createDirectory(at: tucked, withIntermediateDirectories: false)
+        try Data("root".utf8).write(to: recording.appendingPathComponent("summary.html"))
+        try Data("tucked".utf8).write(to: tucked.appendingPathComponent("summary.html"))
+        try Data("tucked-only".utf8).write(to: tucked.appendingPathComponent("summary.pdf"))
+
+        XCTAssertEqual(
+            try ScarecrowSessionLayout.legacyOutputURL(named: "summary.html", in: recording),
+            recording.appendingPathComponent("summary.html"),
+            "A root file wins over a tucked copy")
+        XCTAssertEqual(
+            try ScarecrowSessionLayout.legacyOutputURL(named: "summary.pdf", in: recording),
+            tucked.appendingPathComponent("summary.pdf"),
+            "A tucked-only file falls back under legacy_outputs")
+        XCTAssertEqual(
+            try ScarecrowSessionLayout.legacyOutputURL(named: "summary.print.html", in: recording),
+            recording.appendingPathComponent("summary.print.html"),
+            "Neither present returns the root path for writers")
+    }
+
+    func testCanonicalArtifactsFindsTuckedHTMLButNotTuckedSummary() throws {
+        let root = recording.deletingLastPathComponent()
+        let hidden = try makeDirectory(".scarecrow")
+        let tucked = hidden.appendingPathComponent(
+            ScarecrowSessionLayout.StateFile.legacyOutputs.rawValue, isDirectory: true)
+        try FileManager.default.createDirectory(at: tucked, withIntermediateDirectories: false)
+        try Data("html".utf8).write(to: tucked.appendingPathComponent("summary.html"))
+        try Data("md".utf8).write(to: tucked.appendingPathComponent("summary.md"))
+        let catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: root)
+        let artifacts = catalog.canonicalArtifacts(in: recording)
+        XCTAssertTrue(artifacts.contains(where: {
+            $0.kind == .html && $0.url.lastPathComponent == "summary.html"
+        }), "Tucked summary.html remains a catalog artifact")
+        XCTAssertFalse(artifacts.contains(where: { $0.kind == .summary }),
+                       "summary.md stays root-only even when a tucked copy exists")
+    }
+
+    func testCanonicalArtifactsRejectsATuckedLinkIntoAnotherRecording() throws {
+        let root = recording.deletingLastPathComponent()
+        let other = root.appendingPathComponent("other-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        addTeardownBlock { try? FileManager.default.removeItem(at: other) }
+        let foreign = other.appendingPathComponent("summary.html")
+        try Data("other recording".utf8).write(to: foreign)
+        let hidden = try makeDirectory(".scarecrow")
+        let tucked = hidden.appendingPathComponent(
+            ScarecrowSessionLayout.StateFile.legacyOutputs.rawValue, isDirectory: true)
+        try FileManager.default.createDirectory(at: tucked, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(
+            at: tucked.appendingPathComponent("summary.html"), withDestinationURL: foreign)
+        let catalog = ScarecrowMacRecordingCatalog(recordingsDirectory: root)
+        XCTAssertFalse(
+            catalog.canonicalArtifacts(in: recording).contains(where: { $0.kind == .html }),
+            "A tucked link that leaves the recording is never offered as its artifact")
+    }
 }
