@@ -1,21 +1,25 @@
 """Plan and apply debug retention for settled hidden recordings.
 
-Removes only two categories: allowlisted files inside
-``legacy_derivatives/legacy-*`` children, and the live transcript display
-cache in the state directory. Inspection is pure; apply re-plans, unlinks
-exactly the planned regular files, and ``rmdir``s emptied directories only.
+Removes only two categories: redundant audio copies (with their provenance
+note) inside ``legacy_derivatives/legacy-*`` children, and the live transcript
+display cache in the state directory. An audio copy is redundant only when a
+byte-identical file of the same name sits at the recording root. Inspection is
+pure; apply re-plans, unlinks exactly the planned regular files through pinned
+no-follow directory descriptors, and ``rmdir``s emptied directories only.
 """
 
 from __future__ import annotations
 
+import contextlib
+import filecmp
 import os
 import re
 import stat
+from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from pathlib import Path
+from datetime import datetime
+from pathlib import Path, PurePosixPath
 
-from scarecrow.atomic_io import fsync_directory
 from scarecrow.poststop_speaker_reconciliation import archive_recording_id
 from scarecrow.recording_document import RecordingDocumentError
 from scarecrow.recording_document_store import RecordingDocumentStore
@@ -40,7 +44,9 @@ CATEGORY_DISPLAY_CACHE = "display_cache"
 
 _LEGACY_DIR_NAME = "legacy_derivatives"
 _LEGACY_CHILD_PREFIX = "legacy-"
-_LEGACY_ALLOWLIST = frozenset({"audio.flac", "legacy-provenance.json"})
+_LEGACY_PROVENANCE = "legacy-provenance.json"
+_SECONDS_PER_DAY = 86_400
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _CAPTURE_AUDIO_NAME = re.compile(r"audio[a-z0-9_]*\.(?:wav|flac)$")
 _FOLDER_STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})")
 _STAMP_FORMAT = "%Y-%m-%d_%H-%M-%S"
@@ -110,19 +116,34 @@ def _is_regular(path: Path) -> bool:
 
 
 def _cutoff(now: datetime, days: int) -> float:
-    return (now - timedelta(days=days)).timestamp()
+    """Return the epoch cutoff: elapsed time, so a clock change cannot shorten it."""
+    return now.timestamp() - days * _SECONDS_PER_DAY
 
 
 def _rel(recording: Path, path: Path) -> str:
     return path.relative_to(recording).as_posix()
 
 
-def _inside(recording: Path, path: Path) -> bool:
+@contextlib.contextmanager
+def _pinned_parent(root_fd: int, relative: str) -> Iterator[tuple[int, str]]:
+    """Yield ``(parent directory descriptor, final name)`` for ``relative``.
+
+    Every directory on the way is opened without following symlinks, so a
+    directory swapped for a symlink after planning fails instead of redirecting
+    the removal outside the recording.
+    """
+    parts = PurePosixPath(relative).parts
+    if not parts or any(part in ("/", ".", "..") for part in parts):
+        raise RetentionApplyError(f"path escapes recording ({relative})")
+    fd = os.dup(root_fd)
     try:
-        path.resolve().relative_to(recording.resolve())
-    except ValueError:
-        return False
-    return True
+        for part in parts[:-1]:
+            deeper = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = deeper
+        yield fd, parts[-1]
+    finally:
+        os.close(fd)
 
 
 def _folder_stamp_reason(name: str, now: datetime, days: int) -> str | None:
@@ -135,7 +156,7 @@ def _folder_stamp_reason(name: str, now: datetime, days: int) -> str | None:
         return "folder name has no YYYY-MM-DD_HH-MM-SS stamp"
     if now.tzinfo is not None:
         stamp = stamp.replace(tzinfo=now.tzinfo)
-    if stamp > now - timedelta(days=days):
+    if stamp.timestamp() > _cutoff(now, days):
         return "folder name stamp is younger than retention days"
     return None
 
@@ -182,6 +203,28 @@ def _mtime_old_enough(path: Path, cutoff: float) -> bool:
     return st is not None and st.st_mtime < cutoff
 
 
+def _legacy_entry_reason(recording: Path, entry: Path, cutoff: float) -> str | None:
+    """Return why a regular ``legacy-*`` entry must stay, or None when removable."""
+    name = entry.name
+    if name != _LEGACY_PROVENANCE and not _CAPTURE_AUDIO_NAME.fullmatch(name):
+        return f"non-allowlisted entry ({name})"
+    if not _mtime_old_enough(entry, cutoff):
+        return "mtime younger than retention days"
+    if name == _LEGACY_PROVENANCE:
+        return None
+    original = recording / name
+    if not _is_regular(original):
+        return f"no original at the recording root ({name})"
+    filecmp.clear_cache()
+    try:
+        identical = filecmp.cmp(entry, original, shallow=False)
+    except OSError:
+        identical = False
+    if not identical:
+        return f"differs from the original at the recording root ({name})"
+    return None
+
+
 def _plan_display_cache(
     recording: Path, cutoff: float
 ) -> tuple[list[PlannedRemoval], list[KeptCandidate]]:
@@ -218,14 +261,9 @@ def _legacy_child_plan(
             return [], [KeptCandidate(rel_child, f"symlink entry ({name})")], []
         if not _is_regular(entry):
             return [], [KeptCandidate(rel_child, f"non-file entry ({name})")], []
-        if name not in _LEGACY_ALLOWLIST:
-            return [], [KeptCandidate(rel_child, f"non-allowlisted entry ({name})")], []
-        if not _mtime_old_enough(entry, cutoff):
-            return (
-                [],
-                [KeptCandidate(rel_child, "mtime younger than retention days")],
-                [],
-            )
+        reason = _legacy_entry_reason(recording, entry, cutoff)
+        if reason is not None:
+            return [], [KeptCandidate(rel_child, reason)], []
         st = _lstat(entry)
         assert st is not None
         removals.append(
@@ -369,7 +407,9 @@ def apply_retention(recording: Path, plan: RetentionPlan) -> RetentionResult:
 
     Raises:
         RetentionApplyError: When the fresh plan differs, or a path escapes
-            the recording, or a planned path is not a regular file.
+            the recording, or a planned path is not a regular file. A failure
+            part-way leaves the files already removed gone; the next run
+            plans whatever is left.
     """
     recording = Path(recording)
     if plan.now is None or plan.days is None:
@@ -380,31 +420,36 @@ def apply_retention(recording: Path, plan: RetentionPlan) -> RetentionResult:
     if plan.refuse_reason is not None or not plan.removals:
         return RetentionResult()
     removed: list[str] = []
-    touched: set[Path] = set()
-    for item in plan.removals:
-        path = recording / item.relative_path
-        if not _inside(recording, path):
-            raise RetentionApplyError(f"path escapes recording ({item.relative_path})")
-        if _is_symlink(path) or not _is_regular(path):
-            raise RetentionApplyError(f"not a regular file ({item.relative_path})")
-        os.unlink(path)
-        removed.append(item.relative_path)
-        touched.add(path.parent)
     kept_dirs: list[KeptCandidate] = []
-    for rel in plan.rmdir_paths:
-        path = recording / rel
-        if not _inside(recording, path):
-            raise RetentionApplyError(f"path escapes recording ({rel})")
-        try:
-            os.rmdir(path)
-            touched.add(path.parent)
-            touched.discard(path)
-        except OSError:
-            kept_dirs.append(KeptCandidate(rel, "directory not removed"))
-    for directory in sorted(touched, key=lambda path: path.as_posix()):
-        if _is_real_dir(directory):
-            fsync_directory(directory)
-    fsync_directory(recording)
+    try:
+        root_fd = os.open(recording, _DIR_FLAGS)
+    except OSError as exc:
+        raise RetentionApplyError(f"cannot open recording ({exc.strerror})") from exc
+    try:
+        for item in plan.removals:
+            rel = item.relative_path
+            try:
+                with _pinned_parent(root_fd, rel) as (parent_fd, name):
+                    found = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(found.st_mode):
+                        raise RetentionApplyError(f"not a regular file ({rel})")
+                    os.unlink(name, dir_fd=parent_fd)
+                    os.fsync(parent_fd)
+            except OSError as exc:
+                raise RetentionApplyError(
+                    f"cannot remove ({rel}): {exc.strerror}"
+                ) from exc
+            removed.append(rel)
+        for rel in plan.rmdir_paths:
+            try:
+                with _pinned_parent(root_fd, rel) as (parent_fd, name):
+                    os.rmdir(name, dir_fd=parent_fd)
+                    os.fsync(parent_fd)
+            except OSError:
+                kept_dirs.append(KeptCandidate(rel, "directory not removed"))
+        os.fsync(root_fd)
+    finally:
+        os.close(root_fd)
     return RetentionResult(removed=tuple(removed), kept_directories=tuple(kept_dirs))
 
 
@@ -417,21 +462,19 @@ def tree_manifest(recording: Path) -> dict[str, tuple[str, int, int]]:
     Returns:
         A dict keyed by POSIX-relative paths. Types are ``file``, ``dir``,
         ``symlink``, or ``other``. Names and numbers only.
+
+    Raises:
+        OSError: When a directory cannot be listed or an entry vanishes during
+            the walk, so an incomplete manifest never compares equal.
     """
     recording = Path(recording)
     result: dict[str, tuple[str, int, int]] = {}
 
     def walk(directory: Path) -> None:
-        try:
-            names = sorted(os.listdir(directory))
-        except OSError:
-            return
-        for name in names:
+        for name in sorted(os.listdir(directory)):
             path = directory / name
             rel = _rel(recording, path)
-            st = _lstat(path)
-            if st is None:
-                continue
+            st = os.lstat(path)
             if stat.S_ISLNK(st.st_mode):
                 kind = "symlink"
             elif stat.S_ISDIR(st.st_mode):
@@ -457,7 +500,9 @@ def reader_snapshot(recording: Path) -> dict:
     Returns:
         Registry digest or load-error text, turn-map exact/partial/unlocated
         counts per source, membership-proven entry count, and selected summary
-        version id. Counts and ids only.
+        version id. Counts and ids only. The document counts are skipped for a
+        recording with no Trash ledger entry, because loading its document
+        would create one at the recordings root.
     """
     recording = Path(recording)
     snapshot: dict = {
@@ -485,9 +530,11 @@ def reader_snapshot(recording: Path) -> dict:
             for source in CAPTURE_SOURCES
         }
     try:
-        doc = RecordingDocumentStore(recording.parent).load_document(
-            recording.name, _resolve_summary=False
-        )
+        store = RecordingDocumentStore(recording.parent)
+        if store.trash_fence.read(recording.name) is None:
+            snapshot["membership_proven_count"] = "skipped: no ledger entry"
+            return snapshot
+        doc = store.load_document(recording.name, _resolve_summary=False)
         snapshot["membership_proven_count"] = sum(
             1 for entry in doc.entries if entry.membership_proven
         )

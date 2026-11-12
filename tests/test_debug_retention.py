@@ -66,7 +66,7 @@ def _add_allowlisted_child(recording: Path, child: str = "legacy-a") -> Path:
     parent.mkdir(exist_ok=True)
     folder = parent / child
     folder.mkdir()
-    _touch_old(folder / "audio.flac", b"audio")
+    _touch_old(folder / "audio.flac", b"flac")
     _touch_old(folder / "legacy-provenance.json", b"{}")
     return folder
 
@@ -138,7 +138,7 @@ def test_apply_keeps_child_with_summary_md_and_removes_sibling(tmp_path):
     good = _add_allowlisted_child(recording, "legacy-good")
     bad = recording / "legacy_derivatives" / "legacy-bad"
     bad.mkdir()
-    _touch_old(bad / "audio.flac", b"audio")
+    _touch_old(bad / "audio.flac", b"flac")
     _touch_old(bad / "summary.md", b"owner edit")
     before = retention.tree_manifest(recording)
     plan = _plan(recording)
@@ -209,7 +209,7 @@ def test_young_mtime_kept_while_older_candidates_planned(tmp_path):
     _add_allowlisted_child(recording, "legacy-old")
     young = recording / "legacy_derivatives" / "legacy-young"
     young.mkdir()
-    _touch_young(young / "audio.flac", b"audio")
+    _touch_young(young / "audio.flac", b"flac")
     _touch_young(young / "legacy-provenance.json", b"{}")
     cache = LIVE_TRANSCRIPT_FORMAT.at(recording)
     _touch_old(cache, b"{}")

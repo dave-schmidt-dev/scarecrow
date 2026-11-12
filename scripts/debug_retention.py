@@ -192,15 +192,15 @@ def _apply_one(
     """Apply one planned recording. Return an error message, or None when fine."""
     if plan.refuse_reason is not None or not apply or not plan.removals:
         return None
-    before_manifest = tree_manifest(recording)
-    before_reader = reader_snapshot(recording)
     try:
+        before_manifest = tree_manifest(recording)
+        before_reader = reader_snapshot(recording)
         result = apply_retention(recording, plan)
-    except RetentionApplyError as exc:
+        after_manifest = tree_manifest(recording)
+        after_reader = reader_snapshot(recording)
+    except (RetentionApplyError, OSError) as exc:
         logger.error("%s: apply failed: %s", recording.name, exc)
         return f"{recording.name}: apply failed ({exc})"
-    after_manifest = tree_manifest(recording)
-    after_reader = reader_snapshot(recording)
     if after_reader != before_reader:
         logger.error("%s: reader snapshot changed after apply", recording.name)
         return f"{recording.name}: reader snapshot changed after apply"

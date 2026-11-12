@@ -44,7 +44,7 @@ def _add_allowlisted_child(recording: Path, child: str = "legacy-a") -> Path:
     parent.mkdir(exist_ok=True)
     folder = parent / child
     folder.mkdir()
-    _touch_old(folder / "audio.flac", b"audio")
+    _touch_old(folder / "audio.flac", b"flac")
     _touch_old(folder / "legacy-provenance.json", b"{}")
     return folder
 
