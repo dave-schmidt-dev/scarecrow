@@ -23,6 +23,7 @@ from scarecrow.session_layout import (
     create_state_dir,
 )
 from scripts import _debug_retention as retention
+from scripts import _debug_retention_checks as checks
 from scripts._migrate_session_layout_steps import DIRECTION
 from tests._session_layout_support import write_transcript
 
@@ -76,7 +77,7 @@ def _plan(recording: Path, *, days: int = DAYS):
 
 
 def _assert_manifest_unchanged(recording: Path, before: dict) -> None:
-    assert retention.tree_manifest(recording) == before
+    assert checks.tree_manifest(recording) == before
 
 
 def _manifest_without_dirs(
@@ -100,7 +101,7 @@ def _assert_manifest_after(
         for rel in plan.rmdir_paths
         if rel not in {item.relative_path for item in result.kept_directories}
     }
-    after = retention.tree_manifest(recording)
+    after = checks.tree_manifest(recording)
     expected = _manifest_without_dirs(before, removed_files, removed_dirs)
     # Parent directory mtimes (and entry-count sizes) are excepted.
     for key, (kind, size, mtime) in list(expected.items()):
@@ -116,7 +117,7 @@ def _assert_manifest_after(
 def test_apply_removes_allowlisted_legacy_child_and_empty_parent(tmp_path):
     recording = _make_settled(tmp_path)
     _add_allowlisted_child(recording)
-    before = retention.tree_manifest(recording)
+    before = checks.tree_manifest(recording)
     plan = _plan(recording)
     assert plan.refuse_reason is None
     assert {item.relative_path for item in plan.removals} == {
@@ -140,7 +141,7 @@ def test_apply_keeps_child_with_summary_md_and_removes_sibling(tmp_path):
     bad.mkdir()
     _touch_old(bad / "audio.flac", b"flac")
     _touch_old(bad / "summary.md", b"owner edit")
-    before = retention.tree_manifest(recording)
+    before = checks.tree_manifest(recording)
     plan = _plan(recording)
     paths = {item.relative_path for item in plan.removals}
     assert "legacy_derivatives/legacy-good/audio.flac" in paths
@@ -168,7 +169,7 @@ def test_apply_keeps_child_with_symlinked_audio_and_reports(tmp_path):
     target.write_bytes(b"outside")
     (child / "audio.flac").symlink_to(target)
     _touch_old(child / "legacy-provenance.json", b"{}")
-    before = retention.tree_manifest(recording)
+    before = checks.tree_manifest(recording)
     plan = _plan(recording)
     assert plan.removals == ()
     assert any(
@@ -228,12 +229,12 @@ def test_young_mtime_kept_while_older_candidates_planned(tmp_path):
 def test_apply_raises_and_removes_nothing_when_tree_changed(tmp_path):
     recording = _make_settled(tmp_path)
     _add_allowlisted_child(recording)
-    before = retention.tree_manifest(recording)
+    before = checks.tree_manifest(recording)
     plan = _plan(recording)
     (recording / "legacy_derivatives" / "legacy-a" / "audio.flac").unlink()
     with pytest.raises(retention.RetentionApplyError):
         retention.apply_retention(recording, plan)
-    after = retention.tree_manifest(recording)
+    after = checks.tree_manifest(recording)
     # Only the manual unlink differs from before.
     expected = {
         key: value
@@ -254,7 +255,7 @@ def test_apply_keeps_non_empty_parent_without_raising(tmp_path):
     _add_allowlisted_child(recording, "legacy-a")
     extra = recording / "legacy_derivatives" / "notes.txt"
     _touch_old(extra, b"keep")
-    before = retention.tree_manifest(recording)
+    before = checks.tree_manifest(recording)
     plan = _plan(recording)
     result = retention.apply_retention(recording, plan)
     assert not (recording / "legacy_derivatives" / "legacy-a").exists()
@@ -271,7 +272,7 @@ def test_manifest_after_apply_equals_before_minus_planned(tmp_path):
     _add_allowlisted_child(recording)
     cache = LIVE_TRANSCRIPT_FORMAT.at(recording)
     _touch_old(cache, b"format")
-    before = retention.tree_manifest(recording)
+    before = checks.tree_manifest(recording)
     plan = _plan(recording)
     result = retention.apply_retention(recording, plan)
     _assert_manifest_after(recording, before, plan, result)
@@ -281,7 +282,7 @@ def test_manifest_after_apply_equals_before_minus_planned(tmp_path):
 
 
 def _refuse_case(recording: Path) -> None:
-    before = retention.tree_manifest(recording)
+    before = checks.tree_manifest(recording)
     plan = _plan(recording)
     assert plan.refuse_reason is not None
     assert plan.removals == ()
@@ -347,7 +348,7 @@ def test_refuses_flat_layout(tmp_path):
     parent.mkdir(parents=True)
     _touch_old(parent / "audio.flac", b"a")
     _touch_old(parent / "legacy-provenance.json", b"{}")
-    before = retention.tree_manifest(recording)
+    before = checks.tree_manifest(recording)
     plan = _plan(recording)
     assert plan.refuse_reason is not None
     assert STATE_DIR_NAME in plan.refuse_reason
@@ -389,7 +390,7 @@ def test_refuses_legacy_derivatives_symlink(tmp_path):
     _touch_old(child / "audio.flac", b"a")
     _touch_old(child / "legacy-provenance.json", b"{}")
     (recording / "legacy_derivatives").symlink_to(target)
-    before = retention.tree_manifest(recording)
+    before = checks.tree_manifest(recording)
     plan = _plan(recording)
     assert plan.removals == ()
     assert any(
@@ -406,7 +407,7 @@ def test_refuses_checkpoint_text_naming_legacy_derivatives(tmp_path):
         json.dumps({"summary_path": "legacy_derivatives/legacy-a/summary.md"}),
         encoding="utf-8",
     )
-    before = retention.tree_manifest(recording)
+    before = checks.tree_manifest(recording)
     plan = _plan(recording)
     assert not any(
         item.category == retention.CATEGORY_LEGACY_AUDIO for item in plan.removals
@@ -445,7 +446,7 @@ def test_direction_marker_refuses_as_layout_in_transition(tmp_path):
 
 def test_reader_snapshot_is_counts_and_ids_only(tmp_path):
     recording = _make_settled(tmp_path)
-    snap = retention.reader_snapshot(recording)
+    snap = checks.reader_snapshot(recording)
     assert "registry_digest" in snap
     assert set(snap["turn_map"]) == {"mic", "sys"}
     assert "membership_proven_count" in snap
@@ -463,8 +464,8 @@ def test_reader_snapshot_counts_located_turns(tmp_path, monkeypatch):
         {"source": "mic", "status": "unlocated"},
         {"source": "sys", "status": "partial"},
     ]
-    monkeypatch.setattr(retention, "build_turn_audio_map", lambda _session: located)
-    snap = retention.reader_snapshot(recording)
+    monkeypatch.setattr(checks, "build_turn_audio_map", lambda _session: located)
+    snap = checks.reader_snapshot(recording)
     assert snap["turn_map"] == {
         "mic": {"exact": 1, "partial": 0, "unlocated": 1},
         "sys": {"exact": 0, "partial": 1, "unlocated": 0},
@@ -492,7 +493,7 @@ def test_symlinked_checkpoint_keeps_legacy_derivatives(tmp_path):
     target = tmp_path / "elsewhere.json"
     target.write_text("{}", encoding="utf-8")
     NATIVE_PIPELINE.at(recording).symlink_to(target)
-    before = retention.tree_manifest(recording)
+    before = checks.tree_manifest(recording)
     plan = _plan(recording)
     assert plan.removals == ()
     _assert_manifest_unchanged(recording, before)

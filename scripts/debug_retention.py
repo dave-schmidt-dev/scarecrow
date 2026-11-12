@@ -36,6 +36,8 @@ from scripts._debug_retention import (  # noqa: E402
     RetentionResult,
     apply_retention,
     plan_retention,
+)
+from scripts._debug_retention_checks import (  # noqa: E402
     reader_snapshot,
     tree_manifest,
 )

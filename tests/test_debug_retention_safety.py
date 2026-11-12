@@ -10,6 +10,7 @@ import pytest
 
 from scarecrow.session_layout import create_state_dir
 from scripts import _debug_retention as retention
+from scripts import _debug_retention_checks as checks
 from tests._session_layout_support import write_transcript
 
 NOW = datetime(2026, 11, 12, 12, 0, 0)
@@ -84,7 +85,7 @@ def test_copy_with_same_size_but_different_bytes_keeps_the_child_whole(tmp_path)
     child = _add_child(
         recording, "legacy-a", {"audio.flac": b"flaX", PROVENANCE: b"{}"}
     )
-    before = retention.tree_manifest(recording)
+    before = checks.tree_manifest(recording)
 
     plan = _plan(recording)
     assert plan.removals == ()
@@ -92,21 +93,21 @@ def test_copy_with_same_size_but_different_bytes_keeps_the_child_whole(tmp_path)
         "differs from the original at the recording root (audio.flac)"
     ]
     assert retention.apply_retention(recording, plan).removed == ()
-    assert retention.tree_manifest(recording) == before
+    assert checks.tree_manifest(recording) == before
     assert (child / "audio.flac").read_bytes() == b"flaX"
 
 
 def test_copy_without_an_original_at_the_root_keeps_the_child_whole(tmp_path):
     recording = _make_settled(tmp_path)
     _add_child(recording, "legacy-a", {"audio_sys.flac": b"system", PROVENANCE: b"{}"})
-    before = retention.tree_manifest(recording)
+    before = checks.tree_manifest(recording)
 
     plan = _plan(recording)
     assert plan.removals == ()
     assert [item.reason for item in plan.kept] == [
         "no original at the recording root (audio_sys.flac)"
     ]
-    assert retention.tree_manifest(recording) == before
+    assert checks.tree_manifest(recording) == before
 
 
 def test_symlinked_original_at_the_root_keeps_the_child_whole(tmp_path):
@@ -198,7 +199,7 @@ def test_tree_manifest_raises_when_a_directory_cannot_be_listed(tmp_path):
     locked.chmod(0o000)
     try:
         with pytest.raises(OSError):
-            retention.tree_manifest(recording)
+            checks.tree_manifest(recording)
     finally:
         locked.chmod(0o700)
 
@@ -209,6 +210,6 @@ def test_reader_snapshot_creates_nothing_under_the_recordings_root(tmp_path):
     _add_child(recording, "legacy-a", {"audio.flac": b"flac", PROVENANCE: b"{}"})
     before = _byte_snapshot(root)
 
-    snapshot = retention.reader_snapshot(recording)
+    snapshot = checks.reader_snapshot(recording)
     assert snapshot["membership_proven_count"] == "skipped: no ledger entry"
     assert _byte_snapshot(root) == before

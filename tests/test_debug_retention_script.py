@@ -10,6 +10,7 @@ import pytest
 
 from scarecrow.session_layout import LIVE_TRANSCRIPT_FORMAT, create_state_dir
 from scripts import _debug_retention as retention
+from scripts import _debug_retention_checks as checks
 from scripts import debug_retention as cli
 from tests._session_layout_support import write_transcript
 
@@ -117,7 +118,7 @@ def test_apply_removes_exactly_planned_entries(tmp_path, capsys):
     assert not (recording / "legacy_derivatives").exists()
     assert not cache.exists()
     assert keep.read_bytes() == b"keep me"
-    after = retention.tree_manifest(recording)
+    after = checks.tree_manifest(recording)
     for rel in planned:
         assert rel not in after
     assert (tmp_path / "logs" / "debug_retention.log").is_file()
